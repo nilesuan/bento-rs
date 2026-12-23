@@ -16,15 +16,15 @@ src/openapi.rs         the REST API's OpenAPI document, from every module's rout
 src/graphiql.rs        GraphiQL's page, at GET /graphql only with APP_GRAPHIQL=true, and its Content Security Policy
 src/graphiql.html      the page: React, React DOM and GraphiQL by exact version and integrity hash (ADR 0076),
                        and the query, 10 fields deep, that GraphiQL reads the schema with
-src/health.rs          the health probes, for serve and for work (APP_HEALTH_PORT), and the Heartbeat of the job and notification workers
+src/health.rs          the health probes, for serve and for work (APP_HEALTH_PORT), and the Heartbeat of the workers' loops
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
 src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
                        the identity.attempts.refused metric, and the check of their script as serve and work start
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
-src/worker.rs          background delivery of queued notifications
-src/retention.rs       the Sweeper: every hour, runs each module's use case that deletes what it keeps past its retention period
+src/retention.rs       the Sweeper: every hour, runs each module's use case that deletes what it keeps past its retention period;
+                       every minute, queues a job for each email that is overdue
 schema.graphql         GraphQL schema snapshot (generated, committed)
 openapi.json           the REST API's OpenAPI document (generated, committed)
 built-ins.json         the built-in roles and policies, and their revision, BUILT_INS_REVISION (generated, committed)
@@ -59,14 +59,14 @@ tests/support/         what the tests that run the binary share: a database of t
 
 - **No business rule lives here.** `server` chooses, wires and translates. A rule belongs in a module's domain or use cases.
 - **A bridge translates and delegates, nothing more.** It is tested in its own file, against the module it calls.
-- **A new module, feature, kind of job or migration** is registered here: follow "Add a module" in [modules/AGENTS.md](../modules/AGENTS.md#add-a-module). The server does not start while a kind of job has no handler.
+- **A new module, feature, kind of job or migration** is registered here: follow "Add a module" in [modules/AGENTS.md](../modules/AGENTS.md#add-a-module). The server does not start while a kind of job has no handler. A handler that holds a database connection while it calls something slow, as the one that sends emails does, is added with `add_at_most`, so that its jobs leave connections to requests, and slots to other jobs.
 - **Every module that keeps users' data has its `UserEraser` in `erasers`**, and identity's comes first, so that a deleted user's tokens stop before the rest is erased ([ADR 0042](../docs/adr/0042-erase-a-user-in-every-module.md)). Only `tests/api/erasure.rs` would notice a module left out, and only for the data it creates: add yours to it.
 - **Every module that records changes has its `change_records()` in `changes`**, the audit module's `ChangeSources`, so that its records are in admins' one list ([ADR 0047](../docs/adr/0047-one-list-of-every-modules-changes.md)). A module with a list of its own names what that list asks in its records' `own_list()`, so that a deny of it holds in the one list too. `tests/api/changes.rs` reads that list: add the module's records to it.
 - **An adapter that configuration chooses** is built in `main.rs`, from a setting in `platform::config` ([shared/AGENTS.md](../shared/AGENTS.md)).
 - **`grant-role` takes a user's id, never an address**, and looks none up: anyone can sign up with an address before its owner does ([ADR 0100](../docs/adr/0100-give-a-role-by-the-users-id-never-by-an-address.md)).
 - **`serve` and `work` check at start what they cannot work without**, such as writing in `FILES_LOCAL_DIR` (`check_file_storage`), and stop with an error that says how to fix it, rather than fail at each request. The one-off commands (`migrate`, `grant-role` and the policy commands) also run in a read-only container without a volume: never make them check, create or write what they do not use, and keep constructors such as `LocalBlobStore::new` from touching it.
 - **A command reaches, as it starts, only the services it uses**, so that access can be repaired, and jobs run, through an outage of the rest. `serve` checks tokens and queues jobs: it reaches the identity provider and RabbitMQ as it starts, and does not start without them. `work` reaches RabbitMQ, not the provider. Both send email, `serve` only while it runs the workers (`APP_RUN_WORKERS`): they make the configured sender as they start, and stop at a mail setting it refuses; with `MAIL_TRANSPORT=ses`, it reads the AWS settings, which may reach the instance's metadata. Both use the list of revoked tokens, and ask the identity module's cache server, once, whether it may evict the list's entries (`CONFIG GET maxmemory-policy`). `grant-role` and the policy commands reach none of these, and, as `serve` without its workers, get `RefusingEmailSender`, which takes no mail setting ([ADR 0101](../docs/adr/0101-make-the-email-sender-only-where-email-is-sent.md)). `Command::checks_tokens`, `Command::uses_job_queue`, `Command::sends_email` and `Command::uses_revoked_tokens` in `main.rs` say which; an adapter that reaches its service when it is made has a constructor that does not, for the others (`OidcTokens::new`, `RabbitJobQueue::new`). A new command says what it uses, and a new adapter that reaches a service as it is made gets such a constructor.
-- **The job and notification worker loops** each hold `Heartbeat::running()`'s guard, and beat each time round, within the bound its heartbeat was made with: liveness fails otherwise. The retention sweeper has no heartbeat. A change that makes a round take longer moves that bound with it ([ADR 0044](../docs/adr/0044-drain-probe-workers-and-name-the-commit.md)).
+- **The job worker's loop, and the sweeper's search for overdue emails,** each hold `Heartbeat::running()`'s guard, and beat each time round, within the bound their heartbeat was made with: liveness fails otherwise. The sweeper's deletions have none. A loop that you add gets one, `Heartbeat::new`, which `start_workers` returns with the others, and a change that makes a round take longer moves that bound with it ([ADR 0044](../docs/adr/0044-drain-probe-workers-and-name-the-commit.md)).
 - **End-to-end tests** run the whole application with in-memory adapters:
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;

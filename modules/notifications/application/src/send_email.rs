@@ -1,0 +1,968 @@
+use std::{
+    error::Error as _,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use kernel::{AppError, Clock, ErrorKind, Job, JobHandler, NewJob, TimeDelta, Timestamp};
+use notifications_domain::{
+    Claim, DeliveryHold, EmailSender, Message, Notification, NotificationError, NotificationId,
+    NotificationRepository, NotificationStatus, jobs::SEND_EMAIL,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// What a `notifications:SendEmail` job carries: which notification to
+/// send, and nothing of what it says or whom it goes to. Payloads wait in
+/// the queue, and admins see those of the jobs that die.
+#[derive(Serialize, Deserialize)]
+struct EmailToSend {
+    notification: Uuid,
+}
+
+/// The job that sends the email `id`.
+pub(crate) fn job_for(id: NotificationId) -> Result<NewJob, AppError> {
+    let notification = id.as_uuid();
+    NewJob::new(SEND_EMAIL, &EmailToSend { notification })
+}
+
+/// Runs `notifications:SendEmail` jobs: sends the email that the job names,
+/// and saves what became of it in the outbox (ADR 0103).
+///
+/// The job says when to try, and the outbox whether there is still
+/// something to send. So a job that runs twice, one that an admin retries
+/// after it died, and a second job for the same email all send nothing once
+/// the email was sent, given up on or erased.
+///
+/// One worker at a time tries an email: it claims the email for longer than
+/// its try may take, and a job that finds it claimed comes back when that
+/// claim ends, with no try counted. One that finds that another job has just
+/// failed to send it comes back in the same way, when the email is due
+/// again: however many jobs an email has, its tries stay as far apart. Each
+/// try counts as it starts, saved before the send, so that one whose outcome
+/// is never saved, as when the process stops mid-send, counts too. The email
+/// is held through its send ([`NotificationRepository::hold_claimed`]): one
+/// deleted since the claim, when its recipient was erased, is not sent, and
+/// an erasure that comes during the send waits until it has ended.
+///
+/// A temporary failure fails the job's try with an internal error, so the
+/// jobs module tries it again later. After a permanent one, or the email's
+/// last try, the email is given up on, and the job dies, for an admin to
+/// see. Neither error says why: that stays in the outbox, since a mail
+/// server's reply often repeats the recipient's address.
+///
+/// The tries are those at sending the email: one that the outbox fails
+/// before the send counts for neither the email nor its job, which is put
+/// off, so that both wait out an outage of the outbox, however long. Only a
+/// queue that fails with it, and so cannot put the job off, counts that one.
+/// An outbox that does not answer fails within seconds
+/// ([`NotificationRepository`]), long before the job's timeout would end the
+/// try. A job that dies all the same with its email pending, as when the
+/// process stops at each of its tries, leaves it to the email's next job
+/// ([`RequeueOverdueEmails`](crate::RequeueOverdueEmails)).
+#[derive(Clone)]
+pub struct SendEmail {
+    notifications: Arc<dyn NotificationRepository>,
+    email: Arc<dyn EmailSender>,
+    clock: Arc<dyn Clock>,
+}
+
+impl SendEmail {
+    /// What a send leaves of its try's time, for saving its outcome,
+    /// however long it took.
+    const RESERVE: Duration = Duration::from_secs(10);
+
+    /// How much longer than its try may take an email is claimed for. The
+    /// outbox checks a claim by its database's clock too, and nothing is
+    /// sent under one that ends before the try may by that clock: so it may
+    /// be this far ahead of this process's, and no further.
+    const CLOCK_DRIFT: TimeDelta = TimeDelta::minutes(4);
+
+    /// The least and the most that a job is put off for when the outbox
+    /// fails before the send.
+    const SHORTEST_WAIT: Duration = Duration::from_secs(15);
+    const LONGEST_WAIT: Duration = Duration::from_secs(5 * 60);
+
+    pub fn new(
+        notifications: Arc<dyn NotificationRepository>,
+        email: Arc<dyn EmailSender>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            notifications,
+            email,
+            clock,
+        }
+    }
+
+    /// One try, by `job`, at sending the email `id`.
+    async fn send(&self, id: NotificationId, job: &Job) -> Result<(), AppError> {
+        // Before the claim, so that the try ends before the claim does.
+        let started = Instant::now();
+        let timeout = job.kind().timeout();
+        let ends = started + timeout;
+        let deadline = started + timeout.saturating_sub(Self::RESERVE);
+        let now = self.clock.now();
+        let timeout = TimeDelta::from_std(timeout).map_err(AppError::internal)?;
+        let lease = now + timeout + Self::CLOCK_DRIFT;
+        let claim = self.notifications.claim(id, now, lease).await;
+        let mut notification = match claim.map_err(|err| self.outbox_failed(id, job, err))? {
+            Claim::Due(notification) => notification,
+            Claim::NotBefore(at) => {
+                return Err(not_due((at - now).to_std().unwrap_or_default()));
+            }
+            // An earlier try of this job may be what gave it up, and the job
+            // runs again since its death was never saved, as when the
+            // process stopped first: it dies now, or no admin would see it.
+            Claim::GivenUp if job.attempt() > 1 => {
+                return Err(NotificationError::GivenUp(id).into());
+            }
+            Claim::GivenUp | Claim::Settled => return Ok(()),
+        };
+
+        // One claimed again after its last try, which never ended, is given
+        // up on instead, unsent.
+        if notification.start_try() {
+            let held = match self.start(&notification, lease, ends).await {
+                Ok(Some(held)) => held,
+                Ok(None) => {
+                    self.take_back(notification, lease).await;
+                    return Err(not_held(id));
+                }
+                Err(err) => {
+                    self.take_back(notification, lease).await;
+                    return Err(self.outbox_failed(id, job, err));
+                }
+            };
+            let outcome = match notification.message() {
+                Message::Email(email) => self.email.send(email, deadline).await,
+            };
+            // Before the outcome is saved, which takes the same lock.
+            drop(held);
+            let now = self.clock.now();
+            match outcome {
+                Ok(()) => notification.record_delivery(now),
+                Err(err) => notification.record_failure(&err, now),
+            }
+        }
+        let now = self.clock.now();
+        let saved = self.notifications.update(&notification, lease, now).await;
+        if notification.status() == NotificationStatus::Sent && !matches!(saved, Ok(true)) {
+            tracing::warn!(
+                notification = %id,
+                "an email was sent, but the outbox did not save that; unless it was erased \
+                 meanwhile, it may be sent again"
+            );
+        }
+        if !saved? {
+            // Deleted, as by an erasure that waited for the send to end, or
+            // claimed by another worker, if this one stalled past its claim:
+            // looking again tells which.
+            return Err(not_due(Duration::ZERO));
+        }
+        match notification.status() {
+            NotificationStatus::Sent => Ok(()),
+            NotificationStatus::Failed => Err(NotificationError::GivenUp(id).into()),
+            NotificationStatus::Pending => Err(AppError::internal(format!(
+                "email {id} was not sent; its last_error in the outbox says why"
+            ))),
+        }
+    }
+
+    /// Saves the count of the try that `notification` starts, before its
+    /// send, then holds the email until the send has ended. `None` if it is
+    /// [not ours](not_held) until `ends`, by when the try has ended, its
+    /// outcome saved.
+    async fn start(
+        &self,
+        notification: &Notification,
+        lease: Timestamp,
+        ends: Instant,
+    ) -> Result<Option<DeliveryHold>, AppError> {
+        let now = self.clock.now();
+        if !self.notifications.update(notification, lease, now).await? {
+            return Ok(None);
+        }
+        let left = ends.saturating_duration_since(Instant::now());
+        let left = TimeDelta::from_std(left).map_err(AppError::internal)?;
+        let now = self.clock.now();
+        self.notifications
+            .hold_claimed(notification.id(), lease, now, left)
+            .await
+    }
+
+    /// What `job` ends with when the outbox failed with `err` before the
+    /// send of the email `id`: it is put off for as long as it has waited
+    /// since it was queued, from [`Self::SHORTEST_WAIT`] to
+    /// [`Self::LONGEST_WAIT`].
+    fn outbox_failed(&self, id: NotificationId, job: &Job, err: AppError) -> AppError {
+        if err.kind() != ErrorKind::Internal {
+            return err;
+        }
+        tracing::warn!(
+            error = err.source().unwrap_or(&err),
+            details = ?err,
+            notification = %id,
+            "the outbox failed before an email could be sent; its job is put off"
+        );
+        let waited = (self.clock.now() - job.enqueued_at())
+            .to_std()
+            .unwrap_or_default();
+        let retry_after = waited.clamp(Self::SHORTEST_WAIT, Self::LONGEST_WAIT);
+        NotificationError::OutboxFailed { retry_after }.into()
+    }
+
+    /// Takes back the try of `notification` that the outbox failed or
+    /// refused as it [started](Self::start): nothing was sent, so it does
+    /// not count, and the email is due again at once. If the outbox does
+    /// not take that either, the count stands, if it was saved, and the
+    /// email is due once its claim ends.
+    async fn take_back(&self, mut notification: Notification, lease: Timestamp) {
+        let now = self.clock.now();
+        notification.take_back_try(now);
+        if let Err(err) = self.notifications.update(&notification, lease, now).await {
+            tracing::warn!(
+                error = err.source().unwrap_or(&err),
+                details = ?err,
+                notification = %notification.id(),
+                "could not take back an email's try that ended before its send; it may count"
+            );
+        }
+    }
+}
+
+/// The email is due in `retry_after`, when its job is to come back.
+fn not_due(retry_after: Duration) -> AppError {
+    NotificationError::NotDue { retry_after }.into()
+}
+
+/// The outbox does not hold the email `id` for this try. Erasing its
+/// recipient may have deleted it since it was claimed, and even since its
+/// try was counted (ADR 0042): the job's next try then finds nothing to
+/// send. Clocks that are further apart than [`SendEmail::CLOCK_DRIFT`] fail
+/// every try like this, and the job that dies of it says why.
+fn not_held(id: NotificationId) -> AppError {
+    AppError::internal(format!(
+        "email {id} was not sent: the outbox does not hold it for this try, since its \
+         recipient was erased, or this server's clock is minutes behind the database's"
+    ))
+}
+
+#[async_trait]
+impl JobHandler for SendEmail {
+    async fn handle(&self, job: &Job) -> Result<(), AppError> {
+        let EmailToSend { notification } = job.payload()?;
+        self.send(NotificationId::from_uuid(notification), job)
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use kernel::{ErrorKind, FixedClock, SystemClock, testing::FakeJobs};
+    use notifications_domain::{DeliveryError, Email};
+    use notifications_infrastructure::{
+        InMemoryMailbox, InMemoryNotificationRepository, PgNotificationRepository,
+    };
+
+    use super::*;
+    use crate::{QueueEmail, QueueEmailInput};
+
+    const ADA: &str = "ada@example.com";
+
+    /// How long an email stays claimed for a try.
+    fn claim() -> Duration {
+        SEND_EMAIL.timeout() + SendEmail::CLOCK_DRIFT.to_std().unwrap()
+    }
+
+    /// Queues an email to `to`, and returns its id.
+    async fn queue(outbox: &InMemoryNotificationRepository, to: &str) -> NotificationId {
+        queue_by(Arc::new(SystemClock), outbox, to).await
+    }
+
+    async fn queue_by(
+        clock: Arc<dyn Clock>,
+        outbox: &InMemoryNotificationRepository,
+        to: &str,
+    ) -> NotificationId {
+        let queued = QueueEmail::new(Arc::new(outbox.clone()), Arc::new(FakeJobs::new()), clock)
+            .execute(QueueEmailInput {
+                account_id: None,
+                to: to.to_owned(),
+                subject: "Reset your password".to_owned(),
+                body: "https://app.example/reset-password?token=secret".to_owned(),
+            })
+            .await
+            .unwrap();
+        NotificationId::from_uuid(queued)
+    }
+
+    /// Try number `attempt` of a job that sends the email `id`.
+    fn job(id: NotificationId, attempt: u32) -> Job {
+        let new = job_for(id).unwrap();
+        Job::new(
+            Uuid::now_v7(),
+            new.kind(),
+            new.payload(),
+            attempt,
+            SystemClock.now(),
+        )
+    }
+
+    fn sending(
+        outbox: &InMemoryNotificationRepository,
+        sender: &Arc<impl EmailSender + 'static>,
+    ) -> SendEmail {
+        SendEmail::new(
+            Arc::new(outbox.clone()),
+            sender.clone(),
+            Arc::new(SystemClock),
+        )
+    }
+
+    fn body(notification: &Notification) -> &str {
+        let Message::Email(email) = notification.message();
+        email.body()
+    }
+
+    /// What the logs and admins see of `err`: its code, its message, and
+    /// its causes.
+    fn told(err: &AppError) -> String {
+        let cause = err.source().map(ToString::to_string).unwrap_or_default();
+        format!("{}: {err}: {cause}: {err:?}", err.code())
+    }
+
+    /// Refuses every email, with a reply that repeats the address, as mail
+    /// servers do.
+    struct Refuses(fn(String) -> DeliveryError);
+
+    fn refusing(how: fn(String) -> DeliveryError) -> Arc<Refuses> {
+        Arc::new(Refuses(how))
+    }
+
+    #[async_trait]
+    impl EmailSender for Refuses {
+        async fn send(&self, email: &Email, _: Instant) -> Result<(), DeliveryError> {
+            Err((self.0)(format!("451 <{}> try later", email.to())))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_email_is_sent_once_however_often_its_job_runs() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let mailbox = Arc::new(InMemoryMailbox::default());
+        let send = sending(&outbox, &mailbox);
+
+        send.handle(&job(id, 1)).await.unwrap();
+        send.handle(&job(id, 1)).await.unwrap();
+
+        let sent = mailbox.take();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to().as_str(), ADA);
+        let stored = &outbox.all()[0];
+        assert_eq!(stored.status(), NotificationStatus::Sent);
+        assert_eq!((stored.attempts(), body(stored)), (1, ""));
+    }
+
+    #[tokio::test]
+    async fn a_temporary_failure_is_tried_again_and_names_no_one() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let send = sending(&outbox, &refusing(DeliveryError::temporary));
+
+        let err = send.handle(&job(id, 1)).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal, "the job is tried again");
+        let told = told(&err);
+        assert!(!told.contains(ADA) && !told.contains("451"), "{told}");
+        assert!(told.contains(&id.to_string()), "{told}");
+        let stored = &outbox.all()[0];
+        assert_eq!(stored.status(), NotificationStatus::Pending);
+        assert_eq!(stored.attempts(), 1);
+        assert_eq!(
+            stored.last_error(),
+            Some("451 <ada@example.com> try later"),
+            "why stays in the outbox"
+        );
+        assert!(!body(stored).is_empty(), "the next try needs the body");
+        let soonest = SystemClock.now() + TimeDelta::milliseconds(7_500);
+        assert!(stored.is_due(soonest), "by when its job may run again");
+    }
+
+    #[tokio::test]
+    async fn a_permanent_failure_gives_the_email_up_and_kills_its_job() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let send = sending(&outbox, &refusing(DeliveryError::permanent));
+
+        let err = send.handle(&job(id, 1)).await.unwrap_err();
+
+        assert_eq!(err.code(), "notifications.given_up");
+        assert_ne!(err.kind(), ErrorKind::Internal, "nothing tries it again");
+        assert_eq!(err.retry_after(), None, "nor later");
+        let told = told(&err);
+        assert!(!told.contains(ADA) && !told.contains("451"), "{told}");
+        assert!(told.contains(&id.to_string()), "{told}");
+        let stored = &outbox.all()[0];
+        assert_eq!(stored.status(), NotificationStatus::Failed);
+        assert_eq!((stored.attempts(), body(stored)), (1, ""));
+        assert_eq!(stored.last_error(), Some("451 <ada@example.com> try later"));
+
+        // As when an admin retries the dead job.
+        // The process may stop before the job's death is saved.
+        let again = send.handle(&job(id, 2)).await.unwrap_err();
+        assert_eq!(again.code(), "notifications.given_up", "it dies now");
+        // Queued again by an admin, or another job of the email.
+        send.handle(&job(id, 1)).await.unwrap();
+        assert_eq!(outbox.all()[0].attempts(), 1, "nothing is left to send");
+    }
+
+    #[tokio::test]
+    async fn an_email_keeps_the_tries_it_has_left_when_its_job_has_none() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let send = sending(&outbox, &refusing(DeliveryError::temporary));
+
+        // The tries before it ended with the process, before they counted.
+        let last = job(id, SEND_EMAIL.max_attempts());
+        let err = send.handle(&last).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        let stored = &outbox.all()[0];
+        assert_eq!(stored.status(), NotificationStatus::Pending);
+        assert_eq!(stored.attempts(), 1);
+        assert!(!body(stored).is_empty(), "for its next job");
+    }
+
+    /// The real time, moved on as far as a test asks.
+    #[derive(Default)]
+    struct MovingClock(Mutex<TimeDelta>);
+
+    impl MovingClock {
+        fn advance(&self, by: Duration) {
+            *self.0.lock().unwrap() += TimeDelta::from_std(by).unwrap();
+        }
+    }
+
+    impl Clock for MovingClock {
+        fn now(&self) -> Timestamp {
+            SystemClock.now() + *self.0.lock().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_job_brings_the_tries_no_closer_together_and_adds_none() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let clock = Arc::new(MovingClock::default());
+        let send = SendEmail::new(
+            Arc::new(outbox.clone()),
+            refusing(DeliveryError::temporary),
+            clock.clone(),
+        );
+
+        for tries in 1..Notification::MAX_ATTEMPTS {
+            let err = send.handle(&job(id, tries)).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Internal);
+
+            // The other job for it runs right after.
+            let err = send.handle(&job(id, 1)).await.unwrap_err();
+
+            assert_eq!(err.code(), "notifications.not_due");
+            let wait = err.retry_after().expect("put off, no try counted");
+            let full = Duration::from_millis(7_500 << (tries - 1));
+            assert!(
+                wait <= full && wait > full.saturating_sub(Duration::from_secs(5)),
+                "{wait:?} after {tries} tries"
+            );
+            assert_eq!(outbox.all()[0].attempts(), tries);
+            clock.advance(wait);
+        }
+        let err = send.handle(&job(id, 1)).await.unwrap_err();
+
+        assert_eq!(err.code(), "notifications.given_up", "of the other job");
+        let stored = &outbox.all()[0];
+        assert_eq!(stored.status(), NotificationStatus::Failed);
+        assert_eq!(stored.attempts(), Notification::MAX_ATTEMPTS);
+    }
+
+    /// Hands each email to the mailbox once `go` lets it: it counts the
+    /// sends, tells `sending` of each, and keeps the deadline of the last.
+    #[derive(Default)]
+    struct Waits {
+        mailbox: InMemoryMailbox,
+        sends: AtomicUsize,
+        sending: tokio::sync::Notify,
+        go: tokio::sync::Notify,
+        deadline: Mutex<Option<Instant>>,
+    }
+
+    #[async_trait]
+    impl EmailSender for Waits {
+        async fn send(&self, email: &Email, deadline: Instant) -> Result<(), DeliveryError> {
+            self.sends.fetch_add(1, Ordering::SeqCst);
+            *self.deadline.lock().unwrap() = Some(deadline);
+            self.sending.notify_one();
+            self.go.notified().await;
+            self.mailbox.send(email, deadline).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_that_finds_the_email_being_sent_comes_back_when_its_claim_ends() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let sender = Arc::new(Waits::default());
+        let send = sending(&outbox, &sender);
+        let first = job(id, 1);
+        let mut first = std::pin::pin!(send.handle(&first));
+        tokio::select! {
+            _ = &mut first => panic!("the send waits"),
+            () = sender.sending.notified() => {}
+        }
+
+        let err = send.handle(&job(id, 1)).await.unwrap_err();
+
+        assert_eq!(err.code(), "notifications.not_due");
+        let wait = err.retry_after().expect("put off, no try counted");
+        assert!(
+            wait <= claim() && wait > claim().saturating_sub(Duration::from_secs(10)),
+            "{wait:?}"
+        );
+        sender.go.notify_one();
+        first.await.unwrap();
+        send.handle(&job(id, 1)).await.unwrap();
+        assert_eq!(sender.sends.load(Ordering::SeqCst), 1);
+        assert_eq!(sender.mailbox.take().len(), 1);
+        assert_eq!(outbox.all()[0].attempts(), 1);
+    }
+
+    #[tokio::test]
+    async fn jobs_that_race_for_an_email_send_it_once() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let mailbox = Arc::new(InMemoryMailbox::default());
+        let send = sending(&outbox, &mailbox);
+
+        let mut tries = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let send = send.clone();
+            tries.spawn(async move { send.handle(&job(id, 1)).await });
+        }
+        while let Some(ended) = tries.join_next().await {
+            if let Err(err) = ended.unwrap() {
+                assert_eq!(err.code(), "notifications.not_due");
+            }
+        }
+
+        assert_eq!(mailbox.take().len(), 1);
+        assert_eq!(outbox.all()[0].attempts(), 1);
+    }
+
+    /// Else its job's timeout would end it, and the job lose a try, though
+    /// nothing was sent.
+    #[test]
+    fn a_try_has_time_to_wait_for_an_outbox_that_does_not_answer() {
+        let answer = PgNotificationRepository::ANSWERS_WITHIN;
+        // It claims the email, counts the try, holds the email, and takes
+        // the try back.
+        assert!(answer * 4 < SEND_EMAIL.timeout());
+        // Or it saves the outcome of a send that took all its time.
+        assert!(answer < SendEmail::RESERVE);
+    }
+
+    #[tokio::test]
+    async fn a_send_must_end_in_time_to_save_its_outcome() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let sender = Arc::new(Waits::default());
+        sender.go.notify_one();
+        let before = SystemClock.now();
+
+        let send = sending(&outbox, &sender);
+        send.handle(&job(id, 1)).await.unwrap();
+
+        let deadline = sender.deadline.lock().unwrap().expect("sent");
+        let budget = SEND_EMAIL.timeout().saturating_sub(SendEmail::RESERVE);
+        assert!(deadline <= Instant::now() + budget);
+        let claimed_until = outbox.all()[0].next_attempt_at();
+        assert!(claimed_until - before >= TimeDelta::from_std(claim()).unwrap());
+    }
+
+    /// The outbox holds a claim by its own clock too, here the real one.
+    #[tokio::test]
+    async fn a_clock_minutes_behind_the_outboxs_does_no_harm_and_one_further_behind_shows() {
+        let outbox = InMemoryNotificationRepository::default();
+        let mailbox = Arc::new(InMemoryMailbox::default());
+        let behind = |by| {
+            let clock = Arc::new(FixedClock(SystemClock.now() - by));
+            let send = SendEmail::new(Arc::new(outbox.clone()), mailbox.clone(), clock.clone());
+            (clock, send)
+        };
+
+        let (clock, send) = behind(SendEmail::CLOCK_DRIFT - TimeDelta::seconds(10));
+        let id = queue_by(clock, &outbox, ADA).await;
+        send.handle(&job(id, 1)).await.unwrap();
+        assert_eq!(mailbox.take().len(), 1);
+
+        // By the outbox's clock, the claim ends a second before the try
+        // may, then before the try is even counted.
+        for further in [1, 120] {
+            let (clock, send) = behind(SendEmail::CLOCK_DRIFT + TimeDelta::seconds(further));
+            let id = queue_by(clock, &outbox, ADA).await;
+            let err = send.handle(&job(id, 1)).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Internal, "its job dies of it");
+            let told = told(&err);
+            assert!(told.contains("clock is minutes behind"), "{told}");
+            assert!(mailbox.take().is_empty(), "{further} s further behind");
+            let all = outbox.all();
+            let stored = all.iter().find(|stored| stored.id() == id).unwrap();
+            assert_eq!(stored.attempts(), 0, "it keeps its tries for its next job");
+        }
+    }
+
+    #[tokio::test]
+    async fn tries_with_no_saved_outcome_count_and_after_the_last_the_email_fails_unsent() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let sender = Arc::new(Waits::default());
+        let clock = Arc::new(MovingClock::default());
+        let send = SendEmail::new(Arc::new(outbox.clone()), sender.clone(), clock.clone());
+
+        for tries in 1..=Notification::MAX_ATTEMPTS {
+            // The process stops in the middle of the send, and no outcome
+            // is saved.
+            let try_job = job(id, 1);
+            tokio::select! {
+                _ = send.handle(&try_job) => panic!("the send never ends"),
+                () = sender.sending.notified() => {}
+            }
+            let stored = &outbox.all()[0];
+            assert_eq!(
+                (stored.status(), stored.attempts()),
+                (NotificationStatus::Pending, tries),
+                "the try counts, though its outcome was never saved"
+            );
+            // Its job runs again once the claim has run out.
+            clock.advance(claim());
+        }
+
+        let err = send.handle(&job(id, 1)).await.unwrap_err();
+
+        assert_eq!(err.code(), "notifications.given_up");
+        assert_eq!(
+            sender.sends.load(Ordering::SeqCst),
+            Notification::MAX_ATTEMPTS as usize,
+            "one send for each try, and none once it is out of tries"
+        );
+        let stored = &outbox.all()[0];
+        assert_eq!(stored.status(), NotificationStatus::Failed);
+        assert_eq!(stored.attempts(), Notification::MAX_ATTEMPTS);
+        assert!(
+            stored
+                .last_error()
+                .is_some_and(|error| error.starts_with("out of tries")),
+            "{:?}",
+            stored.last_error()
+        );
+        assert_eq!(body(stored), "", "given up on, it keeps no body");
+    }
+
+    async fn erase(outbox: &InMemoryNotificationRepository, address: &str) -> u64 {
+        outbox
+            .delete_addressed_to(Uuid::now_v7(), address, SystemClock.now())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_email_erased_before_its_job_runs_is_not_sent() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        assert_eq!(erase(&outbox, ADA).await, 1);
+        let mailbox = Arc::new(InMemoryMailbox::default());
+
+        let send = sending(&outbox, &mailbox);
+        send.handle(&job(id, 1)).await.unwrap();
+
+        assert!(mailbox.take().is_empty());
+    }
+
+    /// Tries, for a moment, to erase the recipient of the email it sends,
+    /// as a deleted user's erasure that came during the send would: records
+    /// whether it could.
+    struct ErasingWhatItSends {
+        mailbox: InMemoryMailbox,
+        outbox: InMemoryNotificationRepository,
+        erased_during_the_send: Mutex<Vec<bool>>,
+    }
+
+    #[async_trait]
+    impl EmailSender for ErasingWhatItSends {
+        async fn send(&self, email: &Email, deadline: Instant) -> Result<(), DeliveryError> {
+            let erasing = erase(&self.outbox, email.to().as_str());
+            let erased = tokio::time::timeout(Duration::from_millis(100), erasing)
+                .await
+                .is_ok();
+            self.erased_during_the_send.lock().unwrap().push(erased);
+            self.mailbox.send(email, deadline).await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_erasure_that_comes_during_a_send_waits_until_it_has_ended() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let sender = Arc::new(ErasingWhatItSends {
+            mailbox: InMemoryMailbox::default(),
+            outbox: outbox.clone(),
+            erased_during_the_send: Mutex::default(),
+        });
+
+        let send = sending(&outbox, &sender);
+        send.handle(&job(id, 1)).await.unwrap();
+
+        assert_eq!(
+            *sender.erased_during_the_send.lock().unwrap(),
+            [false],
+            "the erasure waited while the email was being sent"
+        );
+        assert_eq!(sender.mailbox.take().len(), 1);
+        assert_eq!(
+            outbox.all()[0].status(),
+            NotificationStatus::Sent,
+            "the outcome is saved once the send has ended"
+        );
+        assert_eq!(erase(&outbox, ADA).await, 1, "and then it is deleted");
+    }
+
+    /// What happens to the outbox as a job is to send an email.
+    #[derive(Debug, Clone, Copy)]
+    enum Mishap {
+        /// It does not answer the claim.
+        NoAnswer,
+        /// It cannot read the email that is claimed, and gives it up.
+        Unreadable,
+        /// Its recipient is erased, right after its try was counted.
+        Erased,
+        /// The count of its try is saved, but the outbox's answer is lost.
+        AnswerLost,
+        /// Its try is counted, then the outbox fails to hold it.
+        NotHeld,
+        /// The outbox saves nothing more.
+        Down,
+    }
+
+    /// The in-memory outbox, with a mishap.
+    struct With {
+        outbox: InMemoryNotificationRepository,
+        mishap: Mishap,
+        /// How often it was asked to save something.
+        saves: AtomicUsize,
+    }
+
+    impl With {
+        fn mishap(outbox: &InMemoryNotificationRepository, mishap: Mishap) -> Arc<Self> {
+            Arc::new(Self {
+                outbox: outbox.clone(),
+                mishap,
+                saves: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl NotificationRepository for With {
+        async fn insert(&self, _: &Notification) -> Result<(), AppError> {
+            unreachable!("a job inserts nothing")
+        }
+
+        async fn claim(
+            &self,
+            id: NotificationId,
+            now: Timestamp,
+            lease_until: Timestamp,
+        ) -> Result<Claim, AppError> {
+            match self.mishap {
+                Mishap::NoAnswer => Err(AppError::internal("the connection broke")),
+                Mishap::Unreadable => Err(NotificationError::GivenUp(id).into()),
+                _ => self.outbox.claim(id, now, lease_until).await,
+            }
+        }
+
+        async fn take_overdue(
+            &self,
+            _: Timestamp,
+            _: Timestamp,
+            _: u32,
+        ) -> Result<Vec<NotificationId>, AppError> {
+            unreachable!("a job looks for no other email")
+        }
+
+        async fn give_back_overdue(
+            &self,
+            _: &[NotificationId],
+            _: Timestamp,
+        ) -> Result<(), AppError> {
+            unreachable!("a job looks for no other email")
+        }
+
+        async fn update(
+            &self,
+            notification: &Notification,
+            lease_until: Timestamp,
+            now: Timestamp,
+        ) -> Result<bool, AppError> {
+            let first = self.saves.fetch_add(1, Ordering::SeqCst) == 0;
+            if matches!(self.mishap, Mishap::Down) {
+                return Err(AppError::internal("the connection broke"));
+            }
+            let saved = self.outbox.update(notification, lease_until, now).await?;
+            match self.mishap {
+                Mishap::Erased if first => assert_eq!(erase(&self.outbox, ADA).await, 1),
+                Mishap::AnswerLost if first => {
+                    return Err(AppError::internal("the connection broke"));
+                }
+                _ => {}
+            }
+            Ok(saved)
+        }
+
+        async fn hold_claimed(
+            &self,
+            id: NotificationId,
+            lease_until: Timestamp,
+            now: Timestamp,
+            send: TimeDelta,
+        ) -> Result<Option<DeliveryHold>, AppError> {
+            if matches!(self.mishap, Mishap::NotHeld) {
+                return Err(AppError::internal("the connection broke"));
+            }
+            self.outbox.hold_claimed(id, lease_until, now, send).await
+        }
+
+        async fn delete_addressed_to(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: Timestamp,
+        ) -> Result<u64, AppError> {
+            unreachable!("a job erases nothing")
+        }
+
+        async fn delete_settled(&self, _: Timestamp, _: u32) -> Result<u64, AppError> {
+            unreachable!("a job deletes nothing")
+        }
+    }
+
+    #[tokio::test]
+    async fn an_email_erased_once_its_try_was_counted_is_not_sent() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let mailbox = Arc::new(InMemoryMailbox::default());
+        let send = SendEmail::new(
+            With::mishap(&outbox, Mishap::Erased),
+            mailbox.clone(),
+            Arc::new(SystemClock),
+        );
+
+        let err = send.handle(&job(id, 1)).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal, "to look again");
+        send.handle(&job(id, 2)).await.unwrap();
+        assert!(mailbox.take().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_try_that_the_outbox_fails_before_the_send_does_not_count() {
+        for mishap in [Mishap::NoAnswer, Mishap::AnswerLost, Mishap::NotHeld] {
+            let outbox = InMemoryNotificationRepository::default();
+            let id = queue(&outbox, ADA).await;
+            let mailbox = Arc::new(InMemoryMailbox::default());
+            let send = SendEmail::new(
+                With::mishap(&outbox, mishap),
+                mailbox.clone(),
+                Arc::new(SystemClock),
+            );
+
+            let err = send.handle(&job(id, 1)).await.unwrap_err();
+
+            assert_eq!(err.code(), "notifications.outbox_failed", "{mishap:?}");
+            assert!(err.retry_after().is_some(), "the job loses no try either");
+            assert!(mailbox.take().is_empty(), "{mishap:?}: nothing was sent");
+            assert_eq!(outbox.all()[0].attempts(), 0, "{mishap:?}");
+            // The job comes back, once the outbox answers.
+            sending(&outbox, &mailbox)
+                .handle(&job(id, 1))
+                .await
+                .unwrap();
+            assert_eq!(mailbox.take().len(), 1);
+            assert_eq!(outbox.all()[0].attempts(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_that_the_outbox_fails_comes_back_after_as_long_as_it_has_waited() {
+        let outbox = InMemoryNotificationRepository::default();
+        let new = job_for(queue(&outbox, ADA).await).unwrap();
+        let now = SystemClock.now();
+        let send = SendEmail::new(
+            With::mishap(&outbox, Mishap::NoAnswer),
+            Arc::new(InMemoryMailbox::default()),
+            Arc::new(FixedClock(now)),
+        );
+
+        let mut waits = Vec::new();
+        for waited in [-5, 0, 20, 100, 299, 86_400] {
+            let queued = now - TimeDelta::seconds(waited);
+            let job = Job::new(Uuid::now_v7(), new.kind(), new.payload(), 1, queued);
+            let err = send.handle(&job).await.unwrap_err();
+            waits.push(err.retry_after().expect("later").as_secs());
+        }
+
+        assert_eq!(waits, [15, 15, 20, 100, 299, 300]);
+    }
+
+    #[tokio::test]
+    async fn the_job_of_an_email_that_cannot_be_read_dies() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let send = SendEmail::new(
+            With::mishap(&outbox, Mishap::Unreadable),
+            Arc::new(InMemoryMailbox::default()),
+            Arc::new(SystemClock),
+        );
+
+        let err = send.handle(&job(id, 1)).await.unwrap_err();
+
+        assert_eq!(err.code(), "notifications.given_up");
+        assert_eq!(err.retry_after(), None, "it is not put off");
+    }
+
+    #[tokio::test]
+    async fn an_email_whose_try_cannot_be_counted_is_not_sent() {
+        let outbox = InMemoryNotificationRepository::default();
+        let id = queue(&outbox, ADA).await;
+        let mailbox = Arc::new(InMemoryMailbox::default());
+        let send = SendEmail::new(
+            With::mishap(&outbox, Mishap::Down),
+            mailbox.clone(),
+            Arc::new(SystemClock),
+        );
+
+        let err = send.handle(&job(id, 1)).await.unwrap_err();
+
+        assert_eq!(err.code(), "notifications.outbox_failed");
+        assert!(mailbox.take().is_empty());
+        let stored = &outbox.all()[0];
+        assert_eq!(stored.attempts(), 0);
+        assert!(!stored.is_due(SystemClock.now()), "it keeps its claim");
+    }
+}

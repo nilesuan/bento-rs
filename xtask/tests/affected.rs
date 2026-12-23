@@ -62,7 +62,7 @@ fn a_change_to_a_module_checks_no_other_module() {
 }
 
 #[test]
-fn a_change_to_the_docs_checks_nothing() {
+fn a_change_to_the_docs_checks_their_links_alone() {
     let packages = load(&xtask::workspace_root()).expect("could not inspect the workspace");
     let selection = affected(
         &packages,
@@ -71,6 +71,10 @@ fn a_change_to_the_docs_checks_nothing() {
             PathBuf::from("docs/architecture.md"),
         ],
     );
-    assert!(selection.packages.is_empty());
-    assert!(!selection.image);
+    assert_eq!(
+        selection.packages.iter().collect::<Vec<_>>(),
+        ["xtask"],
+        "only xtask's architecture test reads them"
+    );
+    assert!(!selection.image && !selection.msrv && !selection.fuzz);
 }

@@ -7,10 +7,12 @@
 | [architecture.md](architecture.md) | understand the design: modules, layers, the dependency rule, security, feature flags, notifications, background jobs, data, errors, HTTP surface, configuration |
 | [conventions.md](conventions.md) | write code that fits: naming, modelling, authorization, feature flags, errors, lists, jobs, logging, dependencies, git |
 | [testing.md](testing.md) | decide what to test where, and run it |
+| [decide-first.md](decide-first.md) | settle what a new module or feature needs before you build it: its release, who may use it, what it keeps, and how you will know that it is used |
 | [guides/add-a-use-case.md](guides/add-a-use-case.md) | add a feature end to end (worked example) |
 | [guides/add-a-module.md](guides/add-a-module.md) | add a business capability with its own data |
 | [guides/prove-a-function.md](guides/prove-a-function.md) | prove that a function does what it promises, for every input (worked example) |
 | [guides/run-work-in-the-background.md](guides/run-work-in-the-background.md) | queue work as a job: retries, dead jobs, the worker |
+| [guides/cache-what-a-module-reads.md](guides/cache-what-a-module-reads.md) | cache what a module reads: which caching strategies fit, what never goes in a cache, for how long |
 | [guides/change-the-database-schema.md](guides/change-the-database-schema.md) | change tables without breaking or blocking the running release, and release the change |
 | [guides/new-project.md](guides/new-project.md) | start a new project from this template |
 | [guides/use-an-identity-provider.md](guides/use-an-identity-provider.md) | let Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak keep the accounts |

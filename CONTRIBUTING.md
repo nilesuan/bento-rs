@@ -6,6 +6,7 @@ This repository is AI-first: most changes are expected to be written by coding a
 
 - Read [AGENTS.md](AGENTS.md): commands, rules and the definition of done, and the folders that have instructions of their own, such as [modules/AGENTS.md](modules/AGENTS.md), with the recipes for work in a module. Agents read them too.
 - For anything bigger than a small fix, open an issue with the **Task** template first. It asks for a goal, acceptance criteria and what is out of scope. A good issue is the best prompt you can give an agent.
+- For a new module or feature, answer [what to decide first](docs/decide-first.md) in that issue, in its **Decisions** field: who may use it, what it records, whose data it keeps and for how long, and what will show that it is used.
 
 ## Workflow
 

@@ -149,11 +149,9 @@ impl FakeJobs {
             .map(|(job, _)| job.clone())
             .collect()
     }
-}
 
-#[async_trait]
-impl Jobs for FakeJobs {
-    async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError> {
+    /// Keeps `job`, unless this is down or holds one with its key.
+    fn keep(&self, job: NewJob) -> Result<Uuid, AppError> {
         if self.down {
             return Err(AppError::internal("the queue does not answer"));
         }
@@ -169,6 +167,20 @@ impl Jobs for FakeJobs {
         let id = Uuid::now_v7();
         enqueued.push((job, id));
         Ok(id)
+    }
+}
+
+#[async_trait]
+impl Jobs for FakeJobs {
+    async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError> {
+        self.keep(job)
+    }
+
+    /// The job is kept, or `failed` called, before this returns.
+    fn enqueue_without_waiting(&self, job: NewJob, failed: Box<dyn FnOnce(AppError) + Send>) {
+        if let Err(err) = self.keep(job) {
+            failed(err);
+        }
     }
 }
 
