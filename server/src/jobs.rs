@@ -41,7 +41,7 @@ pub const JOB_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// one on SQS or RabbitMQ takes no more jobs after 45 seconds, retries
 /// included, and returns those it took, or fails. A minute leaves room for
 /// the rest, such as keeping a job that died, or the unique keys of the
-/// jobs claimed, which stops at the first that waits 5 seconds in vain.
+/// jobs claimed, all with one statement.
 pub const JOB_STALL: Duration = Duration::from_secs(60);
 
 /// The `kernel::Jobs` that `server` gives every module: queues each job

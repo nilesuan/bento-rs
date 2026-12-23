@@ -4,7 +4,7 @@ use jobs_domain::{
     JobCatalog, JobId, JobQueue, JobsError, MAX_PAYLOAD_BYTES, QUEUING_HOLD, QueuedJob, UniqueKey,
     UniqueKeys, key_expiry,
 };
-use kernel::{AppError, Clock, NewJob};
+use kernel::{AppError, Clock, NewJob, Timestamp};
 use uuid::Uuid;
 
 /// Queues a job that a module asks for: the jobs module's side of
@@ -93,7 +93,7 @@ impl EnqueueJob {
             release(&*self.keys, &queued, key).await;
             return Err(err);
         }
-        refresh(&*self.keys, &queued, queued.run_at()).await;
+        refresh(&*self.keys, [&queued], queued.run_at()).await;
         Ok(id.as_uuid())
     }
 }
@@ -113,31 +113,36 @@ pub(crate) async fn release(keys: &dyn UniqueKeys, job: &QueuedJob, key: UniqueK
     }
 }
 
-/// Keeps the key of `job`, if it holds one, until the [`key_expiry`] of
-/// `due`, when the job is next due. Returns whether the store of keys
-/// answered. A failure is logged: the key may then expire while the job
-/// waits or runs, and a dispatch queue another.
-pub(crate) async fn refresh(
+/// Keeps the keys of those of `jobs` that hold one until the [`key_expiry`]
+/// of `due`, when these jobs are next due, with one call to the store of
+/// keys. Returns whether it answered. A failure is logged for each: its key
+/// may then expire while the job waits or runs, and a dispatch queue
+/// another.
+pub(crate) async fn refresh<'a>(
     keys: &dyn UniqueKeys,
-    job: &QueuedJob,
-    due: kernel::Timestamp,
+    jobs: impl IntoIterator<Item = &'a QueuedJob>,
+    due: Timestamp,
 ) -> bool {
-    let Some(key) = job.unique_key() else {
+    let held: Vec<_> = jobs
+        .into_iter()
+        .filter_map(|job| Some((job.kind(), job.unique_key()?, job.id())))
+        .collect();
+    if held.is_empty() {
+        return true;
+    }
+    let Err(err) = keys.refresh(&held, key_expiry(due)).await else {
         return true;
     };
-    let kept = keys
-        .refresh(job.kind(), key, job.id(), key_expiry(due))
-        .await;
-    if let Err(err) = &kept {
+    for (kind, _, id) in held {
         tracing::warn!(
             error = ?err,
-            job.id = %job.id(),
-            job.kind = job.kind(),
+            job.id = %id,
+            job.kind = kind,
             "could not keep a job's unique key; once it expires, a job with the same key \
              can be queued beside it"
         );
     }
-    kept.is_ok()
+    false
 }
 
 #[cfg(test)]

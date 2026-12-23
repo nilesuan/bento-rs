@@ -102,14 +102,14 @@ pub trait UniqueKeys: Send + Sync {
         until: Timestamp,
     ) -> Result<JobId, AppError>;
 
-    /// Has `key` of `kind` expire no earlier than `until`, if `job` holds
-    /// it, as it does after its key expired while no other job took it.
-    /// Changes nothing otherwise.
+    /// Has each of `held`, a kind, its key and a job, expire no earlier than
+    /// `until`, if that job holds the key, as it does after the key expired
+    /// while no other job took it. Changes nothing for the others. One call
+    /// for them all: a worker keeps the keys of every job it claimed before
+    /// it runs any, while their leases run.
     async fn refresh(
         &self,
-        kind: &str,
-        key: UniqueKey,
-        job: JobId,
+        held: &[(&str, UniqueKey, JobId)],
         until: Timestamp,
     ) -> Result<(), AppError>;
 

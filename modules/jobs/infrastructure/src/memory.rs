@@ -189,17 +189,17 @@ impl UniqueKeys for InMemoryUniqueKeys {
 
     async fn refresh(
         &self,
-        kind: &str,
-        key: UniqueKey,
-        job: JobId,
+        held: &[(&str, UniqueKey, JobId)],
         until: Timestamp,
     ) -> Result<(), AppError> {
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(held) = keys
-            .get_mut(&(kind.to_owned(), key))
-            .filter(|held| held.0 == job)
-        {
-            held.1 = held.1.max(until);
+        for (kind, key, job) in held {
+            if let Some((_, expires_at)) = keys
+                .get_mut(&((*kind).to_owned(), *key))
+                .filter(|(holder, _)| holder == job)
+            {
+                *expires_at = (*expires_at).max(until);
+            }
         }
         Ok(())
     }

@@ -292,7 +292,7 @@ mod tests {
 
         let text = serde_json::to_string(&Body::retried(&job, at, "down")).unwrap();
 
-        assert!(!text.contains("ada"), "{text}");
+        assert!(!text.contains("ada@"), "{text}");
         assert!(text.contains(&format!(r#""uniqueKey":"{}""#, hex(key.as_bytes()))));
         let read: Body = serde_json::from_str(&text).unwrap();
         assert_eq!(read.into_job(at, 1).unique_key(), Some(key));

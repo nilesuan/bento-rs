@@ -246,18 +246,25 @@ impl UniqueKeys for PgUniqueKeys {
 
     async fn refresh(
         &self,
-        kind: &str,
-        key: UniqueKey,
-        job: JobId,
+        held: &[(&str, UniqueKey, JobId)],
         until: Timestamp,
     ) -> Result<(), AppError> {
+        let (kinds, hashes, jobs): (Vec<&str>, Vec<&[u8]>, Vec<Uuid>) = held
+            .iter()
+            .map(|(kind, key, job)| (*kind, key.as_bytes().as_slice(), job.as_uuid()))
+            .collect();
+        // Two claims that hold the same jobs, as SQS allows, may lock their
+        // rows in another order: Postgres then fails one, and the other keeps
+        // the keys.
         sqlx::query(
-            "UPDATE jobs.unique_keys SET expires_at = GREATEST(expires_at, $4) \
-             WHERE kind = $1 AND key_hash = $2 AND job_id = $3",
+            "UPDATE jobs.unique_keys AS held SET expires_at = GREATEST(held.expires_at, $4) \
+             FROM UNNEST($1::text[], $2::bytea[], $3::uuid[]) AS kept (kind, key_hash, job_id) \
+             WHERE held.kind = kept.kind AND held.key_hash = kept.key_hash \
+                 AND held.job_id = kept.job_id",
         )
-        .bind(kind)
-        .bind(key.as_bytes().as_slice())
-        .bind(job.as_uuid())
+        .bind(kinds)
+        .bind(hashes)
+        .bind(jobs)
         .bind(PgTimestamp::from(until))
         .execute(self.db.writer())
         .await

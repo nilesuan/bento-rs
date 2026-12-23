@@ -564,7 +564,7 @@ mod tests {
         let job = QueuedJob::new(JobId::generate(), "files:Sweep", "{}", at(0), at(0), None)
             .with_unique_key(Some(key));
         assert_eq!(job.unique_key(), Some(key));
-        assert!(!format!("{job:?}").contains("ada"));
+        assert!(format!("{job:?}").contains("UniqueKey(<redacted>)"));
     }
 
     #[test]

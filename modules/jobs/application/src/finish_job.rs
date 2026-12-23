@@ -93,7 +93,7 @@ impl FinishJob {
             self.queue
                 .retry(&claim.job, at, &clip_error(&error))
                 .await?;
-            refresh(&*self.keys, job, at).await;
+            refresh(&*self.keys, [job], at).await;
             tracing::warn!(error = %error, retry_at = %at, "the job failed; it will be tried again");
             return Ok(Outcome::Retried { at });
         }

@@ -19,7 +19,7 @@ The [decision records](adr/) explain why each of these choices was made.
 | `features` | **Feature flags**: which features are released, and to whom: everyone, a share of users or named users. Every feature is off until an admin turns it on. | Yes. |
 | `notifications` | Sends messages for other modules: email today, over SMTP or through a provider's API (Amazon SES, Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend), with room for SMS and push. An outbox makes delivery reliable. | Yes. |
 | `files` | Files that users upload and download. Records live in Postgres; contents live in a directory or in S3 (`FILES_STORAGE`), behind a port. | Yes, if you store files; delete it otherwise. |
-| `jobs` | **Background jobs**: work that modules queue through `kernel::Jobs`, which a worker runs with a timeout, tries again after longer and longer waits, and keeps for admins to retry or delete when it dies. Jobs wait in Postgres, SQS or RabbitMQ (`JOBS_QUEUE`), behind a port; dead jobs stay in Postgres. | Yes. |
+| `jobs` | **Background jobs**: work that modules queue through `kernel::Jobs`, which a worker runs with a timeout, tries again after longer and longer waits, and keeps for admins to retry or delete when it dies. Jobs wait in Postgres, SQS or RabbitMQ (`JOBS_QUEUE`), behind a port; dead jobs, and the keys that jobs are unique by, stay in Postgres. | Yes. |
 | `audit` | **One list of who changed what, and when**, for admins: every module's records of changes, merged, the newest first ([ADR 0047](adr/0047-one-list-of-every-modules-changes.md)). It holds no data: each module keeps its own records. | Yes. |
 | `users` | Who the users are: email, name. Other modules refer to users by id. Deleting a user erases what every module holds about them ([Erasing a user](#erasing-a-user)). | Usually; extend it. |
 | `orders` | An example business module: private data, ownership, and policies with conditions. | Delete it once you have your own. |
@@ -127,7 +127,7 @@ Where jobs wait is chosen the same way:
 | `rabbitmq` | `RabbitJobQueue` | as messages in the quorum queue `JOBS_RABBITMQ_QUEUE`, on the RabbitMQ 4.4 or later at `JOBS_RABBITMQ_URL` |
 | (tests, `Modules::in_memory`) | `InMemoryJobQueue` | in memory |
 
-Jobs queued in one are not moved to another: after switching, a worker on the old queue runs until it is empty ([guide](guides/run-work-in-the-background.md#switching-queues)). Dead jobs stay in Postgres whatever the queue ([guide](guides/run-work-in-the-background.md#choosing-the-queue)).
+Jobs queued in one are not moved to another: after switching, a worker on the old queue runs until it is empty ([guide](guides/run-work-in-the-background.md#switching-queues)). Dead jobs, and the keys that jobs are unique by, stay in Postgres whatever the queue ([guide](guides/run-work-in-the-background.md#choosing-the-queue)).
 
 Who keeps the accounts is chosen the same way. With `AUTH_PROVIDER=oidc`, identity's `ExternalTokens` port is answered by `OidcTokens`, for whichever provider `AUTH_OIDC_ISSUER` names: moving from Firebase to Cognito, or from Auth0 to Entra ID, changes the configuration and no code. Users who already exist must be linked to their new identities before the switch, or their first call is refused with `users.email_taken` ([guide](guides/use-an-identity-provider.md#bring-existing-users-along)).
 

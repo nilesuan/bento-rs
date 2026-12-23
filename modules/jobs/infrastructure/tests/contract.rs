@@ -585,6 +585,7 @@ mod keys {
         checks: [
             a_key_is_held_by_one_job_of_its_kind,
             an_expired_key_is_free_and_refreshing_it_keeps_it,
+            keys_kept_together_are_each_kept_for_the_job_that_holds_it,
             only_the_job_that_holds_a_key_releases_it,
             takes_made_at_once_give_the_key_to_one_job,
         ];
@@ -598,6 +599,7 @@ mod keys {
     }
 
     const SWEEP: &str = "reports:Sweep";
+    const BUILD: &str = "reports:Build";
 
     /// To the microsecond, as Postgres keeps a time.
     fn now() -> Timestamp {
@@ -630,7 +632,7 @@ mod keys {
             "taking it again changes nothing"
         );
         assert_eq!(
-            keys.take("reports:Build", key, second, now, until)
+            keys.take(BUILD, key, second, now, until)
                 .await
                 .expect("take"),
             second,
@@ -653,13 +655,13 @@ mod keys {
             .await
             .expect("take");
 
-        keys.refresh(SWEEP, key, first, at(60))
+        keys.refresh(&[(SWEEP, key, first)], at(60))
             .await
             .expect("refresh");
-        keys.refresh(SWEEP, key, first, at(30))
+        keys.refresh(&[(SWEEP, key, first)], at(30))
             .await
             .expect("refresh");
-        keys.refresh(SWEEP, key, second, at(600))
+        keys.refresh(&[(SWEEP, key, second)], at(600))
             .await
             .expect("refresh");
 
@@ -677,7 +679,7 @@ mod keys {
             second,
             "free once it expires"
         );
-        keys.refresh(SWEEP, key, first, at(1_000))
+        keys.refresh(&[(SWEEP, key, first)], at(1_000))
             .await
             .expect("refresh");
         assert_eq!(
@@ -687,7 +689,7 @@ mod keys {
             third,
             "the job that lost it keeps nothing"
         );
-        keys.refresh(SWEEP, key, third, at(300))
+        keys.refresh(&[(SWEEP, key, third)], at(300))
             .await
             .expect("refresh");
         assert_eq!(
@@ -699,6 +701,39 @@ mod keys {
         );
     }
 
+    async fn keys_kept_together_are_each_kept_for_the_job_that_holds_it(keys: &dyn UniqueKeys) {
+        let now = now();
+        let at = |seconds| now + TimeDelta::seconds(seconds);
+        let [one, two, three] = ["reports/1", "reports/2", "reports/3"].map(UniqueKey::of);
+        let (first, second, late) = (JobId::generate(), JobId::generate(), JobId::generate());
+        for (kind, key, job) in [
+            (SWEEP, one, first),
+            (BUILD, one, second),
+            (SWEEP, two, second),
+            (SWEEP, three, first),
+        ] {
+            keys.take(kind, key, job, now, at(10)).await.expect("take");
+        }
+
+        let held = [
+            (SWEEP, one, first),
+            (BUILD, one, second),
+            (SWEEP, two, first),
+        ];
+        keys.refresh(&held, at(60)).await.expect("refresh");
+        keys.refresh(&[], at(60)).await.expect("nothing to keep");
+
+        for (kind, key, holder, why) in [
+            (SWEEP, one, first, "kept"),
+            (BUILD, one, second, "kept, with a job and a kind of its own"),
+            (SWEEP, two, late, "free: another job than its holder asked"),
+            (SWEEP, three, late, "free: no job asked"),
+        ] {
+            let taken = keys.take(kind, key, late, at(30), at(90)).await;
+            assert_eq!(taken.expect("take"), holder, "{why}");
+        }
+    }
+
     async fn only_the_job_that_holds_a_key_releases_it(keys: &dyn UniqueKeys) {
         let (now, key) = (now(), UniqueKey::of("reports/1"));
         let until = now + TimeDelta::hours(1);
@@ -708,9 +743,7 @@ mod keys {
             .expect("take");
 
         keys.release(SWEEP, key, second).await.expect("release");
-        keys.release("reports:Build", key, first)
-            .await
-            .expect("release");
+        keys.release(BUILD, key, first).await.expect("release");
         assert_eq!(
             keys.take(SWEEP, key, second, now, until)
                 .await
