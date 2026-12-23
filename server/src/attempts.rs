@@ -13,7 +13,10 @@ use opentelemetry::{
     KeyValue, global,
     metrics::{Counter, Meter},
 };
-use platform::{cache::RedisCache, config::AttemptLimitsConfig};
+use platform::{
+    cache::{RedisCache, Unchecked},
+    config::AttemptLimitsConfig,
+};
 
 /// The longest `AUTH_LIMIT_WINDOW_SECS` may be: a day. A count lasts its
 /// window, so a longer one would lock a real user out for longer than a
@@ -70,6 +73,41 @@ pub fn attempt_limiter(cache_server: Option<RedisCache>) -> Arc<dyn AttemptLimit
             );
             Arc::new(InMemoryAttemptLimiter::default())
         }
+    }
+}
+
+/// Runs the script that counts attempts on the identity module's cache
+/// server, through [`RedisAttemptLimiter::check`], on one key of the kind
+/// that the counts use, `identity:attempts:<hex>`, by which no caller's
+/// attempts are counted, for a second (ADR 0096). A server that refuses
+/// it, as one whose ACL does not allow `EVAL`, or `GET`, `INCR`, `PTTL`
+/// and `PEXPIRE` on `identity:attempts:*`, does, would fail each sign-in,
+/// sign-up, request for a reset or verification link, and request for a
+/// service account's token until it is changed: `serve` and `work` call it
+/// once as they start, after the list of revoked tokens' check, and stop
+/// on the error it returns, which names the variable that set the server's
+/// URL, never the URL, and what the server answered. `work` counts no
+/// attempts, but shares the server, and its user, with `serve`. They call
+/// it only where this server keeps the accounts: behind an identity
+/// provider, nothing counts attempts. A server that does not answer is no
+/// refusal: it warns, and the command starts. Without a cache server, the
+/// counts are in this process's memory, and nothing is run.
+pub async fn check_attempt_script(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
+    let Some(server) = cache_server else {
+        return Ok(());
+    };
+    match RedisAttemptLimiter::new(server.clone()).check().await {
+        Err(Unchecked::NoAnswer { cache, error }) => {
+            tracing::warn!(
+                cache = %cache,
+                error,
+                "the identity module's cache server did not answer as this process started, so \
+                 whether it runs the script that counts attempts was not checked: signing in, \
+                 signing up, and asking for a link or a token fail while it does not answer"
+            );
+            Ok(())
+        }
+        outcome => outcome,
     }
 }
 
