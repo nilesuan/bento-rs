@@ -25,6 +25,7 @@ mod retention;
 mod worker;
 
 pub use app::App;
+pub use attempts::check_attempt_script;
 pub use auth::ClientIp;
 pub use graphql::{AppSchema, Mutation, Query, build_schema};
 pub use health::{Health, Heartbeat, Running};

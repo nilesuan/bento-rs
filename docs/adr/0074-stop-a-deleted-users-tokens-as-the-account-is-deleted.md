@@ -4,6 +4,7 @@
 - Date: 2026-12-16
 - Amends [0026](0026-revoke-access-tokens.md) and [0042](0042-erase-a-user-in-every-module.md)
 - Amended by [0094](0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md): re-enrolling the same provider identity no longer waits for an operator to tell that every pass has run: no account is made under the id until the erasure's latest last pass has succeeded, and for the longest a request or a try of a job may run, and a minute, after, and a last pass that a later one superseded erases nothing, nor does any pass of an erasure that has ended
+- Amended by [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md): a server that refuses the list's script under running instances no longer pauses the cache after each refusal
 
 ## Context
 
