@@ -57,6 +57,7 @@ impl Project {
             .current_dir(&self.0)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("XDG_CONFIG_HOME", self.0.join("none"))
             .env("CARGO_MANIFEST_DIR", self.0.join("xtask"))
             .output()
             .expect("the program runs")

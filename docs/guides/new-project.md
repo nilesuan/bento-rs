@@ -25,7 +25,7 @@ This rewrites every `bento-rs` and `bento` in tracked files, and in their paths:
 
 `orders` exists to show how modules talk and how use cases check the caller. Remove it once you have a module of your own:
 
-1. Delete `modules/orders`, all of it: its migrations go with the module ([ADR 0126](../adr/0126-a-modules-migrations-go-with-the-module.md)). If a module of your own will be called `orders` too, remove this one first, in a push or a pull request of its own: while the folder stays, the check refuses that its migrations go.
+1. Delete `modules/orders`, all of it: its migrations go with the module ([ADR 0126](../adr/0126-a-modules-migrations-go-with-the-module.md)). If a module of your own will be called `orders` too, remove this one first, in a push or a pull request of its own: while the folder stays, the check refuses that its migrations go. Once a release has held this one, its name is taken for good, so call yours something else.
 2. In the root `Cargo.toml`, remove its crates from `members` and `[workspace.dependencies]`.
 3. In `server/Cargo.toml`, remove its dependencies.
 4. In `server/src/modules.rs`, remove its field, its repository in `Adapters`, `postgres` and `in_memory`, its wiring in `wire`, its `MODULE_ACCESS` in `catalog()`, its `FEATURES` in `feature_catalog()` (leave `FeatureCatalog::new([])` until a module of yours has features), and its entry in `migrations()`. Delete `server/src/bridges/orders.rs`, and `pub mod orders;` in `server/src/bridges.rs`. In `openapi.rs`, remove its `.merge(...)`. In `graphql.rs`, remove it from `Query`, `Mutation` and `build_schema`.

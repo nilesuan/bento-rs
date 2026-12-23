@@ -3481,6 +3481,11 @@ mod tests {
             let link = fixture.0.join("modules/link");
             std::os::unix::fs::symlink("nowhere", link).unwrap();
             assert!(!is_gone(&fixture.0, "link"), "a link that leads nowhere");
+
+            // What cannot be looked at may still be there.
+            let unreadable = crate::Fixture::new();
+            unreadable.write("modules", "a file");
+            assert!(!is_gone(&unreadable.0, "orders"));
         }
     }
 
