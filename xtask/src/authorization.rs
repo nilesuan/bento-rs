@@ -191,6 +191,7 @@
 //! them.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
@@ -468,7 +469,25 @@ struct Code {
     /// own ([`taken`]), so that a path through one may lead elsewhere than
     /// to Rust's own.
     own: BTreeSet<&'static str>,
+    /// What [`Self::bare`] and [`Self::type_in`] found, once the crate is
+    /// read.
+    followed: RefCell<Followed>,
 }
+
+/// What [`Code::bare`] and [`Code::type_in`] found for a module, a name and
+/// a depth, each once: a module may lead to another by several `use`s of a
+/// name, of which `cfg`s choose one, and a chain of such modules leads to
+/// its last in as many ways as the product of theirs, `4^12` for four
+/// `use`s in each of 12 modules.
+#[derive(Debug, Default)]
+struct Followed {
+    functions: BTreeMap<Asked, Option<Vec<usize>>>,
+    types: BTreeMap<Asked, Option<Vec<Vec<String>>>>,
+}
+
+/// A module, by its names from the crate's root, a name in it, and how many
+/// `use`s led there.
+type Asked = (Vec<String>, String, usize);
 
 /// A path to a type, as a module writes it.
 #[derive(Debug, Clone)]
@@ -793,6 +812,8 @@ enum Call {
 impl Code {
     /// Adds what `items` hold, from `source`, as `build` compiles them.
     fn read(&mut self, source: &Source<'_>, items: &[syn::Item], build: Build<'_>) {
+        // What a name leads to may change with what is read.
+        *self.followed.get_mut() = Followed::default();
         let pointers = self.pointers(items, build);
         self.modules.insert(source.module.clone());
         self.files
@@ -1359,8 +1380,23 @@ impl Code {
     /// name; and where a `use` may bring in one of another crate, or after
     /// `depth` `use`s too many. A glob is never followed: what it brings in
     /// depends on what the caller may name, and a macro's item may take its
-    /// place.
+    /// place. Each function once, however many ways lead to it.
     fn bare(&self, module: &[String], name: &str, depth: usize) -> Option<Vec<usize>> {
+        let key = (module.to_vec(), name.to_owned(), depth);
+        if let Some(found) = self.followed.borrow().functions.get(&key) {
+            return found.clone();
+        }
+        let found = self.bare_once(module, name, depth);
+        self.followed
+            .borrow_mut()
+            .functions
+            .insert(key, found.clone());
+        found
+    }
+
+    /// What [`Self::bare`] finds, which it tells once for each module, name
+    /// and depth ([`Followed`]).
+    fn bare_once(&self, module: &[String], name: &str, depth: usize) -> Option<Vec<usize>> {
         if depth > USES || !self.single(module) {
             return None;
         }
@@ -1386,6 +1422,8 @@ impl Code {
             found.extend(functions);
             conditions.push(&used.condition);
         }
+        found.sort_unstable();
+        found.dedup();
         one_always(conditions).then_some(found)
     }
 
@@ -1418,8 +1456,27 @@ impl Code {
     /// `None` unless one of those is there in every build without `test`
     /// that compiles the module, read from one place, where the name may be
     /// a type alias, which the check does not follow, or one of another
-    /// crate, or after `depth` steps too many.
+    /// crate, or after `depth` steps too many. Each type once, however many
+    /// ways lead to it: of one alone, the `impl`'s methods are its own
+    /// ([`Self::methods`]).
     fn type_in(&self, module: &[String], name: &str, depth: usize) -> Option<Vec<Vec<String>>> {
+        let key = (module.to_vec(), name.to_owned(), depth);
+        if let Some(found) = self.followed.borrow().types.get(&key) {
+            return found.clone();
+        }
+        let found = self.type_in_once(module, name, depth);
+        self.followed.borrow_mut().types.insert(key, found.clone());
+        found
+    }
+
+    /// What [`Self::type_in`] finds, which it tells once for each module,
+    /// name and depth ([`Followed`]).
+    fn type_in_once(
+        &self,
+        module: &[String],
+        name: &str,
+        depth: usize,
+    ) -> Option<Vec<Vec<String>>> {
         if depth > USES || !self.single(module) {
             return None;
         }
@@ -1447,7 +1504,11 @@ impl Code {
             if !self.modules.contains(home) {
                 return None;
             }
-            found.extend(self.type_in(home, last, depth + 1)?);
+            for named in self.type_in(home, last, depth + 1)? {
+                if !found.contains(&named) {
+                    found.push(named);
+                }
+            }
             conditions.push(&used.condition);
         }
         one_always(conditions).then_some(found)
@@ -6611,6 +6672,138 @@ impl crate::invoices::GetInvoice {
             found
                 .iter()
                 .any(|problem| problem.contains("`GetInvoice::execute` takes")),
+            "{found:#?}"
+        );
+    }
+
+    /// A `lib.rs` that holds `root`, whose modules `m0` to `m{depth - 1}`
+    /// each bring in `name` from the next by four `use`s, of which the
+    /// `cfg`s on the features `a` and `b` give each build one, and whose
+    /// `m0` also holds `first`, and `m{depth}` holds `last`.
+    fn used_along(depth: usize, name: &str, root: &str, first: &str, last: &str) -> String {
+        let each = [
+            "all(feature = \"a\", feature = \"b\")",
+            "all(feature = \"a\", not(feature = \"b\"))",
+            "all(not(feature = \"a\"), feature = \"b\")",
+            "not(any(feature = \"a\", feature = \"b\"))",
+        ];
+        let mut lib = String::from(root);
+        for level in 0..depth {
+            lib.push_str(&format!("pub mod m{level} {{\n"));
+            for condition in each {
+                lib.push_str(&format!(
+                    "    #[cfg({condition})]\n    pub use crate::m{next}::{name};\n",
+                    next = level + 1,
+                ));
+            }
+            if level == 0 {
+                lib.push_str(first);
+            }
+            lib.push_str("}\n");
+        }
+        lib.push_str(&format!("pub mod m{depth} {{\n{last}}}\n"));
+        lib
+    }
+
+    /// The crate's root that [`used_along`] starts from: its `Actor` and
+    /// its `Authorizer`.
+    const ROOT: &str = "\
+pub struct Actor;
+
+pub trait Authorizer {
+    fn authorize(&self, actor: &Actor) -> Result<(), ()>;
+}
+";
+
+    #[test]
+    fn a_chain_of_uses_that_cfgs_choose_between_leads_to_a_function_at_once() {
+        // The review of c729ea1: the check followed each `use` of a name into
+        // the module that it names, once for each way to that module, and
+        // kept each function that it found there once for each way too,
+        // which took it two minutes on this chain of 12 modules, 4^12 ways,
+        // and four times as long with each module more, though rustc
+        // compiles it at once, in each build.
+        let execute = "    pub async fn execute(actor: &crate::Actor, authorizer: &dyn \
+                       crate::Authorizer) -> Result<(), ()> {\n        f(authorizer, actor)\n    \
+                       }\n";
+        let f = |body: &str| {
+            format!(
+                "    pub fn f(authorizer: &dyn crate::Authorizer, actor: &crate::Actor) -> \
+                 Result<(), ()> {{\n        {body}\n    }}\n"
+            )
+        };
+        let started = std::time::Instant::now();
+        let functions = used_along(12, "f", ROOT, execute, &f("authorizer.authorize(actor)"));
+        assert_eq!(
+            crate_of(&[("lib.rs", &functions)]),
+            Vec::<String>::new(),
+            "{functions}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        // What each way finds counts as it does on its own.
+        let skips = f("let _ = (authorizer, actor);\n        Ok(())");
+        let functions = used_along(12, "f", ROOT, execute, &skips);
+        let found = crate_of(&[("lib.rs", &functions)]);
+        let line = line_of(&functions, "pub async fn execute");
+        assert!(
+            found.len() == 1
+                && found[0].starts_with(&format!(
+                    "{SRC}/lib.rs:{line}: `execute` takes the caller's `Actor` but never asks"
+                )),
+            "{found:#?}"
+        );
+    }
+
+    #[test]
+    fn a_chain_of_uses_that_cfgs_choose_between_leads_to_a_type_at_once() {
+        // The review of c729ea1: as for a function, the check found the type
+        // that this `impl` names, through a chain of 12 modules, once for
+        // each of 4^12 ways, for each method of the `impl`, which took it four
+        // minutes, and so did not take it for one type, as it is in each
+        // build, and refused `T::execute`, which asks through `T`'s own
+        // `check`.
+        let methods = |check: &str| {
+            format!(
+                "{ROOT}
+impl crate::m0::T {{
+    pub async fn execute(&self, actor: &Actor) -> Result<(), ()> {{
+        self.check(actor)
+    }}
+
+    fn check(&self, actor: &Actor) -> Result<(), ()> {{
+        {check}
+    }}
+}}
+"
+            )
+        };
+        let structure = "    pub struct T {\n        pub authorizer: Box<dyn \
+                         crate::Authorizer>,\n    }\n";
+        let started = std::time::Instant::now();
+        let asks = methods("self.authorizer.authorize(actor)");
+        let types = used_along(12, "T", &asks, "", structure);
+        assert_eq!(
+            crate_of(&[("lib.rs", &types)]),
+            Vec::<String>::new(),
+            "{types}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        let types = used_along(12, "T", &methods("Ok(())"), "", structure);
+        let found = crate_of(&[("lib.rs", &types)]);
+        let line = line_of(&types, "pub async fn execute");
+        assert!(
+            found.len() == 1
+                && found[0].starts_with(&format!(
+                    "{SRC}/lib.rs:{line}: `T::execute` takes the caller's `Actor` but never asks"
+                )),
             "{found:#?}"
         );
     }
