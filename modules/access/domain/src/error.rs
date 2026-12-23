@@ -44,8 +44,20 @@ pub enum AccessError {
     PolicyInUse,
     /// Another request created a role, a policy or a group of this name
     /// between this one's lookup and its write: its id is not this one's.
+    /// Or another server, as it started, wrote a built-in between the two.
     #[error("another request created one of this name at the same moment; try again")]
     ChangedConcurrently,
+}
+
+const CHANGED_CONCURRENTLY: &str = "access.changed_concurrently";
+
+impl AccessError {
+    /// Whether `error`, from a write of a role or a policy, says that
+    /// another writer came first: what the write was decided on may no
+    /// longer hold.
+    pub fn is_changed_concurrently(error: &AppError) -> bool {
+        error.code() == CHANGED_CONCURRENTLY
+    }
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -81,9 +93,7 @@ impl From<AccessError> for AppError {
             AccessError::BuiltInPolicy => AppError::conflict("access.built_in_policy", message),
             AccessError::ImplicitRole => AppError::validation("access.implicit_role", message),
             AccessError::PolicyInUse => AppError::conflict("access.policy_in_use", message),
-            AccessError::ChangedConcurrently => {
-                AppError::conflict("access.changed_concurrently", message)
-            }
+            AccessError::ChangedConcurrently => AppError::conflict(CHANGED_CONCURRENTLY, message),
         }
     }
 }

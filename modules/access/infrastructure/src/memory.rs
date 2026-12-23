@@ -77,6 +77,17 @@ fn same_id<Id: PartialEq>(stored: Option<Id>, saved: Id) -> Result<(), AppError>
     }
 }
 
+/// A role or a policy is installed only while its name and its id are both
+/// free, as in Postgres: another server that creates the same built-in takes
+/// both.
+fn free(taken: bool) -> Result<(), AppError> {
+    if taken {
+        Err(AccessError::ChangedConcurrently.into())
+    } else {
+        Ok(())
+    }
+}
+
 /// What a later revision of the built-ins wrote, an earlier one may not
 /// overwrite, as in Postgres. None counts as earlier than any.
 fn not_older(stored: Option<Option<u32>>, saved: Option<u32>) -> Result<(), AppError> {
@@ -214,9 +225,12 @@ impl PolicyRepository for InMemoryAccessStore {
         change: &Change,
     ) -> Result<(), AppError> {
         let mut state = self.write();
-        if state.policies.contains_key(policy.name()) {
-            return Err(AppError::internal("policy already exists"));
-        }
+        free(
+            state
+                .policies
+                .values()
+                .any(|stored| stored.name() == policy.name() || stored.id() == policy.id()),
+        )?;
         if roles.iter().any(|role| !state.roles.contains_key(role)) {
             return Err(AccessError::UnknownRole.into());
         }
@@ -342,11 +356,11 @@ impl RoleRepository for InMemoryAccessStore {
         change: &Change,
     ) -> Result<(), AppError> {
         let mut state = self.write();
-        let stored = state.roles.get(role.name());
-        same_id(stored.map(|stored| stored.id), role.id())?;
-        not_older(
-            stored.map(|stored| stored.built_in_revision),
-            role.built_in_revision(),
+        free(
+            state
+                .roles
+                .iter()
+                .any(|(name, stored)| name == role.name() || stored.id == role.id()),
         )?;
         if policies
             .iter()

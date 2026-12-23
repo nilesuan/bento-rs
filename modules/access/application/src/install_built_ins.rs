@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use access_domain::{
-    Catalog, Policy, PolicyDocument, PolicyName, PolicyRepository, Role, RoleName, RoleRepository,
-    Synced,
+    AccessError, Catalog, Policy, PolicyDocument, PolicyName, PolicyRepository, Role, RoleName,
+    RoleRepository, Synced,
     authorization::{self, BUILT_IN_ROLES, DELETE_POLICY, PUT_POLICY, PUT_ROLE, RETIRED_ROLES},
 };
 use kernel::{Action, Actor, AppError, BuiltInPolicy, Change, Clock, Timestamp};
@@ -33,6 +33,11 @@ use kernel::{Action, Actor, AppError, BuiltInPolicy, Change, Clock, Timestamp};
 ///   wrote, is stamped with this revision.
 /// - A role or a policy that an admin made under a built-in name stops the
 ///   install: taking it over could silently widen what its holders may do.
+///
+/// Servers that start at the same moment run it at once, and none stops
+/// because another came first (ADR 0122). A write of what another server
+/// wrote since this one read it is refused, and this one then reads that role
+/// or policy again and decides again.
 ///
 /// Each change is recorded as the system's (ADR 0041): `access:PutRole` for
 /// a role created, brought in step, or stamped with this revision,
@@ -127,78 +132,27 @@ impl InstallBuiltIns {
         report: &mut InstalledBuiltIns,
         shipped: &[Parsed],
     ) -> Result<(), AppError> {
-        let stored = self.roles.list().await?;
-        let stored_policies = self.policies.list().await?;
-        let now = self.clock.now();
-        let revision = self.catalog.revision();
         for built_in in BUILT_IN_ROLES {
             let name = RoleName::parse(built_in.name)
                 .map_err(|err| broken(format!("the built-in role {:?}: {err}", built_in.name)))?;
             let urn = authorization::role(name.as_str());
-            match stored.iter().find(|role| role.name() == &name) {
-                None => {
-                    // The built-in policies that exist already and attach
-                    // to it, in the same transaction: a role new in this
-                    // release is never left without them.
-                    let attach: Vec<PolicyName> = shipped
-                        .iter()
-                        .filter(|policy| policy.attach_to.contains(&name))
-                        .filter(|policy| {
-                            stored_policies
-                                .iter()
-                                .any(|stored| stored.is_built_in() && stored.name() == &policy.name)
-                        })
-                        .map(|policy| policy.name.clone())
-                        .collect();
-                    let change = recorded(PUT_ROLE, &urn, now);
-                    self.roles
-                        .install(
-                            &Role::built_in(name.clone(), built_in.description, revision),
-                            &attach,
-                            &change,
-                        )
-                        .await?;
-                    change.trace();
-                    report.created.push(urn);
-                }
-                // A later revision retired it, and kept it as an ordinary
-                // role, which this older one leaves as it is.
-                Some(role)
-                    if !role.is_built_in()
-                        && role
-                            .built_in_revision()
-                            .is_some_and(|written| written > revision) =>
-                {
-                    report.newer.push(urn);
-                }
-                Some(role) if !role.is_built_in() => return Err(taken("role", name.as_str())),
-                Some(role) => {
-                    let mut role = role.clone();
-                    let synced = role.sync_built_in(Some(built_in.description), revision);
-                    if synced.needs_saving() {
-                        let change = recorded(PUT_ROLE, &urn, now);
-                        self.roles.save(&role, &change).await?;
-                        change.trace();
-                    }
-                    report.record(synced, urn, Changes::Updated);
-                }
+            let install = || self.install_role(&name, built_in.description, shipped);
+            match settle(&urn, install).await? {
+                Installed::Created => report.created.push(urn),
+                Installed::Synced(synced) => report.record(synced, urn, Changes::Updated),
             }
         }
-        let others = stored.into_iter().filter(|role| {
-            role.is_built_in()
-                && !BUILT_IN_ROLES
-                    .iter()
-                    .any(|built_in| built_in.name == role.name().as_str())
-        });
-        for mut role in others {
-            let urn = authorization::role(role.name().as_str());
-            if RETIRED_ROLES.contains(&role.name().as_str()) {
-                let synced = role.sync_built_in(None, revision);
-                if synced.needs_saving() {
-                    let change = recorded(PUT_ROLE, &urn, now);
-                    self.roles.save(&role, &change).await?;
-                    change.trace();
-                }
+        for role in self.roles.list().await? {
+            let name = role.name();
+            let shipped = BUILT_IN_ROLES
+                .iter()
+                .any(|built_in| built_in.name == name.as_str());
+            if shipped || !role.is_built_in() {
+                continue;
+            }
+            let urn = authorization::role(name.as_str());
+            if RETIRED_ROLES.contains(&name.as_str()) {
+                let synced = settle(&urn, || self.retire_role(name)).await?;
                 report.record(synced, urn, Changes::Removed);
             } else {
                 report.unknown.push(urn);
@@ -207,48 +161,92 @@ impl InstallBuiltIns {
         Ok(())
     }
 
+    /// Reads a role that ships, then creates it, brings it in step, or
+    /// leaves it.
+    async fn install_role(
+        &self,
+        name: &RoleName,
+        description: &str,
+        shipped: &[Parsed],
+    ) -> Result<Installed, AppError> {
+        let revision = self.catalog.revision();
+        let change = recorded(
+            PUT_ROLE,
+            &authorization::role(name.as_str()),
+            self.clock.now(),
+        );
+        match self.roles.find(name).await? {
+            None => {
+                // The built-in policies that exist already and attach to
+                // it, in the same transaction: a role new in this release
+                // is never left without them.
+                let stored = self.policies.list().await?;
+                let attach: Vec<PolicyName> = shipped
+                    .iter()
+                    .filter(|policy| policy.attach_to.contains(name))
+                    .filter(|policy| {
+                        stored
+                            .iter()
+                            .any(|stored| stored.is_built_in() && stored.name() == &policy.name)
+                    })
+                    .map(|policy| policy.name.clone())
+                    .collect();
+                let role = Role::built_in(name.clone(), description, revision);
+                self.roles.install(&role, &attach, &change).await?;
+                change.trace();
+                Ok(Installed::Created)
+            }
+            // A later revision retired it, and kept it as an ordinary role,
+            // which this older one leaves as it is.
+            Some(role)
+                if !role.is_built_in()
+                    && role
+                        .built_in_revision()
+                        .is_some_and(|written| written > revision) =>
+            {
+                Ok(Installed::Synced(Synced::Newer))
+            }
+            Some(role) if !role.is_built_in() => Err(taken("role", name.as_str())),
+            Some(mut role) => {
+                let synced = role.sync_built_in(Some(description), revision);
+                if synced.needs_saving() {
+                    self.roles.save(&role, &change).await?;
+                    change.trace();
+                }
+                Ok(Installed::Synced(synced))
+            }
+        }
+    }
+
+    /// Reads a role that the code retires, then makes it an ordinary role,
+    /// unless another server already has.
+    async fn retire_role(&self, name: &RoleName) -> Result<Synced, AppError> {
+        let Some(mut role) = self.roles.find(name).await?.filter(Role::is_built_in) else {
+            return Ok(Synced::Unchanged);
+        };
+        let synced = role.sync_built_in(None, self.catalog.revision());
+        if synced.needs_saving() {
+            let change = recorded(
+                PUT_ROLE,
+                &authorization::role(name.as_str()),
+                self.clock.now(),
+            );
+            self.roles.save(&role, &change).await?;
+            change.trace();
+        }
+        Ok(synced)
+    }
+
     async fn install_policies(
         &self,
         report: &mut InstalledBuiltIns,
         shipped: &[Parsed],
     ) -> Result<(), AppError> {
-        let now = self.clock.now();
-        let revision = self.catalog.revision();
-        for Parsed {
-            name,
-            description,
-            document,
-            attach_to,
-        } in shipped
-        {
-            let urn = authorization::policy(name.as_str());
-            match self.policies.find(name).await? {
-                None => {
-                    let policy = Policy::built_in(
-                        name.clone(),
-                        description,
-                        document.clone(),
-                        revision,
-                        now,
-                    )
-                    .map_err(|err| broken(format!("the built-in policy {name}: {err}")))?;
-                    let change = recorded(PUT_POLICY, &urn, now);
-                    self.policies.install(&policy, attach_to, &change).await?;
-                    change.trace();
-                    report.created.push(urn);
-                }
-                Some(policy) if !policy.is_built_in() => {
-                    return Err(taken("policy", name.as_str()));
-                }
-                Some(mut policy) => {
-                    let synced = policy.sync_built_in(description, document.clone(), revision, now);
-                    if synced.needs_saving() {
-                        let change = recorded(PUT_POLICY, &urn, now);
-                        self.policies.save(&policy, &change).await?;
-                        change.trace();
-                    }
-                    report.record(synced, urn, Changes::Updated);
-                }
+        for policy in shipped {
+            let urn = authorization::policy(policy.name.as_str());
+            match settle(&urn, || self.install_policy(policy)).await? {
+                Installed::Created => report.created.push(urn),
+                Installed::Synced(synced) => report.record(synced, urn, Changes::Updated),
             }
         }
         for policy in self.policies.list().await? {
@@ -264,7 +262,7 @@ impl InstallBuiltIns {
                 // Installed above.
             } else if policy
                 .built_in_revision()
-                .is_some_and(|written| written > revision)
+                .is_some_and(|written| written > self.catalog.revision())
             {
                 // A later revision wrote it: never this one's to remove.
                 if self.catalog.retired_policies().contains(&name.as_str()) {
@@ -273,7 +271,7 @@ impl InstallBuiltIns {
                     report.unknown.push(urn);
                 }
             } else if self.catalog.retired_policies().contains(&name.as_str()) {
-                let change = recorded(DELETE_POLICY, &urn, now);
+                let change = recorded(DELETE_POLICY, &urn, self.clock.now());
                 if self.policies.retire(name, &change).await? {
                     change.trace();
                 }
@@ -283,6 +281,46 @@ impl InstallBuiltIns {
             }
         }
         Ok(())
+    }
+
+    /// Reads a policy that ships, then creates it, brings it in step, or
+    /// leaves it.
+    async fn install_policy(&self, shipped: &Parsed) -> Result<Installed, AppError> {
+        let name = &shipped.name;
+        let now = self.clock.now();
+        let revision = self.catalog.revision();
+        let change = recorded(PUT_POLICY, &authorization::policy(name.as_str()), now);
+        match self.policies.find(name).await? {
+            None => {
+                let policy = Policy::built_in(
+                    name.clone(),
+                    shipped.description,
+                    shipped.document.clone(),
+                    revision,
+                    now,
+                )
+                .map_err(|err| broken(format!("the built-in policy {name}: {err}")))?;
+                self.policies
+                    .install(&policy, &shipped.attach_to, &change)
+                    .await?;
+                change.trace();
+                Ok(Installed::Created)
+            }
+            Some(policy) if !policy.is_built_in() => Err(taken("policy", name.as_str())),
+            Some(mut policy) => {
+                let synced = policy.sync_built_in(
+                    shipped.description,
+                    shipped.document.clone(),
+                    revision,
+                    now,
+                );
+                if synced.needs_saving() {
+                    self.policies.save(&policy, &change).await?;
+                    change.trace();
+                }
+                Ok(Installed::Synced(synced))
+            }
+        }
     }
 
     /// A built-in policy that does not parse, names something that does not
@@ -315,6 +353,37 @@ struct Parsed {
     attach_to: Vec<RoleName>,
 }
 
+/// What a start did with a role or a policy that ships.
+enum Installed {
+    Created,
+    Synced(Synced),
+}
+
+/// How many times a start decides on one role or policy, each time from a
+/// new read, before it gives up. Another server that writes it in between
+/// takes one: servers of one release need two at most, and each more release
+/// that starts at the same moment may take one more.
+const TRIES: u32 = 5;
+
+/// Runs `attempt`, which reads the role or policy `urn` and writes what it
+/// decides, again for as long as another server writes it between the two.
+async fn settle<T, F>(urn: &str, attempt: impl Fn() -> F) -> Result<T, AppError>
+where
+    F: Future<Output = Result<T, AppError>>,
+{
+    for _ in 0..TRIES {
+        match attempt().await {
+            Err(err) if AccessError::is_changed_concurrently(&err) => {}
+            settled => return settled,
+        }
+    }
+    Err(broken(format!(
+        "{urn} was taken each of the {TRIES} times that the server tried to write it: other \
+         servers write it, or a row with another name holds its id, which comes from its name. \
+         Start the server again, and if it stops here again, give that row its name back"
+    )))
+}
+
 /// A role that a built-in policy attaches to. It must be built in too, so
 /// that what the code grants does not depend on what admins created.
 fn built_in_role(policy: &PolicyName, role: &str) -> Result<RoleName, AppError> {
@@ -344,9 +413,23 @@ fn taken(kind: &str, name: &str) -> AppError {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        pin::Pin,
+        sync::{
+            Mutex, PoisonError,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
     use access_domain::ChangeLog;
-    use kernel::{Action, Author, ChangeFilter, ModuleAccess, PageRequest, SystemClock};
+    use access_infrastructure::InMemoryAccessStore;
+    use async_trait::async_trait;
+    use kernel::{
+        Action, Author, ChangeFilter, FixedClock, ModuleAccess, PageRequest, SystemClock,
+    };
     use serde_json::json;
+    use tokio::sync::oneshot;
+    use uuid::Uuid;
 
     use super::*;
     use crate::testing::{Harness, by_system, catalog_with};
@@ -575,9 +658,9 @@ mod tests {
     }
 
     /// Every change recorded, the newest first.
-    async fn records(harness: &Harness) -> Vec<Change> {
+    async fn records(store: &InMemoryAccessStore) -> Vec<Change> {
         ChangeLog::list(
-            &harness.store,
+            store,
             &ChangeFilter::default(),
             PageRequest::first(100).unwrap(),
         )
@@ -597,12 +680,12 @@ mod tests {
         older().execute().await.unwrap();
         let upgrade = newer().execute().await.unwrap();
         assert_eq!(upgrade.updated, ["urn:bento::access:policy/ReportsRead"]);
-        let recorded = records(&harness).await;
+        let recorded = records(&harness.store).await;
 
         let rollback = older().execute().await.unwrap();
 
         assert!(rollback.is_empty(), "{rollback:?}");
-        assert_eq!(records(&harness).await, recorded, "it wrote nothing");
+        assert_eq!(records(&harness.store).await, recorded, "it wrote nothing");
         assert!(
             rollback
                 .newer
@@ -649,7 +732,7 @@ mod tests {
         assert!(harness.policies_of("support").await.is_empty());
 
         assert_eq!(older().execute().await.unwrap().created, [policy]);
-        let recreated = &records(&harness).await[0];
+        let recreated = &records(&harness.store).await[0];
         assert_eq!(
             (
                 recreated.by,
@@ -674,7 +757,7 @@ mod tests {
             .execute()
             .await
             .unwrap();
-        let before = records(&harness).await.len();
+        let before = records(&harness.store).await.len();
 
         let unchanged = install(&harness, catalog_with(REPORTS_V1).at_revision(2))
             .execute()
@@ -683,7 +766,7 @@ mod tests {
 
         assert!(unchanged.is_empty(), "{unchanged:?}");
         // A stamp is a write, recorded as the install's others are.
-        let recorded = records(&harness).await;
+        let recorded = records(&harness.store).await;
         let stamps = &recorded[..recorded.len() - before];
         assert!(
             stamps
@@ -870,5 +953,567 @@ mod tests {
 
             assert!(format!("{err:?}").contains(mistake), "{mistake}: {err:?}");
         }
+    }
+
+    /// The store of a server that starts, where something happens at one
+    /// moment of the start: right after its read number `moment`, from 0, and
+    /// so before it writes what it decides on that read.
+    struct Interrupted {
+        store: InMemoryAccessStore,
+        moment: usize,
+        reads: AtomicUsize,
+        meanwhile: Mutex<Option<Meanwhile>>,
+    }
+
+    type Meanwhile = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    impl Interrupted {
+        async fn after<T>(&self, read: impl Future<Output = T>) -> T {
+            let found = read.await;
+            if self.reads.fetch_add(1, Ordering::SeqCst) == self.moment {
+                let meanwhile = self
+                    .meanwhile
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take();
+                if let Some(meanwhile) = meanwhile {
+                    meanwhile.await;
+                }
+            }
+            found
+        }
+    }
+
+    #[async_trait]
+    impl PolicyRepository for Interrupted {
+        async fn list(&self) -> Result<Vec<Policy>, AppError> {
+            self.after(PolicyRepository::list(&self.store)).await
+        }
+
+        async fn find(&self, name: &PolicyName) -> Result<Option<Policy>, AppError> {
+            self.after(PolicyRepository::find(&self.store, name)).await
+        }
+
+        async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
+            PolicyRepository::save(&self.store, policy, change).await
+        }
+
+        async fn install(
+            &self,
+            policy: &Policy,
+            roles: &[RoleName],
+            change: &Change,
+        ) -> Result<(), AppError> {
+            PolicyRepository::install(&self.store, policy, roles, change).await
+        }
+
+        async fn delete(&self, _: &PolicyName, _: &Change) -> Result<bool, AppError> {
+            unreachable!("a start retires policies")
+        }
+
+        async fn retire(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError> {
+            self.store.retire(name, change).await
+        }
+
+        async fn policies_of(&self, _: Uuid) -> Result<Vec<Policy>, AppError> {
+            unreachable!("a start knows no principal")
+        }
+
+        async fn attach_to(&self, _: Uuid, _: &PolicyName, _: &Change) -> Result<bool, AppError> {
+            unreachable!("a start knows no principal")
+        }
+
+        async fn detach_from(&self, _: Uuid, _: &PolicyName, _: &Change) -> Result<bool, AppError> {
+            unreachable!("a start knows no principal")
+        }
+    }
+
+    #[async_trait]
+    impl RoleRepository for Interrupted {
+        async fn list(&self) -> Result<Vec<Role>, AppError> {
+            self.after(RoleRepository::list(&self.store)).await
+        }
+
+        async fn find(&self, name: &RoleName) -> Result<Option<Role>, AppError> {
+            self.after(RoleRepository::find(&self.store, name)).await
+        }
+
+        async fn save(&self, role: &Role, change: &Change) -> Result<(), AppError> {
+            RoleRepository::save(&self.store, role, change).await
+        }
+
+        async fn install(
+            &self,
+            role: &Role,
+            policies: &[PolicyName],
+            change: &Change,
+        ) -> Result<(), AppError> {
+            RoleRepository::install(&self.store, role, policies, change).await
+        }
+
+        async fn delete(&self, _: &RoleName, _: &Change) -> Result<bool, AppError> {
+            unreachable!("a start deletes no role")
+        }
+
+        async fn attach(&self, _: &RoleName, _: &PolicyName, _: &Change) -> Result<bool, AppError> {
+            unreachable!("a start attaches a policy only as it creates it or the role")
+        }
+
+        async fn detach(&self, _: &RoleName, _: &PolicyName, _: &Change) -> Result<bool, AppError> {
+            unreachable!("a start detaches nothing")
+        }
+
+        async fn roles_of(&self, _: Uuid) -> Result<Vec<Role>, AppError> {
+            unreachable!("a start knows no principal")
+        }
+
+        async fn assign(&self, _: Uuid, _: &RoleName, _: &Change) -> Result<bool, AppError> {
+            unreachable!("a start knows no principal")
+        }
+
+        async fn revoke(&self, _: Uuid, _: &RoleName, _: &Change) -> Result<bool, AppError> {
+            unreachable!("a start knows no principal")
+        }
+    }
+
+    /// The start of a server whose built-ins are `catalog`, on `store`. Every
+    /// start has the same time, so that what two of them store compares.
+    fn start<S>(store: Arc<S>, catalog: Catalog) -> InstallBuiltIns
+    where
+        S: PolicyRepository + RoleRepository + 'static,
+    {
+        let now = Timestamp::parse_from_rfc3339("2026-12-23T07:00:00Z").unwrap();
+        InstallBuiltIns::new(
+            Arc::new(catalog),
+            store.clone(),
+            store,
+            Arc::new(FixedClock(now)),
+        )
+    }
+
+    /// A store that a server whose built-ins are `catalog` has served.
+    async fn served_by(catalog: Catalog) -> InMemoryAccessStore {
+        let store = InMemoryAccessStore::default();
+        start(Arc::new(store.clone()), catalog)
+            .execute()
+            .await
+            .unwrap();
+        store
+    }
+
+    /// As [`start`], with `meanwhile` right after its read number `moment`.
+    fn interrupted_start(
+        store: &InMemoryAccessStore,
+        catalog: Catalog,
+        moment: usize,
+        meanwhile: impl Future<Output = ()> + Send + 'static,
+    ) -> InstallBuiltIns {
+        let store = Interrupted {
+            store: store.clone(),
+            moment,
+            reads: AtomicUsize::new(0),
+            meanwhile: Mutex::new(Some(Box::pin(meanwhile))),
+        };
+        start(Arc::new(store), catalog)
+    }
+
+    /// Starts a server of each release on `store`: the second starts, and
+    /// gets to its end, right after the first one's read number `moment`.
+    /// What each did, or none when the first reads fewer times.
+    async fn start_at_once(
+        store: &InMemoryAccessStore,
+        [first, second]: [Catalog; 2],
+        moment: usize,
+    ) -> Option<[InstalledBuiltIns; 2]> {
+        let second = start(Arc::new(store.clone()), second);
+        let (tell, told) = oneshot::channel();
+        let first = interrupted_start(store, first, moment, async move {
+            let did = second.execute().await.expect("the second server starts");
+            tell.send(did).expect("the test listens");
+        });
+        let did = first.execute().await.expect("the first server starts");
+        drop(first);
+        Some([did, told.await.ok()?])
+    }
+
+    /// Every role, with its policies, and every policy.
+    async fn stored(store: &InMemoryAccessStore) -> (Vec<Role>, Vec<Policy>) {
+        (
+            RoleRepository::list(store).await.unwrap(),
+            PolicyRepository::list(store).await.unwrap(),
+        )
+    }
+
+    /// The policies attached to a role, by name.
+    async fn attached_to(store: &InMemoryAccessStore, role: &str) -> Vec<String> {
+        let role = RoleRepository::find(store, &RoleName::parse(role).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        role.policies().iter().map(ToString::to_string).collect()
+    }
+
+    /// Starts two servers of a release at once on what `prepared` makes, once
+    /// for each moment of the first one's start: whichever writes a built-in
+    /// first creates it, the other finds it and goes on, and what they leave
+    /// is what one server alone does, each creation recorded once.
+    async fn check_that_two_leave_what_one_does(
+        prepared: impl AsyncFn() -> InMemoryAccessStore,
+        release: fn() -> Catalog,
+    ) {
+        let before = records(&prepared().await).await.len();
+        let recorded = async |store: &InMemoryAccessStore, of: &[String]| {
+            let all = records(store).await;
+            let since = all.len() - before;
+            let mut recorded: Vec<_> = all
+                .into_iter()
+                .take(since)
+                .filter(|change| of.contains(&change.resource))
+                .map(|change| (change.action.to_string(), change.resource))
+                .collect();
+            recorded.sort();
+            recorded
+        };
+        let alone = prepared().await;
+        let created = start(Arc::new(alone.clone()), release())
+            .execute()
+            .await
+            .unwrap()
+            .created;
+        assert_eq!(recorded(&alone, &created).await.len(), created.len());
+
+        let mut moments = 0;
+        loop {
+            let store = prepared().await;
+            let releases = [release(), release()];
+            let Some([first, second]) = start_at_once(&store, releases, moments).await else {
+                break;
+            };
+            assert_eq!(stored(&store).await, stored(&alone).await, "{moments}");
+            assert_eq!(
+                recorded(&store, &created).await,
+                recorded(&alone, &created).await,
+                "{moments}"
+            );
+            assert_eq!(
+                first.created.len() + second.created.len(),
+                created.len(),
+                "{moments}: {first:?} {second:?}"
+            );
+            moments += 1;
+        }
+        assert!(
+            moments > created.len(),
+            "a read, at least, before each creation"
+        );
+    }
+
+    /// The replicas of a first deployment.
+    #[tokio::test]
+    async fn servers_that_start_at_once_create_each_built_in_once() {
+        check_that_two_leave_what_one_does(async || InMemoryAccessStore::default(), newer).await;
+    }
+
+    /// An upgrade to a release that adds a role and a policy, and changes
+    /// another policy, which ships with that role too.
+    #[tokio::test]
+    async fn servers_that_upgrade_at_once_create_each_new_built_in_once() {
+        let served_by_an_earlier_release = async || {
+            let store = served_by(catalog_with(REPORTS_V1).at_revision(1)).await;
+            // As if `support` were new in the later release.
+            let support = RoleName::parse("support").unwrap();
+            RoleRepository::delete(&store, &support, &by_system())
+                .await
+                .unwrap();
+            store
+        };
+
+        check_that_two_leave_what_one_does(&served_by_an_earlier_release, newer).await;
+
+        let upgraded = served_by_an_earlier_release().await;
+        start_at_once(&upgraded, [newer(), newer()], 0)
+            .await
+            .expect("it reads a role");
+        assert_eq!(
+            attached_to(&upgraded, "support").await,
+            ["ReportsRead", "ReportsWrite"]
+        );
+    }
+
+    /// Two releases: the later one attaches `ReportsRead` to `admin` too, and
+    /// `ReportsWrite` no longer.
+    fn older() -> Catalog {
+        const OLDER: ModuleAccess = ModuleAccess {
+            policies: &[
+                BuiltInPolicy {
+                    name: "ReportsRead",
+                    description: "v1",
+                    document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:Read", "Resource": "*" } }"#,
+                    attach_to: &["support"],
+                },
+                BuiltInPolicy {
+                    name: "ReportsWrite",
+                    description: "v1",
+                    document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:Write", "Resource": "*" } }"#,
+                    attach_to: &["support", "admin"],
+                },
+            ],
+            ..REPORTS_V1
+        };
+        catalog_with(OLDER).at_revision(1)
+    }
+
+    fn newer() -> Catalog {
+        const NEWER: ModuleAccess = ModuleAccess {
+            policies: &[
+                BuiltInPolicy {
+                    name: "ReportsRead",
+                    description: "v2",
+                    document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:*", "Resource": "*" } }"#,
+                    attach_to: &["support", "admin"],
+                },
+                BuiltInPolicy {
+                    name: "ReportsWrite",
+                    description: "v2",
+                    document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:Write", "Resource": "*" } }"#,
+                    attach_to: &["support"],
+                },
+            ],
+            ..REPORTS_V1
+        };
+        catalog_with(NEWER).at_revision(2)
+    }
+
+    /// A rollout that starts servers of two releases at once, on a new
+    /// database and on one that a release before both has served: both start,
+    /// and what the later one ships stays, wherever in its start either was.
+    #[tokio::test]
+    async fn servers_of_two_releases_that_start_at_once_end_with_what_the_later_one_ships() {
+        // Not what is attached, which depends on which one created what.
+        let unattached = |roles: Vec<Role>| -> Vec<Role> {
+            roles
+                .into_iter()
+                .map(|role| {
+                    Role::restore(
+                        role.id(),
+                        role.name().clone(),
+                        role.description().to_owned(),
+                        role.is_built_in(),
+                        role.built_in_revision(),
+                        Vec::new(),
+                    )
+                })
+                .collect()
+        };
+        for served in [false, true] {
+            let prepared = async || {
+                if served {
+                    served_by(catalog_with(REPORTS_V1).at_revision(0)).await
+                } else {
+                    InMemoryAccessStore::default()
+                }
+            };
+            let in_turn = prepared().await;
+            for release in [older(), newer()] {
+                start(Arc::new(in_turn.clone()), release)
+                    .execute()
+                    .await
+                    .unwrap();
+            }
+            let (roles, policies) = stored(&in_turn).await;
+            let expected = (unattached(roles), policies);
+
+            for releases in [|| [older(), newer()], || [newer(), older()]] {
+                let mut moments = 0;
+                loop {
+                    let store = prepared().await;
+                    let started = start_at_once(&store, releases(), moments).await;
+                    let Some(reports) = started else {
+                        break;
+                    };
+                    let (roles, policies) = stored(&store).await;
+                    assert_eq!(
+                        (unattached(roles), policies),
+                        expected,
+                        "{moments}: {reports:?}"
+                    );
+                    moments += 1;
+                }
+                assert!(moments > expected.0.len() + expected.1.len());
+            }
+        }
+    }
+
+    /// Another server creates a policy, and an admin takes it from a role
+    /// before this one gets to it: this one gives it back to no role, not even
+    /// to one that it created.
+    #[tokio::test]
+    async fn a_policy_that_an_admin_detaches_while_it_starts_stays_detached() {
+        for releases in [|| [newer(), newer()], || [newer(), older()]] {
+            let mut moments = 0;
+            loop {
+                let store = InMemoryAccessStore::default();
+                let [release, others] = releases();
+                let other = start(Arc::new(store.clone()), others);
+                let theirs = store.clone();
+                let (tell, told) = oneshot::channel();
+                let server = interrupted_start(&store, release, moments, async move {
+                    other.execute().await.expect("the other server starts");
+                    let role = RoleName::parse("admin").unwrap();
+                    let policy = PolicyName::parse("AdministratorAccess").unwrap();
+                    let detached = theirs.detach(&role, &policy, &by_system()).await;
+                    tell.send(detached.unwrap()).expect("the test listens");
+                });
+
+                server.execute().await.expect("this server starts");
+
+                drop(server);
+                let Ok(detached) = told.await else {
+                    break;
+                };
+                assert!(detached, "{moments}: the other server had attached it");
+                let left = attached_to(&store, "admin").await;
+                assert!(
+                    !left.contains(&"AdministratorAccess".to_owned()),
+                    "{moments}: {left:?}"
+                );
+                moments += 1;
+            }
+            assert!(moments > BUILT_IN_ROLES.len());
+        }
+    }
+
+    /// An admin's role or policy under a built-in name is refused, as when it
+    /// was there before the start, and never overwritten.
+    #[tokio::test]
+    async fn refuses_to_take_over_what_an_admin_makes_while_it_starts() {
+        let role = Role::create(RoleName::parse("support").unwrap(), "Ours.").unwrap();
+        let policy = Policy::create(
+            PolicyName::parse("ReportsRead").unwrap(),
+            "Ours.",
+            PolicyDocument::from_value(&json!({
+                "Statement": { "Effect": "Allow", "Action": "access:ListRoles", "Resource": "*" }
+            }))
+            .unwrap(),
+            SystemClock.now(),
+        )
+        .unwrap();
+        for makes_role in [true, false] {
+            let (mut moments, mut refused) = (0, 0);
+            loop {
+                let store = InMemoryAccessStore::default();
+                let (role, policy, theirs) = (role.clone(), policy.clone(), store.clone());
+                let (tell, told) = oneshot::channel();
+                let server = interrupted_start(&store, older(), moments, async move {
+                    let made = if makes_role {
+                        RoleRepository::save(&theirs, &role, &by_system()).await
+                    } else {
+                        PolicyRepository::save(&theirs, &policy, &by_system()).await
+                    };
+                    tell.send(made.is_ok()).expect("the test listens");
+                });
+
+                let started = server.execute().await;
+
+                drop(server);
+                let Ok(made) = told.await else {
+                    break;
+                };
+                match started {
+                    Ok(_) => assert!(!made, "{moments}: it started over the admin's"),
+                    Err(err) => {
+                        assert!(made, "{moments}: {err:?}");
+                        assert!(format!("{err:?}").contains("Rename or delete"), "{err:?}");
+                        refused += 1;
+                    }
+                }
+                let (roles, policies) = stored(&store).await;
+                let ours = roles.iter().any(|role| role.description() == "Ours.")
+                    || policies
+                        .iter()
+                        .any(|policy| policy.description() == "Ours.");
+                assert_eq!(ours, made, "{moments}: the admin's stays as it was made");
+                moments += 1;
+            }
+            assert!(
+                (1..moments).contains(&refused),
+                "some in time, and some too late: {refused} of {moments}"
+            );
+        }
+    }
+
+    /// Only SQL can bring this about, and no read would ever find it: the
+    /// start ends, and says what holds it up.
+    #[tokio::test]
+    async fn gives_up_on_a_built_in_whose_id_another_name_holds() {
+        let renamed_role = InMemoryAccessStore::default();
+        let support = Role::built_in(RoleName::parse("support").unwrap(), "", 1);
+        let helpdesk = Role::restore(
+            support.id(),
+            RoleName::parse("helpdesk").unwrap(),
+            String::new(),
+            true,
+            Some(1),
+            Vec::new(),
+        );
+        RoleRepository::save(&renamed_role, &helpdesk, &by_system())
+            .await
+            .unwrap();
+        let renamed_policy = served_by(older()).await;
+        let name = PolicyName::parse("ReportsRead").unwrap();
+        let read = PolicyRepository::find(&renamed_policy, &name)
+            .await
+            .unwrap()
+            .unwrap();
+        renamed_policy.retire(&name, &by_system()).await.unwrap();
+        let read = Policy::restore(
+            read.id(),
+            PolicyName::parse("ReadsReports").unwrap(),
+            read.description().to_owned(),
+            read.document().clone(),
+            true,
+            Some(1),
+            read.created_at(),
+            read.updated_at(),
+        );
+        PolicyRepository::save(&renamed_policy, &read, &by_system())
+            .await
+            .unwrap();
+
+        for (store, urn) in [
+            (renamed_role, "urn:bento::access:role/support"),
+            (renamed_policy, "urn:bento::access:policy/ReportsRead"),
+        ] {
+            let err = start(Arc::new(store), older()).execute().await.unwrap_err();
+            let said = format!("{err:?}");
+            assert!(said.contains(urn), "{said}");
+            assert!(
+                said.contains("a row with another name holds its id"),
+                "{said}"
+            );
+        }
+    }
+
+    /// Two later releases, of which the last ships the role again.
+    #[tokio::test]
+    async fn a_role_that_a_later_revision_writes_while_it_is_retired_stays_as_that_wrote_it() {
+        let store = InMemoryAccessStore::default();
+        let name = RoleName::parse("auditor").unwrap();
+        let auditor = |revision| Role::built_in(name.clone(), "Reads everything.", revision);
+        RoleRepository::save(&store, &auditor(1), &by_system())
+            .await
+            .unwrap();
+        let (theirs, again) = (store.clone(), auditor(3));
+        let retires = interrupted_start(&store, newer(), 0, async move {
+            RoleRepository::save(&theirs, &again, &by_system())
+                .await
+                .unwrap();
+        });
+
+        let synced = settle("auditor", || retires.retire_role(&name)).await;
+
+        assert_eq!(synced.unwrap(), Synced::Newer);
+        let stored = RoleRepository::find(&store, &name).await.unwrap();
+        assert_eq!(stored, Some(auditor(3)));
     }
 }

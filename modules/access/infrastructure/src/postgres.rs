@@ -311,10 +311,11 @@ fn unknown(err: sqlx::Error) -> AppError {
     }
 }
 
-/// What saving a role, a policy or a group did. A name is unique: when
-/// another id holds it, the upsert updates nothing, as for a request that
-/// lost a race to create it. Nor does it overwrite a role or policy that a
-/// later revision of the built-ins wrote.
+/// What saving or installing a role, a policy or a group did. A name is
+/// unique: when another id holds it, the upsert updates nothing, as for a
+/// request that lost a race to create it. Nor does it overwrite a role or
+/// policy that a later revision of the built-ins wrote. An install inserts
+/// nothing when the name or the id is taken.
 fn saved(rows: u64) -> Result<(), AppError> {
     if rows == 0 {
         Err(AccessError::ChangedConcurrently.into())
@@ -395,12 +396,17 @@ impl PolicyRepository for PgAccessStore {
         roles: &[RoleName],
         change: &Change,
     ) -> Result<(), AppError> {
+        // No index is named, so that a conflict on any of them counts, once
+        // the transaction that holds the row has ended: another server that
+        // creates the same built-in takes its id as well as its name, and
+        // Postgres may meet either first.
         let mut tx = self.begin().await?;
-        sqlx::query(
+        let installed_rows = sqlx::query(
             "INSERT INTO access.policies \
                  (id, name, description, document, built_in, built_in_revision, created_at, \
                   updated_at) \
-             VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8)",
+             VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8) \
+             ON CONFLICT DO NOTHING",
         )
         .bind(policy.id().as_uuid())
         .bind(policy.name().as_str())
@@ -412,7 +418,9 @@ impl PolicyRepository for PgAccessStore {
         .bind(PgTimestamp::from(policy.updated_at()))
         .execute(&mut *tx)
         .await
-        .map_err(AppError::internal)?;
+        .map_err(AppError::internal)?
+        .rows_affected();
+        saved(installed_rows)?;
         for role in roles {
             sqlx::query(concat!(
                 "INSERT INTO access.role_policies (role_id, policy_id, attached_at) VALUES (",
@@ -600,16 +608,12 @@ impl RoleRepository for PgAccessStore {
         policies: &[PolicyName],
         change: &Change,
     ) -> Result<(), AppError> {
+        // As for a policy: whichever index a conflict is on, it counts.
         let mut tx = self.begin().await?;
-        let saved_rows = sqlx::query(
+        let installed_rows = sqlx::query(
             "INSERT INTO access.roles (id, name, description, built_in, built_in_revision) \
              VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (name) DO UPDATE SET \
-                 description = EXCLUDED.description, built_in = EXCLUDED.built_in, \
-                 built_in_revision = EXCLUDED.built_in_revision \
-             WHERE access.roles.id = EXCLUDED.id \
-                 AND COALESCE(access.roles.built_in_revision, -1) \
-                     <= COALESCE(EXCLUDED.built_in_revision, -1)",
+             ON CONFLICT DO NOTHING",
         )
         .bind(role.id().as_uuid())
         .bind(role.name().as_str())
@@ -620,7 +624,7 @@ impl RoleRepository for PgAccessStore {
         .await
         .map_err(AppError::internal)?
         .rows_affected();
-        saved(saved_rows)?;
+        saved(installed_rows)?;
         for policy in policies {
             sqlx::query(concat!(
                 "INSERT INTO access.role_policies (role_id, policy_id, attached_at) VALUES ($1, ",

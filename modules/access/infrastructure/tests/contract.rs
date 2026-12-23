@@ -35,6 +35,7 @@ kernel::contract_tests! {
         policies_attached_to_a_principal,
         a_retired_policy_leaves_every_attachment,
         a_role_is_installed_with_its_policies_or_not_at_all,
+        an_install_is_refused_once_its_name_or_its_id_is_taken,
         what_a_later_revision_of_the_built_ins_wrote_stays,
         what_groups_and_principal_policies_give_a_caller,
         forgetting_a_principal_takes_away_what_it_was_given,
@@ -293,7 +294,7 @@ async fn ids_last_and_a_name_has_one(store: &dyn AccessStore) {
     for _ in 0..2 {
         RoleRepository::save(store, &admin(), &change())
             .await
-            .expect("a built-in has one id, so two instances can install it at once");
+            .expect("a built-in has one id, so two instances can save it at once");
     }
     PolicyRepository::save(store, &team, &change())
         .await
@@ -1148,20 +1149,92 @@ async fn a_role_is_installed_with_its_policies_or_not_at_all(store: &dyn AccessS
     )
     .await
     .expect("install");
-    RoleRepository::install(
-        store,
-        &auditor,
-        std::slice::from_ref(&read),
-        &change_at(now),
-    )
-    .await
-    .expect("a second instance installs it too");
     let stored = RoleRepository::find(store, auditor.name())
         .await
         .expect("find")
         .expect("installed");
     assert!(stored.is_built_in());
     assert_eq!(stored.policies(), [read, write]);
+}
+
+/// An install only creates (ADR 0122). Another server that starts at the
+/// same moment takes a built-in's name and its id, which comes from the name,
+/// an admin the name alone, and a row renamed by hand keeps the id alone.
+/// Each time the install is refused, and leaves what is stored as it was,
+/// attachments included, with no record.
+async fn an_install_is_refused_once_its_name_or_its_id_is_taken(store: &dyn AccessStore) {
+    save_roles(store, &["support"]).await;
+    save_policies(store, &["Read", "Write"]).await;
+    let (support, read, write) = (
+        role_name("support"),
+        policy_name("Read"),
+        policy_name("Write"),
+    );
+    let now = SystemClock.now();
+    let document = policy("Any", "orders:GetOrder").document().clone();
+    let reports = |description: &str, revision| {
+        let name = policy_name("Reports");
+        Policy::built_in(name, description, document.clone(), revision, now)
+            .expect("a valid policy")
+    };
+    let auditor =
+        |description: &str, revision| Role::built_in(role_name("auditor"), description, revision);
+    PolicyRepository::install(store, &reports("First.", 1), &[], &change())
+        .await
+        .expect("install");
+    RoleRepository::install(store, &auditor("First.", 1), &[read], &change())
+        .await
+        .expect("install");
+    let everything = ChangeFilter::default();
+    let stored = || async {
+        (
+            RoleRepository::list(store).await.expect("list"),
+            PolicyRepository::list(store).await.expect("list"),
+            recorded(store, &everything).await,
+        )
+    };
+    let before = stored().await;
+
+    for taken in [
+        reports("Second.", 2),
+        policy("Reports", "orders:*"),
+        Policy::restore(
+            reports("", 1).id(),
+            policy_name("Renamed"),
+            "Second.".to_owned(),
+            document.clone(),
+            true,
+            Some(2),
+            now,
+            now,
+        ),
+    ] {
+        let roles = std::slice::from_ref(&support);
+        let err = PolicyRepository::install(store, &taken, roles, &change())
+            .await
+            .expect_err("its name or its id is taken");
+        assert_eq!(err.code(), "access.changed_concurrently", "{err:?}");
+    }
+    for taken in [
+        auditor("Second.", 2),
+        Role::create(role_name("auditor"), "Second.").expect("a role"),
+        Role::restore(
+            auditor("", 1).id(),
+            role_name("renamed"),
+            "Second.".to_owned(),
+            true,
+            Some(2),
+            Vec::new(),
+        ),
+    ] {
+        let policies = std::slice::from_ref(&write);
+        let err = RoleRepository::install(store, &taken, policies, &change())
+            .await
+            .expect_err("its name or its id is taken");
+        assert_eq!(err.code(), "access.changed_concurrently", "{err:?}");
+    }
+
+    assert_eq!(stored().await, before);
 }
 
 /// Each built-in records the revision of the built-ins that wrote it, read

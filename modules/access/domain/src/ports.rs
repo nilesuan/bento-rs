@@ -27,7 +27,10 @@ pub trait PolicyRepository: Send + Sync {
     async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError>;
 
     /// Creates a new policy and its initial attachments atomically, with one
-    /// record for the whole.
+    /// record for the whole. Fails with `access.changed_concurrently`, and
+    /// changes and records nothing, when its name or its id is taken: a
+    /// built-in's id comes from its name, so another server that starts at
+    /// the same moment creates it with both (ADR 0122).
     async fn install(
         &self,
         policy: &Policy,
@@ -86,10 +89,11 @@ pub trait RoleRepository: Send + Sync {
     /// `role` does.
     async fn save(&self, role: &Role, change: &Change) -> Result<(), AppError>;
 
-    /// Saves the role as [`RoleRepository::save`] does, and attaches these
-    /// existing policies to it, atomically, with one record for the whole:
-    /// a new built-in role never stays without the policies it ships with.
-    /// Attaching twice changes nothing.
+    /// Creates a new role with these existing policies attached, atomically,
+    /// with one record for the whole: a new built-in role never stays without
+    /// the policies it ships with. Fails with `access.changed_concurrently`,
+    /// and changes and records nothing, when its name or its id is taken, as
+    /// [`PolicyRepository::install`] does.
     async fn install(
         &self,
         role: &Role,
