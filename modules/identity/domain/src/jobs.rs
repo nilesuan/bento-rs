@@ -89,6 +89,13 @@ pub struct RevocationToList {
     /// the entries it did not write would have expired, had they been
     /// written then. The job lists nothing past it, and nothing at all once
     /// it has come.
+    ///
+    /// It is set on the flow's clock, and what is left of it is read on
+    /// the worker's, so a late entry ends sooner by as much as the
+    /// worker's clock is ahead of the flow's. A token works longer by as
+    /// much as the clock that signed it is ahead of the one that checks it:
+    /// the two differences together must stay under the minute that a
+    /// revocation outlasts an access token's longest life (ADR 0093).
     pub until: Timestamp,
 }
 
