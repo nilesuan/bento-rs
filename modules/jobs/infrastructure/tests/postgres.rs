@@ -219,10 +219,10 @@ mod postgres {
     }
 
     /// A pool for `pool`'s database that never hears the answer to the first
-    /// COMMIT it sends: that connection is silent from then on, and closed 4
-    /// seconds later, as when a failover ends one. Its connections go through
-    /// the task, and end with it.
-    async fn deaf_to_a_commit(pool: &PgPool) -> (PgPool, JoinHandle<()>) {
+    /// COMMIT it sends: that connection stays silent for `silence`, then
+    /// ends, as one may in a failover. The pool's connections go through the
+    /// task, and end with it.
+    async fn deaf_to_a_commit(pool: &PgPool, silence: Duration) -> (PgPool, JoinHandle<()>) {
         let options = (*pool.connect_options()).clone();
         let database = (options.get_host().to_owned(), options.get_port());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -233,7 +233,7 @@ mod postgres {
             loop {
                 let (client, _) = listener.accept().await.expect("accept");
                 let database = TcpStream::connect(&database).await.expect("connect");
-                relays.spawn(relay(client, database, heard.clone()));
+                relays.spawn(relay(client, database, heard.clone(), silence));
             }
         });
         // In clear, so that the relay can read it.
@@ -244,9 +244,14 @@ mod postgres {
 
     /// Passes on what `client` and `database` send each other, until `client`
     /// sends a COMMIT while `heard` is true: then `heard` is false, and once
-    /// `database` has answered, nothing is passed on for 4 seconds, and both
-    /// connections end.
-    async fn relay(mut client: TcpStream, mut database: TcpStream, heard: Arc<AtomicBool>) {
+    /// `database` has answered, both connections stay silent for `silence`,
+    /// then end.
+    async fn relay(
+        mut client: TcpStream,
+        mut database: TcpStream,
+        heard: Arc<AtomicBool>,
+        silence: Duration,
+    ) {
         let mut asks = Vec::with_capacity(8_192);
         let mut answers = Vec::with_capacity(8_192);
         let mut silent = false;
@@ -262,8 +267,7 @@ mod postgres {
                 }
                 read = database.read_buf(&mut answers) => {
                     if silent {
-                        // For longer than a change to the keys may take.
-                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        tokio::time::sleep(silence).await;
                         return;
                     }
                     if !matches!(read, Ok(1..)) || client.write_all(&answers).await.is_err() {
@@ -289,7 +293,7 @@ mod postgres {
         let until = now + TimeDelta::hours(1);
         let claimed = queue.claim(now, until, 1).await.expect("claim");
 
-        let (deaf, relays) = deaf_to_a_commit(&pool).await;
+        let (deaf, relays) = deaf_to_a_commit(&pool, Duration::ZERO).await;
         let ended = PgJobQueue::new(deaf.clone()).complete(&claimed[0]).await;
 
         ended.expect_err("no answer");
@@ -302,7 +306,7 @@ mod postgres {
     #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_key_taken_by_a_change_whose_answer_was_lost_is_freed_again(pool: PgPool) {
-        let (deaf, relays) = deaf_to_a_commit(&pool).await;
+        let (deaf, relays) = deaf_to_a_commit(&pool, Duration::from_secs(60)).await;
         let (key, first, second) = (
             UniqueKey::of("reports/1"),
             JobId::generate(),
@@ -312,14 +316,16 @@ mod postgres {
         let until = now + TimeDelta::hours(1);
 
         let keys = PgUniqueKeys::new(deaf.clone());
-        let (taken, holder) = tokio::join!(keys.take(SWEEP, key, first, now, until), async {
-            // Well before the take fails, three seconds from its start.
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            sqlx::query_scalar::<_, Uuid>("SELECT job_id FROM jobs.unique_keys")
-                .fetch_one(&pool)
-                .await
-        });
-        taken.expect_err("no answer");
+        let take = keys.take(SWEEP, key, first, now, until);
+        let (taken, holder) =
+            tokio::join!(tokio::time::timeout(Duration::from_secs(10), take), async {
+                // Well before the take fails, three seconds from its start.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                sqlx::query_scalar::<_, Uuid>("SELECT job_id FROM jobs.unique_keys")
+                    .fetch_one(&pool)
+                    .await
+            });
+        taken.expect("it ends").expect_err("no answer");
         assert_eq!(
             holder.expect("a key"),
             first.as_uuid(),
