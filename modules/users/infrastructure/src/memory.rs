@@ -1,11 +1,15 @@
-use std::sync::{Arc, PoisonError, RwLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, PoisonError, RwLock},
+};
 
 use async_trait::async_trait;
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
-use users_domain::{ChangeLog, Email, User, UserError, UserId, UserRepository};
+use users_domain::{ChangeLog, Email, Erasure, Erasures, User, UserError, UserId, UserRepository};
+use uuid::Uuid;
 
-/// [`UserRepository`] and [`ChangeLog`] kept in memory, for tests and for
-/// running the server without a database. Behaves like
+/// [`UserRepository`], [`ChangeLog`] and [`Erasures`] kept in memory, for
+/// tests and for running the server without a database. Behaves like
 /// [`PgUserRepository`](crate::PgUserRepository).
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryUserRepository {
@@ -18,6 +22,8 @@ pub struct InMemoryUserRepository {
 struct State {
     users: Vec<User>,
     changes: Vec<Change>,
+    /// The erasures that have not finished, by the user's id.
+    erasures: HashMap<UserId, Erasure>,
 }
 
 #[async_trait]
@@ -98,5 +104,50 @@ impl ChangeLog for InMemoryUserRepository {
             .filter(|change| filter.matches(change))
             .cloned();
         page.read(changes, Change::sort_key)
+    }
+}
+
+#[async_trait]
+impl Erasures for InMemoryUserRepository {
+    async fn begin_erasure(&self, id: UserId) -> Result<(), AppError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.erasures.entry(id).or_insert(Erasure {
+            first_pass_done: false,
+            latest_pass: None,
+        });
+        Ok(())
+    }
+
+    async fn erasure(&self, id: UserId) -> Result<Option<Erasure>, AppError> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(state.erasures.get(&id).copied())
+    }
+
+    async fn set_latest_pass(
+        &self,
+        id: UserId,
+        pass: Uuid,
+        first_pass_done: bool,
+    ) -> Result<(), AppError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let erasure = state.erasures.entry(id).or_insert(Erasure {
+            first_pass_done: false,
+            latest_pass: None,
+        });
+        erasure.first_pass_done |= first_pass_done;
+        erasure.latest_pass = Some(pass);
+        Ok(())
+    }
+
+    async fn end_erasure(&self, id: UserId, pass: Option<Uuid>) -> Result<bool, AppError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let ends = state.erasures.get(&id).is_some_and(|erasure| match pass {
+            Some(pass) => erasure.first_pass_done && erasure.latest_pass == Some(pass),
+            None => erasure.latest_pass.is_none(),
+        });
+        if ends {
+            state.erasures.remove(&id);
+        }
+        Ok(ends)
     }
 }

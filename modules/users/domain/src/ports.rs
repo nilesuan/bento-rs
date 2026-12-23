@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use uuid::Uuid;
 
 use crate::{Email, User, UserId};
 
@@ -25,6 +26,47 @@ pub trait UserRepository: Send + Sync {
     /// there was one: deleting a user who is gone already changes nothing,
     /// and saves no record.
     async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError>;
+}
+
+/// A deleted user's erasure that has not finished, as [`Erasures`] keeps it
+/// (ADR 0094).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Erasure {
+    /// Whether the erasure's first pass has succeeded.
+    pub first_pass_done: bool,
+    /// The last pass queued the latest, the only one that erases: none
+    /// until the first pass queues one.
+    pub latest_pass: Option<Uuid>,
+}
+
+/// The erasures of deleted users that have not finished (ADR 0094). While
+/// one has not, no account is made under the user's id, since a pass of it
+/// erases by that id; and only its latest last pass erases, so that one
+/// that a later one superseded, run late, changes nothing.
+#[async_trait]
+pub trait Erasures: Send + Sync {
+    /// Notes that the erasure of the user `id` has begun, unless it has
+    /// begun already, which it leaves as it is.
+    async fn begin_erasure(&self, id: UserId) -> Result<(), AppError>;
+
+    /// The erasure of the user `id`, if it has begun and not ended.
+    async fn erasure(&self, id: UserId) -> Result<Option<Erasure>, AppError>;
+
+    /// Makes `pass` the latest last pass of the erasure of `id`, which it
+    /// begins if it has not, and, if `first_pass_done`, notes that its
+    /// first pass has succeeded. A first pass that has succeeded stays so.
+    async fn set_latest_pass(
+        &self,
+        id: UserId,
+        pass: Uuid,
+        first_pass_done: bool,
+    ) -> Result<(), AppError>;
+
+    /// Ends the erasure of `id` once a last pass has succeeded: `Some(pass)`
+    /// if `pass` is its latest last pass and its first pass has succeeded;
+    /// `None`, a last pass that an earlier release queued, which names no
+    /// pass, if no last pass is its latest. Returns whether it ended.
+    async fn end_erasure(&self, id: UserId, pass: Option<Uuid>) -> Result<bool, AppError>;
 }
 
 /// The records of the users that were deleted (ADR 0049). Read only:

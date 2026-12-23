@@ -2,14 +2,16 @@ use async_trait::async_trait;
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
 use platform::database::{Database, PgTimestamp, list_changes, push_page, record_change};
 use sqlx::QueryBuilder;
-use users_domain::{ChangeLog, Email, User, UserError, UserId, UserName, UserRepository};
+use users_domain::{
+    ChangeLog, Email, Erasure, Erasures, User, UserError, UserId, UserName, UserRepository,
+};
 use uuid::Uuid;
 
 /// The module's records of changes (ADR 0049).
 const CHANGES: &str = "users.changes";
 
-/// [`UserRepository`] backed by the `users.users` table, and [`ChangeLog`]
-/// by `users.changes`.
+/// [`UserRepository`] backed by the `users.users` table, [`ChangeLog`] by
+/// `users.changes`, and [`Erasures`] by `users.erasures`.
 #[derive(Debug, Clone)]
 pub struct PgUserRepository {
     db: Database,
@@ -132,6 +134,78 @@ impl ChangeLog for PgUserRepository {
         page: PageRequest,
     ) -> Result<Page<Change>, AppError> {
         list_changes(self.db.reader(), CHANGES, filter, &page).await
+    }
+}
+
+#[async_trait]
+impl Erasures for PgUserRepository {
+    async fn begin_erasure(&self, id: UserId) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO users.erasures (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
+        )
+        .bind(id.as_uuid())
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    // From the writer: a pass that read a lagging copy could erase after
+    // the erasure has ended.
+    async fn erasure(&self, id: UserId) -> Result<Option<Erasure>, AppError> {
+        let row: Option<(bool, Option<Uuid>)> = sqlx::query_as(
+            "SELECT first_pass_done, latest_pass FROM users.erasures WHERE user_id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(row.map(|(first_pass_done, latest_pass)| Erasure {
+            first_pass_done,
+            latest_pass,
+        }))
+    }
+
+    async fn set_latest_pass(
+        &self,
+        id: UserId,
+        pass: Uuid,
+        first_pass_done: bool,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO users.erasures (user_id, first_pass_done, latest_pass) \
+             VALUES ($1, $2, $3) \
+             ON CONFLICT (user_id) DO UPDATE SET \
+                 latest_pass = EXCLUDED.latest_pass, \
+                 first_pass_done = users.erasures.first_pass_done OR EXCLUDED.first_pass_done",
+        )
+        .bind(id.as_uuid())
+        .bind(first_pass_done)
+        .bind(pass)
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    async fn end_erasure(&self, id: UserId, pass: Option<Uuid>) -> Result<bool, AppError> {
+        let query = match pass {
+            Some(pass) => sqlx::query(
+                "DELETE FROM users.erasures \
+                 WHERE user_id = $1 AND latest_pass = $2 AND first_pass_done",
+            )
+            .bind(id.as_uuid())
+            .bind(pass),
+            None => {
+                sqlx::query("DELETE FROM users.erasures WHERE user_id = $1 AND latest_pass IS NULL")
+                    .bind(id.as_uuid())
+            }
+        };
+        let ended = query
+            .execute(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Ok(ended.rows_affected() > 0)
     }
 }
 
