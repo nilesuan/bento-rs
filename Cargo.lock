@@ -2601,6 +2601,7 @@ dependencies = [
  "identity-domain",
  "identity-infrastructure",
  "kernel",
+ "serde_json",
  "tokio",
  "tracing",
  "uuid",
@@ -2625,9 +2626,12 @@ dependencies = [
  "hmac 0.13.0",
  "kernel",
  "proptest",
+ "serde",
+ "serde_json",
  "sha2 0.11.3",
  "thiserror",
  "uuid",
+ "vstd",
 ]
 
 [[package]]
@@ -3178,6 +3182,7 @@ dependencies = [
  "notifications-contracts",
  "notifications-domain",
  "notifications-infrastructure",
+ "serde",
  "tokio",
  "tracing",
  "uuid",
@@ -4106,6 +4111,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4934,6 +4950,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tower",
  "tower-http 0.7.1",
  "tracing",
@@ -5615,6 +5632,7 @@ dependencies = [
  "futures-core",
  "futures-io",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
@@ -6655,11 +6673,13 @@ name = "xtask"
 version = "0.2.0"
 dependencies = [
  "proc-macro2",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "syn 2.0.119",
  "time",
+ "unicode-properties",
 ]
 
 [[package]]

@@ -1,19 +1,37 @@
-//! Deleting what the modules keep past its retention period (ADR 0039).
-//! Each module deletes its own rows, through a use case only the system
-//! runs; the sweeper runs them, beside the other background workers.
+//! What the server does on a timer, beside the job worker: deleting what
+//! the modules keep past its retention period (ADR 0039), and queuing a job
+//! for each email that no job has sent (ADR 0103). Each module does so with
+//! its own rows, through a use case only the system runs; the sweeper runs
+//! them.
 
 use std::{error::Error as _, time::Duration};
 
 use identity_application::{DeleteExpiredTokens, DeletedTokens};
 use jobs_application::DeleteOldDeadJobs;
 use kernel::AppError;
-use notifications_application::DeleteOldNotifications;
-use tokio::{sync::watch, time::MissedTickBehavior};
+use notifications_application::{DeleteOldNotifications, RequeueOverdueEmails};
+use tokio::{
+    sync::watch,
+    time::{Interval, MissedTickBehavior},
+};
 
-use crate::Modules;
+use crate::{Heartbeat, Modules};
 
-/// How often each instance sweeps, the first time as it starts.
+/// How often each instance deletes what is past its retention period, the
+/// first time as it starts.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// How often each instance looks for emails that no job has sent, the first
+/// time as it starts.
+pub const REQUEUE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How long the search for those emails may go without going round before
+/// it counts as stuck. It goes round at each batch: one waits for the
+/// database, then queues [`RequeueOverdueEmails::BATCH_SIZE`] jobs, within
+/// [`ENQUEUE_TIMEOUT`](crate::jobs::ENQUEUE_TIMEOUT) each, which takes 5
+/// minutes at most, and the next follows at once or a
+/// [`REQUEUE_INTERVAL`] later.
+pub const REQUEUE_STALL: Duration = Duration::from_secs(10 * 60);
 
 /// What one sweep deleted, by table. Counts only: nothing the rows held is
 /// recorded.
@@ -39,12 +57,18 @@ impl Swept {
 /// a bounded batch of rows that no other instance holds, and the sweeper
 /// runs it again while its batch is full, so instances that sweep at once
 /// share the work rather than wait for each other.
+///
+/// In the same way, every [`REQUEUE_INTERVAL`], it has a job queued for each
+/// email that is overdue: see [`RequeueOverdueEmails`].
 #[derive(Clone)]
 pub struct Sweeper {
     /// `None` when an identity provider keeps the accounts.
     tokens: Option<DeleteExpiredTokens>,
     notifications: DeleteOldNotifications,
     dead_jobs: DeleteOldDeadJobs,
+    overdue_emails: RequeueOverdueEmails,
+    /// Of the search for overdue emails.
+    heartbeat: Heartbeat,
 }
 
 impl Sweeper {
@@ -53,22 +77,77 @@ impl Sweeper {
             tokens: modules.identity.delete_expired_tokens().cloned(),
             notifications: modules.notifications.delete_old.clone(),
             dead_jobs: modules.jobs.delete_old_dead_jobs.clone(),
+            overdue_emails: modules.notifications.requeue_overdue.clone(),
+            heartbeat: Heartbeat::new("the search for overdue emails", REQUEUE_STALL),
         }
     }
 
-    /// Sweeps every [`SWEEP_INTERVAL`] until `shutdown` turns true, then
-    /// stops after the batch in hand.
-    pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
-        let mut interval = tokio::time::interval(SWEEP_INTERVAL);
-        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        while !*shutdown.borrow() {
-            tokio::select! {
-                _ = interval.tick() => {}
-                _ = shutdown.changed() => break,
+    /// What the search for overdue emails beats at each batch: `bento
+    /// work`'s liveness reads it. An email whose job is lost depends on that
+    /// search. The deletions have no heartbeat: nothing waits for them.
+    pub fn heartbeat(&self) -> Heartbeat {
+        self.heartbeat.clone()
+    }
+
+    /// Sweeps every [`SWEEP_INTERVAL`], and looks for overdue emails every
+    /// [`REQUEUE_INTERVAL`], until `shutdown` turns true. It then stops once
+    /// the batch it is deleting has gone, and the job it is queuing is in
+    /// the queue, or has taken [`ENQUEUE_TIMEOUT`] without getting there.
+    /// The two run side by side, so that a long sweep holds up no email.
+    ///
+    /// [`ENQUEUE_TIMEOUT`]: crate::jobs::ENQUEUE_TIMEOUT
+    pub async fn run(self, shutdown: watch::Receiver<bool>) {
+        let sweeps = async {
+            let mut timer = Timer::every(SWEEP_INTERVAL, &shutdown);
+            while timer.tick().await {
+                self.sweep(&shutdown).await;
             }
-            self.sweep(&shutdown).await;
-        }
+        };
+        let requeues = async {
+            let _running = self.heartbeat.running();
+            let mut timer = Timer::every(REQUEUE_INTERVAL, &shutdown);
+            while timer.tick().await {
+                self.requeue_emails(&shutdown).await;
+            }
+        };
+        tokio::join!(sweeps, requeues);
         tracing::info!("retention sweeper stopped");
+    }
+
+    /// Has a job queued for each overdue email, a batch at a time, until
+    /// none has a full batch left or `shutdown` is true. Returns how many
+    /// got one. A batch that fails is logged, and ends the run: the next
+    /// ones find the rest. Once `shutdown` turns true, it queues no job but
+    /// the one in hand, and gives back the emails that got none, for another
+    /// instance to find.
+    pub async fn requeue_emails(&self, shutdown: &watch::Receiver<bool>) -> u32 {
+        let mut queued = 0;
+        let result = drain(
+            shutdown,
+            || async {
+                self.heartbeat.beat();
+                let batch = self.overdue_emails.execute(|| *shutdown.borrow());
+                batch.await.map_err(|err| (0, err))
+            },
+            |batch: &u32| *batch >= RequeueOverdueEmails::BATCH_SIZE,
+            |batch| queued += batch,
+        )
+        .await;
+        if let Err(err) = result {
+            tracing::error!(
+                error = err.source().unwrap_or(&err),
+                details = ?err,
+                "queuing jobs for overdue emails failed"
+            );
+        }
+        if queued > 0 {
+            tracing::warn!(
+                emails = queued,
+                overdue_secs = RequeueOverdueEmails::OVERDUE.num_seconds(),
+                "emails that no job had sent long after they were due got a new job"
+            );
+        }
+        queued
     }
 
     /// Deletes a batch at a time from each module, until none has a full
@@ -131,6 +210,35 @@ impl Sweeper {
     }
 }
 
+/// Says when to do something again, until it is time to stop.
+struct Timer {
+    interval: Interval,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl Timer {
+    /// Ticks at once, then every `period`, until `shutdown` turns true.
+    fn every(period: Duration, shutdown: &watch::Receiver<bool>) -> Self {
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self {
+            interval,
+            shutdown: shutdown.clone(),
+        }
+    }
+
+    /// Waits for the next tick. False when it is time to stop instead.
+    async fn tick(&mut self) -> bool {
+        if *self.shutdown.borrow() {
+            return false;
+        }
+        tokio::select! {
+            _ = self.interval.tick() => true,
+            _ = self.shutdown.changed() => false,
+        }
+    }
+}
+
 /// Runs `batch` again while each comes back `full`, and hands each batch's
 /// count to `add`. It starts no batch once `shutdown` is true, and stops at
 /// the first that fails, after counting any deletions completed in it.
@@ -173,25 +281,33 @@ fn failed(module: &'static str, result: Result<(), AppError>) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        },
+        time::Duration,
     };
 
     use async_trait::async_trait;
     use jobs_application::DeleteOldDeadJobs;
     use jobs_domain::{DeadJob, DeadJobRepository, JobCatalog, JobId};
     use kernel::{
-        AppError, Clock, Page, PageRequest, SystemClock, TimeDelta, Timestamp,
-        testing::TracedErrors,
+        AppError, Clock, FixedClock, Jobs, NewJob, Page, PageRequest, SystemClock, TimeDelta,
+        Timestamp,
+        testing::{FakeJobs, TracedErrors},
     };
-    use notifications_application::DeleteOldNotifications;
+    use notifications_application::{DeleteOldNotifications, RequeueOverdueEmails};
     use notifications_domain::{
-        DeliveryHold, Notification, NotificationId, NotificationRepository,
+        Claim, DeliveryHold, Email, EmailAddress, Message, Notification, NotificationId,
+        NotificationRepository, Subject,
     };
+    use notifications_infrastructure::InMemoryNotificationRepository;
     use tokio::sync::watch;
+    use uuid::Uuid;
 
-    use super::{Sweeper, Swept, drain};
+    use super::{REQUEUE_INTERVAL, REQUEUE_STALL, Sweeper, Swept, drain};
+    use crate::{Heartbeat, jobs::ENQUEUE_TIMEOUT};
 
     #[tokio::test]
     async fn drains_while_batches_are_full() {
@@ -270,7 +386,7 @@ mod tests {
         let (outbox, dead_jobs) = (FullBatches::new(None), FullBatches::new(None));
 
         tokio::time::timeout(
-            std::time::Duration::from_secs(1),
+            Duration::from_secs(1),
             sweeper(&outbox, &dead_jobs).run(stopped),
         )
         .await
@@ -351,6 +467,181 @@ mod tests {
         }
     }
 
+    /// Adds `count` emails to `outbox`, each due so long ago that it is
+    /// overdue.
+    async fn leave_behind(outbox: &InMemoryNotificationRepository, count: u32) {
+        let due = SystemClock.now() - RequeueOverdueEmails::OVERDUE;
+        for _ in 0..count {
+            let email = Email::new(
+                EmailAddress::parse("ada@example.com").unwrap(),
+                Subject::parse("Hello").unwrap(),
+                "Hi",
+            );
+            let email = Notification::new(Message::Email(email), due);
+            outbox.insert(&email).await.unwrap();
+        }
+    }
+
+    fn requeues(
+        outbox: Arc<dyn NotificationRepository>,
+        jobs: &Arc<impl Jobs + 'static>,
+    ) -> Sweeper {
+        let none = FullBatches::empty();
+        Sweeper {
+            overdue_emails: RequeueOverdueEmails::new(outbox, jobs.clone(), Arc::new(SystemClock)),
+            ..sweeper(&none, &none)
+        }
+    }
+
+    #[tokio::test]
+    async fn each_overdue_email_gets_a_job_however_many_there_are() {
+        let (_stop, stopped) = watch::channel(false);
+        let (outbox, jobs) = (
+            InMemoryNotificationRepository::default(),
+            Arc::new(FakeJobs::new()),
+        );
+        leave_behind(&outbox, RequeueOverdueEmails::BATCH_SIZE + 1).await;
+        let sweeper = requeues(Arc::new(outbox), &jobs);
+
+        let queued = sweeper.requeue_emails(&stopped).await;
+
+        assert_eq!(queued, RequeueOverdueEmails::BATCH_SIZE + 1);
+        assert_eq!(jobs.enqueued().len(), queued as usize);
+        assert_eq!(sweeper.requeue_emails(&stopped).await, 0, "each has one");
+    }
+
+    #[tokio::test]
+    async fn asked_to_stop_it_queues_no_job_and_looks_for_no_other_overdue_emails() {
+        let (stop, stopped) = watch::channel(false);
+        let outbox = FullBatches::new(Some(stop));
+        let jobs = Arc::new(FakeJobs::new());
+
+        let queued = requeues(outbox.clone(), &jobs)
+            .requeue_emails(&stopped)
+            .await;
+
+        assert_eq!((queued, jobs.enqueued().len()), (0, 0));
+        assert_eq!(outbox.batches(), 1, "though it was full");
+    }
+
+    /// Takes no job, and says so after as long as it is told, if ever.
+    struct NoAnswerFor(Duration);
+
+    #[async_trait]
+    impl Jobs for NoAnswerFor {
+        async fn enqueue(&self, _: NewJob) -> Result<Uuid, AppError> {
+            tokio::time::sleep(self.0).await;
+            Err(AppError::internal("the job queue did not answer"))
+        }
+
+        fn enqueue_without_waiting(&self, _: NewJob, _: Box<dyn FnOnce(AppError) + Send>) {
+            unreachable!("a run waits, since it gives back the emails that got no job");
+        }
+    }
+
+    /// The clock moves only while every task waits.
+    #[tokio::test(start_paused = true)]
+    async fn told_to_stop_while_the_queue_does_not_answer_it_gives_the_emails_back() {
+        let (stop, stopped) = watch::channel(false);
+        let outbox = InMemoryNotificationRepository::default();
+        leave_behind(&outbox, 3).await;
+        let slow = Arc::new(NoAnswerFor(ENQUEUE_TIMEOUT));
+        let running = tokio::spawn(requeues(Arc::new(outbox.clone()), &slow).run(stopped));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let told = tokio::time::Instant::now();
+
+        stop.send_replace(true);
+        running.await.unwrap();
+
+        assert!(told.elapsed() < ENQUEUE_TIMEOUT, "it waited for one job");
+        let (_stop, stopped) = watch::channel(false);
+        let next = requeues(Arc::new(outbox), &Arc::new(FakeJobs::new()));
+        assert_eq!(next.requeue_emails(&stopped).await, 3, "found at once");
+    }
+
+    /// The clock moves only while every task waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_search_for_overdue_emails_that_never_ends_is_seen_to_be_stuck() {
+        let (_stop, stopped) = watch::channel(false);
+        let never = Arc::new(NoAnswerFor(Duration::MAX));
+        let sweeper = requeues(FullBatches::new(None), &never);
+        let heartbeat = sweeper.heartbeat();
+        tokio::spawn(sweeper.run(stopped));
+
+        tokio::time::sleep(REQUEUE_STALL).await;
+        assert_eq!(heartbeat.alive(), Ok(()), "it may take that long");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        let problem = heartbeat.alive().unwrap_err();
+        assert!(
+            problem.starts_with("the search for overdue emails has not gone round in "),
+            "{problem}"
+        );
+    }
+
+    #[test]
+    fn a_batch_of_overdue_emails_ends_before_the_search_counts_as_stuck() {
+        let batch = ENQUEUE_TIMEOUT * RequeueOverdueEmails::BATCH_SIZE;
+
+        let spare = REQUEUE_STALL.saturating_sub(batch + REQUEUE_INTERVAL);
+
+        assert!(spare >= Duration::from_secs(60), "{spare:?}");
+    }
+
+    #[tokio::test]
+    async fn overdue_emails_that_cannot_be_looked_for_are_logged_with_the_cause_as_the_error() {
+        let traced = TracedErrors::start();
+        let (_stop, stopped) = watch::channel(false);
+
+        let queued = requeues(FullBatches::down(), &Arc::new(FakeJobs::new()))
+            .requeue_emails(&stopped)
+            .await;
+
+        assert_eq!(queued, 0);
+        let events = traced.events();
+        let [event] = events.as_slice() else {
+            panic!("expected one event, got {events:?}");
+        };
+        assert_eq!(event.message, "queuing jobs for overdue emails failed");
+        assert_eq!(event.errors["error"], ["the database does not answer"]);
+        let details = &event.fields["details"];
+        assert!(
+            details.contains("Internal") && details.contains("the database does not answer"),
+            "{details}"
+        );
+    }
+
+    /// The clock moves only while every task waits: an hour of it takes no
+    /// time.
+    #[tokio::test(start_paused = true)]
+    async fn a_running_sweeper_looks_for_overdue_emails_each_minute_and_sweeps_each_hour() {
+        let (stop, stopped) = watch::channel(false);
+        let (emails, others) = (FullBatches::empty(), FullBatches::empty());
+        let sweeper = Sweeper {
+            overdue_emails: RequeueOverdueEmails::new(
+                emails.clone(),
+                Arc::new(FakeJobs::new()),
+                Arc::new(FixedClock(Timestamp::UNIX_EPOCH)),
+            ),
+            ..sweeper(&others, &others)
+        };
+
+        let heartbeat = sweeper.heartbeat();
+        let running = tokio::spawn(sweeper.run(stopped));
+        tokio::time::sleep(Duration::from_secs(60 * 60 + 1)).await;
+        assert_eq!(heartbeat.alive(), Ok(()), "it goes round");
+        stop.send_replace(true);
+        running.await.unwrap();
+
+        assert!(heartbeat.alive().is_err(), "it has ended");
+        assert_eq!(emails.batches(), 61, "as it starts, then each minute");
+        assert_eq!(
+            others.batches(),
+            4,
+            "as it starts and after an hour, in the outbox and among the dead jobs"
+        );
+    }
+
     /// A sweeper of the outbox and the dead jobs alone.
     fn sweeper(outbox: &Arc<FullBatches>, dead_jobs: &Arc<FullBatches>) -> Sweeper {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -364,19 +655,27 @@ mod tests {
             dead_jobs: DeleteOldDeadJobs::new(
                 dead_jobs.clone(),
                 &JobCatalog::default(),
-                clock,
+                clock.clone(),
                 TimeDelta::days(90),
             ),
+            overdue_emails: RequeueOverdueEmails::new(
+                outbox.clone(),
+                Arc::new(FakeJobs::new()),
+                clock,
+            ),
+            heartbeat: Heartbeat::new("the search for overdue emails", REQUEUE_STALL),
         }
     }
 
     /// A store whose every batch is full, which counts the batches it is
     /// asked for, and asks the sweeper to stop during them if it is given
-    /// the means. One that is `down` fails each batch instead.
+    /// the means. One that is `down` fails each batch instead, and in one
+    /// that is `empty`, there is nothing to find.
     struct FullBatches {
         batches: AtomicU32,
         stop: Option<watch::Sender<bool>>,
         down: bool,
+        empty: bool,
     }
 
     impl FullBatches {
@@ -385,6 +684,7 @@ mod tests {
                 batches: AtomicU32::new(0),
                 stop,
                 down: false,
+                empty: false,
             })
         }
 
@@ -394,6 +694,17 @@ mod tests {
                 batches: AtomicU32::new(0),
                 stop: None,
                 down: true,
+                empty: false,
+            })
+        }
+
+        /// A store whose every batch is empty.
+        fn empty() -> Arc<Self> {
+            Arc::new(Self {
+                batches: AtomicU32::new(0),
+                stop: None,
+                down: false,
+                empty: true,
             })
         }
 
@@ -401,7 +712,7 @@ mod tests {
             self.batches.load(Ordering::SeqCst)
         }
 
-        fn delete_batch(&self, limit: u32) -> Result<u64, AppError> {
+        fn batch(&self, limit: u32) -> Result<u32, AppError> {
             self.batches.fetch_add(1, Ordering::SeqCst);
             if self.down {
                 return Err(AppError::internal(std::io::Error::other(
@@ -411,7 +722,7 @@ mod tests {
             if let Some(stop) = &self.stop {
                 stop.send_replace(true);
             }
-            Ok(u64::from(limit))
+            Ok(if self.empty { 0 } else { limit })
         }
     }
 
@@ -421,13 +732,31 @@ mod tests {
             unreachable!("a sweep only deletes")
         }
 
-        async fn claim_due(
+        async fn claim(
+            &self,
+            _: NotificationId,
+            _: Timestamp,
+            _: Timestamp,
+        ) -> Result<Claim, AppError> {
+            unreachable!("a sweep sends nothing")
+        }
+
+        async fn take_overdue(
             &self,
             _: Timestamp,
             _: Timestamp,
-            _: u32,
-        ) -> Result<Vec<Notification>, AppError> {
-            unreachable!("a sweep only deletes")
+            limit: u32,
+        ) -> Result<Vec<NotificationId>, AppError> {
+            let found = self.batch(limit)?;
+            Ok((0..found).map(|_| NotificationId::generate()).collect())
+        }
+
+        async fn give_back_overdue(
+            &self,
+            _: &[NotificationId],
+            _: Timestamp,
+        ) -> Result<(), AppError> {
+            Ok(())
         }
 
         async fn update(
@@ -444,6 +773,7 @@ mod tests {
             _: NotificationId,
             _: Timestamp,
             _: Timestamp,
+            _: TimeDelta,
         ) -> Result<Option<DeliveryHold>, AppError> {
             unreachable!("a sweep only deletes")
         }
@@ -458,7 +788,7 @@ mod tests {
         }
 
         async fn delete_settled(&self, _: Timestamp, limit: u32) -> Result<u64, AppError> {
-            self.delete_batch(limit)
+            self.batch(limit).map(u64::from)
         }
     }
 
@@ -494,7 +824,7 @@ mod tests {
             _: &[&str],
             limit: u32,
         ) -> Result<u64, AppError> {
-            self.delete_batch(limit)
+            self.batch(limit).map(u64::from)
         }
     }
 }

@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amends [0012](0012-module-resources.md)
+- Amended by [0125](0125-refuse-to-start-where-requests-could-run-each-others-statements.md): a command stops as it starts where a pooler mixes up its clients' statements
 
 ## Context
 

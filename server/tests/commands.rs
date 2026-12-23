@@ -11,9 +11,15 @@
 //! refused, while `serve` without them, and the other commands, which read
 //! none of those settings, still run. `work`, and `serve` while it runs the
 //! workers, warn once as they start with `MAIL_TRANSPORT=log` that no email
-//! is sent, and `serve` without them, which sends none, does not. A pool of
+//! is sent, and `serve` without them, which sends none, does not. Three
+//! `serve` started together on a new database all start, and create each
+//! built-in role and policy once. A pool of
 //! no connections is refused as every command starts, with an error rather
-//! than a panic. While `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each start
+//! than a panic. Behind a connection pooler that lends its connections for one
+//! transaction at a time, each command that would migrate, as all do unless
+//! told not to, stops before it takes a lock there, and one that gives the
+//! prepared statements no names of its own is warned of, once. While
+//! `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each start
 //! but `migrate`'s warns so, once. With a cache server for the identity module, `serve` and
 //! `work`, which use its list of revoked tokens, warn once as they start
 //! when the server may evict keys, or does not say whether it does, as
@@ -57,7 +63,10 @@ use std::{
 };
 
 use database::Database;
-use platform::database::MIGRATION_LOCK;
+use platform::{
+    database::MIGRATION_LOCK,
+    testing::pooler::{Lend, Names, USED, pooler},
+};
 use sqlx::{Connection as _, PgConnection};
 
 // The tests are in a module named after the integration whose service
@@ -197,6 +206,61 @@ mod binary {
             "{stderr}"
         );
         assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+
+    #[test]
+    fn a_command_that_would_migrate_through_a_pooler_stops() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let one_for_all: Lend = |_, _| 0;
+        let pooler = runtime.block_on(pooler(one_for_all, Names::KeptApart));
+        let dir = tempfile::tempdir().expect("a new directory");
+        let not_to = ("DATABASE_RUN_MIGRATIONS", "false");
+
+        for (command, env, stops) in [
+            ("migrate", &[JWT_SECRET, not_to][..], true),
+            // Each other command migrates by default.
+            ("serve", &[JWT_SECRET], true),
+            // This one stops later: the pooler answers none of its queries.
+            ("serve", &[JWT_SECRET, not_to], false),
+        ] {
+            let output = run_binary_with(&[command], &pooler, dir.path(), dir.path(), env);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            let refused = stderr.contains("DATABASE_URL names a connection pooler that lends");
+            assert_eq!(refused, stops, "{command}: {stderr}");
+        }
+    }
+
+    #[test]
+    fn a_pooler_that_gives_statements_no_names_is_warned_of_once() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let dir = tempfile::tempdir().expect("a new directory");
+        let env = [
+            JWT_SECRET,
+            ("DATABASE_RUN_MIGRATIONS", "false"),
+            ("LOG_FORMAT", "json"),
+        ];
+        let one_each: Lend = |client, _| client;
+        // Each has run someone else's statement before.
+        let used: Lend = |client, _| USED + client;
+
+        for (lend, names, expected) in [
+            (used, Names::PassedOn, 1),
+            (one_each, Names::TakenAway, 1),
+            (used, Names::KeptApart, 0),
+            (one_each, Names::PassedOn, 0),
+        ] {
+            let pooler = runtime.block_on(pooler(lend, names));
+            let output = run_binary_with(&["serve"], &pooler, dir.path(), dir.path(), &env);
+
+            // It goes on, and stops later: the pooler answers no query of it.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!stderr.contains("the connection pooler at"), "{stderr}");
+            let lines = stdout_lines(&output);
+            let warned = warnings(&lines, "at DATABASE_URL gives its clients' prepared");
+            assert_eq!(warned, expected, "{lines:#?}");
+        }
     }
 
     #[test]
@@ -1482,6 +1546,54 @@ mod binary {
                 ),
                 0,
                 "run {run}: an index was left invalid"
+            );
+        }
+    }
+
+    /// The replicas of a first deployment. Each creates the built-in roles
+    /// and policies that it finds missing (ADR 0122).
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn servers_that_start_at_once_on_a_new_database_all_start() {
+        let admin = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+
+        for run in 1..=3 {
+            let database = Database::create(&format!("start_at_once_{run}"), &admin);
+            let migrate = command(&["migrate"], &database.url, dir.path(), &files, &[])
+                .output()
+                .expect("the binary runs");
+            let stderr = String::from_utf8_lossy(&migrate.stderr);
+            assert!(migrate.status.success(), "{stderr}");
+
+            // Port 0 has each listen on a free port.
+            let env = [
+                JWT_SECRET,
+                ("APP_HOST", "127.0.0.1"),
+                ("APP_PORT", "0"),
+                ("DATABASE_RUN_MIGRATIONS", "false"),
+            ];
+            let servers: Vec<_> = (0..3)
+                .map(|_| {
+                    let serve = command(&["serve"], &database.url, dir.path(), &files, &env);
+                    thread::spawn(move || runs_until_told_to_stop(serve, "listening"))
+                })
+                .collect();
+            for server in servers {
+                server.join().expect("each server starts");
+            }
+
+            let built_ins = count(
+                &database,
+                "SELECT (SELECT count(*) FROM access.roles WHERE built_in)
+                      + (SELECT count(*) FROM access.policies WHERE built_in)",
+            );
+            assert!(built_ins > 0);
+            assert_eq!(
+                count(&database, "SELECT count(*) FROM access.changes"),
+                built_ins,
+                "run {run}: each is created, and recorded, once"
             );
         }
     }

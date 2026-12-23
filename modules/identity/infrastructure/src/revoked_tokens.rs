@@ -634,6 +634,9 @@ impl RevokedTokens for RedisRevokedTokens {
 
 #[cfg(test)]
 mod tests {
+    use identity_domain::jobs::{
+        LIST_REVOKED_TOKENS, LISTING_BUDGET, SESSIONS_PER_JOB, SESSIONS_PER_LISTING,
+    };
     use kernel::testing::TracedErrors;
 
     use super::*;
@@ -709,5 +712,42 @@ mod tests {
         assert_eq!(on("first", start(Some(7), "second")), None);
         // An operator has the list begin again.
         assert_eq!(on("first", start(None, "gone")), None);
+    }
+
+    #[test]
+    fn the_sessions_a_flow_lists_at_a_time_fit_in_its_budget_even_at_the_commands_timeout() {
+        // One command for each session, each of which may take the cache's
+        // timeout on a server that is slow but answers. A flow lists this
+        // many at a time, and starts no more once its budget is spent: so
+        // it lists the first ones whatever the pace, and passes its budget
+        // by this much at most.
+        let sessions = u32::try_from(SESSIONS_PER_LISTING).expect("a few at most");
+        let slowest = RedisCache::TIMEOUT * sessions;
+        let budget = LISTING_BUDGET
+            .to_std()
+            .expect("a budget that is not negative");
+
+        assert!(
+            slowest <= budget,
+            "{SESSIONS_PER_LISTING} sessions may take {slowest:?}: more than a flow's budget, \
+             {budget:?}"
+        );
+    }
+
+    #[test]
+    fn a_listing_job_lists_all_its_sessions_in_one_try_even_at_the_commands_timeout() {
+        // One command for each session, each of which may take the cache's
+        // timeout on a server that is slow but answers. A try cut off at
+        // its timeout is tried again from the first session.
+        let sessions = u32::try_from(SESSIONS_PER_JOB).expect("a few hundred at most");
+        let slowest = RedisCache::TIMEOUT * sessions;
+        let spare = Duration::from_secs(10);
+
+        assert!(
+            slowest + spare <= LIST_REVOKED_TOKENS.timeout(),
+            "{SESSIONS_PER_JOB} sessions may take {slowest:?}: more than a try's {:?}, less \
+             {spare:?} to spare",
+            LIST_REVOKED_TOKENS.timeout()
+        );
     }
 }

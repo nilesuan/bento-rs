@@ -9,8 +9,8 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
-# Helpers for tests of Postgres adapters.
-testing = []
+# Helpers for tests of Postgres adapters, and a small connection pooler.
+testing = ["tokio/io-util"]
 
 [dependencies]
 kernel.workspace = true
@@ -30,14 +30,16 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
+# `v4`: the id that a process gives itself in what it exports.
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 kernel = { workspace = true, features = ["testing"] }
 # In-memory exporters, and a Sentry client that keeps its events.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 sentry = { workspace = true, features = ["test"] }
-tokio.workspace = true
-uuid.workspace = true
+# `io-util`: tests that answer as Postgres does.
+tokio = { workspace = true, features = ["io-util"] }
 
 [lints]
 workspace = true

@@ -1,12 +1,13 @@
 //! Postgres: a module's database, pools, and the migration runner.
 
-use std::{mem, num::NonZeroU32, str::FromStr as _, time::Duration};
+use std::{io, mem, num::NonZeroU32, str::FromStr as _, time::Duration};
 
 use kernel::{
     AppError, Author, Change, ChangeFilter, Direction, Page, PageRequest, TimeAndId, Timestamp,
 };
 use sqlx::{
-    Decode, Encode, PgConnection, PgPool, Postgres, QueryBuilder, Type,
+    AssertSqlSafe, Connection as _, Decode, Encode, PgConnection, PgPool, Postgres, QueryBuilder,
+    Type,
     encode::IsNull,
     error::BoxDynError,
     migrate::{MigrateError, Migrator},
@@ -16,7 +17,7 @@ use sqlx::{
     types::Uuid,
 };
 use time::{OffsetDateTime, macros::format_description};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 /// A module's database, as its Postgres adapters see it: a writer, and a
 /// reader that may lag behind it.
@@ -61,19 +62,173 @@ impl From<PgPool> for Database {
 }
 
 /// A pool for `url` that connects on first use. Fails only if the URL is
-/// not a valid connection string; [`ping`] it to know that it answers.
+/// not a valid connection string, or has `statement-cache-capacity=0`;
+/// [`ping`] it to know that it answers.
 ///
 /// A connection pooler, such as PgBouncer, may stand between the pool and
-/// Postgres (ADR 0113). So connections start without `extra_float_digits`,
-/// which sqlx sets by default and PgBouncer refuses unless it is told to
-/// ignore it. Since Postgres 12, a float is written with every digit it
-/// needs without it.
+/// Postgres, and give each connection of its own to another client after
+/// each transaction (ADR 0113). So:
+///
+/// - Connections start without `extra_float_digits`, which sqlx sets by
+///   default and PgBouncer refuses unless it is told to ignore it. Since
+///   Postgres 12, a float is written with every digit it needs without it.
+/// - Every statement has a name (ADR 0125). With
+///   `statement-cache-capacity=0`, sqlx sends them without one: it prepares
+///   a statement in one round trip and runs it in the next, and in between,
+///   another client may prepare its own on the same connection. That one
+///   then runs, with the first client's values, and without an error where
+///   both take the same types.
 pub fn pool(url: &str, max_connections: NonZeroU32) -> Result<PgPool, sqlx::Error> {
     let options = PgConnectOptions::from_str(url)?.extra_float_digits(None);
+    if turns_statement_names_off(url) {
+        return Err(sqlx::Error::Configuration(
+            "statement-cache-capacity=0 leaves statements without a name, and through a \
+             connection pooler a request could then run another request's statement: leave it out"
+                .into(),
+        ));
+    }
     Ok(PgPoolOptions::new()
         .max_connections(max_connections.get())
         .acquire_timeout(Duration::from_secs(5))
         .connect_lazy_with(options))
+}
+
+/// Whether `url` turns off sqlx's cache of prepared statements, and so
+/// their names, which only the cache uses.
+fn turns_statement_names_off(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        url.query_pairs()
+            .any(|(name, value)| name == "statement-cache-capacity" && value.parse() == Ok(0_usize))
+    })
+}
+
+/// How connections to a database reach Postgres, as [`lending`] finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Lending {
+    /// Each has a session of its own: straight to Postgres, or through a
+    /// connection pooler in session mode.
+    Sessions,
+    /// A pooler lends its own connections for one transaction at a time, and
+    /// keeps the prepared statements of its clients apart, by names of its
+    /// own.
+    Transactions,
+    /// A pooler lends them so, and gives those statements no names of its own.
+    /// It passes on those that sqlx gives, which are the same on every
+    /// connection, `sqlx_s_1` and so on, adds to them, or takes them away. So
+    /// it may mix the statements of its clients up, though nothing showed it.
+    NoNamesOfItsOwn,
+    /// A pooler lends them so, and mixes those statements up, as PgBouncer
+    /// does before 1.21 or with `max_prepared_statements = 0`: a request can
+    /// run another request's statement, with its own values (ADR 0125).
+    MixedStatements,
+}
+
+/// How connections to `pool`'s database reach Postgres. Fails when the
+/// database does not answer, as [`ping`] does, or leaves one of two
+/// connections at once without an answer for as long as `pool` waits for a
+/// connection, as a pooler in session mode does with only one left.
+///
+/// `pool` must be new: each connection here is a new one of it, and does not
+/// go back. One stays, while eight others come and go. So many come since
+/// several poolers may share one address: of nine connections to eight
+/// poolers, two reach the same one.
+pub async fn lending(pool: &PgPool) -> Result<Lending, sqlx::Error> {
+    let mut lending = Lending::Sessions;
+    let mut stays = Client::connect(pool).await?;
+    for _ in 1..=8 {
+        let mut visitor = Client::connect(pool).await?;
+        for client in [&mut stays, &mut visitor] {
+            lending = lending.max(client.lending().await?);
+            if lending == Lending::MixedStatements {
+                return Ok(lending);
+            }
+        }
+        visitor.leave().await;
+    }
+    // The last visitor's statement may have taken the place of this one's.
+    lending = lending.max(stays.lending().await?);
+    stays.leave().await;
+    Ok(lending)
+}
+
+/// One of the connections of [`lending`], with a statement of its own.
+struct Client {
+    connection: PgConnection,
+    /// In the statement and in what it answers, and in no other client's.
+    mark: Uuid,
+    /// How many times this client ran the statement.
+    ran: u32,
+    /// How long this client waits for an answer.
+    patience: Duration,
+}
+
+impl Client {
+    async fn connect(pool: &PgPool) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            connection: pool.acquire().await?.detach(),
+            mark: Uuid::now_v7(),
+            ran: 0,
+            patience: pool.options().get_acquire_timeout(),
+        })
+    }
+
+    /// Runs the statement, and says what its answer shows.
+    async fn lending(&mut self) -> Result<Lending, sqlx::Error> {
+        self.ran += 1;
+        let mark = self.mark;
+        // Whose statement ran, how many statements the session ran, this one
+        // included, since each run takes a generic plan or a custom one, and
+        // by which name the session knows it. The mark is part of the text,
+        // since a value would come with whichever statement ran.
+        let sql = format!(
+            "SELECT concat('{mark} ', sum(generic_plans + custom_plans), ' ', \
+             max(name) FILTER (WHERE statement LIKE '%{mark}%')) FROM pg_prepared_statements"
+        );
+
+        let answer = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
+        match timeout(self.patience, answer.fetch_one(&mut self.connection)).await {
+            Ok(Ok(answer)) => Ok(self.shown_by(&answer)),
+            // The statement's name "already exists", or "does not exist".
+            Ok(Err(sqlx::Error::Database(err)))
+                if matches!(err.code().as_deref(), Some("42P05" | "26000")) =>
+            {
+                Ok(Lending::MixedStatements)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(sqlx::Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "one of two connections at once got no answer within {:?}: a connection \
+                     pooler may have fewer than two left",
+                    self.patience
+                ),
+            ))),
+        }
+    }
+
+    fn shown_by(&self, answer: &str) -> Lending {
+        let mut words = answer.splitn(3, ' ');
+        let mut word = || words.next().unwrap_or_default();
+        let (mark, ran, name) = (word(), word(), word());
+        if mark != self.mark.to_string() {
+            return Lending::MixedStatements;
+        }
+        match name {
+            "sqlx_s_1" if ran == self.ran.to_string() => Lending::Sessions,
+            // sqlx prepares a statement again, by its next name, where the
+            // session does not know the first.
+            _ if name.contains("sqlx_s_2") => Lending::MixedStatements,
+            // A session lists no statement without a name.
+            _ if name.contains("sqlx_s_") || name.is_empty() => Lending::NoNamesOfItsOwn,
+            _ => Lending::Transactions,
+        }
+    }
+
+    /// Closes the connection. It answered all it was asked, so an error now
+    /// says nothing of the database.
+    async fn leave(self) {
+        let _ = self.connection.close().await;
+    }
 }
 
 /// The advisory lock that a process holds while it migrates a database, so
@@ -613,6 +768,8 @@ mod tests {
     use tokio::{io::AsyncReadExt as _, net::TcpListener};
     use uuid::Uuid;
 
+    use crate::testing::pooler::{GONE, Lend, NONE_LEFT, Names, USED, pooler};
+
     use super::*;
 
     #[tokio::test]
@@ -652,6 +809,107 @@ mod tests {
                 "user"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_url_that_leaves_statements_unnamed_is_refused() {
+        let pool = |query: &str| pool(&format!("postgres://db/app{query}"), NonZeroU32::MIN);
+
+        for query in [
+            "?statement-cache-capacity=0",
+            "?sslmode=require&statement-cache-capacity=00",
+        ] {
+            let err = pool(query).expect_err(query).to_string();
+
+            assert!(err.contains("statement-cache-capacity=0"), "{err}");
+        }
+        for query in ["", "?statement-cache-capacity=1", "?application_name=0"] {
+            assert!(pool(query).is_ok(), "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn how_a_pooler_lends_its_connections_shows() {
+        let one_each: Lend = |client, _| client;
+        let one_for_all: Lend = |_, _| 0;
+        let in_turn: Lend = |_, trip| trip % 2;
+        // Only the second client gets one that someone else had before.
+        let used: Lend = |client, _| if client == 1 { USED } else { client };
+        // Only the second client and the third reach the same one.
+        let shared: Lend = |client, _| if client == 2 { 1 } else { client };
+        // Only the last two clients reach the same one of eight poolers.
+        let of_eight: Lend = |client, _| client.min(7);
+        // Only the last client gets the first one's.
+        let at_last: Lend = |client, _| client % 8;
+        // All but the first client are gone before they close.
+        let gone: Lend = |client, _| if client == 0 { 0 } else { GONE };
+
+        for (lend, names, expected) in [
+            (one_each, Names::PassedOn, Lending::Sessions),
+            (used, Names::PassedOn, Lending::NoNamesOfItsOwn),
+            (one_each, Names::AddedTo, Lending::NoNamesOfItsOwn),
+            (one_each, Names::TakenAway, Lending::NoNamesOfItsOwn),
+            (one_each, Names::KeptApart, Lending::Transactions),
+            (one_for_all, Names::KeptApart, Lending::Transactions),
+            (in_turn, Names::KeptApart, Lending::Transactions),
+            (gone, Names::KeptApart, Lending::Transactions),
+            (one_for_all, Names::PassedOn, Lending::MixedStatements),
+            (in_turn, Names::PassedOn, Lending::MixedStatements),
+            (one_for_all, Names::TakenAway, Lending::MixedStatements),
+            (at_last, Names::TakenAway, Lending::MixedStatements),
+            (shared, Names::PassedOn, Lending::MixedStatements),
+            (of_eight, Names::PassedOn, Lending::MixedStatements),
+        ] {
+            let pool = pool(&pooler(lend, names).await, NonZeroU32::MIN).unwrap();
+
+            assert_eq!(lending(&pool).await.unwrap(), expected);
+        }
+    }
+
+    /// Each client has a connection of its own, but for one round trip: the
+    /// first client takes two for its statement, the second two, the first
+    /// one more, and the third two. What that shows is enough: nobody asks
+    /// for a tenth.
+    #[tokio::test]
+    async fn one_round_trip_on_another_connection_shows_that_statements_mix() {
+        fn but(trip: usize, on: usize, own: usize, number: usize) -> usize {
+            match number {
+                0..9 if number == trip => on,
+                0..9 => own,
+                _ => panic!("asked again"),
+            }
+        }
+        // The second client prepares its statement where the first did.
+        let taken: Lend = |client, trip| but(2, 0, client, trip);
+        // It runs it there, which runs the first client's.
+        let another: Lend = |client, trip| but(3, 0, client, trip);
+        // The third client runs the second's.
+        let another_visitor: Lend = |client, trip| but(6, 1, client, trip);
+        // The second client runs its statement where there is none, so sqlx
+        // prepares it again.
+        let unknown: Lend = |client, trip| but(3, 9, client, trip);
+
+        for lend in [taken, another, another_visitor, unknown] {
+            for names in [Names::PassedOn, Names::AddedTo] {
+                let pool = pool(&pooler(lend, names).await, NonZeroU32::MIN).unwrap();
+
+                assert_eq!(lending(&pool).await.unwrap(), Lending::MixedStatements);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pooler_with_one_connection_left_does_not_hold_up_the_start() {
+        let one_left: Lend = |client, _| if client == 0 { 0 } else { NONE_LEFT };
+        let url = pooler(one_left, Names::PassedOn).await;
+        let pool = PgPoolOptions::new()
+            .acquire_timeout(Duration::from_millis(500))
+            .connect_lazy(&url)
+            .unwrap();
+
+        let err = lending(&pool).await.unwrap_err().to_string();
+
+        assert!(err.contains("fewer than two left"), "{err}");
     }
 
     fn sql(page: &PageRequest, filtered: bool) -> String {

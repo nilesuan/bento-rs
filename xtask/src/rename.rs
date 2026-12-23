@@ -2,11 +2,14 @@
 //!
 //! The current name is the binary's name in `server/Cargo.toml`. Every
 //! occurrence of `<current>-rs` and `<current>` in files tracked by git
-//! becomes `<name>`. If the `origin` remote points somewhere new, the
-//! repository URL is rewritten to it too.
+//! becomes `<name>`, in their paths too, so that what links to a file still
+//! finds it. If the `origin` remote points somewhere new, the repository
+//! URL is rewritten to it too.
 //!
 //! Files in [`KEEP`] describe the template itself and stay true in a project
-//! made from it, so they keep the template's name.
+//! made from it, so they keep the template's name. So do the migrations: the
+//! template's are merged already, and a merged migration never changes. They
+//! hold the name in comments alone.
 
 use std::{
     fs,
@@ -14,15 +17,23 @@ use std::{
     process::Command,
 };
 
+use crate::{affected::git, migrations};
+
 /// What [`run`] changed.
 #[derive(Debug)]
 pub struct Renamed {
     pub from: String,
+    /// The files whose text held the name, by the path they have now.
     pub files: Vec<PathBuf>,
+    /// The files whose path held the name: the one they had, and the new one.
+    pub moved: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Files that are left as they are.
 const KEEP: &[&str] = &["docs/guides/new-project.md"];
+
+/// The most characters that a name may have.
+const LONGEST: usize = 64;
 
 /// Names a workspace package already uses; the binary must not take one.
 const RESERVED: &[&str] = &["kernel", "platform", "server", "web", "xtask"];
@@ -41,6 +52,7 @@ pub fn run(root: &Path, new_name: &str) -> Result<Renamed, String> {
         return Ok(Renamed {
             from: current,
             files: Vec::new(),
+            moved: Vec::new(),
         });
     }
 
@@ -51,11 +63,26 @@ pub fn run(root: &Path, new_name: &str) -> Result<Renamed, String> {
         _ => None,
     };
 
+    // Files move before any text changes, so that a rename that a move
+    // stopped can run again: `server/Cargo.toml` holds the old name still.
+    // Where the new name holds the old one, what had moved must go back
+    // first, or its path would be renamed twice.
+    let moved = moves(root, &current, new_name)?;
+    for (from, to) in &moved {
+        root.join(to)
+            .parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .map_err(|err| format!("could not move {}: {err}", from.display()))?;
+        // Git moves it, so that it tracks the new path as it did the old, and
+        // `git diff` and `git commit --all` don't pass the file over.
+        git(
+            root,
+            &["mv", "--", &from.to_string_lossy(), &to.to_string_lossy()],
+        )?;
+    }
+
     let mut files = Vec::new();
-    for relative in tracked_files(root)? {
-        if is_kept(&relative) {
-            continue;
-        }
+    for relative in files_to_rename(root)? {
         let path = root.join(&relative);
         // Skips binary files, and files deleted but not yet committed.
         let Ok(text) = fs::read_to_string(&path) else {
@@ -71,15 +98,40 @@ pub fn run(root: &Path, new_name: &str) -> Result<Renamed, String> {
     Ok(Renamed {
         from: current,
         files,
+        moved,
     })
 }
 
+/// Whether a file is left as it is: one in [`KEEP`], or a migration.
 fn is_kept(relative: &Path) -> bool {
-    KEEP.iter().any(|kept| relative == Path::new(kept))
+    KEEP.iter().any(|kept| relative == Path::new(kept)) || migrations::module_of(relative).is_some()
+}
+
+/// The files whose path holds the name, each with the path it gets. Refuses
+/// one that would replace another file.
+fn moves(root: &Path, current: &str, new: &str) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let exists = |path: &Path| fs::symlink_metadata(root.join(path)).is_ok();
+    let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for from in files_to_rename(root)? {
+        let to = PathBuf::from(rename_text(&from.to_string_lossy(), current, new, None));
+        // A file deleted but not yet committed has nothing to move.
+        if to == from || !exists(&from) {
+            continue;
+        }
+        if exists(&to) || moves.iter().any(|(_, taken)| *taken == to) {
+            return Err(format!(
+                "{} would become {}, which is another file's path; move one of them first",
+                from.display(),
+                to.display()
+            ));
+        }
+        moves.push((from, to));
+    }
+    Ok(moves)
 }
 
 fn validate(name: &str) -> Result<(), String> {
-    let well_formed = name.len() <= 64
+    let well_formed = name.len() <= LONGEST
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && name.split('-').all(|part| {
             !part.is_empty()
@@ -190,7 +242,8 @@ fn normalize_remote(url: &str) -> Option<String> {
     Some(https.strip_suffix(".git").unwrap_or(https).to_owned())
 }
 
-fn tracked_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+/// The files that git tracks, but for those that keep the template's name.
+fn files_to_rename(root: &Path) -> Result<Vec<PathBuf>, String> {
     let output = Command::new("git")
         .args(["ls-files", "-z"])
         .current_dir(root)
@@ -204,6 +257,7 @@ fn tracked_files(root: &Path) -> Result<Vec<PathBuf>, String> {
         .split(|&byte| byte == 0)
         .filter(|path| !path.is_empty())
         .map(|path| PathBuf::from(String::from_utf8_lossy(path).into_owned()))
+        .filter(|path| !is_kept(path))
         .collect())
 }
 
@@ -214,6 +268,188 @@ fn read(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Fixture, agents};
+
+    /// A project called `alpha` that holds `files` too, all tracked by git.
+    fn project(files: &[(&str, &str)]) -> Fixture {
+        let project = Fixture::new();
+        project.write("Cargo.toml", "[workspace]\nmembers = [\"server\"]\n");
+        project.write("server/Cargo.toml", "[[bin]]\nname = \"alpha\"\n");
+        for (path, text) in files {
+            project.write(path, text);
+        }
+        git(&project.0, &["init", "--quiet"]).expect("a repository");
+        git(&project.0, &["add", "--all"]).expect("tracked files");
+        project
+    }
+
+    fn text(project: &Fixture, path: &str) -> String {
+        fs::read_to_string(project.0.join(path)).expect("a file")
+    }
+
+    #[test]
+    fn leaves_every_migration_as_it_is() {
+        let migration = "modules/users/infrastructure/migrations/20261201000000_alpha.sql";
+        let sql = "-- What it acted on: urn:alpha::users:user/<id>.\nSELECT 1;\n";
+        let project = project(&[(migration, sql), ("README.md", "# alpha\n")]);
+
+        let renamed = run(&project.0, "shop").expect("a rename");
+
+        assert_eq!(text(&project, "README.md"), "# shop\n");
+        assert_eq!(text(&project, migration), sql);
+        assert_eq!(
+            renamed.files,
+            ["README.md", "server/Cargo.toml"].map(PathBuf::from)
+        );
+        assert!(renamed.moved.is_empty());
+    }
+
+    /// The template's name, in two parts, so that `rename` leaves it as it is.
+    const TEMPLATE: &str = concat!("ben", "to");
+
+    /// Whether `root` is the template's own checkout, not a project's.
+    fn is_the_template(root: &Path) -> bool {
+        let manifest = read(&root.join("server/Cargo.toml")).expect("a manifest");
+        binary_name(&manifest).as_deref() == Some(TEMPLATE)
+    }
+
+    /// A project would keep the template's name where SQL holds it: in the
+    /// `urn:…` of a policy, say, which would match none of its resources.
+    #[test]
+    fn the_templates_migrations_hold_its_name_in_comments_alone() {
+        let root = crate::workspace_root();
+        if !is_the_template(&root) {
+            return; // A project's migrations may say what they like.
+        }
+        for migration in migrations::all(&root).expect("the migrations") {
+            let sql = read(&root.join(&migration.path)).expect("a migration");
+            for (line, sql) in (1..).zip(sql.lines()) {
+                let code = sql.split("--").next().unwrap_or(sql);
+                assert!(
+                    !code.contains(TEMPLATE),
+                    "{}:{line} holds the template's name outside a comment, and a project would \
+                     keep it, since `cargo xtask rename` leaves migrations as they are: leave the \
+                     name out",
+                    migration.path.display()
+                );
+            }
+        }
+    }
+
+    /// The `AGENTS.md` files hold the name, and a longer one takes room that
+    /// they have here: a project's first `cargo test` would then fail.
+    #[test]
+    fn the_templates_instructions_leave_room_for_the_longest_name() {
+        let root = crate::workspace_root();
+        if !is_the_template(&root) {
+            return; // A project's hold its own name, and `agents` counts them.
+        }
+        let longest = "x".repeat(LONGEST);
+        validate(&longest).expect("a name that a project may have");
+        let (mut files, unreadable) = agents::read(&root);
+        assert_eq!(unreadable, Vec::<String>::new());
+        assert!(files.iter().any(|file| file.path == agents::AGENTS));
+        for file in &mut files {
+            file.text = rename_text(&file.text, TEMPLATE, &longest, None);
+        }
+
+        let problems = agents::problems(&files);
+
+        assert!(
+            problems.is_empty(),
+            "`cargo xtask architecture` would refuse a new project whose name has {LONGEST} \
+             characters, the most that `cargo xtask rename` takes: {problems:#?}"
+        );
+    }
+
+    #[test]
+    fn moves_a_file_named_after_the_template_to_where_its_links_point() {
+        let project = project(&[
+            (
+                "docs/README.md",
+                "[1](1-ship-alpha.md), [2](alpha-rs/2.md)\n",
+            ),
+            ("docs/1-ship-alpha.md", "# Ship alpha\n"),
+            ("docs/alpha-rs/2.md", "# Two\n"),
+        ]);
+
+        let mut renamed = run(&project.0, "shop").expect("a rename");
+
+        assert_eq!(
+            text(&project, "docs/README.md"),
+            "[1](1-ship-shop.md), [2](shop/2.md)\n"
+        );
+        assert_eq!(text(&project, "docs/1-ship-shop.md"), "# Ship shop\n");
+        assert_eq!(text(&project, "docs/shop/2.md"), "# Two\n");
+        assert!(!project.0.join("docs/1-ship-alpha.md").exists());
+        assert!(!project.0.join("docs/alpha-rs/2.md").exists());
+        renamed.moved.sort();
+        assert_eq!(
+            renamed.moved,
+            [
+                ("docs/1-ship-alpha.md", "docs/1-ship-shop.md"),
+                ("docs/alpha-rs/2.md", "docs/shop/2.md"),
+            ]
+            .map(|(from, to)| (PathBuf::from(from), PathBuf::from(to)))
+        );
+        // An untracked file is one that `git commit --all` leaves out.
+        assert_eq!(
+            git(&project.0, &["ls-files", "docs"]).expect("the tracked files"),
+            "docs/1-ship-shop.md\ndocs/README.md\ndocs/shop/2.md\n"
+        );
+    }
+
+    #[test]
+    fn a_file_deleted_but_not_yet_committed_stays_deleted() {
+        let project = project(&[("docs/alpha.md", "One\n")]);
+        fs::remove_file(project.0.join("docs/alpha.md")).expect("a file to delete");
+
+        let renamed = run(&project.0, "shop").expect("a rename");
+
+        assert!(renamed.moved.is_empty());
+        assert!(!project.0.join("docs/shop.md").exists());
+    }
+
+    #[test]
+    fn refuses_to_put_a_file_in_anothers_place_and_changes_nothing() {
+        for other in ["docs/shop.md", "docs/alpha-rs.md"] {
+            let files = [
+                ("README.md", "# alpha\n"),
+                // Git lists it first, and it is free to move.
+                ("docs/1-alpha.md", "First\n"),
+                ("docs/alpha.md", "One\n"),
+                (other, "Another\n"),
+            ];
+            let project = project(&files);
+
+            let refusal = run(&project.0, "shop").expect_err("two files, one path");
+
+            assert!(refusal.contains("docs/shop.md"), "{refusal}");
+            for (path, unchanged) in files {
+                assert_eq!(text(&project, path), unchanged);
+            }
+        }
+    }
+
+    #[test]
+    fn a_rename_that_a_move_stopped_changed_no_text_and_can_run_again() {
+        let project = project(&[("README.md", "# alpha\n"), ("docs/alpha.md", "One\n")]);
+        // Git moves nothing while another of its commands holds this file, or
+        // left it behind.
+        let lock = project.0.join(".git/index.lock");
+        fs::write(&lock, "").expect("a lock");
+
+        run(&project.0, "shop").expect_err("a repository in use");
+
+        assert_eq!(text(&project, "README.md"), "# alpha\n");
+        assert_eq!(text(&project, "docs/alpha.md"), "One\n");
+
+        fs::remove_file(&lock).expect("a lock to remove");
+        run(&project.0, "shop").expect("a rename");
+
+        assert_eq!(text(&project, "README.md"), "# shop\n");
+        assert_eq!(text(&project, "docs/shop.md"), "One\n");
+    }
 
     #[test]
     fn renames_both_forms_in_one_pass() {
@@ -303,6 +539,8 @@ mod tests {
         ] {
             assert!(validate(bad).is_err(), "{bad}");
         }
+        assert!(validate(&"x".repeat(64)).is_ok());
+        assert!(validate(&"x".repeat(65)).is_err());
     }
 
     #[test]

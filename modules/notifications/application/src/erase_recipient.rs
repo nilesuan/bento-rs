@@ -39,7 +39,7 @@ impl UserEraser for EraseRecipient {
 
 #[cfg(test)]
 mod tests {
-    use kernel::{Clock, FixedClock, SystemClock, TimeDelta, Timestamp};
+    use kernel::{Clock, FixedClock, SystemClock, TimeDelta, Timestamp, testing::FakeJobs};
     use notifications_domain::Message;
     use notifications_infrastructure::InMemoryNotificationRepository;
     use uuid::Uuid;
@@ -53,15 +53,19 @@ mod tests {
         to: &str,
         at: Timestamp,
     ) {
-        QueueEmail::new(outbox.clone(), Arc::new(FixedClock(at)))
-            .execute(QueueEmailInput {
-                account_id: account,
-                to: to.to_owned(),
-                subject: "Confirm your email address".to_owned(),
-                body: "https://app.example/verify?token=secret".to_owned(),
-            })
-            .await
-            .unwrap();
+        QueueEmail::new(
+            outbox.clone(),
+            Arc::new(FakeJobs::new()),
+            Arc::new(FixedClock(at)),
+        )
+        .execute(QueueEmailInput {
+            account_id: account,
+            to: to.to_owned(),
+            subject: "Confirm your email address".to_owned(),
+            body: "https://app.example/verify?token=secret".to_owned(),
+        })
+        .await
+        .unwrap();
     }
 
     fn left(outbox: &InMemoryNotificationRepository) -> Vec<(Option<Uuid>, String, Timestamp)> {

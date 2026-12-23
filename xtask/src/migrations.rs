@@ -140,7 +140,7 @@ pub fn changes(root: &Path, base: &str) -> Result<Changes, String> {
 }
 
 /// The module whose migration this is, if it is one.
-fn module_of(path: &Path) -> Option<String> {
+pub(crate) fn module_of(path: &Path) -> Option<String> {
     let parts: Vec<&str> = path.iter().filter_map(|part| part.to_str()).collect();
     match parts.as_slice() {
         ["modules", module, "infrastructure", "migrations", file] if file.ends_with(".sql") => {

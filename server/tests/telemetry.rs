@@ -7,6 +7,7 @@
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 
 use std::{
+    collections::BTreeSet,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     process::{Child, Command, Stdio},
@@ -14,6 +15,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+use uuid::Uuid;
 
 #[path = "support/database.rs"]
 mod database;
@@ -119,9 +122,25 @@ mod binary {
     }
 
     fn contains(haystack: &[u8], needle: &str) -> bool {
-        haystack
+        after(haystack, needle).is_some()
+    }
+
+    /// What follows `needle` in `haystack`.
+    fn after<'a>(haystack: &'a [u8], needle: &str) -> Option<&'a [u8]> {
+        let start = haystack
             .windows(needle.len())
-            .any(|window| window == needle.as_bytes())
+            .position(|window| window == needle.as_bytes())?;
+        Some(&haystack[start + needle.len()..])
+    }
+
+    /// The text that an export's resource gives the attribute `key`. In
+    /// protobuf, its value follows its key: field 2, a message whose field 1
+    /// is the text, each after its length, which one byte holds here.
+    fn resource_text(body: &[u8], key: &str) -> Option<String> {
+        let [0x12, _, 0x0a, length, rest @ ..] = after(body, key)? else {
+            return None;
+        };
+        String::from_utf8(rest.get(..usize::from(*length))?.to_vec()).ok()
     }
 
     #[test]
@@ -154,6 +173,7 @@ mod binary {
                     ),
                     ("OTEL_EXPORTER_OTLP_HEADERS", "x-api-key=k3y"),
                     ("OTEL_SERVICE_NAME", "telemetry-test"),
+                    ("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=shop"),
                     // Send soon, rather than every few seconds.
                     ("OTEL_BSP_SCHEDULE_DELAY", "100"),
                     ("OTEL_BLRP_SCHEDULE_DELAY", "100"),
@@ -196,7 +216,21 @@ mod binary {
                 "the service is named: {}",
                 export.path
             );
+            assert_eq!(
+                resource_text(&export.body, "service.namespace").as_deref(),
+                Some("shop"),
+                "the environment's attributes are there: {}",
+                export.path
+            );
         }
+        // The process, which every signal names alike.
+        let instances: BTreeSet<_> = exports
+            .iter()
+            .map(|export| resource_text(&export.body, "service.instance.id"))
+            .collect();
+        assert_eq!(instances.len(), 1, "{instances:?}");
+        let instance = instances.into_iter().flatten().next().expect("an id");
+        assert!(Uuid::parse_str(&instance).is_ok(), "{instance}");
         // The request's span, named after its route; it may come in a later
         // batch than the first.
         let deadline = Instant::now() + Duration::from_secs(10);

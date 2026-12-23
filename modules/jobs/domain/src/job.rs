@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use kernel::{Job, JobKind, TimeDelta, Timestamp};
 use sha2::{Digest, Sha256};
@@ -226,7 +226,8 @@ impl QueuedJob {
     }
 
     /// When a worker that does not know its kind first passed it over,
-    /// leaving it for one that does, if one has since its last try ended
+    /// leaving it for one that does, if one has since a worker that knows
+    /// the kind last gave it back
     /// ([`JobQueue::pass_over`](crate::JobQueue::pass_over)).
     pub fn passed_over_at(&self) -> Option<Timestamp> {
         self.passed_over_at
@@ -421,8 +422,9 @@ pub fn retry_delay(id: JobId, attempts: u32) -> TimeDelta {
 /// After that, the next worker to meet it keeps it as a dead job, where an
 /// admin sees it and can retry it once a worker that knows the kind runs.
 /// A try by a worker that knows the kind starts the count again only once
-/// it ends and gives the job back ([`JobQueue::retry`](crate::JobQueue::retry)):
-/// one that never ends, as when its worker stops, does not.
+/// it ends and gives the job back, to be tried again
+/// ([`JobQueue::retry`](crate::JobQueue::retry)) or because its handler puts
+/// it off: one that never ends, as when its worker stops, does not.
 pub const UNKNOWN_KIND_PATIENCE: TimeDelta = TimeDelta::hours(24);
 
 /// How long a job waits after a worker that does not know its kind passes
@@ -432,6 +434,17 @@ pub const UNKNOWN_KIND_PATIENCE: TimeDelta = TimeDelta::hours(24);
 /// a rollback, costs a claim every 5 minutes.
 pub fn pass_over_delay(passed_over_for: TimeDelta) -> TimeDelta {
     passed_over_for.clamp(TimeDelta::seconds(15), TimeDelta::minutes(5))
+}
+
+/// How long a job waits when its handler asks to run it `wait` from now
+/// ([`AppError::retry_after`](kernel::AppError::retry_after)): as long as it
+/// asks, but a second at least, so that a job put off again and again does
+/// not keep a worker busy, and a day at most, after which its handler is
+/// asked again.
+pub fn put_off_delay(wait: Duration) -> TimeDelta {
+    TimeDelta::from_std(wait)
+        .unwrap_or(TimeDelta::MAX)
+        .clamp(TimeDelta::seconds(1), TimeDelta::days(1))
 }
 
 /// A number from 0 to 1023, the same for the same id and try, and spread
@@ -476,6 +489,20 @@ mod tests {
         assert_eq!([wait(0), wait(15), wait(40), wait(300)], [15, 15, 40, 300]);
         assert_eq!(wait(86_400), 300);
         assert!(UNKNOWN_KIND_PATIENCE >= TimeDelta::hours(1));
+    }
+
+    #[test]
+    fn a_job_put_off_waits_as_long_as_asked_from_a_second_to_a_day() {
+        assert_eq!(put_off_delay(Duration::ZERO), TimeDelta::seconds(1));
+        assert_eq!(
+            put_off_delay(Duration::from_millis(1_500)),
+            TimeDelta::milliseconds(1_500)
+        );
+        assert_eq!(
+            put_off_delay(Duration::from_secs(60)),
+            TimeDelta::minutes(1)
+        );
+        assert_eq!(put_off_delay(Duration::MAX), TimeDelta::days(1));
     }
 
     #[test]

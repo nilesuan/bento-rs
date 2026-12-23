@@ -9,14 +9,19 @@ Each can be on without the others, and switching between backends is a matter of
 
 ## What is recorded
 
-- **Every request is a span** named after its route, such as `GET /api/v1/orders/{id}`, with the attributes of the [OpenTelemetry HTTP conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/): the method, the route, the status code, the path (never the query string) and the request ID. A 5xx marks the span as an error. A request whose caller sends a `traceparent` header continues the caller's trace.
+Build dashboards and alerts on the names under [Stable names](../product/observability-plan.md#stable-names): a release changes one only with notice in the [changelog](../../CHANGELOG.md) and, from 1.0.0 on, exports both names first where it can ([ADR 0110](../adr/0110-promise-the-names-of-spans-metrics-and-attributes.md)). Log messages may change in any release.
+
+- **Every request is a span** named after its route, such as `GET /api/v1/orders/{id}`, with the attributes of the [OpenTelemetry HTTP conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/): the method, the route, the status code, the path (never the query string) and the request ID. A 5xx marks the span as an error, and so does a GraphQL operation that the server failed, although it answers 200. A request whose caller sends a `traceparent` header continues the caller's trace. A request may be answered while a job that it queued is still on its way to the queue, as one that sends an email is: the span that queued it, the request's or a GraphQL operation's, lasts until the job is queued, which may take a minute while the queue is slow, but its measure, below, does not.
 - **Every request is measured**: `http.server.request.duration`, a histogram in seconds, by method, route and status code (`http_server_request_duration_seconds` in Prometheus). Never by path, so that ids in URLs do not make a series each.
-- **Each log event** goes to stdout, and to OpenTelemetry as a log record. Inside a request, it carries the request's trace and span IDs, so a backend can show the logs of a trace. On stdout, they carry `request_id`, and `trace_id` while traces are exported.
+- **Every GraphQL operation is a span** inside its request's, named after its type, `query` or `mutation`, with the name that the client gave it in `graphql.operation.name`. A batch of three has three. Its duration goes into `api.graphql.operation.duration`, a histogram in seconds, by type. A failed operation answers 200, so the request's metric counts it as a success: here, `error.type` says why it failed, on both. It is the error's `reason`, such as `users.email_taken`, or `_OTHER` where GraphQL itself refused the operation. Of several errors, the server's own counts, or else the first. With `internal`, the server failed it, and the span is an error. Neither holds the query or its variables, in which callers send passwords ([ADR 0111](../adr/0111-give-each-graphql-operation-a-span-and-a-duration.md)).
+- **Each log event** goes to stdout, and to OpenTelemetry as a log record. Inside a request, it carries the ID of the request's trace and that of the span it is in, the request's or a GraphQL operation's, so a backend can show the logs of a trace. On stdout, they carry `request_id`, and `trace_id` while traces are exported.
 - **Errors**: an internal error is logged once, at `ERROR`, with its cause as the error value, so that trackers get the cause's type and the errors that caused it, and with the error's `Debug` in `details`, for the logs: its kind, its code and each cause's message, never a cause's own `Debug`, which for a database error quotes the row's values.
-- **The notification worker** counts deliveries: `notifications.deliveries`, by `outcome` (`sent`, `retrying`, `failed`).
+- **An email** is sent by a job, `notifications:SendEmail`, so it is measured as every job is, below: `outcome` is `done` for one sent, or found sent already, `retried` for one to try again, `put_off` for one that waits, such as for its turn or while the provider refuses the sender, and `dead` for one given up on, whose reason is in the outbox ([send email](send-email.md#when-sending-fails)).
 - **The limits on attempts** count what they refuse: `identity.attempts.refused`, by `flow` (`sign_in`, `sign_up`, `password_reset`, `email_verification`, `client_credentials`), never by address or account. A rise in one flow is someone guessing passwords or sending emails in bulk, or a limit too low for your users ([ADR 0038](../adr/0038-limit-attempts.md)).
-- **Every try of a background job is a span**, `job <kind>` (`job files:DeleteContent`), of kind consumer, with `job.id`, `job.kind`, `job.attempt` and `job.outcome`. It starts a trace of its own, linked to the trace of the request that queued the job, so that hours of retries do not stretch that request's trace. Its duration goes into `jobs.try.duration`, a histogram in seconds, by `job.kind` and `outcome` (`done`, `retried`, `dead`). A job that dies is logged at `ERROR`, and reaches Sentry: as `job <kind>` when a try killed it.
+- **Feature checks are counted**: `features.checks`, each time a use case asks whether a feature is on, by `feature_flag.key`, the feature's name, and `feature_flag.result.variant`, `on` or `off`, and never by caller. It shows how often a feature is asked for, and how often it is on, before you remove its flag ([feature flags](../architecture.md#feature-flags)). `off` also counts the checks of a feature that no module declares, and of one whose rollout could not be read, each of which a `WARN` says. Whether a feature is on for everyone, its rollout says, not the count, which leaves out a client that lists what is on for it (`GET /api/v1/features/enabled`), and a check cut short, by its request's or its job's timeout or by a caller that leaves.
+- **Every try of a background job is a span**, `job <kind>` (`job files:DeleteContent`), of kind consumer, with `job.id`, `job.kind`, `job.attempt` and `job.outcome`. It starts a trace of its own, linked to the trace of the request that queued the job, so that hours of retries do not stretch that request's trace. Its duration goes into `jobs.try.duration`, a histogram in seconds, by `job.kind` and `outcome` (`done`, `retried`, `dead`, or `put_off` for a job that could not run yet, which is no failure and counts no try). A job that dies is logged at `ERROR`, and reaches Sentry: as `job <kind>` when a try killed it.
 - **The service** is named in every export: `service.name` (`bento`, or `OTEL_SERVICE_NAME`) and `service.version` (the binary's version), with anything in `OTEL_RESOURCE_ATTRIBUTES`, which wins over the binary's own.
+- **The process** is `service.instance.id`: a random UUID that each one makes as it starts, so that the metrics of two instances stay apart. In Prometheus it is the label `instance`, and each start begins new series: sum over it for the whole service. Loki makes it a label too, so each start also begins new streams, unless you [leave it out of the labels](https://grafana.com/docs/loki/latest/get-started/labels/modify-default-labels/), as Loki now recommends. For names that you recognise, set `service.instance.id` in `OTEL_RESOURCE_ATTRIBUTES`, a different one for each process, such as the pod's name where each release makes new pods. In Kubernetes, `$(POD_NAME)` is filled in only if `POD_NAME` comes [before it](https://kubernetes.io/docs/tasks/inject-data-application/define-interdependent-environment-variables/) in the container's `env`: otherwise every pod exports that text.
 - **The commit** the binary was built from is `vcs.ref.head.revision`, OpenTelemetry's [convention](https://opentelemetry.io/docs/specs/semconv/registry/attributes/vcs/) for it, when the build named it, as the image's does: [below](#name-the-commit). At start, the log's `starting` line names the version and the commit.
 
 Exporting adds no work to requests: batches leave from background threads. A backend that does not answer gets the export again, up to 3 times. Then the batch is dropped, and a warning and an error go to stdout. On shutdown, the server sends what is still pending, giving each signal up to 5 seconds.
@@ -34,7 +39,7 @@ OpenTelemetry's settings are [its standard variables](https://opentelemetry.io/d
 | `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER`, `OTEL_LOGS_EXPORTER` | `otlp` once an endpoint is set | `none` turns a signal off; `otlp` turns it on, to `http://localhost:4318` if no endpoint is set |
 | `OTEL_SDK_DISABLED` | `false` | `true` turns off every signal |
 | `OTEL_SERVICE_NAME` | `bento` | The service, as backends show it |
-| `OTEL_RESOURCE_ATTRIBUTES` | none | More about the service, such as `deployment.environment.name=production,service.namespace=shop` |
+| `OTEL_RESOURCE_ATTRIBUTES` | none | More about the service, such as `deployment.environment.name=production,service.namespace=shop`, or a `service.instance.id` of your own for [the process](#what-is-recorded) |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | The only protocol built in: [below](#limits) |
 | `OTEL_EXPORTER_OTLP_COMPRESSION` | none | `gzip`, or `none` |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | How long an export may take, in milliseconds |
@@ -43,7 +48,7 @@ OpenTelemetry's settings are [its standard variables](https://opentelemetry.io/d
 | `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT`, `OTEL_EXPORTER_OTLP_LOGS_TIMEOUT` | unset | One signal's timeout, in place of the shared one |
 | `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `cumulative` | `delta` for the backends that want it: New Relic, Dynatrace, Datadog. Or `lowmemory` |
 | `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | `parentbased_always_on` | Which traces to keep: `parentbased_traceidratio` with `0.1` keeps a tenth of new traces, and follows callers' decisions |
-| `OTEL_PROPAGATORS` | `tracecontext,baggage` | The headers that carry a caller's trace into a request; `none` to ignore them |
+| `OTEL_PROPAGATORS` | `tracecontext,baggage` | The headers that carry a caller's trace into a request; `none` to ignore them. A job keeps the trace of the request that queued it whatever this says, and never its `baggage` ([ADR 0124](../adr/0124-keep-a-jobs-trace-without-its-callers-baggage.md)) |
 | `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | How often metrics are sent, in milliseconds |
 | `OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BLRP_SCHEDULE_DELAY` | `5000`, `1000` | How long spans and log records wait to be sent in a batch, in milliseconds |
 | `SENTRY_DSN` | unset: Sentry is off | The Sentry project to report to. Keep it in your secret store, as it lets anyone send events to the project; it never reaches the logs. It must be `https://`, unless Sentry runs on this machine |
@@ -208,16 +213,17 @@ Any backend that takes OTLP over HTTP works the same way: its endpoint in `OTEL_
 **Events and spans**, anywhere, inner layers included, with `tracing`:
 
 ```rust
-#[tracing::instrument(skip_all, fields(order_id = %id))]
+#[tracing::instrument(name = "orders.charge", skip_all, fields(order.id = %id))]
 async fn charge(&self, id: OrderId, amount: Money) -> Result<Receipt, AppError> {
     tracing::info!(amount_cents = amount.cents(), "charging the card");
     // …
 }
 ```
 
-- **The span** becomes a child of the request's span in the trace, and the event a log record in the same trace.
+- **The span** becomes a child of the one that it runs in, the request's or a GraphQL operation's, and the event a log record in the same trace.
 - **Name spans** after what they do, never after an id: ids go in fields.
 - **Use the [semantic conventions](https://opentelemetry.io/docs/specs/semconv/)'** names for attributes that have one.
+- **Give a field a whole number as an `i64`**, such as `job.attempt = i64::from(attempt)`: `tracing-opentelemetry` exports an unsigned one, such as a `u32` or a `usize`, as text.
 - **Never record a secret or personal data**: whatever is logged goes to every backend.
 - **Don't log errors that you return**: `shared/web` logs internal errors once, at the edge.
 - **Work outside a request**, such as a worker's, logs its errors at `ERROR`, with `std::error::Error` in scope: `tracing::error!(error = err.source().unwrap_or(&err), details = ?err, "…")`.
@@ -225,7 +231,7 @@ async fn charge(&self, id: OrderId, amount: Money) -> Result<Receipt, AppError> 
   - **`details` keeps the whole error in the logs**, code and causes included: its kind, code and message, and each cause's message. JSON logs and OpenTelemetry keep only an error value's message.
   - **Log the `AppError`, `?err`, never `?` of its cause, nor of a database error that you have not made an `AppError` of yet.** An `AppError`'s `Debug` prints each cause's message, never the cause's own `Debug`, which may hold what no log may: sqlx's prints Postgres's detail, which quotes the row that broke a unique, check or not-null constraint, such as `Key (email)=(ada@example.com) already exists.` A message that quotes an input, such as Postgres's `invalid input syntax for type uuid: "…"`, is still logged as it is ([KI-18](../product/known-issues.md)).
 
-**Metrics** come from OpenTelemetry's API, which inner layers may not use (the architecture test says so). Count where the I/O is: in an adapter, or in `server` from what a use case returns, as `server/src/worker.rs` counts deliveries.
+**Metrics** come from OpenTelemetry's API, which inner layers may not use (the architecture test says so). Count where the I/O is: in an adapter, or in `server` from what a use case returns, as `server/src/jobs.rs` times each try of a job by its outcome.
 
 ```rust
 use opentelemetry::{KeyValue, global};
@@ -234,10 +240,12 @@ let placed = global::meter(env!("CARGO_PKG_NAME"))
     .u64_counter("orders.placed")
     .with_unit("{order}")
     .build();
-placed.add(1, &[KeyValue::new("channel", "web")]);
+placed.add(1, &[KeyValue::new("order.channel", "web")]);
 ```
 
 Give a metric attributes of few values, such as an outcome, a route or a status, and never an id or a path: each value makes a series.
+
+**A new name is a promise.** Give each span, metric and attribute that the server exports, a module's too, a row under [Stable names](../product/observability-plan.md#stable-names), and have `do_what_is_recorded()`, in `server/tests/telemetry_names.rs`, do what records it: that test compares what comes out with the list, and fails while they differ.
 
 ## When nothing arrives
 

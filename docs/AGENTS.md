@@ -3,7 +3,7 @@
 These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules apply here too. People and agents read the same docs: neither has a copy of its own.
 
 - **Decision records** ([adr/](adr/README.md)) hold one decision each, numbered in order.
-  - Never rewrite an accepted one. Write a new one, and mark the old one `superseded by NNNN`, or `amended by NNNN` when the new one changes only part of it.
+  - Never rewrite an accepted one. Write a new one, and mark the old one `superseded by NNNN`, or `amended by NNNN` when the new one changes only part of it. Only its links are repaired in place.
   - Add each new one to the index.
 - **Guides** are worked examples, checked against the code. When the code they show changes, change them in the same pull request, and run what they show.
 - **The product's documents** ([product/register.md](product/register.md)) hold the release's scope, risks, known issues and evidence:
@@ -11,5 +11,5 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
   - Evidence names the commit, the CI run and the date. What did not run says NOT RUN, and a number nobody measured says Not measured. Never present a plan as a result.
   - Name roles, such as Maintainer, never people.
 - **Dates are absolute, and in UTC** (2026-12-05, from `date -u +%F`), as everywhere ([the root's AGENTS.md](../AGENTS.md#definition-of-done)): never "last week" or the writer's local date. A time names its zone, as in 07:16Z.
-- **Links are relative, and must resolve**, anchors included.
+- **Links are relative, and must resolve**, anchors included: `cargo xtask architecture`, which `cargo test` runs, names each one that does not ([ADR 0089](adr/0089-check-that-markdown-links-resolve.md)).
 - **CHANGELOG.md** gets an entry under Unreleased for each notable change. A fix says what a project made from the template must change to get it.

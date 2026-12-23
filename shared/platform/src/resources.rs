@@ -12,7 +12,7 @@ use sqlx::PgPool;
 use crate::{
     cache::{self, Cache, MemoryCache, Namespaced, RedisCache, RedisConnection},
     config::{Config, Endpoint},
-    database::{self, Database},
+    database::{self, Database, Lending},
 };
 
 /// What a module is given: its database, and its cache.
@@ -35,9 +35,10 @@ pub struct ModuleResources {
 /// module shares one pool of the central database.
 pub struct Resources {
     modules: BTreeMap<String, ModuleResources>,
-    /// Each distinct pool, with the variable that first named its URL.
-    pools: Vec<(String, PgPool)>,
-    /// Each distinct cache connection, likewise.
+    /// Each distinct pool, with its URL and the variable that first named it.
+    pools: Vec<(Endpoint, PgPool)>,
+    /// Each distinct cache connection, with the variable that first named its
+    /// URL.
     caches: Vec<(String, RedisConnection)>,
 }
 
@@ -56,17 +57,60 @@ pub enum ResourceError {
         variable: String,
         cause: Box<dyn StdError + Send + Sync>,
     },
+    /// See [`Lending::MixedStatements`].
+    #[error(
+        "the connection pooler at {0} does not keep its clients' prepared statements apart, so a \
+         request could run another request's statement: PgBouncer keeps them apart from 1.21 on, \
+         with max_prepared_statements above 0"
+    )]
+    MixesStatements(String),
+    /// See [`Lending::Transactions`] and [`Lending::NoNamesOfItsOwn`]. The
+    /// lock of a process that migrates, and what it sets for its session,
+    /// would stay with the pooler.
+    #[error(
+        "{0} names a connection pooler that lends its connections for one transaction at a time, \
+         and migrations need a session of their own: run `migrate` with a URL that names Postgres \
+         itself, and set DATABASE_RUN_MIGRATIONS=false for every other command"
+    )]
+    MigratesThroughAPooler(String),
     #[error("no module named {0:?} was configured")]
     UnknownModule(String),
 }
 
 impl Resources {
     /// Sets up every module's database and cache, then checks that every
-    /// database answers. Caches are not checked: see
+    /// database answers, and that no connection pooler in front of one
+    /// mixes up its clients' statements, or, where this process `migrates`,
+    /// stands in the way of that. Caches are not checked: see
     /// [`check_caches`](Self::check_caches).
-    pub async fn connect(config: &Config) -> Result<Self, ResourceError> {
+    pub async fn connect(config: &Config, migrates: bool) -> Result<Self, ResourceError> {
         let resources = Self::new(config)?;
-        resources.check_databases().await?;
+        for (endpoint, pool) in &resources.pools {
+            let variable = &endpoint.variable;
+            // Each module's migrations run on its writer.
+            let mut writers = config
+                .modules
+                .values()
+                .map(|module| &module.database.writer);
+            let migrates_here = migrates && writers.any(|writer| writer.url == endpoint.url);
+
+            match database::lending(pool).await {
+                Err(err) => return Err(unavailable(variable, err)),
+                Ok(Lending::MixedStatements) => {
+                    return Err(ResourceError::MixesStatements(variable.clone()));
+                }
+                Ok(Lending::Transactions | Lending::NoNamesOfItsOwn) if migrates_here => {
+                    return Err(ResourceError::MigratesThroughAPooler(variable.clone()));
+                }
+                Ok(Lending::NoNamesOfItsOwn) => tracing::warn!(
+                    "the connection pooler at {variable} gives its clients' prepared statements \
+                     no names of its own, so a request could run another request's statement, \
+                     unless the pooler keeps them apart in another way. PgBouncer gives them \
+                     names from 1.21 on, with max_prepared_statements above 0"
+                ),
+                Ok(Lending::Transactions | Lending::Sessions) => {}
+            }
+        }
         Ok(resources)
     }
 
@@ -129,10 +173,10 @@ impl Resources {
     /// once. The server cannot work without them. The error names the
     /// variable of the first that does not answer.
     pub async fn check_databases(&self) -> Result<(), ResourceError> {
-        for (variable, pool) in &self.pools {
+        for (endpoint, pool) in &self.pools {
             database::ping(pool)
                 .await
-                .map_err(|err| unavailable(variable, err))?;
+                .map_err(|err| unavailable(&endpoint.variable, err))?;
         }
         Ok(())
     }
@@ -170,9 +214,7 @@ impl Connections {
             }
         })?;
         self.pools.insert(endpoint.url.clone(), pool.clone());
-        self.resources
-            .pools
-            .push((endpoint.variable.clone(), pool.clone()));
+        self.resources.pools.push((endpoint.clone(), pool.clone()));
         Ok(pool)
     }
 
@@ -202,20 +244,35 @@ fn unavailable(variable: &str, err: impl StdError + Send + Sync + 'static) -> Re
 
 #[cfg(test)]
 mod tests {
+    use crate::testing::pooler::{Lend, Names, USED, pooler};
+
     use super::*;
 
-    fn resources(vars: &[(&str, &str)]) -> Result<Resources, ResourceError> {
+    fn config(vars: &[(&str, &str)]) -> Config {
         let vars: HashMap<&str, &str> = vars.iter().copied().collect();
-        let config = Config::from_lookup(&["orders", "files"], |name| match name {
+        Config::from_lookup(&["orders", "files"], |name| match name {
             "AUTH_JWT_SECRET" => Some("a-secret-of-at-least-thirty-two-bytes".to_owned()),
             _ => vars.get(name).map(|value| (*value).to_owned()),
         })
-        .expect("a valid configuration");
-        Resources::new(&config)
+        .expect("a valid configuration")
     }
 
-    fn variables<T>(list: &[(String, T)]) -> Vec<&str> {
-        let mut variables: Vec<&str> = list.iter().map(|(name, _)| name.as_str()).collect();
+    fn resources(vars: &[(&str, &str)]) -> Result<Resources, ResourceError> {
+        Resources::new(&config(vars))
+    }
+
+    fn databases(resources: &Resources) -> Vec<&str> {
+        let pools = resources.pools.iter();
+        sorted(pools.map(|(endpoint, _)| endpoint.variable.as_str()))
+    }
+
+    fn caches(resources: &Resources) -> Vec<&str> {
+        let caches = resources.caches.iter();
+        sorted(caches.map(|(variable, _)| variable.as_str()))
+    }
+
+    fn sorted<'a>(variables: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        let mut variables: Vec<&str> = variables.collect();
         variables.sort_unstable();
         variables
     }
@@ -224,7 +281,7 @@ mod tests {
     async fn modules_share_one_pool_of_the_central_database_by_default() {
         let resources = resources(&[("DATABASE_URL", "postgres://central/app")]).unwrap();
 
-        assert_eq!(variables(&resources.pools), ["DATABASE_URL"]);
+        assert_eq!(databases(&resources), ["DATABASE_URL"]);
         assert!(resources.caches.is_empty());
         assert!(
             resources
@@ -253,15 +310,87 @@ mod tests {
         // files: its own database, read and written. orders: the central
         // database, read and written there, as ORDERS_DATABASE_URL says.
         assert_eq!(
-            variables(&resources.pools),
+            databases(&resources),
             ["FILES_DATABASE_URL", "ORDERS_DATABASE_URL"]
         );
-        assert_eq!(
-            variables(&resources.caches),
-            ["CACHE_URL", "FILES_CACHE_URL"]
-        );
+        assert_eq!(caches(&resources), ["CACHE_URL", "FILES_CACHE_URL"]);
         let cache_server = |module| resources.module(module).unwrap().cache_server;
         assert!(cache_server("orders").is_some() && cache_server("files").is_some());
+    }
+
+    /// What stops the start with these variables, if anything does.
+    async fn refusal(vars: &[(&str, &str)], migrates: bool) -> Option<String> {
+        let connected = Resources::connect(&config(vars), migrates).await;
+        connected.err().map(|err| err.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_database_that_does_not_answer_stops_the_start() {
+        let hangs_up: Lend = |_, _| panic!("no database behind it");
+        let pooler = pooler(hangs_up, Names::KeptApart).await;
+
+        let refusal = refusal(&[("DATABASE_URL", &pooler)], false)
+            .await
+            .expect("no answer");
+        assert!(
+            refusal.starts_with("the server at DATABASE_URL does not answer"),
+            "{refusal}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pooler_that_mixes_statements_stops_the_start() {
+        let one_each: Lend = |client, _| client;
+        let one_for_all: Lend = |_, _| 0;
+        let postgres = pooler(one_each, Names::PassedOn).await;
+        let mixing = pooler(one_for_all, Names::PassedOn).await;
+
+        assert_eq!(refusal(&[("DATABASE_URL", &postgres)], true).await, None);
+
+        // Each database is checked, not only the first.
+        let vars = [
+            ("DATABASE_URL", postgres.as_str()),
+            ("ORDERS_DATABASE_READ_URL", &mixing),
+        ];
+        let refusal = refusal(&vars, false).await.expect("mixed statements");
+        assert!(
+            refusal.starts_with("the connection pooler at ORDERS_DATABASE_READ_URL does not keep"),
+            "{refusal}"
+        );
+    }
+
+    #[tokio::test]
+    async fn migrations_do_not_go_through_a_pooler_that_lends_for_a_transaction() {
+        let one_each: Lend = |client, _| client;
+        let one_for_all: Lend = |_, _| 0;
+        let used: Lend = |client, _| USED + client;
+        let postgres = pooler(one_each, Names::PassedOn).await;
+
+        for lending in [
+            pooler(one_for_all, Names::KeptApart).await,
+            pooler(used, Names::PassedOn).await,
+        ] {
+            // Everything else does, and so do the reads of a process that
+            // migrates.
+            assert_eq!(refusal(&[("DATABASE_URL", &lending)], false).await, None);
+            let vars = [
+                ("DATABASE_URL", postgres.as_str()),
+                ("DATABASE_READ_URL", &lending),
+            ];
+            assert_eq!(refusal(&vars, true).await, None);
+
+            let vars = [
+                ("DATABASE_URL", postgres.as_str()),
+                ("ORDERS_DATABASE_URL", &lending),
+            ];
+            let refusal = refusal(&vars, true)
+                .await
+                .expect("no session to migrate in");
+            assert!(
+                refusal.starts_with("ORDERS_DATABASE_URL names a connection pooler that lends"),
+                "{refusal}"
+            );
+        }
     }
 
     #[tokio::test]
