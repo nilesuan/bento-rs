@@ -25,7 +25,7 @@ pub(super) fn request(
 
 #[cfg(test)]
 mod tests {
-    use notifications_domain::EmailSender;
+    use notifications_domain::{DeliveryErrorKind, EmailSender};
     use serde_json::json;
 
     use super::super::{
@@ -84,7 +84,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(err.permanent, "{err:?}");
+        assert_eq!(err.kind, DeliveryErrorKind::Permanent, "{err:?}");
         assert!(err.reason.contains("ErrorCode 406"), "{}", err.reason);
     }
 }

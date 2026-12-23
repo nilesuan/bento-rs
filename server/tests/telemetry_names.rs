@@ -22,7 +22,10 @@ use axum::{
     http::{HeaderName, Method, StatusCode, header},
 };
 use identity_domain::Limit;
-use kernel::{AppError, Job, JobHandler, NewJob, TimeDelta};
+use kernel::{
+    Actor, AppError, Feature, FeatureFlags as _, Job, JobHandler, NewJob, TimeDelta,
+    testing::FakeFeatures,
+};
 use opentelemetry::{KeyValue, Value, global, trace::TracerProvider as _};
 use opentelemetry_sdk::{
     metrics::{
@@ -32,7 +35,7 @@ use opentelemetry_sdk::{
     trace::{InMemorySpanExporter, SdkTracerProvider, SpanData},
 };
 use serde_json::json;
-use server::{Handlers, Worker};
+use server::{CountedFlags, Handlers, Worker};
 use tracing_subscriber::layer::SubscriberExt;
 use users_domain::jobs::ERASE_USER_DATA;
 
@@ -143,6 +146,14 @@ async fn do_what_is_recorded() {
         let answer = app.graphql(query, json!({})).await;
         assert!(answer.is_object(), "{query}: {answer}");
     }
+
+    // A check of a feature that is off, with the flags that the modules are
+    // given, and of one that is on, which none of theirs is.
+    let (on, off) = (Feature::new("tests:On", ""), Feature::new("tests:Off", ""));
+    let caller = Actor::anonymous();
+    assert!(!app.modules().features.flags.is_on(&caller, off).await);
+    let flags = CountedFlags::new(Arc::new(FakeFeatures::on(&[on])));
+    assert!(flags.is_on(&caller, on).await);
 
     // A try of a job for each way that one can end.
     let mut handlers = Handlers::default();
