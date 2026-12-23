@@ -146,6 +146,8 @@ GRANT USAGE ON SCHEMA <schemas> TO bento_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA <schemas> TO bento_app;
 ```
 
+The instances' settings have held that login's password until now. Once every instance connects as `bento_app`, change it with `\password`, and give the new one to `migrate` alone.
+
 **Optionally,** `bento_migrate` takes back what the instances never use: `UPDATE` and `DELETE` on the records of changes, as [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md) suggests, and everything on the migration histories. Run each line in its module's database:
 
 ```sql
@@ -155,19 +157,20 @@ REVOKE ALL ON <module>._sqlx_migrations FROM bento_app;    -- every module
 
 The trigger already refuses those edits; the revoke keeps refusing them to `bento_app` even if the trigger is disabled. Without `DELETE`, though, the instances could not delete old records of changes either, as a retention period for them would, if #89 adds one: a project that sets such a period keeps `DELETE`. A table that a later migration adds, such as a new module's history, gets the defaults, so revoke on it too.
 
-**Check each database**, since `/health/ready` cannot see a missing grant: with a schema missed, an instance reports ready while that module's requests answer 500, logging "permission denied for schema" and its name. This query lists what `bento_app` may not do to each table that `bento_migrate` owns, but what the revokes above take back. It returns no rows when the grants are whole:
+**Check each database**, since `/health/ready` cannot see a missing grant: with a schema missed, an instance reports ready while that module's requests answer 500, logging "permission denied for schema" and its name. This query lists what `bento_app` may not do to each table that `bento_migrate` owns, leaving out what the revokes above take back, and Postgres's own tables, which the server's first superuser owns. It returns no rows when the grants are whole:
 
 ```sql
 SELECT t.schemaname, t.tablename, p.privilege
 FROM pg_tables t
 CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) AS p(privilege)
 WHERE t.tableowner = 'bento_migrate' AND t.tablename <> '_sqlx_migrations'
+  AND t.schemaname NOT IN ('pg_catalog', 'information_schema')
   AND NOT (t.tablename = 'changes' AND p.privilege IN ('UPDATE', 'DELETE'))
   AND NOT (has_schema_privilege('bento_app', t.schemaname, 'USAGE')
        AND has_table_privilege('bento_app', format('%I.%I', t.schemaname, t.tablename), p.privilege));
 ```
 
-**Checked** by hand on 2026-12-23, on PostgreSQL 18.7 from `docker-compose.yml`, with `main` at `11bcb6b`, not in CI. In a central database and the files module's own (`FILES_DATABASE_URL`), with two roles that are not superusers, set up only by the SQL above, `migrate` exited 0, and the check returned no rows. As `bento_app`, with `DATABASE_RUN_MIGRATIONS=false`, `serve` and `work` answered 200 on `/health/ready`, `grant-role`, `attach-policy` and `detach-policy` exited 0, each of the 73 operations in [`openapi.json`](../../server/openapi.json) succeeded, `work` erased a deleted user from every module, and no log said "permission denied". After the revokes, on all seven tables of changes and every history, the check still returned no rows, the 73 operations succeeded again, and each of the seven tables gained records. `bento_app` could not disable the trigger ("must be owner of table changes"), drop it or replace its function, truncate the records, set `session_replication_role`, or create a schema, a table, an index or a trigger. With a schema missed, the check listed its tables, while `/health/ready` answered 200 and sign-up 500. A database migrated before any grant passed the check, and served, after the SQL for migrations that already ran.
+**Checked** by hand on 2026-12-23, on PostgreSQL 18.7 from `docker-compose.yml`, with `main` at `11bcb6b`, not in CI. In a central database and the files module's own (`FILES_DATABASE_URL`), with two roles that are not superusers, set up only by the SQL above, `migrate` exited 0, and the check returned no rows. As `bento_app`, with `DATABASE_RUN_MIGRATIONS=false`, `serve` and `work` answered 200 on `/health/ready`, `grant-role`, `attach-policy` and `detach-policy` exited 0, each of the 73 operations in [`openapi.json`](../../server/openapi.json) succeeded, `work` erased a deleted user from every module, and no log said "permission denied". After the revokes, on all seven tables of changes and every history, the check still returned no rows, the 73 operations succeeded again, and each of the seven tables gained records. `bento_app` could not disable the trigger ("must be owner of table changes"), drop it or replace its function, truncate the records, set `session_replication_role`, or create a schema, a table, an index or a trigger. With a schema missed, the check listed its tables, while `/health/ready` answered 200 and sign-up 500. Two databases migrated before any grant, one by a login that is no superuser and one by the server's first superuser, passed the check, and served, after the SQL for migrations that already ran.
 
 ## Verification and observation
 
