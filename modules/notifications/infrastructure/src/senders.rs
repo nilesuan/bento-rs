@@ -39,10 +39,10 @@ pub enum MailSetupError {
 /// Sends email through an SMTP server, such as Mailpit in development or
 /// your provider's relay in production.
 ///
-/// A reply that refuses the login, or asks for one, refuses the sender,
-/// whatever the email: the email waits until the server accepts the sender
-/// again. Any other 5yz reply is permanent, so the email fails at once.
-/// Anything else is temporary, and the email is tried again.
+/// A reply that refuses the login, or asks for one, refuses the sender: the
+/// email waits until the server accepts the sender again. Any other 5yz
+/// reply is permanent, so the email fails at once. Anything else is
+/// temporary, and the email is tried again.
 #[derive(Clone)]
 pub struct SmtpEmailSender {
     transport: AsyncSmtpTransport<Tokio1Executor>,
@@ -102,10 +102,12 @@ impl EmailSender for SmtpEmailSender {
 }
 
 /// What a send that failed with `err` says of the email. Four replies
-/// refuse the sender, whatever the email (RFC 4954, section 6): 530, sign
-/// in, or start TLS, first; 534, not with this mechanism, or, from Gmail,
-/// not with this password; 535, the user name or the password is wrong; and
-/// 538, not without encryption.
+/// refuse the sender (RFC 4954, section 6): 530, sign in, or start TLS,
+/// first; 534, not with this mechanism, or, from Gmail, not with this
+/// password; 535, the user name or the password is wrong; and 538, not
+/// without encryption. The last three answer the login alone. A 530 may
+/// answer any command, the one that names the recipient too, and `err` does
+/// not say which it was.
 fn failure(err: &lettre::transport::smtp::Error) -> DeliveryError {
     let reason = err.to_string();
     match err.status().map(u16::from) {
@@ -225,15 +227,19 @@ mod tests {
         let server = FakeSmtp::start().await;
         let url = format!("smtp://{}", server.address());
         let sender = SmtpEmailSender::new(&url, FROM).unwrap();
-        server.answer("MAIL", "530 5.7.0 Authentication required");
+        // Of whoever sends to an outside address, then of whoever sends.
+        for command in ["RCPT", "MAIL"] {
+            server.answer(command, "530 5.7.0 Authentication required");
 
-        let err = sender.send(&email(), later()).await.unwrap_err();
+            let err = sender.send(&email(), later()).await.unwrap_err();
 
-        let refusal = SenderRefusal {
-            provider: "smtp",
-            status: 530,
-        };
-        assert_eq!(err.kind, SenderRefused(refusal), "{err:?}");
+            let refusal = SenderRefusal {
+                provider: "smtp",
+                status: 530,
+            };
+            assert_eq!(err.kind, SenderRefused(refusal), "{command}: {err:?}");
+        }
+        assert!(server.taken().is_empty());
     }
 
     #[tokio::test]

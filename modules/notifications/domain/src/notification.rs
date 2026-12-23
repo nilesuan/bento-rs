@@ -122,12 +122,14 @@ impl SenderRefusal {
     /// again and again.
     pub const PAUSE: TimeDelta = TimeDelta::minutes(1);
 
-    /// Whether it may be about the recipient alone after all. A 403 may: it
-    /// can come once the provider has read the email, as from Amazon SES
-    /// under a policy that limits recipients. A 401 comes before that, and
-    /// so does an SMTP server's refusal of the login.
-    fn may_be_of_one_recipient(&self) -> bool {
-        self.status == 403
+    /// Whether the login itself was refused, before anyone looked at the
+    /// email: an HTTP 401, or an SMTP reply that only a login gets. Any other
+    /// refusal may be about the email's recipient alone after all: a 403, as
+    /// from Amazon SES under a policy that limits recipients, and a mail
+    /// server's 530, since some ask for a login only to send outside their
+    /// own domains.
+    fn is_of_the_login(&self) -> bool {
+        matches!(self.status, 401 | 534 | 535 | 538)
     }
 }
 
@@ -271,12 +273,13 @@ impl Notification {
     /// One that has waited [`Self::LONGEST_WAIT_FOR_SENDER`] does not: it is
     /// tried once more, and given up on if the provider refuses the sender
     /// then too. Nor does a new one, which nothing has kept from being sent
-    /// so far, if the refusal may have been about the other's recipient
-    /// alone. Otherwise a stranger who signs up with a few addresses that
-    /// the provider refuses would hold up everyone's email for a day.
+    /// so far, unless the login itself was refused: any other refusal may
+    /// have been about the other's recipient alone, and a stranger who signs
+    /// up with a few addresses that the provider refuses would hold up
+    /// everyone's email for a day.
     pub fn is_held_by(&self, refusal: SenderRefusal, now: Timestamp) -> bool {
         let is_new = self.last_error.is_none();
-        self.may_wait_for_sender(now) && !(is_new && refusal.may_be_of_one_recipient())
+        self.may_wait_for_sender(now) && (!is_new || refusal.is_of_the_login())
     }
 
     /// Whether it may still wait at `now` for a provider that refuses the
@@ -679,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_of_another_email_holds_one_for_a_day_and_after_a_403_no_new_one() {
+    fn a_refusal_of_another_email_holds_one_for_a_day_but_a_new_one_only_if_of_the_login() {
         let new = notification();
         let mut refused_before = notification();
         assert!(refused_before.start_try());
@@ -687,9 +690,12 @@ mod tests {
         let day = now() + TimeDelta::hours(24);
         let before = day - TimeDelta::seconds(1);
 
-        // An API's, then an SMTP server's of the login, then an API's that
-        // may be about the other's recipient.
-        for (status, holds_new) in [(401, true), (535, true), (403, false)] {
+        // An API's of the key, and an SMTP server's of the login. Then those
+        // that may be about the other's recipient: an API's, an SMTP
+        // server's, and one that only a project's own sender reports.
+        let of_the_login = [401, 534, 535, 538].map(|status| (status, true));
+        let perhaps_of_its_recipient = [403, 530, 402].map(|status| (status, false));
+        for (status, holds_new) in of_the_login.into_iter().chain(perhaps_of_its_recipient) {
             let refusal = SenderRefusal {
                 provider: "SendGrid",
                 status,

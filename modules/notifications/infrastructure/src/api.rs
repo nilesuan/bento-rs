@@ -106,16 +106,16 @@ impl fmt::Debug for EmailApiSettings {
 ///
 /// It sorts failures as [`SmtpEmailSender`](crate::SmtpEmailSender) does.
 /// A 401 or a 403, as an SMTP server's refusal of the login, refuses the
-/// sender, whatever the email: the key is wrong or was revoked, or the
-/// account or the address may not send. The email waits until the provider
-/// accepts the sender again. Any other refusal is permanent, so the email
-/// fails at once: an HTTP 4xx, as an SMTP server's 5xx, says that the same
-/// request would be refused again, because of the recipient, the message or
-/// the plan; and so does a rejection in Mailchimp's answer. Anything else is
-/// temporary, and the email is tried again: the provider could not be
-/// reached, took too long, asked to be asked later (408, 420, 425, 429) or
-/// failed (5xx). An email the provider took is never sent again, even if
-/// its answer is cut short.
+/// sender: the key is wrong or was revoked, or the account or the address
+/// may not send. The email waits until the provider accepts the sender
+/// again. Any other refusal is permanent, so the email fails at once: an
+/// HTTP 4xx, as an SMTP server's 5xx, says that the same request would be
+/// refused again, because of the recipient, the message or the plan; and so
+/// does a rejection in Mailchimp's answer. Anything else is temporary, and
+/// the email is tried again: the provider could not be reached, took too
+/// long, asked to be asked later (408, 420, 425, 429) or failed (5xx). An
+/// email the provider took is never sent again, even if its answer is cut
+/// short.
 #[derive(Clone)]
 pub struct ApiEmailSender {
     http: reqwest::Client,
