@@ -42,6 +42,8 @@ kernel::contract_tests! {
         deletions_at_once_share_one_erasure,
         no_pass_makes_an_erasure_that_has_ended_or_another_go_on,
         an_earlier_releases_last_pass_ends_only_an_erasure_without_a_latest_pass,
+        an_ended_erasure_holds_its_id_for_the_window_after_it_ended,
+        only_erasures_that_ended_the_window_ago_are_forgotten,
     ];
 
     #[tokio::test]
@@ -470,6 +472,7 @@ async fn an_erasure_lasts_until_its_latest_last_pass_ends_it(erasures: &dyn Stor
         id: hers,
         first_pass_done: false,
         latest_pass: None,
+        ended: false,
     };
     assert_eq!(erasure_of(erasures, ada).await, Some(begun));
     assert_eq!(
@@ -503,6 +506,7 @@ async fn an_erasure_lasts_until_its_latest_last_pass_ends_it(erasures: &dyn Stor
             id: hers,
             first_pass_done: true,
             latest_pass: Some(second),
+            ended: false,
         })
     );
     assert_eq!(
@@ -529,6 +533,7 @@ async fn an_erasure_lasts_until_its_latest_last_pass_ends_it(erasures: &dyn Stor
             id: hers,
             first_pass_done: true,
             latest_pass: Some(third),
+            ended: false,
         }),
         "a first pass that has succeeded stays so"
     );
@@ -547,17 +552,36 @@ async fn an_erasure_lasts_until_its_latest_last_pass_ends_it(erasures: &dyn Stor
     }
 
     assert!(erasures.end_erasure(ada, Some(third)).await.expect("end"));
-    assert_eq!(erasure_of(erasures, ada).await, None, "it has ended");
+    let ended = Erasure {
+        id: hers,
+        first_pass_done: true,
+        latest_pass: Some(third),
+        ended: true,
+    };
+    assert_eq!(
+        erasure_of(erasures, ada).await,
+        Some(ended),
+        "it has ended, and its record is kept"
+    );
     assert!(
         !erasures.end_erasure(ada, Some(third)).await.expect("end"),
         "once"
     );
+    assert!(
+        !erasures
+            .set_latest_pass(ada, hers, Uuid::now_v7(), true)
+            .await
+            .expect("a last pass of an erasure that has ended"),
+        "no pass makes it go on"
+    );
+    assert_eq!(erasure_of(erasures, ada).await, Some(ended), "unchanged");
     assert_eq!(
         erasure_of(erasures, bob).await,
         Some(Erasure {
             id: his,
             first_pass_done: false,
             latest_pass: None,
+            ended: false,
         }),
         "another user's erasure goes on"
     );
@@ -566,6 +590,16 @@ async fn an_erasure_lasts_until_its_latest_last_pass_ends_it(erasures: &dyn Stor
         begin(erasures, ada, next).await,
         next,
         "a later deletion of an account made since under the id begins another"
+    );
+    assert_eq!(
+        erasure_of(erasures, ada).await,
+        Some(Erasure {
+            id: next,
+            first_pass_done: false,
+            latest_pass: None,
+            ended: false,
+        }),
+        "in the place of the one that has ended"
     );
 }
 
@@ -614,6 +648,7 @@ async fn no_pass_makes_an_erasure_that_has_ended_or_another_go_on(erasures: &dyn
             id: later,
             first_pass_done: false,
             latest_pass: None,
+            ended: false,
         }),
         "which it leaves as it is"
     );
@@ -642,7 +677,10 @@ async fn an_earlier_releases_last_pass_ends_only_an_erasure_without_a_latest_pas
         "a last pass of this release is its latest"
     );
 
-    assert_eq!(erasure_of(erasures, ada).await, None);
+    assert_eq!(
+        erasure_of(erasures, ada).await.map(|erasure| erasure.ended),
+        Some(true)
+    );
     assert_eq!(
         erasure_of(erasures, bob)
             .await
@@ -652,5 +690,110 @@ async fn an_earlier_releases_last_pass_ends_only_an_erasure_without_a_latest_pas
     assert!(
         !erasures.end_erasure(ada, None).await.expect("end"),
         "none to end"
+    );
+}
+
+/// Ends the erasure of `id`, as its latest last pass does, and returns its
+/// id.
+async fn ended(erasures: &dyn Erasures, id: UserId) -> Uuid {
+    let (erasure, pass) = (begin(erasures, id, Uuid::now_v7()).await, Uuid::now_v7());
+    assert!(
+        erasures
+            .set_latest_pass(id, erasure, pass, true)
+            .await
+            .expect("a last pass")
+    );
+    assert!(erasures.end_erasure(id, Some(pass)).await.expect("end"));
+    erasure
+}
+
+/// The window is measured by the store's own clock: here, from the moment
+/// the erasure ended, which is earlier than now, so a window of nothing
+/// has passed, and one of an hour has not.
+async fn an_ended_erasure_holds_its_id_for_the_window_after_it_ended(erasures: &dyn Store) {
+    let (ada, bob, cyd) = (
+        UserId::from_uuid(Uuid::now_v7()),
+        UserId::from_uuid(Uuid::now_v7()),
+        UserId::from_uuid(Uuid::now_v7()),
+    );
+    let holds = |id, window| async move { erasures.holds(id, window).await.expect("holds") };
+    assert!(!holds(ada, TimeDelta::hours(1)).await, "none has begun");
+
+    begin(erasures, bob, Uuid::now_v7()).await;
+    assert!(
+        holds(bob, TimeDelta::zero()).await,
+        "one that has not ended holds it, whatever the window"
+    );
+
+    ended(erasures, ada).await;
+    assert!(
+        holds(ada, TimeDelta::hours(1)).await,
+        "within the window after it ended"
+    );
+    assert!(
+        holds(ada, TimeDelta::MAX).await,
+        "and within one longer than any time"
+    );
+    assert!(
+        !holds(ada, TimeDelta::zero()).await,
+        "not once the window has passed"
+    );
+    assert!(!holds(cyd, TimeDelta::zero()).await, "nor another's id");
+
+    begin(erasures, ada, Uuid::now_v7()).await;
+    assert!(
+        holds(ada, TimeDelta::zero()).await,
+        "a later erasure of the id holds it again"
+    );
+}
+
+async fn only_erasures_that_ended_the_window_ago_are_forgotten(erasures: &dyn Store) {
+    let (ada, bob, cyd) = (
+        UserId::from_uuid(Uuid::now_v7()),
+        UserId::from_uuid(Uuid::now_v7()),
+        UserId::from_uuid(Uuid::now_v7()),
+    );
+    ended(erasures, ada).await;
+    ended(erasures, bob).await;
+    let going_on = begin(erasures, cyd, Uuid::now_v7()).await;
+
+    assert_eq!(
+        erasures
+            .forget_ended(TimeDelta::hours(1), 10)
+            .await
+            .expect("forget"),
+        0,
+        "not within the window"
+    );
+    assert_eq!(
+        erasures
+            .forget_ended(TimeDelta::zero(), 1)
+            .await
+            .expect("forget"),
+        1,
+        "up to the limit"
+    );
+    assert_eq!(
+        erasures
+            .forget_ended(TimeDelta::zero(), 10)
+            .await
+            .expect("forget"),
+        1,
+        "then the rest"
+    );
+
+    assert_eq!(erasure_of(erasures, ada).await, None);
+    assert_eq!(erasure_of(erasures, bob).await, None);
+    assert_eq!(
+        erasure_of(erasures, cyd).await.map(|erasure| erasure.id),
+        Some(going_on),
+        "one that has not ended stays"
+    );
+    assert!(
+        !erasures
+            .holds(ada, TimeDelta::hours(1))
+            .await
+            .expect("holds"),
+        "a forgotten one holds nothing"
     );
 }

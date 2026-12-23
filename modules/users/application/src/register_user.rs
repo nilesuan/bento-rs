@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use kernel::{AppError, Clock};
+use kernel::{AppError, Clock, TimeDelta};
 use users_domain::{Email, Erasures, User, UserError, UserId, UserName, UserRepository};
 use uuid::Uuid;
 
-use crate::UserView;
+use crate::{UserView, erase_user_data::settle};
 
 /// Input of [`RegisterUser`]. Raw strings: validating them is the domain's job.
 #[derive(Debug, Clone)]
@@ -23,26 +23,36 @@ pub struct RegisterUserInput {
 /// under the same id get the same user.
 ///
 /// An id the caller chose is refused with `users.erasure_pending` while the
-/// erasure of a deleted user who had it has not finished: a pass of it
-/// erases by that id, whatever account has it then (ADR 0094). Behind an
-/// identity provider, that is the same identity enrolling again.
+/// erasure of a deleted user who had it has not finished, and for as long
+/// after as a try of one of its passes that began before may still run: a
+/// pass erases by that id, whatever account has it then (ADR 0094). Behind
+/// an identity provider, that is the same identity enrolling again.
 #[derive(Clone)]
 pub struct RegisterUser {
     users: Arc<dyn UserRepository>,
     erasures: Arc<dyn Erasures>,
     clock: Arc<dyn Clock>,
+    /// How long after an erasure has ended its id stays refused.
+    settle: TimeDelta,
 }
 
 impl RegisterUser {
+    /// `erasures` keeps the users' erasures. `longest_run` is the longest a
+    /// request or a job may run before it is stopped, as
+    /// [`EraseUserData`](crate::EraseUserData) gets it: an id stays refused
+    /// that long, and a minute, after its erasure has ended, by the
+    /// erasures' store's clock.
     pub fn new(
         users: Arc<dyn UserRepository>,
         erasures: Arc<dyn Erasures>,
         clock: Arc<dyn Clock>,
+        longest_run: Duration,
     ) -> Self {
         Self {
             users,
             erasures,
             clock,
+            settle: settle(longest_run),
         }
     }
 
@@ -54,7 +64,7 @@ impl RegisterUser {
             return Ok(user);
         }
         if let Some(id) = id
-            && self.erasures.erasure(id).await?.is_some()
+            && self.erasures.holds(id, self.settle).await?
         {
             return Err(UserError::ErasurePending.into());
         }
@@ -100,15 +110,22 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use kernel::{Change, ErrorKind, FixedClock, Page, PageRequest, SystemClock, Timestamp};
+    use kernel::{
+        Change, ErrorKind, FixedClock, Page, PageRequest, SystemClock, TimeDelta, Timestamp,
+    };
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
+    use crate::testing::ManualClock;
+
+    /// The longest a request or a job may run, in these tests: an id stays
+    /// refused for two minutes after its erasure has ended.
+    const LONGEST_RUN: Duration = Duration::from_secs(60);
 
     fn register_user() -> RegisterUser {
         let users = Arc::new(InMemoryUserRepository::default());
         let now = Timestamp::from_timestamp(1_767_225_600, 0).unwrap();
-        RegisterUser::new(users.clone(), users, Arc::new(FixedClock(now)))
+        RegisterUser::new(users.clone(), users, Arc::new(FixedClock(now)), LONGEST_RUN)
     }
 
     fn input(email: &str) -> RegisterUserInput {
@@ -262,6 +279,7 @@ mod tests {
                 }),
                 Arc::new(InMemoryUserRepository::default()),
                 Arc::new(FixedClock(now)),
+                LONGEST_RUN,
             );
 
             let user = register
@@ -279,8 +297,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_id_is_refused_while_the_erasure_of_a_user_who_had_it_has_not_finished() {
-        let users = Arc::new(InMemoryUserRepository::default());
-        let register = RegisterUser::new(users.clone(), users.clone(), Arc::new(SystemClock));
+        let clock = Arc::new(ManualClock::at(SystemClock.now()));
+        let users = Arc::new(InMemoryUserRepository::with_clock(clock.clone()));
+        let register = RegisterUser::new(users.clone(), users.clone(), clock.clone(), LONGEST_RUN);
         let (erased, other) = (Uuid::now_v7(), Uuid::now_v7());
         let erasure = users
             .begin_erasure(UserId::from_uuid(erased), Uuid::now_v7())
@@ -324,10 +343,26 @@ mod tests {
                 .await
                 .unwrap()
         );
+
+        // A try of a pass that read the record before the erasure ended
+        // may still erase by the id for as long as a try may run, and a
+        // minute.
+        for wait in [
+            TimeDelta::zero(),
+            TimeDelta::minutes(2) - TimeDelta::microseconds(1),
+        ] {
+            clock.advance(wait);
+            let err = register
+                .execute(input_with_id(erased, "ada.back@example.com"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "users.erasure_pending", "{wait} after it ended");
+        }
+        clock.advance(TimeDelta::microseconds(1));
         let back = register
             .execute(input_with_id(erased, "ada.back@example.com"))
             .await
-            .expect("once the erasure has finished");
+            .expect("two minutes after the erasure has finished");
         assert_eq!(back.id, erased);
     }
 

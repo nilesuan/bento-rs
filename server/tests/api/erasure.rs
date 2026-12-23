@@ -486,6 +486,8 @@ async fn behind_a_provider_a_live_token_brings_a_deleted_user_back_empty() {
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
     assert_eq!(app.run_jobs().await, 2);
     assert_eq!(run_the_last_pass(&app).await, 1);
+    // Refused for as long as a try of a pass may still be running.
+    app.advance(until_the_last_pass());
 
     let back = app.get_as(&ada, "/api/v1/users/me").await;
     assert_eq!(back.status, StatusCode::OK, "{back:?}");
@@ -560,6 +562,18 @@ async fn behind_a_provider_an_identity_enrols_again_only_once_its_erasure_has_fi
     app.enqueue(superseded).await;
     assert_eq!(run_the_last_pass(&app).await, 1, "the latest last pass");
 
+    // The erasure has ended, but another copy of that pass, or a first
+    // pass, that read the record before then may still be erasing by the
+    // id, for as long as a try may run: the id stays refused that long,
+    // and a minute.
+    let ended = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(ended.status, StatusCode::CONFLICT, "{ended:?}");
+    assert_eq!(ended.body["code"], "users.erasure_pending");
+    app.advance(until_the_last_pass() - TimeDelta::seconds(1));
+    let almost = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(almost.status, StatusCode::CONFLICT, "{almost:?}");
+    app.advance(TimeDelta::seconds(1));
+
     let back = app.get_as(&ada, "/api/v1/users/me").await;
     assert_eq!(back.status, StatusCode::OK, "{back:?}");
     assert_eq!(back.body["id"], id.as_str(), "the same id");
@@ -591,6 +605,28 @@ async fn behind_a_provider_an_identity_enrols_again_only_once_its_erasure_has_fi
         StatusCode::OK,
         "and the role it was given"
     );
+}
+
+/// The record that keeps a deleted user's id refused once their erasure
+/// has ended is deleted by the retention sweep once the id is no longer
+/// refused, and not before: the erasure keeps nothing for good (ADR 0094).
+#[tokio::test]
+async fn the_sweep_deletes_the_record_of_an_erasure_once_its_id_is_no_longer_refused() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let deleted = app.delete_as(&admin, &user_uri(&ada)).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    assert_eq!(app.run_jobs().await, 1, "the first pass");
+    assert_eq!(app.sweep().await.erasures, 0, "while it goes on");
+    assert_eq!(run_the_last_pass(&app).await, 1, "the latest last pass");
+    app.advance(until_the_last_pass() - TimeDelta::seconds(1));
+    assert_eq!(app.sweep().await.erasures, 0, "while its id is refused");
+
+    app.advance(TimeDelta::seconds(1));
+
+    assert_eq!(app.sweep().await.erasures, 1);
+    assert_eq!(app.sweep().await.erasures, 0, "once");
 }
 
 /// Behind a provider, a first pass of the erasure that runs again once the
@@ -625,6 +661,8 @@ async fn behind_a_provider_a_first_pass_run_again_after_the_erasure_has_finished
     app.advance(until_the_last_pass() + TimeDelta::minutes(5));
     assert_eq!(app.run_jobs().await, 1, "the first pass");
     assert_eq!(run_the_last_pass(&app).await, 1, "its last pass");
+    // Refused for as long as a try of a pass may still be running.
+    app.advance(until_the_last_pass());
 
     let back = app.get_as(&ada, "/api/v1/users/me").await;
     assert_eq!(back.status, StatusCode::OK, "{back:?}");
@@ -831,7 +869,7 @@ async fn while_identitys_step_keeps_failing_one_last_pass_waits_with_the_job_for
         .add(
             modules
                 .users
-                .job_handlers(modules.users.account_eraser(), erasers, longest_run()),
+                .job_handlers(modules.users.account_eraser(), erasers),
         )
         .expect("the erasure's handler");
     let worker = Worker::new(
@@ -976,7 +1014,7 @@ async fn a_dead_pass_keeps_the_id_refused_and_its_retry_changes_nothing_once_the
         .add(
             modules
                 .users
-                .job_handlers(modules.users.account_eraser(), erasers, longest_run()),
+                .job_handlers(modules.users.account_eraser(), erasers),
         )
         .expect("the erasure's handler");
     let worker = Worker::new(
@@ -1024,6 +1062,13 @@ async fn a_dead_pass_keeps_the_id_refused_and_its_retry_changes_nothing_once_the
     );
     app.advance(until_the_last_pass());
     assert_eq!(worker.run_due().await, 1, "the latest last pass");
+    let refused = enrol_again(&app, ada.uuid()).await.unwrap_err();
+    assert_eq!(
+        refused.code(),
+        "users.erasure_pending",
+        "for as long as a try of a pass may still be running"
+    );
+    app.advance(until_the_last_pass());
 
     let back = enrol_again(&app, ada.uuid())
         .await

@@ -270,15 +270,20 @@ mod tests {
     impl Setup {
         async fn new(authorizer: FakeAuthorizer, jobs: FakeJobs) -> Self {
             let users = Arc::new(InMemoryUserRepository::default());
-            let ada = RegisterUser::new(users.clone(), users.clone(), Arc::new(SystemClock))
-                .execute(RegisterUserInput {
-                    id: None,
-                    email: "Ada@Example.com".to_owned(),
-                    name: "Ada".to_owned(),
-                })
-                .await
-                .unwrap()
-                .id;
+            let ada = RegisterUser::new(
+                users.clone(),
+                users.clone(),
+                Arc::new(SystemClock),
+                Duration::from_secs(60),
+            )
+            .execute(RegisterUserInput {
+                id: None,
+                email: "Ada@Example.com".to_owned(),
+                name: "Ada".to_owned(),
+            })
+            .await
+            .unwrap()
+            .id;
             Self {
                 users,
                 sessions: Arc::new(Sessions::default()),
@@ -585,6 +590,7 @@ mod tests {
             setup.users.clone(),
             setup.users.clone(),
             Arc::new(SystemClock),
+            Duration::from_secs(60),
         )
         .execute(RegisterUserInput {
             id: Some(setup.ada),

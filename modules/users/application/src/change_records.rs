@@ -43,6 +43,7 @@ mod tests {
             Arc::new(Sessions::default()),
             Arc::new(FakeJobs::new()),
             Arc::new(SystemClock),
+            std::time::Duration::from_secs(60),
         );
         let ada = use_cases
             .register_user

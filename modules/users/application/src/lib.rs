@@ -5,6 +5,7 @@
 //! composition root (`server`), which decides what implements each port.
 
 mod change_records;
+mod delete_ended_erasures;
 mod delete_user;
 mod directory;
 mod erase_user_data;
@@ -20,6 +21,7 @@ use users_domain::{ChangeLog, Erasures, UserRepository, UserSessions, jobs::ERAS
 
 use crate::change_records::Records;
 
+pub use delete_ended_erasures::DeleteEndedErasures;
 pub use delete_user::DeleteUser;
 pub use directory::{UserDirectoryService, UserRegistryService};
 pub use erase_user_data::{EraseAccount, EraseUserData, UserErasers};
@@ -32,27 +34,36 @@ pub use view::UserView;
 ///
 /// `register_user` is not exposed by the users api: people sign up through
 /// the identity module, which calls it through [`UserRegistryService`].
+/// `delete_ended_erasures` is the system's: `server`'s sweep runs it.
 #[derive(Clone)]
 pub struct UsersUseCases {
     pub register_user: RegisterUser,
     pub get_user: GetUser,
     pub list_users: ListUsers,
     pub delete_user: DeleteUser,
+    pub delete_ended_erasures: DeleteEndedErasures,
     users: Arc<dyn UserRepository>,
     changes: Arc<dyn ChangeLog>,
     erasures: Arc<dyn Erasures>,
     jobs: Arc<dyn Jobs>,
     clock: Arc<dyn Clock>,
+    longest_run: Duration,
 }
 
 impl UsersUseCases {
     /// `authorizer` decides what each caller may do: the access module's,
     /// in the server. `changes` reads the records that `users` saves with
-    /// each deletion. `erasures` keeps the erasures that have not finished,
-    /// under whose ids no account is made (ADR 0094): the same store as
-    /// `users`, in the server. `sessions` ends a deleted user's sessions: the
-    /// identity module's, in the server, through a bridge. `jobs` queues the
-    /// module's jobs: the jobs module's, in the server.
+    /// each deletion. `erasures` keeps the users' erasures, under whose ids
+    /// no account is made until a while after they have ended (ADR 0094):
+    /// the same store as `users`, in the server. `sessions` ends a deleted
+    /// user's sessions: the identity module's, in the server, through a
+    /// bridge. `jobs` queues the module's jobs: the jobs module's, in the
+    /// server. `longest_run` is the longest a request or a job may run: the
+    /// erasure runs again once what was running when the account went has
+    /// ended (ADR 0042), and the id stays refused as long after the erasure
+    /// has ended (ADR 0094).
+    // One argument for each port, and the longest run, which `server` names.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         users: Arc<dyn UserRepository>,
@@ -61,9 +72,15 @@ impl UsersUseCases {
         sessions: Arc<dyn UserSessions>,
         jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
+        longest_run: Duration,
     ) -> Self {
         Self {
-            register_user: RegisterUser::new(users.clone(), erasures.clone(), clock.clone()),
+            register_user: RegisterUser::new(
+                users.clone(),
+                erasures.clone(),
+                clock.clone(),
+                longest_run,
+            ),
             get_user: GetUser::new(authorizer.clone(), users.clone()),
             list_users: ListUsers::new(authorizer.clone(), users.clone()),
             delete_user: DeleteUser::new(
@@ -74,11 +91,13 @@ impl UsersUseCases {
                 jobs.clone(),
                 clock.clone(),
             ),
+            delete_ended_erasures: DeleteEndedErasures::new(erasures.clone(), longest_run),
             users,
             changes,
             erasures,
             jobs,
             clock,
+            longest_run,
         }
     }
 
@@ -100,14 +119,11 @@ impl UsersUseCases {
     /// worker. `account` deletes the account first: the
     /// [`account_eraser`](Self::account_eraser), bounded. `erasers` erase a
     /// deleted user's data in every module, and run in the order given:
-    /// identity's first. `longest_run` is the longest a request or a job may
-    /// run: the erasure runs again once what was running when the account
-    /// went has ended (ADR 0042).
+    /// identity's first.
     pub fn job_handlers(
         &self,
         account: Arc<dyn UserEraser>,
         erasers: UserErasers,
-        longest_run: Duration,
     ) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
         vec![(
             ERASE_USER_DATA,
@@ -117,7 +133,7 @@ impl UsersUseCases {
                 self.jobs.clone(),
                 self.clock.clone(),
                 erasers,
-                longest_run,
+                self.longest_run,
             )),
         )]
     }
@@ -129,9 +145,28 @@ mod testing {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use kernel::AppError;
+    use kernel::{AppError, Clock, TimeDelta, Timestamp};
     use users_domain::{UserId, UserSessions};
     use uuid::Uuid;
+
+    /// A clock that stands still until a test moves it on.
+    pub struct ManualClock(Mutex<Timestamp>);
+
+    impl ManualClock {
+        pub fn at(at: Timestamp) -> Self {
+            Self(Mutex::new(at))
+        }
+
+        pub fn advance(&self, by: TimeDelta) {
+            *self.0.lock().unwrap() += by;
+        }
+    }
+
+    impl Clock for ManualClock {
+        fn now(&self) -> Timestamp {
+            *self.0.lock().unwrap()
+        }
+    }
 
     /// The sessions of users: notes whose it ended, or, once
     /// [`down`](Self::down), ends none, as when the identity module cannot

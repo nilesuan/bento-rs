@@ -43,6 +43,7 @@ mod testing {
                     users.clone(),
                     users,
                     Arc::new(SystemClock),
+                    std::time::Duration::from_secs(60),
                 ))),
             }
         }

@@ -112,6 +112,7 @@ mod tests {
             users.clone(),
             users.clone(),
             Arc::new(SystemClock),
+            std::time::Duration::from_secs(60),
         ));
         let directory = UserDirectoryService::new(users);
 
@@ -145,6 +146,7 @@ mod tests {
             users.clone(),
             users,
             Arc::new(SystemClock),
+            std::time::Duration::from_secs(60),
         ));
         let id = Uuid::now_v7();
 

@@ -9,6 +9,7 @@ use jobs_application::DeleteOldDeadJobs;
 use kernel::AppError;
 use notifications_application::DeleteOldNotifications;
 use tokio::{sync::watch, time::MissedTickBehavior};
+use users_application::DeleteEndedErasures;
 
 use crate::Modules;
 
@@ -23,6 +24,9 @@ pub struct Swept {
     pub tokens: DeletedTokens,
     pub notifications: u64,
     pub dead_jobs: u64,
+    /// The records of users' erasures that ended long enough ago that their
+    /// ids are no longer refused.
+    pub erasures: u64,
 }
 
 impl Swept {
@@ -33,7 +37,8 @@ impl Swept {
 
 /// Deletes, in every module, what is kept past its retention period: the
 /// identity module's tokens that stopped working, the notifications that
-/// were sent or given up on, and the dead jobs that no admin acted on.
+/// were sent or given up on, the dead jobs that no admin acted on, and the
+/// records of users' erasures that ended long enough ago (ADR 0094).
 ///
 /// Each instance runs one, every [`SWEEP_INTERVAL`]. Each use case deletes
 /// a bounded batch of rows that no other instance holds, and the sweeper
@@ -45,6 +50,7 @@ pub struct Sweeper {
     tokens: Option<DeleteExpiredTokens>,
     notifications: DeleteOldNotifications,
     dead_jobs: DeleteOldDeadJobs,
+    erasures: DeleteEndedErasures,
 }
 
 impl Sweeper {
@@ -53,6 +59,7 @@ impl Sweeper {
             tokens: modules.identity.delete_expired_tokens().cloned(),
             notifications: modules.notifications.delete_old.clone(),
             dead_jobs: modules.jobs.delete_old_dead_jobs.clone(),
+            erasures: modules.users.delete_ended_erasures.clone(),
         }
     }
 
@@ -116,6 +123,14 @@ impl Sweeper {
         )
         .await;
         failed("jobs", result);
+        let result = drain(
+            shutdown,
+            || async { self.erasures.execute().await.map_err(|err| (0, err)) },
+            |batch: &u64| *batch >= u64::from(DeleteEndedErasures::BATCH_SIZE),
+            |batch| swept.erasures += batch,
+        )
+        .await;
+        failed("users", result);
 
         if !swept.is_empty() {
             tracing::info!(
@@ -124,6 +139,7 @@ impl Sweeper {
                 identity.client_secrets = swept.tokens.client_secrets,
                 notifications.notifications = swept.notifications,
                 jobs.dead_jobs = swept.dead_jobs,
+                users.erasures = swept.erasures,
                 "deleted rows kept past their retention period"
             );
         }
@@ -190,6 +206,8 @@ mod tests {
         DeliveryHold, Notification, NotificationId, NotificationRepository,
     };
     use tokio::sync::watch;
+    use users_application::DeleteEndedErasures;
+    use users_infrastructure::InMemoryUserRepository;
 
     use super::{Sweeper, Swept, drain};
 
@@ -351,7 +369,8 @@ mod tests {
         }
     }
 
-    /// A sweeper of the outbox and the dead jobs alone.
+    /// A sweeper of the outbox and the dead jobs, and of erasures that
+    /// there are none of.
     fn sweeper(outbox: &Arc<FullBatches>, dead_jobs: &Arc<FullBatches>) -> Sweeper {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         Sweeper {
@@ -366,6 +385,10 @@ mod tests {
                 &JobCatalog::default(),
                 clock,
                 TimeDelta::days(90),
+            ),
+            erasures: DeleteEndedErasures::new(
+                Arc::new(InMemoryUserRepository::default()),
+                std::time::Duration::from_secs(60),
             ),
         }
     }

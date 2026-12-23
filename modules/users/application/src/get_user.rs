@@ -49,14 +49,19 @@ mod tests {
 
     async fn setup(authorizer: FakeAuthorizer) -> (GetUser, Arc<FakeAuthorizer>, Uuid) {
         let users = Arc::new(InMemoryUserRepository::default());
-        let ada = RegisterUser::new(users.clone(), users.clone(), Arc::new(SystemClock))
-            .execute(RegisterUserInput {
-                id: None,
-                email: "ada@example.com".to_owned(),
-                name: "Ada".to_owned(),
-            })
-            .await
-            .unwrap();
+        let ada = RegisterUser::new(
+            users.clone(),
+            users.clone(),
+            Arc::new(SystemClock),
+            std::time::Duration::from_secs(60),
+        )
+        .execute(RegisterUserInput {
+            id: None,
+            email: "ada@example.com".to_owned(),
+            name: "Ada".to_owned(),
+        })
+        .await
+        .unwrap();
         let authorizer = Arc::new(authorizer);
         (GetUser::new(authorizer.clone(), users), authorizer, ada.id)
     }

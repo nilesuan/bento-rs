@@ -523,7 +523,9 @@ impl Modules {
     ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
         let features = InMemoryFeatureStore::default();
-        let users = InMemoryUserRepository::default();
+        // Its erasures end, and stop holding their ids, by the clock the
+        // tests set, as a database's would.
+        let users = InMemoryUserRepository::with_clock(clock.clone());
         let files = InMemoryFileRepository::default();
         let dead_jobs = InMemoryDeadJobRepository::default();
         let service_accounts = InMemoryServiceAccountStore::default();
@@ -682,6 +684,11 @@ impl Modules {
             adapters.revoked_tokens.clone(),
             settings.request_timeout,
         ));
+        // The erasure runs again once whatever was running when the account
+        // went has ended: the longest request, or the longest try of a job;
+        // and its user's id stays refused for as long after it has ended,
+        // while a copy of its last pass may still be erasing (ADR 0094).
+        let longest_run = settings.request_timeout.max(jobs.catalog.longest_timeout());
         let users = UsersUseCases::new(
             authorizer.clone(),
             adapters.users,
@@ -690,6 +697,7 @@ impl Modules {
             Arc::new(IdentityUserSessions::new(token_revocation)),
             queue.clone(),
             clock.clone(),
+            longest_run,
         );
         let user_registry: Arc<dyn UserRegistry> =
             Arc::new(UserRegistryService::new(users.register_user.clone()));
@@ -830,12 +838,9 @@ impl Modules {
             erasers,
             users_domain::jobs::ERASE_USER_DATA.timeout(),
         )?;
-        // The erasure runs again once whatever was running when the account
-        // went has ended: the longest request, or the longest try of a job.
-        let longest_run = settings.request_timeout.max(jobs.catalog.longest_timeout());
         let mut job_handlers = Handlers::default();
         job_handlers.add(files.job_handlers())?;
-        job_handlers.add(users.job_handlers(account, erasers, longest_run))?;
+        job_handlers.add(users.job_handlers(account, erasers))?;
         job_handlers.check(&jobs.catalog)?;
 
         // The admins' one list of every module's records of changes
