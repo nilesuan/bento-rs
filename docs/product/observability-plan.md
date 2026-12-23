@@ -212,7 +212,7 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 | File names and contents; job payloads | No | Names travel in the query string. Payloads stay in the queue and `jobs.dead_jobs`; a `job.invalid_payload` error can quote a value. The AWS SDK, which would log the jobs on SQS at `TRACE`, records nothing past `DEBUG` (#78) |
 | Error details | Yes | `details` is the error's `Debug`: its kind, code and message, and each cause's message, never a cause's `Debug`, so not Postgres's detail, which quotes the row in a constraint error (#206). A message that quotes an input stays, such as Postgres's `invalid input syntax for type uuid: "…"` ([KI-18](known-issues.md)) |
 | SQL | Slow statements | `db.statement`, with placeholders, without bound values |
-| A caller's `baggage` | Not with jobs | The server reads it by default; a job keeps `traceparent` and `tracestate` alone ([ADR 0124](../adr/0124-keep-a-jobs-trace-without-its-callers-baggage.md)) |
+| A caller's `baggage` | No | The server reads it by default, and records it nowhere: a job keeps `traceparent` and `tracestate` alone ([ADR 0124](../adr/0124-keep-a-jobs-trace-without-its-callers-baggage.md)), and the log leaves out what the SDK says of a header that it cannot read, which holds it whole |
 | The host's name | In Sentry | `server_name` |
 
 ## Dashboards and alerting
