@@ -20,7 +20,7 @@ use notifications_infrastructure::InMemoryMailbox;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
 use orders_infrastructure::InMemoryOrderRepository;
 use serde_json::{Value, json};
-use server::{App, ClientIp, Health, Modules, Settings, Sweeper, Swept, Worker};
+use server::{App, Authentication, ClientIp, Health, Modules, Settings, Sweeper, Swept, Worker};
 use tokio::sync::watch;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -46,6 +46,24 @@ struct Http {
     graphiql: bool,
     introspection: bool,
     openapi: bool,
+}
+
+/// The test settings, with `secret` as `AUTH_JWT_SECRET` and `previous` as
+/// `AUTH_JWT_PREVIOUS_SECRETS`. The limits on attempts keep the keys of the
+/// test settings, as with `AUTH_ATTEMPTS_KEY` set.
+pub fn jwt_settings(secret: &str, previous: &[&str]) -> Settings {
+    let mut settings = Settings::for_tests();
+    let Authentication::Builtin {
+        jwt_secret,
+        jwt_previous_secrets,
+        ..
+    } = &mut settings.authentication
+    else {
+        panic!("the test settings keep the accounts");
+    };
+    secret.clone_into(jwt_secret);
+    *jwt_previous_secrets = previous.iter().map(|&secret| secret.to_owned()).collect();
+    settings
 }
 
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
@@ -183,6 +201,12 @@ impl TestApp {
             &Settings::for_tests().with_provider_trusted(provider.settings(), sign_in),
         )
         .await
+    }
+
+    /// The app, signing access tokens with `secret`, and reading those that
+    /// `secret` or one of `previous` signed: see [`jwt_settings`].
+    pub async fn with_jwt_secrets(secret: &str, previous: &[&str]) -> Self {
+        Self::with_settings(&jwt_settings(secret, previous)).await
     }
 
     /// The app, with the default limits on attempts changed by `limits`.

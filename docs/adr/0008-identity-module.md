@@ -8,6 +8,7 @@
 - Amended by [0026](0026-revoke-access-tokens.md): signing out, a password reset and a reused refresh token stop the session's access tokens at once, through a list of revoked tokens in Redis that every token is checked against
 - Amended by [0038](0038-limit-attempts.md): the identity module limits signing in, signing up, asking for a reset link or a new verification link, and asking for a token, per address, and signing in and the two links also per email or user. Refreshing, signing out, verifying an address and completing a reset are not limited: each takes a token that cannot be guessed
 - Amended by [0039](0039-delete-rows-past-their-retention-period.md): expired refresh and one-time tokens are deleted once their retention period has passed (`AUTH_TOKEN_RETENTION_DAYS`), so a reused refresh token is caught until then, not forever
+- Amended by [0085](0085-rotate-the-jwt-secret-without-signing-anyone-out.md): a new `AUTH_JWT_SECRET` invalidates no access token while the secret it replaced is listed in `AUTH_JWT_PREVIOUS_SECRETS`; each token names its secret in its `kid`
 
 ## Context
 

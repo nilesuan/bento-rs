@@ -37,7 +37,7 @@ sequenceDiagram
 | `AUTH_OIDC_NAME_CLAIM` | `name` | The user's name. Without one, the user is named after their address (`ada` for `ada@example.com`) |
 | `AUTH_OIDC_JWKS_URL` | from discovery | Where the keys are, for a provider without a discovery document |
 
-`AUTH_JWT_SECRET`, `AUTH_JWT_ISSUER` and the token lifetimes are not used: the provider decides how long its tokens last.
+`AUTH_JWT_SECRET`, `AUTH_JWT_PREVIOUS_SECRETS`, `AUTH_JWT_ISSUER`, `AUTH_ATTEMPTS_KEY` and the token lifetimes are not used: the provider decides how long its tokens last.
 
 `bento serve` reads the discovery document and the keys as it starts. It does not start if it cannot, or if the document names an issuer other than `AUTH_OIDC_ISSUER`. `bento work`, `grant-role`, `attach-policy` and `detach-policy` check no token, and start without reaching the provider. With `AUTH_OIDC_JWKS_URL` set, it reads no discovery document, so nothing checks the issuer at startup: a wrong one starts, then refuses every token. The provider's URLs must use `https`; plain `http` is accepted only for `localhost`, such as a Keycloak in `docker compose`.
 
