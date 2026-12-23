@@ -43,13 +43,9 @@ use crate::affected::one_line;
 /// list them: what git and the build write.
 const SKIPPED: &[&str] = &[".git", "target", "node_modules"];
 
-/// What GitHub adds to CommonMark that decides where a link or a heading
-/// starts and ends. Not its formulas, `$…$`: a link in one is checked.
-const GITHUB: Options = Options::ENABLE_TABLES
-    .union(Options::ENABLE_FOOTNOTES)
-    .union(Options::ENABLE_STRIKETHROUGH)
-    .union(Options::ENABLE_TASKLISTS)
-    .union(Options::ENABLE_GFM);
+/// What GitHub adds to CommonMark that changes which links and headings a
+/// file has. Not its formulas, `$…$`: a link in one is checked.
+const GITHUB: Options = Options::ENABLE_TABLES.union(Options::ENABLE_FOOTNOTES);
 
 /// Checks the links of the Markdown files under `root`, against the files
 /// of its repository, which may hold it in a folder. Returns one message
@@ -72,11 +68,7 @@ pub fn check(root: &Path) -> Vec<String> {
     let files = files(&top, &mut found);
     found.extend(problems(&files, &prefix, &|path| {
         let full = top.join(path);
-        match fs::read_to_string(&full) {
-            // A folder holds no links, whatever its name.
-            Err(_) if full.is_dir() => Ok(String::new()),
-            text => text.map_err(|err| could_not_read(&full, &err)),
-        }
+        fs::read_to_string(&full).map_err(|err| could_not_read(&full, &err))
     }));
     found
 }
@@ -440,7 +432,7 @@ impl Reader {
                 "a" => {
                     for (name, value) in tag.attributes {
                         match name.as_str() {
-                            "href" => self.link(line, value.trim()),
+                            "href" => self.link(line, &value),
                             "id" | "name" => {
                                 self.page.anchors.insert(value);
                             }
@@ -493,7 +485,7 @@ fn tag(html: &str) -> Option<(HtmlTag, &str)> {
     if !html[slash..].starts_with(|c: char| c.is_ascii_alphabetic()) {
         return None;
     }
-    let ends = |c: char| c.is_whitespace() || matches!(c, '/' | '>');
+    let ends = |c: char| c.is_whitespace() || c == '>';
     let (name, mut rest) = html.split_at(slash + html[slash..].find(ends)?);
     let mut attributes = Vec::new();
     loop {
@@ -509,7 +501,7 @@ fn tag(html: &str) -> Option<(HtmlTag, &str)> {
             let after = after.trim_start();
             (value, rest) = match after.chars().next()? {
                 quote @ ('"' | '\'') => after[1..].split_once(quote)?,
-                _ => after.split_at(after.find(|c: char| c.is_whitespace() || c == '>')?),
+                _ => after.split_at(after.find(ends)?),
             };
         }
         attributes.push((name.to_ascii_lowercase(), without_entities(value)));
@@ -919,6 +911,16 @@ Inline `[x](gone.md)`, and ``[x](gone.md) with a ` in it``.
             checked(&[("README.md", external)], &[]),
             Vec::<String>::new()
         );
+
+        // An address that something stands before is read as a path.
+        let path = one(checked(
+            &[("README.md", "[x](<see https://example.com>)\n")],
+            &[],
+        ));
+        assert!(
+            path.starts_with("README.md:1: `see https://example.com` names see https:/example.com"),
+            "{path}"
+        );
     }
 
     #[test]
@@ -946,9 +948,9 @@ Inline `[x](gone.md)`, and ``[x](gone.md) with a ` in it``.
 
     #[test]
     fn a_link_that_names_a_line_as_an_editor_does_fails_and_says_how() {
-        let lines = "[a](README.md:3), [b](Makefile:12:5) and [c](Makefile:all)\n";
+        let lines = "[a](README.md:3), [b](Makefile:12:5), [c](Makefile:all) and [d](gone.rs:12)\n";
         let found = checked(&[("docs/README.md", lines)], &["docs/Makefile"]);
-        assert_eq!(found.len(), 3, "{found:#?}");
+        assert_eq!(found.len(), 4, "{found:#?}");
         assert!(
             found[0].starts_with(
                 "docs/README.md:1: `README.md:3` names docs/README.md:3, which is not in the \
@@ -958,6 +960,7 @@ Inline `[x](gone.md)`, and ``[x](gone.md) with a ` in it``.
         );
         assert!(found[1].ends_with("as Makefile#L12 does."), "{found:#?}");
         assert!(found[2].ends_with("or remove the link."), "{found:#?}");
+        assert!(found[3].ends_with("or remove the link."), "{found:#?}");
     }
 
     #[test]
@@ -989,7 +992,7 @@ Inline `[x](gone.md)`, and ``[x](gone.md) with a ` in it``.
 See [the guide][guide], [guide] and the note.[^1]
 
 [guide]: <docs/gone.md> \"The guide\"
-[^1]: A footnote, which is no link.
+[^1]: Footnote.
 ";
         let found = one(checked(&[("README.md", definitions)], &[]));
         assert!(
@@ -1233,6 +1236,20 @@ See <a href=b.md>B</a> and `<a href=\"in-code.md\">`.
         assert!(
             removed[0].starts_with("README.md:3: `docs/guide.md#guide` names docs/guide.md, which is not in the repository"),
             "{removed:#?}"
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_one_more_problem() {
+        let fixture = crate::Fixture::new();
+        fixture.write("README.md", "[Café](latin-1.md#cafe) and [gone](gone.md)\n");
+        fs::write(fixture.0.join("latin-1.md"), b"# Caf\xe9\n").expect("write a file");
+        let found = check(&fixture.0);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(found[0].starts_with("README.md:1: `gone.md` names gone.md"));
+        assert!(
+            found[1].starts_with("Could not read ") && found[1].contains("latin-1.md: "),
+            "{found:#?}"
         );
     }
 
