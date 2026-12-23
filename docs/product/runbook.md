@@ -84,7 +84,7 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 
 ### RB-02 Give the first admin a role
 
-**Use** when no admin can act. NOT RUN.
+**Use** when no admin can act. After a lockout, start with the repair, at the end. NOT RUN.
 
 1. The person signs up: `printf '%s' "$PASSWORD" | jq -Rs '{email: "admin@example.com", name: "Admin", password: .}' | curl -s -i "$API/api/v1/auth/sign-up" -H 'content-type: application/json' -d @-` answers 201. With an identity provider, they call `GET /api/v1/users/me` once instead.
 2. A 409 with `users.email_taken` says only that an account has the address, not whose it is: someone else may have signed up with it. Stop if neither of these can be done:
@@ -93,7 +93,9 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 3. With their own token, the person reads the account's id: `GET /api/v1/users/me` answers 200 with the `id` and their address. They give the id to the operator in person, or over a channel where the operator knows that it is them. The operator never looks it up by address, in the database or in `GET /api/v1/users`: that finds whoever signed up with the address ([ADR 0100](../adr/0100-give-a-role-by-the-users-id-never-by-an-address.md)). Behind an identity provider, stop if their identity was linked, at the provider or here, to an account that another one had made ([a role given by address](#cybersecurity-procedure-selection) says how to list an account's identities): that one still signs in to it, so settle first whose the account is, as in step 2.
 4. `docker run --rm --env-file <env file> <image> grant-role <user-id> admin` prints "admin@example.com has the admin role, from their next request.", with the person's address. Stop on "no user has the id …". With [two database roles](build-and-deployment.md#two-database-roles), `<env file>` is the instances', with `DATABASE_RUN_MIGRATIONS=false`: with `true`, the command stops at start with "permission denied for database". If it prints another address, the id was another user's. A `\u{…}` stands for a character that is not plain ASCII, which may be invisible or look like another: unless the person's address has it, this is another address too. Repeat steps 3 and 4 with the right id. Then have the new admin take the role from the other user, as below, and undo what they did with it, as in step 4 of [a role given by address](#cybersecurity-procedure-selection).
 
-**Verify:** with their token, `GET /api/v1/jobs/dead?limit=1` answers 200, not 403. Undo with `DELETE /api/v1/users/<id>/roles/admin`. After a lockout, `attach-policy admin AdministratorAccess` or `detach-policy <role> <policy>`, run as in step 4, repairs access. A policy that denies it may be on `admin`, or on `authenticated`, which every user holds: `psql "$DATABASE_URL" -c "SELECT r.name AS role, p.name AS policy FROM access.role_policies rp JOIN access.roles r ON r.id = rp.role_id JOIN access.policies p ON p.id = rp.policy_id WHERE r.name IN ('admin', 'authenticated');"` lists those on both. Where it is on the admins' own accounts, or on a group of theirs, give the role to a new account, as above. These commands and `grant-role` check no token and queue no job, so they run while the identity provider or RabbitMQ is down; they need Postgres.
+**Verify:** with their token, `GET /api/v1/jobs/dead?limit=1` answers 200, not 403. Undo with `DELETE /api/v1/users/<id>/roles/admin`.
+
+**After a lockout,** first repair the two roles that a new account with the role holds, `admin` and `authenticated`: until then, step 3 may answer 404. Run these as in step 4: `attach-policy admin AdministratorAccess`, `attach-policy authenticated UsersSelfService`, and `detach-policy <role> <policy>` for each policy that denies what an admin needs. `psql "$DATABASE_URL" -c "SELECT r.name AS role, p.name AS policy, p.document FROM access.role_policies rp JOIN access.roles r ON r.id = rp.role_id JOIN access.policies p ON p.id = rp.policy_id WHERE r.name IN ('admin', 'authenticated') AND p.document::text LIKE '%Deny%';"` lists those on both that deny anything. An admin who lost the role then gets it again, by steps 3 and 4. Where their account still cannot act, such as by a policy of its own, or is gone, give the role to a new account. These commands and `grant-role` check no token and queue no job, so they run while the identity provider or RabbitMQ is down; they need Postgres.
 
 ### RB-05 Handle dead jobs
 
@@ -143,7 +145,7 @@ Do not restart or add instances while Postgres or RabbitMQ is down, or, with `FI
 
 ### RB-08 Rotate a secret
 
-**Use** on a schedule, a departure or a leak. For a leak, see [Cybersecurity procedure selection](#cybersecurity-procedure-selection) first. Settings are read only at start. NOT RUN.
+**Use** on a schedule, a departure or a leak. For a leak, or where someone who left may have used the secret, see [Cybersecurity procedure selection](#cybersecurity-procedure-selection) first. Settings are read only at start. NOT RUN.
 
 | Secret | Used by | Old and new together? |
 |---|---|---|
@@ -161,7 +163,7 @@ The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens, email-link
 
 1. List every consumer: C-SERVE, C-WORK, the one-off commands, and anything outside that shares the credential.
 2. Issue the new credential, with the same scope: `openssl rand -base64 48` for `AUTH_JWT_SECRET` or `AUTH_ATTEMPTS_KEY`. The exception, on a schedule, is an `AUTH_ATTEMPTS_KEY` that is unset: give it the value that `AUTH_JWT_SECRET` has now, and every count goes on, where a new value would start each one again. That value stays a secret once `AUTH_JWT_SECRET` has another: replace it too when someone who knows it leaves, or it may have leaked.
-3. Store it, and restart the consumers one by one. On Docker, that takes a new container, since `docker restart` keeps the settings that the old one was created with. Before you remove the old one, save its log, and see that its uploads are on a volume or in S3: both go with it. If one fails to start, give it the old value back, and stop. The exception is an `AUTH_JWT_SECRET` that is the example `.env.example` once held: the server refuses it for every command that reads it, `grant-role`, `attach-policy` and `work` included, so recover forward with the new secret, and never give an older binary the example to bring it back.
+3. Store it, and restart the consumers one by one. On Docker, that takes a new container, since `docker restart` keeps the settings that the old one was created with. Before you remove the old one, save its log, and see that its uploads are on a volume or in S3: both go with it. If one fails to start, give it the old value back, and stop. Never give back a value that leaked, or that someone who left knows: correct the new one. The other exception is an `AUTH_JWT_SECRET` that is the example `.env.example` once held: the server refuses it for every command that reads it, `grant-role`, `attach-policy` and `work` included, so recover forward with the new secret, and never give an older binary the example to bring it back.
 4. Check through the service: readiness, an email sent, a download, a job done, telemetry arriving, or RB-03 step 8.
 5. Revoke the old credential.
 6. Check that it is refused, and that RB-03 passes. A failure now means step 1 missed a consumer.
@@ -176,7 +178,7 @@ For `AUTH_JWT_SECRET`, follow the [guide](../guides/new-project.md#rotate-auth_j
 - **After a departure or a leak**, list nothing, and remove the old secret if it is listed: whoever knows a listed secret can sign a token for any user. Set the new secret, with a new `AUTH_ATTEMPTS_KEY` if that is unset, holds the old secret or was exposed with it, and restart the instances in quick succession. Every token that the old secret signed is refused, and clients refresh (`POST /api/v1/auth/refresh`), since refresh tokens keep working, and no session ends. If an instance does not start, correct the new value: never give the old one back.
 - **Step 6:** an instance accepts the secrets that its settings held when it started. So first check one `<env file>`: `AUTH_JWT_SECRET` is the new one, `AUTH_JWT_PREVIOUS_SECRETS` is unset, and `AUTH_ATTEMPTS_KEY` is the one for every instance. Then compare with that one file, by a hash, so that no secret is printed, the settings of every instance, and those that new instances and the one-off commands but `migrate`, which reads none of these, start with. On Docker, `docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' <container> | grep '^AUTH_' | sort | sha256sum` prints the same as `grep '^AUTH_' <env file> | sort | sha256sum`. Where an instance reads its settings from a store as it starts, as on Kubernetes, check too that it started after they changed there. Do not rely on a 401 for a token from before step 3: the token may have expired, as on a schedule it has by then, and without a cache server any restart refuses it.
 
-**Verify:** step 6. Before step 5, roll back by restoring the old value, or, for `AUTH_JWT_SECRET` on a schedule, by swapping the two, and then finish as the guide says, so that the secret given up leaves the list. Never restore a leaked one.
+**Verify:** step 6. Before step 5, roll back by restoring the old value, or, for `AUTH_JWT_SECRET` on a schedule, by swapping the two, and then finish as the guide says, so that the secret given up leaves the list. Never restore one that leaked, or that someone who left knows.
 
 ### RB-09 Change the job queue or the blob store
 
@@ -225,6 +227,7 @@ RB-03 on every instance is the check: the probes, sign-in and the one list of ch
 |---|---|---|---|---|---|---|
 | 2026-12-04 | CI (GitHub Actions) | `c615b15`, Postgres 18 | The binary starts, migrates, and answers both probes: part of RB-01 and RB-03 | PASS | CI run 47364609118, `the_binary_exports_traces_metrics_and_logs_over_otlp` | None |
 | 2026-12-23 | A coding agent, for the Maintainer | `7ecc8d1`, on one machine, not a deployment, with Postgres 16.16 | A role given by address ([below](#cybersecurity-procedure-selection)): steps 1 to 4, on three accounts that `2e40641` had made admins by address, and two more that had been given a role; and the same steps behind a stand-in identity provider, on an account that two identities shared | PASS | [KI-31's closure evidence](known-issues.md#closure-evidence) | None |
+| 2026-12-23 | A coding agent, for the Maintainer | `835a796`, on one machine, not a deployment, with Postgres 16.16 and Redis 7.0 | A leaked secret ([below](#cybersecurity-procedure-selection)): steps 2 to 5, but for the backup and a deleted person's return, and step 6's command, once with the API left open and once with requests from the operator alone, and RB-02's repair of a lockout, after tokens forged with the old secret had made service accounts and client secrets, given and taken away roles, groups and policies, written policies, deleted an admin, and locked the others out. Of step 1, only the new secret: NOT RUN otherwise | PASS | [#334](https://github.com/nilesuan/bento-rs/pull/334) | None |
 | None yet | None | None | RB-01 to RB-09 | NOT RUN | RB-05's API is tested in memory in CI (T-03) | None |
 
 ## Use by automation or an agent
@@ -248,40 +251,64 @@ N/A: the service uses no AI quality scores or prompt delivery.
 
 Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat model](threat-model.md) holds the scenarios.
 
-- **A leaked secret:** RB-08. A leaked `AUTH_JWT_SECRET` is replaced and listed nowhere, `AUTH_JWT_PREVIOUS_SECRETS` included, so that every token it signed is refused at once. Refresh tokens survive a new `AUTH_JWT_SECRET`, and so does what someone did with the old one. With it, they could act as any user or service account whose id they knew, an admin too: a service account that they made still buys tokens, and an account of theirs that they gave a role still has it. If a database URL leaked too, as with a whole `<env file>`, they could change anything and leave no record, so compare the database with a backup from before the leak as well. Find what they did, and undo it:
-  1. **Shut them out.** At the proxy, let nobody but you reach the API until step 5, and close the way by which the secret leaked, or the next one leaks too. Then follow RB-08, through its step 6. If the API has to stay open, go through steps 2 to 4 right away, and count every change as theirs until someone confirms it.
-  2. **Save what changed.** Sign in again as an admin, for a new [`$AUTH`](#prerequisites-and-safety-boundaries): the old token is refused. If no admin can act, repair that first, as [RB-02](#rb-02-give-the-first-admin-a-role) says for a lockout. Save every policy, role and group as it is now, since no record says what a policy held. Then save every change since the secret may have leaked, the newest first. `SINCE` is that time in UTC, or when the secret was first used, if you cannot tell:
+- **A leaked secret:** RB-08. A leaked `AUTH_JWT_SECRET` is replaced and listed nowhere, `AUTH_JWT_PREVIOUS_SECRETS` included, so that every token it signed is refused at once. Refresh tokens survive a new `AUTH_JWT_SECRET`, and so does what someone did with the old one. With it, they could act as any user or service account whose id they knew, an admin too: a service account that they made still buys tokens, and an account of theirs that they gave a role still has it. The steps below find what they did, and undo it. They are for this secret alone: whoever had the rest of an `<env file>` too, such as a database URL, could change the data itself, and the records of it, so replace every secret in it, and do not rely on these steps alone.
+  1. **Shut them out.** Let nobody but you reach the API, through the proxy or past it, until step 5, and close the way by which the secret leaked, or the next one leaks too. Then follow RB-08, but for the checks that need an admin, which wait for step 2. If the API has to stay open, see below.
+  2. **Save what changed.** Sign in again as an admin, for a new [`$AUTH`](#prerequisites-and-safety-boundaries), since the old token is refused, and see that `GET /api/v1/users/me` answers with your own account. They may have locked the admins out, by a policy that denies something, by taking the role away, or by deleting the accounts: where that fails, or a command below answers 403, repair it first, with [RB-02](#rb-02-give-the-first-admin-a-role). Then save every policy, role, group and rollout as it is now, since no record says what a policy or a rollout held; who holds what; each service account, with its client secrets that work; and every change since the secret may have leaked, the newest first. `SINCE` is that time in UTC, or when the secret was first used, if you cannot tell. The lists are read from `DATABASE_READ_URL`, where it is set: see first that this replica has caught up.
 
      ```sh
-     for list in policies roles groups; do
-       curl -fsS "$API/api/v1/$list" -H @"$AUTH" > "$list.json"
-     done
-     export SINCE=2026-12-20T00:00
+     export SINCE=<time in UTC, such as 2026-12-20T00:00>
      changes() {
-       SINCE=${SINCE%Z} after=
-       while page=$(curl -fsS "$API/api/v1/audit/changes?limit=100$after" -H @"$AUTH"); do
+       case $SINCE in
+         20[0-9][0-9]-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]) after= ;;
+         *) echo "SINCE is not a time such as 2026-12-20T00:00" >&2; return 1 ;;
+       esac
+       while page=$(curl -fsS "$API/api/v1/audit/changes?limit=100$after" -H @"$AUTH" | jq -c 'select(.items)')
+         [ "$page" ]
+       do
          printf '%s' "$page" | jq -r '.items[] | select(.changedAt >= env.SINCE)
            | [.changedAt, .actorKind, .actorId, .action, .resource, .related, .principalId, .id] | @tsv'
          after=$(printf '%s' "$page" | jq -r 'select(.nextCursor and .items[-1].changedAt >= env.SINCE)
            | "&after=" + .nextCursor')
          [ "$after" ] || return 0
        done
+       echo "the list of changes is not whole" >&2
        return 1
      }
-     changes > first
+     save() {
+       mkdir "$1" || return
+       for list in policies roles groups features; do
+         curl -fsS "$API/api/v1/$list" -H @"$AUTH" | jq . > "$1/$list.json"
+         [ -s "$1/$list.json" ] || echo "$list: not saved" >&2
+       done
+       psql "$DATABASE_URL" -Atc "
+         SELECT 'role ' || r.name, a.principal_id FROM access.role_assignments a JOIN access.roles r ON r.id = a.role_id
+         UNION ALL SELECT 'group ' || g.name, m.principal_id FROM access.group_members m JOIN access.groups g ON g.id = m.group_id
+         UNION ALL SELECT 'policy ' || p.name, h.principal_id FROM access.principal_policies h JOIN access.policies p ON p.id = h.policy_id
+         ORDER BY 1, 2" > "$1/holders"
+       psql "$DATABASE_URL" -Atc "
+         SELECT s.name, s.id, c.id, c.created_at, c.expires_at
+         FROM identity.service_accounts s LEFT JOIN identity.client_secrets c
+           ON c.service_account_id = s.id AND c.revoked_at IS NULL AND c.expires_at > now()
+         ORDER BY 1, 4, 3" > "$1/secrets"
+       changes > "$1/changes"
+     }
+     save first
      ```
 
-     After an error, run the command that failed again: its file is not whole.
-  3. **Find which changes are theirs.** Each is under the id that the token named, and does not say that the token was forged. `SYSTEM` is a start, a command, or the job that erases a user whom someone deleted, never a token. The others are theirs, unless someone whom you know confirms them: for a `USER`, that person, and for a `SERVICE_ACCOUNT`, the program's owner. A program that rotates its own client secrets makes them itself, so its owner compares the id in `related` with those in the program's secret store. Nobody can confirm a change under an id that was never a user's or a service account's, nor an `ANONYMOUS` one, unless you let callers without a token make it. An account that they made, gave anything, or named in a policy is theirs too, unless someone whom you know has it.
-  4. **Undo them.** Set each thing that a change of theirs names to what it should be, from your own copy or from a backup from before the leak, whatever the order of their changes:
-     - **Who may do what** (`access:…`), for each user, service account, group, role and policy. `anonymous`, `authenticated` and `service` are roles that every caller of that kind holds. Give back what they took away, which may be a policy that denies something. Delete a policy of theirs once nothing holds it.
-     - **A service account that they made** (`identity:CreateServiceAccount`). Save `GET /api/v1/service-accounts/{id}/secrets`, which says when each was last used, then delete the account: that ends its secrets, and takes away what it held.
-     - **A service account of yours** (`identity:CreateClientSecret`, `identity:RevokeClientSecret` and `identity:DeleteServiceAccount`). Revoke each client secret that they made for it. Make its owner another for each one that they revoked, and another account for one that they deleted.
-     - **A user account of theirs**, a leaver's own included. It should hold no role, group or policy, whether or not a change names it: `GET /api/v1/users/{id}/roles`, `…/groups` and `…/policies` list them.
-     - **A user whom they deleted** (`users:DeleteUser`). The person signs up again: rows restored under the old id may be erased again ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Anyone can have signed up with the address meanwhile. So look it up in the backup, and see that the account that has it now holds nothing, whoever gave it, until the person has read its id with their own token, as in RB-02's steps 2 and 3.
-     - **Anything else**, such as a rollout, an order or a file. Set it back, or tell its owner.
-  5. **Check, then open the API.** `changes > second && diff first second` shows what changed since: what you did, and nothing of theirs. If the API stayed open, go through steps 3 and 4 for the rest of what it shows, then `mv second first`, and compare again, until two hours pass with nothing new of theirs: an access token lasts an hour at most. List the admins, as for an unknown admin, below. Then let everyone reach the API again.
-  6. **Look for what no record shows:** what they read; what they did as a user to that user's own data, such as an order placed or a file deleted ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)); and, before #142, whose orders they cancelled and whose files they deleted ([KI-28](known-issues.md)). The logs lead there. For a change of theirs, whose id is in the last column, `docker logs <container> 2>/dev/null | jq -r -R 'fromjson? | select(.fields["change.id"] == "<id>") | .spans[].request_id // empty'` prints its request's id, the `x-request-id` of the response, for the instance that served it, which RB-08 may have replaced. By that id, which a caller may choose, and by the change's time, find in the proxy's logs the address that sent the request, and what else it sent. Requests to GraphQL all look alike there. Unless those logs show otherwise, assume that they read whatever an admin can. Whom to tell is [each project's to settle](privacy.md#incident-evidence-and-breach-assessment).
+     After an error, delete the folder, and save again.
+  3. **Find which changes are theirs.** Each is under the id that the token named, and does not say that the token was forged. `SYSTEM` is a start, a command, or the job that erases a user whom someone deleted, never a token. The others are theirs, unless someone whom you trust confirms them: for a `USER`, that person, and for a `SERVICE_ACCOUNT`, the program's owner. A program that rotates its own client secrets makes them itself, so its owner checks the time of each, and its id in `related`, against the program's logs and secret store. Nobody can confirm a change under an id that was never a user's or a service account's, nor an `ANONYMOUS` one, unless you let callers without a token make it.
+  4. **Undo them.** Set each thing that a change of theirs names to what it should be, whatever the order of the changes. Your own copy says what that is, or a backup from before the leak, where the query in `save` gives who held what, or the changes from before it ([how to read them](../guides/call-the-api-from-another-service.md#7-revoke-or-delete)). Take away before you give back:
+     - **What they gave every caller:** the policies of the roles `anonymous`, `authenticated` and `service`, and what each of those policies says.
+     - **What else they gave or wrote** (`access:…`). Take each role, group and policy from each user, service account, group and role that should not hold it. Set back each policy that they rewrote, and delete each role, group and policy that they made, a policy once nothing holds it. Someone who had the secret and left should hold nothing, even what no change names: `holders` shows it.
+     - **A service account that they made** (`identity:CreateServiceAccount`). Save when its secrets were last used, with `psql "$DATABASE_URL" -c "SELECT id, created_at, last_used_at, revoked_at FROM identity.client_secrets WHERE service_account_id = '<id>';"`. Then delete the account: that ends its secrets, and takes away what it held.
+     - **A client secret that they made** for a service account of yours (`identity:CreateClientSecret`). Revoke it.
+     - **What they took away.** Give back each role, group and policy, which may be one that denies something, and a role or a group that they deleted to everyone who held it. Attach again a policy of yours that you detached in step 2, which a `SYSTEM` change names. Make the owner of a service account another client secret for one that they revoked (`identity:RevokeClientSecret`), and another account for one that they deleted (`identity:DeleteServiceAccount`).
+     - **A user whom they deleted** (`users:DeleteUser`). Anyone can have signed up with the address since. So look it up in the backup, and see that the account that has it now holds nothing, whoever gave it, but for a role that you gave it yourself in step 2. Once the API is open again, the person signs up, or takes that account over, and reads their new id with their own token, as in RB-02's steps 1 to 3. Only then give back what they held, their orders and files included, from the backups, and under the new id: rows under the old one may be erased again ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)).
+     - **Anything else**, such as a rollout, an order, a file or a dead job. Set it back, from the backups where no route does, or tell its owner.
+  5. **Check, then open the API.** With a new `$AUTH`, which lasts 15 minutes by default, `save second && diff -r first second` shows what changed since: what you did, and nothing of theirs. Then go through all of `second`, which shows what they made before `SINCE` too: see that each policy, role, group, rollout and holder is as it should be, and have the owner of each service account confirm it, and each of its client secrets, by its id and the time it was made. Undo what nobody confirms. List the admins, as for an unknown admin, below. Take a backup: whoever restores one from between the leak and now brings back what they made, and goes through steps 2 to 5 again. Then let everyone reach the API again.
+  6. **Look for what no record shows:** what they read; what they did as a user to that user's own data, such as an order placed or a file deleted ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)); and, before #142, whose orders they cancelled and whose files they deleted ([KI-28](known-issues.md)). The logs lead there, where they are JSON, as RB-04 needs them. In the log that you saved in RB-08's step 3, or that `docker logs <container> 2>/dev/null` prints, `jq -r -R 'fromjson? | select(.fields["change.id"] == "<id>") | .spans[].request_id // empty'` finds a change of theirs by its id, in the last column, and prints its request's, the `x-request-id` of the response. By that id, which a caller may choose, and by the change's time, find in the proxy's logs the address that sent the request, and what else it sent. Requests to GraphQL all look alike there. Unless those logs show otherwise, assume that they read whatever an admin can. Whom to tell is [each project's to settle](privacy.md#incident-evidence-and-breach-assessment).
+
+  **If the API stays open,** they can act while you work. Go through steps 2 to 4 right away, count every change as theirs until someone confirms it, and take everything away before you give anything back. Before you revoke a client secret that they made for a service account of yours, deny it new ones, as for a leaked client secret, below. Then check as in step 5, under a new name each time, and undo what is new of theirs, until two hours pass with nothing new: an access token lasts an hour at most.
 - **A leaked client secret:** revoking it stops it, and each access token bought with it, at the token's next request, wherever the instances share their list of revoked tokens ([ADR 0026](../adr/0026-revoke-access-tokens.md)). But such a token may already have created another secret. So contain before you clean up:
   1. Deny `identity:CreateClientSecret` on `urn:bento::identity:service-account/<id>` to the service account: put a policy with that `Deny` (`PUT /api/v1/policies/{name}`) and attach it (`PUT /api/v1/service-accounts/{id}/policies/{name}`). Or delete the service account, which ends its secrets for good, and make a new one.
   2. Revoke the leaked secret with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`.

@@ -190,7 +190,7 @@ WHERE t.relkind IN ('r', 'p') AND t.relname <> '_sqlx_migrations'
 
 A failed start exits with status 1, and `Error:` on stderr names what failed: the configuration, a database, a module's migrations, the built-ins, RabbitMQ, the identity provider, `FILES_LOCAL_DIR`, or binding the address. Fix the cause and start again. A failed migration rolls back, and those before it stay. Stop a rollout when a new instance exits, stays unready or brings new errors.
 
-Roll back by running the previous image with the previous configuration:
+Roll back by running the previous image with the previous configuration, but never with a secret that was replaced since ([RB-08](runbook.md#rb-08-rotate-a-secret)):
 
 | Change | Undone? | What to do |
 |---|---|---|
