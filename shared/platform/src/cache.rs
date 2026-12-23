@@ -20,7 +20,10 @@ use redis::{
     aio::{ConnectionManager, ConnectionManagerConfig},
     io::tcp::{TcpSettings, socket2::TcpKeepalive},
 };
-use tokio::runtime::Runtime;
+use tokio::{
+    runtime::Runtime,
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 
 /// Bytes under string keys, each kept for a time to live.
 ///
@@ -211,12 +214,20 @@ pub struct RedisCache {
 }
 
 impl RedisCache {
-    /// The longest a command may take, reconnecting included.
+    /// The longest a command may take from when it is sent, reconnecting
+    /// included.
     pub const TIMEOUT: Duration = Duration::from_millis(500);
 
     /// How long the cache is skipped after a command gets no answer, and
     /// how long after a refused command that was logged the others are not.
     pub const PAUSE: Duration = Duration::from_secs(5);
+
+    /// The most commands under way at once on one connection. The others
+    /// wait for a place, first come, first served, and their
+    /// [`TIMEOUT`](Self::TIMEOUT) starts once they have it, so that it
+    /// measures the server, and not the line in front of it. This many at
+    /// once, to a server a millisecond away, can still be 256,000 a second.
+    const MOST_AT_ONCE: usize = 256;
 
     /// `name` says which server it is in logs, such as `CACHE_URL`.
     pub fn new(name: &str, writer: RedisConnection, reader: RedisConnection) -> Self {
@@ -369,18 +380,26 @@ impl RedisCache {
         request: impl Into<Request>,
     ) -> Result<Result<T, String>, AppError> {
         let request = request.into();
+        let paused = || {
+            AppError::internal(format!(
+                "the cache at {} is paused after a failure",
+                self.name
+            ))
+        };
+        // Before it waits behind others, and again after: an outage may have
+        // started since.
+        if self.breaker.is_paused(self.now()) {
+            return Err(paused());
+        }
+        let place = connection.place().await;
         let probe = match self.breaker.admit(self.now()) {
             Admission::Run => None,
             Admission::Probe(outage) => Some(outage),
-            Admission::Skip => {
-                return Err(AppError::internal(format!(
-                    "the cache at {} is paused after a failure",
-                    self.name
-                )));
-            }
+            Admission::Skip => return Err(paused()),
         };
         let probes = probe.is_some();
         let exchange = |connection: RedisConnection| async move {
+            let _until_answered = place;
             match connection.send(&request).await {
                 // The client finds that its connection was lost, as when the
                 // server restarted or closed one that nothing used, only when
@@ -673,10 +692,15 @@ impl Breaker {
         }
     }
 
-    /// Whether a command may run at `now`.
+    /// Whether commands skip the server at `now`, whatever they are.
     ///
     /// Every atomic here is alone, guarding no other memory, so `Relaxed`
     /// is enough.
+    fn is_paused(&self, now: u64) -> bool {
+        now < self.paused_until.load(Ordering::Relaxed)
+    }
+
+    /// Whether a command may run at `now`.
     fn admit(&self, now: u64) -> Admission {
         let until = self.paused_until.load(Ordering::Relaxed);
         if until == 0 {
@@ -788,6 +812,8 @@ struct Shared {
     current: Mutex<Current>,
     /// Whether it lives on [`APART`].
     apart: bool,
+    /// The free ones of its [`RedisCache::MOST_AT_ONCE`] places.
+    places: Arc<Semaphore>,
 }
 
 /// The connection in use.
@@ -812,6 +838,7 @@ impl RedisConnection {
             client,
             current,
             apart,
+            places: Arc::new(Semaphore::new(RedisCache::MOST_AT_ONCE)),
         })))
     }
 
@@ -844,6 +871,13 @@ impl RedisConnection {
             };
         }
         Ok(current.clone())
+    }
+
+    /// Waits for one of the connection's places, which is free again once
+    /// what this returns is dropped.
+    async fn place(&self) -> OwnedSemaphorePermit {
+        let places = Arc::clone(&self.0.places);
+        places.acquire_owned().await.expect("nothing closes it")
     }
 
     /// What the server answers in `exchange`, which sends on this
@@ -1317,9 +1351,7 @@ mod tests {
     /// once more, then again for an answer.
     #[tokio::test]
     async fn a_server_that_says_nothing_costs_one_timeout() {
-        // It accepts connections, as the system does for it, and that is all.
-        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
-        let url = format!("redis://{}", silent.local_addr().expect("a bound address"));
+        let (_silent, url) = silent();
         for open in [redis_connection, redis_connection_apart] {
             let connection = open(&url).expect("a valid URL");
             let cache = RedisCache::new("TEST_CACHE_URL", connection.clone(), connection);
@@ -1687,6 +1719,77 @@ mod tests {
         assert_eq!(answer.expect("an answer, on the new connection"), "OK");
         assert_eq!(sent.load(Ordering::SeqCst), 2, "it was sent twice");
         assert_eq!(cache.breaker.admit(cache.now()), Admission::Run, "no pause");
+    }
+
+    /// A command's time starts when it is sent, once it has a place, however
+    /// many were asked for before it.
+    #[tokio::test]
+    async fn of_many_commands_sent_at_once_none_fails() {
+        let slowly = |_: &str| {
+            std::thread::sleep(Duration::from_micros(200));
+            bulk("value")
+        };
+        let cache = FakeServer::answering(slowly).cache();
+
+        let started = Instant::now();
+        let answers = at_once(12 * RedisCache::MOST_AT_ONCE, &cache).await;
+        let took = started.elapsed();
+
+        assert!(answers.iter().all(Result::is_ok), "{answers:?}");
+        assert!(took > RedisCache::TIMEOUT, "it shows nothing in {took:?}");
+        let free = cache.writer.0.places.available_permits();
+        assert_eq!(free, RedisCache::MOST_AT_ONCE, "each place is free again");
+    }
+
+    /// Those that wait for a place when the server stops answering fail with
+    /// those that have one, not a timeout later.
+    #[tokio::test]
+    async fn an_outage_fails_the_commands_that_wait_for_a_place_too() {
+        let (_silent, url) = silent();
+        let connection = redis_connection(&url).expect("a valid URL");
+        let cache = RedisCache::new("TEST_CACHE_URL", connection.clone(), connection);
+
+        let started = Instant::now();
+        let answers = at_once(3 * RedisCache::MOST_AT_ONCE, &cache).await;
+        let took = started.elapsed();
+
+        assert!(answers.iter().all(Result::is_err), "{answers:?}");
+        assert!(
+            took <= RedisCache::TIMEOUT + Duration::from_millis(250),
+            "{took:?}"
+        );
+    }
+
+    /// A command waits for no place during a pause, though the commands sent
+    /// before it began still have them all.
+    #[tokio::test]
+    async fn a_command_fails_at_once_during_a_pause_though_no_place_is_free() {
+        let cache = FakeServer::answering(as_a_primary).cache();
+        let every_place = u32::try_from(RedisCache::MOST_AT_ONCE).unwrap();
+        let _taken = cache.writer.0.places.try_acquire_many(every_place).unwrap();
+        assert!(cache.breaker.failed(cache.now()), "a pause starts");
+
+        let answer = tokio::time::timeout(RedisCache::TIMEOUT, cache.get(KEY)).await;
+
+        let error = answer.expect("it waits for nothing").unwrap_err();
+        assert!(format!("{error:?}").contains("is paused"), "{error:?}");
+    }
+
+    /// What `count` reads of [`KEY`], all sent at once, are answered.
+    async fn at_once(count: usize, cache: &RedisCache) -> Vec<Result<Option<Vec<u8>>, AppError>> {
+        let reads = (0..count).map(|_| {
+            let cache = cache.clone();
+            async move { cache.get(KEY).await }
+        });
+        reads.collect::<tokio::task::JoinSet<_>>().join_all().await
+    }
+
+    /// A server that accepts connections, as the system does for it, and
+    /// says nothing on them, for as long as the listener lives; and its URL.
+    fn silent() -> (TcpListener, String) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+        let address = listener.local_addr().expect("a bound address");
+        (listener, format!("redis://{address}"))
     }
 
     /// What keeps the runtime that serves requests busy, such as refusing a
