@@ -296,6 +296,17 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
                  module outside the inline modules.",
                 places = integrations::PLACES,
             )
+        } else if missing.stopped {
+            format!(
+                "{file}:{line}: the check that use cases ask their Authorizer does not read the \
+                 module `{module}`, nor the use cases in it: it reads a file once for each module \
+                 that it may be and each way down to it that the `cfg_attr`s of the `mod`s on its \
+                 way may give, and stops past {reads} files and `mod`s read again, as modules \
+                 beside each other here may be read from the same files, each of which declares \
+                 more, so that the ways multiply. Give the `mod`s fewer `#[cfg_attr(…, path = \
+                 …)]`s, or modules that do not share their files.",
+                reads = integrations::READS,
+            )
         } else if missing.unread {
             format!(
                 "{file}:{line}: the check that use cases ask their Authorizer cannot read a `cfg` or \
@@ -7089,6 +7100,65 @@ impl crate::invoices::GetInvoice {
             lib.push_str(&format!("{}}}\n", "    ".repeat(level)));
         }
         lib
+    }
+
+    #[test]
+    fn a_crate_whose_modules_the_check_would_read_too_often_is_refused_at_once() {
+        // The review of 8cbc343: the check took 65 s on a crate of 17 files,
+        // whose modules each `cfg_attr` reads from one of two files, which
+        // the modules beside it share, 8 deep, as it read each file once for
+        // each way down to it, 4^8 ways. Here it took 124 s on 8cbc343's
+        // walk. The use cases at the bottom ask: it refuses the crate for
+        // the modules that it does not read.
+        let declare = |level: usize| -> String {
+            (0..2)
+                .map(|module| {
+                    format!(
+                        "#[cfg_attr(feature = \"a{level}\", path = \"A{level}.rs\")]\n\
+                         #[path = \"B{level}.rs\"]\nmod m{module};\n"
+                    )
+                })
+                .collect()
+        };
+        let shared = |depth: usize| {
+            let fixture = crate::Fixture::new();
+            fixture.write(&format!("{SRC}/lib.rs"), &declare(1));
+            for level in 1..=depth {
+                let text = if level < depth {
+                    declare(level + 1)
+                } else {
+                    use_case(ASK, LOAD)
+                };
+                fixture.write(&format!("{SRC}/A{level}.rs"), &text);
+                fixture.write(&format!("{SRC}/B{level}.rs"), &text);
+            }
+            check(&fixture.0).expect("the fixture can be read")
+        };
+        // Below the bound, it reads each module, and passes.
+        assert_eq!(shared(4), Vec::<String>::new());
+        let started = std::time::Instant::now();
+        let found = shared(8);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        // Each module that it stops at is refused, and nothing else is.
+        assert!(!found.is_empty());
+        for problem in &found {
+            assert!(
+                problem.starts_with(&format!("{SRC}/"))
+                    && problem.contains(
+                        "the check that use cases ask their Authorizer does not read the module `"
+                    )
+                    && problem.contains(&format!(
+                        "stops past {} files and `mod`s read again",
+                        integrations::READS
+                    ))
+                    && problem.ends_with("or modules that do not share their files."),
+                "{problem}"
+            );
+        }
     }
 
     #[test]

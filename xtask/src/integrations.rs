@@ -32,6 +32,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
     process::Command,
+    rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -865,6 +866,21 @@ const OPTIONS: usize = 10;
 /// options: as many as ten `cfg_attr`s on their own options give.
 pub(crate) const PLACES: usize = 1 << OPTIONS;
 
+/// How much [`declared`] reads again, in any build or in those without
+/// `test`: each file that it reads again, and each `mod` in it, counts one.
+/// It reads each file once for each module that it may be and each way
+/// down to it that the `cfg_attr`s of the `mod`s on its way may give, since
+/// what a file declares depends on where it is read from. Past them it
+/// reads no more, and does not tell which files the modules that it has
+/// yet to read are in ([`Missing::stopped`]). Each way is one that some
+/// build may take, but when the modules beside each other may be read from
+/// the same files, each of which declares more, the ways multiply: two
+/// `mod`s in each file, each read from one of two files, 8 deep, are 4^8
+/// ways to 16 files, though rustc reads each module once in a build. A
+/// crate whose files each are one module, on one way, reads none again; in
+/// one build, the walk reads the modules that rustc does.
+pub(crate) const READS: usize = 1 << 10;
+
 /// Whether every build without `test` keeps one of the items whose
 /// conditions are `each`, whatever else it sets: as for `#[cfg(unix)]` and
 /// `#[cfg(not(unix))]`. It tries each value of each option that they test,
@@ -1497,9 +1513,10 @@ pub struct Declarations {
     pub modules: BTreeMap<PathBuf, Vec<Vec<String>>>,
     /// The modules that the build compiles, where rustc reads them from a
     /// file that is not there, or from one that the walk cannot name, or
-    /// does not try ([`Missing::many`]). In any build, only the last, and
-    /// those whose path goes up out of a symbolic link ([`Missing::linked`]):
-    /// each other place it looks in is one that a build may give.
+    /// does not try ([`Missing::many`]), or has yet to read where it stops
+    /// ([`Missing::stopped`]). In any build, only the last two, and those
+    /// whose path goes up out of a symbolic link ([`Missing::linked`]): each
+    /// other place it looks in is one that a build may give.
     pub missing: BTreeSet<Missing>,
 }
 
@@ -1541,6 +1558,10 @@ pub struct Missing {
     /// nor which file it reads it from, and it reads none, where the `cfg`s
     /// that it reads do not leave the module out of every such build.
     pub unread: bool,
+    /// Whether the walk stopped before it read the module from each place
+    /// that a build may read it from, past [`READS`] read again: it does not
+    /// tell which file a build reads it from, nor read the modules in it.
+    pub stopped: bool,
 }
 
 /// The files that [`declared`] reads, by their paths from the workspace's
@@ -1589,13 +1610,17 @@ impl<F: Fn(&Path) -> Option<String>> Files for F {
 /// each test has the path that its module's declaration gives it, wherever
 /// its file is. In a build, what a `cfg` leaves out is not read, and a
 /// `cfg_attr` gives what it gives there. `files` gives each file's contents,
-/// and tells which of the directories on their way are symbolic links.
+/// and tells which of the directories on their way are symbolic links. It
+/// parses each file once, and stops past [`READS`] read again, but in one
+/// build ([`Missing::stopped`]).
 pub fn declared(root: &Path, build: Build<'_>, files: impl Files) -> Declarations {
     let mut walk = Walk {
         files: &files,
         build,
         found: Declarations::default(),
         open: Vec::new(),
+        parsed: BTreeMap::new(),
+        reads: 0,
     };
     // A crate's root file is a `mod.rs`: its modules are beside it.
     walk.file(
@@ -1618,6 +1643,13 @@ struct Walk<'a> {
     /// module of itself, which rustc refuses unless a `cfg` leaves the
     /// module out, is not read again.
     open: Vec<PathBuf>,
+    /// Each file that the walk has looked for, as [`read`] reads it, once:
+    /// `None` where there is no such file, and `Some(None)` where its syntax
+    /// cannot be read.
+    parsed: BTreeMap<PathBuf, Option<Option<Rc<Read>>>>,
+    /// How much it has read again: each file, and each `mod` in it
+    /// ([`READS`]).
+    reads: usize,
 }
 
 impl Walk<'_> {
@@ -1643,9 +1675,13 @@ impl Walk<'_> {
         if self.open.iter().any(|open| open == file) {
             return true;
         }
-        let Some(contents) = self.files.read(file) else {
+        let again = self.parsed.contains_key(file);
+        let Some(parsed) = self.parsed(file) else {
             return false;
         };
+        if again {
+            self.reads += 1 + parsed.as_ref().map_or(0, |read| read.modules.len());
+        }
         if !self.found.files.iter().any(|found| found == file) {
             self.found.files.push(file.to_path_buf());
         }
@@ -1653,16 +1689,16 @@ impl Walk<'_> {
         if !module_paths.contains(&modules) {
             module_paths.push(modules.clone());
         }
-        let Some(read) = read(&contents, self.build) else {
+        let Some(read) = parsed else {
             self.found.unread.push(file.to_path_buf());
             return true;
         };
         self.found
             .tests
-            .extend(read.tests.into_iter().map(|test| Declared {
+            .extend(read.tests.iter().map(|test| Declared {
                 file: file.to_path_buf(),
-                path: listed.iter().cloned().chain(test.path).collect(),
-                reason: test.reason,
+                path: listed.iter().chain(&test.path).cloned().collect(),
+                reason: test.reason.clone(),
             }));
         let condition = condition.and(&read.kept);
         // Without `test`, a file whose own `#![cfg]` or `#![cfg_attr]` the
@@ -1682,12 +1718,13 @@ impl Walk<'_> {
                     many: false,
                     linked: false,
                     unread: true,
+                    stopped: false,
                 });
             }
             return true;
         }
         self.open.push(file.to_path_buf());
-        for module in read.modules {
+        for module in &read.modules {
             let mut path = modules.clone();
             path.extend(names(&module.within));
             path.push(module.name.clone());
@@ -1720,11 +1757,12 @@ impl Walk<'_> {
                         many: false,
                         linked: false,
                         unread: true,
+                        stopped: false,
                     });
                 }
                 continue;
             }
-            let Some(each) = self.places(file, own.as_deref(), &condition, &module, count) else {
+            let Some(each) = self.places(file, own.as_deref(), &condition, module, count) else {
                 // Past `PLACES`, the walk tries none, where a build may
                 // compile the module, as each build in `Build::Any` may.
                 let needed = match self.build {
@@ -1740,6 +1778,7 @@ impl Walk<'_> {
                         many: true,
                         linked: false,
                         unread: false,
+                        stopped: false,
                     });
                 }
                 continue;
@@ -1762,6 +1801,7 @@ impl Walk<'_> {
             // `each` holds a place for each of `count`'s, times those that
             // the module may have from the file, which `places` bounds.
             let count = count.saturating_mul(each.len());
+            let mut stopped = false;
             for ((found, own), conditions) in reads {
                 let condition = Condition::any(conditions);
                 // Without `test`, a file that no such build reads the module
@@ -1770,12 +1810,35 @@ impl Walk<'_> {
                 if matches!(self.build, Build::OutsideTests) && !condition.possible() {
                     continue;
                 }
+                // Past `READS`, the walk reads no more, where a build may
+                // read the module from the file. In one build, it reads
+                // the modules that rustc does.
+                if self.reads >= READS && !matches!(self.build, Build::Of(_)) {
+                    stopped = true;
+                    break;
+                }
                 let (path, written_path) = (path.clone(), written_path.clone());
                 if self.file(&found, path, written_path, own, &condition, count) {
                     there.insert(found);
                 }
             }
+            if stopped {
+                self.found.missing.insert(Missing {
+                    file: file.to_path_buf(),
+                    line: module.line,
+                    module: name,
+                    looked: Vec::new(),
+                    many: false,
+                    linked: false,
+                    unread: false,
+                    stopped: true,
+                });
+                continue;
+            }
             for place in each {
+                if place.named && there.contains(&place.file) {
+                    continue;
+                }
                 // In any build, each place is one that a build may give, but
                 // the walk cannot name the file of one whose path goes up
                 // out of a symbolic link, which such a build reads.
@@ -1784,7 +1847,7 @@ impl Walk<'_> {
                     Build::Of(_) => true,
                     Build::OutsideTests => place.condition.possible(),
                 };
-                if !needed || place.named && there.contains(&place.file) {
+                if !needed {
                     continue;
                 }
                 self.found.missing.insert(Missing {
@@ -1799,11 +1862,27 @@ impl Walk<'_> {
                     many: false,
                     linked: place.linked,
                     unread: false,
+                    stopped: false,
                 });
             }
         }
         self.open.pop();
         true
+    }
+
+    /// What [`read`] reads of `file`, which it reads once in a walk: `None`
+    /// where there is no such file, and `Some(None)` where its syntax cannot
+    /// be read.
+    fn parsed(&mut self, file: &Path) -> Option<Option<Rc<Read>>> {
+        if let Some(parsed) = self.parsed.get(file) {
+            return parsed.clone();
+        }
+        let parsed = self
+            .files
+            .read(file)
+            .map(|contents| read(&contents, self.build).map(Rc::new));
+        self.parsed.insert(file.to_path_buf(), parsed.clone());
+        parsed
     }
 
     /// Where rustc may read `module`, which `file` declares, from: each file,
@@ -2026,9 +2105,9 @@ pub fn built_from(root: &Path) -> Result<BTreeMap<PathBuf, BTreeSet<&'static str
 
 /// What [`built_from`] gives for the test binaries whose modules start from
 /// `roots`, with `files` giving their files. An error where the walk does
-/// not tell which files a module may be read from ([`Missing::many`]), which
-/// a change to any of them may call for, or which file it is read from
-/// ([`Missing::linked`]).
+/// not tell which files a module may be read from ([`Missing::many`],
+/// [`Missing::stopped`]), which a change to any of them may call for, or
+/// which file it is read from ([`Missing::linked`]).
 fn built_from_roots(
     roots: &[PathBuf],
     files: impl Files + Copy,
@@ -2068,6 +2147,22 @@ fn built_from_roots(
                 file = affected::printable(&many.file),
                 line = many.line,
                 module = many.module,
+                root = affected::printable(root),
+            ));
+        }
+        if let Some(stopped) = declarations.missing.iter().find(|missing| missing.stopped) {
+            return Err(format!(
+                "{file}:{line}: xtask stops reading the modules of the tests of {root} at the \
+                 module `{module}`, so it cannot tell which files the tests are built from, nor \
+                 which integrations a change calls for: it reads a file once for each module \
+                 that it may be and each way down to it that the `cfg_attr`s of the `mod`s on its \
+                 way may give, and stops past {READS} files and `mod`s read again, as modules \
+                 beside each other here may be read from the same files, each of which declares \
+                 more, so that the ways multiply. Give the `mod`s fewer `#[cfg_attr(…, path = \
+                 …)]`s, or modules that do not share their files.",
+                file = affected::printable(&stopped.file),
+                line = stopped.line,
+                module = stopped.module,
                 root = affected::printable(root),
             ));
         }
@@ -3818,6 +3913,7 @@ cargo() {{
             many: false,
             linked: false,
             unread: false,
+            stopped: false,
         };
         let gone = missing("gone", 2, &["src/gone.rs", "src/gone/mod.rs"]);
         let optional = missing("optional", 4, &["src/optional.rs", "src/optional/mod.rs"]);
@@ -4031,6 +4127,7 @@ cargo() {{
             many: true,
             linked: false,
             unread: false,
+            stopped: false,
         };
         assert_eq!(nested(14).lines().nth(many.line - 1), Some("mod leaf;"));
         let started = std::time::Instant::now();
@@ -4064,6 +4161,124 @@ cargo() {{
         assert_eq!(found.missing, BTreeSet::new());
     }
 
+    /// The files of a crate whose `lib.rs` declares two modules, each of
+    /// which a `cfg_attr` reads from `A1.rs` where `feature = "a1"` holds,
+    /// and from `B1.rs` where it does not, each of which declares two
+    /// modules so, from `A2.rs` or `B2.rs`, and so on, `depth` times: rustc
+    /// reads 2^(depth + 1) - 2 modules, from 2 * depth files, of which the
+    /// walk tries each, in each build, 4^depth ways down.
+    fn shared(depth: usize) -> BTreeMap<PathBuf, String> {
+        let declare = |level: usize| -> String {
+            (0..2)
+                .map(|module| {
+                    format!(
+                        "#[cfg_attr(feature = \"a{level}\", path = \"A{level}.rs\")]\n\
+                         #[path = \"B{level}.rs\"]\nmod m{module};\n"
+                    )
+                })
+                .collect()
+        };
+        let mut files = BTreeMap::from([(PathBuf::from("src/lib.rs"), declare(1))]);
+        for level in 1..=depth {
+            let text = if level < depth {
+                declare(level + 1)
+            } else {
+                String::new()
+            };
+            files.insert(PathBuf::from(format!("src/A{level}.rs")), text.clone());
+            files.insert(PathBuf::from(format!("src/B{level}.rs")), text);
+        }
+        files
+    }
+
+    #[test]
+    fn past_the_files_it_reads_the_walk_stops_at_once() {
+        // The review of 8cbc343: the walk took 65 s on `shared(8)` without
+        // `test`, and 32 s on `shared(9)` in any build, as it read each file
+        // once for each way down to it. Here it took 85 s and 32 s on
+        // 8cbc343's walk. Past `READS`, it reads no more, and says where.
+        for (build, depth) in [(Build::Any, 9), (Build::OutsideTests, 8)] {
+            let files = shared(depth);
+            let read = |path: &Path| files.get(path).cloned();
+            let started = std::time::Instant::now();
+            let found = declared(Path::new("src/lib.rs"), build, read);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "{build:?}: {:?}",
+                started.elapsed()
+            );
+            assert!(!found.missing.is_empty(), "{build:?}");
+            for missing in &found.missing {
+                assert!(
+                    missing.stopped
+                        && !missing.many
+                        && !missing.linked
+                        && !missing.unread
+                        && missing.looked.is_empty()
+                        && files.contains_key(&missing.file),
+                    "{build:?}: {missing:?}"
+                );
+            }
+            assert!(found.files.iter().all(|file| files.contains_key(file)));
+            let started = std::time::Instant::now();
+            let error = built_from_roots(&[PathBuf::from("src/lib.rs")], read)
+                .expect_err("the walk stops before it reads every module");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "{:?}",
+                started.elapsed()
+            );
+            assert!(
+                error.starts_with("src/")
+                    && error.contains("xtask stops reading the modules of the tests of src/lib.rs")
+                    && error.contains(&format!("stops past {READS} files and `mod`s read again")),
+                "{error}"
+            );
+        }
+        // Below the bound, it reads every file as every module that it may
+        // be, as before: `shared(4)` reads files again 332 times, counting
+        // 488 with their `mod`s.
+        let files = shared(4);
+        let read = |path: &Path| files.get(path).cloned();
+        for build in [Build::Any, Build::OutsideTests] {
+            let found = declared(Path::new("src/lib.rs"), build, read);
+            assert_eq!(found.missing, BTreeSet::new(), "{build:?}");
+            assert_eq!(
+                found.files.iter().collect::<BTreeSet<_>>(),
+                files.keys().collect::<BTreeSet<_>>(),
+                "{build:?}"
+            );
+            for level in 1..=4 {
+                for file in [format!("src/A{level}.rs"), format!("src/B{level}.rs")] {
+                    assert_eq!(
+                        found.modules[&PathBuf::from(file)].len(),
+                        1 << level,
+                        "{build:?}"
+                    );
+                }
+            }
+        }
+        assert!(built_from_roots(&[PathBuf::from("src/lib.rs")], read).is_ok());
+        // In one build, it reads each module once, from the file that rustc
+        // reads it from, however many there are: the root and 2^10 - 2
+        // modules in `shared(9)`.
+        let files = shared(9);
+        let read = |path: &Path| files.get(path).cloned();
+        let built = Configuration::from_lines(["unix"]);
+        let found = declared(Path::new("src/lib.rs"), Build::Of(&built), read);
+        assert_eq!(found.missing, BTreeSet::new());
+        let read_from: Vec<PathBuf> = ["src/lib.rs"]
+            .into_iter()
+            .map(PathBuf::from)
+            .chain((1..=9).map(|level| PathBuf::from(format!("src/B{level}.rs"))))
+            .collect();
+        assert_eq!(found.files, read_from);
+        assert_eq!(
+            found.modules.values().map(Vec::len).sum::<usize>(),
+            (1 << 10) - 1
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_path_that_goes_up_out_of_a_symbolic_link_names_no_file_the_walk_reads() {
@@ -4093,6 +4308,7 @@ cargo() {{
             many: false,
             linked: true,
             unread: false,
+            stopped: false,
         };
         let unix = Configuration::from_lines(["unix"]);
         for build in [Build::Any, Build::OutsideTests, Build::Of(&unix)] {
