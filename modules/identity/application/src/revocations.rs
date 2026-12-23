@@ -42,6 +42,12 @@ impl SessionRevocations {
     /// error, or one that says the time ran out, all the same: the request
     /// fails as it did, since the tokens still work.
     ///
+    /// A caller dropped before this returns, as a request is when its
+    /// client disconnects, it times out or its instance stops, may leave
+    /// sessions neither listed nor queued, and nothing logged: their tokens
+    /// then work until they expire, unless the flow is done again once the
+    /// list answers.
+    ///
     /// Only for sessions that the flow's own change ended. A flow that
     /// finds them ended already, as when a client tries again, calls
     /// [`list_again`](Self::list_again) instead, so that a client that
@@ -75,8 +81,8 @@ impl SessionRevocations {
 
     /// Refuses again the access tokens of `sessions`, which an earlier call
     /// ended: that call listed them, or queued a job that lists them, unless
-    /// no job could be queued either, or it stopped between its change and
-    /// the list. Tries the list at once, for as long as a revocation is
+    /// no job could be queued either, or it was dropped between its change
+    /// and the job. Tries the list at once, for as long as a revocation is
     /// kept, as [`list`](Self::list) lists, and returns its error when it
     /// fails, or one when [`LISTING_BUDGET`] runs out first, but queues
     /// nothing.
