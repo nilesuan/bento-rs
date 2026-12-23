@@ -16,8 +16,8 @@ name: Release image
 # whole, since a pull request leaves the image, the minimum Rust version and
 # some tests to that run (ADR 0045): the run of the commit's push must have
 # passed every check that the default branch's ruleset requires (ADR 0059).
-# No migration that an earlier release holds may have changed
-# (ADR 0027).
+# No migration that an earlier release holds may have changed (ADR 0027), or
+# gone without its whole module (ADR 0126).
 
 on:
   push:
@@ -68,24 +68,34 @@ jobs:
       # database that ran it would refuse the new binary, or run something
       # else (ADR 0027). Each earlier version tag counts, those a release
       # skips too, so a tag that was given up is deleted first
-      # (docs/product/build-and-deployment.md).
+      # (docs/product/build-and-deployment.md). A module that went took its
+      # migrations along, and no binary runs them any more, so only those of
+      # the modules that this commit holds are compared (ADR 0126).
       - name: Check that no migration of an earlier release changed
         run: |
           set -euo pipefail
+          # Both lists are read before their loops, so that a failure of git
+          # stops the step. A loop would take it for an empty list, and pass.
+          modules=$(git -c core.quotePath=false ls-tree --name-only HEAD modules/)
+          tags=$(git tag --list 'v*' --merged HEAD)
+          migrations=()
+          while read -r module; do
+            migrations+=("$module/infrastructure/migrations/*.sql")
+          done <<< "$modules"
           found=""
           while read -r tag; do
             if [ "$tag" = "$GITHUB_REF_NAME" ]; then
               continue
             fi
-            changed=$(git diff --name-status --no-renames --diff-filter=DMT "$tag" HEAD -- 'modules/*/infrastructure/migrations/*.sql')
+            changed=$(git diff --name-status --no-renames --diff-filter=DMT "$tag" HEAD -- "${migrations[@]}")
             if [ -n "$changed" ]; then
               found=yes
               echo "::error::Migrations that $tag holds changed or went:"
               echo "$changed"
             fi
-          done < <(git tag --list 'v*' --merged HEAD)
+          done <<< "$tags"
           if [ -n "$found" ]; then
-            echo "::error::A release never changes a migration that an earlier one holds: restore each from that release, and make the change in a new migration"
+            echo "::error::A release never changes a migration that an earlier one holds: restore each from that release, and make the change in a new migration. A module's migrations go only with the whole module, and no other module takes its name (ADR 0126)"
             exit 1
           fi
           echo "No migration of an earlier release changed"
