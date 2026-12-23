@@ -111,6 +111,12 @@ fn assert_rest_refused(response: &TestResponse, bucket: &str, max: u32, window: 
 /// Checks that a GraphQL response is that refusal, in GraphQL's errors.
 fn assert_graphql_refused(response: &TestResponse, max: u32) {
     let wait = assert_refused(response, "default", max, 60);
+    // As every other answer of GraphQL's: a client may read one that is not
+    // a 2xx by this type alone.
+    assert_eq!(
+        response.content_type.as_deref(),
+        Some("application/graphql-response+json")
+    );
     let errors = response.body["errors"].as_array().expect("errors");
     assert_eq!(errors.len(), 1, "{errors:?}");
     let extensions = &errors[0]["extensions"];

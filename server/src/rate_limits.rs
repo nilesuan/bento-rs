@@ -61,6 +61,11 @@ const LOG_EVERY: Duration = Duration::from_secs(5);
 const RATE_LIMIT_POLICY: HeaderName = HeaderName::from_static("ratelimit-policy");
 const RATE_LIMIT: HeaderName = HeaderName::from_static("ratelimit");
 
+/// The media type of every answer that GraphQL makes here. A client may
+/// read an answer that is not a 2xx as GraphQL's by this type alone: with
+/// `application/json`, it could be some proxy's.
+const GRAPHQL_RESPONSE: HeaderValue = HeaderValue::from_static("application/graphql-response+json");
+
 /// A route's own limits, declared in code beside the routes
 /// (`app::route_limits`). Its requests count in a bucket of their own,
 /// named after the route, against these limits, in place of the default:
@@ -418,7 +423,12 @@ fn refusal(quota: &Quota, limit: Limit, retry_after: TimeDelta, form: Form) -> R
             let body = serde_json::json!({
                 "errors": [{ "message": error.message, "extensions": error.extensions }],
             });
-            (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response()
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::CONTENT_TYPE, GRAPHQL_RESPONSE)],
+                Json(body),
+            )
+                .into_response()
         }
         // As the endpoint answers past its own limit on attempts (ADR 0038).
         Form::OAuth => oauth_error(
@@ -718,6 +728,7 @@ mod tests {
         let refused = send(&router, Method::POST, "/graphql", anonymous()).await;
 
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()[header::CONTENT_TYPE], GRAPHQL_RESPONSE);
         let wait = refused.headers()[header::RETRY_AFTER].clone();
         let body = json(refused).await;
         let extensions = &body["errors"][0]["extensions"];

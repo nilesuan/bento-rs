@@ -233,7 +233,7 @@ Every module's [records of changes](#records-of-changes) in one list: access's, 
 
 | Route | Who may call | Success | Notable errors |
 |---|---|---|---|
-| `POST /graphql` | Each field as its row | 200 `application/graphql-response+json`, errors included | 413 `request.too_large` over 64 KiB, `graphql.batch_too_long` over 10 operations, or `graphql.query_too_large` or `graphql.too_many_fields` past the limits below; 422 `request.invalid_body` if the body is not a GraphQL request |
+| `POST /graphql` | Each field as its row | 200 `application/graphql-response+json`, errors included | 413 `request.too_large` over 64 KiB, `graphql.batch_too_long` over 10 operations, or `graphql.query_too_large` or `graphql.too_many_fields` past the limits below; 422 `request.invalid_body` if the body is not a GraphQL request; past a [limit on requests](#limits), 429 in GraphQL's form, `application/graphql-response+json` too |
 | `GET /graphql` | Public, only with `APP_GRAPHIQL=true` | 200 GraphiQL's page, `text/html`, which loads exact versions of its scripts and stylesheet from unpkg.com, each with its `integrity` hash, under a `Content-Security-Policy`, with `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` | 405 `request.method_not_allowed`, `Allow: POST`, unless `APP_GRAPHIQL=true` |
 | `GET /api/openapi.json` | Public, with `APP_OPENAPI=true`; otherwise 404 `request.unknown_route` | 200 `application/json`: the OpenAPI document of every route under `/api/v1`, byte for byte `server/openapi.json` | — |
 | `GET /health/live` | Public | 200 `{"status":"ok"}` | — |
