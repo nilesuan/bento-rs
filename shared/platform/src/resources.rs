@@ -7,10 +7,14 @@ use std::{
     sync::Arc,
 };
 
+use redis::RedisError;
 use sqlx::PgPool;
 
 use crate::{
-    cache::{self, Cache, MemoryCache, Namespaced, RedisCache, RedisConnection},
+    cache::{
+        Cache, MemoryCache, Namespaced, RedisCache, RedisConnection, ping_redis, redis_connection,
+        redis_connection_apart,
+    },
     config::{Config, Endpoint},
     database::{self, Database},
 };
@@ -144,7 +148,8 @@ impl Resources {
     /// such as the counts of requests: on the connection they share, a
     /// module's commands would wait behind all of those, and one of those
     /// that got no answer in time would fail the module's commands too, for
-    /// a pause.
+    /// a pause. It lives on a thread of its own too, which no flood of
+    /// requests keeps busy ([`redis_connection_apart`]).
     pub fn cache_server_apart(&self, name: &str) -> Result<Option<RedisCache>, ResourceError> {
         if !self.modules.contains_key(name) {
             return Err(ResourceError::UnknownModule(name.to_owned()));
@@ -152,7 +157,7 @@ impl Resources {
         self.cache_servers
             .get(name)
             .map(|writer| {
-                let connection = cache_connection(writer)?;
+                let connection = cache_connection(writer, redis_connection_apart)?;
                 Ok(RedisCache::new(
                     &writer.variable,
                     connection.clone(),
@@ -179,7 +184,7 @@ impl Resources {
     /// adapters that use it fall back to their source, but fails nothing.
     pub async fn check_caches(&self) -> Result<(), ResourceError> {
         for (variable, connection) in &self.caches {
-            cache::ping_redis(connection)
+            ping_redis(connection)
                 .await
                 .map_err(|err| unavailable(variable, err))?;
         }
@@ -217,7 +222,7 @@ impl Connections {
         if let Some(connection) = self.caches.get(&endpoint.url) {
             return Ok(connection.clone());
         }
-        let connection = cache_connection(endpoint)?;
+        let connection = cache_connection(endpoint, redis_connection)?;
         self.caches.insert(endpoint.url.clone(), connection.clone());
         self.resources
             .caches
@@ -226,9 +231,13 @@ impl Connections {
     }
 }
 
-/// A new connection to the cache server at `endpoint`, made on first use.
-fn cache_connection(endpoint: &Endpoint) -> Result<RedisConnection, ResourceError> {
-    cache::redis_connection(&endpoint.url).map_err(|err| ResourceError::InvalidUrl {
+/// A new connection to the cache server at `endpoint`, made on first use:
+/// `open` says where it lives.
+fn cache_connection(
+    endpoint: &Endpoint,
+    open: fn(&str) -> Result<RedisConnection, RedisError>,
+) -> Result<RedisConnection, ResourceError> {
+    open(&endpoint.url).map_err(|err| ResourceError::InvalidUrl {
         variable: endpoint.variable.clone(),
         cause: err.into(),
     })
@@ -371,6 +380,24 @@ mod tests {
             assert_ne!(first, modules);
             assert_ne!(second, modules);
             assert_ne!(first, second);
+        }
+
+        /// It lives on a thread of its own, so what keeps the runtime that
+        /// asks it busy holds it up no more than the counts of a flood.
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        async fn a_busy_runtime_holds_up_no_cache_server_apart() {
+            let resources = resources(&[
+                ("DATABASE_URL", "postgres://central/app"),
+                ("CACHE_URL", "redis://localhost:6379"),
+            ])
+            .unwrap();
+            let apart = resources.cache_server_apart("orders").unwrap().unwrap();
+
+            let busy = async { std::thread::sleep(RedisCache::TIMEOUT * 2) };
+            let (answer, ()) = tokio::join!(apart.command::<String>(::redis::cmd("PING")), busy);
+
+            assert_eq!(answer.unwrap(), "PONG");
         }
     }
 
