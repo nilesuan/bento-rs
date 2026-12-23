@@ -96,8 +96,9 @@ impl fmt::Debug for AttemptKey {
 /// A plain hash would hide nothing: there are only 2³² IPv4 addresses,
 /// and a list of emails is easily had, so anyone who could read the store
 /// could hash them all and match. Every instance of the server must make
-/// the same keys, or each counts apart: `server` derives them from the
-/// secret that signs access tokens, which they all share.
+/// the same keys, or each counts apart: `server` derives them from
+/// `AUTH_ATTEMPTS_KEY`, or, while it is unset, from the secret that signs
+/// access tokens, which they all share (ADR 0085).
 #[derive(Clone)]
 pub struct AttemptKeys {
     key: [u8; 32],

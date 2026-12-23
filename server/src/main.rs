@@ -516,9 +516,10 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
 /// The limits on requests that `APP_RATE_LIMIT_*` set for every route,
 /// and the routes' own (`route_limits`), counted on the identity module's
 /// cache server beside the attempts, or in memory without one (ADR 0084).
-/// Their keys are the attempts': derived from `AUTH_JWT_SECRET`, which
-/// every instance shares. Behind an identity provider there is no such
-/// secret, so no two instances could share a count: each draws keys of its
+/// Their keys are the attempts': derived from `AUTH_ATTEMPTS_KEY`, or from
+/// `AUTH_JWT_SECRET` while it is unset, which every instance shares. Behind
+/// an identity provider there is no such secret, so no two instances could
+/// share a count: each draws keys of its
 /// own and counts in its memory, whatever cache server is set, whose outage
 /// would fail every request counted there and which no provider's token
 /// needs. With a limit on, the server that keeps the counts runs the script
