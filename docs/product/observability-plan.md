@@ -109,7 +109,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |
 | WARN | `could not send the last traces` (or `metrics`, `logs`) | `error` | [telemetry.rs] |
 
-Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`.
+Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`. The table does not hold every event: for the others, such as some of what the RabbitMQ and SQS adapters log, read the code.
 
 ### What is not measured
 
