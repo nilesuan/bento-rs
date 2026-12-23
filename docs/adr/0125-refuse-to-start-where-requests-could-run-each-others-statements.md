@@ -26,7 +26,7 @@ On 2026-12-23, `serve` ran through PgBouncer in transaction mode, whose every pr
 
 The job that erases a deleted user's data runs `DELETE FROM orders.orders WHERE customer_id = $1`. It took another request's user id for `$1`. A signed-in user could aim that at another, who lost all their orders in 3 of 4 runs with the parameter, and in none of 1 without it. Nothing recorded who did it. No answer, of about 180,000, held another user's data, and no pair of the 190 statements that 0.2.0's database tests run outside a transaction would show it to an ordinary user. Straight to Postgres, or through a PgBouncer that keeps names apart, without the parameter, nobody lost anything.
 
-Migrations have a trouble of their own there. A command that migrates, as every one but `migrations` and `routes` does unless `DATABASE_RUN_MIGRATIONS` is `false`, holds a lock in its session, which PgBouncer gives to others. While other clients used PgBouncer, it waited for good for a lock that it had left on another connection, and so did each `migrate` after it. PgBouncer used to stop such a command by itself, since it refuses `extra_float_digits` by default, which no connection sends any more.
+Migrations have a trouble of their own there. A command that migrates, as `serve`, `work` and most others do unless `DATABASE_RUN_MIGRATIONS` is `false`, holds a lock in its session, which PgBouncer gives to others. While other clients used PgBouncer, it waited for good for a lock that it had left on another connection, and so did each `migrate` after it. PgBouncer used to stop such a command by itself, since it refuses `extra_float_digits` by default, which no connection sends any more.
 
 Alternatives:
 

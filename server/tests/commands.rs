@@ -16,9 +16,9 @@
 //! built-in role and policy once. A pool of
 //! no connections is refused as every command starts, with an error rather
 //! than a panic. Behind a connection pooler that lends its connections for
-//! one transaction at a time, each command that would migrate, as all but
-//! `migrations` and `routes` do unless told not to, stops before it takes a
-//! lock there. While `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each
+//! one transaction at a time, each command that would migrate, as most do
+//! unless told not to, stops before it takes a lock there. While
+//! `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each
 //! start that wires the modules warns so, once. With a cache server for the
 //! identity module, `serve` and `work`, which use its list of revoked
 //! tokens, warn once as they start when the server may evict keys, or does
@@ -239,8 +239,7 @@ mod binary {
 
         for (command, env, stops) in [
             ("migrate", &[JWT_SECRET, not_to][..], true),
-            // Each other command that reaches a database migrates by
-            // default, but for `migrations`, which only reads.
+            // As most commands do by default.
             ("serve", &[JWT_SECRET], true),
             // These stop later: the pooler answers none of their queries.
             ("serve", &[JWT_SECRET, not_to], false),
