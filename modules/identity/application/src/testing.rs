@@ -811,25 +811,37 @@ impl Harness {
             .unwrap()
     }
 
-    /// The same use cases and stores, with a list of revoked tokens that
-    /// cannot be reached.
-    pub fn with_revocations_unreachable(&self) -> IdentityUseCases {
+    /// The same use cases and stores, with `revoked` as their list of
+    /// revoked tokens.
+    pub fn with_revoked_tokens(&self, revoked: Arc<dyn RevokedTokens>) -> IdentityUseCases {
         let ports = IdentityPorts {
-            revoked_tokens: Arc::new(UnreachableRevokedTokens),
+            revoked_tokens: revoked,
             ..self.ports.clone()
         };
         IdentityUseCases::new(&ports, SessionSettings::default(), &self.limits)
     }
 
     /// The same use cases and stores, with a list of revoked tokens that
+    /// cannot be reached.
+    pub fn with_revocations_unreachable(&self) -> IdentityUseCases {
+        self.with_revoked_tokens(Arc::new(UnreachableRevokedTokens))
+    }
+
+    /// The same use cases and stores, with a list of revoked tokens that
     /// refuses to write, as a Redis server whose ACL stopped allowing the
     /// list's script, and still reads.
     pub fn with_revocations_refused(&self) -> IdentityUseCases {
-        let ports = IdentityPorts {
-            revoked_tokens: Arc::new(RefusingWrites(self.ports.revoked_tokens.clone())),
-            ..self.ports.clone()
-        };
-        IdentityUseCases::new(&ports, SessionSettings::default(), &self.limits)
+        self.with_revoked_tokens(self.refusing_writes())
+    }
+
+    /// A list of revoked tokens that refuses to write, as
+    /// [`with_revocations_refused`](Self::with_revocations_refused)'s does,
+    /// and notes each write it is asked for, so that a test can count the
+    /// tries: give it to [`with_revoked_tokens`](Self::with_revoked_tokens).
+    pub fn refusing_writes(&self) -> Arc<NotedRevocations> {
+        Arc::new(NotedRevocations::new(Arc::new(RefusingWrites(
+            self.ports.revoked_tokens.clone(),
+        ))))
     }
 
     /// What each `identity:ListRevokedTokens` job queued so far carries,

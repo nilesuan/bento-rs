@@ -219,6 +219,16 @@ async fn a_sign_out_that_the_list_refuses_is_listed_by_a_job_once_it_answers() {
         graphql["errors"][0]["extensions"]["reason"], "internal",
         "{graphql}"
     );
+    // A client that tries again gets the same answer, and queues nothing.
+    for _ in 0..2 {
+        let again = app
+            .post(
+                "/api/v1/auth/sign-out",
+                json!({ "refreshToken": ada.refresh_token }),
+            )
+            .await;
+        assert_eq!(again.status, StatusCode::INTERNAL_SERVER_ERROR, "{again:?}");
+    }
     for user in [&ada, &bob] {
         assert_eq!(
             app.get_as(user, "/api/v1/users/me").await.status,

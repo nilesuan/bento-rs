@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use identity_domain::{RefreshTokenRepository, TokenHash, jobs::RevocationFlow};
+use identity_domain::{RefreshTokenRepository, RefreshTokenState, TokenHash, jobs::RevocationFlow};
 use kernel::{AppError, Clock};
 
 use crate::{IdentityPorts, revocations::SessionRevocations};
@@ -15,7 +15,10 @@ use crate::{IdentityPorts, revocations::SessionRevocations};
 /// of revoked tokens cannot answer, the session can no longer refresh, the
 /// client is told to try again (500), and a job lists its access tokens
 /// once the list answers (ADR 0093). Signing out again, with any of the
-/// session's refresh tokens, lists them at once.
+/// session's refresh tokens, lists them at once, and while the list still
+/// refuses, answers 500 again but queues no other job: only the sign-out
+/// that ended the session queues one, so that a client that tries again,
+/// and again, adds none.
 #[derive(Clone)]
 pub struct SignOut {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
@@ -33,25 +36,29 @@ impl SignOut {
     }
 
     pub async fn execute(&self, refresh_token: &str) -> Result<(), AppError> {
-        if let Some(token) = self
+        let Some(token) = self
             .refresh_tokens
             .find(&TokenHash::of(refresh_token))
             .await?
-        {
-            let now = self.clock.now();
-            self.refresh_tokens
-                .revoke_session(token.session_id(), now)
-                .await?;
-            self.revocations
-                .revoke(
-                    RevocationFlow::SignOut,
-                    token.user_id(),
-                    &[token.session_id()],
-                    now,
-                )
-                .await?;
+        else {
+            return Ok(());
+        };
+        let now = self.clock.now();
+        // Read before the change: a token of a session that has ended is
+        // revoked, as each of its tokens is.
+        let ended_before = token.state(now) == RefreshTokenState::Revoked;
+        self.refresh_tokens
+            .revoke_session(token.session_id(), now)
+            .await?;
+        let sessions = [token.session_id()];
+        if ended_before {
+            // By an earlier sign-out, or another flow, which listed its
+            // access tokens or queued a job that lists them.
+            return self.revocations.list_again(&sessions).await;
         }
-        Ok(())
+        self.revocations
+            .revoke(RevocationFlow::SignOut, token.user_id(), &sessions, now)
+            .await
     }
 }
 
@@ -185,5 +192,44 @@ mod tests {
             harness.works(&elsewhere.access_token).await,
             "another session goes on"
         );
+    }
+
+    #[tokio::test]
+    async fn signing_out_again_while_the_list_refuses_tries_it_at_once_and_queues_no_other_job() {
+        let harness = Harness::new();
+        let first = harness.sign_up("ada@example.com").await;
+        let next = harness
+            .accounts
+            .refresh_session
+            .execute(&first.refresh_token)
+            .await
+            .unwrap();
+        let list = harness.refusing_writes();
+        let refusing = harness.with_revoked_tokens(list.clone());
+        let sign_out = &refusing.accounts().unwrap().sign_out;
+
+        // A client that tries again, and again, with the same token or
+        // another of the session's.
+        for token in [
+            &first.refresh_token,
+            &first.refresh_token,
+            &next.refresh_token,
+        ] {
+            let refused = sign_out.execute(token).await.unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Internal, "a 500 each time");
+        }
+
+        assert_eq!(list.sessions().len(), 3, "each tried the list at once");
+        let queued = harness.revocations_to_list();
+        let [job] = &queued[..] else {
+            panic!("one job, for the sign-out that ended the session: {queued:?}");
+        };
+        assert_eq!(job.flow, "sign_out");
+        assert!(harness.works(&next.access_token).await, "not listed yet");
+
+        harness.run_listing_jobs().await;
+
+        assert!(!harness.works(&first.access_token).await);
+        assert!(!harness.works(&next.access_token).await);
     }
 }

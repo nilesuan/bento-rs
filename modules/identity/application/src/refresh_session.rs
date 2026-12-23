@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use identity_domain::{
     CredentialRepository, IdentityError, RefreshToken, RefreshTokenRepository, RefreshTokenState,
-    RevokedTokens, SessionId, TokenHash, UserAccounts, jobs::RevocationFlow,
+    TokenHash, UserAccounts, jobs::RevocationFlow,
 };
 use kernel::{AppError, Clock, Timestamp};
 
@@ -38,7 +38,6 @@ pub struct RefreshSession {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     credentials: Arc<dyn CredentialRepository>,
     accounts: Arc<dyn UserAccounts>,
-    revoked: Arc<dyn RevokedTokens>,
     revocations: SessionRevocations,
     clock: Arc<dyn Clock>,
     sessions: SessionIssuer,
@@ -50,7 +49,6 @@ impl RefreshSession {
             refresh_tokens: ports.refresh_tokens.clone(),
             credentials: ports.credentials.clone(),
             accounts: ports.accounts.clone(),
-            revoked: ports.revoked_tokens.clone(),
             revocations: SessionRevocations::new(ports),
             clock: ports.clock.clone(),
             sessions: SessionIssuer::new(ports, settings),
@@ -74,15 +72,6 @@ impl RefreshSession {
             .await
     }
 
-    /// Refuses again the access tokens of a session that ended lately.
-    /// Whatever ended it queued a job if it could not list them, so this
-    /// queues none.
-    async fn list(&self, session: SessionId) -> Result<(), AppError> {
-        self.revoked
-            .revoke_sessions(&[session], REVOCATION_TTL)
-            .await
-    }
-
     pub async fn execute(&self, refresh_token: &str) -> Result<Session, AppError> {
         let hash = TokenHash::of(refresh_token);
         let now = self.clock.now();
@@ -98,12 +87,14 @@ impl RefreshSession {
             }
             // Revoked lately: its access tokens may still work, and listing
             // them may have failed. Listing them again costs one command.
+            // Whatever ended the session queued a job if it could not list
+            // them, so this queues none.
             RefreshTokenState::Revoked
                 if token
                     .revoked_at()
                     .is_some_and(|at| now - at < REVOCATION_TTL) =>
             {
-                self.list(token.session_id()).await?;
+                self.revocations.list_again(&[token.session_id()]).await?;
                 return Err(IdentityError::InvalidRefreshToken.into());
             }
             RefreshTokenState::Expired | RefreshTokenState::Revoked => {

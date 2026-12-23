@@ -37,7 +37,13 @@ impl SessionRevocations {
     /// fails, queues a job that lists them for what is left of that time,
     /// logs that their tokens work until then, and returns the list's
     /// error all the same: the request fails as it did, since the tokens
-    /// still work, and a client that tries again does no harm.
+    /// still work.
+    ///
+    /// Only for sessions that the flow's own change ended. A flow that
+    /// finds them ended already, as when a client tries again, calls
+    /// [`list_again`](Self::list_again) instead, so that a client that
+    /// tries again, and again, while the list refuses queues no job each
+    /// time.
     pub(crate) async fn revoke(
         &self,
         flow: RevocationFlow,
@@ -60,6 +66,18 @@ impl SessionRevocations {
             self.list_later(flow, principal, sessions, until).await;
         }
         Err(err)
+    }
+
+    /// Refuses again the access tokens of `sessions`, which an earlier call
+    /// ended: that call listed them, or queued a job that lists them, unless
+    /// no job could be queued either, or it stopped between its change and
+    /// the list. Tries the list at once, for as long as a revocation is
+    /// kept, and returns its error when it fails, but queues nothing.
+    pub(crate) async fn list_again(&self, sessions: &[SessionId]) -> Result<(), AppError> {
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        self.revoked.revoke_sessions(sessions, REVOCATION_TTL).await
     }
 
     /// Queues a job that lists `sessions` until `until`, and logs that
@@ -98,7 +116,7 @@ impl SessionRevocations {
                 principal = %principal,
                 sessions = sessions.len(),
                 "a revocation could not be listed, nor a job queued to list it: its access \
-                 tokens work until they expire, unless it is done again"
+                 tokens work until they expire, unless it is done again once the list answers"
             ),
         }
     }

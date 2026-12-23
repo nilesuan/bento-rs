@@ -16,7 +16,10 @@ use crate::{IdentityPorts, revocations::SessionRevocations};
 /// on `urn:bento::identity:service-account/<id>`: the built-in `IdentitySelfService`
 /// policy lets every service account revoke its own. Records who revoked
 /// it, and when (ADR 0041). If the list of revoked tokens cannot list its
-/// access tokens, a job lists them once it answers (ADR 0093).
+/// access tokens, a job lists them once it answers (ADR 0093). Revoking it
+/// again lists them at once, and while the list still refuses, answers 500
+/// again but queues no other job: only the revocation that revoked it
+/// queues one.
 #[derive(Clone)]
 pub struct RevokeClientSecret {
     authorizer: Arc<dyn Authorizer>,
@@ -49,7 +52,7 @@ impl RevokeClientSecret {
         let change = Change::new(actor, REVOKE_CLIENT_SECRET, account, now)
             .related(authorization::client_secret(secret_id))
             .principal(service_account_id);
-        match self
+        let revoked_now = match self
             .secrets
             .revoke(service_account_id, secret_id, &change)
             .await?
@@ -57,17 +60,25 @@ impl RevokeClientSecret {
             Revocation::Unknown => return Err(IdentityError::UnknownClientSecret.into()),
             // Saved with its record: logged now, since a retry after the
             // step below fails finds it revoked, and records nothing.
-            Revocation::Revoked => change.trace(),
-            Revocation::AlreadyRevoked => {}
+            Revocation::Revoked => {
+                change.trace();
+                true
+            }
+            Revocation::AlreadyRevoked => false,
+        };
+        // Once the secret is known to be the service account's. Its tokens
+        // carry its id as their session.
+        let sessions = [SessionId::from_uuid(secret_id)];
+        if !revoked_now {
+            // By an earlier call, which listed its tokens or queued a job
+            // that lists them: this tries the list again, and queues none.
+            return self.revocations.list_again(&sessions).await;
         }
-        // Once the secret is known to be the service account's: if this
-        // fails, a job does it once the list answers, and revoking it again
-        // does it again. Its tokens carry its id as their session.
         self.revocations
             .revoke(
                 RevocationFlow::ClientSecretRevocation,
                 service_account_id,
-                &[SessionId::from_uuid(secret_id)],
+                &sessions,
                 now,
             )
             .await
@@ -254,5 +265,46 @@ mod tests {
 
         assert!(!harness.works(&bought).await);
         assert!(harness.works(&kept).await, "its other secret's go on");
+    }
+
+    #[tokio::test]
+    async fn revoking_a_secret_again_while_the_list_refuses_tries_it_at_once_and_queues_no_other_job()
+     {
+        let harness = Harness::new();
+        let admin = harness.admin();
+        let id = harness.service_account("etl").await;
+        let secret = harness.secret(id).await;
+        let bought = harness
+            .service_accounts
+            .issue_service_token
+            .execute(&Actor::anonymous(), &id.to_string(), &secret.value)
+            .await
+            .unwrap()
+            .access_token;
+        let list = harness.refusing_writes();
+        let refusing = harness.with_revoked_tokens(list.clone());
+        let revoke = &refusing.service_accounts().unwrap().revoke_client_secret;
+
+        // An admin, or the service account with the token the secret bought,
+        // which still works, tries again, and again.
+        for _ in 0..3 {
+            let refused = revoke
+                .execute(&admin, id, secret.secret.id)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Internal, "a 500 each time");
+        }
+
+        assert_eq!(list.sessions().len(), 3, "each tried the list at once");
+        let queued = harness.revocations_to_list();
+        let [job] = &queued[..] else {
+            panic!("one job, for the revocation that revoked it: {queued:?}");
+        };
+        assert_eq!(job.flow, "client_secret_revocation");
+        assert!(harness.works(&bought).await, "not listed yet");
+
+        harness.run_listing_jobs().await;
+
+        assert!(!harness.works(&bought).await);
     }
 }
