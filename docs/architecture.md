@@ -417,7 +417,7 @@ A new module that keeps users' data adds an eraser ([add a module](guides/add-a-
 - `src/jobs.rs` holds `TracedJobs`, the `kernel::Jobs` that every module gets, and the `Worker` that runs their jobs.
 - `src/worker.rs` delivers queued notifications in the background.
 - `src/retention.rs` holds the `Sweeper`, which deletes what the modules keep past its retention period ([Data](#data)).
-- `src/main.rs` reads configuration, picks the email transport, the file storage and the job queue, connects every module to its database and cache, migrates, then serves (`bento`), runs only the background workers (`bento work`: jobs, the email outbox and the sweep of old rows), only migrates (`bento migrate`), gives a user a role (`bento grant-role <email> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
+- `src/main.rs` reads configuration, picks the email transport, the file storage and the job queue, connects every module to its database and cache, migrates, then serves (`bento`), runs only the background workers (`bento work`: jobs, the email outbox and the sweep of old rows), only migrates (`bento migrate`), gives a user a role (`bento grant-role <user-id> <role>`), or attaches a policy to a role or detaches it (`bento attach-policy <role> <policy>`, `bento detach-policy <role> <policy>`).
 
 ## Data
 

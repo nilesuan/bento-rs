@@ -92,7 +92,7 @@ cargo run -p server -- grant-role "$ADA_ID" admin
 # ada@example.com has the admin role, from their next request.
 ```
 
-The command refuses an address: anyone can sign up with one before its owner does, so only the id that a person reads with their own token says which account is theirs.
+The command refuses an address: anyone can sign up with one before its owner does, so only the id that a person reads with their own token says which account is theirs. When the role is for someone else, take the id from them in person, or over a channel where you know that it is them.
 
 Now `GET /api/v1/users` answers, and Ada can manage access. This policy lets support staff cancel orders under $50, and attaching it to the `support` role puts it into effect:
 

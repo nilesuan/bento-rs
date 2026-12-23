@@ -8,7 +8,7 @@
 
 [ADR 0009](0009-access-module.md) makes the first admin from the command line: `bento grant-role <email> admin` found the user with the address, and gave them the role.
 
-An address does not say whose account it is. With built-in accounts, the default, anyone can sign up with any address and use the account at once: sign-up emails a link that confirms the address, and nothing waits for it. So whoever signed up first with an address that an operator then promoted got the role, `admin` included ([GHSA-95h5-w62p-6qjw]). The runbook asked the person to show first that the account was theirs ([RB-02](../product/runbook.md#rb-02-give-the-first-admin-a-role)), but the command checked nothing, and the other documents that gave it did not say so.
+An address does not say whose account it is. With built-in accounts, the default, anyone can sign up with any address and use the account at once: sign-up emails a link that confirms the address, and nothing waits for it. So whoever signed up first with an address that an operator then promoted got the role, `admin` included ([GHSA-95h5-w62p-6qjw]). So did whoever called first with it, behind an identity provider whose tokens do not prove that an address is the caller's. The runbook asked the person to show first that the account was theirs ([RB-02](../product/runbook.md#rb-02-give-the-first-admin-a-role)), but the command checked nothing, and the other documents that gave it did not say so.
 
 The operator knows a person, and the command needs an account. Only the person can say which account is theirs, from a session of their own.
 
@@ -23,8 +23,8 @@ Alternatives:
 
 - **The command takes the user's id: `bento grant-role <user-id> <role>`.** The person reads it with their own token, from `GET /api/v1/users/me`, and gives it to the operator in person, or over a channel where the operator knows that it is them. The API's routes that give a role take an id already.
 - **It refuses an address** as it reads its arguments, before it reads its configuration or reaches anything, with an error that says where the id comes from. It never looks the address up, so the error does not name the user who has it: that id would be passed on as the person's.
-- **It prints the address of the user who got the role**, so that an id that is another user's shows. The address proves nothing more: it is what the account says.
-- **Someone whose address was taken takes the account back first**, with the password reset that is emailed to the address. It ends every session and access token of the account ([ADR 0026](0026-revoke-access-tokens.md)). Then they sign in, and read the id.
+- **It prints the address of the user who got the role**, so that an id that is another user's shows. The address proves nothing more: it is what the account says. The command asks for no confirmation before it gives the role, since it also runs where nobody can answer, such as a container without a terminal: RB-02 says how to take a role back.
+- **Someone whose address was taken takes the account back first**, with the password reset that is emailed to the address. It ends every session of the account, and its access tokens on every instance that shares the list of revoked tokens ([ADR 0026](0026-revoke-access-tokens.md)). Then they sign in, and read the id. Behind an identity provider, which has the passwords, an admin deletes the user who has the address instead.
 
 ## Consequences
 
