@@ -449,9 +449,9 @@ struct Field {
     /// type that the check does not follow, such as a trait object or a
     /// generic parameter of the struct.
     written: Option<Written>,
-    /// How a method call on the field passes it to a method of that type
-    /// that comes before any trait's, as [`passed`] gives it.
-    passed: &'static [Receiver],
+    /// How a method call on the field passes it to a method of that type,
+    /// as [`passed`] gives it.
+    passed: Passed,
     /// The builds without `test` that keep it, where they compile the
     /// struct's module.
     condition: Condition,
@@ -633,6 +633,56 @@ enum Receiver {
     Other,
     /// None: a function of the type, which no method call reaches.
     Absent,
+}
+
+/// How a method call on a field passes it to a method of the type that
+/// [`type_path`] gives, and which other methods of that name Rust may take
+/// before that one, as its method probe does: at each step, from the field's
+/// type through each `Deref`, by value, then by `&`, then by `&mut`, the
+/// type's own methods before any trait's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Passed {
+    /// The field is a value of the type, `get_order: GetOrder`: the type's
+    /// own method that takes `self` comes before any other, and one that
+    /// takes `&self` before any but a trait's that takes the field by value.
+    Value,
+    /// The field is a reference to the type, `&GetOrder` or `&mut
+    /// GetOrder`: the type's own method that takes `self` as that reference
+    /// passes it, `&self` or `&mut self`, comes before any other.
+    Reference(Receiver),
+    /// The field is one of std's pointers to the type, as `Arc<GetOrder>`
+    /// ([`Pointers`]), or another type around it: the type's own method
+    /// that takes `&self` comes after any of the pointer's, and any trait's
+    /// that the pointer has, as `impl<T> Check for T` gives one.
+    Pointer,
+}
+
+impl Passed {
+    /// How the field takes `self`, for a method of the type's own that the
+    /// call may reach before a trait's.
+    fn takes(self) -> &'static [Receiver] {
+        match self {
+            Self::Value => &[Receiver::Value, Receiver::Shared],
+            Self::Reference(Receiver::Unique) => &[Receiver::Unique],
+            Self::Reference(_) | Self::Pointer => &[Receiver::Shared],
+        }
+    }
+}
+
+/// The methods of a name that a call of a type may reach, as
+/// [`Code::methods`] finds them.
+#[derive(Debug, Default)]
+struct Methods {
+    /// Those of the type's own that the call reaches before any trait's, of
+    /// which every build without `test` that compiles the caller has one.
+    own: Vec<usize>,
+    /// The others of that name that the type, or an `impl` whose type the
+    /// check cannot follow and has its last name, has: a trait's, or one
+    /// that takes `self` otherwise than the call passes it. Rust reaches
+    /// none before a method of `own` that takes `self` as the call passes
+    /// it, but through a field, a trait's method that takes it by value
+    /// comes before the type's own that takes it by reference.
+    others: Vec<usize>,
 }
 
 /// A function or a method, and what it calls.
@@ -1109,9 +1159,10 @@ impl Code {
             // Rust takes the first method, of the type's own then of a trait
             // in scope, that takes `self` as the call passes it, then by
             // reference, then by `&mut`: one of the type's own comes first
-            // only where it takes `self` as the caller does. In an `impl` for
-            // a pointer to the type, a trait's method that the pointer has
-            // comes before any of the type's.
+            // only where it takes `self` as the caller does, and there it
+            // comes before any trait's of its name, which Rust never
+            // reaches. In an `impl` for a pointer to the type, a trait's
+            // method that the pointer has comes before any of the type's.
             Call::OnSelf(name) => {
                 if matches!(caller.owner, Some(Of::Pointer(_))) {
                     return None;
@@ -1123,6 +1174,7 @@ impl Code {
                     Receiver::Other | Receiver::Absent => &[],
                 };
                 self.methods(owner?, name, &caller.module, Some(takes), owners)
+                    .map(|methods| methods.own)
             }
             Call::OnField { field, name } => {
                 let Owner::Known(structures) = owner? else {
@@ -1139,28 +1191,64 @@ impl Code {
                     for declared in declarations {
                         let written = declared.written.as_ref()?;
                         let types = self.types_at(&written.module, &written.path, 0)?;
-                        found.extend(self.methods(
+                        let methods = self.methods(
                             &Owner::Known(types),
                             name,
                             &caller.module,
-                            Some(declared.passed),
+                            Some(declared.passed.takes()),
                             owners,
-                        )?);
+                        )?;
+                        // A trait's method in scope that takes the field as
+                        // the call passes it may come before the type's own,
+                        // as one that takes it by value does before `&self`:
+                        // of the crate's, each that the type, a pointer to
+                        // it or any type may have, a default method or one
+                        // of an `impl` whose type the check cannot name, is
+                        // a version too. Through a reference, the type's own
+                        // comes before any of them, and so does one that
+                        // takes the field by value; through a pointer, a
+                        // trait's that takes the pointer comes first, which
+                        // the check does not tell apart.
+                        let receiver = |index: &usize| {
+                            self.functions
+                                .get(*index)
+                                .map_or(Receiver::Other, |function| function.receiver)
+                        };
+                        let before = |index: &usize| match declared.passed {
+                            Passed::Value => {
+                                matches!(receiver(index), Receiver::Value | Receiver::Other)
+                            }
+                            Passed::Reference(_) => false,
+                            Passed::Pointer => true,
+                        };
+                        let first = match declared.passed {
+                            Passed::Value => methods
+                                .own
+                                .iter()
+                                .all(|index| receiver(index) == Receiver::Value),
+                            Passed::Reference(_) => true,
+                            Passed::Pointer => false,
+                        };
+                        found.extend(methods.own);
+                        if !first {
+                            found.extend(methods.others.into_iter().filter(before));
+                            found.extend(
+                                self.matching(|index, function| {
+                                    function.name == *name
+                                        && (function.kind == Kind::Provided
+                                            || matches!(
+                                                owners.get(index),
+                                                Some(Some(Owner::Unknown(_) | Owner::Unnamed))
+                                            ))
+                                })
+                                .into_iter()
+                                .filter(before),
+                            );
+                        }
                     }
                 }
-                // A trait's method in scope that takes the field as the call
-                // passes it may come before the type's own, as one that takes
-                // it by value does before `&self`: of the crate's, each that
-                // any type may have, a default method or one of an `impl`
-                // whose type the check cannot name, is a version too.
-                found.extend(self.matching(|index, function| {
-                    function.name == *name
-                        && (function.kind == Kind::Provided
-                            || matches!(
-                                owners.get(index),
-                                Some(Some(Owner::Unknown(_) | Owner::Unnamed))
-                            ))
-                }));
+                found.sort_unstable();
+                found.dedup();
                 Some(found)
             }
             Call::Path(path) => self.along(caller, owner, path, owners),
@@ -1193,6 +1281,7 @@ impl Code {
                     return None;
                 }
                 self.methods(owner, name, module, None, owners)
+                    .map(|methods| methods.own)
             }
             _ => match self.absolute(module, qualifier, 0) {
                 // A function of a module of the crate, as a call of its name
@@ -1205,6 +1294,7 @@ impl Code {
                         return None;
                     }
                     self.methods(&owner, name, module, None, owners)
+                        .map(|methods| methods.own)
                 }
             },
         }
@@ -1413,14 +1503,18 @@ impl Code {
     /// call: for each type or trait of the crate that it may be, those of
     /// its own and those of each `impl` whose type the check cannot follow
     /// and has its last name, but for a method of its own that `from`
-    /// cannot name, which Rust passes over. `None` where the check cannot
-    /// follow the owner, and where a build without `test` that compiles
-    /// `from` may have none of the type's own, of an `impl` that names it
-    /// without type arguments, of a type declared without type or const
-    /// parameters ([`Self::every_value`]), that takes `self` as one of
-    /// `takes`, if the call reaches only those first: there, a trait's
-    /// method may answer the call, as one may where the type has none at
-    /// all. `owners` gives the owner of each function, by its index.
+    /// cannot name, which Rust passes over. Apart, in [`Methods::own`],
+    /// those that the call reaches before any trait's: the type's own, of
+    /// an `impl` that names it without type arguments, of a type declared
+    /// without type or const parameters ([`Self::every_value`]), that take
+    /// `self` as one of `takes`, if the call reaches only those first, or
+    /// any of the type's own, for a path. Every build without `test` that
+    /// compiles `from` has one of them, in place of any other of its name,
+    /// since rustc refuses two of the type's own of one name (E0592). `None`
+    /// where the check cannot follow the owner, and where such a build may
+    /// have none of them: there, a trait's method may answer the call, as
+    /// one may where the type has none at all. `owners` gives the owner of
+    /// each function, by its index.
     fn methods(
         &self,
         owner: &Owner,
@@ -1428,11 +1522,11 @@ impl Code {
         from: &[String],
         takes: Option<&[Receiver]>,
         owners: &[Option<Owner>],
-    ) -> Option<Vec<usize>> {
+    ) -> Option<Methods> {
         let Owner::Known(types) = owner else {
             return None;
         };
-        let mut found = Vec::new();
+        let mut found = Methods::default();
         for named in types {
             let last = named.last()?;
             let every = self.every_value(named);
@@ -1448,23 +1542,28 @@ impl Code {
                             Owner::Unnamed => false,
                         })
             });
-            let own = methods.iter().filter_map(|index| {
-                let function = self.functions.get(*index)?;
-                let known = matches!(
-                    owners.get(*index),
-                    Some(Some(Owner::Known(types))) if types == std::slice::from_ref(named)
-                );
-                (every
-                    && known
-                    && function.kind == Kind::Inherent
-                    && takes.is_none_or(|takes| takes.contains(&function.receiver))
-                    && self.present(&function.module, from))
-                .then_some(&function.condition)
+            let (own, others): (Vec<usize>, Vec<usize>) = methods.into_iter().partition(|index| {
+                self.functions.get(*index).is_some_and(|function| {
+                    let known = matches!(
+                        owners.get(*index),
+                        Some(Some(Owner::Known(types))) if types == std::slice::from_ref(named)
+                    );
+                    every
+                        && known
+                        && function.kind == Kind::Inherent
+                        && takes.is_none_or(|takes| takes.contains(&function.receiver))
+                        && self.present(&function.module, from)
+                })
             });
-            if !one_always(own) {
+            let conditions = own
+                .iter()
+                .filter_map(|index| self.functions.get(*index))
+                .map(|function| &function.condition);
+            if !one_always(conditions) {
                 return None;
             }
-            found.extend(methods);
+            found.own.extend(own);
+            found.others.extend(others);
         }
         Some(found)
     }
@@ -2079,26 +2178,26 @@ fn pointer(ty: &syn::Type, pointers: &Pointers) -> bool {
 }
 
 /// How a method call on a field of type `ty` passes it to a method of the
-/// type that [`type_path`] gives, where that comes before any trait's: by
-/// value or by reference to a value of the type, as `&self` or `&mut self`
-/// to a reference to it, as its reference passes it, and by reference
-/// through one of std's pointers ([`Pointers`]), such as `Arc`. Otherwise, a
+/// type that [`type_path`] gives ([`Passed`]): by value or by reference to a
+/// value of the type, as `&self` or `&mut self` to a reference to it, as
+/// its reference passes it, and by reference through one of std's pointers
+/// ([`Pointers`]), such as `Arc`, or another type around it. Otherwise, a
 /// trait's method in scope that takes the field as the call passes it comes
 /// first.
-fn passed(ty: &syn::Type, pointers: &Pointers) -> &'static [Receiver] {
+fn passed(ty: &syn::Type, pointers: &Pointers) -> Passed {
     // A path to a type, not to one of std's pointers around one.
     let named =
         |ty: &syn::Type| matches!(ty, syn::Type::Path(path) if pointers.pointee(path).is_none());
     match ty {
-        syn::Type::Path(_) if named(ty) => &[Receiver::Value, Receiver::Shared],
+        syn::Type::Path(_) if named(ty) => Passed::Value,
         syn::Type::Reference(reference) if named(&reference.elem) => {
-            if reference.mutability.is_some() {
-                &[Receiver::Unique]
+            Passed::Reference(if reference.mutability.is_some() {
+                Receiver::Unique
             } else {
-                &[Receiver::Shared]
-            }
+                Receiver::Shared
+            })
         }
-        _ => &[Receiver::Shared],
+        _ => Passed::Pointer,
     }
 }
 
@@ -3963,6 +4062,148 @@ pub struct UseCase {{
             Vec::<String>::new(),
             "{text}"
         );
+    }
+
+    /// `PayInvoice`, whose `execute` calls `self.get_invoice.execute(…)` on
+    /// a field of type `field`.
+    fn paying(field: &str) -> String {
+        format!(
+            "\
+use std::sync::Arc;
+
+use kernel::{{Actor, AppError}};
+
+use crate::get_invoice::GetInvoice;
+
+pub struct PayInvoice {{
+    get_invoice: {field},
+}}
+
+impl PayInvoice {{
+    pub async fn execute(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        self.get_invoice.execute(actor, id).await
+    }}
+}}
+"
+        )
+    }
+
+    /// A trait `Other` whose method `name`, which takes `receiver` and asks
+    /// nothing, an `impl` for `owner` gives.
+    fn other(owner: &str, name: &str, receiver: &str) -> String {
+        format!(
+            "\
+pub trait Other {{
+    fn {name}({receiver}, _: &Actor, _: u64) -> std::future::Ready<Result<(), AppError>>;
+}}
+
+impl{generics} Other for {owner} {{
+    fn {name}({receiver}, _: &Actor, _: u64) -> std::future::Ready<Result<(), AppError>> {{
+        std::future::ready(Ok(()))
+    }}
+}}
+",
+            generics = if owner == "T" { "<T: ?Sized>" } else { "" },
+        )
+    }
+
+    #[test]
+    fn a_call_that_the_types_own_method_answers_first_passes_over_a_traits_of_its_name() {
+        // The review of 6cbe054: where a call reaches a method of the type's
+        // own before any trait's, Rust runs it, whatever trait's method of
+        // that name the type has, as rustc 1.97.0 did, with `impl<T: ?Sized>
+        // Check for T` in scope too: a trait's method that calls the type's
+        // own of its name asks as that one does, and a trait's method that
+        // asks nothing is no version of the call.
+        let queries = "\
+pub trait Queries {
+    async fn execute(&self, actor: &Actor, id: u64) -> Result<(), AppError>;
+}
+
+impl Queries for GetInvoice {
+    async fn execute(&self, actor: &Actor, id: u64) -> Result<(), AppError> {
+        CALL
+    }
+}
+";
+        for call in [
+            "self.execute(actor, id).await",
+            "Self::execute(self, actor, id).await",
+            "GetInvoice::execute(self, actor, id).await",
+        ] {
+            let text = format!("{}\n{}", use_case(ASK, LOAD), queries.replace("CALL", call));
+            assert_eq!(
+                problems(&[("get_invoice", &text)]),
+                Vec::<String>::new(),
+                "{text}"
+            );
+            // And through a field of the type, from another use case.
+            let field = paying("GetInvoice");
+            assert_eq!(
+                problems(&[("get_invoice", &text), ("pay_invoice", &field)]),
+                Vec::<String>::new(),
+                "{text}{field}"
+            );
+        }
+        // So with a trait's `check` that asks nothing, whatever `self` it
+        // takes: `self.check(…)` in a `&self` method reaches the type's own
+        // `check(&self)` first, and a path, `Self::check(…)` or
+        // `GetInvoice::check(…)`, any of the type's own.
+        for call in [
+            "self.check(actor, id).await",
+            "Self::check(self, actor, id).await",
+            "GetInvoice::check(self, actor, id).await",
+        ] {
+            for receiver in ["&self", "self", "&mut self"] {
+                let text = format!(
+                    "{}\n{}",
+                    use_case(call, ASK),
+                    other("GetInvoice", "check", receiver)
+                );
+                assert_eq!(
+                    problems(&[("get_invoice", &text)]),
+                    Vec::<String>::new(),
+                    "{text}"
+                );
+            }
+        }
+        // Through a field, the type's own method that takes it by reference
+        // comes after a trait's that takes it by value, which must ask too,
+        // and before any other; one that takes it by value comes first. A
+        // reference passes itself to the type's own `&self` method before
+        // any trait's, and an `Arc` to the type's own after a trait's method
+        // that the pointer has, as `impl<T: ?Sized> Other for T` gives one.
+        for (field, inherent, owner, receiver, refused) in [
+            ("GetInvoice", "&self", "GetInvoice", "&self", false),
+            ("GetInvoice", "&self", "GetInvoice", "&mut self", false),
+            ("GetInvoice", "&self", "T", "&self", false),
+            ("GetInvoice", "&self", "GetInvoice", "self", true),
+            ("GetInvoice", "&self", "T", "self", true),
+            ("GetInvoice", "self", "GetInvoice", "self", false),
+            ("&'static GetInvoice", "&self", "GetInvoice", "self", false),
+            ("&'static GetInvoice", "&self", "T", "self", false),
+            ("Arc<GetInvoice>", "&self", "T", "&self", true),
+        ] {
+            let text = format!(
+                "{}\n{}",
+                use_case(ASK, LOAD).replace(
+                    "pub async fn execute(&self,",
+                    &format!("pub async fn execute({inherent},")
+                ),
+                other(owner, "execute", receiver)
+            );
+            assert!(text.contains(&format!("execute({inherent},")), "{text}");
+            let field = paying(field);
+            let found = problems(&[("get_invoice", &text), ("pay_invoice", &field)]);
+            assert_eq!(found.len(), usize::from(refused), "{text}{field}{found:#?}");
+            if refused {
+                assert!(
+                    found[0].contains("`PayInvoice::execute` takes the caller's `Actor`"),
+                    "{}",
+                    found[0]
+                );
+            }
+        }
     }
 
     #[test]
