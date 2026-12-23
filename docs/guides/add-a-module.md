@@ -2,7 +2,7 @@
 
 A module is one business capability together with its data: `users`, `orders`, `billing`. This guide adds a `billing` module, which keeps invoices. A command writes it, with a name in the place of all that an invoice really holds. The steps after it say what each part is for, what to change, and what to add.
 
-First answer what [Decide before you build](../decide-first.md) asks, the module's name above all: its schema, its resources, its actions and its error codes carry it, and codes that have shipped never change.
+First settle, in its issue, [what to decide before you build](../decide-first.md): who may use the module, what it records, what it keeps about users and for how long, what will show that it is used, and, above all, what it is called. Its schema, its resources, its actions and its error codes carry the name, and codes that have shipped never change.
 
 ## 1. Generate it
 
@@ -35,9 +35,8 @@ What most modules do not start with, the command leaves out. Take it from the ex
 | releases something behind a feature | `Reorder` in `modules/orders`, and [put a feature behind a flag](../../modules/AGENTS.md#put-a-feature-behind-a-flag) |
 | needs another module, such as users for the names of its customers | The port `CustomerDirectory` in `modules/orders`, the adapter `CachedCustomerDirectory` that remembers its answers, and its bridge, `server/src/bridges/orders.rs` (step 4). Never add another module's crate to billing's `Cargo.toml`: the architecture test refuses it, even as a dev-dependency |
 | does work in the background | `modules/files`, and [run work in the background](run-work-in-the-background.md) |
-| lets someone act on another user's data | `CancelOrder` in `modules/orders`, which records who did ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)), `OrderRepository::update`, which saves the record with the change, the migration that makes `orders.changes`, and `change_records.rs`, which gives the records to admins' one list |
-| lets admins change something that no one else may | `modules/features`, which records each such change ([ADR 0049](../adr/0049-record-every-admin-action.md)) |
-| is needed by another module | Step 7 |
+| lets someone change another user's data, or admins change what no one else may | Step 7, which records who did |
+| is needed by another module | Step 8 |
 
 What you name yourself must not clash with other modules either:
 
@@ -65,21 +64,22 @@ The command added billing to each of these. Add a module that you write by hand 
 
 - The root `Cargo.toml`: its four crates, in `members` and in `[workspace.dependencies]`. `server/Cargo.toml` depends on them.
 - `server/src/modules.rs`:
-  - its repository, in `Adapters` (`invoices: Arc<dyn InvoiceRepository>`), created in `Modules::postgres` on the module's database (`PgInvoiceRepository::new(database("billing")?)`) and in memory for the tests (`InMemoryInvoiceRepository::default()`);
+  - its repository, in `Adapters` (`invoices: Arc<dyn InvoiceRepository>`), created in `Modules::postgres` on the module's database (`PgInvoiceRepository::new(database("billing")?)`) and in `Modules::in_memory_with_revoked_tokens`, which every in-memory start goes through (`InMemoryInvoiceRepository::default()`);
   - its use cases, `BillingUseCases::new(authorizer.clone(), ...)` in `wire`, returned in the field `billing` of `Modules`;
   - `billing_domain::authorization::MODULE_ACCESS`, in `catalog()`, so that policies may name billing's actions and the module's built-in policies are installed, with `BUILT_INS_REVISION` raised by one, since the built-in policies changed;
   - `("billing", billing.user_eraser())`, in `erasers`, after identity's (step 6);
   - `("billing", &billing_infrastructure::MIGRATOR)`, in `migrations()`, whose array is one longer. The name gives the module its database and cache, and its own settings: `BILLING_DATABASE_URL`, `BILLING_CACHE_URL`.
 - `server/src/openapi.rs`: `.merge(billing_api::router(modules.billing.clone()))` in `rest`, which gives `App::router` billing's routes and `openapi()` their part of the [OpenAPI document](../adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md).
 - `server/src/graphql.rs`: `BillingQuery` in `Query(...)` and `BillingMutation` in `Mutation(...)`, both in the struct definitions and in `build_schema`.
-- The tests that go over every module (step 8).
+- The tests that go over every module (step 9).
 
-These are for you to add in `server/src/modules.rs`, if billing needs them:
+These are for you to add, all but the last in `server/src/modules.rs`, if billing needs them:
 
 - **Another module**: implement billing's port in a bridge, `server/src/bridges/billing.rs` (with `pub mod billing;` in `server/src/bridges.rs`), using that module's contract, as `bridges/orders.rs` does for orders, and give it to `BillingUseCases::new`.
 - **Features**: add `billing_domain::features::FEATURES` to `feature_catalog()`, and pass the flags to `BillingUseCases::new` as orders gets them.
 - **Background jobs**: add `billing_domain::jobs::JOBS` to `job_catalog()`, pass `queue` (the `kernel::Jobs`) to `BillingUseCases::new`, and add `billing.job_handlers()` to `job_handlers`, as files does ([guide](run-work-in-the-background.md)).
-- **Records of changes**, kept in a `billing.changes` table: add `("billing", billing.change_records())` to `changes`, so that admins read them in the one list of changes ([ADR 0047](../adr/0047-one-list-of-every-modules-changes.md)), and add billing's records to `server/tests/api/changes.rs`.
+- **Records of changes** (step 7): add its `ChangeLog` to `Adapters` beside the repository, from the same adapter, as `feature_changes` is, pass it to `BillingUseCases::new`, and add `("billing", billing.change_records())` to `changes`.
+- **Deleting rows that pile up** with use and stop being needed: have the `Sweeper`, in `server/src/retention.rs`, run the use case that deletes them ([retention](../conventions.md#retention)).
 
 ## 5. Decide who may use it
 
@@ -106,7 +106,7 @@ Admins may do everything already, through `AdministratorAccess`. Everyone else m
 }
 ```
 
-Take out what users may not do themselves, such as create an invoice. To let `support` read them all, add a read-only policy attached to it, as orders does. Service accounts hold `service`, not `authenticated`, so they get none of it until an admin gives them a role, a group or a policy. Each change to a built-in policy raises `BUILT_INS_REVISION`, once in a pull request ([server/AGENTS.md](../../server/AGENTS.md#rules)).
+Take out what users may not do themselves, such as create an invoice. To let `support` read them all, add a read-only policy attached to it, as orders does. Service accounts hold `service`, not `authenticated`, so they get none of it until an admin gives them a role, a group or a policy. Each change to a built-in policy raises `BUILT_INS_REVISION`, once in a pull request ([server/AGENTS.md](../../server/AGENTS.md#rules)): the test `built_ins` fails until you raise it, and step 9 updates its snapshot.
 
 The next startup installs them, and the access module refuses any that names an action, resource type or condition key that `MODULE_ACCESS` does not declare. Admins can write more policies at run time (`PUT /api/v1/policies/{name}`).
 
@@ -133,19 +133,62 @@ When an admin deletes a user (`DELETE /api/v1/users/{id}`), a `users:EraseUserDa
   It runs as the system, with no actor and no authorizer: the users module authorized the deletion. It must be idempotent, since the job runs every eraser at least twice: at once, and again once the requests and jobs that were running have ended, for what they wrote meanwhile; and again when any fails. It must not need another module's data, which may be gone already: `user.id`, `user.email` and `user.until` are all it needs; `user.deleted_by`, who deleted the user, is for the users module's record of the deletion ([ADR 0052](../adr/0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md)). Find data by id where you can: someone may sign up again with the address before the job has run, so what you find by the address alone, erase only up to `until`, as the notifications module does with emails that are about no account. It has an equal share of half of each try, as every module's eraser does: 30 seconds divided by the number of erasers in `erasers`, 5 seconds with the template's six, about 4.3 once billing's is the seventh. Much to erase goes through a job of the module's own, queued first, so that a step cut short still leaves the rest to it, as `files` does past 100 files. Return `Internal` only for what may pass; the job is tried again, up to 20 times, then waits for an admin at `/api/v1/jobs/dead`. A job of the module's that writes about a user, and may run after the erasure has ended, checks that the user still exists.
 - **Offer it** from `BillingUseCases::user_eraser()`, in `erasers` in `server/src/modules.rs` (step 4). Test it with the in-memory adapters, and check end to end that nothing of a deleted user is left, as `server/tests/api/billing.rs` does.
 
-## 7. Expose a contract (optional)
+## 7. Record who changes what
+
+Admins read, in one list, who did what to whom. A use case that succeeds leaves a record there, kept for good, in two cases:
+
+- **It changes something that only admins may change until a policy says otherwise**, or who may do what: each time, whoever the caller is ([ADR 0049](../adr/0049-record-every-admin-action.md), [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). `UpdateFeature` does, in the features module.
+- **It changes a user's data in any other way**: only when someone else does it ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). `CancelOrder` does, in the orders module. What billing's erasure (step 6) or the `Sweeper` deletes leaves none ([ADR 0049](../adr/0049-record-every-admin-action.md), [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)).
+
+The command writes none of this. If billing has a use case of either kind, do what follows. Billing also needs the `ChangeLog` port in `domain/src/ports.rs`, its `list` in both adapters (`platform::database::list_changes` in Postgres), and `application/src/change_records.rs`, as the features module has them.
+
+- **Make the table**, `billing.changes`, in a migration of its own. Every module's has the same columns and indexes, and a trigger that refuses to have a record edited or removed ([ADR 0046](../adr/0046-refuse-edits-to-records-of-changes.md)), so start from the features module's:
+
+  ```sh
+  sed 's/features/billing/g' modules/features/infrastructure/migrations/*_create_changes.sql \
+    > "$(cargo xtask new-migration billing create_changes)"
+  ```
+
+  Then correct its comments, which tell of rollouts. `platform::testing::changes_refuse_edits(&pool, "billing.changes")` checks the trigger, in a test such as the one in the features module's `infrastructure/tests/postgres.rs`.
+- **Make the record in the use case**: the caller, the action and the resource as it named them to the authorizer, the time from its `Clock`, and, where it is about someone, their id as its principal, such as the user whose data it is. A resource that the change creates goes by its own URN, not by its collection's, which is what the use case asked on (`urn:bento::billing:invoice/*`):
+
+  ```rust
+  let owner = invoice.owner_id().as_uuid();
+  let change = (!actor.is(owner)).then(|| {
+      Change::new(actor, CANCEL_INVOICE, authorization::invoice(id), now).principal(owner)
+  });
+  self.invoices.update(&invoice, read, change.as_ref()).await?;
+  if let Some(change) = change {
+      change.trace();
+  }
+  ```
+
+  Where every success is recorded, there is no `then`: the use case always makes the `Change`, and the port takes it as `&Change`. Once the record is saved, `trace` copies it to the logs.
+- **Save it with the change**, in one transaction, so that neither is ever there without the other: the Postgres adapter calls `platform::database::record_change(&mut tx, CHANGES, change)` before it commits, where `CHANGES` is `"billing.changes"`. The port's contract checks both adapters, as orders' `records_who_cancelled_each_order` and `a_duplicate_record_leaves_the_order_as_it_was` do.
+- **Show it to admins**: `BillingUseCases::change_records()` gives what the `ChangeLog` port reads to `changes`, in `server/src/modules.rs` (step 4), and so to the one list ([ADR 0047](../adr/0047-one-list-of-every-modules-changes.md)). Check it end to end in `server/tests/api/changes.rs`: that an admin's act on a user's invoice is in the list, and the user's own is not.
+
+A record outlives the user it names, and an erasure leaves it as it is. So it holds ids and resource names only, never an address, a name or an amount, and a resource's name never holds any of these.
+
+## 8. Expose a contract (optional)
 
 If another module will need billing, add `modules/billing/contracts` (start from `modules/users/contracts`): a trait plus plain data types, never domain types. Contract methods take no actor: the calling module has already checked its caller. Implement the trait in `billing-application`, the way `UserDirectoryService` does, and add the crate to the root `Cargo.toml` and to `server/Cargo.toml`, beside billing's others. Only `server` uses it: the consuming module defines its own port, and a bridge in `server/src/bridges/` implements that port with billing's contract. See [Talking to another module](../architecture.md#talking-to-another-module).
 
-## 8. Test and check
+## 9. Test and check
 
 The command writes end-to-end tests of its routes and fields, in `server/tests/api/billing.rs`, registered in `server/tests/api/main.rs`. Add yours to them: sign users up with `app.sign_up(...)`, call the routes with `get_as` and `post_as`, and cover each kind of caller: the owner, someone a policy allows (`app.user_with_role(...)`), another user, and an anonymous caller.
 
-Two more files go over every module. In `server/tests/api/refusals.rs`, each route and field has its rows, one for each action that it asks for; `World::new` makes what they name, and `STATE` holds the lists that show what they change ([testing](../testing.md#writing-tests)). In `server/tests/api/openapi.rs`, `PATHS`, `OPERATIONS` and `LISTS` count the paths, operations and paged lists. The command adds billing's to both, and `new-use-case` each use case's. Then:
+Some of the tests in `server/tests/api/` list what every module declares. The commands add billing's part to the first two, and you add that of what you write by hand:
+
+- `refusals.rs`: each route and field has its rows, one for each action that it asks for, `World::new` makes what they name, and `STATE` holds the lists that show what they change ([testing](../testing.md#writing-tests)). If billing keeps a feature, turn it on in `SETUP`.
+- `openapi.rs`: `PATHS`, `OPERATIONS` and `LISTS` count the paths, operations and paged lists.
+- `features.rs`, if billing keeps a feature: add it where a test compares the whole list of features, or reads the first one.
+
+Then:
 
 ```sh
 cargo xtask architecture                                  # layer rules, migration names, sqlx.toml, build.rs
 cargo xtask migrations                                    # the new migrations keep a running release working
+UPDATE_SNAPSHOTS=1 cargo test -p server --test api built_ins # accept the changed built-in policies
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema # accept the new GraphQL fields
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi # accept the new REST routes
 cargo fmt --all
@@ -154,3 +197,11 @@ cargo test --workspace
 docker compose up -d
 DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace -- --include-ignored
 ```
+
+Then update what describes the modules:
+
+- [architecture.md](../architecture.md): its tables of [modules](../architecture.md#modules), of [actions, condition keys and built-in policies](../architecture.md#what-they-may-do), of [bridges](../architecture.md#talking-to-another-module), if billing has one, of [what is deleted after a retention period](../architecture.md#data), if the `Sweeper` deletes rows of billing's, and of [what each module erases](../architecture.md#erasing-a-user), the [HTTP surface](../architecture.md#http-surface), and, if billing records changes, the paragraph "Changes are recorded" under [What they may do](../architecture.md#what-they-may-do);
+- `README.md`: its diagram, its list and its counts of modules;
+- the root's `AGENTS.md`: "What this is" and "Where things are". Cut as many bytes there as you add: the root's and those on the way to any one folder may hold 32,768 bytes together, and are nearly there. Then run `cargo xtask architecture` again, which checks it;
+- `docs/product/`, if your project keeps it: the [data inventory](../product/privacy.md#data-inventory), for what billing keeps about users and what it records, the [data model](../product/data-model.md), the [API contract](../product/api-contract.md), the [C4 views](../product/c4.md) and the [threat model](../product/threat-model.md). There too, if billing keeps records of changes, add it to the modules that the revoke on `<module>.changes` names, under [two database roles](../product/build-and-deployment.md#two-database-roles). If your project uses those roles and the optional revokes, run them for billing once its migrations have run: the one on `billing._sqlx_migrations` whatever billing keeps, and the one on `billing.changes` if it keeps records;
+- `CHANGELOG.md`: an entry in its Unreleased section.

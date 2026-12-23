@@ -1,5 +1,7 @@
 # Add a use case
 
+Settle first, in the issue, what the use case needs: [Decide before you build](../decide-first.md) asks the questions, and [answers them](../decide-first.md#an-example) for the one that this guide writes by hand.
+
 A command writes a use case that acts on one of what a module keeps. The [walkthrough](#the-walkthrough) after it writes one by hand, file by file, and says why each part is there: read it for what the command leaves to you, and for any other use case.
 
 ## Generate it
@@ -20,7 +22,7 @@ Each finds the invoice by its id, and asks for an action of its own, such as `bi
 
 **What is left to you**, for a use case that changes something:
 
-1. **What it does**, at the `TODO` in `application/src/cancel_invoice.rs`. Until then it answers with an internal error, and so its row in `server/tests/api/refusals.rs` fails. The rule goes in the entity, as in [step 1](#1-domain-the-behaviour-and-the-action), and a new method of the port saves the change in every adapter, as in steps [2](#2-domain-the-port) and [3](#3-infrastructure-both-adapters-and-a-test). `CancelOrder`, in `modules/orders`, shows two things that a change often needs: it refuses one that raced another, and records one of someone else's order.
+1. **What it does**, at the `TODO` in `application/src/cancel_invoice.rs`. Until then it answers with an internal error, and so its row in `server/tests/api/refusals.rs` fails. The rule goes in the entity, as in [step 1](#1-domain-the-behaviour-and-the-action), and a new method of the port saves the change in every adapter, as in steps [2](#2-domain-the-port) and [3](#3-infrastructure-both-adapters-and-a-test). `CancelOrder`, in `modules/orders`, shows two things that a change often needs: it refuses one that raced another, and [records](add-a-module.md#7-record-who-changes-what) one of someone else's order.
 2. **Who may do it.** Only admins may, until you add the action to a policy in `domain/policies/`, and raise `BUILT_INS_REVISION`, as step 1 does too.
 3. **What it takes**, if it needs more than an id: a wire type for the body, as in [step 5](#5-api-rest-and-graphql).
 4. **Its end-to-end tests**, as in [step 6](#6-end-to-end-tests), and the documents that [step 7](#7-snapshot-and-checks) ends with.
@@ -251,6 +253,8 @@ No migration is needed because the `name` column exists. A schema change would b
 The use case takes the caller, `&Actor`, as its first argument and asks the authorizer before anything else: may this caller perform `users:UpdateUser` on `urn:bento::users:user/<id>`? A user is someone's data, so it asks with `authorize_or_hide_unless_readable`, as `DeleteUser` does ([What they may do](../architecture.md#what-they-may-do)). Anonymous callers get a 401, and callers who may read the user but not rename them, such as support staff, a 403. To everyone else the user does not exist: they get its 404, `users.not_found`, as `GetUser` gives them. The question needs nothing from the stored user, so it comes before the lookup.
 
 A rename of someone else is recorded ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). When the caller is not the user they rename, `!actor.is(input.id)`, the use case makes a record of it, a `kernel::Change`, as `DeleteUser` does, and the repository saves it with the rename. A user's rename of themselves is not recorded, so the records do not grow with users' own requests. This is not a check of the caller's roles, which rule 13 forbids: the policies have already decided who may rename whom, and this asks only whose name it is. The record's time comes from a `Clock`.
+
+Every signed-in user can rename themselves as soon as this is deployed. A use case that should reach users gradually, or that an admin should be able to switch off, goes behind a feature, and asks for it before it asks the authorizer: [Put a feature behind a flag](../../modules/AGENTS.md#put-a-feature-behind-a-flag) has the steps.
 
 New file `modules/users/application/src/rename_user.rs`:
 
