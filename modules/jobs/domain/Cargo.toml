@@ -1,6 +1,6 @@
 [package]
 name = "jobs-domain"
-description = "Jobs domain: queued and dead jobs, when a failed job is tried again, and the ports of the queue and of the dead jobs. No I/O, no frameworks."
+description = "Jobs domain: queued and dead jobs, when a failed job is tried again, unique keys, and the ports of the queue, the keys and the dead jobs. No I/O, no frameworks."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 kernel.workspace = true
 async-trait.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 

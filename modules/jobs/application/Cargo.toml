@@ -18,7 +18,8 @@ uuid.workspace = true
 [dev-dependencies]
 kernel = { workspace = true, features = ["testing"] }
 jobs-infrastructure.workspace = true
-tokio.workspace = true
+# `test-util`: tests that stop the clock, so that a wait takes no time.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

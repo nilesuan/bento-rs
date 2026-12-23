@@ -667,6 +667,19 @@ async fn the_one_list_says_who_renamed_someone_else() {
 }
 ```
 
+And in `server/tests/api/refusals.rs`, a row in `ASKS`, which says what each route and field asks for. The test sends both requests as callers whom no policy allows it, and checks that they are refused and change nothing:
+
+```rust
+    ask(
+        "users:UpdateUser",
+        "users:user/<owner>",
+        HiddenUnlessReadable("users.not_found"),
+        "PATCH /api/v1/users/<owner>",
+        r#"mutation { renameUser(id: "<owner>", name: "New") { name } }"#,
+    )
+    .with_body(r#"{ "name": "New" }"#),
+```
+
 ## 7. Snapshot and checks
 
 The route adds an operation on a path the API already has: raise `OPERATIONS`, in `server/tests/api/openapi.rs`, by one, and leave `PATHS` as it is.
