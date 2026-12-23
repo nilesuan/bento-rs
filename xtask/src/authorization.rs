@@ -207,10 +207,14 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              `self` or `Self` in an `impl` for a reference or a pointer to the type, as `impl \
              Queries for Arc<GetOrder>`: `Self` is the pointer, and a trait's method that the \
              pointer has, as `impl<T> Check for T` gives one, comes before the type's own; call \
-             it there by the type's name, `GetOrder::check(self, …)`. Instead, call the \
+             it there by the type's name, `GetOrder::check(self, …)`. And a method call on \
+             `self` counts only in a method that takes `self`, `&self` or `&mut self`, the \
+             receivers that the check compares: in one that takes `self: Arc<Self>` or `self: \
+             Box<Self>`, `self.check(…)` does not count, even where `check` takes `self` so too \
+             and Rust runs it first; write `Self::check(self, …)` there. Instead, call the \
              function by its path from `crate`, where it is defined, or a method that its \
              type's own `impl` gives in every build, one that names the type without type \
-             arguments and takes `self` as the caller does, where the \
+             arguments and takes `self`, `&self` or `&mut self` as the caller does, where the \
              type is a struct, an enum or a union declared without type or const parameters, \
              lifetimes aside, or ask in the use case itself. \
              A generic use case, even one whose parameters all have defaults, asks in itself, \
@@ -3369,7 +3373,6 @@ pub struct UseCase {{
             ("&self", "", true),
             ("&mut self", "&mut self, ", false),
             ("&mut self", "&self, ", true),
-            ("self: Box<Self>", "self: Box<Self>, ", true),
         ] {
             let text = format!(
                 "{}\n{}",
@@ -3458,6 +3461,50 @@ pub struct UseCase {{
             Vec::<String>::new(),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_method_call_on_a_self_of_another_type_is_refused_with_how_to_fix_it() {
+        // The review of a92cbab: in a method that takes `self: Arc<Self>`,
+        // `self.check(…)` runs the type's own `check(self: Arc<Self>)`
+        // first, as rustc 1.97.0 did with `impl<T> Check for T` in scope,
+        // whose `check` takes `&self`, and another whose `check` takes `self`;
+        // so with `Box<Self>`, and so did `Self::check(self, …)`. The check
+        // compares only `self`, `&self` and `&mut self`, so it counts no
+        // method call on such a `self`, and its message says so, with what
+        // to write instead, which passes.
+        for receiver in ["self: Arc<Self>", "self: Box<Self>"] {
+            let text = |call: &str| {
+                format!(
+                    "{}\n{}",
+                    invoices(call).replace("execute(&self,", &format!("execute({receiver},")),
+                    checking("UseCase", ASK)
+                        .replace("check(&self, ", &format!("check({receiver}, "))
+                )
+            };
+            let refused = text("self.check(actor, id).await");
+            let found = problems(&[("invoices", &refused)]);
+            assert_eq!(found.len(), 1, "{refused}{found:#?}");
+            for advice in [
+                "And a method call on `self` counts only in a method that takes `self`, `&self` \
+                 or `&mut self`, the receivers that the check compares: in one that takes `self: \
+                 Arc<Self>` or `self: Box<Self>`, `self.check(…)` does not count, even where \
+                 `check` takes `self` so too and Rust runs it first; write `Self::check(self, …)` \
+                 there.",
+                "takes `self`, `&self` or `&mut self` as the caller does",
+            ] {
+                assert!(found[0].contains(advice), "{advice}: {}", found[0]);
+            }
+            for call in ["Self::check(self, actor, id).await", ASK] {
+                let text = text(call);
+                assert!(text.contains(receiver), "{text}");
+                assert_eq!(
+                    problems(&[("invoices", &text)]),
+                    Vec::<String>::new(),
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[test]
