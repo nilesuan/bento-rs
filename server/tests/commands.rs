@@ -813,6 +813,10 @@ mod binary {
     const EVICTS: &str =
         "the identity module's cache server may evict keys when it runs out of memory";
 
+    /// The WARN that they log where the list of revoked tokens is new there,
+    /// or began on another run of the server: the runbook reads it (RB-07).
+    const BEGINS: &str = "the list of revoked access tokens begins again: ";
+
     /// What a server answers `INFO server` with, cut to its version and its
     /// `run_id`.
     const RUN: &str = "# Server\r\nredis_version:7.2.4\r\n\
@@ -880,6 +884,9 @@ mod binary {
             for (args, lines) in [("serve", serve), ("work", work)] {
                 let found = (warnings(&lines, UNREAD), warnings(&lines, EVICTS));
                 assert_eq!(found, (unread, evicts), "{args} {policy:?}: {lines:#?}");
+                // This server has no list, so each start begins it, and says so.
+                let begins = warnings(&lines, BEGINS);
+                assert_eq!(begins, 1, "{args} {policy:?}: {lines:#?}");
             }
         }
 
@@ -895,8 +902,8 @@ mod binary {
             command(&["serve"], &database.url, dir.path(), &files, &env),
             "listening",
         );
-        let found = (warnings(&lines, UNREAD), warnings(&lines, EVICTS));
-        assert_eq!(found, (0, 0), "{lines:#?}");
+        let found = [UNREAD, EVICTS, BEGINS].map(|warning| warnings(&lines, warning));
+        assert_eq!(found, [0, 0, 0], "{lines:#?}");
     }
 
     #[test]

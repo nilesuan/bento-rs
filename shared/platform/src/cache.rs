@@ -160,7 +160,7 @@ impl Cache for MemoryCache {
 /// The identity module's cache server, `IDENTITY_CACHE_URL`'s or else
 /// `CACHE_URL`'s, must run without cluster mode. Through
 /// [`command`](Self::command), the identity module checks its list of
-/// revoked tokens with one `MGET` of two or three keys, and counts an
+/// revoked tokens with one `MGET` of three or four keys, and counts an
 /// attempt with one `EVAL` of a key per limit, two for signing in by
 /// default: in cluster mode, a server refuses a command whose keys are in
 /// more than one hash slot, with `CROSSSLOT`. So Redis or Valkey, with or
