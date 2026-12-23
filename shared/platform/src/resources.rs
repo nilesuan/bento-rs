@@ -457,6 +457,8 @@ mod tests {
     // In a module named after the service it needs, which CI selects it by
     // (xtask/src/integrations.rs).
     mod redis {
+        use uuid::Uuid;
+
         use super::*;
 
         #[tokio::test]
@@ -486,6 +488,31 @@ mod tests {
             assert_ne!(first, modules);
             assert_ne!(second, modules);
             assert_ne!(first, second);
+        }
+
+        /// A caller's next request may reach another instance than the one
+        /// that served their write.
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        async fn instances_that_share_the_central_cache_share_callers_windows() {
+            let instance = || {
+                resources(&[
+                    ("DATABASE_URL", "postgres://central/app"),
+                    ("DATABASE_READ_URL", "postgres://replica/app"),
+                    ("CACHE_URL", "redis://localhost:6379"),
+                ])
+                .unwrap()
+                .read_your_writes()
+                .expect("windows, with a replica")
+            };
+            let (one, other) = (instance(), instance());
+            let (ada, grace) = (Uuid::new_v4(), Uuid::new_v4());
+
+            one.wrote(ada).await;
+
+            assert!(other.must_read_writer(ada).await);
+            // Were the cache not read, hers would seem open too.
+            assert!(!other.must_read_writer(grace).await);
         }
 
         /// It lives on a thread of its own, so what keeps the runtime that
