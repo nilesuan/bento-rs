@@ -1,15 +1,16 @@
 //! The jobs the identity module queues (`kernel::Jobs`), and runs with its
 //! handlers in `identity-application`. See `kernel::JobKind`.
 
-use kernel::{JobKind, Timestamp};
+use kernel::{JobKind, TimeDelta, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Lists the access tokens of sessions that a flow ended when the list of
 /// revoked tokens could not list them as the request ran, as when its
-/// server refuses the list's script (ADR 0093): a sign-out, a reused
-/// refresh token, a password reset, the revocation of a client secret. Its
-/// payload is a [`RevocationToList`].
+/// server refuses the list's script, or answers too slowly to list them
+/// all within [`LISTING_BUDGET`] (ADR 0093): a sign-out, a reused refresh
+/// token, a password reset, the revocation of a client secret. Its payload
+/// is a [`RevocationToList`].
 ///
 /// While the list refuses, it is tried again until the revocation's
 /// entries would have expired, an hour and a minute after the flow failed
@@ -38,6 +39,32 @@ pub const LIST_REVOKED_TOKENS: JobKind =
 /// that a job may carry.
 pub const SESSIONS_PER_JOB: usize = 100;
 
+/// The time that a flow spends listing the sessions it ended, as its
+/// request runs: 5 seconds. It lists them [`SESSIONS_PER_LISTING`] at a
+/// time, reads the clock between two, and lists no more once this much
+/// time has passed since it began: it queues jobs for the rest, and fails,
+/// as when the list fails (ADR 0093).
+///
+/// Without it, a list that is slow but answers each command within the
+/// cache's timeout, half a second, could keep a password reset that ends
+/// many sessions listing past the request's timeout, 30 seconds by
+/// default, which drops the request: no job is queued, nothing is logged,
+/// and the tokens of the sessions not listed yet work until they expire.
+/// The sessions under way as this time runs out still take theirs, 5
+/// seconds at most ([`SESSIONS_PER_LISTING`]), so a flow lists for 10
+/// seconds at most: a third of that default, which leaves the rest for
+/// the flow's own work, such as a reset's hash and its three writes, each
+/// of which may wait up to 5 seconds for a database connection, and for
+/// queueing the jobs.
+pub const LISTING_BUDGET: TimeDelta = TimeDelta::seconds(5);
+
+/// How many sessions a flow lists at a time, within [`LISTING_BUDGET`]:
+/// 10. The list in Redis writes one session a command, each within the
+/// cache's timeout, half a second, so the 10 take 5 seconds at most, and
+/// fit in the budget, as a test of `RedisRevokedTokens` checks: a flow
+/// always lists the first 10, and passes its budget by 5 seconds at most.
+pub const SESSIONS_PER_LISTING: usize = 10;
+
 /// Every kind of job the module runs, for `server` to collect.
 pub const JOBS: &[JobKind] = &[LIST_REVOKED_TOKENS];
 
@@ -58,9 +85,10 @@ pub struct RevocationToList {
     /// its id, which the tokens that it bought carry as their session.
     pub sessions: Vec<Uuid>,
     /// A revocation's time, an hour and a minute, from when the flow's
-    /// write to the list failed: when the entries it failed to write would
-    /// have expired, had they been written then. The job lists nothing past
-    /// it, and nothing at all once it has come.
+    /// write to the list failed, or its [`LISTING_BUDGET`] ran out: when
+    /// the entries it did not write would have expired, had they been
+    /// written then. The job lists nothing past it, and nothing at all once
+    /// it has come.
     pub until: Timestamp,
 }
 

@@ -2,17 +2,21 @@ use std::{error::Error as _, sync::Arc};
 
 use identity_domain::{
     RevokedTokens, SessionId,
-    jobs::{LIST_REVOKED_TOKENS, RevocationFlow, RevocationToList, SESSIONS_PER_JOB},
+    jobs::{
+        LIST_REVOKED_TOKENS, LISTING_BUDGET, RevocationFlow, RevocationToList, SESSIONS_PER_JOB,
+        SESSIONS_PER_LISTING,
+    },
 };
-use kernel::{AppError, Clock, Jobs, NewJob, Timestamp};
+use kernel::{AppError, Clock, Jobs, NewJob, TimeDelta, Timestamp};
 use uuid::Uuid;
 
 use crate::{IdentityPorts, sessions::REVOCATION_TTL};
 
 /// Lists the access tokens of the sessions that a flow ended, and when the
 /// list of revoked tokens cannot, as when its server refuses the list's
-/// script, queues an `identity:ListRevokedTokens` job that lists them once
-/// it can ([`ListRevokedTokens`](crate::ListRevokedTokens), ADR 0093).
+/// script, or cannot within [`LISTING_BUDGET`], as when it answers slowly,
+/// queues an `identity:ListRevokedTokens` job that lists them once it can
+/// ([`ListRevokedTokens`](crate::ListRevokedTokens), ADR 0093).
 #[derive(Clone)]
 pub(crate) struct SessionRevocations {
     revoked: Arc<dyn RevokedTokens>,
@@ -30,11 +34,13 @@ impl SessionRevocations {
     }
 
     /// Refuses the access tokens of `sessions`, which `flow` ended for
-    /// `principal`, for as long as a revocation is kept. When the list
-    /// fails, queues a job that lists them for what is left of that time
-    /// from the failure, logs that their tokens work until then, and
-    /// returns the list's error all the same: the request fails as it did,
-    /// since the tokens still work.
+    /// `principal`, for as long as a revocation is kept, as
+    /// [`list`](Self::list) lists them. When the list fails, or
+    /// [`LISTING_BUDGET`] runs out first, queues jobs that list the
+    /// sessions it has not listed for what is left of that time from then,
+    /// logs that their tokens work until then, and returns the list's
+    /// error, or one that says the time ran out, all the same: the request
+    /// fails as it did, since the tokens still work.
     ///
     /// Only for sessions that the flow's own change ended. A flow that
     /// finds them ended already, as when a client tries again, calls
@@ -47,24 +53,21 @@ impl SessionRevocations {
         principal: Uuid,
         sessions: &[SessionId],
     ) -> Result<(), AppError> {
-        if sessions.is_empty() {
-            return Ok(());
-        }
-        let Err(err) = self.revoked.revoke_sessions(sessions, REVOCATION_TTL).await else {
+        let Err((unlisted, err)) = self.list(sessions).await else {
             return Ok(());
         };
-        // A revocation's time from now, as the write failed: the entries
-        // would have been written by then. Not from when the flow began,
-        // which may be minutes before, as a password reset hashes the new
-        // password first: a token that a refresh issued meanwhile, before
-        // the flow ended its session, expires a minute before `until` at
-        // the latest.
+        // A revocation's time from now, as the write failed, or the time
+        // ran out: the entries would have been written by then. Not from
+        // when the flow began, which may be minutes before, as a password
+        // reset hashes the new password first: a token that a refresh
+        // issued meanwhile, before the flow ended its session, expires a
+        // minute before `until` at the latest.
         let until = self
             .clock
             .now()
             .checked_add_signed(REVOCATION_TTL)
             .unwrap_or(Timestamp::MAX);
-        for sessions in sessions.chunks(SESSIONS_PER_JOB) {
+        for sessions in unlisted.chunks(SESSIONS_PER_JOB) {
             self.list_later(flow, principal, sessions, until).await;
         }
         Err(err)
@@ -74,12 +77,42 @@ impl SessionRevocations {
     /// ended: that call listed them, or queued a job that lists them, unless
     /// no job could be queued either, or it stopped between its change and
     /// the list. Tries the list at once, for as long as a revocation is
-    /// kept, and returns its error when it fails, but queues nothing.
+    /// kept, as [`list`](Self::list) lists, and returns its error when it
+    /// fails, or one when [`LISTING_BUDGET`] runs out first, but queues
+    /// nothing.
     pub(crate) async fn list_again(&self, sessions: &[SessionId]) -> Result<(), AppError> {
-        if sessions.is_empty() {
-            return Ok(());
+        self.list(sessions).await.map_err(|(_, err)| err)
+    }
+
+    /// Lists `sessions` for as long as a revocation is kept,
+    /// [`SESSIONS_PER_LISTING`] at a time, and reads the clock between
+    /// two: once [`LISTING_BUDGET`] has passed since it began, it lists no
+    /// more, so that a list that answers each command in time, but slowly,
+    /// cannot keep the request listing until its timeout drops it. When
+    /// the list fails, or the time runs out with sessions left, returns
+    /// those it has not listed, the ones that failed included, with the
+    /// list's error, or one that says the time ran out.
+    async fn list<'a>(&self, sessions: &'a [SessionId]) -> Result<(), (&'a [SessionId], AppError)> {
+        let began = self.clock.now();
+        let mut rest = sessions;
+        while !rest.is_empty() {
+            let (these, after) = rest.split_at(rest.len().min(SESSIONS_PER_LISTING));
+            if let Err(err) = self.revoked.revoke_sessions(these, REVOCATION_TTL).await {
+                return Err((rest, err));
+            }
+            rest = after;
+            if rest.is_empty() {
+                break;
+            }
+            let spent = self.clock.now() - began;
+            if spent >= LISTING_BUDGET {
+                return Err((
+                    rest,
+                    out_of_time(sessions.len() - rest.len(), sessions.len(), spent),
+                ));
+            }
         }
-        self.revoked.revoke_sessions(sessions, REVOCATION_TTL).await
+        Ok(())
     }
 
     /// Queues a job that lists `sessions` until `until`, and logs that
@@ -124,12 +157,27 @@ impl SessionRevocations {
     }
 }
 
+/// What a listing that [`LISTING_BUDGET`] stopped returns, once it has
+/// listed `listed` of `total` sessions in `spent`: a 500, as when the list
+/// fails.
+fn out_of_time(listed: usize, total: usize, spent: TimeDelta) -> AppError {
+    AppError::internal(format!(
+        "the list of revoked tokens listed {listed} of {total} sessions in {spent}, past the \
+         {LISTING_BUDGET} that a request lists for"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
     use kernel::{ErrorKind, testing::FakeJobs};
 
     use super::*;
-    use crate::testing::{Harness, RefusingWrites, TracedWarnings, UNLISTED};
+    use crate::testing::{
+        Harness, MovingClock, NotedRevocations, RefusingWrites, TracedWarnings, UNLISTED,
+    };
 
     fn revocations(harness: &Harness, jobs: Arc<FakeJobs>) -> SessionRevocations {
         SessionRevocations::new(&IdentityPorts {
@@ -137,6 +185,235 @@ mod tests {
             jobs,
             ..harness.ports()
         })
+    }
+
+    /// A server that is slow but answers each command within the cache's
+    /// timeout, half a second: 450 milliseconds a session.
+    const SLOW: TimeDelta = TimeDelta::milliseconds(450);
+
+    /// A list on a server that answers each session that it lists
+    /// `per_session` later on `clock`, which it moves on, as the command
+    /// that each session takes in Redis would, and that refuses once it
+    /// has answered `answers` calls. It passes the calls it answers on to
+    /// `inner`.
+    struct SlowList {
+        inner: Arc<dyn RevokedTokens>,
+        clock: Arc<MovingClock>,
+        per_session: TimeDelta,
+        answers: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl RevokedTokens for SlowList {
+        async fn revoke_sessions(
+            &self,
+            sessions: &[SessionId],
+            ttl: TimeDelta,
+        ) -> Result<(), AppError> {
+            for _ in sessions {
+                self.clock.advance(self.per_session);
+            }
+            let answered = self
+                .answers
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                });
+            if answered.is_err() {
+                return RefusingWrites(self.inner.clone())
+                    .revoke_sessions(sessions, ttl)
+                    .await;
+            }
+            self.inner.revoke_sessions(sessions, ttl).await
+        }
+
+        async fn revoke_principal(&self, _: Uuid, _: TimeDelta) -> Result<(), AppError> {
+            unreachable!("a flow lists sessions")
+        }
+
+        async fn is_revoked(
+            &self,
+            principal: Uuid,
+            session: Option<SessionId>,
+            issued_at: Timestamp,
+        ) -> Result<bool, AppError> {
+            self.inner.is_revoked(principal, session, issued_at).await
+        }
+    }
+
+    /// Revocations on a [`SlowList`] that answers each session `per_session`
+    /// later, and `answers` calls, on a clock of their own that starts at
+    /// the harness's time; `listed` notes each call that it answers.
+    struct Slow {
+        revocations: SessionRevocations,
+        listed: Arc<NotedRevocations>,
+    }
+
+    impl Slow {
+        fn new(harness: &Harness, jobs: Arc<FakeJobs>, per_session: TimeDelta) -> Self {
+            Self::answering(harness, jobs, per_session, usize::MAX)
+        }
+
+        fn answering(
+            harness: &Harness,
+            jobs: Arc<FakeJobs>,
+            per_session: TimeDelta,
+            answers: usize,
+        ) -> Self {
+            let clock = Arc::new(MovingClock::at(harness.now()));
+            let listed = Arc::new(NotedRevocations::new(harness.ports().revoked_tokens));
+            let revocations = SessionRevocations::new(&IdentityPorts {
+                revoked_tokens: Arc::new(SlowList {
+                    inner: listed.clone(),
+                    clock: clock.clone(),
+                    per_session,
+                    answers: AtomicUsize::new(answers),
+                }),
+                jobs,
+                clock,
+                ..harness.ports()
+            });
+            Self {
+                revocations,
+                listed,
+            }
+        }
+
+        /// The sessions of each call that the list answered, in order.
+        fn listed(&self) -> Vec<Vec<SessionId>> {
+            self.listed
+                .sessions()
+                .into_iter()
+                .map(|(sessions, _)| sessions)
+                .collect()
+        }
+    }
+
+    fn sessions(count: usize) -> Vec<SessionId> {
+        (0..count).map(|_| SessionId::new()).collect()
+    }
+
+    fn uuids(sessions: &[SessionId]) -> Vec<Uuid> {
+        sessions.iter().map(|session| session.as_uuid()).collect()
+    }
+
+    fn queued(harness: &Harness, jobs: &FakeJobs) -> Vec<RevocationToList> {
+        jobs.enqueued()
+            .iter()
+            .map(|job| {
+                kernel::Job::new(Uuid::nil(), job.kind(), job.payload(), 1, harness.now())
+                    .payload::<RevocationToList>()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_outlasts_its_budget_lists_what_fits_queues_the_rest_and_fails() {
+        // 10 sessions at a time, which take 4.5 seconds at this pace: the
+        // second 10 start within the budget, at 4.5 seconds, and end past
+        // it, at 9.
+        assert_eq!(
+            (SESSIONS_PER_LISTING, LISTING_BUDGET),
+            (10, TimeDelta::seconds(5))
+        );
+        let harness = Harness::new();
+        let jobs = Arc::new(FakeJobs::new());
+        let slow = Slow::new(&harness, jobs.clone(), SLOW);
+        // A password reset of a user with 80 sessions, which take 36
+        // seconds at this pace: longer than a request may run, 30 seconds
+        // by default.
+        let ended = sessions(80);
+        let principal = Uuid::now_v7();
+        let traced = TracedWarnings::start();
+
+        let err = slow
+            .revocations
+            .revoke(RevocationFlow::PasswordReset, principal, &ended)
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal, "a 500, as a failed list");
+        assert_eq!(
+            slow.listed(),
+            [ended[..10].to_vec(), ended[10..20].to_vec()]
+        );
+        let queued = queued(&harness, &jobs);
+        let [job] = &queued[..] else {
+            panic!("one job: {queued:?}");
+        };
+        assert_eq!(job.flow, "password_reset");
+        assert_eq!(job.principal, principal);
+        assert_eq!(job.sessions, uuids(&ended[20..]), "the rest, and only them");
+        assert_eq!(
+            job.until,
+            harness.now() + TimeDelta::seconds(9) + REVOCATION_TTL,
+            "a revocation's time from when it stopped listing"
+        );
+        let logged = traced.saying(UNLISTED);
+        let [event] = &logged[..] else {
+            panic!("one event: {:?}", traced.events());
+        };
+        assert_eq!(event.fields["sessions"], "60");
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_fits_in_its_budget_lists_every_session_and_queues_nothing() {
+        // 80 sessions that take 4 seconds; and 20 whose last 10 start
+        // within the budget, at 4.5 seconds, though they end past it.
+        for (per_session, count) in [(TimeDelta::milliseconds(50), 80), (SLOW, 20)] {
+            let harness = Harness::new();
+            let jobs = Arc::new(FakeJobs::new());
+            let slow = Slow::new(&harness, jobs.clone(), per_session);
+            let ended = sessions(count);
+
+            slow.revocations
+                .revoke(RevocationFlow::PasswordReset, Uuid::now_v7(), &ended)
+                .await
+                .unwrap();
+
+            assert_eq!(slow.listed().concat(), ended, "{count} sessions");
+            assert_eq!(jobs.enqueued(), [], "{count} sessions");
+        }
+    }
+
+    #[tokio::test]
+    async fn listing_again_stops_at_the_budget_and_queues_nothing() {
+        let harness = Harness::new();
+        let jobs = Arc::new(FakeJobs::new());
+        let slow = Slow::new(&harness, jobs.clone(), SLOW);
+        let ended = sessions(80);
+        let traced = TracedWarnings::start();
+
+        let err = slow.revocations.list_again(&ended).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(slow.listed().concat(), ended[..20]);
+        assert_eq!(jobs.enqueued(), []);
+        assert_eq!(traced.events(), [], "the request's error says it");
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_fails_part_way_queues_what_it_has_not_listed() {
+        let harness = Harness::new();
+        let jobs = Arc::new(FakeJobs::new());
+        // Answers the first call, then refuses, as a server whose ACL
+        // changes under it.
+        let slow = Slow::answering(&harness, jobs.clone(), TimeDelta::zero(), 1);
+        let ended = sessions(25);
+
+        let err = slow
+            .revocations
+            .revoke(RevocationFlow::PasswordReset, Uuid::now_v7(), &ended)
+            .await
+            .unwrap_err();
+
+        assert!(format!("{err:?}").contains("NOPERM"), "the list's error");
+        assert_eq!(slow.listed(), [ended[..10].to_vec()]);
+        let queued = queued(&harness, &jobs);
+        let [job] = &queued[..] else {
+            panic!("one job: {queued:?}");
+        };
+        assert_eq!(job.sessions, uuids(&ended[10..]));
     }
 
     #[tokio::test]
