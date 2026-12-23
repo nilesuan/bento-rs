@@ -24,6 +24,7 @@ use tokio::{
     runtime::Runtime,
     sync::{OwnedSemaphorePermit, Semaphore},
 };
+use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
 /// Bytes under string keys, each kept for a time to live.
 ///
@@ -197,6 +198,9 @@ impl Cache for MemoryCache {
 /// [`PAUSE`](RedisCache::PAUSE) at most, since the adapters that cache
 /// treat it as a miss and log it only at DEBUG.
 ///
+/// What is sent runs to its end, even when whoever asked for it no longer
+/// waits: what the server does with it counts for every command after it.
+///
 /// When another server takes over, the one that a command goes to may live
 /// on as a replica, with its clients still connected. The command that
 /// finds that out is sent again, on a new connection
@@ -227,6 +231,12 @@ impl RedisCache {
     /// [`TIMEOUT`](Self::TIMEOUT) starts once they have it, so that it
     /// measures the server, and not the line in front of it. This many at
     /// once, to a server a millisecond away, can still be 256,000 a second.
+    ///
+    /// What the [`Cache`] port sends waits there for a `TIMEOUT` at most,
+    /// since its adapters take giving up for a miss. A
+    /// [`command`](Self::command) waits for up to a [`PAUSE`](Self::PAUSE):
+    /// to its adapter, giving up is an error. One that gets no place is not
+    /// sent, and fails alone.
     const MOST_AT_ONCE: usize = 256;
 
     /// `name` says which server it is in logs, such as `CACHE_URL`.
@@ -247,24 +257,31 @@ impl RedisCache {
     /// Runs any command on the writer, as the cache's own commands run:
     /// within [`TIMEOUT`](Self::TIMEOUT), again on a new connection when its
     /// own was lost, and failing at once during a [`PAUSE`](Self::PAUSE). So
-    /// `command` must do no harm when it runs twice. For what an adapter
-    /// keeps in the cache server that is not a cache, such as the identity
-    /// module's revoked tokens: such an adapter treats an error as an error,
-    /// never as a miss, and builds this cache on the writer alone, so that
-    /// it never reads a replica that has not caught up.
-    pub async fn command<T: FromRedisValue>(&self, command: Cmd) -> Result<T, AppError> {
-        self.run(&self.writer, command).await
+    /// `command` must do no harm when it runs twice. Behind other commands,
+    /// it waits for up to a pause, where those wait for a timeout.
+    ///
+    /// For what an adapter keeps in the cache server that is not a cache,
+    /// such as the identity module's revoked tokens: such an adapter treats
+    /// an error as an error, never as a miss, and builds this cache on the
+    /// writer alone, so that it never reads a replica that has not caught
+    /// up.
+    pub async fn command<T>(&self, command: Cmd) -> Result<T, AppError>
+    where
+        T: FromRedisValue + Send + 'static,
+    {
+        self.run(&self.writer, command, Self::PAUSE).await
     }
 
     /// Runs `command` as [`command`](Self::command) does, but returns
     /// `None` where the server refuses it, which is logged as it is for any
     /// command: for an adapter that has an answer of its own for that, such
     /// as one that has read the server and cannot write to it.
-    pub async fn command_unless_refused<T: FromRedisValue>(
-        &self,
-        command: Cmd,
-    ) -> Result<Option<T>, AppError> {
-        Ok(self.answer(&self.writer, command).await?.ok())
+    pub async fn command_unless_refused<T>(&self, command: Cmd) -> Result<Option<T>, AppError>
+    where
+        T: FromRedisValue + Send + 'static,
+    {
+        let answer = self.answer(&self.writer, command, Self::PAUSE).await?;
+        Ok(answer.ok())
     }
 
     /// Runs `command` as [`command`](Self::command) does, and says which run
@@ -284,12 +301,13 @@ impl RedisCache {
     /// answer is not returned, since what it holds is another server's, and
     /// may be older: it counts as no answer, as its refusal of a write does.
     /// A server that names no run is an error.
-    pub async fn command_with_run_id<T: FromRedisValue>(
-        &self,
-        command: Cmd,
-    ) -> Result<(T, String), AppError> {
-        let (_, value, server): (Value, T, String) =
-            self.run(&self.writer, Request::on_run(command)).await?;
+    pub async fn command_with_run_id<T>(&self, command: Cmd) -> Result<(T, String), AppError>
+    where
+        T: FromRedisValue + Send + 'static,
+    {
+        let (_, value, server): (Value, T, String) = self
+            .run(&self.writer, Request::on_run(command), Self::PAUSE)
+            .await?;
         match run_id(&server) {
             Some(run_id) => Ok((value, run_id)),
             None => Err(AppError::internal(format!(
@@ -316,7 +334,10 @@ impl RedisCache {
     /// a command starts, such as whether the server runs a module's script,
     /// which tells a server that refuses the command from one that does not
     /// answer, and pauses nothing.
-    pub async fn check<T: FromRedisValue>(&self, command: Cmd) -> Result<T, Unchecked> {
+    pub async fn check<T>(&self, command: Cmd) -> Result<T, Unchecked>
+    where
+        T: FromRedisValue + Send + 'static,
+    {
         self.ask(command).await
     }
 
@@ -324,10 +345,10 @@ impl RedisCache {
     /// [`command_with_run_id`](Self::command_with_run_id). A server that
     /// does not let its user run `INFO`, or whose `INFO` names no run,
     /// refuses it.
-    pub async fn check_with_run_id<T: FromRedisValue>(
-        &self,
-        command: Cmd,
-    ) -> Result<(T, String), Unchecked> {
+    pub async fn check_with_run_id<T>(&self, command: Cmd) -> Result<(T, String), Unchecked>
+    where
+        T: FromRedisValue + Send + 'static,
+    {
         let (_, value, server): (Value, T, String) = self.ask(Request::on_run(command)).await?;
         match run_id(&server) {
             Some(run_id) => Ok((value, run_id)),
@@ -339,12 +360,13 @@ impl RedisCache {
     }
 
     /// Sends `request` to the writer, for a check.
-    async fn ask<T: FromRedisValue>(&self, request: impl Into<Request>) -> Result<T, Unchecked> {
-        let request = request.into();
-        let reply = self
-            .writer
-            .reply(|writer| async move { writer.send(&request).await })
-            .await;
+    async fn ask<T>(&self, request: impl Into<Request>) -> Result<T, Unchecked>
+    where
+        T: FromRedisValue + Send + 'static,
+    {
+        let (request, writer) = (request.into(), self.writer.clone());
+        let asked = async move { Reply::to(writer.send(&request)).await };
+        let reply = self.writer.reply(asked).await;
         let cache = self.name.clone();
         match reply {
             Reply::Value(value) => Ok(value),
@@ -354,13 +376,18 @@ impl RedisCache {
     }
 
     /// What the server returns for `request`: an error if it refuses it, or
-    /// does not answer.
-    async fn run<T: FromRedisValue>(
+    /// does not answer, or if it gets no place within `patience`.
+    async fn run<T>(
         &self,
         connection: &RedisConnection,
         request: impl Into<Request>,
-    ) -> Result<T, AppError> {
-        self.answer(connection, request).await?.map_err(|refusal| {
+        patience: Duration,
+    ) -> Result<T, AppError>
+    where
+        T: FromRedisValue + Send + 'static,
+    {
+        let answer = self.answer(connection, request, patience).await?;
+        answer.map_err(|refusal| {
             AppError::internal(format!(
                 "the cache at {} refused the command: {refusal}",
                 self.name
@@ -372,13 +399,17 @@ impl RedisCache {
     /// returns what the server answers: a value, or why it refuses the
     /// request. One that gets no answer is an error, and starts a pause; one
     /// that the server refuses fails alone, and ends the outage when it is
-    /// the probe, as a value does. A refusal is logged once a
-    /// [`PAUSE`](Self::PAUSE) at most.
-    async fn answer<T: FromRedisValue>(
+    /// the probe, as a value does. One that gets no place within `patience`
+    /// is an error too, and says nothing about the server.
+    async fn answer<T>(
         &self,
         connection: &RedisConnection,
         request: impl Into<Request>,
-    ) -> Result<Result<T, String>, AppError> {
+        patience: Duration,
+    ) -> Result<Result<T, String>, AppError>
+    where
+        T: FromRedisValue + Send + 'static,
+    {
         let request = request.into();
         let paused = || {
             AppError::internal(format!(
@@ -391,63 +422,98 @@ impl RedisCache {
         if self.breaker.is_paused(self.now()) {
             return Err(paused());
         }
-        let place = connection.place().await;
+        let Some(place) = connection.place(patience).await else {
+            return Err(self.no_place(patience));
+        };
         let probe = match self.breaker.admit(self.now()) {
             Admission::Run => None,
             Admission::Probe(outage) => Some(outage),
             Admission::Skip => return Err(paused()),
         };
-        let probes = probe.is_some();
-        let exchange = |connection: RedisConnection| async move {
-            let _until_answered = place;
-            match connection.send(&request).await {
+        let (cache, on) = (self.clone(), connection.clone());
+        let exchange = async move {
+            let reply = cache.exchange(&on, &request, probe).await;
+            // Not before: whoever gets it must find the pause that this
+            // may have started.
+            drop(place);
+            reply
+        };
+        match connection.reply(exchange).await {
+            Reply::Value(value) => Ok(Ok(value)),
+            Reply::Refused(error) => Ok(Err(error)),
+            Reply::NoAnswer(error) => Err(AppError::internal(format!(
+                "the cache at {} failed: {error}",
+                self.name
+            ))),
+        }
+    }
+
+    /// Sends `request` on `connection`, as the probe of an outage when it
+    /// holds one, and records what became of it, and logs that where it
+    /// changes something. A refusal is logged once a [`PAUSE`](Self::PAUSE)
+    /// at most. Only in what [`RedisConnection::run`] runs, to its end: what
+    /// the server did would otherwise be lost with whoever asked.
+    async fn exchange<T: FromRedisValue>(
+        &self,
+        connection: &RedisConnection,
+        request: &Request,
+        probe: Option<u64>,
+    ) -> Reply<T> {
+        let answer = async {
+            match connection.send(request).await {
                 // The client finds that its connection was lost, as when the
                 // server restarted or closed one that nothing used, only when
                 // a command fails on it, and then connects again. That says
                 // nothing about the server now, so the command is sent again,
                 // on the new connection.
-                Err(err) if err.is_connection_dropped() => connection.send(&request).await,
+                Err(err) if err.is_connection_dropped() => connection.send(request).await,
                 // It also reports a reconnection that failed while the server
                 // was down to the next command. So a probe gets a second try,
                 // unless the server refused it: that is an answer, and a
                 // script that failed part way would run its first part again.
-                Err(err) if probes && !refused(&err) => connection.send(&request).await,
+                Err(err) if probe.is_some() && !refused(&err) => connection.send(request).await,
                 result => result,
             }
         };
-        let reply = connection.reply::<T, _>(exchange).await;
+        let reply = Reply::to(answer).await;
         let turn = self.breaker.record(probe, reply.answered(), self.now());
         if turn == Some(Turn::Ended) {
             tracing::info!(cache = %self.name, "the cache answers again");
         }
-        match reply {
-            Reply::Value(value) => Ok(Ok(value)),
-            Reply::Refused(error) => {
-                if self.breaker.refusal(self.now()) {
-                    tracing::warn!(
-                        cache = %self.name,
-                        %error,
-                        "the cache refused a command; it is not skipped, and refusals in the next {:?} are not logged",
-                        Self::PAUSE
-                    );
-                }
-                Ok(Err(error))
-            }
-            Reply::NoAnswer(error) => {
-                if turn == Some(Turn::Started) {
-                    tracing::warn!(
-                        cache = %self.name,
-                        %error,
-                        "the cache failed; it is skipped for {:?} at a time until it answers",
-                        Self::PAUSE
-                    );
-                }
-                Err(AppError::internal(format!(
-                    "the cache at {} failed: {error}",
-                    self.name
-                )))
-            }
+        match &reply {
+            Reply::Refused(error) if self.breaker.refusal(self.now()) => tracing::warn!(
+                cache = %self.name,
+                %error,
+                "the cache refused a command; it is not skipped, and refusals in the next {:?} are not logged",
+                Self::PAUSE
+            ),
+            Reply::NoAnswer(error) if turn == Some(Turn::Started) => tracing::warn!(
+                cache = %self.name,
+                %error,
+                "the cache failed; it is skipped for {:?} at a time until it answers",
+                Self::PAUSE
+            ),
+            _ => {}
         }
+        reply
+    }
+
+    /// The error of a command that got no place within `patience`, which is
+    /// logged once a [`PAUSE`](Self::PAUSE) at most: the server is slow, or
+    /// is asked for more than it keeps up with.
+    fn no_place(&self, patience: Duration) -> AppError {
+        if self.breaker.crowded(self.now()) {
+            tracing::warn!(
+                cache = %self.name,
+                "a command waited {patience:?} behind others for the cache, and was not sent; it is not skipped, and others that do in the next {:?} are not logged",
+                Self::PAUSE
+            );
+        }
+        AppError::internal(format!(
+            "the cache at {} had {} commands under way for {patience:?}, and no place for another",
+            self.name,
+            Self::MOST_AT_ONCE
+        ))
     }
 }
 
@@ -560,6 +626,15 @@ impl<T> Reply<T> {
     }
 }
 
+impl<T: FromRedisValue> Reply<T> {
+    /// What becomes of the command that `exchange` sends, which has
+    /// [`RedisCache::TIMEOUT`] from now.
+    async fn to(exchange: impl Future<Output = Result<Value, RedisError>>) -> Self {
+        let outcome = tokio::time::timeout(RedisCache::TIMEOUT, exchange).await;
+        Self::of(outcome.ok().map(|answer| Ok(T::from_redis_value(answer?)?)))
+    }
+}
+
 /// Why [`RedisCache::check`] got no value. Each names the server by the
 /// variable that set its URL, never by the URL, which may hold a password.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -646,8 +721,9 @@ fn may_be_from_a_replica(err: &RedisError) -> bool {
 /// before an outage started and answers after it says nothing about the
 /// server now.
 ///
-/// It also decides which refused commands are logged: one a pause at most
-/// ([`refusal`](Self::refusal)), which changes nothing else.
+/// It also decides which of the commands that fail alone are logged: one
+/// that was refused ([`refusal`](Self::refusal)) and one that got no place
+/// ([`crowded`](Self::crowded)) a pause at most, which changes nothing else.
 ///
 /// Times are milliseconds from any fixed start.
 #[derive(Debug)]
@@ -659,6 +735,8 @@ struct Breaker {
     /// Until when a refused command is not logged: a pause after the last
     /// one that was; 0 before any was.
     refusals_quiet_until: AtomicU64,
+    /// The same for a command that got no place.
+    crowds_quiet_until: AtomicU64,
     pause: u64,
 }
 
@@ -688,6 +766,7 @@ impl Breaker {
             paused_until: AtomicU64::new(0),
             outages: AtomicU64::new(0),
             refusals_quiet_until: AtomicU64::new(0),
+            crowds_quiet_until: AtomicU64::new(0),
             pause: u64::try_from(pause.as_millis()).unwrap_or(u64::MAX).max(1),
         }
     }
@@ -761,16 +840,22 @@ impl Breaker {
     /// refused at once, one is logged. It changes nothing else: what a
     /// refusal does to a pause, [`record`](Self::record) decides.
     fn refusal(&self, now: u64) -> bool {
-        let quiet_until = self.refusals_quiet_until.load(Ordering::Relaxed);
-        now >= quiet_until
-            && self
-                .refusals_quiet_until
-                .compare_exchange(
-                    quiet_until,
-                    now.saturating_add(self.pause),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                )
+        self.first_in_a_pause(&self.refusals_quiet_until, now)
+    }
+
+    /// The same for a command that got no place at `now`.
+    fn crowded(&self, now: u64) -> bool {
+        self.first_in_a_pause(&self.crowds_quiet_until, now)
+    }
+
+    /// Whether `now` is a pause or more after the last time that this was
+    /// true for `quiet_until`, which it moves on when it is.
+    fn first_in_a_pause(&self, quiet_until: &AtomicU64, now: u64) -> bool {
+        let until = quiet_until.load(Ordering::Relaxed);
+        let next = now.saturating_add(self.pause);
+        now >= until
+            && quiet_until
+                .compare_exchange(until, next, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
     }
 }
@@ -874,39 +959,39 @@ impl RedisConnection {
     }
 
     /// Waits for one of the connection's places, which is free again once
-    /// what this returns is dropped.
-    async fn place(&self) -> OwnedSemaphorePermit {
-        let places = Arc::clone(&self.0.places);
-        places.acquire_owned().await.expect("nothing closes it")
+    /// what this returns is dropped: `None` when none was within `patience`.
+    async fn place(&self, patience: Duration) -> Option<OwnedSemaphorePermit> {
+        let place = Arc::clone(&self.0.places).acquire_owned();
+        let place = tokio::time::timeout(patience, place).await.ok()?;
+        Some(place.expect("nothing closes it"))
     }
 
-    /// What the server answers in `exchange`, which sends on this
-    /// connection, within [`RedisCache::TIMEOUT`].
-    async fn reply<T, E>(&self, exchange: impl FnOnce(Self) -> E) -> Reply<T>
-    where
-        T: FromRedisValue,
-        E: Future<Output = Result<Value, RedisError>> + Send + 'static,
-    {
-        let exchange = exchange(self.clone());
-        let in_time = async { tokio::time::timeout(RedisCache::TIMEOUT, exchange).await };
-        let outcome = self.run(in_time).await.and_then(Result::ok);
-        Reply::of(outcome.map(|answer| Ok(T::from_redis_value(answer?)?)))
+    /// What becomes of the command that `exchange` sends on this connection,
+    /// where [`run`](Self::run) runs it.
+    async fn reply<T: Send + 'static>(
+        &self,
+        exchange: impl Future<Output = Reply<T>> + Send + 'static,
+    ) -> Reply<T> {
+        let reply = self.run(exchange).await;
+        reply.unwrap_or_else(|err| Reply::NoAnswer(err.to_string()))
     }
 
     /// Runs `exchange`, which sends on this connection, where the connection
     /// lives, since the client makes it where a command is first sent: on
-    /// [`APART`], to its end even when whoever waits for it leaves, or on
-    /// the runtime that this runs on. `None` only when it panics on
-    /// [`APART`], which the panic hook reports.
+    /// [`APART`], or on the runtime that this runs on. It runs to its end,
+    /// even when whoever waits for it leaves, and logs where they do. An
+    /// error only when it panics, which the panic hook reports.
     async fn run<T: Send + 'static>(
         &self,
         exchange: impl Future<Output = T> + Send + 'static,
-    ) -> Option<T> {
-        if self.0.apart {
-            APART.spawn(exchange).await.ok()
+    ) -> Result<T, RedisError> {
+        let exchange = exchange.in_current_span().with_current_subscriber();
+        let under_way = if self.0.apart {
+            APART.spawn(exchange)
         } else {
-            Some(exchange.await)
-        }
+            tokio::spawn(exchange)
+        };
+        under_way.await.map_err(|err| io::Error::other(err).into())
     }
 
     /// Sends `request`, and, if the answer is, or may be, a replica's, sends
@@ -971,10 +1056,7 @@ fn client(url: &str) -> Result<redis::Client, RedisError> {
 pub async fn ping_redis(connection: &RedisConnection) -> Result<(), RedisError> {
     let pinged = connection.clone();
     let ping = async move { pinged.send(&redis::cmd("PING").into()).await };
-    match connection.run(ping).await {
-        Some(answer) => answer.map(drop),
-        None => Err(io::Error::other("the client panicked").into()),
-    }
+    connection.run(ping).await?.map(drop)
 }
 
 #[async_trait]
@@ -982,7 +1064,7 @@ impl Cache for RedisCache {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError> {
         let mut command = redis::cmd("GET");
         command.arg(key);
-        self.run(&self.reader, command).await
+        self.run(&self.reader, command, Self::TIMEOUT).await
     }
 
     async fn set(&self, key: &str, value: &[u8], ttl: Duration) -> Result<(), AppError> {
@@ -990,13 +1072,13 @@ impl Cache for RedisCache {
         let millis = u64::try_from(clamp(ttl).as_millis()).unwrap_or(u64::MAX);
         let mut command = redis::cmd("SET");
         command.arg(key).arg(value).arg("PX").arg(millis);
-        self.run(&self.writer, command).await
+        self.run(&self.writer, command, Self::TIMEOUT).await
     }
 
     async fn delete(&self, key: &str) -> Result<(), AppError> {
         let mut command = redis::cmd("DEL");
         command.arg(key);
-        self.run::<()>(&self.writer, command).await
+        self.run::<()>(&self.writer, command, Self::TIMEOUT).await
     }
 }
 
@@ -1044,8 +1126,7 @@ mod tests {
         sync::{LazyLock, atomic::AtomicUsize},
     };
 
-    use tracing::instrument::WithSubscriber as _;
-    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::{layer::SubscriberExt as _, registry::LookupSpan};
 
     use super::*;
 
@@ -1570,15 +1651,21 @@ mod tests {
         }
     }
 
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+    impl<S> tracing_subscriber::Layer<S> for Warnings
+    where
+        S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    {
         fn on_event(
             &self,
             event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
+            context: tracing_subscriber::layer::Context<'_, S>,
         ) {
             if *event.metadata().level() == tracing::Level::WARN {
                 let mut fields = Recorded::default();
                 event.record(&mut fields);
+                if let Some(span) = context.event_span(event) {
+                    fields.0.push(("in", span.name().to_owned()));
+                }
                 self.0
                     .lock()
                     .expect("no test panicked holding it")
@@ -1638,8 +1725,11 @@ mod tests {
 
         async {
             warnings.hear_refusals().await;
-            assert!(cache.get(KEY).await.is_err());
+            let request = tracing::info_span!("request");
+            assert!(cache.get(KEY).instrument(request).await.is_err());
             assert_eq!(warnings.logged().len(), 1, "the first refusal is logged");
+            let place = field(&warnings.logged()[0], "in").map(str::to_owned);
+            assert_eq!(place.as_deref(), Some("request"), "in its caller's span");
             assert!(cache.set(KEY, b"1", MINUTE).await.is_err());
             assert_eq!(warnings.logged().len(), 1, "none within a pause of it");
             assert!(later.get(KEY).await.is_err());
@@ -1765,8 +1855,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_fails_at_once_during_a_pause_though_no_place_is_free() {
         let cache = FakeServer::answering(as_a_primary).cache();
-        let every_place = u32::try_from(RedisCache::MOST_AT_ONCE).unwrap();
-        let _taken = cache.writer.0.places.try_acquire_many(every_place).unwrap();
+        let _taken = take_every_place(&cache);
         assert!(cache.breaker.failed(cache.now()), "a pause starts");
 
         let answer = tokio::time::timeout(RedisCache::TIMEOUT, cache.get(KEY)).await;
@@ -1775,13 +1864,107 @@ mod tests {
         assert!(format!("{error:?}").contains("is paused"), "{error:?}");
     }
 
-    /// What `count` reads of [`KEY`], all sent at once, are answered.
-    async fn at_once(count: usize, cache: &RedisCache) -> Vec<Result<Option<Vec<u8>>, AppError>> {
-        let reads = (0..count).map(|_| {
+    /// A command that gets no place waits for one for a while only: a cached
+    /// value, whose adapter takes giving up for a miss, for less long than a
+    /// command, to whose adapter it is an error. Then it fails alone, which
+    /// is logged once a pause.
+    #[tokio::test(start_paused = true)]
+    async fn a_command_gives_up_when_it_gets_no_place() {
+        let cache = FakeServer::answering(as_a_primary).cache();
+        let _taken = take_every_place(&cache);
+        let warnings = Warnings::default();
+        let started = tokio::time::Instant::now();
+        let seconds_after = |since| started.elapsed().saturating_sub(since).as_secs_f32();
+
+        let (value, value_in, command, command_in) = async {
+            let value = cache.get(KEY).await;
+            let value_in = seconds_after(Duration::ZERO);
+            let began = started.elapsed();
+            let command = cache.command::<()>(::redis::cmd("PING")).await;
+            (value, value_in, command, seconds_after(began))
+        }
+        .with_subscriber(warnings.subscriber())
+        .await;
+
+        assert!((value_in - 0.5).abs() < 0.01, "a TIMEOUT: {value_in}");
+        assert!((command_in - 5.0).abs() < 0.01, "a PAUSE: {command_in}");
+        for error in [value.unwrap_err(), command.unwrap_err()] {
+            assert!(format!("{error:?}").contains("no place"), "{error:?}");
+        }
+        assert_eq!(cache.breaker.admit(cache.now()), Admission::Run, "no pause");
+        let logged = warnings.logged();
+        let [crowd] = logged.as_slice() else {
+            panic!("expected one WARN, got {logged:?}");
+        };
+        assert_eq!(field(crowd, "cache"), Some("TEST_CACHE_URL"), "{crowd:?}");
+        assert!(
+            field(crowd, "message").is_some_and(|message| message.contains("behind others")),
+            "{crowd:?}"
+        );
+    }
+
+    /// What is sent runs to its end when whoever asked for it leaves, as a
+    /// caller that hangs up does: here a probe, whose answer ends the outage
+    /// all the same. It keeps its place until then.
+    #[tokio::test]
+    async fn a_command_runs_to_its_end_though_its_caller_leaves() {
+        /// The server answers once the test has come to this too.
+        static LEFT: std::sync::Barrier = std::sync::Barrier::new(2);
+        let once_its_caller_left = |_: &str| {
+            LEFT.wait();
+            bulk("value")
+        };
+        for apart in [false, true] {
+            let server = FakeServer::answering(once_its_caller_left);
+            let cache = if apart {
+                server.cache_apart()
+            } else {
+                server.cache()
+            };
+            let later = a_pause_later(&cache);
+            assert!(cache.breaker.failed(cache.now()), "an outage starts");
+            let free = || cache.writer.0.places.available_permits();
+
+            tokio::select! {
+                biased;
+                () = until(|| server.sent() == 1) => {}
+                answer = later.get(KEY) => panic!("before the server's answer: {answer:?}"),
+            }
+            let free_as_it_left = free();
+            LEFT.wait();
+
+            assert_eq!(free_as_it_left, RedisCache::MOST_AT_ONCE - 1, "{apart}");
+            until(|| !later.breaker.is_paused(later.now())).await;
+            until(|| free() == RedisCache::MOST_AT_ONCE).await;
+        }
+    }
+
+    /// Waits until `is_so`, for less long than a pause lasts.
+    async fn until(is_so: impl Fn() -> bool) {
+        let wait = async {
+            while !is_so() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let waited = tokio::time::timeout(RedisCache::PAUSE / 2, wait).await;
+        waited.expect("it is so in time");
+    }
+
+    /// What `count` commands, all sent at once, are answered.
+    async fn at_once(count: usize, cache: &RedisCache) -> Vec<Result<String, AppError>> {
+        let commands = (0..count).map(|_| {
             let cache = cache.clone();
-            async move { cache.get(KEY).await }
+            async move { cache.command(::redis::cmd("GET")).await }
         });
-        reads.collect::<tokio::task::JoinSet<_>>().join_all().await
+        let commands = commands.collect::<tokio::task::JoinSet<_>>();
+        commands.join_all().await
+    }
+
+    /// Takes every place of the connection that `cache` writes to.
+    fn take_every_place(cache: &RedisCache) -> OwnedSemaphorePermit {
+        let every_place = u32::try_from(RedisCache::MOST_AT_ONCE).unwrap();
+        let places = Arc::clone(&cache.writer.0.places);
+        places.try_acquire_many_owned(every_place).unwrap()
     }
 
     /// A server that accepts connections, as the system does for it, and
