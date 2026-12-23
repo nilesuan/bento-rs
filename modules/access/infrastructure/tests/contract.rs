@@ -14,8 +14,8 @@ use access_domain::{
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use kernel::{
-    Action, Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId,
-    TimeDelta, Timestamp,
+    Action, Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
+    TimeAndId, TimeDelta, Timestamp,
 };
 use platform::testing::with_read_only_reader;
 use serde_json::json;
@@ -31,6 +31,7 @@ kernel::contract_tests! {
         the_policies_of_a_caller,
         groups_with_roles_and_policies,
         pages_through_group_members_both_ways,
+        a_cursor_from_before_4714_bc_is_older_than_every_member,
         policies_attached_to_a_principal,
         a_retired_policy_leaves_every_attachment,
         a_role_is_installed_with_its_policies_or_not_at_all,
@@ -39,6 +40,7 @@ kernel::contract_tests! {
         forgetting_a_principal_takes_away_what_it_was_given,
         a_write_and_its_record_are_saved_together,
         lists_changes_newest_first_narrowed_and_paged,
+        a_cursor_from_before_4714_bc_is_older_than_every_change,
     ];
 
     #[tokio::test]
@@ -809,6 +811,43 @@ async fn pages_through_group_members_both_ways(store: &dyn AccessStore) {
     );
 }
 
+/// A client can make up a cursor, with a time that Postgres refuses: one
+/// from before 4714 BC. No member was added before it.
+async fn a_cursor_from_before_4714_bc_is_older_than_every_member(store: &dyn AccessStore) {
+    save_groups(store, &["ops"]).await;
+    let (ops, now) = (group_name("ops"), SystemClock.now());
+    // In the list's order: the most recently added first.
+    let mut all = Vec::new();
+    for minutes_ago in [0, 1, 2] {
+        let member = Member {
+            principal_id: Uuid::now_v7(),
+            added_at: now - TimeDelta::minutes(minutes_ago),
+        };
+        GroupRepository::add_member(
+            store,
+            &ops,
+            member.principal_id,
+            &change_at(member.added_at),
+        )
+        .await
+        .expect("add");
+        all.push(member);
+    }
+    let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+    let page = |request: Result<PageRequest, AppError>| async {
+        GroupRepository::members(store, &ops, request.expect("a valid page"))
+            .await
+            .expect("members")
+    };
+
+    let after = page(PageRequest::after(cursor.clone(), 2)).await;
+    assert!(after.items().is_empty() && !after.has_next());
+
+    let before = page(PageRequest::before(cursor, 2)).await;
+    assert_eq!(before.items(), &all[1..], "the first added");
+    assert!(before.has_previous(), "newer ones come before them");
+}
+
 async fn policies_attached_to_a_principal(store: &dyn AccessStore) {
     save_policies(store, &["Write", "Read"]).await;
     let (ada, bob, now) = (Uuid::now_v7(), Uuid::now_v7(), SystemClock.now());
@@ -1447,4 +1486,39 @@ async fn lists_changes_newest_first_narrowed_and_paged(store: &dyn AccessStore) 
         [c1],
         "the oldest"
     );
+}
+
+/// A client can make up a cursor, with a time that Postgres refuses: one
+/// from before 4714 BC. No change was made before it. Every module reads its
+/// records of changes in the same way, with
+/// `platform::database::list_changes`.
+async fn a_cursor_from_before_4714_bc_is_older_than_every_change(store: &dyn AccessStore) {
+    let now = SystemClock.now();
+    // In the list's order: the newest first.
+    let mut all = Vec::new();
+    for (name, minutes_ago) in [("support", 0), ("billing", 1), ("ops", 2)] {
+        let role = Role::create(role_name(name), "").expect("a role");
+        let saved = change_at(now - TimeDelta::minutes(minutes_ago));
+        RoleRepository::save(store, &role, &saved)
+            .await
+            .expect("save");
+        all.push(saved);
+    }
+    let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+    let page = |request: Result<PageRequest, AppError>| async {
+        ChangeLog::list(
+            store,
+            &ChangeFilter::default(),
+            request.expect("a valid page"),
+        )
+        .await
+        .expect("the changes")
+    };
+
+    let after = page(PageRequest::after(cursor.clone(), 2)).await;
+    assert!(after.items().is_empty() && !after.has_next());
+
+    let before = page(PageRequest::before(cursor, 2)).await;
+    assert_eq!(before.items(), &all[1..], "the oldest");
+    assert!(before.has_previous(), "newer ones come before them");
 }
