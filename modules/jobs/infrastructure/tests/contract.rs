@@ -529,20 +529,30 @@ mod queue {
     /// queue may, now and then, which ElasticMQ never does: a queue that
     /// keeps its own time is held only to taking every job.
     ///
-    /// Its claims lease their jobs for a minute, not [`LEASE`]: longer than
-    /// the 45 seconds that a claim on SQS or RabbitMQ may go on taking jobs.
-    /// On a busy machine, claims made at once can outlast a shorter lease,
-    /// and a queue that keeps its own time then puts the job back. A later
-    /// claim may take it again ahead of the jobs that none has taken yet, as
-    /// RabbitMQ 4.4 does, and `claim_all`, which counts every job it takes,
-    /// then stops short of them.
+    /// Its claims lease their jobs for longer than they can all take, one
+    /// after another, not for [`LEASE`]. On a busy machine, claims can
+    /// outlast a shorter lease, and a queue that keeps its own time then puts
+    /// the job back. A later claim may take it again ahead of the jobs that
+    /// none has taken yet, as RabbitMQ 4.4 does, and `claim_all`, which
+    /// counts every job it takes, then stops short of them.
     async fn claims_made_at_once_take_every_job(queue: &Queue) {
         let exclusive = matches!(queue.time, Time::Told(_));
-        let lease = TimeDelta::minutes(1);
+        let jobs: i32 = 20;
+        // How long a claim on SQS or RabbitMQ may go on taking jobs: the
+        // adapters' `CLAIM_BUDGET`, in `src/lib.rs`.
+        let claim_time = TimeDelta::seconds(45);
+        // The four claims made at once take a claim's time together; then
+        // `claim_all` makes one claim for each job at most, since each takes
+        // one at least or it stops; and one claim's time is to spare, as a
+        // claim on RabbitMQ asks for its last message before its time runs
+        // out, and can end a little after. With 20 jobs, 16.5 minutes, which
+        // every queue keeps: RabbitMQ's `consumer_timeout` is 30 minutes by
+        // default, and SQS hides a message for up to 12 hours.
+        let lease = claim_time * (jobs + 2);
         let now = queue.now();
         let mut pushed = HashSet::new();
-        for n in 0..20 {
-            let job = job_at(now - TimeDelta::milliseconds(n));
+        for n in 0..jobs {
+            let job = job_at(now - TimeDelta::milliseconds(n.into()));
             queue.push(&job).await;
             pushed.insert(job.id());
         }
