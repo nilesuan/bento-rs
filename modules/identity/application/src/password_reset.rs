@@ -83,7 +83,7 @@ impl fmt::Debug for ResetPasswordInput {
 }
 
 /// Sets a new password with the token from a reset link, then signs the
-/// user out everywhere, access tokens included, and voids their other
+/// user out everywhere, access tokens included, and deletes their other
 /// reset links. The link proves that the user reads their email, so it
 /// confirms the address too.
 ///
@@ -99,10 +99,15 @@ impl fmt::Debug for ResetPasswordInput {
 /// after the link is spent needs a fresh link.
 ///
 /// The password is written only while the link is still kept, in the
-/// transaction that ends the sessions and returns them to be listed. A
-/// reset whose user is erased while it hashes, which deletes their links,
-/// writes nothing and answers `identity.invalid_link`, as one that brings
-/// a spent link does: the erasure leaves no password behind (ADR 0042).
+/// transaction that ends the sessions and returns them to be listed.
+/// Otherwise the reset writes nothing, and answers `identity.invalid_link`,
+/// as one that brings a spent link does: where another reset of the user,
+/// with another of their links, completed while it hashed, since the
+/// first to complete deletes the others' links and sets the password; and
+/// where the user's erasure deleted their links while it hashed, so that
+/// the erasure leaves no password behind (ADR 0042). A reset that only the
+/// account's deletion overlaps, with no pass of the erasure, saves its
+/// password, which the erasure's pass then deletes.
 #[derive(Clone)]
 pub struct ResetPassword {
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
@@ -136,13 +141,14 @@ impl ResetPassword {
             .ok_or(IdentityError::InvalidLink)?;
         let password_hash = self.passwords.hash(&password).await?;
         // The password, the links and the refresh tokens change in one
-        // transaction, and only while the link is still kept: an erasure
-        // that deleted the user's links during the hash leaves nothing to
-        // write. It returns the sessions that issued an access token that
-        // may still work, under any setting, revoked before or not, so no
-        // other transaction comes between the change and their listing. If
-        // listing them fails, a job lists them once the list answers
-        // (ADR 0093), and the next reset lists them again.
+        // transaction, and only while the link is still kept: another reset
+        // of the user that completed during the hash, or an erasure that
+        // deleted their links, leaves nothing to write. It returns the
+        // sessions that issued an access token that may still work, under
+        // any setting, revoked before or not, so no other transaction comes
+        // between the change and their listing. If listing them fails, a
+        // job lists them once the list answers (ADR 0093), and the next
+        // reset lists them again.
         let sessions = self
             .one_time_tokens
             .complete_reset(&hash, user_id, password_hash, now, now - REVOCATION_TTL)
@@ -218,6 +224,31 @@ mod tests {
             let refreshed = self.refresh.execute(&self.refresh_token).await?;
             *self.refreshed.lock().unwrap() = Some(refreshed);
             Ok(PasswordHash::from_phc("$argon2id$new"))
+        }
+
+        async fn verify(&self, _: &str, _: &PasswordHash) -> Result<bool, AppError> {
+            unreachable!("a reset only hashes")
+        }
+
+        async fn verify_decoy(&self, _: &str) -> Result<(), AppError> {
+            unreachable!("a reset only hashes")
+        }
+    }
+
+    /// A hash during which another reset of the same user, with another of
+    /// their links, runs from start to end, as one that a request brings to
+    /// another instance at the same time may.
+    struct ResetAgainWhileHashing {
+        inner: Arc<dyn PasswordHasher>,
+        reset: ResetPassword,
+        input: ResetPasswordInput,
+    }
+
+    #[async_trait]
+    impl PasswordHasher for ResetAgainWhileHashing {
+        async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError> {
+            self.reset.execute(self.input.clone()).await?;
+            self.inner.hash(password).await
         }
 
         async fn verify(&self, _: &str, _: &PasswordHash) -> Result<bool, AppError> {
@@ -695,6 +726,58 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(after.code(), "identity.invalid_link", "used up");
+    }
+
+    #[tokio::test]
+    async fn of_two_resets_in_flight_the_later_to_complete_is_refused_and_sets_nothing() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        let first = reset_link(&harness, "ada@example.com").await;
+        let second = reset_link(&harness, "ada@example.com").await;
+        // Built from the run's random links: no hard-coded password.
+        let (first_password, second_password) = (
+            format!("new password for {first}"),
+            format!("new password for {second}"),
+        );
+        let ports = harness.ports();
+        let reset = ResetPassword::new(&IdentityPorts {
+            passwords: Arc::new(ResetAgainWhileHashing {
+                inner: ports.passwords.clone(),
+                reset: harness.accounts.reset_password.clone(),
+                input: input(&second, &second_password),
+            }),
+            ..ports.clone()
+        });
+
+        // The first link is claimed, then, while its password is hashed, a
+        // reset with the second runs to its end.
+        let refused = reset
+            .execute(input(&first, &first_password))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            refused.code(),
+            "identity.invalid_link",
+            "the other reset completed first"
+        );
+        assert!(
+            harness
+                .sign_in("ada@example.com", &second_password)
+                .await
+                .is_ok(),
+            "the password of the reset that completed first stands"
+        );
+        assert!(
+            harness
+                .sign_in("ada@example.com", &first_password)
+                .await
+                .is_err()
+        );
+        assert!(
+            !harness.works(&ada.access_token).await,
+            "the reset that completed ended her sessions"
+        );
     }
 
     #[tokio::test]

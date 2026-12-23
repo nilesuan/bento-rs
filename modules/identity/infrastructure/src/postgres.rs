@@ -468,11 +468,18 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
              EXCLUDED.email_verified_at)",
         )
             .bind(user_id).bind(password.as_str()).bind(PgTimestamp::from(at)).execute(&mut *tx).await.map_err(AppError::internal)?;
+        // Her other reset links go, claimed by a reset still in flight or
+        // not: that reset then finds no link and writes nothing, so the
+        // first reset to complete is the one that sets the password.
         sqlx::query(
-            "UPDATE identity.one_time_tokens SET used_at=$2 WHERE user_id=$1 AND purpose='reset_password' \
-             AND used_at IS NULL",
+            "DELETE FROM identity.one_time_tokens \
+             WHERE user_id = $1 AND purpose = 'reset_password' AND token_hash <> $2",
         )
-            .bind(user_id).bind(PgTimestamp::from(at)).execute(&mut *tx).await.map_err(AppError::internal)?;
+        .bind(user_id)
+        .bind(hash.as_bytes().as_slice())
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
         let sessions = revoke_every_session(&mut tx, user_id, at, issued_since).await?;
         tx.commit().await.map_err(AppError::internal)?;
         Ok(Some(sessions))

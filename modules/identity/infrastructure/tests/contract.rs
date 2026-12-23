@@ -298,18 +298,28 @@ async fn completing_a_reset_spends_the_users_reset_links(store: &dyn OneTimeToke
     let issue =
         |purpose| OneTimeToken::issue(SecretToken::generate().hash(), user_id, purpose, now);
     let claimed = issue(TokenPurpose::ResetPassword);
-    let other = issue(TokenPurpose::ResetPassword);
-    for token in [&claimed, &other] {
+    let in_flight = issue(TokenPurpose::ResetPassword);
+    let unused = issue(TokenPurpose::ResetPassword);
+    let verify = issue(TokenPurpose::VerifyEmail);
+    let someone_elses = OneTimeToken::issue(
+        SecretToken::generate().hash(),
+        Uuid::now_v7(),
+        TokenPurpose::ResetPassword,
+        now,
+    );
+    for token in [&claimed, &in_flight, &unused, &verify, &someone_elses] {
         store.insert(token).await.expect("insert");
     }
 
-    assert_eq!(
-        store
-            .claim_for_reset(claimed.hash(), now)
-            .await
-            .expect("claim"),
-        Some(user_id)
-    );
+    for link in [&claimed, &in_flight] {
+        assert_eq!(
+            store
+                .claim_for_reset(link.hash(), now)
+                .await
+                .expect("claim"),
+            Some(user_id)
+        );
+    }
     let sessions = store
         .complete_reset(
             claimed.hash(),
@@ -323,16 +333,36 @@ async fn completing_a_reset_spends_the_users_reset_links(store: &dyn OneTimeToke
         .expect("the claimed link is kept");
     assert_eq!(sessions, [], "she has no session");
 
-    // Completing a reset spends the user's reset links — the claimed one and
-    // any other still unused — so none can start another hash.
-    for link in [&claimed, &other] {
+    // Completing a reset spends the user's reset links: the claimed one
+    // stays, spent, and every other is deleted, claimed by a reset still in
+    // flight or not, so that none starts another hash, and none completes
+    // another reset.
+    assert!(
+        !store
+            .find(claimed.hash())
+            .await
+            .expect("find")
+            .expect("stored")
+            .is_usable_for(TokenPurpose::ResetPassword, now)
+    );
+    for link in [&in_flight, &unused] {
         assert!(
-            !store
+            store.find(link.hash()).await.expect("find").is_none(),
+            "her other reset links are deleted"
+        );
+    }
+    for (link, purpose) in [
+        (&verify, TokenPurpose::VerifyEmail),
+        (&someone_elses, TokenPurpose::ResetPassword),
+    ] {
+        assert!(
+            store
                 .find(link.hash())
                 .await
                 .expect("find")
                 .expect("stored")
-                .is_usable_for(TokenPurpose::ResetPassword, now)
+                .is_usable_for(purpose, now),
+            "her link of another purpose, and another user's, stay"
         );
     }
 }
@@ -650,6 +680,88 @@ async fn a_completed_reset_returns_the_sessions_that_revoke_all_would(stores: &R
         .expect("her new password");
     assert_eq!(password.password_hash().as_str(), "$argon2id$new");
     assert!(password.is_email_verified(), "the link proved her address");
+}
+
+async fn of_two_resets_in_flight_the_first_to_complete_writes_alone(stores: &ResetStores) {
+    let now = SystemClock.now();
+    for first_claimed_completes_first in [true, false] {
+        let user_id = Uuid::now_v7();
+        // Two links of hers, each claimed by a reset that is hashing.
+        let first = stores.claimed_link(user_id, now).await;
+        let second = stores.claimed_link(user_id, now).await;
+        let (completes, follows) = if first_claimed_completes_first {
+            (&first, &second)
+        } else {
+            (&second, &first)
+        };
+        stores
+            .links
+            .complete_reset(
+                completes.hash(),
+                user_id,
+                PasswordHash::from_phc("$argon2id$one"),
+                now,
+                now,
+            )
+            .await
+            .expect("complete")
+            .expect("its link is kept");
+        // Since: a session that her new password began, and a link she
+        // asked for.
+        let session = refresh_token(user_id, SessionId::new(), now);
+        stores.sessions.insert(&session).await.expect("insert");
+        let asked_since = OneTimeToken::issue(
+            SecretToken::generate().hash(),
+            user_id,
+            TokenPurpose::ResetPassword,
+            now,
+        );
+        stores.links.insert(&asked_since).await.expect("insert");
+
+        assert_eq!(
+            stores
+                .links
+                .complete_reset(
+                    follows.hash(),
+                    user_id,
+                    PasswordHash::from_phc("$argon2id$two"),
+                    now,
+                    now,
+                )
+                .await
+                .expect("complete"),
+            None,
+            "the other completes nothing (the first claimed completes first: \
+             {first_claimed_completes_first})"
+        );
+        assert_eq!(
+            stores
+                .credentials
+                .find(user_id)
+                .await
+                .expect("find")
+                .expect("her password")
+                .password_hash()
+                .as_str(),
+            "$argon2id$one",
+            "the first to complete sets her password"
+        );
+        assert_eq!(
+            stores.state(&session, now).await,
+            RefreshTokenState::Active,
+            "no session ends"
+        );
+        assert!(
+            stores
+                .links
+                .find(asked_since.hash())
+                .await
+                .expect("find")
+                .expect("stored")
+                .is_usable_for(TokenPurpose::ResetPassword, now),
+            "no link is spent"
+        );
+    }
 }
 
 async fn identities_are_linked_once(store: &dyn ExternalIdentityRepository) {
@@ -1288,6 +1400,7 @@ mod resets {
             a_reset_writes_nothing_once_its_link_is_deleted,
             a_reset_completes_only_with_a_reset_link_of_its_users,
             a_completed_reset_returns_the_sessions_that_revoke_all_would,
+            of_two_resets_in_flight_the_first_to_complete_writes_alone,
         ];
 
         #[tokio::test]
