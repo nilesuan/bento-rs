@@ -3,6 +3,8 @@
 //! that is off does not exist for the caller. `orders:Reorder` is the
 //! example.
 
+use std::time::Duration;
+
 use axum::http::StatusCode;
 use kernel::{AppError, TimeDelta};
 use serde_json::{Value, json};
@@ -464,7 +466,7 @@ async fn set_rollout_command(app: &TestApp, rollout: Value) -> Result<Value, App
     let args = ["orders:Reorder".to_owned(), rollout.to_string()];
     let printed = SetRollout::from_args(args)
         .expect("a call that it knows")
-        .run(&app.modules().features)
+        .run(&app.modules().features, Duration::from_secs(30))
         .await?;
     Ok(serde_json::from_str(&printed).expect("it prints JSON"))
 }

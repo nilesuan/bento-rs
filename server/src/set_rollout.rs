@@ -3,10 +3,14 @@
 //! operator or a script needs no token, and no instance that serves
 //! (ADR 0128).
 
+use std::time::Duration;
+
 use anyhow::{Context, bail};
 use features_api::{FeatureDto, RolloutRequest};
 use features_application::FeaturesUseCases;
 use kernel::{Actor, AppError};
+
+use crate::time_limit::within;
 
 /// A feature, by name, and who it is to be on for.
 #[derive(Debug, Clone)]
@@ -35,14 +39,20 @@ impl SetRollout {
 
     /// Sets it, as the system, and returns what to print: the feature as the
     /// API answers the same change, with the version that a next change may
-    /// name.
-    pub async fn run(&self, features: &FeaturesUseCases) -> Result<String, AppError> {
+    /// name. It takes no longer than `limit`, as a request takes no longer
+    /// than `APP_REQUEST_TIMEOUT_SECS`, and fails with the same code: another
+    /// session may keep the rollout's row locked.
+    pub async fn run(
+        &self,
+        features: &FeaturesUseCases,
+        limit: Duration,
+    ) -> Result<String, AppError> {
         let rollout = self.rollout.clone().try_into()?;
-        let feature = features
+        let system = Actor::system();
+        let set = features
             .update_feature
-            .execute(&Actor::system(), &self.feature, rollout)
-            .await?;
-        let feature = FeatureDto::from(feature);
+            .execute(&system, &self.feature, rollout);
+        let feature = FeatureDto::from(within(limit, set).await?);
         let feature = serde_json::to_string_pretty(&feature).map_err(AppError::internal)?;
         Ok(format!("{feature}\n"))
     }
@@ -73,7 +83,7 @@ mod tests {
     async fn set(modules: &Modules, feature: &str, rollout: Value) -> Result<Value, AppError> {
         let printed = read(&[feature, &rollout.to_string()])
             .expect("a call that it knows")
-            .run(&modules.features)
+            .run(&modules.features, Duration::from_secs(30))
             .await?;
         Ok(serde_json::from_str(&printed).expect("it prints JSON"))
     }

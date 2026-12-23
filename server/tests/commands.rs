@@ -52,8 +52,9 @@
 //! RabbitMQ are down, but for `retry`, which queues a job and says that it
 //! cannot. Its errors start with their code, and a call that is not whole gets
 //! its usage before it reaches anything. `set-rollout` never migrates either,
-//! runs while both are down, prints the rollout that it set, and refuses a
-//! rollout that is not one, with its usage, before it reaches anything.
+//! runs while both are down, prints the rollout that it set, gives up once a
+//! request would while another session keeps the rollout locked, and refuses
+//! a rollout that is not one, with its usage, before it reaches anything.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -947,6 +948,50 @@ mod binary {
             stderr.contains("Error: features.unknown_feature: no feature has that name"),
             "{stderr}"
         );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn set_rollout_gives_up_when_a_request_would_while_the_rollout_is_locked() {
+        let database = Database::create(
+            "rollout_locked",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let migrate = run_binary(&["migrate"], &database.url, dir.path(), &files);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        // A transaction that someone left open.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let mut other = runtime
+            .block_on(PgConnection::connect(&database.url))
+            .expect("a connection");
+        for sql in ["BEGIN", "LOCK TABLE features.rollouts IN EXCLUSIVE MODE"] {
+            runtime
+                .block_on(sqlx::query(sql).execute(&mut other))
+                .expect("the lock");
+        }
+
+        let (set, stderr) = run_to_the_end(command(
+            &["set-rollout", "orders:Reorder", r#"{"everyone": true}"#],
+            &database.url,
+            dir.path(),
+            &files,
+            &[JWT_SECRET, ("APP_REQUEST_TIMEOUT_SECS", "1")],
+        ));
+
+        assert!(!set);
+        assert!(
+            stderr.contains("Error: request.timeout: it took longer than 1 seconds"),
+            "{stderr}"
+        );
+        runtime.block_on(other.close()).expect("the lock is free");
+        let rollouts = "SELECT count(*) FROM features.rollouts";
+        assert_eq!(count(&database, rollouts), 0, "it set one");
     }
 
     #[test]

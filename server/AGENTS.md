@@ -16,6 +16,7 @@ src/openapi.rs         the REST API's OpenAPI document, from every module's rout
 src/routes.rs          what `routes` lists: the document's operations and the GraphQL schema's root fields
 src/dead_jobs.rs       what `dead-jobs` reads from its arguments, does with the jobs module's use cases, and prints
 src/set_rollout.rs     the same for `set-rollout`, with the features module's
+src/time_limit.rs      how long either may take: as long as a request
 src/graphiql.rs        GraphiQL's page, at GET /graphql only with APP_GRAPHIQL=true, and its Content Security Policy
 src/graphiql.html      the page: React, React DOM and GraphiQL by exact version and integrity hash (ADR 0076),
                        and the query, 10 fields deep, that GraphiQL reads the schema with

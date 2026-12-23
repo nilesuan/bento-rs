@@ -346,7 +346,10 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
         }
         Command::SetRollout(call) => {
             let modules = modules(config, &resources, &command).await?;
-            print!("{}", call.run(&modules.features).await.map_err(Failure)?);
+            let answer = call
+                .run(&modules.features, config.http.request_timeout)
+                .await;
+            print!("{}", answer.map_err(Failure)?);
             Ok(())
         }
         Command::Serve => {
