@@ -309,7 +309,7 @@ impl Settings {
             AuthConfig::Builtin(auth) => {
                 let jwt_secret = auth.jwt_secret.clone().context(
                     "missing required environment variable AUTH_JWT_SECRET: every command but \
-                     `migrate` signs or checks access tokens",
+                     `migrate`, `migrations` and `routes` signs or checks access tokens",
                 )?;
                 let counted_by = attempts_key(auth.attempts_key.as_deref(), &jwt_secret)?;
                 Authentication::Builtin {

@@ -26,6 +26,7 @@ mod rate_limits;
 mod refusals;
 mod rest;
 mod retention;
+mod routes;
 mod schema;
 mod service_accounts;
 mod support;
