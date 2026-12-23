@@ -1,0 +1,87 @@
+//! What the warehouse module asks the authorizer (`kernel::Authorizer`),
+//! and the policies it ships, in `policies/`.
+//!
+//! Users work with their own tiny widgets through `WarehouseSelfService`,
+//! which is attached to every signed-in user (`authenticated`). No built-in
+//! policy but the admins' lets anyone read someone else's. The access module
+//! checks every policy against [`MODULE_ACCESS`].
+
+use kernel::{AccessRequest, Action, BuiltInPolicy, ConditionKey, ModuleAccess};
+
+use crate::{TinyWidget, TinyWidgetId};
+
+pub const CREATE_TINY_WIDGET: Action = Action::new("warehouse:CreateTinyWidget");
+/// Reading one, by its id or on the page of a list (ADR 0071).
+pub const GET_TINY_WIDGET: Action = Action::new("warehouse:GetTinyWidget");
+pub const LIST_TINY_WIDGETS: Action = Action::new("warehouse:ListTinyWidgets");
+
+/// Who owns the tiny widget, whose tiny widgets are listed, or who creates
+/// one: `"${principal:Id}"` in a policy's condition is the caller.
+pub const OWNER_ID: ConditionKey = ConditionKey::new("warehouse:OwnerId");
+
+/// Every tiny widget: what creating and listing them act on.
+pub const ALL_TINY_WIDGETS: &str = kernel::urn!("warehouse", "tiny-widget", "*");
+
+/// `urn:<app>::warehouse:tiny-widget/<id>`.
+pub fn tiny_widget(id: TinyWidgetId) -> String {
+    kernel::urn("warehouse", "tiny-widget", id)
+}
+
+/// A request to perform `action` on `tiny_widget`, with its facts: its
+/// owner.
+pub fn on_tiny_widget(action: Action, tiny_widget: &TinyWidget) -> AccessRequest {
+    with_facts(action.on(self::tiny_widget(tiny_widget.id())), tiny_widget)
+}
+
+/// A request to perform `action` on every tiny widget,
+/// [`ALL_TINY_WIDGETS`], with the facts of `tiny_widget`: what a list asks
+/// about each one on its page (ADR 0071). It names none, so that a refusal
+/// names none either.
+pub fn on_listed_tiny_widget(action: Action, tiny_widget: &TinyWidget) -> AccessRequest {
+    with_facts(action.on(ALL_TINY_WIDGETS), tiny_widget)
+}
+
+fn with_facts(request: AccessRequest, tiny_widget: &TinyWidget) -> AccessRequest {
+    request.with(OWNER_ID, tiny_widget.owner_id().as_uuid())
+}
+
+pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
+    module: "warehouse",
+    actions: &[CREATE_TINY_WIDGET, GET_TINY_WIDGET, LIST_TINY_WIDGETS],
+    resource_types: &["tiny-widget"],
+    condition_keys: &[OWNER_ID],
+    policies: &[BuiltInPolicy {
+        name: "WarehouseSelfService",
+        description: "Create, read and list your own tiny widgets.",
+        document: include_str!("../policies/WarehouseSelfService.json"),
+        attach_to: &["authenticated"],
+    }],
+};
+
+#[cfg(test)]
+mod tests {
+    use kernel::Timestamp;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::OwnerId;
+
+    #[test]
+    fn requests_about_a_tiny_widget_carry_its_facts() {
+        let owner = Uuid::now_v7();
+        let tiny_widget =
+            TinyWidget::create(OwnerId::from_uuid(owner), "First", Timestamp::UNIX_EPOCH).unwrap();
+
+        let request = on_tiny_widget(GET_TINY_WIDGET, &tiny_widget);
+
+        assert_eq!(
+            request.resource(),
+            format!("urn:<app>::warehouse:tiny-widget/{}", tiny_widget.id())
+        );
+        assert_eq!(request.values(OWNER_ID), Some(&[owner.to_string()][..]));
+
+        let listed = on_listed_tiny_widget(GET_TINY_WIDGET, &tiny_widget);
+        assert_eq!(listed.resource(), ALL_TINY_WIDGETS, "it names none");
+        assert_eq!(listed.context(), request.context(), "the same facts");
+    }
+}

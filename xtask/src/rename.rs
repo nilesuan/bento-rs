@@ -180,7 +180,7 @@ fn rename_text(text: &str, current: &str, new: &str, urls: Option<(&str, &str)>)
 }
 
 /// The `name` of the `[[bin]]` target in a Cargo manifest.
-fn binary_name(manifest: &str) -> Option<String> {
+pub(crate) fn binary_name(manifest: &str) -> Option<String> {
     let mut in_bin = false;
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {

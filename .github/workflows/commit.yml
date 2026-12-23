@@ -55,6 +55,7 @@ jobs:
     outputs:
       packages: ${{ steps.affected.outputs.packages }}
       all: ${{ steps.affected.outputs.all }}
+      generators: ${{ steps.affected.outputs.generators }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,7 +67,8 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Prints `packages` (`--workspace`, or `-p <package>` for each
-      # affected one, or nothing) and `all`, and explains them in the log.
+      # affected one, or nothing), `all` and `generators`, and explains them
+      # in the log.
       - name: Find what the change can affect
         id: affected
         env:
@@ -174,6 +176,26 @@ jobs:
         run: |
           read -ra packages <<< "$PACKAGES"
           cargo --locked xtask integrations --check "${packages[@]}" --locked
+      # `cargo xtask new-module` and `new-use-case` write code from templates,
+      # which nothing compiles until someone runs them. So when a change may
+      # break what they write, run them here, and ask of it what CI asks of
+      # any change (ADR 0106). It comes last, since it changes this checkout.
+      # A project made from the template is no template itself, and skips it.
+      - name: Try the module generators
+        if: github.event.repository.is_template && needs.changes.outputs.generators == 'true'
+        run: |
+          trap 'echo "::error::What the module generators write fails a check that CI makes of every change. The log above says which, and in which file: change its template in xtask/templates/, or where xtask/src/new_module.rs or new_use_case.rs puts it."' ERR
+          cargo --locked xtask new-module invoices
+          cargo --locked xtask new-use-case invoices GetInvoice
+          cargo test -p 'invoices-*' -p server --locked
+          # What these two do is left to write, and the test of the refusals
+          # fails until it is written. Everything else holds already.
+          cargo --locked xtask new-use-case invoices CancelInvoice
+          cargo --locked xtask new-use-case invoices DeleteInvoice
+          cargo test -p invoices-application --locked
+          cargo fmt --all --check
+          cargo clippy -p 'invoices-*' -p server --all-targets --locked -- -D warnings
+          RUSTDOCFLAGS='-D warnings' cargo doc -p 'invoices-*' --no-deps --document-private-items --locked
 
   # Tests try some inputs; a proof covers them all. Verus proves the
   # contracts that the affected packages state in `verus!` blocks. `cargo

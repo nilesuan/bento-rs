@@ -77,7 +77,7 @@ pub fn check(root: &Path) -> Vec<String> {
 /// that git tracks, and each new one that it does not ignore, that the
 /// working tree holds. Where git cannot list them, every file of the
 /// working tree but those in [`SKIPPED`] and in other checkouts.
-fn files(root: &Path, unreadable: &mut Vec<String>) -> BTreeSet<String> {
+pub(crate) fn files(root: &Path, unreadable: &mut Vec<String>) -> BTreeSet<String> {
     let listed = crate::affected::git(
         root,
         &[

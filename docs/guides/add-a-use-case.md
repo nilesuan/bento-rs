@@ -1,5 +1,34 @@
 # Add a use case
 
+A command writes a use case that acts on one of what a module keeps. The [walkthrough](#the-walkthrough) after it writes one by hand, file by file, and says why each part is there: read it for what the command leaves to you, and for any other use case.
+
+## Generate it
+
+```sh
+cargo xtask new-use-case billing GetInvoice
+```
+
+The name is a verb and what it acts on, here an invoice of a [`billing` module](add-a-module.md). The verb says what is written:
+
+| Name | Over REST | In GraphQL | What it does |
+| --- | --- | --- | --- |
+| `GetInvoice` | `GET /api/v1/invoices/{id}` | `invoice(id)` | Reads it. This one is whole |
+| `DeleteInvoice` | `DELETE /api/v1/invoices/{id}` | `deleteInvoice(id)` | The deletion is for you to write |
+| `CancelInvoice`, or any other verb | `POST /api/v1/invoices/{id}/cancel` | `cancelInvoice(id)` | The change is for you to write |
+
+Each finds the invoice by its id, and asks for an action of its own, such as `billing:CancelInvoice`, with the invoice's facts. A caller whom no policy allows it gets the invoice's 404, or a 403 if they may read it. It comes with its unit tests and its row in the table of refusals, and is registered wherever a use case is. Then the command formats, updates the API's snapshots and checks the architecture.
+
+**What is left to you**, for a use case that changes something:
+
+1. **What it does**, at the `TODO` in `application/src/cancel_invoice.rs`. Until then it answers with an internal error, and so its row in `server/tests/api/refusals.rs` fails. The rule goes in the entity, as in [step 1](#1-domain-the-behaviour-and-the-action), and a new method of the port saves the change in every adapter, as in steps [2](#2-domain-the-port) and [3](#3-infrastructure-both-adapters-and-a-test). `CancelOrder`, in `modules/orders`, shows two things that a change often needs: it refuses one that raced another, and records one of someone else's order.
+2. **Who may do it.** Only admins may, until you add the action to a policy in `domain/policies/`, and raise `BUILT_INS_REVISION`, as step 1 does too.
+3. **What it takes**, if it needs more than an id: a wire type for the body, as in [step 5](#5-api-rest-and-graphql).
+4. **Its end-to-end tests**, as in [step 6](#6-end-to-end-tests), and the documents that [step 7](#7-snapshot-and-checks) ends with.
+
+The command refuses a use case that acts on no single thing, such as one that creates or lists, and a module that keeps what it has in another way than `orders` and the modules that `new-module` writes, such as `users`. It says what it did not find. Write those by hand.
+
+## The walkthrough
+
 This walkthrough adds **renaming a user** to the users module and exposes it as `PATCH /api/v1/users/{id}` and as the `renameUser` mutation. It is a new action, `users:UpdateUser`: a built-in policy lets users rename themselves, and admins may rename anyone. A rename of someone else is recorded, as [ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md) says. Every step names a file and shows the code. Other use cases follow the same path.
 
 ## 1. Domain: the behaviour and the action
