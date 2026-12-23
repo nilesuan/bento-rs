@@ -68,7 +68,7 @@ mod tests {
             UserId::from_uuid(Uuid::now_v7()),
         );
         let hers = erasures
-            .begin_erasure(ada, Uuid::now_v7(), clock.now())
+            .begin_erasure(ada, Uuid::now_v7(), clock.now(), None)
             .await
             .unwrap();
         let pass = Uuid::now_v7();
@@ -86,7 +86,7 @@ mod tests {
         );
         // His goes on.
         erasures
-            .begin_erasure(bob, Uuid::now_v7(), clock.now())
+            .begin_erasure(bob, Uuid::now_v7(), clock.now(), None)
             .await
             .unwrap();
         let sweep = DeleteEndedErasures::new(erasures.clone(), LONGEST_RUN);

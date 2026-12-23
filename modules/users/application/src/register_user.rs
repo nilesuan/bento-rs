@@ -303,7 +303,7 @@ mod tests {
         let register = RegisterUser::new(users.clone(), users.clone(), clock.clone(), LONGEST_RUN);
         let (erased, other) = (Uuid::now_v7(), Uuid::now_v7());
         let erasure = users
-            .begin_erasure(UserId::from_uuid(erased), Uuid::now_v7(), clock.now())
+            .begin_erasure(UserId::from_uuid(erased), Uuid::now_v7(), clock.now(), None)
             .await
             .unwrap();
 

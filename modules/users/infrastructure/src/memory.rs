@@ -157,6 +157,7 @@ impl Erasures for InMemoryUserRepository {
         id: UserId,
         erasure: Uuid,
         at: Timestamp,
+        pass: Option<Uuid>,
     ) -> Result<Uuid, AppError> {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
         let begun = Kept {
@@ -173,6 +174,9 @@ impl Erasures for InMemoryUserRepository {
         if kept.erasure.ended {
             // One that has ended gives way to the new one.
             *kept = begun;
+        }
+        if pass.is_some() {
+            kept.erasure.latest_pass = pass;
         }
         Ok(kept.erasure.id)
     }

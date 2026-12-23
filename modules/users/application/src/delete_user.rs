@@ -104,7 +104,7 @@ impl DeleteUser {
         // account has is refused.
         let erasure = self
             .erasures
-            .begin_erasure(user.id(), Uuid::now_v7(), self.clock.now())
+            .begin_erasure(user.id(), Uuid::now_v7(), self.clock.now(), None)
             .await?;
         // Then the job: if queuing it fails, the account stays, and the
         // admin can try again. The queue may have taken the job all the
