@@ -105,9 +105,10 @@ impl Command {
     /// of a deleted user puts the user on it. They ask the identity
     /// module's cache server, as they start, whether it may evict the
     /// list's entries, and run the list's script once, and, where this
-    /// server keeps the accounts, the script that counts attempts once, to
-    /// stop where the server refuses either; the others send it no `CONFIG`
-    /// and no `EVAL`.
+    /// server keeps the accounts and a limit on attempts is on
+    /// (`AttemptLimitsConfig::counts_attempts`), the script that counts
+    /// attempts once, to stop where the server refuses either; the others
+    /// send it no `CONFIG` and no `EVAL`.
     fn uses_revoked_tokens(&self) -> bool {
         matches!(self, Self::Serve | Self::Work)
     }

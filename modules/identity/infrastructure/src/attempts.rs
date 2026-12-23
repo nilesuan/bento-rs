@@ -179,8 +179,8 @@ return 0
 /// The script, `ATTEMPT`, runs through `EVAL`, so the server must allow
 /// `EVAL`, and the `GET`, `INCR`, `PTTL` and `PEXPIRE` that it runs, on
 /// the counts' keys. As `serve` and `work` start, where this server keeps
-/// the accounts, `server` runs it once, and stops them when the server
-/// refuses it ([`RedisAttemptLimiter::check`]).
+/// the accounts and a limit on attempts is on, `server` runs it once, and
+/// stops them when the server refuses it ([`RedisAttemptLimiter::check`]).
 #[derive(Debug, Clone)]
 pub struct RedisAttemptLimiter {
     server: RedisCache,
@@ -210,10 +210,11 @@ impl RedisAttemptLimiter {
     /// attempt in a window of a second, outside the pause after failures.
     /// So it runs each command of the script, and its count expires within
     /// a second. `serve` and `work` call it as they start, where this server
-    /// keeps the accounts, so that a server that refuses `EVAL`, a command
-    /// that the script runs, or the counts' keys, as an ACL may, stops them
-    /// there, rather than fails each sign-in, sign-up, request for a link
-    /// and request for a token later.
+    /// keeps the accounts and a limit on attempts is on, the only places
+    /// where a flow counts attempts, so that a server that refuses `EVAL`, a
+    /// command that the script runs, or the counts' keys, as an ACL may,
+    /// stops them there, rather than fails each sign-in, sign-up, request
+    /// for a link and request for a token later.
     /// A server that does not answer is no refusal. It writes no other key.
     ///
     /// A server stops a script at the first command that it refuses, and

@@ -17,8 +17,8 @@
 //! user run scripts does, or the script that counts attempts, as one whose
 //! ACL does not let its user reach the counts' keys does, naming the
 //! variable and never its password. Behind an identity provider, which
-//! keeps the accounts, nothing counts attempts, and they do not run that
-//! script; the other commands neither ask it nor run either script, and
+//! keeps the accounts, or with every `AUTH_LIMIT_*` count at 0, nothing
+//! counts attempts, and they do not run that script; the other commands neither ask it nor run either script, and
 //! still run where it refuses both. GraphiQL without introspection stops `serve`,
 //! the one command that serves GraphQL, before it reaches anything, while
 //! `migrate` still runs. Processes that migrate a database at once take turns: three

@@ -88,10 +88,12 @@ pub fn attempt_limiter(cache_server: Option<RedisCache>) -> Arc<dyn AttemptLimit
 /// on the error it returns, which names the variable that set the server's
 /// URL, never the URL, and what the server answered. `work` counts no
 /// attempts, but shares the server, and its user, with `serve`. They call
-/// it only where this server keeps the accounts: behind an identity
-/// provider, nothing counts attempts. A server that does not answer is no
-/// refusal: it warns, and the command starts. Without a cache server, the
-/// counts are in this process's memory, and nothing is run.
+/// it only where this server keeps the accounts and a limit on attempts is
+/// on (`AttemptLimitsConfig::counts_attempts`): behind an identity
+/// provider, or with every `AUTH_LIMIT_*` count at 0, nothing counts
+/// attempts. A server that does not answer is no refusal: it warns, and
+/// the command starts. Without a cache server, the counts are in this
+/// process's memory, and nothing is run.
 pub async fn check_attempt_script(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
     let Some(server) = cache_server else {
         return Ok(());
