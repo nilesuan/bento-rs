@@ -28,11 +28,15 @@
 //! that the caller's module brings in with `use`. Names are compared as Rust
 //! compares them, an attribute's and a `cfg` option's too: `r#check` is
 //! `check`, `#[r#cfg(test)]` is `#[cfg(test)]`, and `#[cfg(not(r#test))]` is
-//! `#[cfg(not(test))]`. A type is known by its module as well as its name,
-//! wherever its `impl` is and however a path or a `use` names it. A field or
-//! an `impl` typed by std's `Arc`, `Box` or `Rc` is taken for the type that it
-//! points to only where its path names std's: from the root,
-//! `::std::sync::Arc<GetOrder>`, or by a name that a `use` of its module
+//! `#[cfg(not(test))]`. rustc compares names after Unicode's normalization,
+//! NFC, which the check does not do: it takes the Kelvin sign, `\u{212a}`, for
+//! `K`, as NFC does, but follows no call by a name that is not all ASCII, nor
+//! through one, as `che\u{301}ck(…)`, written with a combining accent, which
+//! calls what `let ch\u{e9}ck = …;` binds. A type is known by its module as
+//! well as its name, wherever its `impl` is and however a path or a `use`
+//! names it. A field or an `impl` typed by std's `Arc`, `Box` or `Rc` is taken
+//! for the type that it points to only where its path names std's: from the
+//! root, `::std::sync::Arc<GetOrder>`, or by a name that a `use` of its module
 //! brings in from `std::sync::Arc`, `std::rc::Rc` or `std::boxed::Box`, or
 //! `alloc`'s, in every build without `test` that compiles the module, and
 //! where the crate declares, brings in or names by `extern crate … as` no
@@ -2326,15 +2330,17 @@ impl<'ast> Visit<'ast> for Calls {
         if ASKS.contains(&name.as_str()) {
             self.asks = true;
         } else if is_self(&call.receiver) {
-            self.calls.push(Call::OnSelf(name));
+            if ascii([&name]) {
+                self.calls.push(Call::OnSelf(name));
+            }
         } else if let syn::Expr::Field(field) = &*call.receiver
             && is_self(&field.base)
             && let syn::Member::Named(member) = &field.member
         {
-            self.calls.push(Call::OnField {
-                field: name_of(member),
-                name,
-            });
+            let field = name_of(member);
+            if ascii([&field, &name]) {
+                self.calls.push(Call::OnField { field, name });
+            }
         }
         syn::visit::visit_expr_method_call(self, call);
     }
@@ -2360,7 +2366,8 @@ impl<'ast> Visit<'ast> for Calls {
                     && ASKS.contains(&name.as_str())
                 {
                     self.asks = true;
-                } else if path.qself.is_none() && path.path.leading_colon.is_none() {
+                } else if path.qself.is_none() && path.path.leading_colon.is_none() && ascii(&names)
+                {
                     // `<T>::f(…)` and `::other::f(…)` are not followed.
                     self.calls.push(Call::Path(names));
                 }
@@ -2428,9 +2435,22 @@ fn receiver(sig: &syn::Signature) -> Receiver {
 }
 
 /// The name that `ident` writes, as Rust compares names: `check` for
-/// `r#check` too, which takes the same name.
+/// `r#check` too, which takes the same name, and `K` for the Kelvin sign,
+/// `\u{212a}`, which rustc reads as `K`, as it compares names after
+/// Unicode's normalization, NFC. Of the characters that a name may hold, NFC
+/// makes no other ASCII, in Unicode 15.1, so a name that is not all ASCII
+/// here is no ASCII name to rustc either; but two that are not may be one,
+/// which the check does not tell: it follows no call by one ([`ascii`]).
 fn name_of(ident: &syn::Ident) -> String {
-    ident.unraw().to_string()
+    ident.unraw().to_string().replace('\u{212a}', "K")
+}
+
+/// Whether each of `names`, as [`name_of`] gives them, is all ASCII, so
+/// that the check can tell which names rustc takes for it. A call by a name
+/// that is not, or through one, is not followed: `che\u{301}ck(…)`, written
+/// with a combining accent, calls what `let ch\u{e9}ck = …;` binds.
+fn ascii<'a>(names: impl IntoIterator<Item = &'a String>) -> bool {
+    names.into_iter().all(|name| name.is_ascii())
 }
 
 /// Whether `expr` is `self`.
@@ -4999,6 +5019,83 @@ impl Other {
         let found = problems(&[("get_invoice", &local("use std::boxed::Box;"))]);
         if !found.is_empty() {
             wrong.push(format!("impl Queries for std's Box<GetInvoice>: {found:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_name_that_is_not_all_ascii_is_not_followed() {
+        // The review of f686766: rustc compares names after Unicode's
+        // normalization (NFC), which the check does not do. With rustc
+        // 1.97.0, `che\u{301}ck(…)`, written with a combining accent (NFD),
+        // called the closure that `let ch\u{e9}ck = …;` (NFC) binds, not the
+        // module's function, which asks.
+        let function = |name: &str| {
+            format!(
+                "\nasync fn {name}(authorizer: &dyn Authorizer, actor: &Actor, id: u64) -> \
+                 Result<(), AppError> {{\n    \
+                 authorizer.authorize(actor, &GET_INVOICE.on(invoice(id))).await\n}}\n"
+            )
+        };
+        let calling = |declared: &str, bound: &str, called: &str| {
+            format!(
+                "{}{}",
+                use_case(
+                    &format!(
+                        "let {bound} = |_: &dyn Authorizer, _: &Actor, _: u64| async {{ Ok(()) }};\n        \
+                         {called}(self.authorizer.as_ref(), actor, id).await"
+                    ),
+                    LOAD
+                ),
+                function(declared)
+            )
+        };
+        let (nfd, nfc) = ("che\u{301}ck", "ch\u{e9}ck");
+        // The Kelvin sign, `\u{212a}`, is `K` after NFC, so `chec\u{212a}`
+        // is `checK`: rustc 1.97.0 called the closure for `checK(…)` too.
+        let kelvin = "chec\u{212a}";
+        let mut wrong = Vec::new();
+        for (declared, bound, called) in [
+            (nfd, nfc, nfd),
+            (nfc, nfd, nfc),
+            (nfd, "other", nfd),
+            ("checK", kelvin, "checK"),
+            (kelvin, "checK", kelvin),
+        ] {
+            let found = problems(&[("get_invoice", &calling(declared, bound, called))]);
+            if found.len() != 1 {
+                wrong.push(format!(
+                    "{declared:?} {bound:?} {called:?}: {}",
+                    found.len()
+                ));
+            }
+        }
+        // A name that is all ASCII, apart from one that NFC makes it, is
+        // followed, whatever other names the body binds.
+        for (declared, bound) in [("check", nfc), ("checK", "other")] {
+            let found = problems(&[("get_invoice", &calling(declared, bound, declared))]);
+            if !found.is_empty() {
+                wrong.push(format!(
+                    "{declared:?} {bound:?} {declared:?}: {}",
+                    found.len()
+                ));
+            }
+        }
+        // A trait's method that takes `self` by value comes before the
+        // type's own that takes it by reference, through a field: with rustc
+        // 1.97.0, `self.worker.checK()` ran `Check::chec\u{212a}`.
+        let checks = format!(
+            "{}\npub trait Check {{\n    fn {kelvin}(self, actor: &Actor, id: u64) -> \
+             Ready<Result<(), AppError>>;\n}}\n\nimpl Check for Checked {{\n    fn {kelvin}(self, \
+             _: &Actor, _: u64) -> Ready<Result<(), AppError>> {{\n        \
+             std::future::ready(Ok(()))\n    }}\n}}\n",
+            checked("").replace("async fn check(", "async fn checK(")
+        );
+        let text = reorder_checking("use crate::checked::Checked;\n", "    worker: Checked,")
+            .replace("self.worker.check(", "self.worker.checK(");
+        let found = problems(&[("checked", &checks), ("reorder", &text)]);
+        if found.len() != 1 {
+            wrong.push(format!("self.worker.checK(…): {}", found.len()));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
