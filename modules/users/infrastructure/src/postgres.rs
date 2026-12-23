@@ -3,7 +3,8 @@ use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, TimeD
 use platform::database::{Database, PgTimestamp, list_changes, push_page, record_change};
 use sqlx::{QueryBuilder, postgres::types::PgInterval};
 use users_domain::{
-    ChangeLog, Email, Erasure, Erasures, User, UserError, UserId, UserName, UserRepository,
+    ChangeLog, Email, Erasure, Erasures, LastPass, User, UserError, UserId, UserName,
+    UserRepository,
 };
 use uuid::Uuid;
 
@@ -139,14 +140,19 @@ impl ChangeLog for PgUserRepository {
 
 #[async_trait]
 impl Erasures for PgUserRepository {
-    async fn begin_erasure(&self, id: UserId, erasure: Uuid) -> Result<Uuid, AppError> {
+    async fn begin_erasure(
+        &self,
+        id: UserId,
+        erasure: Uuid,
+        at: Timestamp,
+    ) -> Result<Uuid, AppError> {
         // On a conflict, the update locks the row and returns it, though a
         // deletion that began at once committed it after this statement
         // began, where DO NOTHING would return none. It leaves an erasure
         // that has not ended as it is, and replaces one that has: each
         // expression reads the row as it was.
         let (begun,): (Uuid,) = sqlx::query_as(
-            "INSERT INTO users.erasures (user_id, erasure_id) VALUES ($1, $2) \
+            "INSERT INTO users.erasures (user_id, erasure_id, begun_at) VALUES ($1, $2, $3) \
              ON CONFLICT (user_id) DO UPDATE SET \
              erasure_id = CASE WHEN users.erasures.ended_at IS NULL \
              THEN users.erasures.erasure_id ELSE EXCLUDED.erasure_id END, \
@@ -154,11 +160,14 @@ impl Erasures for PgUserRepository {
              AND users.erasures.ended_at IS NULL, \
              latest_pass = CASE WHEN users.erasures.ended_at IS NULL \
              THEN users.erasures.latest_pass END, \
+             begun_at = CASE WHEN users.erasures.ended_at IS NULL \
+             THEN users.erasures.begun_at ELSE EXCLUDED.begun_at END, \
              ended_at = NULL \
              RETURNING erasure_id",
         )
         .bind(id.as_uuid())
         .bind(erasure)
+        .bind(PgTimestamp::from(at))
         .fetch_one(self.db.writer())
         .await
         .map_err(AppError::internal)?;
@@ -212,20 +221,25 @@ impl Erasures for PgUserRepository {
     // row ends: `clock_timestamp()`, not the statement's start, which a
     // wait for the row's lock would put earlier, and the id would be freed
     // sooner.
-    async fn end_erasure(&self, id: UserId, pass: Option<Uuid>) -> Result<bool, AppError> {
+    async fn end_erasure(&self, id: UserId, pass: LastPass) -> Result<bool, AppError> {
         let query = match pass {
-            Some(pass) => sqlx::query(
+            LastPass::Named(pass) => sqlx::query(
                 "UPDATE users.erasures SET ended_at = clock_timestamp() \
                  WHERE user_id = $1 AND ended_at IS NULL \
                  AND latest_pass = $2 AND first_pass_done",
             )
             .bind(id.as_uuid())
             .bind(pass),
-            None => sqlx::query(
+            // Postgres holds no time before 4714 BC, and refuses one bound
+            // to a query: no erasure began before it.
+            LastPass::Unnamed(due) if !PgTimestamp::holds(due) => return Ok(false),
+            LastPass::Unnamed(due) => sqlx::query(
                 "UPDATE users.erasures SET ended_at = clock_timestamp() \
-                 WHERE user_id = $1 AND ended_at IS NULL AND latest_pass IS NULL",
+                 WHERE user_id = $1 AND ended_at IS NULL AND latest_pass IS NULL \
+                 AND begun_at < $2",
             )
-            .bind(id.as_uuid()),
+            .bind(id.as_uuid())
+            .bind(PgTimestamp::from(due)),
         };
         let ended = query
             .execute(self.db.writer())

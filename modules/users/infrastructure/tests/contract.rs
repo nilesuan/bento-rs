@@ -20,7 +20,8 @@ use kernel::{
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 use users_domain::{
-    ChangeLog, Email, Erasure, Erasures, User, UserError, UserId, UserName, UserRepository,
+    ChangeLog, Email, Erasure, Erasures, LastPass, User, UserError, UserId, UserName,
+    UserRepository,
     authorization::{self, DELETE_USER},
 };
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
@@ -42,6 +43,7 @@ kernel::contract_tests! {
         deletions_at_once_share_one_erasure,
         no_pass_makes_an_erasure_that_has_ended_or_another_go_on,
         an_earlier_releases_last_pass_ends_only_an_erasure_without_a_latest_pass,
+        an_earlier_releases_last_pass_ends_only_an_erasure_that_began_before_it_was_due,
         an_ended_erasure_holds_its_id_for_the_window_after_it_ended,
         only_erasures_that_ended_the_window_ago_are_forgotten,
     ];
@@ -448,13 +450,30 @@ async fn erasure_of(erasures: &dyn Erasures, id: UserId) -> Option<Erasure> {
     erasures.erasure(id).await.expect("the erasure")
 }
 
+/// When the erasures in these checks begin, unless they say.
+const BEGUN: &str = "2026-01-01T00:00:00Z";
+
+fn at(time: &str) -> Timestamp {
+    time.parse().expect("a time")
+}
+
 /// Begins the erasure of `id`, as `erasure` unless one has begun, and
 /// returns the id of the one that has.
 async fn begin(erasures: &dyn Erasures, id: UserId, erasure: Uuid) -> Uuid {
+    begin_at(erasures, id, erasure, at(BEGUN)).await
+}
+
+/// Begins the erasure of `id` `when`, as [`begin`] does.
+async fn begin_at(erasures: &dyn Erasures, id: UserId, erasure: Uuid, when: Timestamp) -> Uuid {
     erasures
-        .begin_erasure(id, erasure)
+        .begin_erasure(id, erasure, when)
         .await
         .expect("begin the erasure")
+}
+
+/// A last pass that an earlier release queued, due `due`.
+fn unnamed(due: &str) -> LastPass {
+    LastPass::Unnamed(at(due))
 }
 
 async fn an_erasure_lasts_until_its_latest_last_pass_ends_it(erasures: &dyn Store) {
@@ -490,7 +509,10 @@ async fn an_erasure_lasts_until_its_latest_last_pass_ends_it(erasures: &dyn Stor
             .expect("a last pass")
     );
     assert!(
-        !erasures.end_erasure(ada, Some(first)).await.expect("end"),
+        !erasures
+            .end_erasure(ada, LastPass::Named(first))
+            .await
+            .expect("end"),
         "not while the first pass has not succeeded"
     );
     // A later try succeeds.
@@ -540,18 +562,26 @@ async fn an_erasure_lasts_until_its_latest_last_pass_ends_it(erasures: &dyn Stor
     for (superseded, name) in [(first, "first"), (second, "second")] {
         assert!(
             !erasures
-                .end_erasure(ada, Some(superseded))
+                .end_erasure(ada, LastPass::Named(superseded))
                 .await
                 .expect("end"),
             "the {name} pass is not the latest"
         );
         assert!(
-            !erasures.end_erasure(ada, None).await.expect("end"),
+            !erasures
+                .end_erasure(ada, unnamed("2026-01-01T00:02:00Z"))
+                .await
+                .expect("end"),
             "nor is an earlier release's"
         );
     }
 
-    assert!(erasures.end_erasure(ada, Some(third)).await.expect("end"));
+    assert!(
+        erasures
+            .end_erasure(ada, LastPass::Named(third))
+            .await
+            .expect("end")
+    );
     let ended = Erasure {
         id: hers,
         first_pass_done: true,
@@ -564,7 +594,10 @@ async fn an_erasure_lasts_until_its_latest_last_pass_ends_it(erasures: &dyn Stor
         "it has ended, and its record is kept"
     );
     assert!(
-        !erasures.end_erasure(ada, Some(third)).await.expect("end"),
+        !erasures
+            .end_erasure(ada, LastPass::Named(third))
+            .await
+            .expect("end"),
         "once"
     );
     assert!(
@@ -608,8 +641,8 @@ async fn deletions_at_once_share_one_erasure(erasures: &dyn Store) {
     let (one, other) = (Uuid::now_v7(), Uuid::now_v7());
 
     let (first, second) = tokio::join!(
-        erasures.begin_erasure(ada, one),
-        erasures.begin_erasure(ada, other)
+        erasures.begin_erasure(ada, one, at(BEGUN)),
+        erasures.begin_erasure(ada, other, at(BEGUN))
     );
 
     let (first, second) = (first.expect("begin"), second.expect("begin"));
@@ -671,9 +704,10 @@ async fn an_earlier_releases_last_pass_ends_only_an_erasure_without_a_latest_pas
             .expect("a last pass of this release")
     );
 
-    assert!(erasures.end_erasure(ada, None).await.expect("end"));
+    let due = unnamed("2026-01-01T00:02:00Z");
+    assert!(erasures.end_erasure(ada, due).await.expect("end"));
     assert!(
-        !erasures.end_erasure(bob, None).await.expect("end"),
+        !erasures.end_erasure(bob, due).await.expect("end"),
         "a last pass of this release is its latest"
     );
 
@@ -688,8 +722,90 @@ async fn an_earlier_releases_last_pass_ends_only_an_erasure_without_a_latest_pas
         Some(Some(pass))
     );
     assert!(
-        !erasures.end_erasure(ada, None).await.expect("end"),
+        !erasures.end_erasure(ada, due).await.expect("end"),
         "none to end"
+    );
+}
+
+/// A last pass that an earlier release queued stands for an erasure that
+/// began before it was due, to the microsecond, as the deletion that the
+/// earlier release served does, or one that this release's request noted
+/// and that release's worker took on: not for a later erasure of the id,
+/// which a deletion of an account made since under it began, and whose own
+/// passes end it.
+async fn an_earlier_releases_last_pass_ends_only_an_erasure_that_began_before_it_was_due(
+    erasures: &dyn Store,
+) {
+    let ada = UserId::from_uuid(Uuid::now_v7());
+    let hers = begin_at(
+        erasures,
+        ada,
+        Uuid::now_v7(),
+        at("2026-01-01T00:00:00.000001500Z"),
+    )
+    .await;
+    assert_eq!(
+        begin_at(erasures, ada, Uuid::now_v7(), at("2026-01-02T00:00:00Z")).await,
+        hers,
+        "a deletion tried again a day later shares it, as it began"
+    );
+
+    for due in [
+        "2025-12-01T00:02:05Z",
+        "2026-01-01T00:00:00.000001Z",
+        "2026-01-01T00:00:00.000001999Z",
+    ] {
+        assert!(
+            !erasures.end_erasure(ada, unnamed(due)).await.expect("end"),
+            "a pass due {due} stands for an erasure that began before then"
+        );
+    }
+    assert!(
+        !erasures
+            .end_erasure(ada, LastPass::Unnamed(Timestamp::MIN))
+            .await
+            .expect("a time that Postgres does not hold"),
+        "nor before any time that Postgres holds"
+    );
+    assert_eq!(
+        erasure_of(erasures, ada).await.map(|erasure| erasure.ended),
+        Some(false),
+        "so it goes on"
+    );
+    assert!(
+        erasures
+            .end_erasure(ada, unnamed("2026-01-01T00:00:00.000002Z"))
+            .await
+            .expect("end"),
+        "a pass due a microsecond after it began ends it"
+    );
+
+    // An account made since under the id is deleted in turn.
+    let later = begin_at(erasures, ada, Uuid::now_v7(), at("2026-01-03T00:00:00Z")).await;
+    assert_ne!(later, hers);
+    assert!(
+        !erasures
+            .end_erasure(ada, unnamed("2026-01-02T00:00:00Z"))
+            .await
+            .expect("end"),
+        "a pass due before the later erasure began, though after the earlier did"
+    );
+    assert_eq!(
+        erasure_of(erasures, ada).await,
+        Some(Erasure {
+            id: later,
+            first_pass_done: false,
+            latest_pass: None,
+            ended: false,
+        }),
+        "the later erasure goes on"
+    );
+    assert!(
+        erasures
+            .end_erasure(ada, LastPass::Unnamed(Timestamp::MAX))
+            .await
+            .expect("end"),
+        "but for a pass due after it began"
     );
 }
 
@@ -703,7 +819,12 @@ async fn ended(erasures: &dyn Erasures, id: UserId) -> Uuid {
             .await
             .expect("a last pass")
     );
-    assert!(erasures.end_erasure(id, Some(pass)).await.expect("end"));
+    assert!(
+        erasures
+            .end_erasure(id, LastPass::Named(pass))
+            .await
+            .expect("end")
+    );
     erasure
 }
 

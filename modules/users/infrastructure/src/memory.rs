@@ -8,7 +8,9 @@ use async_trait::async_trait;
 use kernel::{
     AppError, Change, ChangeFilter, Clock, Page, PageRequest, SystemClock, TimeDelta, Timestamp,
 };
-use users_domain::{ChangeLog, Email, Erasure, Erasures, User, UserError, UserId, UserRepository};
+use users_domain::{
+    ChangeLog, Email, Erasure, Erasures, LastPass, User, UserError, UserId, UserRepository,
+};
 use uuid::Uuid;
 
 /// [`UserRepository`], [`ChangeLog`] and [`Erasures`] kept in memory, for
@@ -54,8 +56,17 @@ impl fmt::Debug for InMemoryUserRepository {
 struct State {
     users: Vec<User>,
     changes: Vec<Change>,
-    /// The erasures, by the user's id, with when each ended, if it has.
-    erasures: HashMap<UserId, (Erasure, Option<Timestamp>)>,
+    /// The erasures, by the user's id.
+    erasures: HashMap<UserId, Kept>,
+}
+
+/// An erasure, as the store keeps it: with when it began, by the caller's
+/// clock, and when it ended, if it has, by the store's.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    erasure: Erasure,
+    begun_at: Timestamp,
+    ended_at: Option<Timestamp>,
 }
 
 #[async_trait]
@@ -141,25 +152,34 @@ impl ChangeLog for InMemoryUserRepository {
 
 #[async_trait]
 impl Erasures for InMemoryUserRepository {
-    async fn begin_erasure(&self, id: UserId, erasure: Uuid) -> Result<Uuid, AppError> {
+    async fn begin_erasure(
+        &self,
+        id: UserId,
+        erasure: Uuid,
+        at: Timestamp,
+    ) -> Result<Uuid, AppError> {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let begun = Erasure {
-            id: erasure,
-            first_pass_done: false,
-            latest_pass: None,
-            ended: false,
+        let begun = Kept {
+            erasure: Erasure {
+                id: erasure,
+                first_pass_done: false,
+                latest_pass: None,
+                ended: false,
+            },
+            begun_at: at,
+            ended_at: None,
         };
-        let (kept, ended_at) = state.erasures.entry(id).or_insert((begun, None));
-        if kept.ended {
+        let kept = state.erasures.entry(id).or_insert(begun);
+        if kept.erasure.ended {
             // One that has ended gives way to the new one.
-            (*kept, *ended_at) = (begun, None);
+            *kept = begun;
         }
-        Ok(kept.id)
+        Ok(kept.erasure.id)
     }
 
     async fn erasure(&self, id: UserId) -> Result<Option<Erasure>, AppError> {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(state.erasures.get(&id).map(|(erasure, _)| *erasure))
+        Ok(state.erasures.get(&id).map(|kept| kept.erasure))
     }
 
     async fn set_latest_pass(
@@ -170,39 +190,48 @@ impl Erasures for InMemoryUserRepository {
         first_pass_done: bool,
     ) -> Result<bool, AppError> {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let Some((begun, _)) = state
+        let Some(kept) = state
             .erasures
             .get_mut(&id)
-            .filter(|(begun, _)| begun.id == erasure && !begun.ended)
+            .filter(|kept| kept.erasure.id == erasure && !kept.erasure.ended)
         else {
             return Ok(false);
         };
-        begun.first_pass_done |= first_pass_done;
-        begun.latest_pass = Some(pass);
+        kept.erasure.first_pass_done |= first_pass_done;
+        kept.erasure.latest_pass = Some(pass);
         Ok(true)
     }
 
-    async fn end_erasure(&self, id: UserId, pass: Option<Uuid>) -> Result<bool, AppError> {
+    async fn end_erasure(&self, id: UserId, pass: LastPass) -> Result<bool, AppError> {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let Some((erasure, ended_at)) = state.erasures.get_mut(&id).filter(|(erasure, _)| {
+        let Some(kept) = state.erasures.get_mut(&id).filter(|kept| {
+            let erasure = kept.erasure;
             !erasure.ended
                 && match pass {
-                    Some(pass) => erasure.first_pass_done && erasure.latest_pass == Some(pass),
-                    None => erasure.latest_pass.is_none(),
+                    LastPass::Named(pass) => {
+                        erasure.first_pass_done && erasure.latest_pass == Some(pass)
+                    }
+                    // To the microsecond, as Postgres keeps and compares
+                    // times.
+                    LastPass::Unnamed(due) => {
+                        erasure.latest_pass.is_none()
+                            && kept.begun_at.trunc_subsecs(6) < due.trunc_subsecs(6)
+                    }
                 }
         }) else {
             return Ok(false);
         };
-        erasure.ended = true;
-        *ended_at = Some(self.clock.now());
+        kept.erasure.ended = true;
+        kept.ended_at = Some(self.clock.now());
         Ok(true)
     }
 
     async fn holds(&self, id: UserId, window: TimeDelta) -> Result<bool, AppError> {
         let now = self.clock.now();
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(state.erasures.get(&id).is_some_and(|(_, ended_at)| {
-            ended_at.is_none_or(|at| !ended_long_enough(at, now, window))
+        Ok(state.erasures.get(&id).is_some_and(|kept| {
+            kept.ended_at
+                .is_none_or(|at| !ended_long_enough(at, now, window))
         }))
     }
 
@@ -212,8 +241,9 @@ impl Erasures for InMemoryUserRepository {
         let past: Vec<UserId> = state
             .erasures
             .iter()
-            .filter(|(_, (_, ended_at))| {
-                ended_at.is_some_and(|at| ended_long_enough(at, now, window))
+            .filter(|(_, kept)| {
+                kept.ended_at
+                    .is_some_and(|at| ended_long_enough(at, now, window))
             })
             .map(|(id, _)| *id)
             .take(usize::try_from(limit).unwrap_or(usize::MAX))

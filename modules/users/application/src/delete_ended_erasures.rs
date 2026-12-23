@@ -47,8 +47,8 @@ impl DeleteEndedErasures {
 
 #[cfg(test)]
 mod tests {
-    use kernel::Timestamp;
-    use users_domain::UserId;
+    use kernel::{Clock, Timestamp};
+    use users_domain::{LastPass, UserId};
     use users_infrastructure::InMemoryUserRepository;
     use uuid::Uuid;
 
@@ -67,7 +67,10 @@ mod tests {
             UserId::from_uuid(Uuid::now_v7()),
             UserId::from_uuid(Uuid::now_v7()),
         );
-        let hers = erasures.begin_erasure(ada, Uuid::now_v7()).await.unwrap();
+        let hers = erasures
+            .begin_erasure(ada, Uuid::now_v7(), clock.now())
+            .await
+            .unwrap();
         let pass = Uuid::now_v7();
         assert!(
             erasures
@@ -75,9 +78,17 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(erasures.end_erasure(ada, Some(pass)).await.unwrap());
+        assert!(
+            erasures
+                .end_erasure(ada, LastPass::Named(pass))
+                .await
+                .unwrap()
+        );
         // His goes on.
-        erasures.begin_erasure(bob, Uuid::now_v7()).await.unwrap();
+        erasures
+            .begin_erasure(bob, Uuid::now_v7(), clock.now())
+            .await
+            .unwrap();
         let sweep = DeleteEndedErasures::new(erasures.clone(), LONGEST_RUN);
 
         clock.advance(TimeDelta::minutes(2) - TimeDelta::microseconds(1));

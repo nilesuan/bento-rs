@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta, Timestamp};
 use uuid::Uuid;
 
 use crate::{Email, User, UserId};
@@ -47,6 +47,18 @@ pub struct Erasure {
     pub ended: bool,
 }
 
+/// A last pass of an erasure that has succeeded, as
+/// [`Erasures::end_erasure`] takes it (ADR 0094).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastPass {
+    /// One that this release queued, by the id that it carries.
+    Named(Uuid),
+    /// One that an earlier release queued, which names no pass, by when it
+    /// was due, its `lastPassAt`: it stands for an erasure that began
+    /// before then, and erases what is found by address only until then.
+    Unnamed(Timestamp),
+}
+
 /// The erasures of deleted users (ADR 0094). While one has not ended, no
 /// account is made under the user's id, since a pass of it erases by that
 /// id; and only its passes erase, its first pass and its latest last pass,
@@ -57,12 +69,18 @@ pub struct Erasure {
 /// by the store's own clock, so that instances whose clocks differ agree.
 #[async_trait]
 pub trait Erasures: Send + Sync {
-    /// Notes that an erasure of the user `id` has begun, as `erasure`, a
-    /// new id, unless one has begun and not ended, which it leaves as it
-    /// is: one that has ended, it replaces. Returns the id of the erasure
-    /// that has begun: `erasure`, or that of the one that had, so that a
-    /// deletion tried again, or two at once, share it.
-    async fn begin_erasure(&self, id: UserId, erasure: Uuid) -> Result<Uuid, AppError>;
+    /// Notes that an erasure of the user `id` has begun, `at`, by the
+    /// caller's clock, as `erasure`, a new id, unless one has begun and not
+    /// ended, which it leaves as it is, when it began included: one that
+    /// has ended, it replaces. Returns the id of the erasure that has
+    /// begun: `erasure`, or that of the one that had, so that a deletion
+    /// tried again, or two at once, share it.
+    async fn begin_erasure(
+        &self,
+        id: UserId,
+        erasure: Uuid,
+        at: Timestamp,
+    ) -> Result<Uuid, AppError>;
 
     /// The erasure of the user `id`, whether or not it has ended, while
     /// its record is kept.
@@ -81,13 +99,16 @@ pub trait Erasures: Send + Sync {
         first_pass_done: bool,
     ) -> Result<bool, AppError>;
 
-    /// Ends the erasure of `id` once a last pass has succeeded, if it has
-    /// not ended: `Some(pass)` if `pass` is its latest last pass and its
-    /// first pass has succeeded; `None`, a last pass that an earlier
-    /// release queued, which names no pass, if no last pass is its latest.
-    /// Notes when, by the store's own clock, and keeps the record. Returns
-    /// whether it ended it.
-    async fn end_erasure(&self, id: UserId, pass: Option<Uuid>) -> Result<bool, AppError>;
+    /// Ends the erasure of `id` once its last pass `pass` has succeeded, if
+    /// it has not ended: a [`LastPass::Named`] one if it is its latest last
+    /// pass and its first pass has succeeded; a [`LastPass::Unnamed`] one,
+    /// which an earlier release queued, if no last pass is its latest and
+    /// it began before that pass was due, to the microsecond. A later
+    /// erasure of the id, such as that of an account made since under it
+    /// and deleted in turn, is not the one that such a pass stands for, and
+    /// its own passes end it. Notes when, by the store's own clock, and
+    /// keeps the record. Returns whether it ended it.
+    async fn end_erasure(&self, id: UserId, pass: LastPass) -> Result<bool, AppError>;
 
     /// Whether an erasure of the user `id` holds the id: it has not ended,
     /// or it ended less than `window` ago, by the store's own clock.

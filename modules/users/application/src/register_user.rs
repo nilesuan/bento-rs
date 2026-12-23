@@ -113,6 +113,7 @@ mod tests {
     use kernel::{
         Change, ErrorKind, FixedClock, Page, PageRequest, SystemClock, TimeDelta, Timestamp,
     };
+    use users_domain::LastPass;
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
@@ -302,7 +303,7 @@ mod tests {
         let register = RegisterUser::new(users.clone(), users.clone(), clock.clone(), LONGEST_RUN);
         let (erased, other) = (Uuid::now_v7(), Uuid::now_v7());
         let erasure = users
-            .begin_erasure(UserId::from_uuid(erased), Uuid::now_v7())
+            .begin_erasure(UserId::from_uuid(erased), Uuid::now_v7(), clock.now())
             .await
             .unwrap();
 
@@ -339,7 +340,7 @@ mod tests {
         );
         assert!(
             users
-                .end_erasure(UserId::from_uuid(erased), Some(pass))
+                .end_erasure(UserId::from_uuid(erased), LastPass::Named(pass))
                 .await
                 .unwrap()
         );
