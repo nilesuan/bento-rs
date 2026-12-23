@@ -278,7 +278,7 @@ Deleted or blocked at the provider first, with their sessions ended there too, t
 | 403 `identity.email_unverified` | A new user's token does not say that the provider has confirmed the address: it says `false`, or, unless `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`, nothing. As above, whatever the route |
 | 500 `internal` | The token names a key the API does not have, and the provider's keys cannot be fetched: an outage at the provider, not a bad token |
 | 409 `users.email_taken` | Another user has the address |
-| 409 `users.erasure_pending` | The token's identity had an account that was deleted, and its erasure has not finished, or finished only moments ago: try again in a few minutes. As above, whatever the route |
+| 409 `users.erasure_pending` | The token's identity had an account that was deleted, and its erasure has not finished, or finished only moments ago: try again in a few minutes. Refused whatever the route, as `identity.email_required` is, and counted against the caller's address where requests are limited: past that limit, 429 instead |
 | 404 `identity.provider_managed` | An account flow: sign-up, sign-in, refresh, sign-out, email verification, password reset |
 
 ## Test
