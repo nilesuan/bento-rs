@@ -18,11 +18,12 @@ This plan lists what the template's code records, where it can send it, and what
 
 1. **Are API requests answered in time?** The request span and `http.server.request.duration`, by route; `the request failed`; `internal error`. Over GraphQL, where a failed operation answers 200, the operation's span and `api.graphql.operation.duration`, by type and `error.type`.
 2. **Can people sign in?** The same, for the sign-in and refresh routes; with an identity provider, its key warnings.
-3. **Do emails leave?** `jobs.try.duration` with the `job.kind` `notifications:SendEmail`, since a job sends each email (#56), and the job events, whose error names the email that a try did not send; the reason is in its `last_error`, since a mail server's reply can repeat the address. Two more events tell of emails without a job: `could not queue the job that sends an email; …` and `emails that no job had sent …`.
+3. **Do emails leave?** `jobs.try.duration` with the `job.kind` `notifications:SendEmail`, since a job sends each email (#56), and the job events, whose error names the email that a try did not send; the reason is in its `last_error`, since a mail server's reply can repeat the address. While the provider refuses the sender, `the email provider refuses the sender: …` says so, and emails wait (#204). Two more events tell of emails without a job: `could not queue the job that sends an email; …` and `emails that no job had sent …`.
 4. **Do background jobs finish?** The `job <kind>` span, `jobs.try.duration` and the job events.
 5. **Do uploads and downloads work?** The request signals for the files routes.
 6. **Do the dependencies answer?** Only indirectly: readiness, cache, flag and broker warnings, slow SQL.
-7. **Is telemetry arriving?** Nothing in the template checks.
+7. **How often is a feature asked for, and on, before its flag goes?** `features.checks`, by feature and answer, also of a caller who is then refused. Whether it is on for everyone, its rollout says (`GET /api/v1/features`).
+8. **Is telemetry arriving?** Nothing in the template checks.
 
 Requirements: [PRD](prd.md), [non-functional requirements](nonfunctional-requirements.md). No objectives are set; see the [candidate indicators](#candidate-service-level-indicators).
 
@@ -55,6 +56,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | `http.server.request.duration` | histogram, `s` | `http.request.method`, `url.scheme`, `http.response.status_code`, `http.route`, `error.type` | each request that returns, the timeout's 503s included; not one whose handler panics, nor the probes that `bento work` answers. Buckets from 0.005 to 10 | [HTTP server metrics]: Stable | [observability.rs] |
 | `api.graphql.operation.duration` | histogram, `s` | `graphql.operation.type`, `error.type` | each GraphQL operation, whether or not it fails; not one cut short, by its request's timeout or by a caller that leaves, nor one whose resolver panics. Buckets from 0.005 to 10 | None | [graphql_telemetry.rs] |
 | `jobs.try.duration` | histogram, `s` | `job.kind`, `outcome` | each try whose end is recorded; not a job that dies when claimed. Buckets from 0.005 to 300 | None | [jobs.rs] |
+| `features.checks` | counter, `{check}` | `feature_flag.key`, `feature_flag.result.variant` | each time a use case asks whether a feature is on and gets an answer; not a check cut short, by its request's or its job's timeout or by a caller that leaves, nor a client that lists what is on for it | None | [features.rs] |
 | `identity.attempts.refused` | counter, `{attempt}` | `flow` | each attempt refused past a limit; not one that failed because the counts could not be had, which is a 500 | None | [attempts.rs] |
 
 #### Attributes
@@ -69,6 +71,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | `error.type` | why it failed, and only then: a request's 5xx status, such as `503`, or the code of the error of a GraphQL operation or of a job's try, such as `internal`. It is `_OTHER` for an operation that GraphQL itself refuses, such as one whose query does not parse | | [error attributes]: Stable |
 | `graphql.operation.type` | the operation's type; left out where the span is a `GraphQL Operation` | `query`, `mutation`, `subscription` | [GraphQL attributes]: Development |
 | `graphql.operation.name` | the name that the client gave the operation, if any | | [GraphQL attributes]: Development |
+| `feature_flag.key` | the feature, such as `orders:Reorder` | | [feature flag attributes]: Release Candidate |
+| `feature_flag.result.variant` | whether the feature was on for the caller: `off` too for a feature that no module declares, or whose rollout cannot be read, each of which a `WARN` says | `on`, `off` | [feature flag attributes]: Release Candidate |
 | `request_id` | the request's `x-request-id` | | None |
 | `trace_id` | the span's trace, for the lines on stdout | | None |
 | `job.id` | the job, the same in each of its tries | | None |
@@ -109,6 +113,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `the identity provider published no keys; …` | `url` | [oidc.rs] |
 | ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
 | ERROR | `could not queue the job that sends an email; the email waits in the outbox, and gets its job within 11 minutes, or once the queue answers again` | `notification`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [queue_email.rs] |
+| ERROR | `the email provider refuses the sender: emails wait in the outbox until its key, its password or what it may do is put right`, once a minute at most while the provider refuses the sender, and at once if it refuses the login itself after another refusal | `provider`, `status`, `notification` (the email that was tried), `error` (the provider and the status again) | [send_email.rs] |
 | WARN | `the outbox failed before an email could be sent; its job is put off` | `notification`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [send_email.rs] |
 | WARN | `could not take back an email's try that ended before its send; it may count` | `notification`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [send_email.rs] |
 | WARN | `an email was sent, but the outbox did not save that; unless it was erased meanwhile, it may be sent again` | `notification` | [send_email.rs] |
@@ -182,7 +187,7 @@ Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: amon
 
 ## Instrumentation contract
 
-- **Naming, units, labels, and schema ownership:** HTTP signals and the attributes of GraphQL operations follow OpenTelemetry's conventions; durations are in seconds; metric attributes take few values, never ids or paths ([conventions](../conventions.md)). The maintainer owns the names, which are [promised](#stable-names).
+- **Naming, units, labels, and schema ownership:** HTTP signals and the attributes of GraphQL operations and feature checks follow OpenTelemetry's conventions; durations are in seconds; metric attributes take few values, never ids or paths ([conventions](../conventions.md)). The maintainer owns the names, which are [promised](#stable-names).
 - **Request, job, and trace correlation:** `request_id` on the span, its stdout lines and the Sentry tag; trace and span IDs on OTLP log records; callers' traces continued; job tries linked to the trace that queued them. Emails and outgoing calls carry no trace.
 - **Environment, release, and deployment identifiers:** the [resource's attributes](#resource-attributes), where the image's build names its commit, and `OTEL_RESOURCE_ATTRIBUTES`; `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` (`bento@<version>+<commit>` by default from such a build) and the host's name; the log's `starting` line, with `version` and `commit`. The project adds the environment.
 - **Sampling and high-cardinality limits:** all traces kept by default (`parentbased_always_on`), job tries sampled apart from their requests; logs filtered, not sampled ([limits](../guides/observability.md#limits)).
@@ -204,21 +209,21 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 
 | Data | In telemetry? | Where, or how it is kept out |
 |---|---|---|
-| Passwords and tokens | No | Hashed, and redacted in `Debug`. Only the `x-request-id` header is recorded; `url.path` has no query. A GraphQL operation's query and variables are never recorded, only its type and the name that the client gave it |
+| Passwords and tokens | No | Hashed, and redacted in `Debug`. A request's `Authorization` header is not recorded, and `url.path` has no query. A GraphQL operation's query and variables are never recorded, only its type and the name that the client gave it |
 | Email bodies, with their links | No | Email types leave the body out of `Debug`, and since #32 the `log` transport logs `to` and `subject` only. The AWS SDK, which would log each email sent through SES at `TRACE`, records nothing past `DEBUG` (#78) |
 | Connection strings and keys | No | `Endpoint`, `BuiltinAuthConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings` and `SentryConfig` redact them in `Debug`. A bad OTLP header, `SENTRY_DSN` or `JOBS_RABBITMQ_URL` is reported by name only |
 | User ids | Yes | `url.path` (`/api/v1/users/{id}`); `user_id` and `by` in two `INFO` events, `actor.id` and `principal.id` in `change recorded`, and `user.id` and `by` in the erasure's events; not the query filters (`ownerId`, `customerId`). Sentry gets event fields, not span fields |
 | Email addresses | Rarely | `to` with `MAIL_TRANSPORT=log`; in error `details`, a cause's message that quotes an input, and before #206, a database error's detail. `bento grant-role` prints the user's address to stdout |
-| The caller's address and headers | No | Not recorded; Sentry's `send_default_pii` is off |
+| The caller's address and headers | Some headers | The server records `x-request-id`; and, while traces are exported, `traceparent`, whose ids the spans take, and `tracestate`, in which the caller may write up to 32 entries of 512 characters. A job keeps the last two. Not the address; Sentry's `send_default_pii` is off |
 | File names and contents; job payloads | No | Names travel in the query string. Payloads stay in the queue and `jobs.dead_jobs`; a `job.invalid_payload` error can quote a value. The AWS SDK, which would log the jobs on SQS at `TRACE`, records nothing past `DEBUG` (#78) |
 | Error details | Yes | `details` is the error's `Debug`: its kind, code and message, and each cause's message, never a cause's `Debug`, so not Postgres's detail, which quotes the row in a constraint error (#206). A message that quotes an input stays, such as Postgres's `invalid input syntax for type uuid: "…"` ([KI-18](known-issues.md)) |
 | SQL | Slow statements | `db.statement`, with placeholders, without bound values |
-| A caller's `baggage` | Stored with jobs | While traces are exported, unless `OTEL_PROPAGATORS=tracecontext` |
+| A caller's `baggage` | Not with jobs | The server reads it by default; a job keeps `traceparent` and `tracestate` alone ([ADR 0124](../adr/0124-keep-a-jobs-trace-without-its-callers-baggage.md)) |
 | The host's name | In Sentry | `server_name` |
 
 ## Dashboards and alerting
 
-None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`outcome` `dead`, or new `jobs.dead_jobs` rows, which include deaths at claim time); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, and `queuing jobs for overdue emails failed`; 5xx and timeouts by route; GraphQL operations that the server failed (`error.type` `internal`); readiness failures; a cache that stays out; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports.
+None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`outcome` `dead`, or new `jobs.dead_jobs` rows, which include deaths at claim time); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, by `the email provider refuses the sender: …`, which someone must act on within a day, and by `queuing jobs for overdue emails failed`; 5xx and timeouts by route; GraphQL operations that the server failed (`error.type` `internal`); readiness failures; a cache that stays out; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports.
 
 ## Monitoring the telemetry system
 
@@ -232,6 +237,7 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 |---|---|---|---|---|---|
 | Request span and metric | named after the route, continuing the caller's trace, without the query; a 5xx is an error; series by route | unit tests ([observability.rs], [telemetry.rs]) | CI | PASS | CI run |
 | GraphQL operations' spans and metric | each operation a span inside its request's, a batch's too; why it failed, by code; an error, as its request's is, when the server failed it; what its resolvers log inside it; no password or address of a sign-in | unit tests ([graphql_telemetry.rs]) | local | Local PASS | Local: 2026-12-23, for #61 |
+| Feature checks | each counted, by feature and answer, and never by caller, with a caller who is then refused; the flags that the modules are given count | unit tests ([features.rs]) and [telemetry_names.rs] | local | Local PASS | Local: 2026-12-23, for #85 |
 | Jobs, those that send emails included | each try a trace linked to the one that queued it; tries counted by outcome | unit tests ([jobs.rs], [enqueue_job.rs]) | CI | PASS | CI run |
 | Logs and Sentry | log records in their trace; the exporters' crates on stdout only; `ERROR` events as issues | unit tests ([telemetry.rs]) | CI | PASS | CI run |
 | The AWS SDK's logs | nothing of its crates' past `DEBUG`, whatever `RUST_LOG` says | `the_aws_sdk_records_nothing_past_debug_whatever_rust_log_says` ([telemetry.rs]) | local; CI | Local PASS reported in #78; CI PASS | Local: `1740422`, 2026-12-07. CI run [47944756415](https://github.com/nilesuan/bento-rs/actions/runs/47944756415/job/147067800600) on `0c1c029` (#78), 2026-12-07 |
@@ -254,7 +260,7 @@ Findings, each checked against the code:
 - Three statements had fallen behind the code, and #16 corrects them. [conventions.md](../conventions.md) named `DatabaseConfig` among the types that write a redacting `Debug`; it derives `Debug`, and `Endpoint` redacts ([config.rs]). The [guide] said stdout lines carry `trace_id`, which they do only while traces are exported, and that a dropped batch logs a warning, where the SDK also logs an `ERROR`.
 - A job that dies when claimed ([claim_jobs.rs] line 74) gets no `jobs.try.duration` point ([what is not measured](#what-is-not-measured)).
 
-Open questions for the maintainer, in the [PRD](prd.md#open-questions-and-decision): metrics of the job queue, which holds the emails' jobs too, and of dead jobs; security events; and `baggage` as a default propagator, given that jobs store it.
+Open questions for the maintainer, in the [PRD](prd.md#open-questions-and-decision): metrics of the job queue, which holds the emails' jobs too, and of dead jobs; and security events.
 
 ## Observing delivery agents
 
@@ -304,6 +310,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [error attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/error/
 [GraphQL spans]: https://opentelemetry.io/docs/specs/semconv/graphql/graphql-spans/
 [GraphQL attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/graphql/
+[feature flag attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/feature-flag/
 [service attributes]: https://opentelemetry.io/docs/specs/semconv/resource/service/
 [VCS attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/vcs/
 [guide]: ../guides/observability.md
@@ -336,6 +343,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [rabbitmq.rs]: ../../modules/jobs/infrastructure/src/rabbitmq.rs
 [upload_file.rs]: ../../modules/files/application/src/upload_file.rs
 [delete_file.rs]: ../../modules/files/application/src/delete_file.rs
+[features.rs]: ../../server/src/features.rs
 [flags.rs]: ../../modules/features/application/src/flags.rs
 [update_feature.rs]: ../../modules/features/application/src/update_feature.rs
 [audit.rs]: ../../shared/kernel/src/audit.rs

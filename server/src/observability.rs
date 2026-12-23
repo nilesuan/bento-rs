@@ -223,11 +223,23 @@ fn request_id(request: &Request) -> &str {
         .unwrap_or_default()
 }
 
+/// Sets the propagators that `OTEL_PROPAGATORS` names by default. They are the
+/// whole process's, so every test that needs some sets these.
+#[cfg(test)]
+pub(crate) fn propagate_by_default() {
+    use opentelemetry::propagation::TextMapCompositePropagator;
+    use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
+
+    opentelemetry::global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
+        Box::new(TraceContextPropagator::new()),
+        Box::new(BaggagePropagator::new()),
+    ]));
+}
+
 #[cfg(test)]
 mod tests {
     use axum::{Extension, Router, body::Body, middleware, routing::get};
     use opentelemetry::{
-        global,
         metrics::MeterProvider as _,
         trace::{SpanKind, Status, TracerProvider as _},
     };
@@ -236,7 +248,6 @@ mod tests {
             InMemoryMetricExporter, SdkMeterProvider,
             data::{AggregatedMetrics, MetricData},
         },
-        propagation::TraceContextPropagator,
         trace::{InMemorySpanExporter, SdkTracerProvider, SpanData},
     };
     use tower::{ServiceBuilder, ServiceExt};
@@ -259,7 +270,7 @@ mod tests {
     }
 
     fn observed() -> Observed {
-        global::set_text_map_propagator(TraceContextPropagator::new());
+        propagate_by_default();
         let spans = InMemorySpanExporter::default();
         let tracer = SdkTracerProvider::builder()
             .with_simple_exporter(spans.clone())

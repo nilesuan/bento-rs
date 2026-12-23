@@ -95,7 +95,8 @@ struct MailServer {
 }
 
 /// Makes a [`DeliveryError`] of a mail server's reply:
-/// `DeliveryError::temporary` or `DeliveryError::permanent`.
+/// `DeliveryError::temporary`, `DeliveryError::permanent`, or a function
+/// that makes a `DeliveryError::sender_refused`.
 type Refusal = fn(String) -> DeliveryError;
 
 #[async_trait::async_trait]
@@ -755,8 +756,9 @@ impl TestApp {
     }
 
     /// Has the mail server refuse every email from now on, for good
-    /// (`DeliveryError::permanent`) or for now (`DeliveryError::temporary`),
-    /// with a reply that repeats the address.
+    /// (`DeliveryError::permanent`), for now (`DeliveryError::temporary`) or
+    /// because of who sends it (`DeliveryError::sender_refused`), with a
+    /// reply that repeats the address.
     pub fn refuse_emails(&self, refusal: Refusal) {
         self.set_refusal(Some(refusal));
     }

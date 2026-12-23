@@ -4,7 +4,7 @@
 use axum::http::StatusCode;
 use jobs_application::Claim;
 use kernel::{Actor, PageRequest, TimeDelta};
-use notifications_domain::{DeliveryError, Notification, jobs::SEND_EMAIL};
+use notifications_domain::{DeliveryError, Notification, SenderRefusal, jobs::SEND_EMAIL};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -133,6 +133,48 @@ async fn an_email_waits_for_a_mail_server_that_is_down_but_not_for_ever() {
         panic!("one dead job, not {dead:?}");
     };
     assert_eq!(job.attempts, Notification::MAX_ATTEMPTS);
+}
+
+/// As when the provider's key was revoked, or its password changed
+/// (ADR 0102).
+#[tokio::test]
+async fn emails_wait_while_the_provider_refuses_the_sender_but_no_longer_than_a_day() {
+    let app = TestApp::in_memory().await;
+    let longest_wait = TimeDelta::minutes(15);
+    app.refuse_emails(|reply| {
+        let refusal = SenderRefusal {
+            provider: "smtp",
+            status: 535,
+        };
+        DeliveryError::sender_refused(refusal, reply)
+    });
+    app.sign_up("early@example.com").await;
+    let mut waited = TimeDelta::zero();
+    while waited < Notification::LONGEST_WAIT_FOR_SENDER {
+        app.run_jobs().await;
+        app.advance(longest_wait);
+        waited += longest_wait;
+    }
+    // The last look at the first, and the first at the last.
+    app.sign_up("late@example.com").await;
+    app.run_jobs().await;
+
+    app.accept_emails();
+    app.advance(longest_wait);
+
+    assert_eq!(delivered(&app, "late@example.com").await, 1);
+    assert_eq!(delivered(&app, "early@example.com").await, 0);
+    let dead = app
+        .modules()
+        .jobs
+        .list_dead_jobs
+        .execute(&Actor::system(), None, PageRequest::default())
+        .await
+        .expect("the dead jobs");
+    let [job] = dead.items() else {
+        panic!("one dead job, not {dead:?}");
+    };
+    assert_eq!(job.attempts, 1, "waiting cost it no try");
 }
 
 /// As when the queue did not answer as the email was queued, or an earlier

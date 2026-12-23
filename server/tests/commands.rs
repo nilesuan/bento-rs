@@ -11,7 +11,9 @@
 //! refused, while `serve` without them, and the other commands, which read
 //! none of those settings, still run. `work`, and `serve` while it runs the
 //! workers, warn once as they start with `MAIL_TRANSPORT=log` that no email
-//! is sent, and `serve` without them, which sends none, does not. A pool of
+//! is sent, and `serve` without them, which sends none, does not. Three
+//! `serve` started together on a new database all start, and create each
+//! built-in role and policy once. A pool of
 //! no connections is refused as every command starts, with an error rather
 //! than a panic. While `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each
 //! start but `migrate`'s warns so, once. With a cache server for the
@@ -1850,6 +1852,54 @@ mod binary {
                 ),
                 0,
                 "run {run}: an index was left invalid"
+            );
+        }
+    }
+
+    /// The replicas of a first deployment. Each creates the built-in roles
+    /// and policies that it finds missing (ADR 0122).
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn servers_that_start_at_once_on_a_new_database_all_start() {
+        let admin = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+
+        for run in 1..=3 {
+            let database = Database::create(&format!("start_at_once_{run}"), &admin);
+            let migrate = command(&["migrate"], &database.url, dir.path(), &files, &[])
+                .output()
+                .expect("the binary runs");
+            let stderr = String::from_utf8_lossy(&migrate.stderr);
+            assert!(migrate.status.success(), "{stderr}");
+
+            // Port 0 has each listen on a free port.
+            let env = [
+                JWT_SECRET,
+                ("APP_HOST", "127.0.0.1"),
+                ("APP_PORT", "0"),
+                ("DATABASE_RUN_MIGRATIONS", "false"),
+            ];
+            let servers: Vec<_> = (0..3)
+                .map(|_| {
+                    let serve = command(&["serve"], &database.url, dir.path(), &files, &env);
+                    thread::spawn(move || runs_until_told_to_stop(serve, "listening"))
+                })
+                .collect();
+            for server in servers {
+                server.join().expect("each server starts");
+            }
+
+            let built_ins = count(
+                &database,
+                "SELECT (SELECT count(*) FROM access.roles WHERE built_in)
+                      + (SELECT count(*) FROM access.policies WHERE built_in)",
+            );
+            assert!(built_ins > 0);
+            assert_eq!(
+                count(&database, "SELECT count(*) FROM access.changes"),
+                built_ins,
+                "run {run}: each is created, and recorded, once"
             );
         }
     }

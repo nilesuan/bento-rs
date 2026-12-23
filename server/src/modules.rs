@@ -38,7 +38,7 @@ use jobs_infrastructure::{
     InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys, PgDeadJobRepository,
     PgUniqueKeys,
 };
-use kernel::{Clock, FeatureFlags, Jobs, TimeDelta};
+use kernel::{Clock, Jobs, TimeDelta};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
@@ -66,6 +66,7 @@ use crate::{
         orders::UsersCustomerDirectory,
         users::IdentityUserSessions,
     },
+    features::CountedFlags,
     jobs::{Handlers, TracedJobs},
 };
 
@@ -718,6 +719,16 @@ impl Modules {
                  more, so a statement in them may never apply: fix or delete them"
             );
         }
+        for (role, policy) in &installed.unattached {
+            tracing::warn!(
+                %role,
+                %policy,
+                "a role that this start created lacks a policy that ships with it: a server of \
+                 an older release, which does not attach it to that role, started at the same \
+                 moment and created it. Attach it (bento attach-policy <role> <policy>), \
+                 unless an admin has just detached it"
+            );
+        }
         let authorizer = access.authorizer.clone();
 
         // jobs: modules queue work through kernel::Jobs, which this module
@@ -749,15 +760,16 @@ impl Modules {
             Arc::new(NotifierService::new(notifications.queue_email.clone()));
 
         // features: who each feature is on for. Modules ask through
-        // kernel::FeatureFlags, so none of them depends on this one.
-        let features = FeaturesUseCases::new(
+        // kernel::FeatureFlags, so none of them depends on this one, and
+        // what they ask is counted.
+        let mut features = FeaturesUseCases::new(
             authorizer.clone(),
             adapters.features,
             adapters.feature_changes,
             feature_catalog()?,
             clock.clone(),
         );
-        let flags: Arc<dyn FeatureFlags> = features.flags.clone();
+        features.flags = Arc::new(CountedFlags::new(features.flags));
 
         // users: deleting one queues a job that erases their data in every
         // module, through the erasers collected below, and ends their
@@ -786,7 +798,7 @@ impl Modules {
         ));
         let orders = OrdersUseCases::new(
             authorizer.clone(),
-            flags,
+            features.flags.clone(),
             adapters.orders,
             adapters.order_changes,
             customers,

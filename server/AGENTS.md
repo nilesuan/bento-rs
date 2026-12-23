@@ -23,6 +23,7 @@ src/attempts.rs        the identity module's limits on attempts: settings -> Att
 src/rate_limits.rs     middleware: the limits on requests to every route but the probes (APP_RATE_LIMIT_*, ADR 0084),
                        per principal or per address, counted in the attempts' store, each kind apart; a route's own in app.rs's route_limits();
                        and the check that they can be counted, as serve starts
+src/features.rs        CountedFlags, the kernel::FeatureFlags that modules ask: counts each check, the features.checks metric
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module
 src/graphql_telemetry.rs  each GraphQL operation's span and duration (ADR 0111)
@@ -36,7 +37,7 @@ tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
 tests/telemetry_names.rs  the spans, metrics and attributes that its requests and jobs export are those that
                        docs/product/observability-plan.md promises, both ways (ADR 0110). Have it do what records a new one
-tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or make the email sender they send with; the other commands still run; a listed previous JWT secret is warned of;
+tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or make the email sender they send with; the other commands still run; a listed previous JWT secret is warned of; servers that start at once on a new database all start;
                        serve and work warn once at start that MAIL_TRANSPORT=log sends no email;
                        serve and work warn once at start when the identity module's cache server may evict keys or does not say, and stop when it refuses
                        the revocation script, or, unless an identity provider keeps the accounts or every AUTH_LIMIT_* count is 0, the attempts' script; the others neither ask it
