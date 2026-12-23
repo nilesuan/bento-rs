@@ -6175,6 +6175,140 @@ impl Other {
         assert_eq!(check(&fixture.0), Ok(Vec::new()));
     }
 
+    #[test]
+    fn an_inline_modules_path_is_beside_the_file_that_declares_it() {
+        // The review of e69ae70: in a/b.rs, a file named after its module,
+        // rustc reads the `mod inner;` of `#[path = "x"] mod inline { … }`
+        // from a/x/inner.rs, where the check read a/b/x/inner.rs, and so
+        // passed a use case that never asks. A `#[path]` on an inline module
+        // is joined to the directory of the file that declares it: b/ goes
+        // in only before the first inline module without one, or a `mod`
+        // outside them. rustc 1.97.0 and 1.100.1 read each module here from
+        // the files `read` names, and none of `decoys`, with the feature `x`
+        // and without it.
+        let never = use_case(LOAD, LOAD);
+        let asks = use_case(ASK, LOAD);
+        let deeper = "#[path = \"y\"]\nmod deep {\n    mod leaf;\n}\nmod plain;\n";
+        let mut wrong = Vec::new();
+        for (file, text, between, read, decoys) in [
+            (
+                "a/b.rs",
+                "#[path = \"x\"]\nmod inline {\n    mod inner;\n}\n",
+                None,
+                &["a/x/inner.rs"][..],
+                &["a/b/x/inner.rs"][..],
+            ),
+            (
+                "a/b.rs",
+                "#[path = \"x\"]\nmod outer {\n    mod inline {\n        mod inner;\n    }\n}\n",
+                None,
+                &["a/x/inline/inner.rs"],
+                &["a/b/x/inline/inner.rs"],
+            ),
+            (
+                "a/b.rs",
+                "#[path = \"x\"]\nmod outer {\n    #[path = \"y\"]\n    mod inline {\n        mod \
+                 inner;\n    }\n}\n",
+                None,
+                &["a/x/y/inner.rs"],
+                &["a/b/x/y/inner.rs"],
+            ),
+            (
+                "a/b.rs",
+                "#[path = \"x\"]\nmod inline {\n    #[path = \"p.rs\"]\n    mod inner;\n}\n",
+                None,
+                &["a/x/p.rs"],
+                &["a/b/x/p.rs"],
+            ),
+            (
+                "a/b.rs",
+                "#[cfg_attr(feature = \"x\", path = \"x\")]\n#[cfg_attr(not(feature = \"x\"), \
+                 path = \"z\")]\nmod inline {\n    mod inner;\n}\n",
+                None,
+                &["a/x/inner.rs", "a/z/inner.rs"],
+                &["a/b/x/inner.rs", "a/b/z/inner.rs"],
+            ),
+            // The modules of a file that such an inline module holds.
+            (
+                "a/b.rs",
+                "#[path = \"x\"]\nmod inline {\n    mod inner;\n}\n",
+                Some(("a/x/inner.rs", deeper)),
+                &["a/x/y/leaf.rs", "a/x/inner/plain.rs"],
+                &["a/x/inner/y/leaf.rs", "a/x/plain.rs", "a/b/x/inner.rs"],
+            ),
+            // An inline module without a `#[path]` goes into b/ first.
+            (
+                "a/b.rs",
+                "mod outer {\n    #[path = \"x\"]\n    mod inline {\n        mod inner;\n    \
+                 }\n}\n",
+                None,
+                &["a/b/outer/x/inner.rs"],
+                &["a/outer/x/inner.rs"],
+            ),
+            (
+                "a/b.rs",
+                "mod inline {\n    #[path = \"p.rs\"]\n    mod inner;\n}\n",
+                None,
+                &["a/b/inline/p.rs"],
+                &["a/inline/p.rs"],
+            ),
+            (
+                "a/b.rs",
+                "#[path = \"p.rs\"]\nmod inner;\n",
+                None,
+                &["a/p.rs"],
+                &["a/b/p.rs"],
+            ),
+            (
+                "a/b.rs",
+                "mod inner;\n",
+                None,
+                &["a/b/inner.rs"],
+                &["a/inner.rs"],
+            ),
+            // In a `mod.rs`, b/ is the file's own directory.
+            (
+                "a/b/mod.rs",
+                "#[path = \"x\"]\nmod inline {\n    mod inner;\n}\n",
+                None,
+                &["a/b/x/inner.rs"],
+                &["a/x/inner.rs"],
+            ),
+        ] {
+            let fixture = crate::Fixture::new();
+            fixture.write(&format!("{SRC}/lib.rs"), "mod a;\n");
+            fixture.write(&format!("{SRC}/a.rs"), "mod b;\n");
+            fixture.write(&format!("{SRC}/{file}"), text);
+            if let Some((path, text)) = between {
+                fixture.write(&format!("{SRC}/{path}"), text);
+            }
+            for decoy in decoys {
+                fixture.write(&format!("{SRC}/{decoy}"), &asks);
+            }
+            for path in read {
+                fixture.write(&format!("{SRC}/{path}"), &never);
+            }
+            let found = check(&fixture.0).expect("the fixture can be read");
+            let each = read.iter().all(|path| {
+                found.iter().any(|problem| {
+                    problem.starts_with(&format!("{SRC}/{path}:"))
+                        && problem.contains("`GetInvoice::execute` takes")
+                })
+            });
+            if found.len() != read.len() || !each {
+                wrong.push(format!("{file}: {text:?}: {found:#?}"));
+            }
+            for path in read {
+                fixture.write(&format!("{SRC}/{path}"), &asks);
+            }
+            let found = check(&fixture.0).expect("the fixture can be read");
+            if !found.is_empty() {
+                wrong.push(format!("{file}: {text:?}, asking: {found:#?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A `lib.rs` whose `mod leaf;` is in `depth` inline modules, each of
     /// which a `cfg_attr` on its own feature may give a `#[path]`: `2^depth`
     /// places that rustc may read it from.
