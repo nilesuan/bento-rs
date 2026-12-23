@@ -76,9 +76,11 @@ pub struct InstalledBuiltIns {
     /// never apply. Left as they are, for an admin to fix.
     pub stale: Vec<String>,
     /// Roles that this start created, each with a policy that ships with it
-    /// and that it lacks: a server of an older release, which does not know
-    /// the role, started at the same moment and created the policy in
-    /// between. Left as they are, for an admin to attach.
+    /// and that it lacks: a server of an older release, which does not attach
+    /// the policy to that role, started at the same moment and created it in
+    /// between. Left as they are, for an admin to attach. A policy that a
+    /// later release wrote or retired since is not among them: that one may
+    /// have taken it from the role.
     pub unattached: Vec<(RoleName, PolicyName)>,
 }
 
@@ -337,7 +339,9 @@ impl InstallBuiltIns {
         }
     }
 
-    /// Reports what the roles that this start created lack. It attaches
+    /// Reports what the roles that this start created lack, of the policies
+    /// that are stored as this revision ships them: a later one that wrote
+    /// or retired a policy may have taken it from the role. It attaches
     /// nothing: a policy that an admin has detached since looks the same as
     /// one that another server created without the role (ADR 0122).
     async fn find_unattached(
@@ -345,7 +349,14 @@ impl InstallBuiltIns {
         report: &mut InstalledBuiltIns,
         shipped: &[Parsed],
     ) -> Result<(), AppError> {
-        for role in self.roles.list().await? {
+        let roles = self.roles.list().await?;
+        let stored = self.policies.list().await?;
+        let as_it_ships = |name: &PolicyName| {
+            stored.iter().any(|policy| {
+                policy.name() == name && policy.built_in_revision() == Some(self.catalog.revision())
+            })
+        };
+        for role in roles {
             let name = role.name();
             if !report.created.contains(&authorization::role(name.as_str())) {
                 continue;
@@ -354,6 +365,7 @@ impl InstallBuiltIns {
                 .iter()
                 .filter(|policy| policy.attach_to.contains(name))
                 .filter(|policy| !role.policies().contains(&policy.name))
+                .filter(|policy| as_it_ships(&policy.name))
                 .map(|policy| (name.clone(), policy.name.clone()));
             report.unattached.extend(lacks);
         }
@@ -1513,6 +1525,26 @@ mod tests {
         assert!(lacks.contains(&true) && lacks.contains(&false), "{lacks:?}");
     }
 
+    /// The older release ships `ReportsWrite` with `admin`, and the later one
+    /// has taken it away. When the older one created the role, and the later
+    /// one the policy, the role is as the later one has it, and the older one
+    /// tells no one to attach it.
+    #[tokio::test]
+    async fn says_nothing_of_a_policy_that_a_later_release_took_from_a_role() {
+        let lacks = at_each_moment(async |moment| {
+            let store = InMemoryAccessStore::default();
+            let [did, _] = start_at_once(&store, [older(), newer()], moment).await?;
+            assert_eq!(did.unattached, [], "{moment}: {did:?}");
+            let created = did
+                .created
+                .contains(&"urn:bento::access:role/admin".to_owned());
+            let attached = attached_to(&store, "admin").await;
+            Some(created && !attached.contains(&"ReportsWrite".to_owned()))
+        })
+        .await;
+        assert!(lacks.contains(&true) && lacks.contains(&false), "{lacks:?}");
+    }
+
     /// Another server creates a policy, and an admin takes it from a role
     /// before this one gets to it: this one gives it back to no role, not even
     /// to one that it created.
@@ -1820,6 +1852,7 @@ mod tests {
                 .await?;
                 let did = did.expect("it starts");
                 assert!(retired, "{moment}: it was there");
+                assert_eq!(did.unattached, [], "{moment}: nothing to attach");
                 let back = policy(&store, "ReportsRead").await.is_some();
                 let attached = attached_to(&store, "support").await;
                 assert_eq!(
@@ -1832,5 +1865,45 @@ mod tests {
             .await;
             assert!(back.contains(&true) && back.contains(&false), "{back:?}");
         }
+    }
+
+    /// The most tries that a policy takes when a later release retires it
+    /// once: an earlier release creates it, the later one deletes it, the
+    /// earlier one creates it again, and one that ships it again brings it in
+    /// step, each right before this start writes what it has decided.
+    #[tokio::test]
+    async fn a_server_starts_though_its_policy_is_retired_and_made_again_meanwhile() {
+        let rounds = at_each_moment(async |moment| {
+            let store = InMemoryAccessStore::default();
+            let theirs = Arc::new(store.clone());
+            let [creates, retires, creates_again, ships_again] = [
+                start(theirs.clone(), oldest()),
+                retiring_start(&store, []),
+                start(theirs.clone(), oldest()),
+                start(theirs, catalog_with(REPORTS_V2).at_revision(3)),
+            ]
+            .map(|other| async move {
+                other.execute().await.expect("the other server starts");
+            });
+            let (did, ()) = run(
+                |ships_again| {
+                    let meanwhile: [(usize, Meanwhile); 4] = [
+                        (moment, Box::pin(creates)),
+                        (moment + 1, Box::pin(retires)),
+                        (moment + 2, Box::pin(creates_again)),
+                        (moment + 3, ships_again),
+                    ];
+                    interrupted_start(&store, older(), meanwhile)
+                },
+                ships_again,
+            )
+            .await?;
+            did.expect("it starts");
+            let read = policy(&store, "ReportsRead").await.expect("shipped again");
+            assert_eq!(read.built_in_revision(), Some(3), "{moment}");
+            Some(())
+        })
+        .await;
+        assert!(rounds.len() > BUILT_IN_ROLES.len());
     }
 }

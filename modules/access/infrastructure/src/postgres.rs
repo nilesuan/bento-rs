@@ -356,9 +356,9 @@ impl PolicyRepository for PgAccessStore {
     }
 
     async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
-        // A later revision of the built-ins wrote what an earlier one may
-        // not overwrite: one that reads it first leaves it, and this keeps
-        // a build that started at the same moment from doing so.
+        // For what admins write: a start uses `install` and `sync`. Even so,
+        // an earlier revision of the built-ins never overwrites what a later
+        // one wrote.
         let mut tx = self.begin().await?;
         let saved_rows = sqlx::query(
             "INSERT INTO access.policies \

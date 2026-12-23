@@ -705,9 +705,9 @@ impl Modules {
                 %role,
                 %policy,
                 "a role that this start created lacks a policy that ships with it: a server of \
-                 an older release started at the same moment, and created the policy without \
-                 knowing the role. Attach it (bento attach-policy <role> <policy>), unless an \
-                 admin has just detached it"
+                 an older release, which does not attach it to that role, started at the same \
+                 moment and created it. Attach it (bento attach-policy <role> <policy>), \
+                 unless an admin has just detached it"
             );
         }
         let authorizer = access.authorizer.clone();
