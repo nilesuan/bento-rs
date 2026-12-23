@@ -25,7 +25,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0002](0002-layers-as-crates.md) | Clean-architecture layers are crates, and a test enforces the rule | accepted; amended by 0082 |
 | [0003](0003-modules-communicate-through-contracts.md) | Modules communicate through contracts and consumer-owned ports | superseded by 0014 |
 | [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted |
-| [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; amended by 0027, 0028 and 0055 |
+| [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; amended by 0027, 0028, 0055 and 0088 |
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011 and 0038, amended by 0034 |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 |
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026, 0038 and 0039 |
@@ -104,6 +104,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0081](0081-pass-a-local-step-action-until-the-repository-has-one.md) | Pass a step's local action in the workflow pin check, until the repository has one | accepted |
 | [0082](0082-list-the-external-crates-that-inner-layers-may-use.md) | List the external crates that inner layers may use, and refuse the rest | accepted |
 | [0083](0083-refuse-a-rollout-change-made-from-a-stale-read.md) | Refuse a rollout change made from a stale read, with the version its client read | accepted |
+| [0088](0088-keep-what-a-migration-creates-in-its-modules-schema.md) | Keep what a migration creates, and the bodies it writes, in its module's schema | accepted |
 | [0090](0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md) | Fail a change that breaks a REST client, by oasdiff's level ERR, unless `server/openapi-breaking.md` declares it: the REST compatibility job of pull requests and of pushes to `main` | accepted |
 | [0091](0091-prove-what-tests-cannot-cover-with-verus.md) | Prove what tests cannot cover, with Verus | accepted |
 | [0095](0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md) | End ClusterFuzzLite's listing of artifacts at the last page, and keep every target without looking for a coverage report | accepted |
