@@ -52,7 +52,7 @@ use platform::{
 use sqlx::migrate::Migrator;
 use users_application::{UserDirectoryService, UserErasers, UserRegistryService, UsersUseCases};
 use users_contracts::{UserDirectory, UserRegistry};
-use users_domain::{ChangeLog as UserChangeLog, UserRepository};
+use users_domain::{ChangeLog as UserChangeLog, Erasures as UserErasures, UserRepository};
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 
 use crate::{
@@ -379,6 +379,7 @@ impl Settings {
 struct Adapters {
     users: Arc<dyn UserRepository>,
     user_changes: Arc<dyn UserChangeLog>,
+    user_erasures: Arc<dyn UserErasures>,
     orders: Arc<dyn OrderRepository>,
     order_changes: Arc<dyn OrderChangeLog>,
     orders_cache: Arc<dyn Cache>,
@@ -440,7 +441,8 @@ impl Modules {
         let service_accounts = PgServiceAccountStore::new(identity.clone());
         let adapters = Adapters {
             users: Arc::new(users.clone()),
-            user_changes: Arc::new(users),
+            user_changes: Arc::new(users.clone()),
+            user_erasures: Arc::new(users),
             orders: Arc::new(orders.clone()),
             order_changes: Arc::new(orders),
             orders_cache: resources.module("orders")?.cache,
@@ -529,7 +531,8 @@ impl Modules {
         let refresh = InMemoryRefreshTokenRepository::default();
         let adapters = Adapters {
             users: Arc::new(users.clone()),
-            user_changes: Arc::new(users),
+            user_changes: Arc::new(users.clone()),
+            user_erasures: Arc::new(users),
             orders: orders.clone(),
             order_changes: orders,
             orders_cache: Arc::new(MemoryCache::default()),
@@ -683,6 +686,7 @@ impl Modules {
             authorizer.clone(),
             adapters.users,
             adapters.user_changes,
+            adapters.user_erasures,
             Arc::new(IdentityUserSessions::new(token_revocation)),
             queue.clone(),
             clock.clone(),
@@ -1005,6 +1009,7 @@ mod tests {
             bounded_erasure(account, erasers, Duration::from_millis(20)).unwrap();
         let handler = users_application::EraseUserData::new(
             account,
+            Arc::new(InMemoryUserRepository::default()),
             Arc::new(kernel::testing::FakeJobs::new()),
             Arc::new(kernel::SystemClock),
             erasers,
@@ -1028,8 +1033,10 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_eraser_releases_the_job_to_run_the_next_module() {
         let next = Arc::new(kernel::testing::FakeUserEraser::new());
+        let users = Arc::new(InMemoryUserRepository::default());
         let account = users_application::EraseAccount::new(
-            Arc::new(InMemoryUserRepository::default()),
+            users.clone(),
+            users,
             Arc::new(kernel::SystemClock),
         );
 

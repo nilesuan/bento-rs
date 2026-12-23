@@ -16,7 +16,7 @@ mod view;
 use std::{sync::Arc, time::Duration};
 
 use kernel::{Authorizer, ChangeRecords, Clock, JobHandler, JobKind, Jobs, UserEraser};
-use users_domain::{ChangeLog, UserRepository, UserSessions, jobs::ERASE_USER_DATA};
+use users_domain::{ChangeLog, Erasures, UserRepository, UserSessions, jobs::ERASE_USER_DATA};
 
 use crate::change_records::Records;
 
@@ -40,6 +40,7 @@ pub struct UsersUseCases {
     pub delete_user: DeleteUser,
     users: Arc<dyn UserRepository>,
     changes: Arc<dyn ChangeLog>,
+    erasures: Arc<dyn Erasures>,
     jobs: Arc<dyn Jobs>,
     clock: Arc<dyn Clock>,
 }
@@ -47,30 +48,35 @@ pub struct UsersUseCases {
 impl UsersUseCases {
     /// `authorizer` decides what each caller may do: the access module's,
     /// in the server. `changes` reads the records that `users` saves with
-    /// each deletion. `sessions` ends a deleted user's sessions: the
+    /// each deletion. `erasures` keeps the erasures that have not finished,
+    /// under whose ids no account is made (ADR 0094): the same store as
+    /// `users`, in the server. `sessions` ends a deleted user's sessions: the
     /// identity module's, in the server, through a bridge. `jobs` queues the
     /// module's jobs: the jobs module's, in the server.
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         users: Arc<dyn UserRepository>,
         changes: Arc<dyn ChangeLog>,
+        erasures: Arc<dyn Erasures>,
         sessions: Arc<dyn UserSessions>,
         jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
-            register_user: RegisterUser::new(users.clone(), clock.clone()),
+            register_user: RegisterUser::new(users.clone(), erasures.clone(), clock.clone()),
             get_user: GetUser::new(authorizer.clone(), users.clone()),
             list_users: ListUsers::new(authorizer.clone(), users.clone()),
             delete_user: DeleteUser::new(
                 authorizer,
                 users.clone(),
+                erasures.clone(),
                 sessions,
                 jobs.clone(),
                 clock.clone(),
             ),
             users,
             changes,
+            erasures,
             jobs,
             clock,
         }
@@ -86,7 +92,11 @@ impl UsersUseCases {
     /// `server` bounds it as it bounds the modules' erasers, and gives it
     /// back to [`job_handlers`](Self::job_handlers).
     pub fn account_eraser(&self) -> Arc<dyn UserEraser> {
-        Arc::new(EraseAccount::new(self.users.clone(), self.clock.clone()))
+        Arc::new(EraseAccount::new(
+            self.users.clone(),
+            self.erasures.clone(),
+            self.clock.clone(),
+        ))
     }
 
     /// The handler of each kind of job the module runs, as
@@ -107,6 +117,7 @@ impl UsersUseCases {
             ERASE_USER_DATA,
             Arc::new(EraseUserData::new(
                 account,
+                self.erasures.clone(),
                 self.jobs.clone(),
                 self.clock.clone(),
                 erasers,

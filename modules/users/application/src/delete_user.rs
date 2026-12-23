@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use kernel::{Actor, AppError, Author, Authorizer, Change, Clock, Jobs, NewJob};
 use users_domain::{
-    UserError, UserId, UserRepository, UserSessions,
+    Erasures, UserError, UserId, UserRepository, UserSessions,
     authorization::{self, DELETE_USER, GET_USER},
     jobs::ERASE_USER_DATA,
 };
@@ -30,7 +30,9 @@ use crate::erase_user_data::{DeletedBy, UserToErase};
 /// account not go, the request fails, and the job does both. The job
 /// erases at once, and again once what was running when the account went
 /// has ended; it is tried again while a module does not answer, and waits
-/// for an admin if it dies (ADR 0042).
+/// for an admin if it dies (ADR 0042). Just before the account goes, the
+/// erasure is noted in [`Erasures`]: until its latest last pass has
+/// succeeded, no account is made under the user's id (ADR 0094).
 ///
 /// The deletion is recorded with the account's, in one transaction: who
 /// deleted the user, and when (ADR 0049). A request that finds the account
@@ -42,6 +44,7 @@ use crate::erase_user_data::{DeletedBy, UserToErase};
 pub struct DeleteUser {
     authorizer: Arc<dyn Authorizer>,
     users: Arc<dyn UserRepository>,
+    erasures: Arc<dyn Erasures>,
     sessions: Arc<dyn UserSessions>,
     jobs: Arc<dyn Jobs>,
     clock: Arc<dyn Clock>,
@@ -51,6 +54,7 @@ impl DeleteUser {
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         users: Arc<dyn UserRepository>,
+        erasures: Arc<dyn Erasures>,
         sessions: Arc<dyn UserSessions>,
         jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
@@ -58,6 +62,7 @@ impl DeleteUser {
         Self {
             authorizer,
             users,
+            erasures,
             sessions,
             jobs,
             clock,
@@ -94,6 +99,7 @@ impl DeleteUser {
             deleted_at,
             deleted_by: Some(DeletedBy::of(Author::of(actor))),
             last_pass_at: None,
+            pass: None,
         };
         self.jobs
             .enqueue(NewJob::new(ERASE_USER_DATA, &erase)?)
@@ -103,6 +109,12 @@ impl DeleteUser {
         // If they cannot be ended, the request fails here, and the job
         // deletes the account and ends them (ADR 0074).
         self.sessions.end_all(user.id()).await?;
+        // The erasure, before the account: from the moment the account is
+        // gone, until the erasure has finished, none is made under its id,
+        // which a pass of the erasure would delete (ADR 0094). If it cannot
+        // be noted, the request fails here, and the job notes it as it
+        // deletes the account.
+        self.erasures.begin_erasure(user.id()).await?;
         let change = Change::new(actor, DELETE_USER, resource, deleted_at).principal(id);
         if self.users.delete(user.id(), &change).await? {
             change.trace();
@@ -126,7 +138,7 @@ mod tests {
         TimeDelta, Timestamp,
         testing::{FakeAuthorizer, FakeJobs, TracedChanges},
     };
-    use users_domain::{ChangeLog, Email, User};
+    use users_domain::{ChangeLog, Email, Erasure, User};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
@@ -247,7 +259,7 @@ mod tests {
     impl Setup {
         async fn new(authorizer: FakeAuthorizer, jobs: FakeJobs) -> Self {
             let users = Arc::new(InMemoryUserRepository::default());
-            let ada = RegisterUser::new(users.clone(), Arc::new(SystemClock))
+            let ada = RegisterUser::new(users.clone(), users.clone(), Arc::new(SystemClock))
                 .execute(RegisterUserInput {
                     id: None,
                     email: "Ada@Example.com".to_owned(),
@@ -268,6 +280,7 @@ mod tests {
         fn delete_user(&self) -> DeleteUser {
             DeleteUser::new(
                 self.authorizer.clone(),
+                self.users.clone(),
                 self.users.clone(),
                 self.sessions.clone(),
                 self.jobs.clone(),
@@ -308,6 +321,18 @@ mod tests {
             .unwrap();
 
         assert!(!setup.exists(setup.ada).await);
+        assert_eq!(
+            setup
+                .users
+                .erasure(UserId::from_uuid(setup.ada))
+                .await
+                .unwrap(),
+            Some(Erasure {
+                first_pass_done: false,
+                latest_pass: None,
+            }),
+            "her erasure has begun: no account is made under her id until it ends"
+        );
         assert_eq!(setup.sessions.ended(), [setup.ada], "her sessions ended");
         let [record] = setup.records().await.try_into().expect("one record");
         assert_eq!(
@@ -352,6 +377,7 @@ mod tests {
         let err = DeleteUser::new(
             setup.authorizer.clone(),
             Arc::new(CannotDelete(setup.users.clone())),
+            setup.users.clone(),
             setup.sessions.clone(),
             setup.jobs.clone(),
             Arc::new(FixedClock("2026-01-01T00:00:00Z".parse().unwrap())),
@@ -378,7 +404,12 @@ mod tests {
         );
         let clock = Arc::new(FixedClock("2026-01-01T00:00:05Z".parse().unwrap()));
         EraseUserData::new(
-            Arc::new(EraseAccount::new(setup.users.clone(), clock.clone())),
+            Arc::new(EraseAccount::new(
+                setup.users.clone(),
+                setup.users.clone(),
+                clock.clone(),
+            )),
+            setup.users.clone(),
             setup.jobs.clone(),
             clock,
             Vec::new(),
@@ -411,6 +442,7 @@ mod tests {
         DeleteUser::new(
             setup.authorizer.clone(),
             users,
+            setup.users.clone(),
             setup.sessions.clone(),
             setup.jobs.clone(),
             clock,
@@ -498,6 +530,15 @@ mod tests {
         assert!(allowed.jobs.enqueued().is_empty());
         assert!(denied.records().await.is_empty());
         assert!(allowed.records().await.is_empty());
+        assert_eq!(
+            denied
+                .users
+                .erasure(UserId::from_uuid(denied.ada))
+                .await
+                .unwrap(),
+            None,
+            "no erasure has begun"
+        );
     }
 
     #[tokio::test]
@@ -526,6 +567,7 @@ mod tests {
         let err = DeleteUser::new(
             setup.authorizer.clone(),
             setup.users.clone(),
+            setup.users.clone(),
             Arc::new(Sessions::down()),
             setup.jobs.clone(),
             Arc::new(SystemClock),
@@ -553,6 +595,7 @@ mod tests {
         DeleteUser::new(
             setup.authorizer.clone(),
             Arc::new(DeletedMeanwhile(setup.users.clone())),
+            setup.users.clone(),
             setup.sessions.clone(),
             setup.jobs.clone(),
             Arc::new(SystemClock),

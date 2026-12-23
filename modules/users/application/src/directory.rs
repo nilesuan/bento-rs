@@ -108,8 +108,11 @@ mod tests {
     #[tokio::test]
     async fn registered_users_can_be_found_by_id_and_email() {
         let users = Arc::new(InMemoryUserRepository::default());
-        let registry =
-            UserRegistryService::new(RegisterUser::new(users.clone(), Arc::new(SystemClock)));
+        let registry = UserRegistryService::new(RegisterUser::new(
+            users.clone(),
+            users.clone(),
+            Arc::new(SystemClock),
+        ));
         let directory = UserDirectoryService::new(users);
 
         let ada = registry
@@ -138,7 +141,11 @@ mod tests {
     #[tokio::test]
     async fn a_user_registered_under_an_id_is_registered_once() {
         let users = Arc::new(InMemoryUserRepository::default());
-        let registry = UserRegistryService::new(RegisterUser::new(users, Arc::new(SystemClock)));
+        let registry = UserRegistryService::new(RegisterUser::new(
+            users.clone(),
+            users,
+            Arc::new(SystemClock),
+        ));
         let id = Uuid::now_v7();
 
         let ada = registry

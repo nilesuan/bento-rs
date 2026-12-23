@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use kernel::{AppError, Clock};
-use users_domain::{Email, User, UserError, UserId, UserName, UserRepository};
+use users_domain::{Email, Erasures, User, UserError, UserId, UserName, UserRepository};
 use uuid::Uuid;
 
 use crate::UserView;
@@ -21,15 +21,29 @@ pub struct RegisterUserInput {
 /// Registering again under an id the caller chose returns the user who has
 /// it, unchanged, so a caller can repeat the call, and two calls racing
 /// under the same id get the same user.
+///
+/// An id the caller chose is refused with `users.erasure_pending` while the
+/// erasure of a deleted user who had it has not finished: a pass of it
+/// erases by that id, whatever account has it then (ADR 0094). Behind an
+/// identity provider, that is the same identity enrolling again.
 #[derive(Clone)]
 pub struct RegisterUser {
     users: Arc<dyn UserRepository>,
+    erasures: Arc<dyn Erasures>,
     clock: Arc<dyn Clock>,
 }
 
 impl RegisterUser {
-    pub fn new(users: Arc<dyn UserRepository>, clock: Arc<dyn Clock>) -> Self {
-        Self { users, clock }
+    pub fn new(
+        users: Arc<dyn UserRepository>,
+        erasures: Arc<dyn Erasures>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            users,
+            erasures,
+            clock,
+        }
     }
 
     pub async fn execute(&self, input: RegisterUserInput) -> Result<UserView, AppError> {
@@ -38,6 +52,11 @@ impl RegisterUser {
         let id = input.id.map(UserId::from_uuid);
         if let Some(user) = self.registered(id).await? {
             return Ok(user);
+        }
+        if let Some(id) = id
+            && self.erasures.erasure(id).await?.is_some()
+        {
+            return Err(UserError::ErasurePending.into());
         }
         if let Some(holder) = self.users.find_by_email(&email).await? {
             // A call racing this one under the same id may have registered
@@ -81,17 +100,15 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use kernel::{Change, ErrorKind, FixedClock, Page, PageRequest, Timestamp};
+    use kernel::{Change, ErrorKind, FixedClock, Page, PageRequest, SystemClock, Timestamp};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
 
     fn register_user() -> RegisterUser {
+        let users = Arc::new(InMemoryUserRepository::default());
         let now = Timestamp::from_timestamp(1_767_225_600, 0).unwrap();
-        RegisterUser::new(
-            Arc::new(InMemoryUserRepository::default()),
-            Arc::new(FixedClock(now)),
-        )
+        RegisterUser::new(users.clone(), users, Arc::new(FixedClock(now)))
     }
 
     fn input(email: &str) -> RegisterUserInput {
@@ -243,6 +260,7 @@ mod tests {
                     winner: Mutex::new(Some(winner.clone())),
                     before_email_lookup,
                 }),
+                Arc::new(InMemoryUserRepository::default()),
                 Arc::new(FixedClock(now)),
             );
 
@@ -257,6 +275,58 @@ mod tests {
                 "the winner registered before the email lookup: {before_email_lookup}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_id_is_refused_while_the_erasure_of_a_user_who_had_it_has_not_finished() {
+        let users = Arc::new(InMemoryUserRepository::default());
+        let register = RegisterUser::new(users.clone(), users.clone(), Arc::new(SystemClock));
+        let (erased, other) = (Uuid::now_v7(), Uuid::now_v7());
+        users
+            .begin_erasure(UserId::from_uuid(erased))
+            .await
+            .unwrap();
+
+        let err = register
+            .execute(input_with_id(erased, "ada@example.com"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Conflict);
+        assert_eq!(err.code(), "users.erasure_pending");
+        assert_eq!(
+            users.find_by_id(UserId::from_uuid(erased)).await.unwrap(),
+            None,
+            "no account is made"
+        );
+        assert!(
+            users
+                .find_by_email(&Email::parse("ada@example.com").unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let new = register
+            .execute(input_with_id(other, "ada@example.com"))
+            .await
+            .expect("another id is free");
+        assert_eq!(new.id, other);
+        let pass = Uuid::now_v7();
+        users
+            .set_latest_pass(UserId::from_uuid(erased), pass, true)
+            .await
+            .unwrap();
+        assert!(
+            users
+                .end_erasure(UserId::from_uuid(erased), Some(pass))
+                .await
+                .unwrap()
+        );
+        let back = register
+            .execute(input_with_id(erased, "ada.back@example.com"))
+            .await
+            .expect("once the erasure has finished");
+        assert_eq!(back.id, erased);
     }
 
     #[tokio::test]

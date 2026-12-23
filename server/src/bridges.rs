@@ -25,7 +25,6 @@ mod testing {
     use kernel::SystemClock;
     use users_application::{RegisterUser, UserDirectoryService, UserRegistryService};
     use users_contracts::{UserDirectory, UserRegistry};
-    use users_domain::UserRepository;
     use users_infrastructure::InMemoryUserRepository;
     use uuid::Uuid;
 
@@ -37,10 +36,11 @@ mod testing {
 
     impl Default for Users {
         fn default() -> Self {
-            let users: Arc<dyn UserRepository> = Arc::new(InMemoryUserRepository::default());
+            let users = Arc::new(InMemoryUserRepository::default());
             Self {
                 directory: Arc::new(UserDirectoryService::new(users.clone())),
                 registry: Arc::new(UserRegistryService::new(RegisterUser::new(
+                    users.clone(),
                     users,
                     Arc::new(SystemClock),
                 ))),

@@ -49,7 +49,7 @@ mod tests {
 
     async fn setup(authorizer: FakeAuthorizer) -> (GetUser, Arc<FakeAuthorizer>, Uuid) {
         let users = Arc::new(InMemoryUserRepository::default());
-        let ada = RegisterUser::new(users.clone(), Arc::new(SystemClock))
+        let ada = RegisterUser::new(users.clone(), users.clone(), Arc::new(SystemClock))
             .execute(RegisterUserInput {
                 id: None,
                 email: "ada@example.com".to_owned(),
