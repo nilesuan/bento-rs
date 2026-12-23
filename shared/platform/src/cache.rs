@@ -907,7 +907,7 @@ mod tests {
     use std::{
         io::{BufRead as _, BufReader, Read as _, Write as _},
         net::{Ipv4Addr, TcpListener, TcpStream},
-        sync::atomic::AtomicUsize,
+        sync::{LazyLock, atomic::AtomicUsize},
     };
 
     use tracing::instrument::WithSubscriber as _;
@@ -1376,8 +1376,18 @@ mod tests {
     /// An event's fields, by name.
     type Fields = Vec<(&'static str, String)>;
 
+    /// Two subscribers that listen to everything, and do nothing with it.
+    /// `tracing` asks who listens to a call site once, as it is first
+    /// reached, and keeps the answer. While the process has one subscriber,
+    /// it asks only the thread that gets there, which may be another test's,
+    /// without any: the WARN would then be lost to the test that looks for
+    /// it. With these it asks them all.
+    static LISTENERS: LazyLock<[tracing::Dispatch; 2]> =
+        LazyLock::new(|| [(); 2].map(|()| tracing::Dispatch::new(tracing_subscriber::registry())));
+
     impl Warnings {
         fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + use<> {
+            LazyLock::force(&LISTENERS);
             tracing_subscriber::registry().with(self.clone())
         }
 
