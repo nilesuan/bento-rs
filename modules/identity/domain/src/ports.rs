@@ -361,7 +361,12 @@ pub trait UserAccounts: Send + Sync {
 
     /// Creates a user under `id`, or returns the one who has it already,
     /// unchanged: the call can be repeated, and two calls racing under one
-    /// id get the same user. Otherwise it fails like [`register`](Self::register).
+    /// id get the same user. Otherwise it fails like [`register`](Self::register),
+    /// or, with the users module, with 409 `users.erasure_pending` while the
+    /// erasure of a deleted user who had the id goes on, and for the longest
+    /// a request or a try of a job may run, and a minute, after it has ended
+    /// (ADR 0094). Callers see it as it is: the same call succeeds once that
+    /// has passed.
     async fn register_with_id(
         &self,
         id: Uuid,
