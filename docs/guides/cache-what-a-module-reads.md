@@ -137,9 +137,10 @@ if self.cached(kid, true).is_none() && self.due() {
 
 **Over the `Cache` port, a lock is not enough.** While the cache is down, each request that waited misses again, and they load one after another: the last of 20 waits for 20 loads, not for one as it would without a lock. There, the requests for a key must share what its one load got, an error too, and not look in the cache again. Nothing in the template needs that yet, so it has no code for it. A wrapper that does can keep a tokio `OnceCell` for each load in progress. Test that:
 
-- it loads once, with the cache up, with it down, and when the source fails;
+- requests at once load once, with the cache up, with it down, and when the source fails;
+- a request that comes after that load asks the source again, unless the cache has the answer;
 - another request takes over when the one that loads is cut short;
-- nothing is kept for a key once its load has ended;
+- what the wrapper keeps does not grow with the number of keys asked for;
 - each request gets the error that it would have got alone, down to the cause that an internal one logs.
 
 Either way, give the load a timeout, as the provider's HTTP client has: every request that waits, waits for it. Each instance loads once for itself, which is few enough.
