@@ -133,8 +133,9 @@ CREATE ROLE app_migrate LOGIN;
 CREATE ROLE app_instance LOGIN;
 \password app_migrate
 \password app_instance
--- Then, for each database, naming it:
+-- Then, connected to each database, and naming it:
 GRANT CREATE ON DATABASE <database> TO app_migrate;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 
 -- As app_migrate, connected to each database:
 ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO app_instance;
@@ -142,9 +143,9 @@ ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_i
 ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO app_instance;
 ```
 
-`\password` sends each password hashed, so that it reaches neither the server's log nor psql's history. The defaults give `app_instance` what it needs on each schema and table that `app_migrate` creates in that database from then on, a new module's included; set `IN SCHEMA`, they would miss a new schema. The template makes no sequence: the line for them is for a project that does, such as with a `serial` column. A database first made before PostgreSQL 15 also lets every role create in its `public` schema: there, an administrator connects to it and runs `REVOKE CREATE ON SCHEMA public FROM PUBLIC;` too.
+`\password` sends each password hashed, so that it reaches neither the server's log nor psql's history. The defaults give `app_instance` what it needs on each schema and table that `app_migrate` creates in that database from then on, a new module's included; set `IN SCHEMA`, they would miss a new schema. The template makes no sequence: the line for them is for a project that does, such as with a `serial` column. PostgreSQL 14 and earlier let every role create in a database's `public` schema, and a server upgraded from them may still: the `REVOKE` ends that, and changes nothing elsewhere.
 
-**Where the migrations already ran,** the login that ran them owns the schemas, so it stays the migration role: put its name in place of `app_migrate`, and create only `app_instance`. An administrator runs the revoke on `public` in these databases too, if they were first made before PostgreSQL 15. Connected as that login to each database, run the three defaults above, then grant what exists, naming the modules' schemas in that database, which `\dn` lists:
+**Where the migrations already ran,** the login that ran them owns the schemas, so it stays the migration role: put its name in place of `app_migrate`, and create only `app_instance`. An administrator runs the two lines for each database here too. Connected as that login to each database, run the three defaults above, then grant what exists, naming the modules' schemas in that database, which `\dn` lists:
 
 ```sql
 GRANT USAGE ON SCHEMA <schemas> TO app_instance;
