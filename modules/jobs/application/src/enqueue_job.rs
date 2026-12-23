@@ -41,12 +41,15 @@ impl EnqueueJob {
     /// than [`MAX_PAYLOAD_BYTES`]: both are bugs.
     ///
     /// A job unique by a key takes the key first. While another job of its
-    /// kind holds the key, this queues nothing and returns that job's id,
-    /// even while that job is still being queued, which may yet fail. The
-    /// key is taken for [`QUEUING_HOLD`], and kept until its [`key_expiry`]
-    /// once the job is queued: if queuing fails, the key is released again,
-    /// and if this is dropped before it ends, as with a request whose client
-    /// goes away, the key frees itself soon.
+    /// kind holds the key, this queues nothing and returns that job's id. It
+    /// first waits to see that job queued, and fails after a few seconds if
+    /// it is not: the id it returns is always that of a job that was queued.
+    ///
+    /// The key is taken for [`QUEUING_HOLD`], and kept until its
+    /// [`key_expiry`] once the job is queued. If queuing fails, the key is
+    /// released again. If this is dropped before it ends, nothing releases
+    /// the key: `server` runs it in a task of its own, so that a request
+    /// that ends early does not drop it.
     pub async fn execute(&self, job: NewJob, trace: Option<String>) -> Result<Uuid, AppError> {
         let kind = job.kind().name();
         if self.catalog.find(kind).is_none() {
@@ -147,7 +150,7 @@ pub(crate) async fn refresh<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error as _;
+    use std::{error::Error as _, time::Duration};
 
     use jobs_domain::KEY_HOLD;
     use kernel::{ErrorKind, TimeDelta};
@@ -337,21 +340,14 @@ mod tests {
         assert_eq!(dispatch(&jobs, at(1) + KEY_HOLD, "files/1").await, expired);
     }
 
-    /// A queue that takes no job.
-    enum Broken {
-        /// Every call fails.
-        Down,
-        /// No call ends, as when a broker short of memory holds back those
-        /// who publish to it.
-        Stuck,
-    }
+    /// A queue that takes no job: each call fails, once this long has
+    /// passed.
+    struct Broken(Duration);
 
     impl Broken {
         async fn answer<T>(&self) -> Result<T, AppError> {
-            match self {
-                Self::Down => Err(internal("the queue did not answer")),
-                Self::Stuck => std::future::pending().await,
-            }
+            tokio::time::sleep(self.0).await;
+            Err(internal("the queue did not answer"))
         }
     }
 
@@ -393,10 +389,11 @@ mod tests {
         }
     }
 
-    /// Queues to `queue`, with the clock at 0 and `jobs`' keys.
-    fn broken(jobs: &Jobs, queue: Broken) -> EnqueueJob {
+    /// Queues to a [`Broken`] queue that takes `answers_after` to fail, with
+    /// the clock at 0 and `jobs`' keys.
+    fn broken(jobs: &Jobs, answers_after: Duration) -> EnqueueJob {
         EnqueueJob::new(
-            Arc::new(queue),
+            Arc::new(Broken(answers_after)),
             jobs.keys.clone(),
             Arc::new(JobCatalog::new([DELETE_CONTENT]).unwrap()),
             Arc::new(kernel::FixedClock(at(0))),
@@ -406,7 +403,7 @@ mod tests {
     #[tokio::test]
     async fn a_dispatch_that_fails_to_queue_frees_the_key_it_took() {
         let jobs = Jobs::new();
-        let down = broken(&jobs, Broken::Down);
+        let down = broken(&jobs, Duration::ZERO);
 
         let err = down.execute(unique("files/1"), None).await.unwrap_err();
         let id = dispatch(&jobs, at(1), "files/1").await;
@@ -416,20 +413,52 @@ mod tests {
         assert_eq!(claimed[0].job().id(), id, "queued: the key was free");
     }
 
-    /// The server drops a request whose client goes away, and with it a
-    /// dispatch that waits for the queue. Nothing is left to free its key,
-    /// so it must not hold back the next dispatches for long.
+    #[tokio::test(start_paused = true)]
+    async fn a_dispatch_waits_for_one_that_queues_the_same_job_and_queues_it_if_that_fails() {
+        let jobs = Jobs::new();
+        let slow = broken(&jobs, Duration::from_secs(1));
+
+        let (first, second) = tokio::join!(
+            slow.execute(unique("files/1"), None),
+            dispatch(&jobs, at(0), "files/1"),
+        );
+
+        assert_eq!(first.unwrap_err().kind(), ErrorKind::Internal);
+        let claimed = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+        assert_eq!(claimed.len(), 1, "the second queued a job");
+        assert_eq!(claimed[0].job().id(), second);
+    }
+
+    /// Its id would say that the work is queued, which it may never be.
+    #[tokio::test(start_paused = true)]
+    async fn a_dispatch_is_not_given_the_id_of_a_job_that_is_still_being_queued() {
+        let jobs = Jobs::new();
+        let slower = broken(&jobs, Duration::from_secs(10));
+        let working = jobs.at(at(0)).enqueue_job;
+
+        let (_, second) = tokio::join!(
+            slower.execute(unique("files/1"), None),
+            working.execute(unique("files/1"), None),
+        );
+
+        let err = second.unwrap_err();
+        let source = err.source().map(ToString::to_string).unwrap_or_default();
+        assert!(source.ends_with("still being queued after 5s"), "{source}");
+        let queued = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+        assert!(queued.is_empty(), "{queued:?}");
+    }
+
+    /// Nothing is left to free the key of a dispatch that is dropped, as
+    /// when its instance stops, so it must not hold back the next dispatches
+    /// for long.
     #[tokio::test]
     async fn a_dispatch_cut_short_before_it_queues_its_job_holds_the_key_a_minute_at_most() {
         let jobs = Jobs::new();
-        let stuck = broken(&jobs, Broken::Stuck);
+        let stuck = broken(&jobs, Duration::from_secs(3_600));
         let tomorrow = unique("files/1").at(at(86_400));
 
-        let cut_short = tokio::time::timeout(
-            std::time::Duration::from_millis(10),
-            stuck.execute(tomorrow, None),
-        )
-        .await;
+        let cut_short =
+            tokio::time::timeout(Duration::from_millis(10), stuck.execute(tomorrow, None)).await;
         assert!(cut_short.is_err(), "dropped while it queues the job");
         let id = dispatch(&jobs, at(60), "files/1").await;
 

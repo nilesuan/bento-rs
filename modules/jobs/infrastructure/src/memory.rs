@@ -11,6 +11,8 @@ use jobs_domain::{
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 use uuid::Uuid;
 
+use crate::wait::Wait;
+
 /// [`JobQueue`] kept in memory, for tests and for running the server
 /// without a database. Behaves like [`PgJobQueue`](crate::PgJobQueue),
 /// within one process.
@@ -159,15 +161,44 @@ fn with(
 
 /// [`UniqueKeys`] kept in memory, for tests and for running the server
 /// without a database. Behaves like [`PgUniqueKeys`](crate::PgUniqueKeys):
-/// each call holds the lock throughout, so calls made at once give a key to
-/// one job.
+/// the lock gives a key to one of the calls made at once.
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryUniqueKeys {
-    keys: Arc<Mutex<HeldKeys>>,
+    keys: Arc<Mutex<HashMap<(String, UniqueKey), Held>>>,
 }
 
-/// The job that holds each key of each kind, and when the key expires.
-type HeldKeys = HashMap<(String, UniqueKey), (JobId, Timestamp)>;
+/// What holds a key of a kind: a job, queued or about to be, until the key
+/// expires.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    job: JobId,
+    queued: bool,
+    expires_at: Timestamp,
+}
+
+impl InMemoryUniqueKeys {
+    /// Gives `key` to `job` if it is free, and returns what holds it then.
+    fn take_if_free(
+        &self,
+        kind: &str,
+        key: UniqueKey,
+        job: JobId,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Held {
+        let taken = Held {
+            job,
+            queued: false,
+            expires_at: until,
+        };
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = keys.entry((kind.to_owned(), key)).or_insert(taken);
+        if held.expires_at <= now {
+            *held = taken;
+        }
+        *held
+    }
+}
 
 #[async_trait]
 impl UniqueKeys for InMemoryUniqueKeys {
@@ -179,12 +210,14 @@ impl UniqueKeys for InMemoryUniqueKeys {
         now: Timestamp,
         until: Timestamp,
     ) -> Result<JobId, AppError> {
-        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-        let held = keys.entry((kind.to_owned(), key)).or_insert((job, until));
-        if held.1 <= now {
-            *held = (job, until);
+        let mut wait = Wait::new();
+        loop {
+            let held = self.take_if_free(kind, key, job, now, until);
+            if held.job == job || held.queued {
+                return Ok(held.job);
+            }
+            wait.for_the_queuing_of(held.job).await?;
         }
-        Ok(held.0)
     }
 
     async fn refresh(
@@ -194,11 +227,12 @@ impl UniqueKeys for InMemoryUniqueKeys {
     ) -> Result<(), AppError> {
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         for (kind, key, job) in held {
-            if let Some((_, expires_at)) = keys
+            if let Some(held) = keys
                 .get_mut(&((*kind).to_owned(), *key))
-                .filter(|(holder, _)| holder == job)
+                .filter(|held| held.job == *job)
             {
-                *expires_at = (*expires_at).max(until);
+                held.queued = true;
+                held.expires_at = held.expires_at.max(until);
             }
         }
         Ok(())
@@ -207,7 +241,7 @@ impl UniqueKeys for InMemoryUniqueKeys {
     async fn release(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError> {
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
         let slot = (kind.to_owned(), key);
-        if keys.get(&slot).is_some_and(|held| held.0 == job) {
+        if keys.get(&slot).is_some_and(|held| held.job == job) {
             keys.remove(&slot);
         }
         Ok(())

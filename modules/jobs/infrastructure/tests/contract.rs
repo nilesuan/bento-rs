@@ -577,7 +577,13 @@ mod queue {
 
 /// Which job holds each unique key, whatever queue the jobs wait in.
 mod keys {
-    use std::collections::HashSet;
+    use std::{
+        collections::HashSet,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    use kernel::ErrorKind;
 
     use super::*;
 
@@ -588,9 +594,12 @@ mod keys {
             keys_kept_together_are_each_kept_for_the_job_that_holds_it,
             only_the_job_that_holds_a_key_releases_it,
             takes_made_at_once_give_the_key_to_one_job,
+            a_take_waits_to_see_the_job_that_holds_the_key_queued,
+            a_take_that_waits_takes_the_key_once_it_is_released,
+            a_take_fails_if_the_job_that_holds_the_key_is_not_queued_in_time,
         ];
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         in_memory() => InMemoryUniqueKeys::default();
 
         #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
@@ -601,9 +610,31 @@ mod keys {
     const SWEEP: &str = "reports:Sweep";
     const BUILD: &str = "reports:Build";
 
+    /// How long a job is still being queued while a take waits for it.
+    const A_MOMENT: Duration = Duration::from_millis(50);
+
     /// To the microsecond, as Postgres keeps a time.
     fn now() -> Timestamp {
         SystemClock.now().trunc_subsecs(6)
+    }
+
+    /// Takes `key` for `job` of [`SWEEP`], and keeps it as a dispatch does
+    /// once it has queued the job it took the key for. Returns the job that
+    /// holds the key.
+    async fn dispatch(
+        keys: &dyn UniqueKeys,
+        key: UniqueKey,
+        job: JobId,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> JobId {
+        let holder = keys.take(SWEEP, key, job, now, until).await.expect("take");
+        if holder == job {
+            keys.refresh(&[(SWEEP, key, job)], until)
+                .await
+                .expect("refresh");
+        }
+        holder
     }
 
     async fn a_key_is_held_by_one_job_of_its_kind(keys: &dyn UniqueKeys) {
@@ -611,12 +642,7 @@ mod keys {
         let until = now + TimeDelta::hours(1);
         let (first, second) = (JobId::generate(), JobId::generate());
 
-        assert_eq!(
-            keys.take(SWEEP, key, first, now, until)
-                .await
-                .expect("take"),
-            first
-        );
+        assert_eq!(dispatch(keys, key, first, now, until).await, first);
         assert_eq!(
             keys.take(SWEEP, key, second, now, until)
                 .await
@@ -738,9 +764,7 @@ mod keys {
         let (now, key) = (now(), UniqueKey::of("reports/1"));
         let until = now + TimeDelta::hours(1);
         let (first, second) = (JobId::generate(), JobId::generate());
-        keys.take(SWEEP, key, first, now, until)
-            .await
-            .expect("take");
+        dispatch(keys, key, first, now, until).await;
 
         keys.release(SWEEP, key, second).await.expect("release");
         keys.release(BUILD, key, first).await.expect("release");
@@ -780,18 +804,84 @@ mod keys {
         .expect("take");
 
         let (a, b, c, d) = tokio::join!(
-            keys.take(SWEEP, key, jobs[0], now, until),
-            keys.take(SWEEP, key, jobs[1], now, until),
-            keys.take(SWEEP, key, jobs[2], now, until),
-            keys.take(SWEEP, key, jobs[3], now, until),
+            dispatch(keys, key, jobs[0], now, until),
+            dispatch(keys, key, jobs[1], now, until),
+            dispatch(keys, key, jobs[2], now, until),
+            dispatch(keys, key, jobs[3], now, until),
         );
 
-        let holders: HashSet<JobId> = [a, b, c, d]
-            .into_iter()
-            .map(|held| held.expect("take"))
-            .collect();
+        let holders = HashSet::from([a, b, c, d]);
         assert_eq!(holders.len(), 1, "one holder: {holders:?}");
         assert!(holders.is_subset(&jobs.iter().copied().collect()));
+    }
+
+    /// The first two jobs of a test that takes one key for each: the first
+    /// holds it, and is still being queued.
+    async fn first_being_queued(keys: &dyn UniqueKeys, key: UniqueKey, now: Timestamp) -> JobId {
+        let first = JobId::generate();
+        let until = now + TimeDelta::minutes(1);
+        let taken = keys.take(SWEEP, key, first, now, until).await;
+        assert_eq!(taken.expect("take"), first);
+        first
+    }
+
+    async fn a_take_waits_to_see_the_job_that_holds_the_key_queued(keys: &dyn UniqueKeys) {
+        let (now, key) = (now(), UniqueKey::of("reports/1"));
+        let until = now + TimeDelta::hours(1);
+        let first = first_being_queued(keys, key, now).await;
+        let queued = AtomicBool::new(false);
+
+        let (holder, ()) = tokio::join!(
+            async {
+                let holder = keys.take(SWEEP, key, JobId::generate(), now, until).await;
+                assert!(queued.load(Ordering::SeqCst), "it did not wait");
+                holder
+            },
+            async {
+                tokio::time::sleep(A_MOMENT).await;
+                queued.store(true, Ordering::SeqCst);
+                keys.refresh(&[(SWEEP, key, first)], until)
+                    .await
+                    .expect("refresh");
+            },
+        );
+
+        assert_eq!(holder.expect("take"), first);
+    }
+
+    async fn a_take_that_waits_takes_the_key_once_it_is_released(keys: &dyn UniqueKeys) {
+        let (now, key) = (now(), UniqueKey::of("reports/1"));
+        let until = now + TimeDelta::hours(1);
+        let first = first_being_queued(keys, key, now).await;
+        let second = JobId::generate();
+
+        let (holder, released) = tokio::join!(keys.take(SWEEP, key, second, now, until), async {
+            tokio::time::sleep(A_MOMENT).await;
+            keys.release(SWEEP, key, first).await
+        },);
+
+        released.expect("release");
+        assert_eq!(holder.expect("take"), second);
+    }
+
+    async fn a_take_fails_if_the_job_that_holds_the_key_is_not_queued_in_time(
+        keys: &dyn UniqueKeys,
+    ) {
+        let (now, key) = (now(), UniqueKey::of("reports/1"));
+        let until = now + TimeDelta::hours(1);
+        let first = first_being_queued(keys, key, now).await;
+
+        let taken = keys.take(SWEEP, key, JobId::generate(), now, until).await;
+
+        let err = taken.expect_err("no job is queued");
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(
+            keys.take(SWEEP, key, first, now, until)
+                .await
+                .expect("take"),
+            first,
+            "its key still"
+        );
     }
 }
 

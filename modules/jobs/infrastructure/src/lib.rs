@@ -15,6 +15,7 @@ mod message;
 mod postgres;
 mod rabbitmq;
 mod sqs;
+mod wait;
 
 pub use memory::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
 pub use postgres::{PgDeadJobRepository, PgJobQueue, PgUniqueKeys};

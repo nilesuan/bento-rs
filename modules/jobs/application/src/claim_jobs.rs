@@ -86,7 +86,7 @@ impl ClaimJobs {
                 break;
             }
             // Once the store of keys fails, the claims that follow ask it
-            // nothing: each call may wait 5 seconds for a connection.
+            // nothing: each call may wait 5 seconds for an answer.
             keys_answer = keys_answer
                 && refresh(
                     &*self.keys,

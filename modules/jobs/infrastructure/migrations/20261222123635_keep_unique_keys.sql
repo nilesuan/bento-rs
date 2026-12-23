@@ -26,6 +26,9 @@ CREATE TABLE jobs.unique_keys (
     kind text NOT NULL,
     key_hash bytea NOT NULL CHECK (octet_length(key_hash) = 32),
     job_id uuid NOT NULL,
+    -- False while the dispatch that took the key queues the job, which may
+    -- fail: another dispatch waits to see, and never counts on the job.
+    queued boolean NOT NULL,
     expires_at timestamptz NOT NULL,
     UNIQUE (kind, key_hash)
 );

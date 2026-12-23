@@ -29,6 +29,8 @@ platform = { workspace = true, features = ["testing"] }
 # The contract of unique keys runs the use cases that take, keep and release
 # them over each queue: a test may use any crate of its own module.
 jobs-application.workspace = true
+# `test-util`: tests that stop the clock, so that a wait takes no time.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

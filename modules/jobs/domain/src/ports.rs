@@ -88,11 +88,16 @@ pub trait JobQueue: Send + Sync {
 /// Keys are kept as hashes ([`UniqueKey`]).
 #[async_trait]
 pub trait UniqueKeys: Send + Sync {
-    /// Takes `key` of `kind` for `job`, to expire at `until`, unless another
-    /// job holds it at `now`: one whose key expires after `now`. An expired
-    /// key is free. Returns the job that holds the key once this is done:
-    /// `job` if it took it, the other job if not. Calls made at once, from
-    /// any number of instances, give the key to one job.
+    /// Takes `key` of `kind` for `job`, which is about to be queued, to
+    /// expire at `until`, unless another job holds it at `now`: one whose
+    /// key expires after `now`. An expired key is free. Calls made at once,
+    /// from any number of instances, give the key to one job.
+    ///
+    /// Returns the job that holds the key once this is done: `job` if it
+    /// took it, or another that is queued. While another is still being
+    /// queued, which may fail, this waits to see, until that job is queued
+    /// ([`refresh`](Self::refresh)) or frees the key. After a few seconds of
+    /// that it fails, rather than name a job that may never run.
     async fn take(
         &self,
         kind: &str,
@@ -102,11 +107,12 @@ pub trait UniqueKeys: Send + Sync {
         until: Timestamp,
     ) -> Result<JobId, AppError>;
 
-    /// Has each of `held`, a kind, its key and a job, expire no earlier than
-    /// `until`, if that job holds the key, as it does after the key expired
-    /// while no other job took it. Changes nothing for the others. One call
-    /// for them all: a worker keeps the keys of every job it claimed before
-    /// it runs any, while their leases run.
+    /// Keeps each of `held`, a kind, its key and a job that is queued: the
+    /// key expires no earlier than `until`, if that job holds it, as it does
+    /// after the key expired while no other job took it. Changes nothing for
+    /// the others. One call for them all, which fails after a few seconds
+    /// without an answer: a worker keeps the keys of every job it claimed
+    /// before it runs any, while their leases run.
     async fn refresh(
         &self,
         held: &[(&str, UniqueKey, JobId)],

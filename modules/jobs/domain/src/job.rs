@@ -76,11 +76,11 @@ pub const KEY_HOLD: TimeDelta = TimeDelta::hours(1);
 /// How long a dispatch holds a job's unique key while it queues the job.
 /// Once the job is queued, the key is kept until its [`key_expiry`].
 ///
-/// A dispatch may stop in between, as when the client of its request goes
-/// away or its instance stops. No job then releases the key, which holds
-/// back the dispatches with it for this long and no longer, however far
-/// ahead the job was due. A queue that takes longer than this to take the
-/// job lets another dispatch with the key queue one too.
+/// A dispatch may stop in between, as when its instance does. No job then
+/// releases the key, which holds back the dispatches with it for this long
+/// and no longer, however far ahead the job was due. A dispatch that takes
+/// longer than this lets another with the key queue a job too, so `server`
+/// gives up on one that does.
 pub const QUEUING_HOLD: TimeDelta = TimeDelta::minutes(1);
 
 /// When the unique key of a job next due at `due` expires: [`KEY_HOLD`]

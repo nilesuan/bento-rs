@@ -200,8 +200,11 @@ pub trait Jobs: Send + Sync {
     ///
     /// A job [unique by a key](NewJob::unique_by) is queued only while no
     /// job of its kind with that key waits or runs: otherwise nothing is
-    /// queued, and this returns the id of the job that does. A key is held
-    /// for up to an hour past its job's time, as `unique_by` says.
+    /// queued, and this returns the id of the job that does. While another
+    /// call is still queuing that job, this waits for it, and fails after a
+    /// few seconds: the id it returns is always that of a job that was
+    /// queued. A key is held for up to an hour past its job's time, as
+    /// `unique_by` says.
     async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError>;
 }
 
