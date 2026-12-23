@@ -9,7 +9,10 @@
 //! becomes a [`DeadJob`], kept in the [`DeadJobRepository`] until an admin
 //! retries or deletes it. A worker that does not know a job's kind, such as
 //! an older release's during a rollout, passes it over for a worker that
-//! does, for up to [`UNKNOWN_KIND_PATIENCE`].
+//! does, for up to [`UNKNOWN_KIND_PATIENCE`]. A job may be unique by a key
+//! among the jobs of its kind: its [`UniqueKey`] is kept in [`UniqueKeys`]
+//! while it waits or runs, whatever the queue, for up to [`KEY_HOLD`] past
+//! the time it is next due.
 
 pub mod authorization;
 mod catalog;
@@ -20,7 +23,8 @@ mod ports;
 pub use catalog::{JobCatalog, LONGEST_TIMEOUT};
 pub use error::JobsError;
 pub use job::{
-    ClaimedJob, DeadJob, JobId, Lease, MAX_ERROR_CHARS, MAX_PAYLOAD_BYTES, QueuedJob,
-    UNKNOWN_KIND_PATIENCE, clip_error, pass_over_delay, retry_delay,
+    ClaimedJob, DeadJob, JobId, KEY_HOLD, Lease, MAX_ERROR_CHARS, MAX_PAYLOAD_BYTES, QUEUING_HOLD,
+    QueuedJob, UNKNOWN_KIND_PATIENCE, UniqueKey, clip_error, key_expiry, pass_over_delay,
+    retry_delay,
 };
-pub use ports::{ChangeLog, DeadJobRepository, JobQueue};
+pub use ports::{ChangeLog, DeadJobRepository, JobQueue, UniqueKeys};
