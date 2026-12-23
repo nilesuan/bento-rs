@@ -20,9 +20,9 @@ use identity_application::{
     ServiceAccountDirectoryService, SessionSettings, TokenRevocationService,
 };
 use identity_domain::{
-    AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository, CredentialRepository,
-    ExternalIdentityRepository, OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository,
-    RevokedTokens, ServiceAccountRepository,
+    AttemptKeys, AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository,
+    CredentialRepository, ExternalIdentityRepository, OneTimeTokenRepository, PasswordHasher,
+    RefreshTokenRepository, RevokedTokens, ServiceAccountRepository,
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, EmailIdentityMailer, InMemoryAttemptLimiter,
@@ -38,7 +38,7 @@ use jobs_infrastructure::{
     InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys, PgDeadJobRepository,
     PgUniqueKeys,
 };
-use kernel::{Clock, FeatureFlags, Jobs, TimeDelta};
+use kernel::{Clock, Jobs, TimeDelta};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
@@ -66,6 +66,7 @@ use crate::{
         orders::UsersCustomerDirectory,
         users::IdentityUserSessions,
     },
+    features::CountedFlags,
     jobs::{Handlers, TracedJobs},
 };
 
@@ -378,6 +379,18 @@ impl Settings {
         }
     }
 
+    /// The keys that the limits on attempts count by, derived from
+    /// `AUTH_ATTEMPTS_KEY` or `AUTH_JWT_SECRET` ([`attempts_key`]), which
+    /// every instance shares, or `None` when an identity provider keeps the
+    /// accounts, and this server has no such secret. The limits on requests
+    /// count by them too (ADR 0084).
+    pub fn attempt_keys(&self) -> Option<&AttemptKeys> {
+        match &self.authentication {
+            Authentication::Builtin { attempts, .. } => Some(&attempts.keys),
+            Authentication::Provider { .. } => None,
+        }
+    }
+
     /// The same settings, with the limits on attempts that `limits` sets.
     /// Does nothing when an identity provider keeps the accounts.
     pub fn with_attempt_limits(mut self, limits: impl FnOnce(&mut AttemptLimits)) -> Self {
@@ -480,6 +493,12 @@ impl Modules {
         let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
         let identity = database("identity")?;
         let identity_cache = resources.module("identity")?.cache_server;
+        // Apart from the list of revoked tokens, which each signed-in
+        // request asks: anyone can make attempts, as many at once as they
+        // like, and neither their counts nor what each asks the list before
+        // it gets a token must hold it up (ADR 0084).
+        let attempt_counts = resources.cache_server_apart("identity")?;
+        let list_begins = resources.cache_server_apart("identity")?;
         let service_accounts = PgServiceAccountStore::new(identity.clone());
         let adapters = Adapters {
             users: Arc::new(users.clone()),
@@ -508,8 +527,8 @@ impl Modules {
             service_accounts: Arc::new(service_accounts.clone()),
             identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
-            attempts: attempt_limiter(identity_cache.clone()),
-            revoked_tokens: revoked_tokens(identity_cache, &*clock),
+            attempts: attempt_limiter(attempt_counts),
+            revoked_tokens: revoked_tokens(identity_cache.zip(list_begins), &*clock),
             job_queue,
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
@@ -700,6 +719,16 @@ impl Modules {
                  more, so a statement in them may never apply: fix or delete them"
             );
         }
+        for (role, policy) in &installed.unattached {
+            tracing::warn!(
+                %role,
+                %policy,
+                "a role that this start created lacks a policy that ships with it: a server of \
+                 an older release, which does not attach it to that role, started at the same \
+                 moment and created it. Attach it (bento attach-policy <role> <policy>), \
+                 unless an admin has just detached it"
+            );
+        }
         let authorizer = access.authorizer.clone();
 
         // jobs: modules queue work through kernel::Jobs, which this module
@@ -731,15 +760,16 @@ impl Modules {
             Arc::new(NotifierService::new(notifications.queue_email.clone()));
 
         // features: who each feature is on for. Modules ask through
-        // kernel::FeatureFlags, so none of them depends on this one.
-        let features = FeaturesUseCases::new(
+        // kernel::FeatureFlags, so none of them depends on this one, and
+        // what they ask is counted.
+        let mut features = FeaturesUseCases::new(
             authorizer.clone(),
             adapters.features,
             adapters.feature_changes,
             feature_catalog()?,
             clock.clone(),
         );
-        let flags: Arc<dyn FeatureFlags> = features.flags.clone();
+        features.flags = Arc::new(CountedFlags::new(features.flags));
 
         // users: deleting one queues a job that erases their data in every
         // module, through the erasers collected below, and ends their
@@ -768,7 +798,7 @@ impl Modules {
         ));
         let orders = OrdersUseCases::new(
             authorizer.clone(),
-            flags,
+            features.flags.clone(),
             adapters.orders,
             adapters.order_changes,
             customers,
@@ -967,16 +997,21 @@ impl Modules {
 /// when there is none, which begins as the process starts. Whether that
 /// server may evict the list's entries, [`check_eviction_policy`] asks, and
 /// whether it runs the list's script, [`check_revocation_script`], and what
-/// reads the list, [`check_revocation_reads`].
-fn revoked_tokens(cache_server: Option<RedisCache>, clock: &dyn Clock) -> Arc<dyn RevokedTokens> {
-    let Some(server) = cache_server else {
+/// reads the list, [`check_revocation_reads`]. `cache_server` is that server
+/// over two connections: the module's own, and one apart for what anyone who
+/// tries to sign in has the server ask the list.
+fn revoked_tokens(
+    cache_server: Option<(RedisCache, RedisCache)>,
+    clock: &dyn Clock,
+) -> Arc<dyn RevokedTokens> {
+    let Some((server, apart)) = cache_server else {
         tracing::info!(
             "revoked access tokens are kept in this process: with more than one instance, \
              set CACHE_URL or IDENTITY_CACHE_URL so that every instance refuses them"
         );
         return Arc::new(InMemoryRevokedTokens::starting_at(clock.now()));
     };
-    Arc::new(RedisRevokedTokens::new(server))
+    Arc::new(RedisRevokedTokens::new(server).with_begin_apart(apart))
 }
 
 /// Warns when the identity module's cache server may evict an entry of the

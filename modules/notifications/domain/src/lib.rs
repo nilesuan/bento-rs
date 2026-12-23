@@ -13,5 +13,8 @@ mod ports;
 
 pub use email::{Email, EmailAddress, Subject};
 pub use error::NotificationError;
-pub use notification::{DeliveryError, Message, Notification, NotificationId, NotificationStatus};
+pub use notification::{
+    DeliveryError, DeliveryErrorKind, Message, Notification, NotificationId, NotificationStatus,
+    SenderRefusal,
+};
 pub use ports::{Claim, DeliveryHold, EmailSender, NotificationRepository};

@@ -31,7 +31,7 @@ use reqwest::{StatusCode, Url};
 
 use crate::{
     MailSetupError,
-    api::{bounded, chain, is_final, is_this_machine},
+    api::{bounded, chain, failure, is_this_machine},
 };
 
 /// The longest a connection to SES may take to open.
@@ -62,10 +62,12 @@ pub struct SesSettings {
 /// if one is named.
 ///
 /// It sorts failures as [`ApiEmailSender`](crate::ApiEmailSender) does, by
-/// the HTTP status of SES's answer. A 4xx is permanent, so the email fails
-/// at once, unless it is 408, 420, 425 or 429: a message SES rejects
-/// (`MessageRejected`), an identity it has not verified, or a request it
-/// does not allow would be refused again. Anything else is tried again:
+/// the HTTP status of SES's answer. A 403 refuses the sender, so the email
+/// waits: its credentials are wrong or have expired, or its role lacks
+/// `ses:SendEmail`. Any other 4xx is permanent, so the email fails at once,
+/// unless it is 408, 420, 425 or 429: a message SES rejects
+/// (`MessageRejected`), an identity it has not verified, or an account that
+/// it has paused would be refused again. Anything else is tried again:
 /// SES could not be reached, took too long, held the account to its
 /// sending rate or daily quota (a `ThrottlingException`, which comes with a
 /// 400, or `TooManyRequestsException`, a 429) or failed (5xx). The SDK's
@@ -334,11 +336,10 @@ fn answered(
         (None, None) => "no details".to_owned(),
     };
     let reason = format!("SES answered {status}: {}", bounded(words));
-    if is_final(status) && !is_throttling(code) {
-        Err(DeliveryError::permanent(reason))
-    } else {
-        Err(DeliveryError::temporary(reason))
+    if is_throttling(code) {
+        return Err(DeliveryError::temporary(reason));
     }
+    Err(failure("SES", status, reason))
 }
 
 /// The error that an `x-amzn-ErrorType` header names, as the SDK reads it:
@@ -403,7 +404,10 @@ fn encoded_words(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use aws_sdk_sesv2::config::{Credentials, SharedCredentialsProvider};
-    use notifications_domain::{EmailAddress, Subject};
+    use notifications_domain::{
+        DeliveryErrorKind::{self, Permanent, SenderRefused, Temporary},
+        EmailAddress, SenderRefusal, Subject,
+    };
     use serde_json::json;
     use tokio::net::TcpListener;
 
@@ -527,30 +531,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn what_ses_refuses_is_not_tried_again() {
+    async fn what_ses_refuses_is_not_tried_again_until_it_accepts_the_sender() {
         let api = FakeApi::start().await;
         let sender = sender(api.url(), SesSettings::default());
-        for (status, error_type, message) in [
+        let refused = SenderRefused(SenderRefusal {
+            provider: "SES",
+            status: 403,
+        });
+        for (status, error_type, message, kind) in [
             (
                 400,
                 "MessageRejected:http://internal.amazon.com/coral/com.amazonaws.services.email/",
                 "Email address is not verified. The following identities failed the check \
                  in region EU-WEST-1: no-reply@shop.example",
+                Permanent,
             ),
             (
                 400,
                 "MailFromDomainNotVerifiedException",
                 "The MAIL FROM domain is not verified.",
+                Permanent,
             ),
             (
                 403,
                 "AccessDeniedException",
                 "User is not authorized to perform: ses:SendEmail",
+                refused,
+            ),
+            (
+                403,
+                "UnrecognizedClientException",
+                "The security token included in the request is invalid.",
+                refused,
             ),
             (
                 404,
                 "NotFoundException",
                 "Configuration set <transactional> does not exist.",
+                Permanent,
             ),
         ] {
             api.answer_with_headers(
@@ -561,7 +579,7 @@ mod tests {
 
             let err = sender.send(&email(), later()).await.unwrap_err();
 
-            assert!(err.permanent, "{status} {error_type}: {err:?}");
+            assert_eq!(err.kind, kind, "{error_type}: {err:?}");
             let code = error_type.split(':').next().unwrap();
             assert!(
                 err.reason.starts_with(&format!("SES answered {status} "))
@@ -581,7 +599,7 @@ mod tests {
 
             let err = sender.send(&email(), later()).await.unwrap_err();
 
-            assert!(!err.permanent, "{status}: {err:?}");
+            assert_eq!(err.kind, Temporary, "{status}: {err:?}");
             assert!(err.reason.contains(&status.to_string()), "{}", err.reason);
         }
 
@@ -591,7 +609,7 @@ mod tests {
             r#"{"message": "Too many requests have been made to the operation."}"#,
         );
         let err = sender.send(&email(), later()).await.unwrap_err();
-        assert!(!err.permanent, "{err:?}");
+        assert_eq!(err.kind, Temporary, "{err:?}");
         assert_eq!(
             err.reason,
             "SES answered 429 Too Many Requests: TooManyRequestsException: Too many requests \
@@ -618,7 +636,7 @@ mod tests {
 
             let err = sender.send(&email(), later()).await.unwrap_err();
 
-            assert!(!err.permanent, "{body}: {err:?}");
+            assert_eq!(err.kind, Temporary, "{body}: {err:?}");
             assert!(
                 err.reason
                     .starts_with("SES answered 400 Bad Request: ThrottlingException: "),
@@ -639,7 +657,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(!err.permanent, "{err:?}");
+        assert_eq!(err.kind, Temporary, "{err:?}");
         assert!(
             err.reason.starts_with("SES could not be reached: "),
             "{}",
@@ -660,7 +678,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(!err.permanent, "{err:?}");
+        assert_eq!(err.kind, Temporary, "{err:?}");
         assert!(
             err.reason
                 .starts_with("SES could not be reached: no answer within"),
@@ -684,18 +702,21 @@ mod tests {
 
         api.answer_cut_short(400);
         let err = sender.send(&email(), later()).await.unwrap_err();
-        assert!(err.permanent, "{err:?}");
+        assert_eq!(err.kind, Permanent, "{err:?}");
 
         api.answer_cut_short(503);
         let err = sender.send(&email(), later()).await.unwrap_err();
-        assert!(!err.permanent, "{err:?}");
+        assert_eq!(err.kind, Temporary, "{err:?}");
     }
 
     #[tokio::test]
     async fn an_answer_cut_short_is_still_read_by_its_error_type() {
         let api = FakeApi::start().await;
         let sender = sender(api.url(), SesSettings::default());
-        for (error, permanent) in [("ThrottlingException", false), ("MessageRejected", true)] {
+        for (error, kind) in [
+            ("ThrottlingException", Temporary),
+            ("MessageRejected", Permanent),
+        ] {
             let header = format!("aws.ses#{error}:http://internal.amazon.com/coral/");
             api.answer_part(
                 400,
@@ -706,7 +727,7 @@ mod tests {
 
             let err = sender.send(&email(), later()).await.unwrap_err();
 
-            assert_eq!(err.permanent, permanent, "{error}: {err:?}");
+            assert_eq!(err.kind, kind, "{error}: {err:?}");
             assert_eq!(err.reason, format!("SES answered 400 Bad Request: {error}"));
         }
     }
@@ -729,26 +750,37 @@ mod tests {
             .await
             .unwrap_or_else(|err| panic!("SES took it, so it is sent: {err:?}"));
 
-        for (status, error, permanent, reason) in [
+        let refused = SenderRefusal {
+            provider: "SES",
+            status: 403,
+        };
+        let answers: [(_, _, DeliveryErrorKind, _); 4] = [
             (
                 400,
                 "MessageRejected",
-                true,
+                Permanent,
                 "SES answered 400 Bad Request: MessageRejected",
             ),
             (
                 400,
                 "ThrottlingException",
-                false,
+                Temporary,
                 "SES answered 400 Bad Request: ThrottlingException",
+            ),
+            (
+                403,
+                "AccessDeniedException",
+                SenderRefused(refused),
+                "SES answered 403 Forbidden: AccessDeniedException",
             ),
             (
                 503,
                 "",
-                false,
+                Temporary,
                 "SES answered 503 Service Unavailable: no details",
             ),
-        ] {
+        ];
+        for (status, error, kind, reason) in answers {
             let headers = [("x-amzn-ErrorType", error)];
             let headers = if error.is_empty() {
                 &[][..]
@@ -764,7 +796,7 @@ mod tests {
 
             let err = sender.send(&email(), soon()).await.unwrap_err();
 
-            assert_eq!(err.permanent, permanent, "{status} {error}: {err:?}");
+            assert_eq!(err.kind, kind, "{status} {error}: {err:?}");
             assert_eq!(err.reason, reason);
         }
     }
@@ -795,7 +827,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(!err.permanent, "{err:?}");
+        assert_eq!(err.kind, Temporary, "{err:?}");
         assert_eq!(
             err.reason,
             "not sent: SES's endpoint, from AWS_ENDPOINT_URL_SESV2 or AWS_ENDPOINT_URL, \
@@ -814,7 +846,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(!err.permanent, "{err:?}");
+        assert_eq!(err.kind, Temporary, "{err:?}");
         assert_eq!(api.requests().len(), 1);
         assert!(elsewhere.requests().is_empty(), "the email went elsewhere");
     }
@@ -828,7 +860,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(!err.permanent, "{err:?}");
+        assert_eq!(err.kind, Temporary, "{err:?}");
         assert!(api.requests().is_empty());
     }
 

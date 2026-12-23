@@ -52,11 +52,18 @@ pub struct File {
 /// an agent reads. A folder or a file it cannot read is one more problem,
 /// and the others are still reported.
 pub fn check(root: &Path) -> Vec<String> {
+    let (files, mut problems) = read(root);
+    problems.extend(self::problems(&files));
+    problems
+}
+
+/// The instruction files under `root`, and a message for each folder or file
+/// that could not be read.
+pub(crate) fn read(root: &Path) -> (Vec<File>, Vec<String>) {
     let mut files = Vec::new();
     let mut unreadable = Vec::new();
     collect(root, Path::new(""), &mut files, &mut unreadable);
-    unreadable.extend(problems(&files));
-    unreadable
+    (files, unreadable)
 }
 
 /// Adds the instruction files in `dir`, relative to `root`, and in the
@@ -505,7 +512,28 @@ mod tests {
     }
 
     #[test]
-    fn collecting_skips_build_output_and_other_checkouts() {
+    fn checking_names_what_is_wrong_and_what_it_could_not_read() {
+        let fixture = crate::Fixture::new();
+        fixture.write("AGENTS.md", "root");
+        fs::write(fixture.0.join("CLAUDE.md"), [0xff]).expect("a file that is not text");
+
+        let problems = check(&fixture.0);
+
+        let [unreadable, unpaired] = problems.as_slice() else {
+            panic!("two problems: {problems:#?}");
+        };
+        assert!(
+            unreadable.starts_with("Could not read ") && unreadable.contains("CLAUDE.md"),
+            "{unreadable}"
+        );
+        assert!(
+            unpaired.starts_with("AGENTS.md has no CLAUDE.md beside it"),
+            "{unpaired}"
+        );
+    }
+
+    #[test]
+    fn reading_skips_build_output_and_other_checkouts() {
         let fixture = crate::Fixture::new();
         fixture.write("AGENTS.md", "root");
         fixture.write(".github/AGENTS.md", "workflows");
@@ -514,8 +542,7 @@ mod tests {
         fixture.write(".claude/worktrees/other/AGENTS.md", "another checkout");
         fixture.write("modules/notes.md", "not an instruction file");
 
-        let (mut files, mut unreadable) = (Vec::new(), Vec::new());
-        collect(&fixture.0, Path::new(""), &mut files, &mut unreadable);
+        let (files, unreadable) = read(&fixture.0);
 
         assert_eq!(unreadable, Vec::<String>::new());
         let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();

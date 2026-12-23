@@ -4,10 +4,11 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
 
 - **Never send from a use case.** Post to the outbox, through the module's own port and a bridge, as identity does. A `notifications:SendEmail` job then sends it, in up to 8 tries ([ADR 0103](../../docs/adr/0103-send-email-through-jobs.md)).
 - **The job says when to try, the outbox whether there is something to send.** The job's payload is the email's id alone, and its error never says why a send failed: admins read both, and a mail server's reply often repeats the address. The reason goes in the outbox's `last_error`.
-- **A sender says whether a failure is final**, with `DeliveryError::permanent` or `DeliveryError::temporary`, the one exception to rule 6 ([ADR 0034](../../docs/adr/0034-delivery-errors.md)):
-  - a refusal, such as an address the provider rejects, fails the email at once;
-  - an outage, a timeout or a rate limit is tried again;
-  - over an API, a 4xx answer is final, except 408, 420, 425 and 429, and a provider's own rate limit that comes with another status, such as SES's 400 `ThrottlingException`;
+- **A sender says what a failure means**, with a `DeliveryError`, the one exception to rule 6 ([ADR 0034](../../docs/adr/0034-delivery-errors.md)):
+  - `permanent`: a refusal, such as an address the provider rejects, fails the email at once;
+  - `temporary`: an outage, a timeout or a rate limit is tried again;
+  - `sender_refused`: an API's 401 or 403, or a refused SMTP login, is no email's fault, so it waits, for a day at most ([ADR 0102](../../docs/adr/0102-keep-emails-while-the-provider-refuses-the-sender.md));
+  - over an API, any other 4xx is permanent, except 408, 420, 425 and 429, and a provider's own rate limit that comes with another status, such as SES's 400 `ThrottlingException`;
   - over an API, the status of an answer stands, even when its body is cut short or never ends: an email that the provider took is not sent again.
 
   Keep that rule the same for every sender.
