@@ -199,14 +199,21 @@ impl UserEraser for EraseAccount {
 /// run has succeeded, and a try that fails after that holds it again until
 /// a run succeeds once more. Ended before, the erasure would free the id,
 /// and that run's next try, noting another erasure, would delete an account
-/// made since under the id. A last
-/// pass that an earlier release queued carries no id either, and erases as
-/// it did. It ends the erasure only if no last pass is its latest, as when a
-/// worker of the earlier release ran the first pass of a deletion that this
-/// release noted, and the erasure began before that pass was due: a later
-/// erasure of the id, such as that of an account made since under it and
-/// deleted in turn, goes on, and its own passes erase what that account
-/// made, and end it.
+/// made since under the id. A run after which no try comes holds it for
+/// good, with no job left, until an admin releases the id (RB-05 step 6):
+/// as when SQS hands such a pass out twice, the second copy begins after
+/// the first has succeeded, so that the last pass the first queued erases
+/// nothing, and its worker stops mid-try once the first has deleted the
+/// message. A failed try is tried again: SQS and RabbitMQ send a new
+/// message for it, and Postgres keeps the job for the copy that holds it.
+///
+/// A last pass that an earlier release queued carries no id either, and
+/// erases as it did. It ends the erasure only if no last pass is its
+/// latest, as when a worker of the earlier release ran the first pass of a
+/// deletion that this release noted, and the erasure began before that pass
+/// was due: a later erasure of the id, such as that of an account made
+/// since under it and deleted in turn, goes on, and its own passes erase
+/// what that account made, and end it.
 pub struct EraseUserData {
     account: Arc<dyn UserEraser>,
     erasures: Arc<dyn Erasures>,
