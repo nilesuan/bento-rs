@@ -104,7 +104,7 @@ pub fn check(root: &Path) -> Vec<String> {
 }
 
 /// Whether GitHub reads the file called `name` as a workflow.
-fn is_workflow(name: &str) -> bool {
+pub(crate) fn is_workflow(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.ends_with(".yml") || name.ends_with(".yaml")
 }
@@ -1239,7 +1239,7 @@ fn quoted(text: &str) -> Option<(String, &str)> {
 
 /// `line` without its comment: from a `#` at its start, or after white
 /// space, that no quotes hold.
-fn uncommented(line: &str) -> &str {
+pub(crate) fn uncommented(line: &str) -> &str {
     let mut quote = None;
     let mut previous = ' ';
     let mut characters = line.char_indices();
