@@ -14,8 +14,8 @@
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 
 use kernel::{
-    Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId, TimeDelta,
-    Timestamp,
+    Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
+    TimeAndId, TimeDelta, Timestamp,
 };
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
@@ -33,6 +33,7 @@ kernel::contract_tests! {
         refuses_a_second_user_with_the_same_id,
         lists_users_newest_first,
         pages_through_users_both_ways,
+        a_cursor_from_before_4714_bc_is_older_than_every_user,
         a_new_user_does_not_move_the_next_page,
         users_registered_in_one_microsecond_are_listed_by_id,
         deleting_a_user_forgets_them_and_frees_their_email,
@@ -272,6 +273,26 @@ async fn pages_through_users_both_ways(users: &dyn UserRepository) {
     let last = page(PageRequest::last(2)).await;
     assert_eq!(last.items(), &all[3..]);
     assert!(last.has_previous() && !last.has_next());
+}
+
+/// A client can make up a cursor, with a time that Postgres refuses: one
+/// from before 4714 BC. No user is older than it.
+async fn a_cursor_from_before_4714_bc_is_older_than_every_user(users: &dyn UserRepository) {
+    let all = five_users(users).await;
+    let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+    let page = |request: Result<PageRequest, AppError>| async {
+        users
+            .list(request.expect("a valid page"))
+            .await
+            .expect("list")
+    };
+
+    let after = page(PageRequest::after(cursor.clone(), 2)).await;
+    assert!(after.items().is_empty() && !after.has_next());
+
+    let before = page(PageRequest::before(cursor, 2)).await;
+    assert_eq!(before.items(), &all[3..], "the oldest");
+    assert!(before.has_previous(), "newer ones come before them");
 }
 
 /// Postgres keeps time to the microsecond, so users registered within one
