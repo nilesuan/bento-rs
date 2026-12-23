@@ -7,6 +7,7 @@ use axum::{
 };
 use kernel::{AppError, ErrorKind};
 use serde::Serialize;
+use utoipa::ToSchema;
 
 /// An [`AppError`] on its way out over HTTP. Handlers return [`ApiResult`]
 /// and use `?` on use-case results.
@@ -21,14 +22,23 @@ impl From<AppError> for ApiError {
     }
 }
 
-/// RFC 9457 problem details, plus our stable `code`.
-#[derive(Serialize)]
-struct Problem<'a> {
+/// RFC 9457 problem details, plus our stable `code`: the body of every
+/// error but the OAuth token endpoint's, as `application/problem+json`.
+// The OpenAPI document's `Problem`, which `crate::ApiConventions` gives
+// every operation as its `default` response.
+#[derive(Serialize, ToSchema)]
+pub struct Problem<'a> {
+    /// Always `about:blank`: the status and the `code` say what went wrong.
     #[serde(rename = "type")]
     problem_type: &'static str,
+    /// The status's reason phrase, such as `Not Found`.
     title: &'static str,
+    /// The HTTP status code.
     status: u16,
+    /// What went wrong, for a person to read. It may change: never match on it.
     detail: &'a str,
+    /// The stable code of the error, such as `users.email_taken`. Once
+    /// shipped, it never changes: match on it.
     code: &'a str,
 }
 
@@ -154,10 +164,13 @@ fn graphql_code(kind: ErrorKind) -> &'static str {
 }
 
 /// Internal errors are logged here, at the edge, with their source; the
-/// caller only gets the generic message. The source is logged twice: in
-/// `error` as an error, whose type and causes let error trackers such as
-/// Sentry tell one failure from another, and in `details` in full, since
-/// a JSON log keeps only an error's message.
+/// caller only gets the generic message. The source is the event's
+/// `error`, as an error, whose type and causes let error trackers such as
+/// Sentry tell one failure from another. `details` holds the
+/// [`AppError`]'s `Debug`: its kind and code, and the message of each of
+/// its causes, since a JSON log keeps only an error's message. It holds no
+/// cause's own `Debug`, which may quote what no log may: a database
+/// error's quotes the values of the row that broke a constraint.
 ///
 /// [`ApiError`] and [`graphql_error`] call it. A route that answers in a
 /// form of its own, as OAuth's token endpoint does, calls it before it
@@ -165,7 +178,7 @@ fn graphql_code(kind: ErrorKind) -> &'static str {
 pub fn log_if_internal(err: &AppError) {
     if err.kind() == ErrorKind::Internal {
         match err.source() {
-            Some(source) => tracing::error!(error = source, details = ?source, "internal error"),
+            Some(source) => tracing::error!(error = source, details = ?err, "internal error"),
             None => tracing::error!(details = ?err, "internal error"),
         }
     }
@@ -173,10 +186,67 @@ pub fn log_if_internal(err: &AppError) {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt;
+
     use async_graphql::Value;
     use axum::body::to_bytes;
+    use kernel::testing::TracedErrors;
 
     use super::*;
+
+    const VIOLATION: &str = r#"duplicate key value violates unique constraint "users_email_key""#;
+
+    /// What Postgres answers a second sign-up with the same address, as
+    /// sqlx holds it: its message names the constraint that the row broke,
+    /// and only its `Debug` quotes the row's values, in Postgres's detail.
+    struct UniqueViolation;
+
+    impl fmt::Display for UniqueViolation {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(VIOLATION)
+        }
+    }
+
+    impl fmt::Debug for UniqueViolation {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("PgDatabaseError")
+                .field("message", &VIOLATION)
+                .field("detail", &"Key (email)=(ada@example.com) already exists.")
+                .field("constraint", &"users_email_key")
+                .finish()
+        }
+    }
+
+    impl std::error::Error for UniqueViolation {}
+
+    /// Error trackers get the cause as the error; the logs get the rest in
+    /// `details`, each cause's message among it, but never what only a
+    /// cause's `Debug` holds.
+    #[test]
+    fn an_internal_error_is_logged_without_what_only_its_causes_debug_holds() {
+        let traced = TracedErrors::start();
+        let email_taken = || AppError::internal(UniqueViolation);
+
+        drop(ApiError(email_taken()).into_response());
+        drop(graphql_error(email_taken()));
+
+        let events = traced.events();
+        assert_eq!(
+            events.len(),
+            2,
+            "one over REST, one over GraphQL: {events:?}"
+        );
+        for event in &events {
+            assert_eq!(event.message, "internal error");
+            assert_eq!(event.errors["error"], [VIOLATION]);
+            let details = &event.fields["details"];
+            assert!(!details.contains("ada@example.com"), "{details}");
+            assert!(
+                details.contains("Internal") && details.contains("users_email_key"),
+                "{details}"
+            );
+        }
+    }
 
     #[test]
     fn waits_are_whole_seconds_rounded_up() {

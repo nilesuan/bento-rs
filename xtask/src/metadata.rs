@@ -8,11 +8,16 @@ use std::{
 };
 
 use serde::Deserialize;
+use serde_json::Value;
 
 #[derive(Deserialize)]
 pub(crate) struct Metadata {
     pub workspace_root: PathBuf,
+    pub target_directory: PathBuf,
     pub packages: Vec<Package>,
+    /// The root manifest's `[workspace.metadata]`.
+    #[serde(default)]
+    pub metadata: Value,
 }
 
 #[derive(Deserialize)]
@@ -22,6 +27,9 @@ pub(crate) struct Package {
     pub dependencies: Vec<Dependency>,
     #[serde(default)]
     pub targets: Vec<Target>,
+    /// Its manifest's `[package.metadata]`.
+    #[serde(default)]
+    pub metadata: Value,
 }
 
 /// What a package builds: its library, a binary, a test, a benchmark, an

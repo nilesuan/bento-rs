@@ -22,6 +22,7 @@ mod condition;
 mod document;
 mod error;
 mod evaluation;
+mod glob;
 mod group;
 mod id;
 mod pattern;

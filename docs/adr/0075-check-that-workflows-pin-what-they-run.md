@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-16
 - Amends [0030](0030-pin-scan-and-sign-the-image.md) and [0059](0059-check-the-workflows-security-with-zizmor.md)
+- Amended by [0081](0081-pass-a-local-step-action-until-the-repository-has-one.md): a step's local action, `uses: ./…`, passes, as the repository has none, until the issue that adds the first composite or local action decides whether the check refuses one
 
 ## Context
 

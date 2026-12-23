@@ -12,8 +12,10 @@ mod catalog;
 mod error;
 mod ports;
 mod rollout;
+mod version;
 
 pub use catalog::{FeatureCatalog, FeatureCatalogError};
 pub use error::FeatureError;
 pub use ports::{ChangeLog, FeatureStore};
 pub use rollout::{FeatureState, Rollout, bucket};
+pub use version::RolloutVersion;

@@ -9,9 +9,11 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
+use identity_contracts::TokenRevocation;
 use identity_domain::{
     AccessClaims, Account, Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter,
     ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, Limit, Password,
@@ -33,7 +35,7 @@ use uuid::Uuid;
 use crate::{
     AccountUseCases, AttemptLimits, IdentityPorts, IdentityUseCases, NewClientSecret,
     ProviderPorts, ProviderSettings, ServiceAccountUseCases, Session, SessionSettings, SignInInput,
-    SignUpInput,
+    SignUpInput, TokenRevocationService,
 };
 
 /// The password every test user signs up with.
@@ -349,6 +351,119 @@ impl RevokedTokens for UnreachableRevokedTokens {
         _: Timestamp,
     ) -> Result<bool, AppError> {
         Err(unreachable())
+    }
+}
+
+/// A list of revoked tokens that notes how long it is asked to keep each
+/// principal on it, and passes every call on to `inner`.
+pub struct NotedRevocations {
+    inner: Arc<dyn RevokedTokens>,
+    principals: Mutex<Vec<(Uuid, TimeDelta)>>,
+}
+
+impl NotedRevocations {
+    pub fn new(inner: Arc<dyn RevokedTokens>) -> Self {
+        Self {
+            inner,
+            principals: Mutex::default(),
+        }
+    }
+
+    /// Each principal it was asked to keep on the list, with for how long,
+    /// in order.
+    pub fn principals(&self) -> Vec<(Uuid, TimeDelta)> {
+        self.principals.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl RevokedTokens for NotedRevocations {
+    async fn revoke_sessions(
+        &self,
+        sessions: &[SessionId],
+        ttl: TimeDelta,
+    ) -> Result<(), AppError> {
+        self.inner.revoke_sessions(sessions, ttl).await
+    }
+
+    async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError> {
+        self.principals.lock().unwrap().push((principal, ttl));
+        self.inner.revoke_principal(principal, ttl).await
+    }
+
+    async fn is_revoked(
+        &self,
+        principal: Uuid,
+        session: Option<SessionId>,
+        issued_at: Timestamp,
+    ) -> Result<bool, AppError> {
+        self.inner.is_revoked(principal, session, issued_at).await
+    }
+}
+
+/// A clock that a test moves on, as the time that a request takes passes.
+pub struct MovingClock(Mutex<Timestamp>);
+
+impl MovingClock {
+    pub fn at(now: Timestamp) -> Self {
+        Self(Mutex::new(now))
+    }
+
+    pub fn advance(&self, by: TimeDelta) {
+        let mut now = self.0.lock().unwrap();
+        *now += by;
+    }
+}
+
+impl Clock for MovingClock {
+    fn now(&self) -> Timestamp {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// Deletes a user while a flow that has found, or made, their account
+/// goes on. As `DeleteUser` does, on an instance whose requests may run for
+/// `request_timeout`, it lists them, through [`TokenRevocationService`],
+/// at the harness's time, then removes their account. Then the flow's own
+/// clock, which starts at the harness's time too, moves on by `then`: the
+/// time the flow takes to issue its token, on an instance whose requests
+/// may run that long.
+pub struct DeletedWhileUnderWay {
+    users: Arc<Accounts>,
+    revocation: TokenRevocationService,
+    noted: Arc<NotedRevocations>,
+    /// The clock of the flow under way.
+    pub clock: Arc<MovingClock>,
+    then: TimeDelta,
+}
+
+impl DeletedWhileUnderWay {
+    pub fn new(harness: &Harness, request_timeout: Duration, then: TimeDelta) -> Self {
+        let noted = Arc::new(NotedRevocations::new(harness.ports().revoked_tokens));
+        Self {
+            users: harness.users.clone(),
+            revocation: TokenRevocationService::new(noted.clone(), request_timeout),
+            noted,
+            clock: Arc::new(MovingClock::at(harness.now())),
+            then,
+        }
+    }
+
+    pub async fn delete(&self, id: Uuid) -> Result<(), AppError> {
+        self.revocation.revoke_user(id).await?;
+        self.users.remove(id);
+        self.clock.advance(self.then);
+        Ok(())
+    }
+
+    /// Until when the user it deleted, the only one, stays listed, on the
+    /// harness's clock.
+    pub fn listed_until(&self, harness: &Harness) -> Timestamp {
+        let noted = self.noted.principals();
+        let [(_, kept_for)] = noted[..] else {
+            panic!("one revocation: {noted:?}");
+        };
+        harness.now() + kept_for
     }
 }
 
