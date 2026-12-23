@@ -108,6 +108,21 @@ jobs:
         run: |
           read -ra packages <<< "$PACKAGES"
           cargo clippy "${packages[@]}" --all-targets --locked -- -D warnings
+      # A new project starts with `cargo xtask rename`, which puts its name
+      # wherever the template's stands. Code that counts on that name's
+      # length, or holds it in an identifier, where a project's may have a
+      # dash, compiles here and not there (#312). It comes last, since it
+      # renames this checkout. A project made from the template is no
+      # template itself, and skips it.
+      - name: Check that a renamed copy compiles
+        if: github.event.repository.is_template
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo --locked xtask rename my-api
+          if ! cargo check "${packages[@]}" --all-targets --locked; then
+            echo "::error::This compiles, but not once \`cargo xtask rename my-api\` has put my-api wherever the template's name stands. Keep that name out of identifiers, and out of text whose length or bytes the code counts on."
+            exit 1
+          fi
 
   # The base of the test pyramid: every test of the affected packages that
   # needs no service. The domain's and the use cases', each port's contract
