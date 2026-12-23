@@ -187,7 +187,8 @@ mod tests {
     /// Hashes as `inner` does, but takes two minutes on the reset's clock,
     /// as a reset may on an instance whose requests may run that long.
     /// Meanwhile the session of `refresh_token` refreshes, on the same
-    /// clock, as a client may while the reset runs.
+    /// clock, as a client may while the reset runs. A reset only hashes,
+    /// so it checks no password.
     struct RefreshedWhileHashing {
         inner: Arc<dyn PasswordHasher>,
         clock: Arc<MovingClock>,
@@ -205,12 +206,12 @@ mod tests {
             self.inner.hash(password).await
         }
 
-        async fn verify(&self, password: &str, hash: &PasswordHash) -> Result<bool, AppError> {
-            self.inner.verify(password, hash).await
+        async fn verify(&self, _: &str, _: &PasswordHash) -> Result<bool, AppError> {
+            unreachable!("a reset only hashes")
         }
 
-        async fn verify_decoy(&self, password: &str) -> Result<(), AppError> {
-            self.inner.verify_decoy(password).await
+        async fn verify_decoy(&self, _: &str) -> Result<(), AppError> {
+            unreachable!("a reset only hashes")
         }
     }
 
