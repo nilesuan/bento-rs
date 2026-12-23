@@ -24,6 +24,14 @@ use database::Database;
 mod binary {
     use super::*;
 
+    /// `grant-role` for a user id that nobody has, and what it says of it.
+    const GRANT_ROLE: [&str; 3] = [
+        "grant-role",
+        "01a23e7c-fcbf-77c7-b536-cd57d9f17e3f",
+        "admin",
+    ];
+    const NO_USER: &str = "no user has the id 01a23e7c-fcbf-77c7-b536-cd57d9f17e3f";
+
     /// The binary, run in `dir` with only these variables and `env`, so that
     /// a `.env` above `dir` changes nothing that matters. It logs JSON.
     fn bento(args: &[&str], database: &str, dir: &Path, env: &[(&str, &str)]) -> Output {
@@ -71,7 +79,6 @@ mod binary {
             ("MAIL_TRANSPORT", "smtp"),
             ("MAIL_SMTP_URL", "smtp://localhost:1025"),
         ];
-        let grant_role = ["grant-role", "nobody@example.com", "admin"];
 
         let migrate = bento(&["migrate"], &database.url, dir.path(), &log);
         assert!(
@@ -82,14 +89,14 @@ mod binary {
         assert_eq!(warnings(&migrate), 0, "migrate sends no email");
 
         // Through startup, with every module wired, to its own error.
-        let with_log = bento(&grant_role, &database.url, dir.path(), &log);
+        let with_log = bento(&GRANT_ROLE, &database.url, dir.path(), &log);
         let stderr = String::from_utf8_lossy(&with_log.stderr);
-        assert!(stderr.contains("no user has the email"), "{stderr}");
+        assert!(stderr.contains(NO_USER), "{stderr}");
         assert_eq!(warnings(&with_log), 1);
 
-        let with_smtp = bento(&grant_role, &database.url, dir.path(), &smtp);
+        let with_smtp = bento(&GRANT_ROLE, &database.url, dir.path(), &smtp);
         let stderr = String::from_utf8_lossy(&with_smtp.stderr);
-        assert!(stderr.contains("no user has the email"), "{stderr}");
+        assert!(stderr.contains(NO_USER), "{stderr}");
         assert_eq!(warnings(&with_smtp), 0);
     }
 
@@ -109,7 +116,6 @@ mod binary {
             ]
         };
         let elsewhere = with("http://app.example.com");
-        let grant_role = ["grant-role", "nobody@example.com", "admin"];
 
         let migrate = bento(&["migrate"], &database.url, dir.path(), &elsewhere);
         assert!(
@@ -124,21 +130,21 @@ mod binary {
         );
 
         // Through startup, with every module wired, to its own error.
-        let off_machine = bento(&grant_role, &database.url, dir.path(), &elsewhere);
+        let off_machine = bento(&GRANT_ROLE, &database.url, dir.path(), &elsewhere);
         let stderr = String::from_utf8_lossy(&off_machine.stderr);
-        assert!(stderr.contains("no user has the email"), "{stderr}");
+        assert!(stderr.contains(NO_USER), "{stderr}");
         assert_eq!(warnings_that_say(&off_machine, "APP_WEB_URL is http"), 1);
         let stdout = String::from_utf8_lossy(&off_machine.stdout);
         assert!(!stdout.contains("app.example.com"), "{stdout}");
 
         let on_machine = bento(
-            &grant_role,
+            &GRANT_ROLE,
             &database.url,
             dir.path(),
             &with("http://localhost:3000"),
         );
         let stderr = String::from_utf8_lossy(&on_machine.stderr);
-        assert!(stderr.contains("no user has the email"), "{stderr}");
+        assert!(stderr.contains(NO_USER), "{stderr}");
         assert_eq!(warnings_that_say(&on_machine, "APP_WEB_URL"), 0);
     }
 }

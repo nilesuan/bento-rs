@@ -82,12 +82,17 @@ curl -s localhost:8080/api/v1/users -H "authorization: Bearer $TOKEN"
 # {"type":"about:blank","title":"Forbidden","status":403,"detail":"you may not perform users:ListUsers on urn:bento::users:user/*: no policy allows it","code":"authorization.denied"}
 ```
 
-Give Ada the `admin` role from the command line. It applies from Ada's next request, with the same access token:
+Give Ada the `admin` role from the command line, by the user id that Ada reads with the access token. It applies from Ada's next request, with the same access token:
 
 ```sh
-cargo run -p server -- grant-role ada@example.com admin
+curl -s localhost:8080/api/v1/users/me -H "authorization: Bearer $TOKEN"
+# {"id":"01a23e7c-fcbf-77c7-b536-cd57d9f17e3f","email":"ada@example.com","name":"Ada Lovelace",...}
+ADA_ID=01a23e7c-fcbf-77c7-b536-cd57d9f17e3f  # use the id returned by your call
+cargo run -p server -- grant-role "$ADA_ID" admin
 # ada@example.com has the admin role, from their next request.
 ```
+
+The command refuses an address: anyone can sign up with one before its owner does, so only the id that a person reads with their own token says which account is theirs.
 
 Now `GET /api/v1/users` answers, and Ada can manage access. This policy lets support staff cancel orders under $50, and attaching it to the `support` role puts it into effect:
 
@@ -197,7 +202,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo run -p server` | Run the API and the background workers: jobs and email |
 | `cargo run -p server -- work` | Run only the background workers, to scale them apart from the API (`APP_RUN_WORKERS=false` there) |
 | `cargo run -p server -- migrate` | Apply migrations and exit |
-| `cargo run -p server -- grant-role <email> <role>` | Give a user a role, such as the first `admin` |
+| `cargo run -p server -- grant-role <user-id> <role>` | Give a user a role, such as the first `admin`, by the id they read with their own token at `GET /api/v1/users/me` |
 | `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
 | `cargo test --workspace` | Every test that needs no service, as CI runs them on each push |
 | `cargo test -p 'users-*'` | One module's tests: every crate whose name starts with `users-` |

@@ -147,19 +147,22 @@ Whichever the provider, find the claim that says whether it has confirmed the ad
 ## Users and their identities
 
 - **A user is their identity at the provider**: the issuer and the subject, never the email address. Linking by address would let anyone who controls that address somewhere else take the account. So a second identity with an address that is already taken, such as the same person signing in through another connection, is refused with `users.email_taken` (409). Link the identities in the provider, as most allow, or here (see [Bring existing users along](#bring-existing-users-along)).
-- **A new user needs a confirmed email address**, or the call is refused: with `identity.email_required` (403) when the token has no address, and with `identity.email_unverified` (403) unless the token says that the provider has confirmed it. A token without the claim counts as unconfirmed, as does one whose claim is `null`, and so does a claim that is neither a boolean nor the string `true` or `false`: an address that nobody confirmed could be anyone's, and `bento grant-role` finds users by address ([ADR 0043](../adr/0043-only-confirmed-provider-addresses.md)). The server logs a WARN, with the issuer, each time it refuses a token for want of the claim. For a provider that leaves the claim out, but confirms every address it sends, set `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`: a token without the claim, or whose claim is `null`, then counts as confirmed, and one that says `false`, or anything else but `true`, is still refused. Set it only when the provider's documentation says so, since it lets in whatever address the token carries. The check runs once, when the user is made: a user who exists keeps working.
+- **A new user needs a confirmed email address**, or the call is refused: with `identity.email_required` (403) when the token has no address, and with `identity.email_unverified` (403) unless the token says that the provider has confirmed it. A token without the claim counts as unconfirmed, as does one whose claim is `null`, and so does a claim that is neither a boolean nor the string `true` or `false`: an address that nobody confirmed could be anyone's, and whoever has it here keeps its owner out, with `users.email_taken` ([ADR 0043](../adr/0043-only-confirmed-provider-addresses.md)). The server logs a WARN, with the issuer, each time it refuses a token for want of the claim. For a provider that leaves the claim out, but confirms every address it sends, set `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`: a token without the claim, or whose claim is `null`, then counts as confirmed, and one that says `false`, or anything else but `true`, is still refused. Set it only when the provider's documentation says so, since it lets in whatever address the token carries. The check runs once, when the user is made: a user who exists keeps working.
 - **The address and the name are copied once**, when the user is created. Changes at the provider do not reach the users module, and users deleted there stay here until an admin deletes them here too ([Delete a user](#delete-a-user)).
 - **The user's ID comes from their identity**: a UUID made from the issuer and the subject. A new user's first calls, even simultaneous ones, make one user.
 - **The provider's scopes, groups and roles are not read.** What a caller may do is decided by this API's policies ([ADR 0009](../adr/0009-access-module.md)): give roles with `bento grant-role` or `PUT /api/v1/users/{id}/roles/{role}`.
 
 ## The first admin
 
-Call the API once with your token, so that your user exists, then give it the admin role:
+Call the API once with your token, which makes your user and answers with its `id`, then give that id the admin role:
 
 ```sh
 curl -s localhost:8080/api/v1/users/me -H "authorization: Bearer $TOKEN"
-cargo run -p server -- grant-role you@example.com admin
+USER_ID=<the id>
+cargo run -p server -- grant-role "$USER_ID" admin
 ```
+
+When it is for someone else, they read their id the same way, with their own token, and give it to you. `grant-role` refuses an address, which does not say whose account it is ([ADR 0100](../adr/0100-give-a-role-by-the-users-id-never-by-an-address.md)).
 
 `grant-role` checks no token, so it runs while the provider is down, and so do `attach-policy` and `detach-policy`, which repair access after a lockout.
 

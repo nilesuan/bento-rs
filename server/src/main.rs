@@ -9,8 +9,9 @@
 //!   scale them apart from the API, and answers the health probes on
 //!   `APP_HEALTH_PORT` when that is set.
 //! - `bento migrate` applies pending migrations and exits.
-//! - `bento grant-role <email> <role>` gives a user a role, such as the
-//!   first `admin`.
+//! - `bento grant-role <user-id> <role>` gives a user a role, such as the
+//!   first `admin`. The person reads their id with their own token, from
+//!   `GET /api/v1/users/me`.
 //! - `bento attach-policy <role> <policy>` and `bento detach-policy <role>
 //!   <policy>`: the way back when admins have locked themselves out, by
 //!   detaching `AdministratorAccess` from `admin` or attaching a `Deny`.
@@ -46,6 +47,7 @@ use server::{
     module_names, notification_heartbeat,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use uuid::Uuid;
 
 /// The program, as telemetry names it. The commit is the one a build
 /// names in `GIT_COMMIT`, as the image's does; `cargo build` without it
@@ -69,7 +71,7 @@ enum Command {
     Serve,
     Work,
     Migrate,
-    GrantRole { email: String, role: String },
+    GrantRole { user: Uuid, role: String },
     AttachPolicy { role: String, policy: String },
     DetachPolicy { role: String, policy: String },
 }
@@ -120,8 +122,11 @@ impl Command {
             Some("work") => Self::Work,
             Some("migrate") => Self::Migrate,
             Some("grant-role") => match (args.next(), args.next()) {
-                (Some(email), Some(role)) => Self::GrantRole { email, role },
-                _ => bail!("usage: bento grant-role <email> <role>"),
+                (Some(user), Some(role)) => Self::GrantRole {
+                    user: user_id(&user)?,
+                    role,
+                },
+                _ => bail!("usage: bento grant-role <user-id> <role>"),
             },
             Some("attach-policy") => match (args.next(), args.next()) {
                 (Some(role), Some(policy)) => Self::AttachPolicy { role, policy },
@@ -133,11 +138,24 @@ impl Command {
             },
             Some(other) => bail!(
                 "unknown command {other:?}; expected `serve` (default), `work`, `migrate`, \
-                 `grant-role <email> <role>`, `attach-policy <role> <policy>` or \
+                 `grant-role <user-id> <role>`, `attach-policy <role> <policy>` or \
                  `detach-policy <role> <policy>`"
             ),
         })
     }
+}
+
+/// The user that `text` names, by id. An address is refused, and the user
+/// who has it is never looked up: anyone can sign up with an address before
+/// its owner does, so it does not say whose account it is (ADR 0100).
+fn user_id(text: &str) -> anyhow::Result<Uuid> {
+    Uuid::parse_str(text).ok().with_context(|| {
+        format!(
+            "{text:?} is not a user's id. Roles are given by id, never by address, since \
+             anyone can sign up with an address before its owner does. The person reads \
+             their id with their own token, from GET /api/v1/users/me"
+        )
+    })
 }
 
 fn main() -> anyhow::Result<()> {
@@ -229,8 +247,8 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
 
     match &command {
         Command::Migrate => Ok(()),
-        Command::GrantRole { email, role } => {
-            grant_role(&modules(config, &resources, &command).await?, email, role).await
+        Command::GrantRole { user, role } => {
+            grant_role(&modules(config, &resources, &command).await?, *user, role).await
         }
         Command::AttachPolicy { role, policy } => {
             attach_policy(&modules(config, &resources, &command).await?, role, policy).await
@@ -599,21 +617,30 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     Ok(())
 }
 
-/// Gives a user a role, acting as the system. This is how the first admin
-/// is made; after that, admins can use the API.
-async fn grant_role(modules: &Modules, email: &str, role: &str) -> anyhow::Result<()> {
+/// Gives the user with this id a role, acting as the system. This is how
+/// the first admin is made; after that, admins can use the API. It prints
+/// the user's address, so that an id that is another user's shows.
+async fn grant_role(modules: &Modules, id: Uuid, role: &str) -> anyhow::Result<()> {
     let user = modules
         .user_directory
-        .find_user_by_email(email)
+        .find_user(id)
         .await?
-        .with_context(|| format!("no user has the email {email:?}; sign up first"))?;
+        .with_context(|| {
+            format!(
+                "no user has the id {id}. The person signs up first, then reads theirs \
+                 with their own token, from GET /api/v1/users/me"
+            )
+        })?;
     modules
         .access
         .assign_role
         .execute(&Actor::system(), Principal::User(user.id), role)
         .await
-        .with_context(|| format!("giving {email} the {role:?} role"))?;
-    println!("{email} has the {role} role, from their next request.");
+        .with_context(|| format!("giving {} the {role:?} role", user.email))?;
+    println!(
+        "{} has the {role} role, from their next request.",
+        user.email
+    );
     Ok(())
 }
 

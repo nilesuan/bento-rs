@@ -23,7 +23,9 @@
 //! the one command that serves GraphQL, before it reaches anything, while
 //! `migrate` still runs. Processes that migrate a database at once take turns: three
 //! `migrate` started together all succeed and leave no index invalid, and
-//! one that waits for its turn says so once.
+//! one that waits for its turn says so once. `grant-role` gives the role to
+//! the user with the id it is given, and names their address; it refuses an
+//! address, which anyone may have signed up with, before it reaches anything.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -55,6 +57,10 @@ mod binary {
     use super::*;
 
     const JWT_SECRET: (&str, &str) = ("AUTH_JWT_SECRET", "commands-test-only-0123456789abcdef");
+
+    /// A user id that nobody has, and what `grant-role` says of it.
+    const NOBODY: &str = "01a23e7c-fcbf-77c7-b536-cd57d9f17e3f";
+    const NO_USER: &str = "no user has the id 01a23e7c-fcbf-77c7-b536-cd57d9f17e3f";
 
     /// The binary, run in `dir` with only these variables. The settings that
     /// choose a backend are given, so that a `.env` above `dir`, which the
@@ -185,6 +191,30 @@ mod binary {
     }
 
     #[test]
+    fn grant_role_refuses_an_address_before_it_reaches_anything() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: the id is read before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        let output = bento(
+            &["grant-role", "ada@example.com", "admin"],
+            nowhere,
+            dir.path(),
+            dir.path(),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        // What to give instead, and where the person reads it.
+        assert!(
+            stderr.contains(r#""ada@example.com" is not a user's id"#)
+                && stderr.contains("GET /api/v1/users/me"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("connecting to the databases"), "{stderr}");
+    }
+
+    #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn one_off_commands_run_where_files_cannot_be_written() {
         let database = Database::create(
@@ -204,18 +234,14 @@ mod binary {
 
         // It gets through startup, with every module wired, to its own error.
         // attach-policy and detach-policy start the same way.
-        let email = format!("nobody-{}@example.com", std::process::id());
         let grant = bento(
-            &["grant-role", &email, "admin"],
+            &["grant-role", NOBODY, "admin"],
             &database.url,
             dir.path(),
             &files,
         );
         let stderr = String::from_utf8_lossy(&grant.stderr);
-        assert!(
-            stderr.contains(&format!("no user has the email {email:?}")),
-            "{stderr}"
-        );
+        assert!(stderr.contains(NO_USER), "{stderr}");
         assert!(!stderr.contains("FILES_LOCAL_DIR"), "{stderr}");
         assert!(!files.exists(), "the commands made FILES_LOCAL_DIR");
     }
@@ -235,7 +261,7 @@ mod binary {
         assert!(migrate.status.success(), "{stderr}");
 
         let grant = bento_with(
-            &["grant-role", "nobody@example.com", "admin"],
+            &["grant-role", NOBODY, "admin"],
             &database.url,
             dir.path(),
             &files,
@@ -462,12 +488,9 @@ mod binary {
         }
 
         // Through startup to its own error: nobody has signed up.
-        let grant = run(&["grant-role", "nobody@example.com", "admin"]);
+        let grant = run(&["grant-role", NOBODY, "admin"]);
         let stderr = String::from_utf8_lossy(&grant.stderr);
-        assert!(
-            stderr.contains(r#"no user has the email "nobody@example.com""#),
-            "{stderr}"
-        );
+        assert!(stderr.contains(NO_USER), "{stderr}");
     }
 
     #[test]
@@ -564,12 +587,9 @@ mod binary {
             assert!(output.status.success(), "{args:?}: {stderr}");
         }
         // Through startup to its own error: nobody has signed up.
-        let grant = run(&["grant-role", "nobody@example.com", "admin"]);
+        let grant = run(&["grant-role", NOBODY, "admin"]);
         let stderr = String::from_utf8_lossy(&grant.stderr);
-        assert!(
-            stderr.contains(r#"no user has the email "nobody@example.com""#),
-            "{stderr}"
-        );
+        assert!(stderr.contains(NO_USER), "{stderr}");
 
         for args in ["serve", "work"] {
             let (started, stderr) =
@@ -1020,12 +1040,9 @@ mod binary {
         assert!(migrate.status.success(), "{stderr}");
         // Through startup, with every module wired, to its own error: nobody
         // has signed up.
-        let grant = run(&["grant-role", "nobody@example.com", "admin"]);
+        let grant = run(&["grant-role", NOBODY, "admin"]);
         let stderr = String::from_utf8_lossy(&grant.stderr);
-        assert!(
-            stderr.contains(r#"no user has the email "nobody@example.com""#),
-            "{stderr}"
-        );
+        assert!(stderr.contains(NO_USER), "{stderr}");
         let mut logs = vec![stdout_lines(&migrate), stdout_lines(&grant)];
         for args in [
             ["detach-policy", "admin", "AdministratorAccess"],
@@ -1061,6 +1078,73 @@ mod binary {
                 Ok::<_, sqlx::Error>(count)
             })
             .unwrap_or_else(|err| panic!("{sql}: {err}"))
+    }
+
+    /// Runs `sql` in `database`.
+    fn execute(database: &Database, sql: &'static str) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(async {
+                let mut connection = PgConnection::connect(&database.url).await?;
+                sqlx::query(sql).execute(&mut connection).await?;
+                connection.close().await
+            })
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn grant_role_gives_the_role_to_the_user_with_the_id_and_to_no_address() {
+        const ADA: &str = "01a23e7c-0000-7000-8000-000000000001";
+        const ROLES_GIVEN: &str = "SELECT count(*) FROM access.role_assignments";
+        let database = Database::create(
+            "grant_role",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let run = |args: &[&str]| bento(args, &database.url, dir.path(), &files);
+
+        let migrate = run(&["migrate"]);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        execute(
+            &database,
+            "INSERT INTO users.users (id, email, name, created_at) VALUES
+                ('01a23e7c-0000-7000-8000-000000000001', 'ada@example.com', 'Ada', now()),
+                ('01a23e7c-0000-7000-8000-000000000002', 'grace@example.com', 'Grace', now())",
+        );
+
+        // A user has the address, and may not be its owner. The refusal does
+        // not give that user's id, which could be taken for the owner's.
+        let by_address = run(&["grant-role", "ada@example.com", "admin"]);
+        let stderr = String::from_utf8_lossy(&by_address.stderr);
+        assert!(!by_address.status.success(), "{stderr}");
+        assert!(!stderr.contains(ADA), "{stderr}");
+        assert_eq!(count(&database, ROLES_GIVEN), 0);
+
+        // The address is printed, so that a wrong id shows.
+        let by_id = run(&["grant-role", ADA, "admin"]);
+        let stderr = String::from_utf8_lossy(&by_id.stderr);
+        assert!(by_id.status.success(), "{stderr}");
+        let stdout = String::from_utf8_lossy(&by_id.stdout);
+        assert!(
+            stdout.contains("ada@example.com has the admin role, from their next request."),
+            "{stdout}"
+        );
+        assert_eq!(count(&database, ROLES_GIVEN), 1);
+        assert_eq!(
+            count(
+                &database,
+                "SELECT count(*) FROM access.role_assignments given
+                 JOIN access.roles role ON role.id = given.role_id
+                 WHERE role.name = 'admin'
+                   AND given.principal_id = '01a23e7c-0000-7000-8000-000000000001'",
+            ),
+            1
+        );
     }
 
     #[test]
