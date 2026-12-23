@@ -239,11 +239,13 @@ impl UniqueKeys for InMemoryUniqueKeys {
         Ok(())
     }
 
-    async fn release(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError> {
+    async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError> {
         let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = (kind.to_owned(), key);
-        if keys.get(&slot).is_some_and(|held| held.job == job) {
-            keys.remove(&slot);
+        for (kind, key, job) in held {
+            let slot = ((*kind).to_owned(), *key);
+            if keys.get(&slot).is_some_and(|held| held.job == *job) {
+                keys.remove(&slot);
+            }
         }
         Ok(())
     }

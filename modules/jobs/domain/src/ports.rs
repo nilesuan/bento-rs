@@ -129,11 +129,14 @@ pub trait UniqueKeys: Send + Sync {
         until: Timestamp,
     ) -> Result<(), AppError>;
 
-    /// Frees `key` of `kind`, if `job` holds it. Changes nothing otherwise.
-    /// Fails, and goes on trying, as [`refresh`](Self::refresh) does: the
-    /// job has ended, or was never queued, so nothing else frees the key
-    /// before it expires.
-    async fn release(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError>;
+    /// Frees each of `held`, a kind, its key and a job, if that job holds
+    /// the key. Changes nothing for the others. One call for them all, as in
+    /// [`refresh`](Self::refresh).
+    ///
+    /// Fails, and goes on trying, as `refresh` does: the jobs have ended, or
+    /// were never queued, so nothing else frees their keys before these
+    /// expire.
+    async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError>;
 }
 
 /// Where dead jobs are kept until an admin retries or deletes them.

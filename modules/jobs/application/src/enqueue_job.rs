@@ -93,7 +93,7 @@ impl EnqueueJob {
             return Ok(holder.as_uuid());
         }
         if let Err(err) = self.queue.push(&queued).await {
-            release(&*self.keys, &queued, key).await;
+            release(&*self.keys, [&queued]).await;
             return Err(err);
         }
         refresh(&*self.keys, [&queued], queued.run_at()).await;
@@ -101,15 +101,26 @@ impl EnqueueJob {
     }
 }
 
-/// Frees the key that `job` holds, `key`, once it has left the queue or
-/// never reached it. A failure is logged: the store goes on trying for a few
-/// minutes, and the key frees itself when it expires.
-pub(crate) async fn release(keys: &dyn UniqueKeys, job: &QueuedJob, key: UniqueKey) {
-    if let Err(err) = keys.release(job.kind(), key, job.id()).await {
+/// Frees the keys of those of `jobs` that hold one, once these jobs have
+/// left the queue or never reached it, with one call to the store of keys. A
+/// failure is logged for each: the store goes on trying for a few minutes,
+/// and a key frees itself when it expires.
+pub(crate) async fn release<'a>(
+    keys: &dyn UniqueKeys,
+    jobs: impl IntoIterator<Item = &'a QueuedJob>,
+) {
+    let held = held_by(jobs);
+    if held.is_empty() {
+        return;
+    }
+    let Err(err) = keys.release(&held).await else {
+        return;
+    };
+    for (kind, _, id) in held {
         tracing::warn!(
             error = ?err,
-            job.id = %job.id(),
-            job.kind = job.kind(),
+            job.id = %id,
+            job.kind = kind,
             "could not release a job's unique key; it is tried again for a few minutes, and \
              until it is released or expires, a job with the same key is not queued"
         );
@@ -126,10 +137,7 @@ pub(crate) async fn refresh<'a>(
     jobs: impl IntoIterator<Item = &'a QueuedJob>,
     due: Timestamp,
 ) -> bool {
-    let held: Vec<_> = jobs
-        .into_iter()
-        .filter_map(|job| Some((job.kind(), job.unique_key()?, job.id())))
-        .collect();
+    let held = held_by(jobs);
     if held.is_empty() {
         return true;
     }
@@ -146,6 +154,13 @@ pub(crate) async fn refresh<'a>(
         );
     }
     false
+}
+
+/// The keys that `jobs` hold, each with its kind and its job.
+fn held_by<'a>(jobs: impl IntoIterator<Item = &'a QueuedJob>) -> Vec<(&'a str, UniqueKey, JobId)> {
+    jobs.into_iter()
+        .filter_map(|job| Some((job.kind(), job.unique_key()?, job.id())))
+        .collect()
 }
 
 #[cfg(test)]

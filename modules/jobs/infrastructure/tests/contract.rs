@@ -593,6 +593,7 @@ mod keys {
             an_expired_key_is_free_and_refreshing_it_keeps_it,
             keys_kept_together_are_each_kept_for_the_job_that_holds_it,
             only_the_job_that_holds_a_key_releases_it,
+            keys_released_together_are_each_freed_for_the_job_that_holds_it,
             takes_made_at_once_give_the_key_to_one_job,
             a_take_waits_to_see_the_job_that_holds_the_key_queued,
             a_take_that_waits_takes_the_key_once_it_is_released,
@@ -767,15 +768,16 @@ mod keys {
         let (first, second) = (JobId::generate(), JobId::generate());
         dispatch(keys, key, first, now, until).await;
 
-        keys.release(SWEEP, key, second).await.expect("release");
-        keys.release(BUILD, key, first).await.expect("release");
+        for held in [(SWEEP, key, second), (BUILD, key, first)] {
+            keys.release(&[held]).await.expect("release");
+        }
         assert_eq!(
             keys.take(SWEEP, key, second, now, until)
                 .await
                 .expect("take"),
             first
         );
-        keys.release(SWEEP, key, first).await.expect("release");
+        keys.release(&[(SWEEP, key, first)]).await.expect("release");
         assert_eq!(
             keys.take(SWEEP, key, second, now, until)
                 .await
@@ -783,9 +785,52 @@ mod keys {
             second,
             "free"
         );
-        keys.release(SWEEP, key, first)
+        keys.release(&[(SWEEP, key, first)])
             .await
             .expect("released already");
+    }
+
+    async fn keys_released_together_are_each_freed_for_the_job_that_holds_it(
+        keys: &dyn UniqueKeys,
+    ) {
+        let now = now();
+        let until = now + TimeDelta::hours(1);
+        let [one, two, three] = ["reports/1", "reports/2", "reports/3"].map(UniqueKey::of);
+        let (first, second, late) = (JobId::generate(), JobId::generate(), JobId::generate());
+        let held = [
+            (SWEEP, one, first),
+            (BUILD, one, second),
+            (SWEEP, two, second),
+            (SWEEP, three, first),
+        ];
+        for (kind, key, job) in held {
+            let taken = keys.take(kind, key, job, now, until).await;
+            assert_eq!(taken.expect("take"), job);
+        }
+        keys.refresh(&held, until).await.expect("refresh");
+
+        let ended = [
+            (SWEEP, one, first),
+            (BUILD, one, second),
+            (SWEEP, two, first),
+        ];
+        keys.release(&ended).await.expect("release");
+        keys.release(&[]).await.expect("nothing to free");
+
+        for (kind, key, holder, why) in [
+            (SWEEP, one, late, "freed"),
+            (BUILD, one, late, "freed, with a job and a kind of its own"),
+            (
+                SWEEP,
+                two,
+                second,
+                "held: another job than its holder asked",
+            ),
+            (SWEEP, three, first, "held: no job asked"),
+        ] {
+            let taken = keys.take(kind, key, late, now, until).await;
+            assert_eq!(taken.expect("take"), holder, "{why}");
+        }
     }
 
     async fn takes_made_at_once_give_the_key_to_one_job(keys: &dyn UniqueKeys) {
@@ -858,7 +903,7 @@ mod keys {
 
         let (holder, released) = tokio::join!(keys.take(SWEEP, key, second, now, until), async {
             tokio::time::sleep(A_MOMENT).await;
-            keys.release(SWEEP, key, first).await
+            keys.release(&[(SWEEP, key, first)]).await
         },);
 
         released.expect("release");
