@@ -86,7 +86,7 @@ To scale the workers apart, set `APP_RUN_WORKERS=false` on C-SERVE, and run C-WO
 | 3. Configure | Set the [configuration](#configuration-and-data-changes). With [two database roles](#two-database-roles), run their SQL before the first `migrate`, and give step 5 the migration role's database URLs | | |
 | 4. Back up | Take a backup, or note a restore point, of every database the migrations change: `DATABASE_URL`'s, and each module's own (`<MODULE>_DATABASE_URL`) | | Migrations, and a database with no restore point |
 | 5. Migrate | `docker run --rm --env-file <env file> <image> migrate`. A process that starts to migrate meanwhile waits its turn, but one of a release from before #152, such as 0.1.0, can deadlock with it ([KI-26](known-issues.md)): in the rollout from such a release, until it exits, start no other process that migrates: no second `migrate`, and no instance, old or new, or one-off command with `DATABASE_RUN_MIGRATIONS=true`; block the starts and automatic restarts of old instances that still have it | "migrations applied", and exit status 0. While another process migrates, it logs "another process is migrating this database; waiting for it to finish" first | Exit status 1: the error names the module |
-| 6. Roll out C-SERVE | With `DATABASE_RUN_MIGRATIONS=false` | "listening", and 200 from `/health/ready` | An instance exits or stays unready: keep the old ones |
+| 6. Roll out C-SERVE | With `DATABASE_RUN_MIGRATIONS=false` | "listening", and 200 from `/health/ready` | An instance exits or stays unready: keep the old ones, but where its error says that a request could "run another request's statement", and a connection pooler stands in front of Postgres, stop them too ([RB-07](runbook.md#rb-07-a-dependency-is-down)) |
 | 7. Roll out C-WORK | Where `APP_RUN_WORKERS=false`, with the command `work`, and `APP_HEALTH_PORT` | "running background jobs", and 200 from `/health/ready` on `APP_HEALTH_PORT` | One exits or stays unready |
 | 8. First admin | Once, with the user id that the person read with their own token, as [RB-02](runbook.md#rb-02-give-the-first-admin-a-role) says: `docker run --rm --env-file <env file> <image> grant-role <user-id> admin` | "admin@example.com has the admin role, from their next request.", with the person's address | "no user has the id", or another address (RB-02) |
 | 9. Verify | RB-03 | No new errors, dead jobs or failed emails | Roll back or fix forward |
@@ -190,7 +190,7 @@ WHERE t.relkind IN ('r', 'p') AND t.relname <> '_sqlx_migrations'
 
 A failed start exits with status 1, and `Error:` on stderr names what failed: the configuration, a database, a module's migrations, the built-ins, RabbitMQ, the identity provider, `FILES_LOCAL_DIR`, or binding the address. Fix the cause and start again. A failed migration rolls back, and those before it stay. Stop a rollout when a new instance exits, stays unready or brings new errors.
 
-Roll back by running the previous image with the previous configuration, but never with a secret that was replaced since ([RB-08](runbook.md#rb-08-rotate-a-secret)):
+Roll back by running the previous image with the previous configuration, but never with a secret that was replaced since ([RB-08](runbook.md#rb-08-rotate-a-secret)), nor through a connection pooler that the newer one refused ([RB-07](runbook.md#rb-07-a-dependency-is-down)):
 
 | Change | Undone? | What to do |
 |---|---|---|
