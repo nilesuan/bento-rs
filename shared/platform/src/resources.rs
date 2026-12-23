@@ -458,7 +458,7 @@ mod tests {
         assert!(ping(&shared).await.contains("CACHE_URL failed"));
         assert!(ping(&other).await.contains("CACHE_URL failed"));
 
-        assert_eq!(variables(&resources.caches), ["CACHE_URL"], "not kept here");
+        assert_eq!(caches(&resources), ["CACHE_URL"], "not kept here");
         assert!(matches!(
             resources.cache_server_apart("billing"),
             Err(ResourceError::UnknownModule(_))
