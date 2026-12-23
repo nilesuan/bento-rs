@@ -60,7 +60,7 @@ mod binary {
 
     /// How many of the log's warnings hold `text`.
     fn warnings_that_say(output: &Output, text: &str) -> usize {
-        String::from_utf8_lossy(&output.stdout)
+        String::from_utf8_lossy(&output.stderr)
             .lines()
             .filter(|line| line.contains(r#""level":"WARN""#) && line.contains(text))
             .count()
@@ -125,8 +125,7 @@ mod binary {
         let stderr = String::from_utf8_lossy(&off_machine.stderr);
         assert!(stderr.contains(NO_USER), "{stderr}");
         assert_eq!(warnings_that_say(&off_machine, "APP_WEB_URL is http"), 1);
-        let stdout = String::from_utf8_lossy(&off_machine.stdout);
-        assert!(!stdout.contains("app.example.com"), "{stdout}");
+        assert!(!stderr.contains("app.example.com"), "{stderr}");
 
         let on_machine = run_binary(
             &GRANT_ROLE,
