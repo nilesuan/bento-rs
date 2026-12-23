@@ -90,6 +90,7 @@ Sources: "request" is the maintainer's request in the conversation that commissi
 - **Jobs:**
   - a job runs at least once, and its handler must be idempotent;
   - order is best effort;
+  - while a job unique by a key waits or runs, another of its kind with that key is not queued ([ADR 0086](../adr/0086-let-a-job-be-unique-by-a-key.md));
   - a payload holds at most 64 KiB and never a secret;
   - only `Internal` errors are retried; any other error kills the job at once ([background jobs](../architecture.md#background-jobs)).
 - **Files:** the configured maximum size applies to every upload, and a download cannot run as a page in the browser.

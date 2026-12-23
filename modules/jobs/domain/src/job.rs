@@ -1,6 +1,7 @@
 use std::fmt;
 
 use kernel::{Job, JobKind, TimeDelta, Timestamp};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// A job's id: the same on every try, and after an admin retries the job.
@@ -28,6 +29,66 @@ impl fmt::Display for JobId {
     }
 }
 
+/// What a job is unique by, among the jobs of its kind: the SHA-256 hash
+/// of the key its module gave it (`kernel::NewJob::unique_by`). Only the
+/// hash is kept and carried with the job, so that a key built from an
+/// email or another personal value leaves none in a table or a message.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UniqueKey([u8; 32]);
+
+impl UniqueKey {
+    /// The hash of `key`.
+    pub fn of(key: &str) -> Self {
+        Self(Sha256::digest(key.as_bytes()).into())
+    }
+
+    /// Rebuilds a stored hash. `None` unless `bytes` is 32 bytes long.
+    pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+        bytes.try_into().ok().map(Self)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// By hand: even a key's hash stays out of the logs, since a key built
+/// from a guessable value, such as an email, can be found from it.
+impl fmt::Debug for UniqueKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("UniqueKey(<redacted>)")
+    }
+}
+
+/// How long a job's unique key outlasts the time the job is next due:
+/// when it was queued for, when the lease of a claim on it ends, or when a
+/// try that failed gives it back for. Each of those pushes the key's expiry
+/// later, never earlier, and a dispatch treats an expired key as free.
+///
+/// It bounds two things. A due job that waits longer than this for a
+/// worker, in a backlog, loses its key, and a dispatch with that key then
+/// queues another job. A key that nothing releases, because a broker lost
+/// the job's message or an instance stopped before it released the key,
+/// holds back the dispatches with that key for this long after its job was
+/// last due or leased, and no longer.
+pub const KEY_HOLD: TimeDelta = TimeDelta::hours(1);
+
+/// How long a dispatch holds a job's unique key while it queues the job.
+/// Once the job is queued, the key is kept until its [`key_expiry`].
+///
+/// A dispatch may stop in between, as when its instance does. No job then
+/// releases the key, which holds back the dispatches with it for this long
+/// and no longer, however far ahead the job was due. A dispatch that takes
+/// longer than this lets another with the key queue a job too, so `server`
+/// gives up on one that does.
+pub const QUEUING_HOLD: TimeDelta = TimeDelta::minutes(1);
+
+/// When the unique key of a job next due at `due` expires: [`KEY_HOLD`]
+/// later, or at the last moment there is for a job due close to it.
+pub fn key_expiry(due: Timestamp) -> Timestamp {
+    due.checked_add_signed(KEY_HOLD).unwrap_or(Timestamp::MAX)
+}
+
 /// A job in the queue: waiting for its time, for a worker, or for its
 /// current try to end.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +102,7 @@ pub struct QueuedJob {
     last_error: Option<String>,
     trace: Option<String>,
     passed_over_at: Option<Timestamp>,
+    unique_key: Option<UniqueKey>,
 }
 
 impl QueuedJob {
@@ -65,11 +127,14 @@ impl QueuedJob {
             last_error: None,
             trace,
             passed_over_at: None,
+            unique_key: None,
         }
     }
 
     /// `dead`, queued again at `now` by an admin: the same job, with all
-    /// its tries ahead of it once more.
+    /// its tries ahead of it once more. Without its unique key, which was
+    /// released when it died: the admin's retry is queued whatever job
+    /// holds the key since.
     pub fn retry_dead(dead: &DeadJob, now: Timestamp) -> Self {
         Self {
             id: dead.id,
@@ -81,6 +146,18 @@ impl QueuedJob {
             last_error: None,
             trace: dead.trace.clone(),
             passed_over_at: None,
+            unique_key: None,
+        }
+    }
+
+    /// The same job, unique by `key` among the jobs of its kind, or by
+    /// nothing: what a queue stores with it, and gives back with each
+    /// claim.
+    #[must_use]
+    pub fn with_unique_key(self, key: Option<UniqueKey>) -> Self {
+        Self {
+            unique_key: key,
+            ..self
         }
     }
 
@@ -106,6 +183,7 @@ impl QueuedJob {
             last_error,
             trace,
             passed_over_at,
+            unique_key: None,
         }
     }
 
@@ -152,6 +230,12 @@ impl QueuedJob {
     /// ([`JobQueue::pass_over`](crate::JobQueue::pass_over)).
     pub fn passed_over_at(&self) -> Option<Timestamp> {
         self.passed_over_at
+    }
+
+    /// What it is unique by among the jobs of its kind, if anything
+    /// ([`UniqueKeys`](crate::UniqueKeys)).
+    pub fn unique_key(&self) -> Option<UniqueKey> {
+        self.unique_key
     }
 }
 
@@ -466,6 +550,29 @@ mod tests {
             None,
             "all its waits ahead of it too"
         );
+    }
+
+    #[test]
+    fn a_key_is_kept_as_its_hash_and_never_shown() {
+        let key = UniqueKey::of("ada@example.com");
+
+        assert_eq!(key, UniqueKey::of("ada@example.com"));
+        assert_ne!(key, UniqueKey::of("Ada@example.com"));
+        assert_eq!(UniqueKey::from_slice(key.as_bytes()), Some(key));
+        assert_eq!(UniqueKey::from_slice(&[0; 31]), None);
+        assert_eq!(format!("{key:?}"), "UniqueKey(<redacted>)");
+        let job = QueuedJob::new(JobId::generate(), "files:Sweep", "{}", at(0), at(0), None)
+            .with_unique_key(Some(key));
+        assert_eq!(job.unique_key(), Some(key));
+        assert!(format!("{job:?}").contains("UniqueKey(<redacted>)"));
+    }
+
+    #[test]
+    fn a_key_expires_an_hour_after_its_job_is_due_or_at_the_last_moment_there_is() {
+        assert_eq!(key_expiry(at(60)), at(60 + 3_600));
+        assert_eq!(key_expiry(Timestamp::MAX), Timestamp::MAX);
+        let near = Timestamp::MAX - TimeDelta::minutes(1);
+        assert_eq!(key_expiry(near), Timestamp::MAX);
     }
 
     #[test]

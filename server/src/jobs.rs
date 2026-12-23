@@ -19,7 +19,7 @@ use std::{
 use anyhow::bail;
 use async_trait::async_trait;
 use jobs_application::{Claim, ClaimJobs, EnqueueJob, FinishJob, JobsUseCases, Outcome};
-use jobs_domain::JobCatalog;
+use jobs_domain::{JobCatalog, QUEUING_HOLD};
 use kernel::{AppError, Job, JobHandler, JobKind, Jobs, NewJob};
 use opentelemetry::{
     KeyValue, global,
@@ -37,14 +37,21 @@ pub const JOB_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long the job worker may go without going round before it counts as
 /// stuck. A round waits for a claim, then at most one [`JOB_POLL_INTERVAL`].
-/// A claim on Postgres waits at most 5 seconds for a database connection;
-/// one on SQS or RabbitMQ takes no more jobs after 45 seconds, retries
-/// included, and returns those it took, or fails. A minute leaves room for
-/// the rest, such as keeping a job that died.
+/// It makes a later claim, after ones that found nothing to run, only in its
+/// first 3 seconds. A claim on Postgres waits at most 5 seconds for a
+/// database connection; one on SQS or RabbitMQ takes no more jobs after 45
+/// seconds, retries included, and returns those it took, or fails. Keeping
+/// the unique keys of the jobs it took, and releasing those of the jobs that
+/// died, add at most 3 seconds each. A minute leaves room for the rest, such
+/// as keeping a job that died.
 pub const JOB_STALL: Duration = Duration::from_secs(60);
 
 /// The `kernel::Jobs` that `server` gives every module: queues each job
 /// with the trace that queues it, so that each of its tries links to it.
+///
+/// Once started, queuing a job unique by a key goes on to its end, even
+/// after its caller is dropped, as a request is when its client goes away
+/// or it runs out of time.
 #[derive(Clone)]
 pub struct TracedJobs {
     enqueue: EnqueueJob,
@@ -67,7 +74,21 @@ impl Jobs for TracedJobs {
         } else {
             Some(serde_json::to_string(&headers).map_err(AppError::internal)?)
         };
-        self.enqueue.execute(job, trace).await
+        if job.unique_key().is_none() {
+            return self.enqueue.execute(job, trace).await;
+        }
+        // Dropped half way, this would leave its key held with no job
+        // queued, or its job queued with a key that soon expires. So it runs
+        // in a task of its own, which ends before the key it took expires.
+        // The caller waits for it, and is told how it ended.
+        let limit = QUEUING_HOLD.to_std().map_err(AppError::internal)?;
+        let enqueue = self.enqueue.clone();
+        let queuing = async move { enqueue.execute(job, trace).await };
+        let queuing = tokio::time::timeout(limit, telemetry::in_current_reports(queuing));
+        tokio::spawn(queuing.in_current_span())
+            .await
+            .map_err(|err| AppError::internal(format!("queuing the job failed: {err}")))?
+            .map_err(|_| AppError::internal(format!("the job was not queued within {limit:?}")))?
     }
 }
 
@@ -357,9 +378,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use jobs_domain::{ClaimedJob, JobQueue, QueuedJob};
-    use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue};
+    use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
     use kernel::{
-        Actor, Clock, FixedClock, PageRequest, SystemClock, TimeDelta, Timestamp,
+        Actor, Clock, ErrorKind, FixedClock, PageRequest, SystemClock, TimeDelta, Timestamp,
         testing::{ErrorEvent, FakeAuthorizer, TracedErrors},
     };
     use opentelemetry::{
@@ -374,6 +395,7 @@ mod tests {
         propagation::TraceContextPropagator,
         trace::{InMemorySpanExporter, SdkTracerProvider},
     };
+    use tokio::sync::Semaphore;
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
@@ -463,6 +485,7 @@ mod tests {
             queue,
             dead.clone(),
             dead,
+            Arc::new(InMemoryUniqueKeys::default()),
             JobCatalog::new([WORKS, SLOW, PANICS]).unwrap(),
             Arc::new(SystemClock),
             TimeDelta::days(90),
@@ -493,8 +516,13 @@ mod tests {
             )
         }
 
-        async fn enqueue(&self, kind: JobKind) {
+        /// What a module queues its jobs through.
+        fn port(&self) -> TracedJobs {
             TracedJobs::new(self.jobs.enqueue_job.clone())
+        }
+
+        async fn enqueue(&self, kind: JobKind) {
+            self.port()
                 .enqueue(NewJob::new(kind, &()).unwrap())
                 .await
                 .unwrap();
@@ -554,6 +582,7 @@ mod tests {
                 queue.clone(),
                 dead.clone(),
                 dead.clone(),
+                Arc::new(InMemoryUniqueKeys::default()),
                 JobCatalog::new(kinds.iter().copied()).unwrap(),
                 Arc::new(FixedClock(at)),
                 TimeDelta::days(90),
@@ -684,10 +713,11 @@ mod tests {
     }
 
     /// The in-memory queue, but for `fails`, which fails as a queue that
-    /// does not answer does.
+    /// does not answer does, and for a push, which waits for a permit.
     struct Failing {
         queue: InMemoryJobQueue,
         fails: &'static str,
+        pushes: Semaphore,
     }
 
     impl Failing {
@@ -695,6 +725,16 @@ mod tests {
             Arc::new(Self {
                 queue: InMemoryJobQueue::default(),
                 fails,
+                pushes: Semaphore::new(Semaphore::MAX_PERMITS),
+            })
+        }
+
+        /// Fails nothing, and holds each push until the test gives a permit.
+        fn holding_pushes() -> Arc<Self> {
+            Arc::new(Self {
+                queue: InMemoryJobQueue::default(),
+                fails: "",
+                pushes: Semaphore::new(0),
             })
         }
 
@@ -713,6 +753,7 @@ mod tests {
     impl JobQueue for Failing {
         async fn push(&self, job: &QueuedJob) -> Result<bool, AppError> {
             self.check("push")?;
+            self.pushes.acquire().await.unwrap().forget();
             self.queue.push(job).await
         }
 
@@ -750,6 +791,37 @@ mod tests {
             self.check("pass_over")?;
             self.queue.pass_over(job, run_at, since).await
         }
+    }
+
+    /// Dropped with its caller, it would leave a key that no job releases,
+    /// and nothing queued.
+    #[tokio::test(start_paused = true)]
+    async fn a_unique_job_is_queued_though_its_caller_goes_away() {
+        let queue = Failing::holding_pushes();
+        let setup = setup_with(queue.clone());
+        let unique = || NewJob::new(WORKS, &()).unwrap().unique_by("reports/1");
+
+        let gone =
+            tokio::time::timeout(Duration::from_millis(10), setup.port().enqueue(unique())).await;
+        assert!(gone.is_err(), "it went away while its job was being queued");
+        queue.pushes.add_permits(1);
+        let second = setup.port().enqueue(unique()).await.unwrap();
+
+        let queued = setup.jobs.claim_jobs.execute(10).await.unwrap();
+        let ids: Vec<Uuid> = queued.iter().map(|claim| claim.job().id()).collect();
+        assert_eq!(ids, [second], "one job, whose key is kept");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queuing_a_unique_job_ends_before_its_key_expires() {
+        let setup = setup_with(Failing::holding_pushes());
+        let unique = NewJob::new(WORKS, &()).unwrap().unique_by("reports/1");
+        let started = tokio::time::Instant::now();
+
+        let err = setup.port().enqueue(unique).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(started.elapsed().as_secs(), 60);
     }
 
     /// Checks that `event` says `message`, with the queue's failure as its
