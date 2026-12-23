@@ -700,6 +700,16 @@ impl Modules {
                  more, so a statement in them may never apply: fix or delete them"
             );
         }
+        for (role, policy) in &installed.unattached {
+            tracing::warn!(
+                %role,
+                %policy,
+                "a role that this start created lacks a policy that ships with it: a server of \
+                 an older release, which does not attach it to that role, started at the same \
+                 moment and created it. Attach it (bento attach-policy <role> <policy>), \
+                 unless an admin has just detached it"
+            );
+        }
         let authorizer = access.authorizer.clone();
 
         // jobs: modules queue work through kernel::Jobs, which this module
