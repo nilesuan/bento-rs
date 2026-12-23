@@ -1579,6 +1579,12 @@ impl Walk<'_> {
             let mut there = BTreeSet::new();
             for ((found, own), conditions) in reads {
                 let condition = Condition::any(conditions);
+                // Without `test`, a file that no such build reads the module
+                // from, as the usual one of `#[cfg_attr(not(test), path =
+                // "real.rs")] mod m;`, holds none of their items.
+                if matches!(self.build, Build::OutsideTests) && !condition.possible() {
+                    continue;
+                }
                 if self.file(&found, path.clone(), written_path.clone(), own, &condition) {
                     there.insert(found);
                 }

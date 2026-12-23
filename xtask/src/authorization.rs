@@ -6417,6 +6417,37 @@ impl crate::invoices::GetInvoice {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    #[test]
+    fn a_file_that_only_builds_with_test_read_is_not_checked() {
+        // The review of e69ae70: builds without `test` read `m` from
+        // real.rs, and only those with it from m.rs, a stub for tests, which
+        // the check read and refused, and which made `m` a module read from
+        // two files, through which no call asks.
+        let lib = "#[cfg_attr(not(test), path = \"real.rs\")]\nmod m;\nmod get_invoice;\n";
+        let stub = use_case(LOAD, LOAD);
+        let found = crate_of(&[
+            ("lib.rs", lib),
+            ("real.rs", &format!("{}{READABLE}", use_case(ASK, LOAD))),
+            ("m.rs", &stub),
+            ("get_invoice.rs", &calling("", "crate::m::readable")),
+        ]);
+        assert_eq!(found, Vec::<String>::new());
+        // A file that some build without `test` reads is checked.
+        let lib = "#[cfg_attr(feature = \"x\", path = \"real.rs\")]\nmod m;\nmod get_invoice;\n";
+        let found = crate_of(&[
+            ("lib.rs", lib),
+            ("real.rs", &format!("{}{READABLE}", use_case(ASK, LOAD))),
+            ("m.rs", &stub),
+            ("get_invoice.rs", &calling("", "crate::m::readable")),
+        ]);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(
+            found[0].starts_with(&format!("{SRC}/m.rs:"))
+                && found[1].starts_with(&format!("{SRC}/get_invoice.rs:")),
+            "{found:#?}"
+        );
+    }
+
     /// A `lib.rs` whose `mod leaf;` is in `depth` inline modules, each of
     /// which a `cfg_attr` on its own feature may give a `#[path]`: `2^depth`
     /// places that rustc may read it from.
