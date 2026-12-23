@@ -3,8 +3,8 @@
 These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules apply here too. `server` is the composition root: the binary, and the only crate that sees every module (rules 3 and 5).
 
 ```text
-src/main.rs            the commands (serve, work, migrate, grant-role, attach-policy, detach-policy),
-                       and the adapters that configuration chooses: blob_store, email_sender, job_queue
+src/main.rs            the commands (serve, work, migrate, migrations, routes, grant-role, attach-policy,
+                       detach-policy), and the adapters that configuration chooses: blob_store, email_sender, job_queue
 src/modules.rs         which adapter implements each port (Modules::postgres, Modules::in_memory, wire),
                        what each module declares: migrations(), catalog(), feature_catalog(), job_catalog(),
                        and the modules' UserErasers, in the order a deleted user's data is erased (erasers in wire),
@@ -13,6 +13,7 @@ src/bridges/           one module's port, answered with another module's contrac
 src/app.rs             HTTP router, middleware, and GET /api/openapi.json
 src/serve.rs           serving HTTP/1 only: the accept loop, each connection's timeouts and the connection cap, and the graceful drain (ADR 0098, ADR 0123)
 src/openapi.rs         the REST API's OpenAPI document, from every module's routes (ADR 0078)
+src/routes.rs          what `routes` lists: the document's operations and the GraphQL schema's root fields
 src/graphiql.rs        GraphiQL's page, at GET /graphql only with APP_GRAPHIQL=true, and its Content Security Policy
 src/graphiql.html      the page: React, React DOM and GraphiQL by exact version and integrity hash (ADR 0076),
                        and the query, 10 fields deep, that GraphiQL reads the schema with
@@ -44,7 +45,8 @@ tests/commands.rs      serve and work stop at start where they cannot store file
                        nor run either script; serve alone, with a limit on requests on, stops when it refuses that script on the requests' keys, unless a provider keeps the accounts;
                        serve stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION,
                        and before its workers start with APP_RATE_LIMIT_WINDOW_SECS out of range;
-                       processes that migrate at once take turns; grant-role takes an id, and refuses an address
+                       processes that migrate at once take turns; grant-role takes an id, and refuses an address;
+                       migrations lists what has run, and runs none
 tests/mail_transport.rs  a start that sends no email does not warn of MAIL_TRANSPORT=log; each but migrate warns, once,
                        of an http APP_WEB_URL off this machine
 tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue;
@@ -57,6 +59,8 @@ tests/support/         what the tests that run the binary share: a database of t
 | What | Command |
 | --- | --- |
 | Run only the background workers (jobs, email, the sweep of old rows) | `cargo run -p server -- work` |
+| List each module's migrations, and which have run | `cargo run -p server -- migrations` |
+| List the REST routes and the GraphQL fields | `cargo run -p server -- routes` |
 | Give a user a role (the first admin), by the id they read at `GET /api/v1/users/me` | `cargo run -p server -- grant-role <user-id> admin` |
 | Repair access after a lockout | `cargo run -p server -- attach-policy admin AdministratorAccess`, or `detach-policy <role> <policy>` |
 | Update `openapi.json`, once a REST route or wire type changes | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi` |
@@ -73,8 +77,8 @@ tests/support/         what the tests that run the binary share: a database of t
 - **Every module that records changes has its `change_records()` in `changes`**, the audit module's `ChangeSources`, so that its records are in admins' one list ([ADR 0047](../docs/adr/0047-one-list-of-every-modules-changes.md)). A module with a list of its own names what that list asks in its records' `own_list()`, so that a deny of it holds in the one list too. `tests/api/changes.rs` reads that list: add the module's records to it.
 - **An adapter that configuration chooses** is built in `main.rs`, from a setting in `platform::config` ([shared/AGENTS.md](../shared/AGENTS.md)).
 - **`grant-role` takes a user's id, never an address**, and looks none up: anyone can sign up with an address before its owner does ([ADR 0100](../docs/adr/0100-give-a-role-by-the-users-id-never-by-an-address.md)).
-- **`serve` and `work` check at start what they cannot work without**, such as writing in `FILES_LOCAL_DIR` (`check_file_storage`), and stop with an error that says how to fix it, rather than fail at each request. The one-off commands (`migrate`, `grant-role` and the policy commands) also run in a read-only container without a volume: never make them check, create or write what they do not use, and keep constructors such as `LocalBlobStore::new` from touching it.
-- **A command reaches, as it starts, only the services it uses**, so that access can be repaired, and jobs run, through an outage of the rest. `serve` checks tokens and queues jobs: it reaches the identity provider and RabbitMQ as it starts, and does not start without them. `work` reaches RabbitMQ, not the provider. Both send email, `serve` only while it runs the workers (`APP_RUN_WORKERS`): they make the configured sender as they start, and stop at a mail setting it refuses; with `MAIL_TRANSPORT=ses`, it reads the AWS settings, which may reach the instance's metadata. Both use the list of revoked tokens, and ask the identity module's cache server, once, whether it may evict the list's entries (`CONFIG GET maxmemory-policy`). `grant-role` and the policy commands reach none of these, and, as `serve` without its workers, get `RefusingEmailSender`, which takes no mail setting ([ADR 0101](../docs/adr/0101-make-the-email-sender-only-where-email-is-sent.md)). `Command::checks_tokens`, `Command::uses_job_queue`, `Command::sends_email` and `Command::uses_revoked_tokens` in `main.rs` say which; an adapter that reaches its service when it is made has a constructor that does not, for the others (`OidcTokens::new`, `RabbitJobQueue::new`). A new command says what it uses, and a new adapter that reaches a service as it is made gets such a constructor.
+- **`serve` and `work` check at start what they cannot work without**, such as writing in `FILES_LOCAL_DIR` (`check_file_storage`), and stop with an error that says how to fix it, rather than fail at each request. The one-off commands (`migrate`, `migrations`, `grant-role` and the policy commands) also run in a read-only container without a volume: never make them check, create or write what they do not use, and keep constructors such as `LocalBlobStore::new` from touching it.
+- **A command reaches, as it starts, only the services it uses**, so that access can be repaired, and jobs run, through an outage of the rest. `serve` checks tokens and queues jobs: it reaches the identity provider and RabbitMQ as it starts, and does not start without them. `work` reaches RabbitMQ, not the provider. Both send email, `serve` only while it runs the workers (`APP_RUN_WORKERS`): they make the configured sender as they start, and stop at a mail setting it refuses; with `MAIL_TRANSPORT=ses`, it reads the AWS settings, which may reach the instance's metadata. Both use the list of revoked tokens, and ask the identity module's cache server, once, whether it may evict the list's entries (`CONFIG GET maxmemory-policy`). `grant-role` and the policy commands reach none of these, and, as `serve` without its workers, get `RefusingEmailSender`, which takes no mail setting ([ADR 0101](../docs/adr/0101-make-the-email-sender-only-where-email-is-sent.md)). `migrations` reaches the databases alone, changes nothing, and never migrates (`Command::migrates`); `routes` runs before the configuration is read. `Command::checks_tokens`, `Command::uses_job_queue`, `Command::sends_email` and `Command::uses_revoked_tokens` in `main.rs` say which; an adapter that reaches its service when it is made has a constructor that does not, for the others (`OidcTokens::new`, `RabbitJobQueue::new`). A new command says what it uses, and a new adapter that reaches a service as it is made gets such a constructor.
 - **The job worker's loop, and the sweeper's search for overdue emails,** each hold `Heartbeat::running()`'s guard, and beat each time round, within the bound their heartbeat was made with: liveness fails otherwise. The sweeper's deletions have none. A loop that you add gets one, `Heartbeat::new`, which `start_workers` returns with the others, and a change that makes a round take longer moves that bound with it ([ADR 0044](../docs/adr/0044-drain-probe-workers-and-name-the-commit.md)).
 - **End-to-end tests** run the whole application with in-memory adapters:
   - start with `TestApp::in_memory()`;
