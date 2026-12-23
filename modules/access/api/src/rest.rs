@@ -45,7 +45,9 @@ use crate::dto::{
 ///
 /// A service account's roles, groups and policies have the same routes as a
 /// user's, under `/api/v1/service-accounts/{id}`, and need the same actions
-/// on `urn:bento::identity:service-account/<id>`.
+/// on `urn:bento::identity:service-account/<id>`, but giving and taking a
+/// role, which need theirs on the role, `urn:bento::access:role/<role>`, for
+/// a user and a service account alike.
 ///
 /// Each route is registered with its entry in the OpenAPI document
 /// (`routes!`), from its `#[utoipa::path]` (ADR 0078).
@@ -333,7 +335,7 @@ async fn list_user_roles(
 
 /// Gives a user a role.
 ///
-/// `access:AssignRole`.
+/// `access:AssignRole`, on the role, `urn:bento::access:role/<role>`.
 #[utoipa::path(
     put,
     path = "/api/v1/users/{id}/roles/{role}",
@@ -351,7 +353,7 @@ async fn assign_user_role(
 
 /// Takes a role away from a user.
 ///
-/// `access:RevokeRole`.
+/// `access:RevokeRole`, on the role, `urn:bento::access:role/<role>`.
 #[utoipa::path(
     delete,
     path = "/api/v1/users/{id}/roles/{role}",
@@ -460,8 +462,7 @@ async fn list_service_account_roles(
 
 /// Gives a service account a role.
 ///
-/// `access:AssignRole`.
-/// On `urn:bento::identity:service-account/<id>`.
+/// `access:AssignRole`, on the role, `urn:bento::access:role/<role>`.
 #[utoipa::path(
     put,
     path = "/api/v1/service-accounts/{id}/roles/{role}",
@@ -479,8 +480,7 @@ async fn assign_service_account_role(
 
 /// Takes a role away from a service account.
 ///
-/// `access:RevokeRole`.
-/// On `urn:bento::identity:service-account/<id>`.
+/// `access:RevokeRole`, on the role, `urn:bento::access:role/<role>`.
 #[utoipa::path(
     delete,
     path = "/api/v1/service-accounts/{id}/roles/{role}",

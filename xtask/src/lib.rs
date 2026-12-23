@@ -12,6 +12,7 @@ pub mod authorization;
 pub mod integrations;
 mod metadata;
 pub mod migrations;
+pub mod prove;
 pub mod rename;
 pub mod workflows;
 
