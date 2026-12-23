@@ -515,7 +515,7 @@ impl Configuration {
 
 /// What a `cfg` tests: an option, `true` or `false`, or `all`, `any` or
 /// `not` of others.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Predicate {
     Literal(bool),
     Option(String, Option<String>),
@@ -786,7 +786,7 @@ pub(crate) fn always_compiled(attrs: &[syn::Attribute], taken: &Taken) -> bool {
 /// The builds that keep an item, as the `cfg`s and `cfg_attr`s among its
 /// attributes, and those of the items around it, say: each where its
 /// predicate holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Condition(Predicate);
 
 impl Condition {
@@ -812,7 +812,13 @@ impl Condition {
         Self(Predicate::All(vec![self.0.clone(), inner.0.clone()]))
     }
 
+    /// The builds that leave out an item whose condition is `self`.
+    fn absent(&self) -> Self {
+        Self(Predicate::Not(Box::new(self.0.clone())))
+    }
+
     /// Whether every build without `test` keeps the item.
+    #[cfg(test)]
     pub(crate) fn always(&self) -> bool {
         one_always([self])
     }
@@ -827,7 +833,7 @@ impl Condition {
     /// [`one_always`] tells: false only where it shows that none does, so
     /// true past [`OPTIONS`] options.
     fn possible(&self) -> bool {
-        !one_always([&Self(Predicate::Not(Box::new(self.0.clone())))])
+        !one_always([&self.absent()])
     }
 
     /// That of an item that a build keeps where it keeps one of the items
@@ -885,6 +891,21 @@ pub(crate) fn one_always<'a>(each: impl IntoIterator<Item = &'a Condition>) -> b
         };
         configuration.holds(&any)
     })
+}
+
+/// Whether every build without `test` that keeps an item whose condition is
+/// `within`, such as a function, keeps one of the items whose conditions
+/// are `each`, such as the versions of what it calls, as [`one_always`]
+/// tells: Rust needs what a function calls only where it compiles the
+/// function, so a caller under `#[cfg(feature = "x")]` may call a helper
+/// under it too. True wherever [`one_always`] is for `each` alone.
+pub(crate) fn one_always_within<'a>(
+    each: impl IntoIterator<Item = &'a Condition>,
+    within: &Condition,
+) -> bool {
+    let each: Vec<&Condition> = each.into_iter().collect();
+    let absent = within.absent();
+    one_always(each.iter().copied()) || one_always(each.into_iter().chain([&absent]))
 }
 
 /// The name that `ident` writes, as Rust compares names: `check` for

@@ -208,7 +208,7 @@ use syn::visit::Visit;
 
 use crate::{
     architecture::{entries, file_name},
-    integrations::{self, Build, Condition, name_of, one_always},
+    integrations::{self, Build, Condition, name_of, one_always, one_always_within},
 };
 
 /// The methods of `kernel::Authorizer` that refuse a caller whom no policy
@@ -518,9 +518,10 @@ struct Followed {
     types: BTreeMap<Asked, Option<Vec<Vec<String>>>>,
 }
 
-/// A module, by its names from the crate's root, a name in it, and how many
-/// `use`s led there.
-type Asked = (Vec<String>, String, usize);
+/// A module, by its names from the crate's root, a name in it, how many
+/// `use`s led there, and the builds that compile the caller, which alone
+/// need what the name leads to.
+type Asked = (Vec<String>, String, usize, Condition);
 
 /// A path to a type, as a module writes it.
 #[derive(Debug, Clone)]
@@ -1233,10 +1234,13 @@ impl Code {
     /// follow it, any of its last name, or any at all.
     fn owner(&self, function: &Function) -> Option<Owner> {
         Some(match function.owner.as_ref()? {
-            Of::Path(path) | Of::Pointer(path) => match self.types_at(&function.module, path, 0) {
-                Some(types) => Owner::Known(types),
-                None => Owner::Unknown(path.last().cloned().unwrap_or_default()),
-            },
+            // The type is there wherever its `impl` is, as rustc requires.
+            Of::Path(path) | Of::Pointer(path) => {
+                match self.types_at(&function.module, path, 0, &function.condition) {
+                    Some(types) => Owner::Known(types),
+                    None => Owner::Unknown(path.last().cloned().unwrap_or_default()),
+                }
+            }
             Of::Unnamed(_) => Owner::Unnamed,
         })
     }
@@ -1272,8 +1276,15 @@ impl Code {
                     }
                     Receiver::Other | Receiver::Absent => &[],
                 };
-                self.methods(owner?, name, &caller.module, Some(takes), owners)
-                    .map(|methods| methods.own)
+                self.methods(
+                    owner?,
+                    name,
+                    &caller.module,
+                    Some(takes),
+                    owners,
+                    &caller.condition,
+                )
+                .map(|methods| methods.own)
             }
             Call::OnField { field, name } => {
                 let Owner::Known(structures) = owner? else {
@@ -1282,9 +1293,12 @@ impl Code {
                 let mut found = Vec::new();
                 for structure in structures {
                     let declarations = self.fields.get(&(structure.clone(), field.clone()))?;
-                    // A build without the field may find another of its
-                    // name, through `Deref`.
-                    if !one_always(declarations.iter().map(|declared| &declared.condition)) {
+                    // A build that compiles the caller without the field may
+                    // find another of its name, through `Deref`.
+                    if !one_always_within(
+                        declarations.iter().map(|declared| &declared.condition),
+                        &caller.condition,
+                    ) {
                         return None;
                     }
                     for declared in declarations {
@@ -1295,13 +1309,16 @@ impl Code {
                             return None;
                         }
                         let written = declared.written.as_ref()?;
-                        let types = self.types_at(&written.module, &written.path, 0)?;
+                        // Its type is there wherever the field is.
+                        let types =
+                            self.types_at(&written.module, &written.path, 0, &declared.condition)?;
                         let methods = self.methods(
                             &Owner::Known(types),
                             name,
                             &caller.module,
                             Some(declared.passed.takes()),
                             owners,
+                            &caller.condition,
                         )?;
                         // A trait's method in scope that takes the field as
                         // the call passes it may come before the type's own,
@@ -1370,9 +1387,10 @@ impl Code {
         owners: &[Option<Owner>],
     ) -> Option<Vec<usize>> {
         let module = caller.module.as_slice();
+        let within = &caller.condition;
         let (name, qualifier) = path.split_last()?;
         match qualifier {
-            [] => self.bare(module, name, 0),
+            [] => self.bare(module, name, 0, within),
             // A path takes the type's own function first, however it takes
             // `self`, but for an enum's variant of that name, which it
             // builds. In an `impl` for a pointer to the type, `Self` is the
@@ -1385,20 +1403,22 @@ impl Code {
                 if self.variant(owner, name) {
                     return None;
                 }
-                self.methods(owner, name, module, None, owners)
+                self.methods(owner, name, module, None, owners, within)
                     .map(|methods| methods.own)
             }
-            _ => match self.absolute(module, qualifier, 0) {
+            _ => match self.absolute(module, qualifier, 0, within) {
                 // A function of a module of the crate, as a call of its name
                 // there finds it, through what the module brings in too.
-                Some(target) if self.modules.contains(&target) => self.bare(&target, name, 0),
+                Some(target) if self.modules.contains(&target) => {
+                    self.bare(&target, name, 0, within)
+                }
                 // A method of a type of the crate.
                 _ => {
-                    let owner = Owner::Known(self.types_at(module, qualifier, 0)?);
+                    let owner = Owner::Known(self.types_at(module, qualifier, 0, within)?);
                     if self.variant(&owner, name) {
                         return None;
                     }
-                    self.methods(&owner, name, module, None, owners)
+                    self.methods(&owner, name, module, None, owners, within)
                         .map(|methods| methods.own)
                 }
             },
@@ -1408,18 +1428,25 @@ impl Code {
     /// The functions of the crate that `name(…)`, in `module`, may call: the
     /// module's own functions of that name and those that its `use`s bring
     /// in by it. `None` unless one of those is there in every build without
-    /// `test` that compiles the module, read from one place: in a build
-    /// without them, a glob, the prelude or a macro's item may answer the
-    /// name; and where a `use` may bring in one of another crate, or after
-    /// `depth` `use`s too many. A glob is never followed: what it brings in
-    /// depends on what the caller may name, and a macro's item may take its
-    /// place. Each function once, however many ways lead to it.
-    fn bare(&self, module: &[String], name: &str, depth: usize) -> Option<Vec<usize>> {
-        let key = (module.to_vec(), name.to_owned(), depth);
+    /// `test` that compiles the module and the caller, whose builds `within`
+    /// gives, read from one place: in a build without them, a glob, the
+    /// prelude or a macro's item may answer the name; and where a `use` may
+    /// bring in one of another crate, or after `depth` `use`s too many. A
+    /// glob is never followed: what it brings in depends on what the caller
+    /// may name, and a macro's item may take its place. Each function once,
+    /// however many ways lead to it.
+    fn bare(
+        &self,
+        module: &[String],
+        name: &str,
+        depth: usize,
+        within: &Condition,
+    ) -> Option<Vec<usize>> {
+        let key = (module.to_vec(), name.to_owned(), depth, within.clone());
         if let Some(found) = self.followed.borrow().functions.get(&key) {
             return found.clone();
         }
-        let found = self.bare_once(module, name, depth);
+        let found = self.bare_once(module, name, depth, within);
         self.followed
             .borrow_mut()
             .functions
@@ -1427,9 +1454,15 @@ impl Code {
         found
     }
 
-    /// What [`Self::bare`] finds, which it tells once for each module, name
-    /// and depth ([`Followed`]).
-    fn bare_once(&self, module: &[String], name: &str, depth: usize) -> Option<Vec<usize>> {
+    /// What [`Self::bare`] finds, which it tells once for each module, name,
+    /// depth and caller's builds ([`Followed`]).
+    fn bare_once(
+        &self,
+        module: &[String],
+        name: &str,
+        depth: usize,
+        within: &Condition,
+    ) -> Option<Vec<usize>> {
         if depth > USES || !self.single(module) {
             return None;
         }
@@ -1441,14 +1474,14 @@ impl Code {
             .collect();
         let uses = self.uses.get(module).map(Vec::as_slice).unwrap_or_default();
         for used in uses.iter().filter(|used| used.name == name) {
-            let target = self.absolute(module, &used.path, 0)?;
+            let target = self.absolute(module, &used.path, 0, within)?;
             let (last, home) = target.split_last()?;
             if !self.modules.contains(home) {
                 return None;
             }
             // What the module that it names has by that name, its own
             // `use`s included.
-            let functions = self.bare(home, last, depth + 1)?;
+            let functions = self.bare(home, last, depth + 1, within)?;
             if functions.is_empty() {
                 return None;
             }
@@ -1457,29 +1490,31 @@ impl Code {
         }
         found.sort_unstable();
         found.dedup();
-        one_always(conditions).then_some(found)
+        one_always_within(conditions, within).then_some(found)
     }
 
     /// The types and traits of the crate that `path`, as module `module`
-    /// writes it, may name, in one build or another: `None` where it may
-    /// name one of another crate, or one that the check does not follow, and
-    /// where it names none.
+    /// writes it, may name, in one build or another, of which the builds
+    /// that `within` gives need one: `None` where it may name one of another
+    /// crate, or one that the check does not follow, and where it names
+    /// none.
     fn types_at(
         &self,
         module: &[String],
         path: &[String],
         depth: usize,
+        within: &Condition,
     ) -> Option<Vec<Vec<String>>> {
         let (name, qualifier) = path.split_last()?;
         let home = if qualifier.is_empty() {
             module.to_vec()
         } else {
-            self.absolute(module, qualifier, 0)?
+            self.absolute(module, qualifier, 0, within)?
         };
         if !self.modules.contains(&home) {
             return None;
         }
-        let types = self.type_in(&home, name, depth)?;
+        let types = self.type_in(&home, name, depth, within)?;
         (!types.is_empty()).then_some(types)
     }
 
@@ -1487,28 +1522,36 @@ impl Code {
     /// name, as [`Self::bare`] finds functions: those that the module
     /// declares by that name and those that its `use`s bring in by it.
     /// `None` unless one of those is there in every build without `test`
-    /// that compiles the module, read from one place, where the name may be
-    /// a type alias, which the check does not follow, or one of another
-    /// crate, or after `depth` steps too many. Each type once, however many
-    /// ways lead to it: of one alone, the `impl`'s methods are its own
+    /// that compiles the module and what names the type, whose builds
+    /// `within` gives, read from one place, where the name may be a type
+    /// alias, which the check does not follow, or one of another crate, or
+    /// after `depth` steps too many. Each type once, however many ways lead
+    /// to it: of one alone, the `impl`'s methods are its own
     /// ([`Self::methods`]).
-    fn type_in(&self, module: &[String], name: &str, depth: usize) -> Option<Vec<Vec<String>>> {
-        let key = (module.to_vec(), name.to_owned(), depth);
+    fn type_in(
+        &self,
+        module: &[String],
+        name: &str,
+        depth: usize,
+        within: &Condition,
+    ) -> Option<Vec<Vec<String>>> {
+        let key = (module.to_vec(), name.to_owned(), depth, within.clone());
         if let Some(found) = self.followed.borrow().types.get(&key) {
             return found.clone();
         }
-        let found = self.type_in_once(module, name, depth);
+        let found = self.type_in_once(module, name, depth, within);
         self.followed.borrow_mut().types.insert(key, found.clone());
         found
     }
 
     /// What [`Self::type_in`] finds, which it tells once for each module,
-    /// name and depth ([`Followed`]).
+    /// name, depth and caller's builds ([`Followed`]).
     fn type_in_once(
         &self,
         module: &[String],
         name: &str,
         depth: usize,
+        within: &Condition,
     ) -> Option<Vec<Vec<String>>> {
         if depth > USES || !self.single(module) {
             return None;
@@ -1532,19 +1575,19 @@ impl Code {
         }
         let uses = self.uses.get(module).map(Vec::as_slice).unwrap_or_default();
         for used in uses.iter().filter(|used| used.name == name) {
-            let target = self.absolute(module, &used.path, 0)?;
+            let target = self.absolute(module, &used.path, 0, within)?;
             let (last, home) = target.split_last()?;
             if !self.modules.contains(home) {
                 return None;
             }
-            for named in self.type_in(home, last, depth + 1)? {
+            for named in self.type_in(home, last, depth + 1, within)? {
                 if !found.contains(&named) {
                     found.push(named);
                 }
             }
             conditions.push(&used.condition);
         }
-        one_always(conditions).then_some(found)
+        one_always_within(conditions, within).then_some(found)
     }
 
     /// The names, from the crate's root, of `path` as module `module` writes
@@ -1553,12 +1596,18 @@ impl Code {
     /// `module` holds, or from what a `use` of it brings in by that name.
     /// `None` when the path leaves the crate, as one into another crate does,
     /// after `depth` `use`s too many, where its first name may be brought in
-    /// more than one way, or only by some builds, and where it goes through
-    /// a module that some build may leave out or read from another file,
-    /// where another crate's or a macro's may take its place: but for
-    /// `module` and the modules around it, which every build that compiles
-    /// `module` has.
-    fn absolute(&self, module: &[String], path: &[String], depth: usize) -> Option<Vec<String>> {
+    /// more than one way, or only by some of the builds that compile the
+    /// path, which `within` gives, and where it goes through a module that
+    /// some build may leave out or read from another file, where another
+    /// crate's or a macro's may take its place: but for `module` and the
+    /// modules around it, which every build that compiles `module` has.
+    fn absolute(
+        &self,
+        module: &[String],
+        path: &[String],
+        depth: usize,
+        within: &Condition,
+    ) -> Option<Vec<String>> {
         let (first, rest) = path.split_first()?;
         let mut absolute = match first.as_str() {
             "crate" => Vec::new(),
@@ -1571,9 +1620,11 @@ impl Code {
                 match (self.modules.contains(&held), used.next(), used.next()) {
                     (true, None, _) if self.holds(module, first) => held,
                     (false, Some(only), None)
-                        if only.condition.always() && self.single(module) && depth < USES =>
+                        if one_always_within([&only.condition], within)
+                            && self.single(module)
+                            && depth < USES =>
                     {
-                        self.absolute(module, &only.path, depth + 1)?
+                        self.absolute(module, &only.path, depth + 1, within)?
                     }
                     _ => return None,
                 }
@@ -1654,12 +1705,13 @@ impl Code {
     /// without type or const parameters ([`Self::every_value`]), that take
     /// `self` as one of `takes`, if the call reaches only those first, or
     /// any of the type's own, for a path. Every build without `test` that
-    /// compiles `from` has one of them, in place of any other of its name,
-    /// since rustc refuses two of the type's own of one name (E0592). `None`
-    /// where the check cannot follow the owner, and where such a build may
-    /// have none of them: there, a trait's method may answer the call, as
-    /// one may where the type has none at all. `owners` gives the owner of
-    /// each function, by its index.
+    /// compiles `from` and the caller, as `within` gives them, has one of
+    /// them, in place of any other of its name, since rustc refuses two of
+    /// the type's own of one name (E0592). `None` where the check cannot
+    /// follow the owner, and where such a build may have none of them:
+    /// there, a trait's method may answer the call, as one may where the
+    /// type has none at all. `owners` gives the owner of each function, by
+    /// its index.
     fn methods(
         &self,
         owner: &Owner,
@@ -1667,6 +1719,7 @@ impl Code {
         from: &[String],
         takes: Option<&[Receiver]>,
         owners: &[Option<Owner>],
+        within: &Condition,
     ) -> Option<Methods> {
         let Owner::Known(types) = owner else {
             return None;
@@ -1704,7 +1757,7 @@ impl Code {
                 .iter()
                 .filter_map(|index| self.functions.get(*index))
                 .map(|function| &function.condition);
-            if !one_always(conditions) {
+            if !one_always_within(conditions, within) {
                 return None;
             }
             found.own.extend(own);
@@ -5320,6 +5373,174 @@ let f = br##\"\"#
             ("live.rs", &leak),
         ]);
         assert_eq!(found, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_caller_needs_what_it_calls_only_in_the_builds_that_compile_it() {
+        // The review of 8cbc343: a use case under `#[cfg(feature =
+        // "export")]` that calls a helper under the same `cfg` was refused
+        // as one that never asks, though every build that compiles it has
+        // the helper: Rust needs a function only where it compiles its
+        // caller. `main` passed each of these, which compile with the
+        // feature on and off.
+        let export = "\
+use std::sync::Arc;
+
+use kernel::{Actor, AppError, Authorizer};
+
+pub struct Export {
+    authorizer: Arc<dyn Authorizer>,
+}
+
+IMPL
+impl Export {
+    EXECUTE
+    pub async fn execute(&self, actor: &Actor) -> Result<(), AppError> {
+        self.check(actor).await
+    }
+
+    CHECK
+    async fn check(&self, actor: &Actor) -> Result<(), AppError> {
+        self.authorizer.authorize(actor, &EXPORT.on(all())).await
+    }
+}
+";
+        let gated = "#[cfg(feature = \"export\")]";
+        let methods = |on_impl: &str, on_execute: &str, on_check: &str| {
+            export
+                .replace("IMPL\n", &format!("{on_impl}\n"))
+                .replace("EXECUTE\n", &format!("{on_execute}\n"))
+                .replace("CHECK\n", &format!("{on_check}\n"))
+        };
+        let free = |on_export: &str, on_check: &str, imports: &str| {
+            format!(
+                "\
+use kernel::{{Actor, AppError, Authorizer}};
+{imports}
+{on_export}
+pub async fn export(authorizer: &dyn Authorizer, actor: &Actor) -> Result<(), AppError> {{
+    check(authorizer, actor).await
+}}
+
+{on_check}
+async fn check(authorizer: &dyn Authorizer, actor: &Actor) -> Result<(), AppError> {{
+    authorizer.authorize(actor, &EXPORT.on(all())).await
+}}
+"
+            )
+        };
+        for (text, refused) in [
+            // The `impl` under the `cfg`, or both methods.
+            (methods(gated, "", ""), false),
+            (methods("", gated, gated), false),
+            // Two functions under it, the first calling the second.
+            (free(gated, gated, ""), false),
+            // Where a build compiles the caller and none of what it calls,
+            // a trait's method or the prelude may answer: still refused.
+            (methods("", "", gated), true),
+            (free("", gated, ""), true),
+            (
+                methods("", "#[cfg(feature = \"a\")]", "#[cfg(feature = \"b\")]"),
+                true,
+            ),
+            (
+                free("#[cfg(feature = \"a\")]", "#[cfg(feature = \"b\")]", ""),
+                true,
+            ),
+            (
+                methods("#[cfg(feature = \"a\")]", "", "#[cfg(feature = \"b\")]"),
+                true,
+            ),
+            // A caller under a `cfg` that implies the helper's.
+            (
+                free("#[cfg(all(feature = \"export\", unix))]", gated, ""),
+                false,
+            ),
+            (
+                free(gated, "#[cfg(all(feature = \"export\", unix))]", ""),
+                true,
+            ),
+        ] {
+            let found = problems(&[("export", &text)]);
+            assert_eq!(found.len(), usize::from(refused), "{text}{found:#?}");
+            assert!(
+                found.iter().all(|problem| problem.contains("never asks")),
+                "{found:#?}"
+            );
+        }
+
+        // So through a `use`, a field and a type that the `cfg` gates too.
+        let helper = "\
+use kernel::{Actor, AppError, Authorizer};
+
+GATE
+pub(crate) async fn check(authorizer: &dyn Authorizer, actor: &Actor) -> Result<(), AppError> {
+    authorizer.authorize(actor, &EXPORT.on(all())).await
+}
+";
+        for (gate, refused) in [
+            (gated, false),
+            ("", false),
+            ("#[cfg(feature = \"b\")]", true),
+        ] {
+            let text = free(gated, "", &format!("{gated}\nuse crate::helper::check;")).replace(
+                "\nasync fn check(authorizer: &dyn Authorizer, actor: &Actor) -> Result<(), \
+                     AppError> {\n    authorizer.authorize(actor, &EXPORT.on(all())).await\n}\n",
+                "",
+            );
+            let found = problems(&[
+                ("export", &text),
+                ("helper", &helper.replace("GATE\n", &format!("{gate}\n"))),
+            ]);
+            assert_eq!(
+                found.len(),
+                usize::from(refused),
+                "{gate}: {text}{found:#?}"
+            );
+        }
+        let checked = "\
+use std::sync::Arc;
+
+use kernel::{Actor, AppError, Authorizer};
+
+GATE
+pub struct Checked {
+    authorizer: Arc<dyn Authorizer>,
+}
+
+GATE
+impl Checked {
+    pub async fn check(&self, actor: &Actor) -> Result<(), AppError> {
+        self.authorizer.authorize(actor, &EXPORT.on(all())).await
+    }
+}
+
+pub struct Export {
+    FIELD
+    checked: Checked,
+}
+
+impl Export {
+    CALLER
+    pub async fn execute(&self, actor: &Actor) -> Result<(), AppError> {
+        self.checked.check(actor).await
+    }
+}
+";
+        for (gate, field, caller, refused) in [
+            (gated, gated, gated, false),
+            ("", gated, gated, false),
+            ("", "", gated, false),
+            ("", gated, "", true),
+            (gated, gated, "#[cfg(feature = \"b\")]", true),
+        ] {
+            let text = checked
+                .replace("GATE\n", &format!("{gate}\n"))
+                .replace("FIELD\n", &format!("{field}\n"))
+                .replace("CALLER\n", &format!("{caller}\n"));
+            let found = problems(&[("export", &text)]);
+            assert_eq!(found.len(), usize::from(refused), "{text}{found:#?}");
+        }
     }
 
     #[test]
