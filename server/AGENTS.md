@@ -30,12 +30,12 @@ openapi.json           the REST API's OpenAPI document (generated, committed)
 built-ins.json         the built-in roles and policies, and their revision, BUILT_INS_REVISION (generated, committed)
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
-tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or find the SES region they send with; the other commands still run;
+tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or find the SES region they send with; the other commands still run; a listed previous JWT secret is warned of;
                        serve and work warn once at start when the identity module's cache server may evict keys or does not say, and stop when it refuses
                        the revocation script, or, unless an identity provider keeps the accounts or every AUTH_LIMIT_* count is 0, the attempts' script; the others neither ask it
                        nor run either script;
                        serve stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION;
-                       processes that migrate at once take turns
+                       processes that migrate at once take turns; grant-role takes an id, and refuses an address
 tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, that no email is sent, and each but migrate
                        of an http APP_WEB_URL off this machine
 tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue
@@ -47,7 +47,7 @@ tests/support/         what the tests that run the binary share: a database of t
 | What | Command |
 | --- | --- |
 | Run only the background workers (jobs, email, the sweep of old rows) | `cargo run -p server -- work` |
-| Give a user a role (the first admin) | `cargo run -p server -- grant-role ada@example.com admin` |
+| Give a user a role (the first admin), by the id they read at `GET /api/v1/users/me` | `cargo run -p server -- grant-role <user-id> admin` |
 | Repair access after a lockout | `cargo run -p server -- attach-policy admin AdministratorAccess`, or `detach-policy <role> <policy>` |
 | Update `openapi.json`, once a REST route or wire type changes | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi` |
 | Update `built-ins.json`, once `BUILT_INS_REVISION` is raised | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api built_ins` |
@@ -62,6 +62,7 @@ tests/support/         what the tests that run the binary share: a database of t
 - **Every module that keeps users' data has its `UserEraser` in `erasers`**, and identity's comes first, so that a deleted user's tokens stop before the rest is erased ([ADR 0042](../docs/adr/0042-erase-a-user-in-every-module.md)). Only `tests/api/erasure.rs` would notice a module left out, and only for the data it creates: add yours to it.
 - **Every module that records changes has its `change_records()` in `changes`**, the audit module's `ChangeSources`, so that its records are in admins' one list ([ADR 0047](../docs/adr/0047-one-list-of-every-modules-changes.md)). A module with a list of its own names what that list asks in its records' `own_list()`, so that a deny of it holds in the one list too. `tests/api/changes.rs` reads that list: add the module's records to it.
 - **An adapter that configuration chooses** is built in `main.rs`, from a setting in `platform::config` ([shared/AGENTS.md](../shared/AGENTS.md)).
+- **`grant-role` takes a user's id, never an address**, and looks none up: anyone can sign up with an address before its owner does ([ADR 0100](../docs/adr/0100-give-a-role-by-the-users-id-never-by-an-address.md)).
 - **`serve` and `work` check at start what they cannot work without**, such as writing in `FILES_LOCAL_DIR` (`check_file_storage`), and stop with an error that says how to fix it, rather than fail at each request. The one-off commands (`migrate`, `grant-role` and the policy commands) also run in a read-only container without a volume: never make them check, create or write what they do not use, and keep constructors such as `LocalBlobStore::new` from touching it.
 - **A command reaches, as it starts, only the services it uses**, so that access can be repaired, and jobs run, through an outage of the rest. `serve` checks tokens and queues jobs: it reaches the identity provider and RabbitMQ as it starts, and does not start without them. `work` reaches RabbitMQ, not the provider. Both send email, `serve` only while it runs the workers (`APP_RUN_WORKERS`): with `MAIL_TRANSPORT=ses`, they read the AWS settings as they start, which may reach the instance's metadata. Both use the list of revoked tokens, and ask the identity module's cache server, once, whether it may evict the list's entries (`CONFIG GET maxmemory-policy`). `grant-role` and the policy commands reach none of these. `Command::checks_tokens`, `Command::uses_job_queue`, `Command::sends_email` and `Command::uses_revoked_tokens` in `main.rs` say which; an adapter that reaches its service when it is made has a constructor that does not, for the others (`OidcTokens::new`, `RabbitJobQueue::new`, `SesEmailSender::lazy`). A new command says what it uses, and a new adapter that reaches a service as it is made gets such a constructor.
 - **The job and notification worker loops** each hold `Heartbeat::running()`'s guard, and beat each time round, within the bound its heartbeat was made with: liveness fails otherwise. The retention sweeper has no heartbeat. A change that makes a round take longer moves that bound with it ([ADR 0044](../docs/adr/0044-drain-probe-workers-and-name-the-commit.md)).

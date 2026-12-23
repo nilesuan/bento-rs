@@ -18,8 +18,8 @@ use std::{
 
 use async_trait::async_trait;
 use kernel::{
-    Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId, TimeDelta,
-    Timestamp,
+    Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
+    TimeAndId, TimeDelta, Timestamp,
 };
 use orders_domain::{
     ChangeLog, CustomerDirectory, CustomerId, Order, OrderRepository, OrderStatus,
@@ -39,6 +39,7 @@ mod orders {
             stores_finds_and_updates_orders,
             lists_only_the_customers_orders_newest_first,
             pages_through_a_customers_orders_both_ways,
+            a_cursor_from_before_4714_bc_is_older_than_every_order,
             a_new_order_does_not_move_the_next_page,
             updating_a_missing_order_is_not_found,
             an_update_decided_on_an_old_read_changes_nothing,
@@ -210,6 +211,27 @@ mod orders {
         assert_eq!(tie.items(), &all[1..2], "back before a tie, by id");
         let last = page(PageRequest::last(2)).await;
         assert_eq!(last.items(), &all[3..]);
+    }
+
+    /// A client can make up a cursor, with a time that Postgres refuses:
+    /// one from before 4714 BC. No order is older than it.
+    async fn a_cursor_from_before_4714_bc_is_older_than_every_order(orders: &dyn OrderRepository) {
+        let ada = customer();
+        let all = five_orders(orders, ada).await;
+        let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+        let page = |request: Result<PageRequest, AppError>| async move {
+            orders
+                .list_by_customer(ada, request.expect("a valid page"))
+                .await
+                .expect("list")
+        };
+
+        let after = page(PageRequest::after(cursor.clone(), 2)).await;
+        assert!(after.items().is_empty() && !after.has_next());
+
+        let before = page(PageRequest::before(cursor, 2)).await;
+        assert_eq!(before.items(), &all[3..], "the oldest");
+        assert!(before.has_previous(), "newer ones come before them");
     }
 
     async fn a_new_order_does_not_move_the_next_page(orders: &dyn OrderRepository) {

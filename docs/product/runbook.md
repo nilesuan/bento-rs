@@ -12,7 +12,7 @@
 | Review trigger | After an incident or an exercise, and when a command, a log line, an adapter, a dependency or the operator role changes |
 | Related work | [Build and deployment](build-and-deployment.md), [threat model](threat-model.md), [known issues](known-issues.md) |
 
-None of these procedures, written from the code at `c615b15`, has been exercised. A project renames `bento`, puts in its platform's commands, names its operators, and records each exercise.
+None of these procedures, written from the code at `c615b15`, has been exercised on a deployment: the [exercise record](#exercise-record) lists what ran elsewhere. A project renames `bento`, puts in its platform's commands, names its operators, and records each exercise.
 
 ## Purpose and trigger
 
@@ -53,7 +53,7 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 5. With the Postgres queue, `psql "$DATABASE_URL" -c "SELECT kind, count(*) FROM jobs.jobs WHERE run_at < now() - interval '5 minutes' GROUP BY kind;"` returns no rows. Rows: the workers are not running, claiming or keeping up.
 6. `psql "$DATABASE_URL" -c "SELECT count(*) FROM notifications.notifications WHERE status = 'pending' AND next_attempt_at < now() - interval '5 minutes';"` returns 0. Otherwise: RB-06.
 7. `curl -fsS "$API/api/v1/jobs/dead?limit=1" -H @"$AUTH" | jq -r '.items[0].diedAt // "none"'` prints `none`, or a time before the change. The list is newest first, so a later time is a new dead job, however many there were: RB-05. curl's `returned error: 403` is no answer: the token may not read the kind of the newest dead job ([ADR 0071](../adr/0071-ask-about-each-item-a-list-returns.md)), so check again with one that may read every kind, such as an admin's.
-8. `curl -s "$API/api/v1/users/me" -H @"$AUTH"` answers 200. A 401: the token is refused (RB-08, if `AUTH_JWT_SECRET` changed). A 500: RB-04.
+8. `curl -s "$API/api/v1/users/me" -H @"$AUTH"` answers 200. A 401: the token is refused (RB-08, if `AUTH_JWT_SECRET` changed, and `AUTH_JWT_PREVIOUS_SECRETS` does not list the secret it replaced). A 500: RB-04.
 9. `curl -s -o /dev/null -w '%{http_code}\n' "$API/api/v1/audit/changes?limit=1" -H @"$AUTH"` prints `200`. The one list of changes reads every module's records on each page, each through its module's reader, and `/health/ready` checks only that the readers answer. A 500 logs "internal error" with "could not list the <module> module's records of changes": that module's reader lacks the table, as a replica that has not yet replayed a migration does, or its login cannot read it. Wait for the replica, or let the login read the table.
 
 **Verify:** each step as expected, on every instance.
@@ -87,9 +87,11 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 **Use** when no admin can act. NOT RUN.
 
 1. The person signs up: `printf '%s' "$PASSWORD" | jq -Rs '{email: "admin@example.com", name: "Admin", password: .}' | curl -s -i "$API/api/v1/auth/sign-up" -H 'content-type: application/json' -d @-` answers 201. With an identity provider, they call `GET /api/v1/users/me` once instead.
-2. A 409 with `users.email_taken` says only that an account has the address, not whose it is: someone else may have signed up with it. The person signs in to it with their own password, or, if they cannot, resets the password through the email sent to the address. Stop if they can do neither.
-3. Before any role is given, the person shows that they hold the account: with their own token, `GET /api/v1/users/me` answers 200 with the address.
-4. `docker run --rm --env-file <env file> <image> grant-role admin@example.com admin` prints "admin@example.com has the admin role, from their next request." Stop on "no user has the email …".
+2. A 409 with `users.email_taken` says only that an account has the address, not whose it is: someone else may have signed up with it. Stop if neither of these can be done:
+   - With built-in accounts, the person signs in to it with their own password, or, if they cannot, resets the password through the email sent to the address. A reset that answers 204 signs out whoever else was in the account, on every instance that shares the list of revoked tokens; after any other answer, request a new link and reset again. Where the instances do not share a list that keeps every entry ([KI-20](known-issues.md)), wait `AUTH_ACCESS_TOKEN_TTL_SECS`, 15 minutes by default, before step 4.
+   - With an identity provider, which has the passwords, there is no reset here. Give the role first to someone whose own call answers 200, on an account that they made. As an admin, they then settle whose the account is, and free the address if it is someone else's, as the [guide](../guides/use-an-identity-provider.md#users-and-their-identities) says.
+3. With their own token, the person reads the account's id: `GET /api/v1/users/me` answers 200 with the `id` and their address. They give the id to the operator in person, or over a channel where the operator knows that it is them. The operator never looks it up by address, in the database or in `GET /api/v1/users`: that finds whoever signed up with the address ([ADR 0100](../adr/0100-give-a-role-by-the-users-id-never-by-an-address.md)). Behind an identity provider, stop if their identity was linked, at the provider or here, to an account that another one had made ([a role given by address](#cybersecurity-procedure-selection) says how to list an account's identities): that one still signs in to it, so settle first whose the account is, as in step 2.
+4. `docker run --rm --env-file <env file> <image> grant-role <user-id> admin` prints "admin@example.com has the admin role, from their next request.", with the person's address. Stop on "no user has the id …". If it prints another address, the id was another user's. A `\u{…}` stands for a character that is not plain ASCII, which may be invisible or look like another: unless the person's address has it, this is another address too. Repeat steps 3 and 4 with the right id. Then have the new admin take the role from the other user, as below, and undo what they did with it, as in step 4 of [a role given by address](#cybersecurity-procedure-selection).
 
 **Verify:** with their token, `GET /api/v1/jobs/dead?limit=1` answers 200, not 403. Undo with `DELETE /api/v1/users/<id>/roles/admin`. After a lockout, `attach-policy admin AdministratorAccess` or `detach-policy admin <policy>`, run as in step 4, repairs access. These commands and `grant-role` check no token and queue no job, so they run while the identity provider or RabbitMQ is down; they need Postgres.
 
@@ -147,7 +149,8 @@ Do not restart or add instances while Postgres or RabbitMQ is down, or, with `FI
 |---|---|---|
 | Database URLs | Every process | With a second role, if the database allows it |
 | Cache URL passwords | `serve`: the list of revoked tokens, and the orders example | Depends on the server; while instances disagree, a sign-out may not reach them all |
-| `AUTH_JWT_SECRET` | With built-in accounts, every command but `migrate` | No: new instances refuse old tokens |
+| `AUTH_JWT_SECRET` | With built-in accounts, every command but `migrate` | Yes, on a schedule: list the old one in `AUTH_JWT_PREVIOUS_SECRETS` until the tokens it signed expire ([guide](../guides/new-project.md#rotate-auth_jwt_secret)). After a departure or a leak, list nothing |
+| `AUTH_ATTEMPTS_KEY` | With built-in accounts, every command but `migrate` | No: a new one starts every count of the attempt limits again |
 | `MAIL_API_KEY`, `MAIL_SMTP_URL` passwords | The workers | Depends on the provider |
 | `AWS_*` keys | Every process, with `s3` or `sqs`; the workers, with `MAIL_TRANSPORT=ses` | Depends on the account |
 | `JOBS_RABBITMQ_URL` | All but `migrate` | Yes, with a second user |
@@ -157,15 +160,17 @@ Do not restart or add instances while Postgres or RabbitMQ is down, or, with `FI
 The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens, email-link tokens and client secrets are stored only as hashes.
 
 1. List every consumer: C-SERVE, C-WORK, the one-off commands, and anything outside that shares the credential.
-2. Issue the new credential, with the same scope: `openssl rand -base64 48` for `AUTH_JWT_SECRET`.
+2. Issue the new credential, with the same scope: `openssl rand -base64 48` for `AUTH_JWT_SECRET` or `AUTH_ATTEMPTS_KEY`.
 3. Store it, and restart the consumers one by one. If one fails to start, give it the old value back, and stop. The exception is an `AUTH_JWT_SECRET` that is the example `.env.example` once held: the server refuses it for every command that reads it, `grant-role`, `attach-policy` and `work` included, so recover forward with the new secret, and never give an older binary the example to bring it back.
 4. Check through the service: readiness, an email sent, a download, a job done, telemetry arriving, or RB-03 step 8.
 5. Revoke the old credential.
 6. Check that it is refused, and that RB-03 passes. A failure now means step 1 missed a consumer.
 
-For `AUTH_JWT_SECRET`, restart the instances in quick succession. Clients refresh (`POST /api/v1/auth/refresh`), since refresh tokens keep working, and no session ends.
+For `AUTH_JWT_SECRET`, follow the [guide](../guides/new-project.md#rotate-auth_jwt_secret), which also says what a server without a cache server does:
+- **On a schedule**, while everyone who knows the old secret may still have it. First set `AUTH_ATTEMPTS_KEY`, if it is unset, or the new secret starts every count of the attempt limits again. Then set the new secret, and list the old one in `AUTH_JWT_PREVIOUS_SECRETS`, so that the restarted instances still read the tokens that it signed. Until the last restart, an instance not yet restarted refuses the tokens that the new secret signs, and their clients refresh, unless every instance listed the new secret first, as the guide says. Step 5 removes the old secret, one access-token lifetime (`AUTH_ACCESS_TOKEN_TTL_SECS`) after the last restart; until then, each start logs a WARN that begins "AUTH_JWT_PREVIOUS_SECRETS is set". Where step 3, or a rollback before step 5, gives the old secret back, swap the two settings' values: the server does not start with a secret that is in both, and once swapped, the tokens that either signed still work.
+- **After a departure or a leak**, list nothing, and remove the old secret if it is listed: whoever knows a listed secret can sign a token for any user. Set the new secret, with a new `AUTH_ATTEMPTS_KEY` if that is unset, holds the old secret or was exposed with it, and restart the instances in quick succession. Every token that the old secret signed is refused, and clients refresh (`POST /api/v1/auth/refresh`), since refresh tokens keep working, and no session ends. If an instance does not start, correct the new value: never give the old one back.
 
-**Verify:** step 6. Before step 5, roll back by restoring the old value. Never restore a leaked one.
+**Verify:** step 6. Before step 5, roll back by restoring the old value, or, for `AUTH_JWT_SECRET` on a schedule, by swapping the two. Never restore a leaked one.
 
 ### RB-09 Change the job queue or the blob store
 
@@ -206,13 +211,14 @@ RB-03 on every instance is the check: the probes, sign-in and the one list of ch
 - The template has no incident process: a project links its own. Record each change with its time, and after each use update the exercise record and any step that differed.
 - **Findings, open for the Maintainer:**
   - a failed email is never sent again ([`notification.rs`](../../modules/notifications/domain/src/notification.rs#L127-L137), [DEBT-01](tech-debt.md));
-  - nothing ends every session at once: a new `AUTH_JWT_SECRET` leaves refresh tokens working ([`config.rs`](../../shared/platform/src/config.rs#L398-L400)).
+  - nothing ends every session at once: a new `AUTH_JWT_SECRET` leaves refresh tokens working ([`config.rs`](../../shared/platform/src/config.rs#L440-L442)).
 
 ## Exercise record
 
 | Date | Operator | Environment and version | Scenario | Result | Evidence | Corrections |
 |---|---|---|---|---|---|---|
 | 2026-12-04 | CI (GitHub Actions) | `c615b15`, Postgres 18 | The binary starts, migrates, and answers both probes: part of RB-01 and RB-03 | PASS | CI run 47364609118, `the_binary_exports_traces_metrics_and_logs_over_otlp` | None |
+| 2026-12-23 | A coding agent, for the Maintainer | `7ecc8d1`, on one machine, not a deployment, with Postgres 16.16 | A role given by address ([below](#cybersecurity-procedure-selection)): steps 1 to 4, on three accounts that `2e40641` had made admins by address, and two more that had been given a role; and the same steps behind a stand-in identity provider, on an account that two identities shared | PASS | [KI-31's closure evidence](known-issues.md#closure-evidence) | None |
 | None yet | None | None | RB-01 to RB-09 | NOT RUN | RB-05's API is tested in memory in CI (T-03) | None |
 
 ## Use by automation or an agent
@@ -236,7 +242,7 @@ N/A: the service uses no AI quality scores or prompt delivery.
 
 Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat model](threat-model.md) holds the scenarios.
 
-- **A leaked secret:** RB-08. Refresh tokens survive a new `AUTH_JWT_SECRET`.
+- **A leaked secret:** RB-08. A leaked `AUTH_JWT_SECRET` is replaced and listed nowhere, `AUTH_JWT_PREVIOUS_SECRETS` included, so that every token it signed is refused at once. Refresh tokens survive a new `AUTH_JWT_SECRET`.
 - **A leaked client secret:** revoking it stops it, and each access token bought with it, at the token's next request, wherever the instances share their list of revoked tokens ([ADR 0026](../adr/0026-revoke-access-tokens.md)). But such a token may already have created another secret. So contain before you clean up:
   1. Deny `identity:CreateClientSecret` on `urn:bento::identity:service-account/<id>` to the service account: put a policy with that `Deny` (`PUT /api/v1/policies/{name}`) and attach it (`PUT /api/v1/service-accounts/{id}/policies/{name}`). Or delete the service account, which ends its secrets for good, and make a new one.
   2. Revoke the leaked secret with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`.
@@ -263,6 +269,26 @@ Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat mod
   ```
 
   An id is a user's or a service account's: `GET /api/v1/users/{id}` or `GET /api/v1/service-accounts/{id}` finds it. If `authenticated`, `service` or `anonymous` holds the policy, every such caller is an admin, and the list does not show them. Revoke, and repair as in RB-02.
+- **A role given by address**, as `grant-role` gave them until [ADR 0100](../adr/0100-give-a-role-by-the-users-id-never-by-an-address.md), may have gone to someone who signed up with an address that is not theirs:
+  1. List every role given, and each one held with no record of it, as an instance of a release before #43 left none:
+
+     ```sh
+     psql "$DATABASE_URL" <<'SQL'
+     SELECT changed_at, actor_kind, actor_id, split_part(resource, '/', 2) AS role, principal_id
+       FROM access.changes WHERE action = 'access:AssignRole'
+     UNION ALL
+     SELECT a.assigned_at, 'no record', NULL, r.name, a.principal_id
+       FROM access.role_assignments a JOIN access.roles r ON r.id = a.role_id
+       WHERE NOT EXISTS (SELECT 1 FROM access.changes c WHERE c.action = 'access:AssignRole'
+         AND c.principal_id = a.principal_id AND split_part(c.resource, '/', 2) = r.name)
+     ORDER BY changed_at;
+     SQL
+     ```
+
+     `system` is a command, which took an address until ADR 0100. `user` and `service_account` are the admin or the program that `actor_id` names, which may have looked the id up by address: ask them, or the program's owner. Check each of these, and each one with no record, unless its `principal_id` is a service account's. The list holds no group and no policy, which may have been given the same way: `access.changes` records them as `access:AddGroupMember` and `access:AttachUserPolicy`, and `access.group_members` and `access.principal_policies` hold those in force.
+  2. Have the person that each was meant for read their id with their own token, as in RB-02's step 3. It must be the `principal_id`. Have them say, too, whether they made the account themselves. If someone else did, and the person took it back with a password reset after `changed_at`, someone else held the role until that reset, though the id is the same. Behind an identity provider, whoever made the account may still sign in to it: `SELECT issuer, subject, linked_at FROM identity.external_identities WHERE user_id = '<principal_id>';` lists the identities linked here, a former provider's too, and the provider shows those linked there.
+  3. Where the id is another, the person cannot sign in, or someone else still signs in to the account, someone else holds the role now. Take it away with `DELETE /api/v1/users/<principal_id>/roles/<role>`, and have the person take the account back, as in RB-02's step 2. Where no other admin can act, the account comes first.
+  4. Where someone else holds the role, held it, or may have, read what the account did until the person took it back, at `GET /api/v1/audit/changes?actor=<principal_id>&limit=100`, then each next page with `&after=<nextCursor>`, and undo it. An admin can have given roles and policies to others, and made service accounts and client secrets: read what each of those did too, the same way. Then list the admins, as for an unknown admin, above. What they read is not recorded, nor, before #142, whose orders they cancelled and whose files they deleted ([KI-28](known-issues.md)).
 - **Exposed links:** they expire, and a completed reset signs the user out everywhere.
 - **Password guessing, or email in bulk:** the identity module refuses attempts past its limits, and counts them in `identity.attempts.refused`, by flow ([ADR 0038](../adr/0038-limit-attempts.md)). Neither says who or from where: find the addresses in the proxy's logs, and block them there. A refusal is HTTP 429 over REST and at the token endpoint, but HTTP 200 over GraphQL, with an error whose `extensions.code` is `TOO_MANY_REQUESTS`: a count of 429s in those logs misses the GraphQL ones, which the counter includes. To tighten a limit, lower its `AUTH_LIMIT_*` setting and restart every instance. On a cache server, counts already made keep their window, and the lower limit applies to them at once. Counted in memory, without one, a restart forgets every count, so each caller starts again from nothing under the new limit. Real users refused in numbers, as behind one office or carrier address, or behind a proxy while `APP_CLIENT_IP_HEADER` is unset, call for the opposite: set the header, or raise the limit.
 
@@ -270,4 +296,4 @@ Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat mod
 
 - [ ] A qualified operator can follow the steps without the author's unstated knowledge. The project adds its commands and operators.
 - [ ] Actions include exact targets, expected observations, stop conditions, and recovery limits. The targets are placeholders.
-- [ ] Recovery checks and a real exercise record establish the procedure's tested scope. Nothing has been exercised.
+- [ ] Recovery checks and a real exercise record establish the procedure's tested scope. Nothing has been exercised on a deployment.
