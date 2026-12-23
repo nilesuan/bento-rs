@@ -878,7 +878,20 @@ impl Config {
                     0 => None,
                     secs => Some(Duration::from_secs(secs)),
                 },
-                max_connections: env.parse_or("APP_MAX_CONNECTIONS", "1024")?,
+                max_connections: {
+                    let value: NonZeroUsize = env.parse_or("APP_MAX_CONNECTIONS", "1024")?;
+                    // `server` caps connections with a `tokio::sync::Semaphore`,
+                    // which panics above its `MAX_PERMITS` (`usize::MAX >> 3`).
+                    // Refuse such a value with a clear error, not a startup panic.
+                    if value.get() > usize::MAX >> 3 {
+                        return Err(ConfigError::Invalid {
+                            name: "APP_MAX_CONNECTIONS",
+                            value: value.to_string(),
+                            reason: format!("must be at most {}", usize::MAX >> 3),
+                        });
+                    }
+                    value
+                },
                 shutdown_delay: Duration::from_secs(env.parse_or("APP_SHUTDOWN_DELAY_SECS", "0")?),
                 web_url: env.parse_or("APP_WEB_URL", "http://localhost:3000")?,
                 client_ip_header: env.optional("APP_CLIENT_IP_HEADER"),
@@ -2040,6 +2053,22 @@ mod tests {
                 "{error}"
             );
         }
+
+        // A value above the connection semaphore's limit is refused here,
+        // rather than left to panic as the server starts.
+        let too_many = ((usize::MAX >> 3) + 1).to_string();
+        let error =
+            config(&[DATABASE, SECRET, ("APP_MAX_CONNECTIONS", too_many.as_str())]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConfigError::Invalid {
+                    name: "APP_MAX_CONNECTIONS",
+                    ..
+                }
+            ),
+            "{error}"
+        );
     }
 
     #[test]
