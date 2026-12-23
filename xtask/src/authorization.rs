@@ -46,17 +46,31 @@
 //! re-export of another crate's, or a module that a build may leave out or
 //! read from another file; a method that the caller's module cannot name,
 //! which Rust passes over; and one that only a trait gives, or an `impl`
-//! that names its type with type arguments. A method call reaches a method
-//! of the type's own before a trait's only where it takes `self` as the call
-//! passes it: `self.check(…)` in a `&self` method, a `check(&self)`, and
-//! `self.get_order.execute(…)`, an `execute(self)` or `execute(&self)` of
-//! `get_order: GetOrder`. Through a field, a trait's method in scope that
-//! takes it by value comes first even so: of the crate's traits, each such
-//! method that any type may have must ask too, and other crates' traits the
+//! that names its type with type arguments, even a generic use case's own
+//! `impl<R: Repository> GetOrder<R>`, though each value of `Self` has its
+//! methods: the check does not compare the type arguments of `impl`s. A
+//! method call reaches a method of the type's own before a trait's only
+//! where it takes `self` as the call passes it: `self.check(…)` in a
+//! `&self` method, a `check(&self)`, and `self.get_order.execute(…)`, an
+//! `execute(self)` or `execute(&self)` of `get_order: GetOrder`. Through a
+//! field, a trait's method in scope that takes it by value comes first even
+//! so: each such method of the crate's traits that any type may have, of
+//! those that the check reads, must ask too, and other crates' traits the
 //! check does not read. An `impl` whose type no path of the crate names, as
 //! `<T as Trait>::Type` does, has entry points, but no call through its type
 //! asks. An exception is named only by a comment, never by text in a
 //! string.
+//!
+//! It reads the items of each module that a build without `test` compiles,
+//! at the module's top level and in the modules declared inline there:
+//! functions, `impl`s, traits, structs, enums, unions, type aliases, `use`s
+//! and `mod`s. It reads no other item: not one declared in a block, such as
+//! a function's body or the value of a `const` or a `static`, as in
+//! `const _: () = { … };`, nor one that a macro writes, by a call such as
+//! `m!(…)`, a derive or an attribute. An entry point declared there is not
+//! checked, and the methods of an `impl` declared there are not among the
+//! versions of a call that must each ask. Issue #264 extends the check to
+//! them.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
