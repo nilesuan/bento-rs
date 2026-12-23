@@ -432,8 +432,18 @@ jobs:
             args+=(--tag "$tag")
           done
           docker buildx imagetools create "${args[@]}" "$IMAGE@$DIGEST"
+          # The tags are out by now, so fail only when one names another
+          # image, or cannot be read: a failure shows a published release as
+          # failed. Read docker's answer whole, then search it. In a pipe,
+          # awk stops at the digest, and docker dies of SIGPIPE if it is
+          # still writing. `--format` would print the digest alone, but
+          # fetches the image's configuration too, which can fail as well.
           for tag in "${published[@]}"; do
-            named=$(docker buildx imagetools inspect "$tag" | awk '$1 == "Digest:" { print $2; exit }')
+            if ! shown=$(docker buildx imagetools inspect "$tag"); then
+              echo "::error::$tag could not be read back, after this run pushed its tags. Don't run it again: that would build another image and move the tags to it. Check what each names, docker buildx imagetools inspect <tag>. If each names $DIGEST, the release is published; if not, see the deployment procedure in docs/product/build-and-deployment.md. Pushed: ${published[*]}"
+              exit 1
+            fi
+            named=$(awk '$1 == "Digest:" { print $2; exit }' <<< "$shown")
             if [ "$named" != "$DIGEST" ]; then
               echo "::error::$tag names $named, not the signed $DIGEST"
               exit 1
