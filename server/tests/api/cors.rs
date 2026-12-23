@@ -119,7 +119,13 @@ async fn a_listed_origin_reads_the_answers_and_the_headers_it_needs() {
             "{response:?}"
         );
         let exposed = names(response, &header::ACCESS_CONTROL_EXPOSE_HEADERS);
-        for name in ["www-authenticate", "x-request-id", "content-disposition"] {
+        for name in [
+            "www-authenticate",
+            "x-request-id",
+            "content-disposition",
+            "ratelimit-policy",
+            "ratelimit",
+        ] {
             assert!(exposed.contains(&name.to_owned()), "{name}: {exposed:?}");
         }
         assert!(names(response, &header::VARY).contains(&"origin".to_owned()));

@@ -227,7 +227,7 @@ pub(crate) fn schemes() -> OpenApi {
         (status = OK, description = "An access token.", body = TokenResponse),
         (status = BAD_REQUEST, description = "The request is not a client credentials grant: `invalid_request` or `unsupported_grant_type`; or it sends a `scope`, which tokens here do not have: `invalid_scope`.", body = ErrorBody),
         (status = UNAUTHORIZED, description = "`invalid_client`: the client id or the secret is wrong, or the secret has expired or was revoked. `WWW-Authenticate` names Basic.", body = ErrorBody),
-        (status = TOO_MANY_REQUESTS, description = "`temporarily_unavailable`: too many token requests from this address. `Retry-After` says how long to wait.", body = ErrorBody),
+        (status = TOO_MANY_REQUESTS, description = "`temporarily_unavailable`: too many token requests from this address, or, where the server limits requests to every route, too many requests from the caller. `Retry-After` says how long to wait.", body = ErrorBody),
         (status = INTERNAL_SERVER_ERROR, description = "`server_error`: something failed that the client cannot fix.", body = ErrorBody),
         (status = NOT_FOUND, description = "`identity.provider_managed`, as a problem: an identity provider keeps the accounts, and this server has no service accounts.", body = web::Problem, content_type = "application/problem+json"),
         (status = PAYLOAD_TOO_LARGE, description = "`request.too_large`, as a problem: the body is over the limit that every route but the upload has.", body = web::Problem, content_type = "application/problem+json"),
