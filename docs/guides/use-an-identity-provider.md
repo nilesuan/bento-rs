@@ -182,11 +182,11 @@ The API does not hear of it. To shut them out:
    SELECT user_id, issuer, subject FROM identity.external_identities
    WHERE user_id IN (
      SELECT user_id FROM identity.external_identities
-     WHERE issuer = '<AUTH_OIDC_ISSUER>' AND subject IN ('<each of their subjects at the provider>')
+     WHERE issuer = '<AUTH_OIDC_ISSUER>' AND subject IN ('<one of their subjects>', '<another>')
    );
    ```
 
-   - A subject is their ID at the provider, as the claim that `AUTH_OIDC_SUBJECT_CLAIM` names gives it: with the settings above, `oid` for Entra ID, `uid` for Okta, and `sub` for the others. With any other ID of theirs, the query finds nobody, though they have a user here.
+   - Give it each of their subjects that you know of. A subject is their ID at the provider, as the claim that `AUTH_OIDC_SUBJECT_CLAIM` names gives it: with the settings above, `oid` for Entra ID, `uid` for Okta, and `sub` for the others. With any other ID of theirs, the query finds nobody, though they have a user here.
    - It lists every identity that leads to those users, so perhaps one that you did not know of: block that one too, in step 2. One of another issuer, such as a former provider's, lets nobody in any more.
    - Where people may also come as themselves, not for their company, leave out an account that is theirs to keep: these steps end it, and what it owns with it.
 
@@ -204,11 +204,13 @@ The API does not hear of it. To shut them out:
 
    An identity that the query does not find has no user here yet, but a token it already has can still make one, which may do what every signed-in user may. So run the query again as soon as step 2 is done, and again until that token has expired, which takes as long as your provider lets a token live, a day by default at Auth0, and give each user it finds the policy.
 
-2. **Block each of their identities at the provider in `AUTH_OIDC_ISSUER`**: the one that comes through their company, and any other, such as one with Google, or one that the query listed. Where blocking does not end its sessions and refresh tokens there, end those too. Where that provider is not the company's own, do so even if the company has removed them: the company's provider no longer signs them in, but yours may go on renewing the tokens of a sign-in it already has. While the company's provider would still sign them in, block them rather than delete them, or yours gives them a new identity.
+   If they were an admin here, read what they changed too, at `GET /api/v1/audit/changes?actor=<user_id>`: a role or a policy that they gave another account stays with it until you take it away.
+
+2. **Block each of their identities at the provider in `AUTH_OIDC_ISSUER`**: the one that comes through their company, and any other, such as one with Google, or one that the query listed. Where blocking does not end its sessions and refresh tokens there, end those too. Where that provider is not the company's own, do so even if the company has removed them: the company's provider no longer signs them in, but yours may go on renewing the tokens of a sign-in it already has. While the company's provider would still sign them in, block them rather than delete them, or yours lets them in again.
 
    Where yours takes changes from a company's directory, over SCIM, the company can do this itself for the identity that comes through it, but not for the others: when it deactivates someone, Auth0's [inbound SCIM](https://auth0.com/docs/authenticate/protocols/scim/configure-inbound-scim) blocks that identity, ends its sessions and revokes its refresh tokens.
 
-3. **Delete their users here**, if what they own should go too, once the last token they were given has expired ([Delete a user](#delete-a-user)). That takes away the policy of step 1 as well. So while the company's provider would still sign them in, leave their identities blocked at the provider, rather than delete them there first. As long as a user is here, its address stays taken: the next person to whom the company gives it is refused here, with `users.email_taken`.
+3. **Delete their users here**, if what they own should go too, once the last token they were given has expired ([Delete a user](#delete-a-user)). Nothing undoes this step, and it takes away the policy of step 1 as well. So while the company's provider would still sign them in, leave their identities blocked at the provider, rather than delete them there first. As long as a user is here, its address stays taken: the next person to whom the company gives it is refused here, with `users.email_taken`.
 
 What this section says of Keycloak was tried on 2026-12-23, with Keycloak 26.8.4 and a second realm in the company's place, and so were the three steps above, for someone with two users here, and a third identity that only the query named. Once the company had disabled them, Keycloak went on renewing their token, and this server took it, until they had the policy of step 1: then the same token was refused. What this section says of the other providers comes from their own pages, and was not tried.
 
@@ -253,7 +255,7 @@ The API checks a provider's token by itself, so the token keeps working until it
 
 ## Delete a user
 
-Delete them at the provider first, then here, with `DELETE /api/v1/users/{id}` or the `deleteUser` mutation, once the last token the provider gave them has expired ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Where a company's own provider would still sign them in, through yours, block them at yours instead of deleting them there. Deleted, they would come back with a new identity, which makes a new user here, and nothing below prevents that ([When someone leaves a company](#when-someone-leaves-a-company)).
+Delete them at the provider first, then here, with `DELETE /api/v1/users/{id}` or the `deleteUser` mutation, once the last token the provider gave them has expired ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Where a company's own provider would still sign them in, through yours, block them at yours instead of deleting them there. Deleted there, they would come back and make a new user here, and nothing below prevents that ([When someone leaves a company](#when-someone-leaves-a-company)).
 
 The order matters because this server cannot stop the provider's tokens. Deleting a user here deletes their account, and a job then erases what every module holds about them, their link to the provider included: at once, and again once the requests that were running have ended, two minutes later with the default timeouts. A token of theirs that is still good after that is a first call again: it makes the account again, with the same ID, since the ID comes from their identity. That account is empty once the erasure has ended; before, it finds what the erasure has not reached yet, such as its roles while the access module's step has not succeeded.
 
