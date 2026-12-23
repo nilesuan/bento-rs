@@ -1170,7 +1170,7 @@ mod tests {
     /// to the secret that kept them.
     #[tokio::test]
     async fn the_attempts_key_keeps_the_counts_through_a_new_jwt_secret() {
-        let (old, new, key) = ("secret".repeat(6), "hunter2".repeat(5), "bento".repeat(7));
+        let (old, new, key) = ("secret".repeat(6), "hunter2".repeat(5), "token".repeat(7));
         let rotated = [
             ("AUTH_JWT_SECRET", new.as_str()),
             ("AUTH_JWT_PREVIOUS_SECRETS", old.as_str()),
@@ -1239,7 +1239,7 @@ mod tests {
     #[tokio::test]
     async fn auth_jwt_previous_secrets_reaches_the_identity_module() {
         use identity_domain::{AccessClaims, AccessTokens as _, Subject};
-        let (old, new, other) = ("secret".repeat(6), "hunter2".repeat(5), "bento".repeat(7));
+        let (old, new, other) = ("secret".repeat(6), "hunter2".repeat(5), "token".repeat(7));
         let now = kernel::Timestamp::now();
         let token = JwtAccessTokens::new(old.as_bytes(), "bento")
             .unwrap()

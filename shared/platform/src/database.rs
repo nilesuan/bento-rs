@@ -69,8 +69,10 @@ pub fn pool(url: &str, max_connections: NonZeroU32) -> Result<PgPool, sqlx::Erro
 
 /// The advisory lock that a process holds while it migrates a database, so
 /// that processes that migrate at once take turns ([`migrate`]). Its key is
-/// `bentomig` in ASCII, above every key of sqlx's own lock, `0x3d32ad9e`
-/// times a CRC-32 of the database's name, so the two never collide.
+/// a number, not text: `cargo xtask rename` would rewrite the template's
+/// name in it, and so change its length, and the key that RB-01's query
+/// looks for. It is above every key of sqlx's own lock, `0x3d32ad9e` times
+/// a CRC-32 of the database's name, so the two never collide.
 /// `pg_locks` shows it as the advisory lock whose `classid` is 1650814580,
 /// `objid` 1869441383 and `objsubid` 1, `granted` to the session that holds
 /// it. A lock on the two `int4` keys 1650814580 and 1869441383 shows the
@@ -78,7 +80,7 @@ pub fn pool(url: &str, max_connections: NonZeroU32) -> Result<PgPool, sqlx::Erro
 /// that migrates; a session that waits for this lock within a statement
 /// shows it with `granted` false. [`MIGRATION_LOCK_HOLDERS`] names the
 /// session that holds it.
-pub const MIGRATION_LOCK: i64 = i64::from_be_bytes(*b"bentomig");
+pub const MIGRATION_LOCK: i64 = 0x6265_6e74_6f6d_6967;
 
 /// How long a process that waits for [`MIGRATION_LOCK`] waits between two
 /// tries.

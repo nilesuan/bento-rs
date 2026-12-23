@@ -54,7 +54,7 @@ See [Configuration](../architecture.md#configuration) for every variable.
 
 ### Rotate `AUTH_JWT_SECRET`
 
-Replace the secret on a schedule, when someone who knew it leaves, or when it may have leaked ([ADR 0085](../adr/0085-rotate-the-jwt-secret-without-signing-anyone-out.md)). The server reads its settings only as it starts, so each step that changes one ends with a restart of every instance, `serve` and `work` alike.
+Replace the secret on a schedule, when someone who knew it leaves, or when it may have leaked ([ADR 0085](../adr/0085-rotate-the-jwt-secret-without-signing-anyone-out.md)). The server reads its settings only as it starts, so each step that changes one ends with a restart of every instance, `serve` and `work` alike. On Docker, that takes a new container, since `docker restart` keeps the settings that the old one was created with. Before you remove the old one, save its log, and see that its uploads are on a volume or in S3: both go with it.
 
 **Which way to take.** Whoever knows a secret that the server accepts can sign a token for any user, admins included, and a routine rotation accepts the old secret until its last step. So take it only on a schedule, while everyone who knows the old secret may still have it. When one of them leaves, or the secret may have leaked, make an emergency replacement, which costs each client one refresh.
 
@@ -65,16 +65,17 @@ Replace the secret on a schedule, when someone who knew it leaves, or when it ma
 3. Set `AUTH_JWT_SECRET` to the new secret, and `AUTH_JWT_PREVIOUS_SECRETS` to the old one, then restart every instance. Each signs with the new secret, and reads what either signed.
 4. Once the last instance has restarted, wait one access-token lifetime, `AUTH_ACCESS_TOKEN_TTL_SECS`, 15 minutes by default: by then, every token that the old secret signed has expired.
 5. Remove the old secret from `AUTH_JWT_PREVIOUS_SECRETS`, and restart every instance again. No token that it signed works from then on. Until you do, each start logs a WARN that the setting holds a secret.
+6. Check that every instance has the new settings, as step 6 of the runbook's [RB-08](../product/runbook.md#rb-08-rotate-a-secret) says. A token from before step 3 cannot show it: it has expired by now, and is refused whatever the instance accepts.
 
 While step 3's restart rolls through, an instance still on the old settings refuses the tokens that the restarted ones sign, and its clients refresh, again each time such a token reaches it, until it restarts: refresh tokens owe nothing to the secret, so no session ends. To spare them even that, first add the new secret to `AUTH_JWT_PREVIOUS_SECRETS` alone, and restart every instance; then do step 3.
 
-To go back before step 5, swap the two settings' values, and restart every instance: restoring the old `AUTH_JWT_SECRET` alone leaves it in both, and the server does not start.
+To go back before step 5, swap the two settings' values, and restart every instance: restoring the old `AUTH_JWT_SECRET` alone leaves it in both, and the server does not start. Then do steps 4 to 6 with the two secrets' parts exchanged: until step 5 removes it from the list, the new secret is still accepted.
 
 **An emergency replacement**, after a departure or a leak:
 
-1. Set `AUTH_JWT_SECRET` to a new secret, and leave the old one out of `AUTH_JWT_PREVIOUS_SECRETS`. If `AUTH_ATTEMPTS_KEY` is unset, holds the old secret or was exposed with it, give it a new value in the same step, and the counts start again; otherwise they go on.
+1. Set `AUTH_JWT_SECRET` to a new secret, and unset `AUTH_JWT_PREVIOUS_SECRETS`, so that no older one is accepted either. If `AUTH_ATTEMPTS_KEY` is unset, or holds a value that was exposed too, such as the old secret or an earlier one, give it a new value in the same step, and the counts start again; otherwise they go on.
 2. Restart every instance at once. Every token that the old secret signed is refused from then on, and its clients refresh, unless their session was ended meanwhile.
-3. After a leak, follow the runbook's [RB-08](../product/runbook.md#rb-08-rotate-a-secret).
+3. Check that every instance has the new settings, in the same way. After a leak, follow the rest of [RB-08](../product/runbook.md#rb-08-rotate-a-secret) too.
 
 **Without a cache server** for the identity module, neither `IDENTITY_CACHE_URL` nor `CACHE_URL`, the list of revoked tokens and the counts of attempts are in the server's memory, and begin again as it starts. Any restart, a rotation's included, then refuses the access tokens issued before it, whose clients refresh once, and starts every count again ([ADR 0026](../adr/0026-revoke-access-tokens.md), [ADR 0038](../adr/0038-limit-attempts.md)). With more than one instance, you need the cache server anyway.
 
@@ -84,13 +85,16 @@ The server does not start with a previous secret that is shorter than 32 bytes, 
 
 - Rewrite `README.md` for your project.
 - Check the copyright holder in `LICENSE`, or replace the license.
-- Update the first section of `AGENTS.md` ("What this is") so agents know what the product does.
+- Update the first section of `AGENTS.md` ("What this is") so agents know what the product does. Keep it short if your project's name is long, which makes every `AGENTS.md` longer: Codex reads 32,768 bytes of the root's and a folder's together, and `cargo xtask architecture`, part of `cargo test`, names those that hold more.
 - Give a module of yours that has rules of its own an `AGENTS.md`, a `CLAUDE.md` beside it holding `@AGENTS.md`, and a row in the root's "Where things are". `cargo xtask architecture` checks all three ([ADR 0031](../adr/0031-instructions-per-folder.md)).
 - Keep `docs/adr/`. The records explain the architecture you inherited. Number your own after the last of them.
 - Take over `docs/product/`, or delete it. It describes the template's own release: its status, requirements, risks and test report. If you delete it, also remove what points at it: its line in `AGENTS.md`'s layout and the rule under "Definition of done" that names it, the checklist item in `.github/pull_request_template.md`, its rows in `README.md` and `docs/README.md`, and, if you keep the template's history, the links in `CHANGELOG.md`. Projects that follow the same handbook keep the files whose structure they need, such as `status.md`, `register.md`, `risks.md` and `known-issues.md`, and rewrite them for the product. `threat-model.md`, `privacy.md`, `runbook.md` and `observability-plan.md` describe the code you inherited, so they are a good start for your own.
 - Start `CHANGELOG.md` afresh, or keep the template's history under a heading of its own. Fixes to the template that come later say what to port. The template's version numbers say what porting a release costs: a patch only fixes, and security fixes come as patches ([ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md)).
 - Set `version` under `[workspace.package]` in the root `Cargo.toml` to your project's own, such as `0.1.0`. It is what telemetry reports as `service.version`, Sentry's release and the version in the `User-Agent` of calls to identity and email providers. The template's number means nothing to your project once you start.
 - In `SECURITY.md` and `.github/ISSUE_TEMPLATE/config.yml`, check that the reporting links name your repository. `cargo xtask rename` rewrites their owner only when `origin` names another repository, over `https://` or `git@`: without `origin`, with an `ssh://` one, or with one that still names the template, they keep the template's owner, and reports would go to the template's maintainer. Change both by hand if so. They point at your repository's private vulnerability reporting, which you turn on in the repository's settings, under "Security".
+- Decide whether Claude Code works in your repository's GitHub Actions. The template brings two workflows: [`claude-code-review.yml`](../../.github/workflows/claude-code-review.yml) reviews each pull request that is not a draft, and [`claude.yml`](../../.github/workflows/claude.yml) answers a mention of Claude in an issue, a comment or a review, from someone with write access.
+  - To use them, install the [Claude GitHub App](https://github.com/apps/claude) on the repository, and save the token that `claude setup-token` prints as the secret `CLAUDE_CODE_OAUTH_TOKEN`, with `gh secret set CLAUDE_CODE_OAUTH_TOKEN` ([setup](https://code.claude.com/docs/en/github-actions#manual-setup)). Their runs use the Claude subscription of whoever made the token. Until both are in place, the review's job, `claude-review`, fails on each of those pull requests, and on Dependabot's even after, since their runs get none of these secrets. It holds no merge: the ruleset of step 7 does not require it.
+  - To do without them, delete both files, with the first one's entry in [`.github/actionlint.yaml`](../../.github/actionlint.yaml) and the sentence about `claude.yml` in [`.github/AGENTS.md`](../../.github/AGENTS.md#rules).
 
 ## 6. Check and push
 
@@ -107,7 +111,16 @@ git add -A && git commit -m "chore: start my-api from bento-rs" && git push
 
 ## 7. Protect the repository
 
-A repository made from a template copies none of the template's settings. Once the first push is in, set yours, so that every later change passes CI before it lands:
+A repository made from a template copies none of the template's settings. Once the first push is in, set yours, so that every later change passes CI before it lands.
+
+First, in your checkout, set the repository that the `gh` commands of this section act on, and check that it prints yours, such as `you/my-api`:
+
+```sh
+export GH_REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+echo "$GH_REPO"
+```
+
+Once `GH_REPO` is set, `gh pr`, `gh secret` and `gh workflow` act on the repository it names, wherever they run, even over the remote of the checkout they run in, and the `gh api` commands below name it in their paths: a `GH_REPO` left from earlier work would have them change another repository. `gh repo view` does not read it. It names one of the checkout's remotes, which may be another repository's, such as the template's if you keep it as a remote: hence the check. In a new shell, run both lines again before any other `gh` command. Then:
 
 - Under "General", allow squash merging only, and delete head branches once merged.
 - Under "Rules", prepare the checks before adding a ruleset for the default branch. Private repositories need GitHub Pro, Team or Enterprise Cloud to use branch and tag rulesets. On GitHub Free, create a public repository with `--public` in step 1, or use one of those plans to keep the repository private.
@@ -127,18 +140,19 @@ A repository made from a template copies none of the template's settings. Once t
 - Under "Environments", create `release` before the release workflow first runs: a run that names an environment that does not exist creates it, with no rules. Its one deployment rule lets only tags `v*` use it, so that only a version tag's run can publish and sign ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)):
 
   ```sh
-  repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner) &&
-  gh api -X PUT "repos/$repo/environments/release" --input - <<'EOF' &&
+  gh api -X PUT "repos/$GH_REPO/environments/release" --input - <<'EOF' &&
   {"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
   EOF
-  gh api -X POST "repos/$repo/environments/release/deployment-branch-policies" --input - <<'EOF'
+  gh api -X POST "repos/$GH_REPO/environments/release/deployment-branch-policies" --input - <<'EOF'
   {"name":"v*","type":"tag"}
   EOF
   ```
 
-  A repository that signs with a key, as a private one does, keeps it in this environment alone. Make the pair with `cosign generate-key-pair`, run `gh secret set COSIGN_PRIVATE_KEY --env release < cosign.key` and `gh secret set COSIGN_PASSWORD --env release`, delete `cosign.key`, and publish `cosign.pub`. Environments with deployment rules and their secrets are available to public repositories and to private ones on GitHub Pro, Team or Enterprise. On this path, the release workflow publishes nothing while either secret is accessible at repository or organization scope.
+  A repository that signs with a key, as a private one does, keeps it in this environment alone. Make the pair with `cosign generate-key-pair` in an empty directory outside the checkout, as [replace the signing key](run-the-image.md#replace-the-signing-key) does, so that the private key is never where git or a build could copy it, and run there `gh secret set COSIGN_PRIVATE_KEY --env release < cosign.key` and `gh secret set COSIGN_PASSWORD --env release`. Then delete `cosign.key`, and publish `cosign.pub`. Environments with deployment rules and their secrets are available to public repositories and to private ones on GitHub Pro, Team or Enterprise. On this path, the release workflow publishes nothing while either secret is accessible at repository or organization scope.
 
-  A private repository on GitHub Free has neither. Remove `environment: release` from the `image` job of `.github/workflows/release.yml`, set the repository variable `COSIGN_KEY_IN_REPOSITORY` to `accepted` (the workflow honors this only in private repositories), and set both repository secrets with `gh secret set COSIGN_PRIVATE_KEY < cosign.key` and `gh secret set COSIGN_PASSWORD`. Delete `cosign.key` and publish `cosign.pub`. A run on any branch can read repository secrets, so the signature does not prove the image came from a version tag run.
+  A private repository on GitHub Free has neither. Remove `environment: release` from the `image` job of `.github/workflows/release.yml`, set the repository variable `COSIGN_KEY_IN_REPOSITORY` to `accepted` (the workflow honors this only in private repositories), make the pair in the same way, and set both repository secrets from its directory, `gh secret set COSIGN_PRIVATE_KEY < cosign.key` and `gh secret set COSIGN_PASSWORD`. Then delete `cosign.key`, and publish `cosign.pub`. A run on any branch can read repository secrets, so the signature does not prove the image came from a version tag run.
 
-  After upgrading a private repository from GitHub Free, pause releases, `gh workflow disable release.yml`, and create the `release` environment with the tag restriction above. Restore `environment: release` on the `image` job, and delete the repository variable `COSIGN_KEY_IN_REPOSITORY`, since the workflow cannot detect a private repository's plan. Then follow [replace the signing key](run-the-image.md#replace-the-signing-key), which installs a fresh key in the environment alone, removes both secrets from outside it, and resumes releases. Release from a new tag on a commit that holds the restored binding: a tag made before runs the workflow it holds.
+  After upgrading a private repository from GitHub Free, which comes later, likely in another shell, set `GH_REPO` again in the checkout, `export GH_REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner)`, and check that `echo "$GH_REPO"` prints your repository, as at the start of this section. Then pause releases, `gh workflow disable release.yml`, and create the `release` environment with the tag restriction above. Restore `environment: release` on the `image` job, and delete the repository variable `COSIGN_KEY_IN_REPOSITORY`, since the workflow cannot detect a private repository's plan. Then follow [replace the signing key](run-the-image.md#replace-the-signing-key), which installs a fresh key in the environment alone, removes both secrets from outside it, and resumes releases. Release from a new tag on a commit that holds the restored binding: a tag made before runs the workflow it holds.
 - Under "Actions", keep the workflows' token read-only, and require approval to run workflows for all outside contributors.
+
+When you are done, run `unset GH_REPO`: left set, it would have `gh` change this repository from another project's checkout.

@@ -34,7 +34,7 @@ mod binary {
 
     /// The binary, run in `dir` with only these variables and `env`, so that
     /// a `.env` above `dir` changes nothing that matters. It logs JSON.
-    fn bento(args: &[&str], database: &str, dir: &Path, env: &[(&str, &str)]) -> Output {
+    fn run_binary(args: &[&str], database: &str, dir: &Path, env: &[(&str, &str)]) -> Output {
         let files = dir.join("files");
         Command::new(env!("CARGO_BIN_EXE_bento"))
             .env_clear()
@@ -76,7 +76,7 @@ mod binary {
         let dir = tempfile::tempdir().expect("a directory");
         let log = [("MAIL_TRANSPORT", "log")];
 
-        let migrate = bento(&["migrate"], &database.url, dir.path(), &log);
+        let migrate = run_binary(&["migrate"], &database.url, dir.path(), &log);
         assert!(
             migrate.status.success(),
             "{}",
@@ -85,7 +85,7 @@ mod binary {
         assert_eq!(warnings(&migrate), 0);
 
         // Through startup, with every module wired, to its own error.
-        let grant = bento(&GRANT_ROLE, &database.url, dir.path(), &log);
+        let grant = run_binary(&GRANT_ROLE, &database.url, dir.path(), &log);
         let stderr = String::from_utf8_lossy(&grant.stderr);
         assert!(stderr.contains(NO_USER), "{stderr}");
         assert_eq!(warnings(&grant), 0);
@@ -108,7 +108,7 @@ mod binary {
         };
         let elsewhere = with("http://app.example.com");
 
-        let migrate = bento(&["migrate"], &database.url, dir.path(), &elsewhere);
+        let migrate = run_binary(&["migrate"], &database.url, dir.path(), &elsewhere);
         assert!(
             migrate.status.success(),
             "{}",
@@ -121,14 +121,14 @@ mod binary {
         );
 
         // Through startup, with every module wired, to its own error.
-        let off_machine = bento(&GRANT_ROLE, &database.url, dir.path(), &elsewhere);
+        let off_machine = run_binary(&GRANT_ROLE, &database.url, dir.path(), &elsewhere);
         let stderr = String::from_utf8_lossy(&off_machine.stderr);
         assert!(stderr.contains(NO_USER), "{stderr}");
         assert_eq!(warnings_that_say(&off_machine, "APP_WEB_URL is http"), 1);
         let stdout = String::from_utf8_lossy(&off_machine.stdout);
         assert!(!stdout.contains("app.example.com"), "{stdout}");
 
-        let on_machine = bento(
+        let on_machine = run_binary(
             &GRANT_ROLE,
             &database.url,
             dir.path(),

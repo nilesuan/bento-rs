@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Supersedes [0036](0036-version-numbers-say-what-porting-costs.md), and amends [0029](0029-urn-resource-names.md), [0032](0032-retire-built-ins-by-name.md), [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) and [0082](0082-list-the-external-crates-that-inner-layers-may-use.md), each once the step that overtakes it has merged ([below](#the-order-of-the-work))
+- Amended by [0121](0121-let-no-package-upgrade-lose-anything-in-silence.md): the trial's upgrade brought 7 fixes, not 11, and was numbered as a patch where these rules make it a minor release; no upgrade may drop something of a project's, or ask something of it, in silence; and publishing comes after `cargo bento update`, once a full upgrade is tried
 
 Nothing here was built when this was accepted. The results below come from a trial in a scratch folder on 2026-12-23, whose code is not kept.
 

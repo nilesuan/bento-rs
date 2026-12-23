@@ -70,6 +70,14 @@ On the same pushes as Commit, [Secrets](../.github/workflows/secrets.yml) scans 
 
 **REST compatibility**, in Pull request, compares the base's `server/openapi.json` with the change's, with oasdiff 1.46.0, and fails on each breaking change of oasdiff's level ERR, such as a route removed or an input made required, that [`server/openapi-breaking.md`](../server/openapi-breaking.md) does not declare. A pull request is compared with the base it merges into, and a push to `main` with the commit before it, never a branch with its own previous commit; with no document in the base, it passes ([ADR 0090](adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)). It does not catch all that [ADR 0037](adr/0037-what-the-api-promises-its-clients.md) calls breaking, such as a deprecated route removed too soon, so review still reads the document's diff; an optional field removed from a response, and a request's parameter or field removed without deprecation, fail, as [`server/openapi-levels.txt`](../server/openapi-levels.txt) raises them to ERR. It is not a required check until the maintainer adds it to the ruleset.
 
+**A renamed copy.** A new project starts with `cargo xtask rename` ([guide](guides/new-project.md#2-rename)), which puts its name wherever the template's stands. Code that counts on the length of that name, or holds it in an identifier, where a project's may have a dash, compiles here and not there. So, in the template's own repository, which GitHub marks as a template, Format and lint ends by renaming its checkout to `my-api`, and runs `cargo check` on the affected packages, tests included (#312). It runs none of the copy's tests: one that makes a secret of the name, say, fails only for a short name. To run them, on what you have committed, for a name of your choice:
+
+```sh
+git worktree add --detach ../renamed &&
+  (cd ../renamed && cargo xtask rename my-api && cargo test --workspace)
+git worktree remove --force ../renamed
+```
+
 Outside the tiers, [Scorecard](../.github/workflows/scorecard.yml) scores how the repository guards its supply chain, on each push to `main` and weekly. It holds nothing: what falls short is an alert in code scanning ([ADR 0060](adr/0060-score-the-supply-chain-with-openssf-scorecard.md)).
 
 [Rescan](../.github/workflows/rescan.yml) learns what was published since the last push, every Monday and from Run workflow. Released image scans the newest release's image with Grype, as its release did, ignoring nothing, and Advisories checks `main`'s crates against RustSec's advisories with cargo-deny. It holds nothing: GitHub notifies a failed run to the user who created the workflow, or who last changed its schedule or enabled it, so once it is on `main` the maintainer disables and enables it; and each vulnerability with a fix in the image is an alert in code scanning ([ADR 0066](adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)).
@@ -98,7 +106,7 @@ Each push checks what its branch has changed since it left `main`, so the checks
 | A shared crate, such as `shared/kernel/` | Every crate built from it, `server` and `xtask` | The integrations whose tests are built from it, which for `kernel` is every adapter's. A file that an integration lists calls for it alone: `shared/platform/src/cache.rs` for Redis's | Skipped |
 | `server`'s code, but its bridges | `server` and `xtask` | The binary | Skipped |
 | `docker-compose.yml`, or a file of `docker/` that no integration lists | Nothing | Every integration, in every crate | Skipped |
-| The root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml`, `deny.toml` or a workflow | Everything | Every integration | Checked |
+| The root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml`, `deny.toml`, `xtask/src/rename.rs` or a workflow | Everything | Every integration | Checked |
 | The `Dockerfile`, `.dockerignore`, or the scan's settings, `.github/grype.yaml` | Nothing | None | The image alone |
 | An `AGENTS.md` or `CLAUDE.md`, in any folder | `xtask`, whose architecture test checks them | None | Skipped |
 | The docs, or any other file outside every crate | Nothing | None | Skipped |
