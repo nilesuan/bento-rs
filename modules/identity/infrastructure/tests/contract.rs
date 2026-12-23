@@ -1665,7 +1665,9 @@ mod attempts {
     use identity_domain::{
         Attempt, AttemptFlow, AttemptKey, AttemptKeys, AttemptLimit, AttemptLimiter, Limit,
     };
-    use identity_infrastructure::{InMemoryAttemptLimiter, RedisAttemptLimiter};
+    use identity_infrastructure::{
+        InMemoryAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter,
+    };
     use kernel::TimeDelta;
     use platform::cache::{RedisCache, redis_connection};
     use uuid::Uuid;
@@ -1685,13 +1687,24 @@ mod attempts {
         in_memory() => InMemoryAttemptLimiter::default();
 
         #[tokio::test]
+        in_memory_with_a_most() => InMemoryAttemptLimiter::holding_at_most(1_000);
+
+        #[tokio::test]
+        remembering() => RememberingAttemptLimiter::new(InMemoryAttemptLimiter::default(), 1_000);
+
+        #[tokio::test]
         #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
-        redis() => redis();
+        redis() => redis(&prefix());
+    }
+
+    /// What the keys of one check's own start with.
+    fn prefix() -> String {
+        format!("test:attempts:{}", Uuid::now_v7())
     }
 
     /// The Valkey of `docker-compose.yml`, on the writer alone, as
-    /// `server` gives it, with keys of the check's own.
-    fn redis() -> RedisAttemptLimiter {
+    /// `server` gives it, with keys that start with `prefix`.
+    fn redis(prefix: &str) -> RedisAttemptLimiter {
         let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
         RedisAttemptLimiter::with_prefix(
             RedisCache::new(
@@ -1699,7 +1712,7 @@ mod attempts {
                 connection.clone(),
                 connection,
             ),
-            format!("test:attempts:{}", Uuid::now_v7()),
+            prefix,
         )
     }
 
@@ -1824,6 +1837,61 @@ mod attempts {
     async fn an_attempt_with_no_limit_is_allowed(limiter: &dyn AttemptLimiter) {
         for _ in 0..3 {
             assert_eq!(attempt(limiter, &[]).await, Attempt::Allowed);
+        }
+    }
+
+    /// Two instances of the server, each with a limiter of its own on one
+    /// store: a clone of the one in memory, as the tasks of one process
+    /// share it, or another client of the same Redis, as instances share a
+    /// cache server. The server's limits on requests count so (ADR 0084).
+    mod shared {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [two_instances_share_one_count];
+
+            #[tokio::test]
+            in_memory() => {
+                let limiter = InMemoryAttemptLimiter::default();
+                (limiter.clone(), limiter)
+            };
+
+            #[tokio::test]
+            #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+            redis() => {
+                let prefix = prefix();
+                let instance = || RememberingAttemptLimiter::new(redis(&prefix), 1_000);
+                (instance(), instance())
+            };
+        }
+
+        async fn two_instances_share_one_count<L: AttemptLimiter>((one, other): &(L, L)) {
+            let keys = AttemptKeys::derived_from(Uuid::now_v7().as_bytes());
+            let address = "203.0.113.7".parse().expect("an address");
+            let three = [limit(keys.requests_from("default", address), 3, MINUTE)];
+
+            assert_eq!(request(one, &three).await, Attempt::Allowed);
+            assert_eq!(request(other, &three).await, Attempt::Allowed);
+            assert_eq!(request(one, &three).await, Attempt::Allowed);
+
+            assert!(
+                matches!(
+                    request(other, &three).await,
+                    Attempt::Refused { retry_after } if retry_after <= MINUTE
+                ),
+                "the fourth request is refused, wherever it is counted"
+            );
+            assert!(matches!(
+                request(one, &three).await,
+                Attempt::Refused { .. }
+            ));
+        }
+
+        async fn request(limiter: &dyn AttemptLimiter, limits: &[AttemptLimit]) -> Attempt {
+            limiter
+                .attempt(AttemptFlow::Request, limits)
+                .await
+                .expect("count")
         }
     }
 }
@@ -2105,14 +2173,26 @@ async fn the_attempt_scripts_check_tells_no_answer_from_a_refusal() {
 mod behind_a_proxy {
     use std::{
         collections::HashMap,
-        io::{BufRead, BufReader, Write},
+        io::{BufRead, BufReader, Read, Write},
         net::{Ipv4Addr, TcpListener, TcpStream},
+        num::NonZeroU32,
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
     };
 
-    use identity_domain::{RevokedTokens, SessionId};
-    use identity_infrastructure::RedisRevokedTokens;
+    use identity_domain::{
+        Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter as _, Limit, RevokedTokens,
+        SessionId, jobs::SESSIONS_PER_LISTING,
+    };
+    use identity_infrastructure::{
+        RedisAttemptLimiter, RedisRevokedTokens, RememberingAttemptLimiter,
+    };
     use kernel::{TimeDelta, Timestamp, testing::TracedErrors};
     use platform::cache::{RedisCache, redis_connection};
+    use tokio::task::JoinSet;
     use uuid::Uuid;
 
     /// The run of the server that is gone, on which the list began.
@@ -2121,9 +2201,9 @@ mod behind_a_proxy {
     /// The run of the one that took over.
     const NEW: &str = "ccccccccccccccccccccdddddddddddddddddddd";
 
-    /// A list on a server that answers each command as `answer` says, by its
-    /// name in capitals and how many of that name came before.
-    fn list(answer: impl Fn(&str, usize) -> String + Send + 'static) -> RedisRevokedTokens {
+    /// A server that answers each command as `answer` says, by its name in
+    /// capitals and how many of that name came before.
+    fn server(answer: impl Fn(&str, usize) -> String + Send + 'static) -> RedisCache {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
         let address = listener.local_addr().expect("a bound address");
         std::thread::spawn(move || {
@@ -2141,21 +2221,34 @@ mod behind_a_proxy {
             }
         });
         let connection = redis_connection(&format!("redis://{address}")).expect("a valid URL");
-        RedisRevokedTokens::new(RedisCache::new(
-            "IDENTITY_CACHE_URL",
-            connection.clone(),
-            connection,
-        ))
+        RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
+    }
+
+    /// A list on such a server.
+    fn list(answer: impl Fn(&str, usize) -> String + Send + 'static) -> RedisRevokedTokens {
+        RedisRevokedTokens::new(server(answer))
     }
 
     /// The name of the next command on `client`, in capitals; `None` once it
-    /// has gone. A command is a line that counts its arguments, and two for
-    /// each: its length, and the argument, which has no line break here.
+    /// has gone. A command is a line that counts its arguments, then a line
+    /// with the length of each, and the argument, which may have lines of its
+    /// own, as a script does.
     fn next_command(client: &mut BufReader<TcpStream>) -> Option<String> {
-        let mut lines = client.lines().map_while(Result::ok);
-        let count: usize = lines.next()?.strip_prefix('*')?.parse().ok()?;
-        let arguments: Vec<String> = lines.take(2 * count).collect();
-        Some(arguments.get(1)?.to_ascii_uppercase())
+        let mut name = None;
+        for _ in 0..number_after('*', client)? {
+            let mut argument = vec![0; number_after('$', client)? + "\r\n".len()];
+            client.read_exact(&mut argument).ok()?;
+            name.get_or_insert(argument);
+        }
+        let name = String::from_utf8(name?).ok()?;
+        Some(name.trim_end().to_ascii_uppercase())
+    }
+
+    /// The number after `mark` on the next line of `client`.
+    fn number_after(mark: char, client: &mut BufReader<TcpStream>) -> Option<usize> {
+        let mut line = String::new();
+        client.read_line(&mut line).ok()?;
+        line.strip_prefix(mark)?.trim_end().parse().ok()
     }
 
     /// `text`, as a bulk string.
@@ -2176,15 +2269,186 @@ mod behind_a_proxy {
 
     /// What the server that took over answers `INFO` with.
     fn info() -> String {
-        bulk(&format!("role:master\r\nrun_id:{NEW}\r\n"))
+        info_of(NEW)
+    }
+
+    /// What a primary of the run `run_id` answers `INFO` with.
+    fn info_of(run_id: &str) -> String {
+        bulk(&format!("role:master\r\nrun_id:{run_id}\r\n"))
     }
 
     /// Whether `list` refuses a token issued long after any list of these
     /// began.
     async fn refuses(list: &RedisRevokedTokens) -> Result<bool, kernel::AppError> {
-        let issued_at = Timestamp::now() + TimeDelta::hours(1);
+        refuses_one_of(list, Timestamp::now() + TimeDelta::hours(1)).await
+    }
+
+    /// Whether `list` refuses a token issued at `issued_at`.
+    async fn refuses_one_of(
+        list: &RedisRevokedTokens,
+        issued_at: Timestamp,
+    ) -> Result<bool, kernel::AppError> {
         list.is_revoked(Uuid::now_v7(), Some(SessionId::new()), issued_at)
             .await
+    }
+
+    /// A list on a server that takes 200 microseconds for each command, and
+    /// a crowd that has another answered after each: whatever the list asks
+    /// waits behind them for more than half a second, and less than the 2
+    /// seconds after which it would give up.
+    async fn behind_a_crowd(
+        answer: impl Fn(&str) -> String + Send + 'static,
+    ) -> (RedisRevokedTokens, JoinSet<()>) {
+        let slow = server(move |name, _| {
+            std::thread::sleep(Duration::from_micros(200));
+            answer(name)
+        });
+        let mut crowd = JoinSet::new();
+        for _ in 0..CROWD {
+            let slow = slow.clone();
+            crowd.spawn(
+                async move { while slow.command::<()>(::redis::cmd("PING")).await.is_ok() {} },
+            );
+        }
+        tokio::task::yield_now().await;
+        (RedisRevokedTokens::new(slow), crowd)
+    }
+
+    /// How many ask at once in such a crowd.
+    const CROWD: usize = 3_000;
+
+    /// Behind more commands than go to the server at once, each session
+    /// waits its turn, for longer than the server takes to list it. A flow
+    /// counts on ten of them taking 5 seconds at most (ADR 0093): it queues
+    /// a job for those left before its request times out.
+    #[tokio::test]
+    async fn sessions_are_listed_behind_a_crowd_in_the_time_that_a_flow_counts_on() {
+        let (list, crowd) = behind_a_crowd(|_| "+OK\r\n".to_owned()).await;
+        let sessions: Vec<_> = (0..SESSIONS_PER_LISTING)
+            .map(|_| SessionId::new())
+            .collect();
+
+        let started = Instant::now();
+        let listed = list.revoke_sessions(&sessions, TimeDelta::minutes(1)).await;
+        let took = started.elapsed();
+
+        let error = format!("{:?}", listed.expect_err("it takes longer than a flow has"));
+        assert!(error.contains("10 sessions within 5s"), "{error}");
+        assert!(took < Duration::from_secs(7), "it took {took:?}");
+        assert_eq!(crowd.len(), CROWD, "the server answers them all the while");
+    }
+
+    /// A sign-in issues its token whatever the list says, so it does not
+    /// wait for it behind a crowd as long as a request whose token is
+    /// checked does: here, for four commands, one after the other.
+    #[tokio::test]
+    async fn a_sign_in_waits_two_seconds_at_most_for_a_list_behind_a_crowd() {
+        let (list, crowd) = behind_a_crowd(|name| match name {
+            "MGET" => values("1", GONE, false),
+            "INFO" => info(),
+            "EVAL" => ":1\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        })
+        .await;
+
+        let started = Instant::now();
+        let begun = list.begin().await;
+        let took = started.elapsed();
+
+        let error = format!("{:?}", begun.expect_err("it takes longer than that"));
+        assert!(error.contains("within 2s"), "{error}");
+        assert!(took < Duration::from_secs(3), "it took {took:?}");
+        assert_eq!(crowd.len(), CROWD, "the server answers them all the while");
+    }
+
+    /// A caller past its limit that hangs up before each answer is
+    /// remembered all the same: the server that counts is not asked about it
+    /// for as long as it goes on.
+    #[tokio::test]
+    async fn a_refused_caller_is_remembered_though_it_leaves_before_the_answer() {
+        /// The server answers the count once the test has come to this too.
+        static LEFT: Barrier = Barrier::new(2);
+        let counts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&counts);
+        let server = server(move |name, _| {
+            if name != "EVAL" {
+                return "+OK\r\n".to_owned();
+            }
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                LEFT.wait();
+            }
+            ":60000\r\n".to_owned()
+        });
+        let limiter =
+            RememberingAttemptLimiter::new(RedisAttemptLimiter::new(server.clone()), 1_000);
+        let limits = [AttemptLimit {
+            key: AttemptKeys::random().requests_by("default", Uuid::now_v7()),
+            limit: Limit {
+                max: NonZeroU32::MIN,
+                window: TimeDelta::minutes(1),
+            },
+        }];
+        let request = || limiter.attempt(AttemptFlow::Request, &limits);
+        let under_way = async {
+            while counts.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        tokio::select! {
+            biased;
+            () = under_way => {}
+            answer = request() => panic!("before the server's answer: {answer:?}"),
+        }
+        LEFT.wait();
+        // On the same connection, so answered after it.
+        let after = server.command::<()>(::redis::cmd("PING")).await;
+        let again = request().await;
+
+        assert!(after.is_ok(), "{after:?}");
+        assert!(matches!(again, Ok(Attempt::Refused { .. })), "{again:?}");
+        assert_eq!(counts.load(Ordering::SeqCst), 1, "it is counted no more");
+    }
+
+    /// The caller whose token has this instance begin the list, on a server
+    /// that refuses to write it, hangs up before that is known. The instance
+    /// keeps where it began it, and says so in the log, all the same: the
+    /// next token finds a list that has begun, and works.
+    #[tokio::test]
+    async fn a_list_begins_here_though_the_caller_whose_token_asks_leaves() {
+        /// The server refuses once the test has come to this too.
+        static LEFT: Barrier = Barrier::new(2);
+        let asked = Arc::new(AtomicBool::new(false));
+        let asks = Arc::clone(&asked);
+        let list = list(move |name, nth| match (name, nth) {
+            ("MGET", _) => values("1", GONE, false),
+            ("INFO", _) => info(),
+            ("EVAL", nth) => {
+                if nth == 0 {
+                    asks.store(true, Ordering::SeqCst);
+                    LEFT.wait();
+                }
+                "-NOREPLICAS Not enough good replicas to write.\r\n".to_owned()
+            }
+            _ => "+OK\r\n".to_owned(),
+        });
+        let under_way = async {
+            while !asked.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        tokio::select! {
+            biased;
+            () = under_way => {}
+            answer = refuses(&list) => panic!("before the server's answer: {answer:?}"),
+        }
+        LEFT.wait();
+        // The second in which the list began here is over by then.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let refused = refuses_one_of(&list, Timestamp::now()).await;
+
+        assert!(!refused.expect("ask"), "refused, as if it began only now");
     }
 
     /// The first command goes to the server that is gone, and the rest to
@@ -2264,6 +2528,153 @@ mod behind_a_proxy {
         let answer = refuses(&list).await;
 
         assert!(answer.is_err(), "a token is let in");
+    }
+
+    /// A server that has taken over, on which the list has yet to begin.
+    fn taken_over() -> RedisCache {
+        server(|name, nth| match (name, nth) {
+            ("MGET", 0) => values("1", GONE, false),
+            ("MGET", _) => values("5", NEW, false),
+            ("INFO", _) => info(),
+            ("EVAL", _) => ":1\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        })
+    }
+
+    /// A server that has taken over, and refuses to write that the list
+    /// begins, as while it has too few replicas.
+    fn refusing_to_write() -> RedisCache {
+        server(|name, _| match name {
+            "MGET" => values("1", GONE, false),
+            "INFO" => info(),
+            "EVAL" => "-NOREPLICAS Not enough good replicas to write.\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        })
+    }
+
+    /// A server that takes each command, and never answers.
+    fn silent() -> RedisCache {
+        server(|_, _| String::new())
+    }
+
+    /// After a failover, the connection that sign-ins use may still lead to
+    /// the server that was the primary, where the list goes on, while the one
+    /// that checks tokens has moved to the new one, which refuses to write.
+    /// What a sign-in finds there must not have the list begin once more for
+    /// the tokens that are checked here: each would be refused, however often
+    /// its client refreshed.
+    #[tokio::test]
+    async fn a_sign_in_on_the_server_that_is_gone_refuses_no_token_on_the_new_one() {
+        let gone = server(|name, _| match name {
+            "MGET" => values("1", GONE, false),
+            "INFO" => info_of(GONE),
+            _ => "+OK\r\n".to_owned(),
+        });
+        let list = RedisRevokedTokens::new(refusing_to_write()).with_begin_apart(gone);
+        // Here the instance counts the list from this second, which is over
+        // once it has refused the token.
+        let before = refuses_one_of(&list, Timestamp::now()).await;
+
+        let begun = list.begin().await;
+        let since = refuses_one_of(&list, Timestamp::now()).await;
+
+        assert!(before.expect("ask"), "a token from before is let in");
+        assert!(begun.is_ok(), "{begun:?}");
+        assert!(!since.expect("ask"), "refused, though never revoked");
+    }
+
+    /// The other way around: a sign-in already leads to the new server, while
+    /// tokens are still checked on the one that was the primary, and signed
+    /// out there. The list that then begins on the new one must refuse them,
+    /// so it does not begin there for a sign-in.
+    #[tokio::test]
+    async fn a_token_signed_out_on_the_server_that_is_gone_is_refused_on_the_new_one() {
+        /// The new server, where the list has not begun while `began` is 0.
+        fn new(began: Arc<AtomicI64>) -> impl Fn(&str) -> String + Send + 'static {
+            move |name| match (name, began.load(Ordering::SeqCst)) {
+                ("MGET", 0) => values("1", GONE, false),
+                ("MGET", began) => values(&began.to_string(), NEW, false),
+                ("INFO", _) => info(),
+                ("EVAL", _) => {
+                    began.store(Timestamp::now().timestamp(), Ordering::SeqCst);
+                    ":1\r\n".to_owned()
+                }
+                _ => "+OK\r\n".to_owned(),
+            }
+        }
+        let began = Arc::new(AtomicI64::new(0));
+        let on_the_new_one = new(Arc::clone(&began));
+        let sign_ins = server(move |name, _| on_the_new_one(name));
+        let on_the_new_one = new(began);
+        let moved = Arc::new(AtomicBool::new(false));
+        let has_moved = Arc::clone(&moved);
+        let checks = server(move |name, _| match name {
+            _ if has_moved.load(Ordering::SeqCst) => on_the_new_one(name),
+            "MGET" => values("1", GONE, false),
+            "INFO" => info_of(GONE),
+            // It lists the token that is signed out.
+            "EVAL" => ":1\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        });
+        let list = RedisRevokedTokens::new(checks).with_begin_apart(sign_ins);
+
+        list.begin().await.expect("a sign-in");
+        let (session, issued_at) = (SessionId::new(), Timestamp::now());
+        list.revoke_sessions(&[session], TimeDelta::minutes(15))
+            .await
+            .expect("signed out");
+        moved.store(true, Ordering::SeqCst);
+        let refused = list
+            .is_revoked(Uuid::now_v7(), Some(session), issued_at)
+            .await;
+
+        assert!(refused.expect("ask"), "a revoked token is let in");
+    }
+
+    /// Where the server refuses to write that the list begins, a sign-in
+    /// waits for what the instance keeps for the checks: its token works at
+    /// once.
+    #[tokio::test]
+    async fn a_token_works_at_once_where_the_server_refuses_to_begin_the_list() {
+        let list = RedisRevokedTokens::new(refusing_to_write());
+        let list = list.with_begin_apart(refusing_to_write());
+
+        let begun = list.begin().await;
+        let refused = refuses_one_of(&list, Timestamp::now()).await;
+
+        assert!(begun.is_ok(), "{begun:?}");
+        assert!(!refused.expect("ask"), "refused, though never revoked");
+    }
+
+    /// Anyone can try to sign in, as often as they like, and each try has
+    /// the list begin first. A flood of tries that gets no answer pauses only
+    /// the connection that they use: a token is still checked, and the list
+    /// begins for it where it must.
+    #[tokio::test]
+    async fn a_token_is_checked_while_the_connection_that_sign_ins_use_gets_no_answer() {
+        let list = RedisRevokedTokens::new(taken_over()).with_begin_apart(silent());
+
+        let begun = list.begin().await;
+        let refused = refuses(&list).await;
+
+        assert!(begun.is_err(), "it asked over the connection of the checks");
+        assert!(!refused.expect("ask"), "refused, though never revoked");
+    }
+
+    /// Nor does a try that gets one hold up the check of a token: once the
+    /// list has begun, it asks nothing over that connection.
+    #[tokio::test]
+    async fn a_sign_in_asks_only_the_connection_apart_once_the_list_has_begun() {
+        let begun = server(|name, _| match name {
+            "MGET" => values("1", NEW, false),
+            "INFO" => info(),
+            _ => "+OK\r\n".to_owned(),
+        });
+        let list = RedisRevokedTokens::new(silent()).with_begin_apart(begun);
+
+        let begun = list.begin().await;
+
+        assert!(begun.is_ok(), "{begun:?}");
     }
 }
 

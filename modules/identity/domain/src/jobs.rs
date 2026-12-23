@@ -64,15 +64,18 @@ pub const SESSIONS_PER_JOB: usize = 100;
 /// seconds at most ([`SESSIONS_PER_LISTING`]), so a flow lists for 10
 /// seconds at most: a third of that default, which leaves the rest for
 /// the flow's own work, such as a reset's hash and its three writes, each
-/// of which may wait up to 5 seconds for a database connection, and for
-/// queueing the jobs.
+/// of which may wait up to 5 seconds for a database connection, for what
+/// the server asks its cache server before the flow, such as the request's
+/// count, up to 2.5 seconds each (ADR 0084), and for queueing the jobs.
 pub const LISTING_BUDGET: TimeDelta = TimeDelta::seconds(5);
 
 /// How many sessions a flow lists at a time, within [`LISTING_BUDGET`]:
 /// 10. The list in Redis writes one session a command, each within the
 /// cache's timeout, half a second, so the 10 take 5 seconds at most, and
 /// fit in the budget, as a test of `RedisRevokedTokens` checks: a flow
-/// always lists the first 10, and passes its budget by 5 seconds at most.
+/// lists the first 10 however slow the server's answers, and passes its
+/// budget by 5 seconds at most. Where they wait behind other commands for
+/// longer than that, the list fails, and a job lists them.
 pub const SESSIONS_PER_LISTING: usize = 10;
 
 /// Every kind of job the module runs, for `server` to collect.

@@ -284,7 +284,9 @@ impl RevokedTokens for InMemoryRevokedTokens {
 /// writer, never a replica, which could miss a revocation made a moment
 /// before: within its timeout, and failing at once while it pauses after a
 /// failure. Then every request that carries a token fails too, rather than
-/// let a revoked token in.
+/// let a revoked token in. What it asks before a token is issued may go over
+/// another, so that it causes no such pause, unless the list must begin
+/// ([`with_begin_apart`](RedisRevokedTokens::with_begin_apart)).
 ///
 /// An entry must outlive the tokens it refuses, so the server must not
 /// evict keys when it runs out of memory: `maxmemory-policy noeviction`.
@@ -294,6 +296,9 @@ impl RevokedTokens for InMemoryRevokedTokens {
 #[derive(Debug, Clone)]
 pub struct RedisRevokedTokens {
     server: RedisCache,
+    /// The same server, for [`begin`](RevokedTokens::begin) alone: see
+    /// [`with_begin_apart`](Self::with_begin_apart).
+    begin_apart: RedisCache,
     prefix: String,
     unwritten: Arc<Mutex<Option<Unwritten>>>,
     /// See [`until_a_token_holds`].
@@ -306,7 +311,8 @@ pub struct RedisRevokedTokens {
 /// entry, or refused it, which failed what revoked it. It is kept while the
 /// server refuses, so that a client refreshes once for each instance rather
 /// than at each request, and forgotten as soon as this instance finds that
-/// the list has begun on the server.
+/// the list has begun on the server. All of that goes by the connection that
+/// checks and revokes tokens: the one apart may lead to another server.
 ///
 /// There is none where the server does not say when the list began: it
 /// would say the same each time that it lost its data or an operator had the
@@ -343,10 +349,33 @@ impl RedisRevokedTokens {
     /// a server that another one uses, such as each test's.
     pub fn with_prefix(server: RedisCache, prefix: impl Into<String>) -> Self {
         Self {
+            begin_apart: server.clone(),
             server,
             prefix: prefix.into(),
             unwritten: Arc::default(),
             logged_ahead: Arc::default(),
+        }
+    }
+
+    /// The same list, but [`begin`](RevokedTokens::begin) asks whether it has
+    /// begun over `apart`: its server again, over a connection of its own, as
+    /// `platform::resources::Resources::cache_server_apart` gives. Anyone can
+    /// try to sign in, as often as they like, and each try runs `begin`
+    /// before it is known who they are. Commands on one connection take
+    /// turns, so on the one that checks tokens a flood of tries would hold up
+    /// every signed-in request, and one try without an answer in time would
+    /// fail them all, for a pause (ADR 0084).
+    ///
+    /// Where it has not, as right after its server restarted, it begins over
+    /// the connection that checks tokens and signs them out, never over
+    /// `apart`. After a failover the two may lead to different servers for a
+    /// while: a list that began on one of them, while tokens are signed out
+    /// on the other, would let those in once they are checked there.
+    #[must_use]
+    pub fn with_begin_apart(self, apart: RedisCache) -> Self {
+        Self {
+            begin_apart: apart,
+            ..self
         }
     }
 
@@ -453,11 +482,11 @@ impl RedisRevokedTokens {
         command
     }
 
-    /// Reads the list, and which run of its server answers, in one round
-    /// trip.
-    async fn reading(&self, entries: &[Entry]) -> Result<Reading, AppError> {
+    /// Reads the list over `server`, and which run of it answers, in one
+    /// round trip.
+    async fn reading(&self, server: &RedisCache, entries: &[Entry]) -> Result<Reading, AppError> {
         let (values, run_id): (Vec<Option<String>>, _) =
-            self.server.command_with_run_id(self.read(entries)).await?;
+            server.command_with_run_id(self.read(entries)).await?;
         let [began, began_on, listed @ ..] = values.as_slice() else {
             return Err(AppError::internal("MGET answered too few values"));
         };
@@ -480,12 +509,12 @@ impl RedisRevokedTokens {
     /// another instance began the list on the one that answers since, and
     /// listed a token there.
     async fn begun(&self, entries: &[Entry]) -> Result<(bool, i64), AppError> {
-        let list = self.reading(entries).await?;
+        let list = self.reading(&self.server, entries).await?;
         if let Some(began) = self.began(&list) {
             return Ok((list.listed, began));
         }
-        self.begin_again(&list).await?;
-        let list = self.reading(entries).await?;
+        self.begin_again(list).await?;
+        let list = self.reading(&self.server, entries).await?;
         self.began(&list)
             .or_else(|| Unwritten::of(self.unwritten().as_ref(), &list))
             .map(|began| (list.listed, began))
@@ -506,20 +535,29 @@ impl RedisRevokedTokens {
 
     /// Begins the list on the run that `list` was read from: for this
     /// instance alone, where the server refuses to write it but says when it
-    /// began before.
-    async fn begin_again(&self, list: &Reading) -> Result<(), AppError> {
-        let kept = Unwritten::of(self.unwritten().as_ref(), list);
+    /// began before. What follows from the server's answer is done even when
+    /// the caller has left: once the list has begun, no other check says so in
+    /// the log.
+    async fn begin_again(&self, list: Reading) -> Result<(), AppError> {
+        let kept = Unwritten::of(self.unwritten().as_ref(), &list);
         let start = kept.unwrap_or_else(|| Timestamp::now().timestamp());
-        let written = self
-            .server
-            .command_unless_refused::<bool>(self.begin_on_run(&list.run_id, start))
-            .await?;
-        if let Some(begins) = written {
-            if begins {
-                warn_that_it_begins();
-            }
-            return Ok(());
-        }
+        let begin = self.begin_on_run(&list.run_id, start);
+        let this = self.clone();
+        self.server
+            .command_then(begin, move |begins| match begins {
+                Ok(true) => {
+                    warn_that_it_begins();
+                    Ok(())
+                }
+                Ok(false) => Ok(()),
+                Err(_) => this.begin_here(&list, start),
+            })
+            .await?
+    }
+
+    /// Begins the list in the second `start` for this instance alone, where
+    /// the server that `list` was read from refuses to write that it begins.
+    fn begin_here(&self, list: &Reading, start: i64) -> Result<(), AppError> {
         let Some(before) = list.start.began else {
             return Err(AppError::internal(
                 "the list of revoked tokens has yet to begin, and its server refuses to write it",
@@ -576,6 +614,26 @@ impl Reading {
     }
 }
 
+/// The longest that a flow waits to hear that the list has begun: the
+/// cache's timeout for each of the four commands that this takes at most.
+/// Each may wait behind others before it is sent, and its timeout starts
+/// only then, but the flow issues its token whatever it hears.
+const LONGEST_BEGINNING: Duration = RedisCache::TIMEOUT.saturating_mul(4);
+
+/// The longest that listing `sessions` of them takes: the cache's timeout for
+/// each, and a pause at least, in which one gives up its wait too. A command
+/// may wait behind others before it is sent, and its timeout starts only
+/// then: without this limit, ten could wait so for a minute. A flow counts
+/// on it to queue a job for the sessions it could not list before its
+/// request times out, and a try of that job to end before its own time does
+/// (ADR 0093).
+fn longest_listing(sessions: usize) -> Duration {
+    let sessions = u32::try_from(sessions).unwrap_or(u32::MAX);
+    RedisCache::TIMEOUT
+        .saturating_mul(sessions)
+        .max(RedisCache::PAUSE)
+}
+
 fn warn_that_it_begins() {
     tracing::warn!(
         "the list of revoked access tokens begins again: it is new, or its server restarted, \
@@ -596,7 +654,20 @@ fn warn_that_it_begins_here() {
 #[async_trait]
 impl RevokedTokens for RedisRevokedTokens {
     async fn begin(&self) -> Result<(), AppError> {
-        let (_, began) = self.begun(&[]).await?;
+        let asking = async {
+            let list = self.reading(&self.begin_apart, &[]).await?;
+            match list.began() {
+                Some(began) => Ok(began),
+                None => Ok(self.begun(&[]).await?.1),
+            }
+        };
+        let began = tokio::time::timeout(LONGEST_BEGINNING, asking)
+            .await
+            .unwrap_or_else(|_| {
+                Err(AppError::internal(format!(
+                    "the list of revoked tokens did not say within {LONGEST_BEGINNING:?} that it has begun"
+                )))
+            })?;
         until_a_token_holds(began, &self.logged_ahead).await
     }
 
@@ -607,10 +678,21 @@ impl RevokedTokens for RedisRevokedTokens {
     ) -> Result<(), AppError> {
         // One at a time: a user has a handful of sessions, and a command
         // that fails stops the rest, so the caller can try them all again.
-        for session in sessions {
-            self.add(Entry::session(*session), ttl).await?;
-        }
-        Ok(())
+        let listing = async {
+            for session in sessions {
+                self.add(Entry::session(*session), ttl).await?;
+            }
+            Ok(())
+        };
+        let longest = longest_listing(sessions.len());
+        tokio::time::timeout(longest, listing)
+            .await
+            .unwrap_or_else(|_| {
+                Err(AppError::internal(format!(
+                    "the list of revoked tokens did not list {} sessions within {longest:?}",
+                    sessions.len()
+                )))
+            })
     }
 
     async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError> {
@@ -715,14 +797,23 @@ mod tests {
     }
 
     #[test]
+    fn one_session_has_as_long_to_wait_as_ten() {
+        // A sign-out lists one. Behind a flood it waits its turn, rather
+        // than fail once the cache's timeout has passed.
+        for sessions in 1..=10 {
+            assert_eq!(longest_listing(sessions), RedisCache::PAUSE);
+        }
+        assert_eq!(longest_listing(11), RedisCache::TIMEOUT * 11);
+    }
+
+    #[test]
     fn the_sessions_a_flow_lists_at_a_time_fit_in_its_budget_even_at_the_commands_timeout() {
         // One command for each session, each of which may take the cache's
         // timeout on a server that is slow but answers. A flow lists this
         // many at a time, and starts no more once its budget is spent: so
-        // it lists the first ones whatever the pace, and passes its budget
-        // by this much at most.
-        let sessions = u32::try_from(SESSIONS_PER_LISTING).expect("a few at most");
-        let slowest = RedisCache::TIMEOUT * sessions;
+        // it lists the first ones whatever the server's pace, and passes
+        // its budget by this much at most.
+        let slowest = longest_listing(SESSIONS_PER_LISTING);
         let budget = LISTING_BUDGET
             .to_std()
             .expect("a budget that is not negative");
@@ -739,8 +830,7 @@ mod tests {
         // One command for each session, each of which may take the cache's
         // timeout on a server that is slow but answers. A try cut off at
         // its timeout is tried again from the first session.
-        let sessions = u32::try_from(SESSIONS_PER_JOB).expect("a few hundred at most");
-        let slowest = RedisCache::TIMEOUT * sessions;
+        let slowest = longest_listing(SESSIONS_PER_JOB);
         let spare = Duration::from_secs(10);
 
         assert!(

@@ -49,7 +49,7 @@ pub(super) fn outcome(answer: &[u8]) -> Result<(), DeliveryError> {
 
 #[cfg(test)]
 mod tests {
-    use notifications_domain::EmailSender;
+    use notifications_domain::{DeliveryErrorKind, EmailSender};
     use serde_json::json;
 
     use super::super::{
@@ -123,7 +123,7 @@ mod tests {
                 .await
                 .unwrap_err();
 
-            assert!(err.permanent, "{err:?}");
+            assert_eq!(err.kind, DeliveryErrorKind::Permanent, "{err:?}");
             assert!(err.reason.ends_with(reason), "{}", err.reason);
         }
         api.answer(

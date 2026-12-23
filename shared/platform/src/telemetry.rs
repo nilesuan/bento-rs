@@ -15,9 +15,10 @@
 //!
 //! `RUST_LOG` filters what each of them gets, but the AWS SDK's crates
 //! record nothing past `DEBUG`, whatever it says: at `TRACE`, they would log
-//! each request whole (ADR 0050). Every request is traced by the server's
-//! middleware, which also calls [`continue_trace`], [`trace_id`] and
-//! [`report_errors`].
+//! each request whole (ADR 0050). Nor does OpenTelemetry's SDK record a
+//! caller's `baggage` header that it cannot read, which it would log whole,
+//! up to 64 times. Every request is traced by the server's middleware, which
+//! also calls [`continue_trace`], [`trace_id`] and [`report_errors`].
 
 use std::{future::Future, marker::PhantomData, sync::Arc, time::Duration};
 
@@ -506,12 +507,20 @@ const AWS_SDK: &str = "aws_";
 /// link included, and through SQS a job's payload (ADR 0050).
 const AWS_SDK_LEVEL: LevelFilter = LevelFilter::DEBUG;
 
+/// How the names start of what OpenTelemetry's SDK logs, at `WARN`, for each
+/// part of a `baggage` header that it cannot read. Each holds the header
+/// whole, up to 8 KB of whatever a caller wrote, and a header may have 64
+/// such parts.
+const UNREAD_BAGGAGE: &str = "BaggagePropagator.Extract.Invalid";
+
 /// Whether what `metadata` describes may be recorded at all, whatever
-/// `RUST_LOG` lets through: everything but the AWS SDK's spans and events
-/// past [`AWS_SDK_LEVEL`]. No directive lets those through, not one for a
-/// module of the SDK's, nor one for the spans it runs in.
+/// `RUST_LOG` lets through: everything but [`UNREAD_BAGGAGE`], and the AWS
+/// SDK's spans and events past [`AWS_SDK_LEVEL`]. No directive lets those
+/// through, not one for a module of the SDK's, nor one for the spans it runs
+/// in.
 fn recordable(metadata: &Metadata<'_>) -> bool {
-    !metadata.target().starts_with(AWS_SDK) || *metadata.level() <= AWS_SDK_LEVEL
+    let of_aws = metadata.target().starts_with(AWS_SDK) && *metadata.level() > AWS_SDK_LEVEL;
+    !of_aws && !metadata.name().starts_with(UNREAD_BAGGAGE)
 }
 
 /// The log on stdout.
@@ -612,7 +621,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeSet, error::Error as _};
+    use std::{collections::BTreeSet, error::Error as _, io, sync::Mutex};
 
     use opentelemetry::{
         baggage::BaggageExt as _,
@@ -664,7 +673,29 @@ mod tests {
     fn with_rust_log(providers: &Providers, sentry: bool, directives: &str, f: impl FnOnce()) {
         let filter = EnvFilter::try_new(directives).unwrap();
         let subscriber = filtered(filter).with(export_layers(providers, sentry, SERVICE));
-        tracing::subscriber::with_default(subscriber, f);
+        let subscriber = tracing::Dispatch::new(subscriber);
+        // Keeps the subscriber until the process ends, or the tests could
+        // wait for themselves. As another test makes its own, tracing-core
+        // locks its list of them all, and may then be the last to let go of
+        // this one. The logger provider in it logs that it is dropped, and
+        // tracing-core takes the same lock to register that event (issue
+        // 3644 of tokio-rs/tracing).
+        std::mem::forget(subscriber.clone());
+        tracing::dispatcher::with_default(&subscriber, f);
+    }
+
+    /// Dropped with its test, a subscriber could hang them all.
+    #[test]
+    fn a_subscriber_stays_when_its_test_is_over() {
+        let (providers, _, _) = in_memory();
+        let mut subscriber = None;
+        with_layers(&providers, false, || {
+            subscriber = Some(tracing::dispatcher::get_default(
+                tracing::Dispatch::downgrade,
+            ));
+        });
+        let subscriber = subscriber.expect("the closure ran");
+        assert!(subscriber.upgrade().is_some(), "it went with its test");
     }
 
     /// The bodies of the log records that `logs` got, in order.
@@ -977,6 +1008,44 @@ mod tests {
                 "RUST_LOG={directives}"
             );
         }
+    }
+
+    /// The lines that would go to stdout.
+    #[derive(Clone, Default)]
+    struct Stdout(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Stdout {
+        fn write(&mut self, line: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(line);
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_baggage_that_cannot_be_read_does_not_reach_the_log() {
+        const EMAIL: &str = "ada@example.com";
+        propagate_by_default();
+        let stdout = Stdout::default();
+        let lines = stdout.clone();
+        let subscriber =
+            filtered(EnvFilter::new("trace")).with(fmt::layer().with_writer(move || lines.clone()));
+
+        // No value, one that is no UTF-8, and more than a header may hold.
+        let headers = [EMAIL.into(), format!("{EMAIL}=%FF"), EMAIL.repeat(600)];
+        tracing::subscriber::with_default(subscriber, || {
+            for baggage in &headers {
+                let request = tracing::info_span!("request");
+                continue_trace(&request, |name| (name == "baggage").then_some(baggage));
+            }
+        });
+
+        let log = String::from_utf8(stdout.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("exceeds W3C maximum length"), "{log}");
+        assert!(!log.contains(EMAIL), "{log}");
     }
 
     #[test]

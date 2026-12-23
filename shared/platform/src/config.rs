@@ -168,6 +168,39 @@ pub struct HttpConfig {
     /// 404, as a path no route has: clients read the document from
     /// `server/openapi.json`.
     pub openapi: bool,
+    /// How many requests a caller may make to the API (`APP_RATE_LIMIT_*`):
+    /// none of them by default, which leaves every route unlimited.
+    pub request_limits: RequestLimitsConfig,
+}
+
+/// How many requests to the API, REST and `POST /graphql`, one caller may
+/// make in a window (ADR 0084): a signed-in user or service account, by
+/// its id, and an anonymous caller, by its address (an IPv4 address, or an
+/// IPv6 /64). The health probes are never counted. Past a limit, the
+/// caller gets 429 until the window that started with its first request
+/// ends. `0`, the default, turns a limit off, as behind a gateway that
+/// limits requests already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestLimitsConfig {
+    /// `APP_RATE_LIMIT_WINDOW_SECS`, 60 by default.
+    pub window: Duration,
+    /// Requests by one signed-in user or service account:
+    /// `APP_RATE_LIMIT_PER_PRINCIPAL`, 0 (off) by default.
+    pub per_principal: u32,
+    /// Requests by anonymous callers from one address:
+    /// `APP_RATE_LIMIT_PER_ADDRESS`, 0 (off) by default.
+    pub per_address: u32,
+}
+
+impl Default for RequestLimitsConfig {
+    /// The values `.env.example` gives: no limit.
+    fn default() -> Self {
+        Self {
+            window: Duration::from_secs(60),
+            per_principal: 0,
+            per_address: 0,
+        }
+    }
 }
 
 impl HttpConfig {
@@ -920,6 +953,7 @@ impl Config {
                 graphiql: env.parse_or("APP_GRAPHIQL", "false")?,
                 graphql_introspection: env.parse_or("APP_GRAPHQL_INTROSPECTION", "false")?,
                 openapi: env.parse_or("APP_OPENAPI", "false")?,
+                request_limits: env.request_limits()?,
             },
             database: DatabaseConfig {
                 central: database,
@@ -1523,6 +1557,20 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
         Ok(Duration::from_secs(u64::from(days) * 24 * 60 * 60))
     }
 
+    /// `APP_RATE_LIMIT_*`: see [`RequestLimitsConfig`].
+    fn request_limits(&self) -> Result<RequestLimitsConfig, ConfigError> {
+        let default = RequestLimitsConfig::default();
+        let count = |name, default: u32| self.parse_or(name, &default.to_string());
+        Ok(RequestLimitsConfig {
+            window: Duration::from_secs(self.parse_or(
+                "APP_RATE_LIMIT_WINDOW_SECS",
+                &default.window.as_secs().to_string(),
+            )?),
+            per_principal: count("APP_RATE_LIMIT_PER_PRINCIPAL", default.per_principal)?,
+            per_address: count("APP_RATE_LIMIT_PER_ADDRESS", default.per_address)?,
+        })
+    }
+
     /// `AUTH_LIMIT_*`: see [`AttemptLimitsConfig`].
     fn attempt_limits(&self) -> Result<AttemptLimitsConfig, ConfigError> {
         let default = AttemptLimitsConfig::default();
@@ -1835,6 +1883,34 @@ mod tests {
     }
 
     #[test]
+    fn request_limits_are_read_and_zero_turns_one_off() {
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("APP_RATE_LIMIT_WINDOW_SECS", "30"),
+            ("APP_RATE_LIMIT_PER_PRINCIPAL", "600"),
+            ("APP_RATE_LIMIT_PER_ADDRESS", "0"),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            config.http.request_limits,
+            RequestLimitsConfig {
+                window: Duration::from_secs(30),
+                per_principal: 600,
+                per_address: 0,
+            }
+        );
+        assert!(matches!(
+            config_err(&[DATABASE, SECRET, ("APP_RATE_LIMIT_PER_ADDRESS", "-1")]),
+            ConfigError::Invalid {
+                name: "APP_RATE_LIMIT_PER_ADDRESS",
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn previous_jwt_secrets_are_a_list_and_the_attempts_key_is_kept_as_set() {
         let previous =
             " secret-secret-secret-secret-secret-1 ,,secret-secret-secret-secret-secret-2,";
@@ -1899,6 +1975,15 @@ mod tests {
         assert!(!config.http.graphiql, "GraphiQL is off");
         assert!(!config.http.graphql_introspection, "introspection is off");
         assert!(!config.http.openapi, "the OpenAPI document is off");
+        assert_eq!(
+            config.http.request_limits,
+            RequestLimitsConfig {
+                window: Duration::from_secs(60),
+                per_principal: 0,
+                per_address: 0,
+            },
+            "requests are not limited"
+        );
         assert_eq!(config.database.max_connections.get(), 10);
         assert!(config.database.run_migrations);
         assert_eq!(config.cache, None);
