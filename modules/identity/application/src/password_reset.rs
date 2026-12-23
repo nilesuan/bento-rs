@@ -151,18 +151,23 @@ impl ResetPassword {
 
 #[cfg(test)]
 mod tests {
-    use kernel::{ErrorKind, TimeDelta};
+    use std::sync::{LazyLock, Mutex};
 
     use async_trait::async_trait;
-    use identity_domain::PasswordHash;
+    use identity_domain::{PasswordHash, jobs::RevocationToList};
+    use kernel::{ErrorKind, TimeDelta};
+    use uuid::Uuid;
 
     use super::*;
     use crate::{
-        FlowLimits,
-        testing::{ADDRESS, Harness, PASSWORD, limit},
+        FlowLimits, MAX_ACCESS_TOKEN_TTL, RefreshSession, Session, SessionSettings,
+        testing::{ADDRESS, Harness, MovingClock, PASSWORD, TracedWarnings, UNLISTED, limit},
     };
 
-    const NEW_PASSWORD: &str = "a brand new passphrase";
+    /// The password that the resets set: drawn once, as a test first reads
+    /// it, the same for every test after, and 36 characters long, within
+    /// the 12 to 128 that a password takes.
+    static NEW_PASSWORD: LazyLock<String> = LazyLock::new(|| Uuid::now_v7().to_string());
 
     /// A hasher whose work always fails, to show what a reset does when the
     /// password cannot be hashed.
@@ -182,19 +187,6 @@ mod tests {
             unreachable!("a reset only hashes")
         }
     }
-
-    // What the tests of a late listing use, imported apart from the first
-    // lines, which stay as on `main`: a change near `NEW_PASSWORD` makes
-    // GitHub's CodeQL check report, as new, the alert on it that `main`
-    // has too.
-    use std::sync::Mutex;
-
-    use identity_domain::jobs::RevocationToList;
-
-    use crate::{
-        MAX_ACCESS_TOKEN_TTL, RefreshSession, Session, SessionSettings,
-        testing::{MovingClock, TracedWarnings, UNLISTED},
-    };
 
     /// A hash that takes two minutes on the reset's clock, as a reset may
     /// on an instance whose requests may run that long. Meanwhile the
@@ -320,7 +312,7 @@ mod tests {
         harness
             .accounts
             .reset_password
-            .execute(input(&token, NEW_PASSWORD))
+            .execute(input(&token, &NEW_PASSWORD))
             .await
             .unwrap();
 
@@ -330,7 +322,7 @@ mod tests {
             "the old session's access tokens stop"
         );
         let signed_in = harness
-            .sign_in("ada@example.com", NEW_PASSWORD)
+            .sign_in("ada@example.com", &NEW_PASSWORD)
             .await
             .unwrap();
         assert!(signed_in.email_verified, "the link proved the address");
@@ -345,7 +337,7 @@ mod tests {
         let reused = harness
             .accounts
             .reset_password
-            .execute(input(&token, NEW_PASSWORD))
+            .execute(input(&token, &NEW_PASSWORD))
             .await
             .unwrap_err();
         assert_eq!(reused.code(), "identity.invalid_link");
@@ -374,7 +366,7 @@ mod tests {
             .accounts()
             .unwrap()
             .reset_password
-            .execute(input(&token, NEW_PASSWORD))
+            .execute(input(&token, &NEW_PASSWORD))
             .await
             .unwrap_err();
 
@@ -411,7 +403,7 @@ mod tests {
         assert_eq!(event.fields["flow"], "password_reset");
         for secret in [
             token.as_str(),
-            NEW_PASSWORD,
+            NEW_PASSWORD.as_str(),
             &first.access_token,
             "ada@example.com",
         ] {
@@ -424,7 +416,7 @@ mod tests {
         assert!(!harness.works(&second.access_token).await);
         assert!(
             harness
-                .sign_in("ada@example.com", NEW_PASSWORD)
+                .sign_in("ada@example.com", &NEW_PASSWORD)
                 .await
                 .is_ok(),
             "her new password stands"
@@ -471,7 +463,10 @@ mod tests {
             ..ports.clone()
         });
 
-        let refused = reset.execute(input(&link, NEW_PASSWORD)).await.unwrap_err();
+        let refused = reset
+            .execute(input(&link, &NEW_PASSWORD))
+            .await
+            .unwrap_err();
 
         assert_eq!(refused.kind(), ErrorKind::Internal);
         let refreshed = hashing
@@ -524,8 +519,8 @@ mod tests {
         // Both bring the same link: the first to claim it spends it and
         // hashes, the other finds it spent and is refused before hashing.
         let (first, second) = tokio::join!(
-            reset.execute(input(&token, NEW_PASSWORD)),
-            reset.execute(input(&token, NEW_PASSWORD)),
+            reset.execute(input(&token, &NEW_PASSWORD)),
+            reset.execute(input(&token, &NEW_PASSWORD)),
         );
 
         first.unwrap();
@@ -533,12 +528,12 @@ mod tests {
         assert_eq!(harness.password_work() - hashed, 1, "one hash, not two");
         assert!(
             harness
-                .sign_in("ada@example.com", NEW_PASSWORD)
+                .sign_in("ada@example.com", &NEW_PASSWORD)
                 .await
                 .is_ok()
         );
         let after = reset
-            .execute(input(&token, NEW_PASSWORD))
+            .execute(input(&token, &NEW_PASSWORD))
             .await
             .unwrap_err();
         assert_eq!(after.code(), "identity.invalid_link", "used up");
@@ -621,13 +616,13 @@ mod tests {
         let wrong_purpose = harness
             .accounts
             .reset_password
-            .execute(input(&verify, NEW_PASSWORD))
+            .execute(input(&verify, &NEW_PASSWORD))
             .await
             .unwrap_err();
         let expired = harness
             .accounts_at(TimeDelta::hours(1))
             .reset_password
-            .execute(input(&reset, NEW_PASSWORD))
+            .execute(input(&reset, &NEW_PASSWORD))
             .await
             .unwrap_err();
         let weak = harness
