@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
 use identity_domain::{
-    CredentialRepository, IdentityError, RefreshTokenRepository, RefreshTokenState, RevokedTokens,
-    SessionId, TokenHash, UserAccounts,
+    CredentialRepository, IdentityError, RefreshToken, RefreshTokenRepository, RefreshTokenState,
+    TokenHash, UserAccounts, jobs::RevocationFlow,
 };
 use kernel::{AppError, Clock, Timestamp};
 
 use crate::{
     IdentityPorts, Session, SessionSettings,
+    revocations::SessionRevocations,
     sessions::{REVOCATION_TTL, SessionIssuer},
 };
 
@@ -21,9 +22,10 @@ use crate::{
 ///
 /// The refresh tokens are revoked first, which needs only the database, so
 /// that the session stops refreshing even while the list of revoked tokens
-/// cannot answer. Should listing its access tokens fail then, any of its
-/// refresh tokens that comes back while they may still work lists them
-/// again.
+/// cannot answer. Should listing its access tokens fail then, a job lists
+/// them once the list answers (ADR 0093), and any of its refresh tokens
+/// that comes back while they may still work lists them again, queuing no
+/// other job.
 ///
 /// A session ends with its account: once the user is deleted, their refresh
 /// tokens are refused, even before the erasure of their data deletes them.
@@ -35,7 +37,7 @@ pub struct RefreshSession {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     credentials: Arc<dyn CredentialRepository>,
     accounts: Arc<dyn UserAccounts>,
-    revoked: Arc<dyn RevokedTokens>,
+    revocations: SessionRevocations,
     clock: Arc<dyn Clock>,
     sessions: SessionIssuer,
 }
@@ -46,23 +48,25 @@ impl RefreshSession {
             refresh_tokens: ports.refresh_tokens.clone(),
             credentials: ports.credentials.clone(),
             accounts: ports.accounts.clone(),
-            revoked: ports.revoked_tokens.clone(),
+            revocations: SessionRevocations::new(ports),
             clock: ports.clock.clone(),
             sessions: SessionIssuer::new(ports, settings),
         }
     }
 
     /// Ends a session whose refresh token came back: its refresh tokens,
-    /// then its access tokens.
-    async fn end(&self, session: SessionId, now: Timestamp) -> Result<(), AppError> {
-        self.refresh_tokens.revoke_session(session, now).await?;
-        self.list(session).await
-    }
-
-    /// Refuses the access tokens of a session that has ended.
-    async fn list(&self, session: SessionId) -> Result<(), AppError> {
-        self.revoked
-            .revoke_sessions(&[session], REVOCATION_TTL)
+    /// then its access tokens, or a job that lists them once the list
+    /// answers.
+    async fn end(&self, token: &RefreshToken, now: Timestamp) -> Result<(), AppError> {
+        self.refresh_tokens
+            .revoke_session(token.session_id(), now)
+            .await?;
+        self.revocations
+            .revoke(
+                RevocationFlow::RefreshTokenReuse,
+                token.user_id(),
+                &[token.session_id()],
+            )
             .await
     }
 
@@ -76,17 +80,19 @@ impl RefreshSession {
         match token.state(now) {
             RefreshTokenState::Active => {}
             RefreshTokenState::Used => {
-                self.end(token.session_id(), now).await?;
+                self.end(&token, now).await?;
                 return Err(IdentityError::InvalidRefreshToken.into());
             }
             // Revoked lately: its access tokens may still work, and listing
             // them may have failed. Listing them again costs one command.
+            // Whatever ended the session queued a job if it could not list
+            // them, so this queues none.
             RefreshTokenState::Revoked
                 if token
                     .revoked_at()
                     .is_some_and(|at| now - at < REVOCATION_TTL) =>
             {
-                self.list(token.session_id()).await?;
+                self.revocations.list_again(&[token.session_id()]).await?;
                 return Err(IdentityError::InvalidRefreshToken.into());
             }
             RefreshTokenState::Expired | RefreshTokenState::Revoked => {
@@ -103,7 +109,7 @@ impl RefreshSession {
         // Two requests with the same token: only one may win. The loser is
         // treated as a reuse.
         if !self.refresh_tokens.mark_used(&hash, now).await? {
-            self.end(token.session_id(), now).await?;
+            self.end(&token, now).await?;
             return Err(IdentityError::InvalidRefreshToken.into());
         }
 
@@ -128,14 +134,15 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use async_trait::async_trait;
-    use identity_domain::{Account, UserAccounts};
-    use kernel::{AppError, TimeDelta};
+    use identity_domain::{Account, UserAccounts, jobs::RevocationToList};
+    use kernel::{AppError, ErrorKind, TimeDelta};
     use uuid::Uuid;
 
     use super::RefreshSession;
     use crate::{
         IdentityPorts, MAX_ACCESS_TOKEN_TTL, SessionSettings,
-        testing::{DeletedWhileUnderWay, Harness},
+        sessions::REVOCATION_TTL,
+        testing::{DeletedWhileUnderWay, Harness, TracedWarnings, UNLISTED},
     };
 
     #[tokio::test]
@@ -307,6 +314,60 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "identity.invalid_refresh_token");
         assert!(!harness.works(&legitimate.access_token).await);
+    }
+
+    #[tokio::test]
+    async fn a_reuse_while_the_list_refuses_queues_one_job_that_lists_the_session_once_it_answers()
+    {
+        let harness = Harness::new();
+        let stolen = harness.sign_up("ada@example.com").await;
+        let legitimate = harness
+            .accounts
+            .refresh_session
+            .execute(&stolen.refresh_token)
+            .await
+            .unwrap();
+        let refusing = harness.with_revocations_refused();
+        let refresh = &refusing.accounts().unwrap().refresh_session;
+        let traced = TracedWarnings::start();
+
+        let reuse = refresh.execute(&stolen.refresh_token).await.unwrap_err();
+        // The session's next token, revoked lately, comes back while the
+        // list still refuses: the job queued already lists it.
+        let again = refresh
+            .execute(&legitimate.refresh_token)
+            .await
+            .unwrap_err();
+
+        assert_eq!(reuse.kind(), ErrorKind::Internal, "a 500, as before");
+        assert_eq!(again.kind(), ErrorKind::Internal);
+        assert!(
+            harness.works(&legitimate.access_token).await,
+            "not listed yet"
+        );
+        assert_eq!(
+            harness.revocations_to_list(),
+            [RevocationToList {
+                flow: "refresh_token_reuse".to_owned(),
+                principal: stolen.user_id,
+                sessions: vec![harness.session_of(&legitimate.access_token)],
+                until: harness.now() + REVOCATION_TTL,
+            }],
+            "one job for the reuse, none for a token that comes back after"
+        );
+        let logged = traced.saying(UNLISTED);
+        let [event] = &logged[..] else {
+            panic!("one event: {:?}", traced.events());
+        };
+        assert_eq!(event.fields["flow"], "refresh_token_reuse");
+        for secret in [&stolen.refresh_token, &legitimate.refresh_token] {
+            assert!(!event.text().contains(secret.as_str()), "{event:?}");
+        }
+
+        harness.run_listing_jobs().await;
+
+        assert!(!harness.works(&legitimate.access_token).await);
+        assert!(!harness.works(&stolen.access_token).await);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -13,8 +13,8 @@ use axum::{
 use files_infrastructure::InMemoryBlobStore;
 use http_body_util::BodyExt;
 use identity_application::{AttemptLimits, ProviderSettings};
-use identity_domain::AttemptKeys;
-use identity_infrastructure::testing::FakeProvider;
+use identity_domain::{AttemptKeys, RevokedTokens};
+use identity_infrastructure::{InMemoryRevokedTokens, testing::FakeProvider};
 use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::{DeliveryError, Email, EmailSender, jobs::SEND_EMAIL};
 use notifications_infrastructure::InMemoryMailbox;
@@ -340,6 +340,12 @@ impl TestApp {
         Self::build(&settings, http).await
     }
 
+    /// The app, with `revoked` as its list of revoked access tokens, which
+    /// a test may make fail.
+    pub async fn with_revoked_tokens(revoked: Arc<dyn RevokedTokens>) -> Self {
+        Self::build_with(&Settings::for_tests(), Http::default(), revoked).await
+    }
+
     async fn with_settings(settings: &Settings) -> Self {
         Self::build(settings, Http::default()).await
     }
@@ -347,16 +353,21 @@ impl TestApp {
     /// The app, whose requests time out after `settings.request_timeout`,
     /// as the erasure of a deleted user's data expects.
     async fn build(settings: &Settings, http: Http) -> Self {
+        Self::build_with(settings, http, Arc::new(InMemoryRevokedTokens::default())).await
+    }
+
+    async fn build_with(settings: &Settings, http: Http, revoked: Arc<dyn RevokedTokens>) -> Self {
         let mail_server = Arc::new(MailServer::default());
         let clock = Arc::new(TestClock::default());
         let blobs = InMemoryBlobStore::default();
         let orders = Arc::new(InMemoryOrderRepository::default());
-        let modules = Modules::in_memory_with_orders(
+        let modules = Modules::in_memory_with_revoked_tokens(
             settings,
             mail_server.clone(),
             Arc::new(blobs.clone()),
             clock.clone(),
             orders.clone(),
+            revoked,
         )
         .await
         .expect("the modules start");
