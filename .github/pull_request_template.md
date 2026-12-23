@@ -22,6 +22,10 @@
 - [ ] New behaviour has tests at the right level ([docs/testing.md](../docs/testing.md))
 - [ ] New use cases check the caller, with tests for the callers who must be refused
 - [ ] Behaviour that should reach users gradually is behind a feature, off until an admin turns it on
+- [ ] A new use case has a REST route and a GraphQL field, or "How" says why it lacks one; a field that hashes or checks a password, or sends an email, is guarded by `Costly`
+- [ ] What only admins may change, and what someone does to another user's data, leaves a record in the module's `changes`
+- [ ] New data about users is erased with them, rows that pile up are deleted after a retention period, and `docs/product/privacy.md` says what is kept
+- [ ] New logs, spans and metrics show what the issue wants to know, and hold no secret or personal data
 - [ ] `server/schema.graphql` is regenerated if the GraphQL schema changed, and `server/openapi.json` if a REST route or wire type did
 - [ ] A REST change that breaks clients on purpose declares each of REST compatibility's findings in `server/openapi-breaking.md`, with its date and replacement, and in `CHANGELOG.md`
 - [ ] Migrations are new files only; no merged migration was edited
