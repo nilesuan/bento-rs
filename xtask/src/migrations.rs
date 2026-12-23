@@ -188,7 +188,7 @@ struct File<'a> {
     module: &'a str,
     others: Vec<&'a str>,
     no_transaction: bool,
-    /// Tables this migration creates: changing them blocks no one.
+    /// Tables and views this migration creates: changing them blocks no one.
     created: BTreeSet<String>,
     /// Constraints this migration adds, by name.
     constraints: BTreeSet<String>,
@@ -358,12 +358,18 @@ impl File<'_> {
                 self.needs_lock_timeout(statement.line, table);
             }
         } else if KINDS.iter().any(|kind| words.is(at, kind)) {
+            let view = words.is(at, "VIEW");
             at += 1;
+            // With either, the view may be an old one, as a table may.
+            let conditional = words.is(at, "IF") || words.is(1, "OR");
             if words.is(at, "IF") {
                 at += 3;
             }
             if let Some(name) = words.get(at) {
                 self.created_in_own_schema(statement.line, name);
+                if view && !conditional {
+                    self.created.insert(name.to_owned());
+                }
             }
         }
     }
@@ -1003,7 +1009,11 @@ impl File<'_> {
             Some((schema, _)) if self.others.contains(&schema) => {}
             _ => {
                 let module = self.module;
-                let short = name.rsplit('.').next().unwrap_or_default();
+                let mut short = name.rsplit('.').next().unwrap_or_default();
+                // `"users.touch"` in quotes is one name, and `touch"` its end.
+                if !short.starts_with('"') {
+                    short = short.trim_end_matches('"');
+                }
                 self.report(
                     line,
                     &format!(
@@ -1077,9 +1087,10 @@ struct Statement {
     /// The line its first word is on, counted from 1.
     line: usize,
     /// Its words and punctuation. Words are in lower case, as Postgres folds
-    /// them, but a quoted name keeps its case. Schema-qualified names are one
-    /// word, spaces around the dot or not, and each quoted string is a
-    /// single `'`.
+    /// them, but a quoted name keeps its case, and its quotes too when it
+    /// holds what no other name may, such as the dot of `"users.touch"`,
+    /// which names no schema. Schema-qualified names are one word, spaces
+    /// around the dot or not, and each quoted string is a single `'`.
     tokens: Vec<String>,
     /// What each quoted string holds, in order.
     literals: Vec<String>,
@@ -1200,22 +1211,20 @@ fn statements(sql: &str) -> Vec<Statement> {
             }
             body.quoted = true;
             first_line.get_or_insert(line);
-            at += 1;
-            while at < chars.len() {
-                if chars[at] == '"' && chars.get(at + 1) == Some(&'"') {
-                    word.push('"');
-                    at += 2;
-                } else if chars[at] == '"' {
-                    at += 1;
-                    break;
-                } else {
-                    if chars[at] == '\n' {
-                        line += 1;
-                    }
-                    word.push(chars[at]);
-                    at += 1;
-                }
+            let mut end = at + 1;
+            while end < chars.len() && (chars[end] != '"' || chars.get(end + 1) == Some(&'"')) {
+                end += if chars[end] == '"' { 2 } else { 1 };
             }
+            let name: String = chars[at + 1..end.min(chars.len())].iter().collect();
+            line += name.matches('\n').count();
+            if name.chars().all(in_name) {
+                word.push_str(&name);
+            } else {
+                word.push('"');
+                word.push_str(&name);
+                word.push('"');
+            }
+            at = end + 1;
             if chars.get(at) != Some(&'.') {
                 end_word(&mut word, &mut tokens, &mut body);
             }
@@ -1263,7 +1272,7 @@ fn statements(sql: &str) -> Vec<Statement> {
                 line += 1;
             }
             at += 1;
-        } else if c.is_alphanumeric() || c == '_' || c == '.' || c == '$' {
+        } else if in_name(c) || c == '.' {
             first_line.get_or_insert(line);
             // Postgres folds unquoted names to lower case, ASCII only.
             word.push(c.to_ascii_lowercase());
@@ -1291,6 +1300,11 @@ fn statements(sql: &str) -> Vec<Statement> {
         });
     }
     statements
+}
+
+/// Whether a name may hold `c` without quotes.
+fn in_name(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
 }
 
 /// What `statements` knows, as it reads a statement, of the body in SQL's
@@ -1401,7 +1415,7 @@ fn join_qualified(tokens: Vec<String>) -> Vec<String> {
         token
             .chars()
             .next()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$')
+            .is_some_and(|c| in_name(c) || c == '.' || c == '"')
     };
     let mut joined: Vec<String> = Vec::new();
     for token in tokens {
@@ -1840,6 +1854,27 @@ mod tests {
             "CREATE TABLE users.notes (id UUID PRIMARY KEY);\n\
              CREATE OR REPLACE RULE notes_keep AS ON DELETE TO users.notes DO INSTEAD NOTHING;",
         );
+        // So is a view that the migration creates, but not one that it may
+        // only replace.
+        let rule = "CREATE RULE recent_add AS ON INSERT TO users.recent DO INSTEAD NOTHING;";
+        passes(&format!(
+            "CREATE VIEW users.recent AS SELECT id FROM users.users;\n{rule}"
+        ));
+        fails(
+            &format!("CREATE OR REPLACE VIEW users.recent AS SELECT id FROM users.users;\n{rule}"),
+            "2: this locks `users.recent`, which exists already",
+        );
+        let index = "CREATE UNIQUE INDEX totals_id ON users.totals (id);";
+        passes(&format!(
+            "CREATE MATERIALIZED VIEW users.totals AS SELECT id FROM users.users;\n{index}"
+        ));
+        fails(
+            &format!(
+                "CREATE MATERIALIZED VIEW IF NOT EXISTS users.totals AS SELECT id FROM \
+                 users.users;\n{index}"
+            ),
+            "2: this locks `users.totals`, which exists already",
+        );
     }
 
     /// `DROP TRIGGER`, `DROP RULE` and `DROP POLICY`, each
@@ -2067,6 +2102,21 @@ mod tests {
             "CREATE TABLE public.addresses (id UUID);",
             "Name it `users.addresses`",
         );
+        // In one pair of quotes, a dot is part of the name: Postgres puts
+        // this table in `public`, and this column is the users table's.
+        assert_eq!(
+            findings("CREATE TABLE \"users.addresses\" (id UUID PRIMARY KEY);"),
+            [
+                "1: `\"users.addresses\"` is not in the users schema. Name it \
+                 `users.addresses`: each module's tables live in its own schema."
+            ]
+        );
+        fails(
+            "CREATE TABLE \"home addresses\" (id UUID PRIMARY KEY);",
+            "Name it `users.\"home addresses\"`",
+        );
+        passes("CREATE TABLE \"users\" . \"home addresses\" (id UUID PRIMARY KEY);");
+        passes("SELECT \"orders.total\" FROM users.users;");
     }
 
     /// A rule's table, after `ON <event> TO`, is named in the module's
@@ -2170,7 +2220,8 @@ mod tests {
             "CREATE MATERIALIZED VIEW IF NOT EXISTS {name} AS SELECT id FROM users.users \
              WITH NO DATA;",
         ] {
-            for name in ["touch", "public.touch"] {
+            // In one pair of quotes, a dot is part of the name.
+            for name in ["touch", "public.touch", "\"users.touch\""] {
                 fails(
                     &create.replace("{name}", name),
                     "Name it `users.touch`: what a module creates lives in its own schema",
