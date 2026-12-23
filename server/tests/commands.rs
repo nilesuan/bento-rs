@@ -1540,8 +1540,8 @@ mod binary {
                     deadline,
                 );
                 assert_eq!(reset, Some(202));
-                // No client has the id, but the list begins, where it must,
-                // before that is known.
+                // No client has the id, but whether the list has begun is
+                // asked before that is known.
                 let token = http::send(
                     port,
                     "POST /api/v1/auth/token",

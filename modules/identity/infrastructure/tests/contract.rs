@@ -1630,6 +1630,10 @@ mod behind_a_proxy {
         collections::HashMap,
         io::{BufRead, BufReader, Write},
         net::{Ipv4Addr, TcpListener, TcpStream},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicI64, Ordering},
+        },
     };
 
     use identity_domain::{RevokedTokens, SessionId};
@@ -1855,11 +1859,59 @@ mod behind_a_proxy {
         assert!(!since.expect("ask"), "refused, though never revoked");
     }
 
-    /// Where neither connection may write that the list begins, what the
-    /// instance keeps for the checks is what a sign-in waits for: its token
-    /// works at once.
+    /// The other way around: a sign-in already leads to the new server, while
+    /// tokens are still checked on the one that was the primary, and signed
+    /// out there. The list that then begins on the new one must refuse them,
+    /// so it does not begin there for a sign-in.
     #[tokio::test]
-    async fn a_token_works_at_once_where_neither_connection_may_begin_the_list() {
+    async fn a_token_signed_out_on_the_server_that_is_gone_is_refused_on_the_new_one() {
+        /// The new server, where the list has not begun while `began` is 0.
+        fn new(began: Arc<AtomicI64>) -> impl Fn(&str) -> String + Send + 'static {
+            move |name| match (name, began.load(Ordering::SeqCst)) {
+                ("MGET", 0) => values("1", GONE, false),
+                ("MGET", began) => values(&began.to_string(), NEW, false),
+                ("INFO", _) => info(),
+                ("EVAL", _) => {
+                    began.store(Timestamp::now().timestamp(), Ordering::SeqCst);
+                    ":1\r\n".to_owned()
+                }
+                _ => "+OK\r\n".to_owned(),
+            }
+        }
+        let began = Arc::new(AtomicI64::new(0));
+        let on_the_new_one = new(Arc::clone(&began));
+        let sign_ins = server(move |name, _| on_the_new_one(name));
+        let on_the_new_one = new(began);
+        let moved = Arc::new(AtomicBool::new(false));
+        let has_moved = Arc::clone(&moved);
+        let checks = server(move |name, _| match name {
+            _ if has_moved.load(Ordering::SeqCst) => on_the_new_one(name),
+            "MGET" => values("1", GONE, false),
+            "INFO" => info_of(GONE),
+            // It lists the token that is signed out.
+            "EVAL" => ":1\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        });
+        let list = RedisRevokedTokens::new(checks).with_begin_apart(sign_ins);
+
+        list.begin().await.expect("a sign-in");
+        let (session, issued_at) = (SessionId::new(), Timestamp::now());
+        list.revoke_sessions(&[session], TimeDelta::minutes(15))
+            .await
+            .expect("signed out");
+        moved.store(true, Ordering::SeqCst);
+        let refused = list
+            .is_revoked(Uuid::now_v7(), Some(session), issued_at)
+            .await;
+
+        assert!(refused.expect("ask"), "a revoked token is let in");
+    }
+
+    /// Where the server refuses to write that the list begins, a sign-in
+    /// waits for what the instance keeps for the checks: its token works at
+    /// once.
+    #[tokio::test]
+    async fn a_token_works_at_once_where_the_server_refuses_to_begin_the_list() {
         let list = RedisRevokedTokens::new(refusing_to_write());
         let list = list.with_begin_apart(refusing_to_write());
 
@@ -1885,10 +1937,16 @@ mod behind_a_proxy {
         assert!(!refused.expect("ask"), "refused, though never revoked");
     }
 
-    /// Nor does the list begin before a token over any other connection.
+    /// Nor does a try that gets one hold up the check of a token: once the
+    /// list has begun, it asks nothing over that connection.
     #[tokio::test]
-    async fn the_list_begins_before_a_token_over_the_connection_apart() {
-        let list = RedisRevokedTokens::new(silent()).with_begin_apart(taken_over());
+    async fn a_sign_in_asks_only_the_connection_apart_once_the_list_has_begun() {
+        let begun = server(|name, _| match name {
+            "MGET" => values("1", NEW, false),
+            "INFO" => info(),
+            _ => "+OK\r\n".to_owned(),
+        });
+        let list = RedisRevokedTokens::new(silent()).with_begin_apart(begun);
 
         let begun = list.begin().await;
 

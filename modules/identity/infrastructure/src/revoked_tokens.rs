@@ -284,9 +284,9 @@ impl RevokedTokens for InMemoryRevokedTokens {
 /// writer, never a replica, which could miss a revocation made a moment
 /// before: within its timeout, and failing at once while it pauses after a
 /// failure. Then every request that carries a token fails too, rather than
-/// let a revoked token in. What it runs before a token is issued may go over
-/// another, so that it causes no such pause, but where that server refuses
-/// to write ([`with_begin_apart`](RedisRevokedTokens::with_begin_apart)).
+/// let a revoked token in. What it asks before a token is issued may go over
+/// another, so that it causes no such pause, unless the list must begin
+/// ([`with_begin_apart`](RedisRevokedTokens::with_begin_apart)).
 ///
 /// An entry must outlive the tokens it refuses, so the server must not
 /// evict keys when it runs out of memory: `maxmemory-policy noeviction`.
@@ -357,8 +357,8 @@ impl RedisRevokedTokens {
         }
     }
 
-    /// The same list, with [`begin`](RevokedTokens::begin) over `apart`: its
-    /// server again, over a connection of its own, as
+    /// The same list, but [`begin`](RevokedTokens::begin) asks whether it has
+    /// begun over `apart`: its server again, over a connection of its own, as
     /// `platform::resources::Resources::cache_server_apart` gives. Anyone can
     /// try to sign in, as often as they like, and each try runs `begin`
     /// before it is known who they are. Commands on one connection take
@@ -366,9 +366,11 @@ impl RedisRevokedTokens {
     /// every signed-in request, and one try without an answer in time would
     /// fail them all, for a pause (ADR 0084).
     ///
-    /// Where the server behind `apart` refuses to write, `begin` asks over
-    /// the connection that checks tokens too: it alone knows from which
-    /// second this instance counts the list then ([`Unwritten`]).
+    /// Where it has not, as right after its server restarted, it begins over
+    /// the connection that checks tokens and signs them out, never over
+    /// `apart`. After a failover the two may lead to different servers for a
+    /// while: a list that began on one of them, while tokens are signed out
+    /// on the other, would let those in once they are checked there.
     #[must_use]
     pub fn with_begin_apart(self, apart: RedisCache) -> Self {
         Self {
@@ -516,26 +518,11 @@ impl RedisRevokedTokens {
         self.began(&list)
             .or_else(|| Unwritten::of(self.unwritten().as_ref(), &list))
             .map(|began| (list.listed, began))
-            .ok_or_else(not_where_it_began)
-    }
-
-    /// The second the list began in, over the connection apart: here and
-    /// now, where it has not on the run that answers. `None` where that
-    /// server refuses to write it. After a failover, this connection and the
-    /// one that checks tokens may lead to different servers for a while, so
-    /// what this one finds leaves [`Unwritten`] as it is, which says what
-    /// the other found.
-    async fn begun_apart(&self) -> Result<Option<i64>, AppError> {
-        let server = &self.begin_apart;
-        let list = self.reading(server, &[]).await?;
-        if let Some(began) = list.began() {
-            return Ok(Some(began));
-        }
-        if !self.begin_over(server, &list).await? {
-            return Ok(None);
-        }
-        let list = self.reading(server, &[]).await?;
-        list.began().map(Some).ok_or_else(not_where_it_began)
+            .ok_or_else(|| {
+                AppError::internal(
+                    "the list of revoked tokens was not read from the server that it began on",
+                )
+            })
     }
 
     /// The second the list began, if it has on the run that `list` was read
@@ -546,26 +533,20 @@ impl RedisRevokedTokens {
         Some(began)
     }
 
-    /// Begins the list, over `server`, on the run that `list` was read from:
-    /// now, or in the second that this instance counts it from there already.
-    /// False where the server refuses to write it.
-    async fn begin_over(&self, server: &RedisCache, list: &Reading) -> Result<bool, AppError> {
-        let kept = Unwritten::of(self.unwritten().as_ref(), list);
-        let start = kept.unwrap_or_else(|| Timestamp::now().timestamp());
-        let written = server
-            .command_unless_refused::<bool>(self.begin_on_run(&list.run_id, start))
-            .await?;
-        if written == Some(true) {
-            warn_that_it_begins();
-        }
-        Ok(written.is_some())
-    }
-
     /// Begins the list on the run that `list` was read from: for this
     /// instance alone, where the server refuses to write it but says when it
     /// began before.
     async fn begin_again(&self, list: &Reading) -> Result<(), AppError> {
-        if self.begin_over(&self.server, list).await? {
+        let kept = Unwritten::of(self.unwritten().as_ref(), list);
+        let start = kept.unwrap_or_else(|| Timestamp::now().timestamp());
+        let written = self
+            .server
+            .command_unless_refused::<bool>(self.begin_on_run(&list.run_id, start))
+            .await?;
+        if let Some(begins) = written {
+            if begins {
+                warn_that_it_begins();
+            }
             return Ok(());
         }
         let Some(before) = list.start.began else {
@@ -581,7 +562,7 @@ impl RedisRevokedTokens {
                 run_id: list.run_id.clone(),
                 over: list.start.clone(),
                 // Never earlier than on the run before, as the script has it.
-                began: Timestamp::now().timestamp().max(before),
+                began: start.max(before),
             });
             warn_that_it_begins_here();
         }
@@ -624,11 +605,6 @@ impl Reading {
     }
 }
 
-/// The error of a list that began, but was then read from another server.
-fn not_where_it_began() -> AppError {
-    AppError::internal("the list of revoked tokens was not read from the server that it began on")
-}
-
 fn warn_that_it_begins() {
     tracing::warn!(
         "the list of revoked access tokens begins again: it is new, or its server restarted, \
@@ -649,10 +625,9 @@ fn warn_that_it_begins_here() {
 #[async_trait]
 impl RevokedTokens for RedisRevokedTokens {
     async fn begin(&self) -> Result<(), AppError> {
-        let began = match self.begun_apart().await? {
+        let list = self.reading(&self.begin_apart, &[]).await?;
+        let began = match list.began() {
             Some(began) => began,
-            // Each instance then counts the list from a second of its own,
-            // on the server that checks its tokens.
             None => self.begun(&[]).await?.1,
         };
         until_a_token_holds(began, &self.logged_ahead).await
