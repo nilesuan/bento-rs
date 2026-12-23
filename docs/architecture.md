@@ -131,7 +131,7 @@ Jobs queued in one are not moved to another: after switching, a worker on the ol
 
 Who keeps the accounts is chosen the same way. With `AUTH_PROVIDER=oidc`, identity's `ExternalTokens` port is answered by `OidcTokens`, for whichever provider `AUTH_OIDC_ISSUER` names: moving from Firebase to Cognito, or from Auth0 to Entra ID, changes the configuration and no code. Users who already exist must be linked to their new identities before the switch, or their first call is refused with `users.email_taken` ([guide](guides/use-an-identity-provider.md#bring-existing-users-along)).
 
-So is how email leaves. notifications' `EmailSender` port is answered by `SmtpEmailSender` for `MAIL_TRANSPORT=smtp`, by `SesEmailSender` for Amazon SES's API (`ses`), by `ApiEmailSender` for another provider's API (`mailgun`, `mailchimp`, `sendgrid`, `postmark`, `resend`) and by `LogEmailSender` for `log`. `server/src/main.rs` builds the one the configuration names, so moving from Mailgun to Postmark, or from an API to an SMTP relay, changes nothing else ([guide](guides/send-email.md)).
+So is how email leaves. notifications' `EmailSender` port is answered by `SmtpEmailSender` for `MAIL_TRANSPORT=smtp`, by `SesEmailSender` for Amazon SES's API (`ses`), by `ApiEmailSender` for another provider's API (`mailgun`, `mailchimp`, `sendgrid`, `postmark`, `resend`) and by `LogEmailSender` for `log`; in a process that sends none, such as `grant-role`, by `RefusingEmailSender`, whatever the transport ([ADR 0101](adr/0101-make-the-email-sender-only-where-email-is-sent.md)). `server/src/main.rs` builds the one the configuration names, so moving from Mailgun to Postmark, or from an API to an SMTP relay, changes nothing else ([guide](guides/send-email.md)).
 
 ## Talking to another module
 

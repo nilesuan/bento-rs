@@ -124,8 +124,30 @@ impl EmailSender for LogEmailSender {
     }
 }
 
+/// Refuses every email: for a process that sends none, such as
+/// `grant-role`, or `serve` without its workers. It takes no setting, so
+/// such a process starts whatever the mail settings hold (ADR 0101).
+///
+/// Nothing gives it an email, since only the worker sends any, and a
+/// process that runs the worker has a real sender. One that reached it by
+/// mistake is refused for now, not for good: a process that sends tries it
+/// again.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RefusingEmailSender;
+
+#[async_trait]
+impl EmailSender for RefusingEmailSender {
+    async fn send(&self, _: &Email, _: std::time::Instant) -> Result<(), DeliveryError> {
+        Err(DeliveryError::temporary(
+            "not sent: this process sends no email",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use notifications_domain::{EmailAddress, Subject};
+
     use super::*;
 
     const FROM: &str = "Shop <no-reply@shop.example>";
@@ -146,7 +168,7 @@ mod tests {
     /// lettre 0.11.25 ignored any parameter but `tls`, so a misspelt `tls`
     /// gave plain SMTP, which sends the password and every email
     /// unencrypted. Since 0.11.26, a parameter other than `tls`, a second
-    /// `tls` or a fragment is refused, and the server does not start.
+    /// `tls` or a fragment is refused, and what sends email does not start.
     #[test]
     fn a_url_with_a_parameter_other_than_one_tls_or_a_fragment_is_refused() {
         for url in [
@@ -162,5 +184,26 @@ mod tests {
                 "{url} is accepted"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_sender_of_a_process_that_sends_no_email_refuses_each_for_now() {
+        let email = Email::new(
+            EmailAddress::parse("ada@example.com").unwrap(),
+            Subject::parse("Confirm your address").unwrap(),
+            "Follow the link.",
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+
+        let err = RefusingEmailSender
+            .send(&email, deadline)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err,
+            DeliveryError::temporary("not sent: this process sends no email"),
+            "a process that sends tries it again"
+        );
     }
 }
