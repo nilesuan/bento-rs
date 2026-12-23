@@ -1848,8 +1848,9 @@ mod postgres {
     /// Returns once a session of the test's database waits for an advisory
     /// lock, which only the user's lock is here.
     async fn a_session_waits_for_the_users_lock(pool: &PgPool) {
+        let mut waiting = false;
         for _ in 0..1_000 {
-            let waiting: bool = sqlx::query_scalar(
+            waiting = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
                  AND NOT granted AND database = \
                  (SELECT oid FROM pg_database WHERE datname = current_database()))",
@@ -1858,11 +1859,14 @@ mod postgres {
             .await
             .expect("read the locks");
             if waiting {
-                return;
+                break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("nothing waited for the user's lock within 10 seconds");
+        assert!(
+            waiting,
+            "nothing waited for the user's lock within 10 seconds"
+        );
     }
 
     /// `complete_reset` reads the link only once it holds the user's lock,
