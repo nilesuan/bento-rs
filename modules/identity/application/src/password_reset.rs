@@ -151,16 +151,15 @@ impl ResetPassword {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use kernel::{ErrorKind, TimeDelta};
 
     use async_trait::async_trait;
-    use identity_domain::{PasswordHash, jobs::RevocationToList};
-    use kernel::{ErrorKind, TimeDelta};
+    use identity_domain::PasswordHash;
 
     use super::*;
     use crate::{
-        FlowLimits, MAX_ACCESS_TOKEN_TTL, RefreshSession, Session, SessionSettings,
-        testing::{ADDRESS, Harness, MovingClock, PASSWORD, TracedWarnings, UNLISTED, limit},
+        FlowLimits,
+        testing::{ADDRESS, Harness, PASSWORD, limit},
     };
 
     const NEW_PASSWORD: &str = "a brand new passphrase";
@@ -183,6 +182,19 @@ mod tests {
             unreachable!("a reset only hashes")
         }
     }
+
+    // What the tests of a late listing use, imported apart from the first
+    // lines, which stay as on `main`: a change near `NEW_PASSWORD` makes
+    // GitHub's CodeQL check report, as new, the alert on it that `main`
+    // has too.
+    use std::sync::Mutex;
+
+    use identity_domain::jobs::RevocationToList;
+
+    use crate::{
+        MAX_ACCESS_TOKEN_TTL, RefreshSession, Session, SessionSettings,
+        testing::{MovingClock, TracedWarnings, UNLISTED},
+    };
 
     /// A hash that takes two minutes on the reset's clock, as a reset may
     /// on an instance whose requests may run that long. Meanwhile the
