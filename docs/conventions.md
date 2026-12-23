@@ -115,7 +115,7 @@ Rows that pile up with use and stop being needed, such as tokens, sent messages 
 ## Dependencies
 
 - Every external crate is declared once, in `[workspace.dependencies]` of the root `Cargo.toml`, with a full version. Members write `name.workspace = true`.
-- Check the layer rules before adding one; frameworks stay out of the inner layers.
+- Check the layer rules before adding one; frameworks stay out of the inner layers, which use only the crates on `INNER_CRATES` ([the dependency rule](architecture.md#the-dependency-rule)).
 - Prefer few, well-maintained crates.
 
 ## Comments and documentation
