@@ -15,8 +15,9 @@ use std::{
 use async_trait::async_trait;
 use kernel::AppError;
 use redis::{
-    Cmd, ErrorKind, FromRedisValue, RedisError, ServerErrorKind,
+    Cmd, ErrorKind, FromRedisValue, IntoConnectionInfo as _, RedisError, ServerErrorKind,
     aio::{ConnectionManager, ConnectionManagerConfig},
+    io::tcp::{TcpSettings, socket2::TcpKeepalive},
 };
 
 /// Bytes under string keys, each kept for a time to live.
@@ -176,7 +177,10 @@ impl Cache for MemoryCache {
 /// has just replaced: see [`Cache`] for what may be cached.
 ///
 /// A cache must never be what makes a request slow. A command fails after
-/// [`RedisCache::TIMEOUT`]. After a command that gets no answer, every
+/// [`RedisCache::TIMEOUT`]. One whose connection was lost, as when the
+/// server restarted, is sent again, once, on a new one, within that time:
+/// so it runs twice when only its answer was lost, and what is sent here
+/// must do no harm twice. After a command that gets no answer, every
 /// command fails at once for [`RedisCache::PAUSE`], so that requests do not
 /// wait on a server that is down; then one command tries the server, and
 /// the others keep failing at once until it answers. An outage is logged
@@ -222,12 +226,13 @@ impl RedisCache {
     }
 
     /// Runs any command on the writer, as the cache's own commands run:
-    /// within [`TIMEOUT`](Self::TIMEOUT), and failing at once during a
-    /// [`PAUSE`](Self::PAUSE). For what an adapter keeps in the cache
-    /// server that is not a cache, such as the identity module's revoked
-    /// tokens: such an adapter treats an error as an error, never as a
-    /// miss, and builds this cache on the writer alone, so that it never
-    /// reads a replica that has not caught up.
+    /// within [`TIMEOUT`](Self::TIMEOUT), again on a new connection when its
+    /// own was lost, and failing at once during a [`PAUSE`](Self::PAUSE). So
+    /// `command` must do no harm when it runs twice. For what an adapter
+    /// keeps in the cache server that is not a cache, such as the identity
+    /// module's revoked tokens: such an adapter treats an error as an error,
+    /// never as a miss, and builds this cache on the writer alone, so that
+    /// it never reads a replica that has not caught up.
     pub async fn command<T: FromRedisValue>(&self, command: Cmd) -> Result<T, AppError> {
         self.run(&self.writer, command).await
     }
@@ -290,11 +295,18 @@ impl RedisCache {
         };
         let outcome = tokio::time::timeout(Self::TIMEOUT, async {
             match command.query_async::<T>(&mut connection.clone()).await {
-                // The client connects again after a failure, but it reports
-                // a reconnection that failed while the server was down to
-                // the next command. So a probe gets a second try, unless the
-                // server refused it: that is an answer, and a script that
-                // failed part way would run its first part again.
+                // The client finds that its connection was lost, as when the
+                // server restarted or closed one that nothing used, only when
+                // a command fails on it, and then connects again. That says
+                // nothing about the server now, so the command is sent again,
+                // on the new connection.
+                Err(err) if err.is_connection_dropped() => {
+                    command.query_async::<T>(&mut connection.clone()).await
+                }
+                // It also reports a reconnection that failed while the server
+                // was down to the next command. So a probe gets a second try,
+                // unless the server refused it: that is an answer, and a
+                // script that failed part way would run its first part again.
                 Err(err) if probe.is_some() && !refused(&err) => {
                     command.query_async::<T>(&mut connection.clone()).await
                 }
@@ -574,15 +586,38 @@ impl fmt::Debug for RedisCache {
     }
 }
 
+/// How long nothing passes on a connection before the kernel asks the
+/// server whether it is still there, and how often it asks: in less time
+/// than a NAT or a firewall takes to forget a connection that nobody uses,
+/// 4 minutes for some.
+const KEEPALIVE_AFTER: Duration = Duration::from_secs(60);
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
+
 /// A connection to the Redis at `url` (`redis://host:6379/0`, or
 /// `rediss://` for TLS), made on first use and made again when lost.
+///
+/// One may be lost without a word, as when the server's machine is gone, or
+/// something in between forgot the connection: what is sent on it is never
+/// answered, nor refused. The kernel would try for some 15 minutes before
+/// it gave up, and every command would fail until then. So it gives up on
+/// one that is not used after about a minute (`SO_KEEPALIVE`), and, on
+/// Linux, on one that is used after a [`RedisCache::PAUSE`]
+/// (`TCP_USER_TIMEOUT`): the next command then finds a new one.
 pub fn redis_connection(url: &str) -> Result<ConnectionManager, RedisError> {
+    let tcp = TcpSettings::default().set_keepalive(
+        TcpKeepalive::new()
+            .with_time(KEEPALIVE_AFTER)
+            .with_interval(KEEPALIVE_EVERY),
+    );
+    #[cfg(target_os = "linux")]
+    let tcp = tcp.set_user_timeout(RedisCache::PAUSE);
+    let server = url.into_connection_info()?.set_tcp_settings(tcp);
     let config = ConnectionManagerConfig::new()
         .set_connection_timeout(Some(RedisCache::TIMEOUT))
         .set_response_timeout(Some(RedisCache::TIMEOUT))
         // Requests do not wait for reconnections: see RedisCache::run.
         .set_number_of_retries(1);
-    ConnectionManager::new_lazy_with_config(redis::Client::open(url)?, config)
+    ConnectionManager::new_lazy_with_config(redis::Client::open(server)?, config)
 }
 
 /// A cheap round trip. `Resources::check_caches` sends it to each cache
@@ -1206,6 +1241,75 @@ mod tests {
         assert_a_refusal(refusal, &server);
     }
 
+    /// A command whose connection is lost before its answer comes is sent
+    /// again on a new one, once, and starts no pause.
+    #[tokio::test]
+    async fn a_command_whose_connection_is_lost_is_sent_again() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+        let port = listener.local_addr().expect("a bound address").port();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&sent);
+        // Closes the first connection as a command comes, and answers on
+        // the next.
+        std::thread::spawn(move || {
+            for (earlier, client) in listener.incoming().map_while(Result::ok).enumerate() {
+                let mut replies = client.try_clone().expect("the same socket");
+                let mut commands = BufReader::new(client);
+                while let Some(name) = next_command(&mut commands) {
+                    if name != "CLIENT" {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        if earlier == 0 {
+                            break;
+                        }
+                    }
+                    replies.write_all(b"+OK\r\n").expect("the client is there");
+                }
+            }
+        });
+        let connection = redis_connection(&format!("redis://127.0.0.1:{port}")).expect("valid");
+        let cache = RedisCache::new("TEST_CACHE_URL", connection.clone(), connection);
+
+        let answer = cache.command::<String>(::redis::cmd("PING")).await;
+
+        assert_eq!(answer.expect("an answer, on the new connection"), "OK");
+        assert_eq!(sent.load(Ordering::SeqCst), 2, "it was sent twice");
+        assert_eq!(cache.breaker.admit(cache.now()), Admission::Run, "no pause");
+    }
+
+    /// The kernel asks the server of a connection that nothing uses whether
+    /// it is still there. `/proc/net/tcp` shows that timer as `02`, and
+    /// after how many hundredths of a second it ends.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_that_nothing_uses_is_kept_alive() {
+        let server = Refusing::start();
+        let cache = server.cache();
+        let answer = cache.command::<()>(::redis::cmd("PING")).await;
+        assert!(answer.is_err(), "the server refuses it, once connected");
+        let port: u16 = server
+            .url
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse().ok())
+            .expect("a port");
+
+        let sockets = std::fs::read_to_string("/proc/self/net/tcp").expect("the sockets");
+
+        let remote = format!("0100007F:{port:04X}");
+        let timers: Vec<&str> = sockets
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .filter(|fields| fields.get(2) == Some(&remote.as_str()))
+            .filter_map(|fields| fields.get(5).copied())
+            .collect();
+        let [timer] = timers.as_slice() else {
+            panic!("one connection: {timers:?}");
+        };
+        let left = timer.strip_prefix("02:").expect("a keepalive timer");
+        let left = u64::from_str_radix(left, 16).expect("hexadecimal");
+        assert!(left * 10 <= 60_000, "{left} hundredths of a second");
+    }
+
     // The tests are in a module named after the integration whose service
     // they need, which CI selects them by (xtask/src/integrations.rs).
     mod redis {
@@ -1238,6 +1342,28 @@ mod tests {
             let refused = format!("{:?}", refused.expect_err("the server refuses it"));
             assert!(refused.contains("unknown command"), "{refused}");
             assert_eq!(next.expect("the server answers at once"), None);
+        }
+
+        /// A connection that the server closed while nothing used it, as it
+        /// closes each when it restarts, and may close an idle one, fails no
+        /// command: the next one is sent again, on a new connection.
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        async fn a_connection_closed_while_nothing_used_it_fails_no_command() {
+            let cache = valkey();
+            let mut id = ::redis::cmd("CLIENT");
+            id.arg("ID");
+            let first: i64 = cache.command(id.clone()).await.expect("an answer");
+            let mut kill = ::redis::cmd("CLIENT");
+            kill.arg("KILL").arg("ID").arg(first);
+            let killed: i64 = valkey().command(kill).await.expect("an answer");
+            assert_eq!(killed, 1);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let next = cache.command::<i64>(id).await;
+
+            assert_ne!(next.expect("an answer, on a new connection"), first);
+            assert_eq!(cache.breaker.admit(cache.now()), Admission::Run, "no pause");
         }
 
         /// The probe of an outage, refused, ends it, as a value does, and is

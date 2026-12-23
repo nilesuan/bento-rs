@@ -219,6 +219,9 @@ return 0
 /// the accounts and a limit on attempts is on, `server` runs it once, and
 /// stops them when the server refuses it ([`RedisAttemptLimiter::check`]).
 ///
+/// An attempt whose answer alone was lost, with the connection, is sent
+/// again, and so counts twice ([`RedisCache`]).
+///
 /// `server` counts requests with one of its own too, once a limit on them
 /// is on, under `server:requests:<hex>` (ADR 0084): `serve` runs the script
 /// there as it starts, and stops when the server refuses it.
