@@ -64,6 +64,9 @@ impl AttemptLimits {
             AttemptFlow::PasswordReset => self.password_reset,
             AttemptFlow::EmailVerification => self.email_verification,
             AttemptFlow::ClientCredentials => self.client_credentials,
+            // The server counts requests, against limits of its own
+            // (ADR 0084): no use case of this module counts them.
+            AttemptFlow::Request => FlowLimits::default(),
         }
     }
 }

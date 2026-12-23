@@ -28,6 +28,7 @@ use anyhow::{Context, bail};
 use axum::http::{HeaderName, HeaderValue};
 use files_domain::BlobStore;
 use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
+use identity_domain::AttemptKeys;
 use jobs_domain::JobQueue;
 use jobs_infrastructure::{PgJobQueue, RabbitJobQueue, SqsJobQueue};
 use kernel::{Actor, Clock, SystemClock};
@@ -43,9 +44,9 @@ use platform::{
     telemetry::{self, Service},
 };
 use server::{
-    App, ClientIp, ConnectionLimits, Health, Heartbeat, Modules, Settings, Sweeper, Worker,
-    check_attempt_script, check_eviction_policy, check_revocation_reads, check_revocation_script,
-    migrations, module_names,
+    App, ClientIp, ConnectionLimits, Health, Heartbeat, Modules, RequestCounters, RequestLimits,
+    Settings, Sweeper, Worker, check_attempt_script, check_eviction_policy, check_request_script,
+    check_revocation_reads, check_revocation_script, migrations, module_names, route_limits,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use uuid::Uuid;
@@ -269,8 +270,12 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
             detach_policy(&modules(config, &resources, &command).await?, role, policy).await
         }
         Command::Serve => {
+            // First, so that limits it refuses, such as a window out of
+            // range, or a cache server that refuses to count requests, stop
+            // `serve` before its workers, or anything else, start.
+            let request_limits = request_limits(config, &resources).await?;
             let modules = modules(config, &resources, &command).await?;
-            serve(modules, resources, config).await
+            serve(modules, resources, config, request_limits).await
         }
         Command::Work => {
             let modules = modules(config, &resources, &command).await?;
@@ -544,9 +549,79 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
     Ok(())
 }
 
-/// Serves HTTP, and runs the background workers unless `APP_RUN_WORKERS`
-/// is false, until Ctrl-C or SIGTERM.
-async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
+/// The limits on requests that `APP_RATE_LIMIT_*` set for every route,
+/// and the routes' own (`route_limits`), counted on the identity module's
+/// cache server beside the attempts, or in memory without one (ADR 0084).
+/// Their keys are the attempts': derived from `AUTH_ATTEMPTS_KEY`, or from
+/// `AUTH_JWT_SECRET` while it is unset, which every instance shares. Behind
+/// an identity provider there is no such secret, so no two instances could
+/// share a count: each draws keys of its own and counts in its memory,
+/// whatever cache server is set, whose outage would fail every request
+/// counted there and which no provider's token needs. With a limit on, the
+/// server that keeps the counts runs the script that counts requests once,
+/// and one that refuses it is an error: every request counted would fail
+/// there.
+async fn request_limits(config: &Config, resources: &Resources) -> anyhow::Result<RequestLimits> {
+    let shared_keys = Settings::from_config(config)?.attempt_keys().cloned();
+    let cache_server = || match &shared_keys {
+        Some(_) => resources.cache_server_apart("identity"),
+        None => Ok(None),
+    };
+    // One for each kind of caller: see `RequestCounters`.
+    let cache_servers = cache_server()?.zip(cache_server()?);
+    let counters = match cache_servers.clone() {
+        Some((principals, addresses)) => {
+            RequestCounters::on_the_cache_server(principals, addresses)
+        }
+        None => RequestCounters::in_memory(),
+    };
+    let limits = RequestLimits::new(
+        &config.http.request_limits,
+        shared_keys.clone().unwrap_or_else(AttemptKeys::random),
+        counters,
+    )?
+    .with_routes(route_limits())?;
+    if !limits.is_on() {
+        return Ok(limits);
+    }
+
+    let either = cache_servers.as_ref().map(|(_, addresses)| addresses);
+    check_request_script(either).await.context(
+        "the identity module's cache server must run the script that counts requests: allow \
+         EVAL, and GET, INCR, PTTL and PEXPIRE on server:requests:*, to the user that its URL \
+         signs in as (docs/guides/run-the-image.md)",
+    )?;
+    if shared_keys.is_none() {
+        // Whether or not they share a cache server.
+        tracing::info!(
+            "requests are counted in this process, as an identity provider keeps the accounts, \
+             and instances share no secret to count under: with more than one instance, each \
+             counts its own"
+        );
+    } else if cache_servers.is_none() {
+        tracing::info!(
+            "requests are counted in this process: with more than one instance, each counts its \
+             own, so set CACHE_URL or IDENTITY_CACHE_URL"
+        );
+    }
+    tracing::info!(
+        per_principal = config.http.request_limits.per_principal,
+        per_address = config.http.request_limits.per_address,
+        window_secs = config.http.request_limits.window.as_secs(),
+        "requests are limited (APP_RATE_LIMIT_*)"
+    );
+    Ok(limits)
+}
+
+/// Serves HTTP, holding callers to `request_limits`, and runs the
+/// background workers unless `APP_RUN_WORKERS` is false, until Ctrl-C or
+/// SIGTERM.
+async fn serve(
+    modules: Modules,
+    resources: Resources,
+    config: &Config,
+    request_limits: RequestLimits,
+) -> anyhow::Result<()> {
     // A cache only saves work: without one, the server is slower, not
     // broken, so it serves anyway.
     if let Err(err) = resources.check_caches().await {
@@ -610,6 +685,7 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
         graphiql: config.http.graphiql,
         introspection: config.http.graphql_introspection,
         openapi: config.http.openapi,
+        request_limits,
     };
     let addr = config.http.addr();
     let listener = TcpListener::bind(addr)
