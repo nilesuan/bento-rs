@@ -7,6 +7,8 @@ use jobs_application::JobsUseCases;
 use kernel::{Actor, AppError, PageRequest, SecondsFormat};
 use uuid::Uuid;
 
+use crate::jobs::{ENQUEUE_TIMEOUT, no_answer};
+
 /// What to do with the dead jobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeadJobs {
@@ -64,6 +66,11 @@ impl DeadJobs {
     /// neither is in a list, whose lines a log may keep. Where more follow,
     /// the last line is `next`, a tab, and the cursor of the page after.
     /// One job is shown whole, as `GET /api/v1/jobs/dead/{id}` answers.
+    ///
+    /// A retry fails once the queue has not taken the job within
+    /// [`ENQUEUE_TIMEOUT`], since here no request times out, and a broker
+    /// that holds whoever publishes would hold the command for as long. The
+    /// job stays dead, though the broker may still take it.
     pub async fn run(&self, jobs: &JobsUseCases) -> Result<String, AppError> {
         let system = Actor::system();
         match self {
@@ -93,7 +100,10 @@ impl DeadJobs {
                 Ok(format!("{job}\n"))
             }
             Self::Retry(id) => {
-                jobs.retry_dead_job.execute(&system, *id).await?;
+                let retry = jobs.retry_dead_job.execute(&system, *id);
+                tokio::time::timeout(ENQUEUE_TIMEOUT, retry)
+                    .await
+                    .map_err(|_| no_answer(ENQUEUE_TIMEOUT))??;
                 Ok(format!(
                     "{id} is queued again, with all its tries ahead of it.\n"
                 ))

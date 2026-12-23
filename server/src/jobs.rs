@@ -151,7 +151,7 @@ impl TracedJobs {
 }
 
 /// The error of a job that the queue has not taken within `waited`.
-fn no_answer(waited: Duration) -> AppError {
+pub fn no_answer(waited: Duration) -> AppError {
     AppError::internal(format!("the job queue did not answer within {waited:?}"))
 }
 
@@ -607,7 +607,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
-    use crate::observability::propagate_by_default;
+    use crate::{DeadJobs, observability::propagate_by_default};
 
     /// A caller's trace, as W3C Trace Context writes it.
     const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
@@ -1395,6 +1395,36 @@ mod tests {
             details.contains("Internal") && details.contains("the queue did not answer"),
             "{details}"
         );
+    }
+
+    /// It pushes to the queue itself, and no request times it out.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_from_a_shell_waits_only_so_long_for_the_queue_and_leaves_the_job_dead() {
+        let _traced = traced();
+        let queue = Failing::holding_pushes();
+        let setup = setup_with(queue.clone());
+        queue.pushes.add_permits(1);
+        let job = NewJob::new(SLOW, &()).unwrap();
+        let id = setup.port().enqueue(job).await.unwrap();
+        setup.worker(1).run_due().await;
+        let retry = DeadJobs::Retry(id);
+        let started = tokio::time::Instant::now();
+
+        let failed = tokio::time::timeout(REQUEST_TIMEOUT, retry.run(&setup.jobs))
+            .await
+            .expect("it gives up")
+            .unwrap_err();
+
+        assert_eq!(started.elapsed(), ENQUEUE_TIMEOUT);
+        assert_eq!(
+            failed.source().unwrap().to_string(),
+            "the job queue did not answer within 6s"
+        );
+        assert_eq!(setup.dead().await.len(), 1, "it can be retried again");
+
+        queue.pushes.add_permits(1);
+        retry.run(&setup.jobs).await.unwrap();
+        assert!(setup.dead().await.is_empty(), "the queue took it");
     }
 
     #[tokio::test(start_paused = true)]
