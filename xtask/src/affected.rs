@@ -192,14 +192,16 @@ impl Affected {
     }
 }
 
-/// What `path`, relative to the workspace root, belongs to.
-/// `path` as one line of a log: a control character, such as a line break,
-/// is escaped. A file's name comes from the change, and CI's log reads
-/// commands from the start of a line.
+/// `path` as one line of a log ([`one_line`]). A file's name comes from the
+/// change.
 pub fn printable(path: &Path) -> String {
-    path.display()
-        .to_string()
-        .chars()
+    one_line(&path.display().to_string())
+}
+
+/// `text` as one line of a log: a control character, such as a line break,
+/// is escaped. CI's log reads commands from the start of a line.
+pub fn one_line(text: &str) -> String {
+    text.chars()
         .flat_map(|c| {
             let escaped: Vec<char> = if c.is_control() {
                 c.escape_default().collect()
@@ -211,6 +213,7 @@ pub fn printable(path: &Path) -> String {
         .collect()
 }
 
+/// What `path`, relative to the workspace root, belongs to.
 pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
     if path
         .file_name()

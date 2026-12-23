@@ -3,10 +3,11 @@
 //! ([ADR 0089](../../docs/adr/0089-check-that-markdown-links-resolve.md)).
 //!
 //! The check reads each Markdown file of the repository, `*.md`: each that
-//! git tracks, and each new one that it does not ignore. Outside fenced
-//! code, code spans and HTML comments, it reads each inline link,
-//! `[text](target)`, and each link reference definition, `[label]:
-//! target`, and checks its target:
+//! git tracks, and each new one that it does not ignore. `pulldown-cmark`
+//! reads the Markdown in it, with GitHub's additions, so what GitHub shows
+//! as code or as text, or hides in a comment, is no link here either. The
+//! check takes each link, `[text](target)`, `[label]: target` or
+//! `<a href="target">`, and checks its target:
 //!
 //! - **Its path names a file or a folder of the repository**, from the
 //!   folder of the file that holds the link, or from the root when it
@@ -19,9 +20,9 @@
 //!   earlier one has takes `-1`, then `-2`, and so on. An `<a id>` or an
 //!   `<a name>` makes one too.
 //!
-//! It skips images; a target with a scheme, such as `https:` or `mailto:`,
-//! or one that starts with `//`, which only the network could check; and
-//! an anchor on a file that is not Markdown, such as a line's, `#L10`.
+//! It skips images; a target elsewhere, which only the network could check,
+//! `https://…`, `//…` or `mailto:…`; and an anchor on a file that is not
+//! Markdown, such as a line's, `#L10`.
 //!
 //! Where git cannot list the files, as in a copy of the tree without its
 //! `.git`, the check reads every file of the working tree but what git and
@@ -29,21 +30,26 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    fs,
+    fs, mem,
     path::{Component, Path},
 };
+
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+
+use crate::affected::one_line;
 
 /// Folders that hold none of the repository's files, read where git cannot
 /// list them: what git and the build write.
 const SKIPPED: &[&str] = &[".git", "target", "node_modules"];
 
-/// A Markdown file: its path from the root, with `/` between folders, and
-/// its text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Markdown {
-    pub path: String,
-    pub text: String,
-}
+/// What GitHub adds to CommonMark that decides where a link or a heading
+/// starts and ends. Not its formulas, `$…$`: a link in one is checked.
+const GITHUB: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_FOOTNOTES)
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_GFM);
 
 /// Checks the links of the Markdown files under `root`, against the files
 /// of its repository, which may hold it in a folder. Returns one message
@@ -54,8 +60,8 @@ pub fn check(root: &Path) -> Vec<String> {
     let mut found = Vec::new();
     // The workspace may be in a folder of its repository, as `cargo xtask
     // affected` allows. GitHub reads a link from the repository's root, so
-    // the check names its files from there, and reads the workspace's own
-    // Markdown files.
+    // the check names its files from there, and checks the links of the
+    // workspace's own Markdown files.
     let (top, prefix) = match (
         crate::affected::git(root, &["rev-parse", "--show-cdup"]),
         crate::affected::git(root, &["rev-parse", "--show-prefix"]),
@@ -64,23 +70,14 @@ pub fn check(root: &Path) -> Vec<String> {
         _ => (root.to_path_buf(), String::new()),
     };
     let files = files(&top, &mut found);
-    let mut markdown = Vec::new();
-    for path in files
-        .iter()
-        .filter(|path| path.starts_with(&prefix) && is_markdown(path))
-    {
+    found.extend(problems(&files, &prefix, &|path| {
         let full = top.join(path);
         match fs::read_to_string(&full) {
-            Ok(text) => markdown.push(Markdown {
-                path: path.clone(),
-                text,
-            }),
             // A folder holds no links, whatever its name.
-            Err(_) if full.is_dir() => {}
-            Err(err) => found.push(could_not_read(&full, &err)),
+            Err(_) if full.is_dir() => Ok(String::new()),
+            text => text.map_err(|err| could_not_read(&full, &err)),
         }
-    }
-    found.extend(problems(&markdown, &files));
+    }));
     found
 }
 
@@ -148,15 +145,20 @@ fn walk(root: &Path, dir: &Path, files: &mut BTreeSet<String>, unreadable: &mut 
 }
 
 fn could_not_read(path: &Path, err: &std::io::Error) -> String {
-    format!(
+    one_line(&format!(
         "Could not read {}: {err}. Make it readable, or remove it.",
         path.display()
-    )
+    ))
 }
 
-/// What is wrong with the links of `markdown`, each Markdown file of a
-/// repository whose files are `files`, by their paths from the root.
-pub fn problems(markdown: &[Markdown], files: &BTreeSet<String>) -> Vec<String> {
+/// What is wrong with the links of the Markdown files under `folder`, `""`
+/// for all, of a repository whose files are `files`, by their paths from
+/// the root. `read` gives a file's text, or says why it cannot.
+fn problems(
+    files: &BTreeSet<String>,
+    folder: &str,
+    read: &dyn Fn(&str) -> Result<String, String>,
+) -> Vec<String> {
     let mut folders = BTreeSet::from([String::new()]);
     for file in files {
         let mut path = file.as_str();
@@ -168,38 +170,64 @@ pub fn problems(markdown: &[Markdown], files: &BTreeSet<String>) -> Vec<String> 
     let mut repository = Repository {
         files,
         folders,
-        texts: markdown
-            .iter()
-            .map(|file| (file.path.as_str(), file.text.as_str()))
-            .collect(),
-        anchors: HashMap::new(),
+        read,
+        pages: HashMap::new(),
+        unreadable: Vec::new(),
     };
     let mut found = Vec::new();
-    for file in markdown {
-        for link in links(&file.text) {
-            if let Some(problem) = repository.problem(&file.path, &link.target) {
-                found.push(format!("{}:{}: {problem}", file.path, link.line));
+    for file in files
+        .iter()
+        .filter(|file| file.starts_with(folder) && is_markdown(file))
+    {
+        let links = match repository.page(file) {
+            Some(page) => mem::take(&mut page.links),
+            None => continue,
+        };
+        for link in links {
+            if let Some(problem) = repository.problem(file, &link.target) {
+                found.push(one_line(&format!("{file}:{}: {problem}", link.line)));
             }
         }
     }
+    found.extend(repository.unreadable);
     found
 }
 
-/// What a link can name: the repository's files and folders, the text of
-/// its Markdown files, and the anchors of those read so far.
+/// What a link can name: the repository's files and folders, and what its
+/// Markdown files hold.
 struct Repository<'a> {
     files: &'a BTreeSet<String>,
     /// Each folder that holds a file, the root, `""`, included.
     folders: BTreeSet<String>,
-    texts: HashMap<&'a str, &'a str>,
-    anchors: HashMap<String, BTreeSet<String>>,
+    read: &'a dyn Fn(&str) -> Result<String, String>,
+    /// The Markdown files read so far, `None` for one that cannot be read.
+    pages: HashMap<String, Option<Page>>,
+    /// Why each of those cannot be read.
+    unreadable: Vec<String>,
 }
 
 impl Repository<'_> {
+    /// What the Markdown file at `path` holds. A file is read when it is
+    /// first asked for: in a repository that holds the workspace in a
+    /// folder, one outside it only once a link names one of its anchors.
+    fn page(&mut self, path: &str) -> Option<&mut Page> {
+        if !self.pages.contains_key(path) {
+            let page = match (self.read)(path) {
+                Ok(text) => Some(Page::read(&text)),
+                Err(problem) => {
+                    self.unreadable.push(problem);
+                    None
+                }
+            };
+            self.pages.insert(path.to_owned(), page);
+        }
+        self.pages.get_mut(path)?.as_mut()
+    }
+
     /// What is wrong with the link to `target` that the file at `from`
     /// holds, if anything.
     fn problem(&mut self, from: &str, target: &str) -> Option<String> {
-        if target.is_empty() || target.starts_with("//") || has_scheme(target) {
+        if target.is_empty() || is_elsewhere(target) {
             return None;
         }
         let (path, anchor) = match target.split_once('#') {
@@ -232,10 +260,16 @@ impl Repository<'_> {
             ));
         };
         if !self.files.contains(&named) && !self.folders.contains(&named) {
+            let fix = match self.line_of(&named, &path) {
+                Some(link) => format!("Name a line of a file in the anchor, as {link} does."),
+                None => format!(
+                    "Its path starts {start}: point it at the file or the folder where it is \
+                     now, or remove the link."
+                ),
+            };
             return Some(format!(
                 "`{target}` names {named}, which is not in the repository, so the link leads \
-                 nowhere. Its path starts {start}: point it at the file or the folder where it \
-                 is now, or remove the link."
+                 nowhere. {fix}"
             ));
         }
         let anchor = decoded(anchor?);
@@ -243,11 +277,7 @@ impl Repository<'_> {
             return None;
         }
         // A file that could not be read is a problem of its own.
-        let text = *self.texts.get(named.as_str())?;
-        let known = self
-            .anchors
-            .entry(named.clone())
-            .or_insert_with(|| anchors(text));
+        let known = &self.page(&named)?.anchors;
         if known.contains(&anchor) {
             return None;
         }
@@ -264,672 +294,248 @@ impl Repository<'_> {
              after a repeated heading. An `<a id>` or an `<a name>` makes one too. {fix}"
         ))
     }
+
+    /// The link to a line of a file that `path`, which names `named` from
+    /// the root, was meant to be, if it ends as an editor names a line,
+    /// `main.rs:12`: `main.rs#L12`.
+    fn line_of(&self, named: &str, path: &str) -> Option<String> {
+        let (file, line) = named.split_once(':')?;
+        let line = line.split(':').next()?;
+        let (path, _) = path.split_once(':')?;
+        let is_line = !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit());
+        // GitHub shows a Markdown file's lines only in its source.
+        let source = if is_markdown(file) { "?plain=1" } else { "" };
+        (is_line && self.files.contains(file)).then(|| format!("{path}{source}#L{line}"))
+    }
 }
 
-/// A link that a Markdown file holds: its line, from 1, and its target as
-/// written, without the angle brackets that may hold it.
+/// A link that a Markdown file holds: its line, from 1, and its target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Link {
     line: usize,
     target: String,
 }
 
-/// The links of `text`, in the order of their lines, but images and those
-/// in code or in HTML comments.
-fn links(text: &str) -> Vec<Link> {
-    let prose = without_spans(&without_comments(&without_fences(text)));
-    let bytes = prose.as_bytes();
-    let starts: Vec<usize> = std::iter::once(0)
-        .chain(prose.match_indices('\n').map(|(at, _)| at + 1))
-        .collect();
-    let line = |at: usize| starts.partition_point(|&start| start <= at);
+/// What a Markdown file holds for the check, as GitHub shows it.
+#[derive(Debug, Default)]
+struct Page {
+    /// Its links, by line, but its images.
+    links: Vec<Link>,
+    /// What a link can name in it: the anchor that GitHub makes for each
+    /// heading, and each that an `<a id>` or an `<a name>` sets.
+    anchors: BTreeSet<String>,
+}
 
-    let mut found = Vec::new();
-    // Each `[` that may open a link's text: whether it opens an image's.
-    let mut openers: Vec<bool> = Vec::new();
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        match byte {
-            // An escaped character opens and closes nothing.
-            b'\\' => at += 1,
-            b'\n' if starts_block(&prose[at + 1..]) => openers.clear(),
-            b'[' => openers.push(at > 0 && bytes[at - 1] == b'!'),
-            b']' => {
-                if let Some(image) = openers.pop()
-                    && bytes.get(at + 1) == Some(&b'(')
-                    && let Some((start, target, end)) = inline_target(&prose, at + 1)
-                {
-                    if !image {
-                        found.push(Link {
-                            line: line(start),
-                            target,
-                        });
-                        // A link holds no other: the brackets before it
-                        // open none.
-                        openers.clear();
-                    }
-                    at = end;
-                    continue;
-                }
-            }
-            _ => {}
+impl Page {
+    fn read(text: &str) -> Self {
+        let line = |at: usize| text[..at].matches('\n').count() + 1;
+        let mut reader = Reader::default();
+        let parser = Parser::new_ext(text, GITHUB);
+        for (_, definition) in parser.reference_definitions().iter() {
+            reader.link(line(definition.span.start), &definition.dest);
         }
-        at += 1;
+        let mut html = String::new();
+        for (event, at) in parser.into_offset_iter() {
+            match event {
+                // What `[text][label]` names is checked where `[label]:` is.
+                Event::Start(Tag::Link {
+                    link_type: LinkType::Inline,
+                    dest_url,
+                    ..
+                }) => reader.link(line(at.start), &dest_url),
+                Event::Start(Tag::Image { .. }) => reader.images += 1,
+                Event::End(TagEnd::Image) => reader.images -= 1,
+                Event::Start(Tag::Heading { .. }) => reader.start_heading(),
+                Event::End(TagEnd::Heading(_)) => reader.end_heading(),
+                Event::Text(text) | Event::Code(text) => reader.text(&text),
+                // A tag may start on one line and end on another.
+                Event::Html(part) => html.push_str(&part),
+                Event::End(TagEnd::HtmlBlock) => {
+                    reader.html(line(at.start), &mem::take(&mut html));
+                }
+                Event::InlineHtml(tag) => reader.html(line(at.start), &tag),
+                _ => {}
+            }
+        }
+        // One in HTML that nothing ended ends with the file.
+        reader.end_heading();
+        reader.page.links.sort_by_key(|link| link.line);
+        reader.page
     }
-    for (number, text) in prose.lines().enumerate() {
-        if let Some(target) = definition(text) {
-            found.push(Link {
-                line: number + 1,
-                target,
+}
+
+/// Reads a Markdown file, from its start to its end.
+#[derive(Debug, Default)]
+struct Reader {
+    page: Page,
+    /// The text of the heading that it is in, as far as it was read.
+    heading: Option<String>,
+    /// The anchor of each heading, and how many later ones repeat it.
+    repeats: HashMap<String, usize>,
+    /// How many images it is in. The text of one describes it: GitHub shows
+    /// no link there, and makes no anchor of it.
+    images: usize,
+}
+
+impl Reader {
+    fn link(&mut self, line: usize, target: &str) {
+        if self.images == 0 {
+            self.page.links.push(Link {
+                line,
+                target: target.to_owned(),
             });
         }
     }
-    found.sort_by_key(|link| link.line);
-    found
-}
 
-/// Whether the line that `rest` starts with ends the inline text before it:
-/// a blank line, or one that starts a heading, a quote, a table's row or a
-/// list's item.
-fn starts_block(rest: &str) -> bool {
-    let line = rest.split('\n').next().unwrap_or_default().trim_start();
-    let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    line.is_empty()
-        || line.starts_with(['#', '>', '|'])
-        || ["- ", "* ", "+ "]
-            .iter()
-            .any(|marker| line.starts_with(marker))
-        || (digits > 0 && (line[digits..].starts_with(". ") || line[digits..].starts_with(") ")))
-}
-
-/// The target of the inline link whose `(` is at `open` in `text`: where it
-/// starts, what it is, without angle brackets or the backslashes that
-/// escape, and where the link ends. `None` if no link starts there.
-fn inline_target(text: &str, open: usize) -> Option<(usize, String, usize)> {
-    let bytes = text.as_bytes();
-    let start = after_space(bytes, open + 1);
-    let (from, to, mut at) = if bytes.get(start) == Some(&b'<') {
-        let mut at = start + 1;
-        loop {
-            match *bytes.get(at)? {
-                b'>' => break,
-                b'<' | b'\n' => return None,
-                b'\\' => at += 2,
-                _ => at += 1,
-            }
+    fn text(&mut self, text: &str) {
+        if self.images == 0
+            && let Some(heading) = &mut self.heading
+        {
+            heading.push_str(text);
         }
-        (start + 1, at, at + 1)
-    } else {
-        let mut at = start;
-        let mut depth = 0_usize;
-        while let Some(&byte) = bytes.get(at) {
-            match byte {
-                b'\\' => at += 1,
-                b'(' => depth += 1,
-                b')' if depth == 0 => break,
-                b')' => depth -= 1,
-                byte if byte.is_ascii_whitespace() || byte.is_ascii_control() => break,
+    }
+
+    fn start_heading(&mut self) {
+        // One in HTML that nothing ended ends here.
+        self.end_heading();
+        self.heading = Some(String::new());
+    }
+
+    fn end_heading(&mut self) {
+        let Some(text) = self.heading.take() else {
+            return;
+        };
+        let first = slug(&text);
+        let mut anchor = first.clone();
+        while self.repeats.contains_key(&anchor) {
+            let repeat = self.repeats.entry(first.clone()).or_default();
+            *repeat += 1;
+            anchor = format!("{first}-{repeat}");
+        }
+        self.repeats.insert(anchor.clone(), 0);
+        self.page.anchors.insert(anchor);
+    }
+
+    /// Reads `html`, which starts on `line`: the link and the anchor of
+    /// each `<a>`, and the headings, `<h1>` to `<h6>`.
+    fn html(&mut self, line: usize, html: &str) {
+        let mut rest = html;
+        while let Some(at) = rest.find('<') {
+            self.text(&without_entities(&rest[..at]));
+            rest = &rest[at..];
+            if rest.starts_with("<!--") {
+                rest = rest.split_once("-->").map_or("", |(_, after)| after);
+                continue;
+            }
+            let Some((tag, after)) = tag(rest) else {
+                self.text("<");
+                rest = &rest[1..];
+                continue;
+            };
+            let line = line + html[..html.len() - rest.len()].matches('\n').count();
+            rest = after;
+            match tag.name.as_str() {
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.start_heading(),
+                "/h1" | "/h2" | "/h3" | "/h4" | "/h5" | "/h6" => self.end_heading(),
+                "a" => {
+                    for (name, value) in tag.attributes {
+                        match name.as_str() {
+                            "href" => self.link(line, value.trim()),
+                            "id" | "name" => {
+                                self.page.anchors.insert(value);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 _ => {}
             }
-            at += 1;
         }
-        let at = at.min(bytes.len());
-        (start, at, at)
-    };
-    // A title, in quotes or in parentheses, after white space.
-    let spaced = after_space(bytes, at);
-    let close = match bytes.get(spaced) {
-        Some(b'"') => Some(b'"'),
-        Some(b'\'') => Some(b'\''),
-        Some(b'(') => Some(b')'),
-        _ => None,
-    };
-    if spaced > at
-        && let Some(close) = close
-    {
-        at = spaced + 1;
-        loop {
-            match *bytes.get(at)? {
-                byte if byte == close => break,
-                b'\\' => at += 2,
-                _ => at += 1,
-            }
-        }
-        at += 1;
-    }
-    let end = after_space(bytes, at);
-    (bytes.get(end) == Some(&b')')).then(|| (from, unescaped(&text[from..to]), end + 1))
-}
-
-/// Where the white space from `at` ends: spaces and tabs, and one line break
-/// at most.
-fn after_space(bytes: &[u8], mut at: usize) -> usize {
-    let mut broken = false;
-    while let Some(&byte) = bytes.get(at) {
-        match byte {
-            b' ' | b'\t' | b'\r' => {}
-            b'\n' if !broken => broken = true,
-            _ => break,
-        }
-        at += 1;
-    }
-    at
-}
-
-/// The target of the link reference definition on `line`, `[label]:
-/// target`, if it holds one, without the angle brackets that may hold it. A
-/// footnote's, `[^label]:`, is none.
-fn definition(line: &str) -> Option<String> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    if indent > 3 {
-        return None;
-    }
-    let label = line[indent..].strip_prefix('[')?;
-    if label.starts_with('^') {
-        return None;
-    }
-    let bytes = label.as_bytes();
-    let mut at = 0;
-    loop {
-        match *bytes.get(at)? {
-            b']' => break,
-            b'[' => return None,
-            b'\\' => at += 2,
-            _ => at += 1,
-        }
-    }
-    if at == 0 {
-        return None;
-    }
-    let rest = label.get(at + 1..)?.strip_prefix(':')?.trim_start();
-    let (target, after) = match rest.strip_prefix('<') {
-        Some(inside) => inside.split_once('>')?,
-        None => match rest.find(char::is_whitespace).unwrap_or(rest.len()) {
-            0 => return None,
-            end => rest.split_at(end),
-        },
-    };
-    // A title may follow, after white space. Other text makes the line
-    // text, as a citation, `[1]: RFC 6749`, is.
-    let title = after.trim_start();
-    let titled = title.len() < after.len() && title.starts_with(['"', '\'', '(']);
-    (title.is_empty() || titled).then(|| unescaped(target))
-}
-
-/// `text` with each fenced code block, its fences included, made spaces,
-/// its line breaks kept, so that each line stays where it was.
-fn without_fences(text: &str) -> String {
-    let mut kept = String::with_capacity(text.len());
-    // The fence that opened the block that the line is in: its character,
-    // and how many of it.
-    let mut fence: Option<(char, usize)> = None;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start_matches([' ', '\t']);
-        let run = |marker: char| trimmed.len() - trimmed.trim_start_matches(marker).len();
-        let code = match fence {
-            Some((marker, length)) => {
-                let closing = run(marker);
-                if closing >= length && trimmed[closing..].trim().is_empty() {
-                    fence = None;
-                }
-                true
-            }
-            None => {
-                // A backtick fence's info string holds no backtick.
-                fence = ['`', '~']
-                    .into_iter()
-                    .map(|marker| (marker, run(marker)))
-                    .find(|&(marker, length)| {
-                        length >= 3 && (marker == '~' || !trimmed[length..].contains('`'))
-                    });
-                fence.is_some()
-            }
-        };
-        if code {
-            kept.extend(line.chars().map(|c| if c == '\n' { c } else { ' ' }));
-        } else {
-            kept.push_str(line);
-        }
-    }
-    kept
-}
-
-/// `text` with each code span made spaces, its line breaks kept, as
-/// [`without_fences`] does with blocks.
-fn without_spans(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut kept = chars.clone();
-    let mut at = 0;
-    while let Some(&c) = chars.get(at) {
-        match c {
-            '\\' => at += 2,
-            '`' => {
-                let run = ticks(&chars, at);
-                match closing(&chars, at + run, run) {
-                    Some(close) => {
-                        for c in &mut kept[at..close + run] {
-                            if *c != '\n' {
-                                *c = ' ';
-                            }
-                        }
-                        at = close + run;
-                    }
-                    None => at += run,
-                }
-            }
-            _ => at += 1,
-        }
-    }
-    kept.into_iter().collect()
-}
-
-/// `text` with each HTML comment, `<!-- … -->`, made spaces, its line
-/// breaks kept, as [`without_fences`] does with blocks. One in a code span
-/// is code, and one that is not closed is text.
-fn without_comments(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut kept = chars.clone();
-    let mut at = 0;
-    while let Some(&c) = chars.get(at) {
-        match c {
-            '\\' => at += 2,
-            '`' => {
-                let run = ticks(&chars, at);
-                at = closing(&chars, at + run, run).map_or(at + run, |close| close + run);
-            }
-            '<' if chars[at..].starts_with(&['<', '!', '-', '-']) => {
-                let end =
-                    (at + 2..chars.len()).find(|&end| chars[end..].starts_with(&['-', '-', '>']));
-                match end {
-                    Some(end) => {
-                        for c in &mut kept[at..end + 3] {
-                            if *c != '\n' {
-                                *c = ' ';
-                            }
-                        }
-                        at = end + 3;
-                    }
-                    None => at += 1,
-                }
-            }
-            _ => at += 1,
-        }
-    }
-    kept.into_iter().collect()
-}
-
-/// How many backticks start at `at`.
-fn ticks(chars: &[char], at: usize) -> usize {
-    chars
-        .get(at..)
-        .unwrap_or_default()
-        .iter()
-        .take_while(|&&c| c == '`')
-        .count()
-}
-
-/// Where the run of `run` backticks that closes a code span starts, from
-/// `from`, before its paragraph ends.
-fn closing(chars: &[char], mut from: usize, run: usize) -> Option<usize> {
-    while let Some(&c) = chars.get(from) {
-        match c {
-            '`' => {
-                let length = ticks(chars, from);
-                if length == run {
-                    return Some(from);
-                }
-                from += length;
-            }
-            '\n' => {
-                let next = chars.get(from + 1..).unwrap_or_default();
-                let line = next.split(|&c| c == '\n').next().unwrap_or_default();
-                if line.iter().all(|c| c.is_whitespace()) {
-                    return None;
-                }
-                from += 1;
-            }
-            _ => from += 1,
-        }
-    }
-    None
-}
-
-/// The anchors of the Markdown file whose text is `text`: GitHub's, for
-/// each of its headings, and each that an `<a id>` or an `<a name>` sets.
-fn anchors(text: &str) -> BTreeSet<String> {
-    let shown = without_comments(&without_fences(text));
-    let lines: Vec<&str> = shown.lines().collect();
-    let mut anchors = BTreeSet::new();
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    let headings =
-        (0..lines.len()).filter_map(|at| heading(lines[at]).or_else(|| setext(&lines, at)));
-    for content in headings {
-        let anchor = slug(&plain(content));
-        let repeats = seen.entry(anchor.clone()).or_default();
-        anchors.insert(match *repeats {
-            0 => anchor,
-            repeat => format!("{anchor}-{repeat}"),
-        });
-        *repeats += 1;
-    }
-    anchors.extend(named(&without_spans(&shown)));
-    anchors
-}
-
-/// The content of the setext heading whose text is the line at `at` of
-/// `lines`, `Title` over a line of `=` or `-`, if it is one. One of more
-/// than one line makes none, rather than a guess.
-fn setext<'a>(lines: &[&'a str], at: usize) -> Option<&'a str> {
-    let underline = lines.get(at + 1)?;
-    let marks = underline.trim();
-    let indent = underline.len() - underline.trim_start_matches(' ').len();
-    let underlined = indent <= 3
-        && !marks.is_empty()
-        && (marks.chars().all(|c| c == '=') || marks.chars().all(|c| c == '-'));
-    let first = at
-        .checked_sub(1)
-        .is_none_or(|before| !paragraph(lines[before]));
-    (underlined && first && paragraph(lines[at])).then(|| lines[at].trim())
-}
-
-/// Whether `line` can be a line of a paragraph: text that starts no other
-/// block, such as a heading, a quote, a list's item, a table's row, HTML or
-/// a rule.
-fn paragraph(line: &str) -> bool {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    let text = line.trim();
-    let marks: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
-    let rule = marks.len() >= 3
-        && ['-', '*', '_']
-            .iter()
-            .any(|&mark| marks.iter().all(|&c| c == mark));
-    indent <= 3 && !starts_block(text) && !text.starts_with('<') && !rule
-}
-
-/// The content of the heading on `line`, `## Heading`, without the `#`s
-/// around it, if `line` is one.
-fn heading(line: &str) -> Option<&str> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    if indent > 3 {
-        return None;
-    }
-    let marked = &line[indent..];
-    let level = marked.len() - marked.trim_start_matches('#').len();
-    if !(1..=6).contains(&level) {
-        return None;
-    }
-    let rest = &marked[level..];
-    if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
-        return None;
-    }
-    let content = rest.trim_matches([' ', '\t', '\r']);
-    // A closing run of `#`s, after a space, or alone.
-    let open = content.trim_end_matches('#');
-    Some(if open.is_empty() || open.ends_with([' ', '\t']) {
-        open.trim_end_matches([' ', '\t'])
-    } else {
-        content
-    })
-}
-
-/// The text of a heading, as GitHub shows it: what its code spans hold and
-/// its links' text, and none of its images, HTML tags, the backslashes that
-/// escape, or the underscores of emphasis.
-fn plain(content: &str) -> String {
-    let chars: Vec<char> = content.chars().collect();
-    let mut text = String::new();
-    let mut at = 0;
-    while let Some(&c) = chars.get(at) {
-        match c {
-            '\\' if chars.get(at + 1).is_some_and(char::is_ascii_punctuation) => {
-                text.push(chars[at + 1]);
-                at += 2;
-            }
-            '`' => {
-                let run = ticks(&chars, at);
-                match closing(&chars, at + run, run) {
-                    Some(close) => {
-                        let code: String = chars[at + run..close].iter().collect();
-                        let padded = code.len() > 2
-                            && code.starts_with(' ')
-                            && code.ends_with(' ')
-                            && !code.trim().is_empty();
-                        text.push_str(if padded {
-                            &code[1..code.len() - 1]
-                        } else {
-                            &code
-                        });
-                        at = close + run;
-                    }
-                    None => {
-                        text.extend(&chars[at..at + run]);
-                        at += run;
-                    }
-                }
-            }
-            '!' if chars.get(at + 1) == Some(&'[') => match link_end(&chars, at + 1) {
-                Some((_, end)) => at = end,
-                None => {
-                    text.push(c);
-                    at += 1;
-                }
-            },
-            '[' => match link_end(&chars, at) {
-                Some((close, end)) => {
-                    text.push_str(&plain(&chars[at + 1..close].iter().collect::<String>()));
-                    at = end;
-                }
-                None => {
-                    text.push(c);
-                    at += 1;
-                }
-            },
-            '<' => {
-                let length = chars[at..].iter().position(|&c| c == '>');
-                let inside: String = length.map_or_else(String::new, |length| {
-                    chars[at + 1..at + length].iter().collect()
-                });
-                let spaced = inside.contains(char::is_whitespace);
-                match length {
-                    // An autolink shows its address.
-                    Some(length) if !spaced && (has_scheme(&inside) || inside.contains('@')) => {
-                        text.push_str(&inside);
-                        at += length + 1;
-                    }
-                    Some(length)
-                        if inside.starts_with(|c: char| {
-                            c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?')
-                        }) =>
-                    {
-                        at += length + 1;
-                    }
-                    _ => {
-                        text.push(c);
-                        at += 1;
-                    }
-                }
-            }
-            '&' => match entity(&chars[at..]) {
-                Some((decoded, length)) => {
-                    text.push(decoded);
-                    at += length;
-                }
-                None => {
-                    text.push(c);
-                    at += 1;
-                }
-            },
-            '_' => {
-                let run = chars[at..].iter().take_while(|&&c| c == '_').count();
-                let before = at.checked_sub(1).and_then(|before| chars.get(before));
-                let after = chars.get(at + run);
-                if before.is_some_and(|c| c.is_alphanumeric())
-                    && after.is_some_and(|c| c.is_alphanumeric())
-                {
-                    text.extend(std::iter::repeat_n('_', run));
-                }
-                at += run;
-            }
-            _ => {
-                text.push(c);
-                at += 1;
-            }
-        }
-    }
-    text
-}
-
-/// The character that the HTML entity at the start of `chars` stands for,
-/// and the entity's length: one by number, `&#35;` or `&#x23;`, or one of
-/// the names that text needs most, `&amp;`, `&lt;`, `&gt;`, `&quot;`,
-/// `&apos;` and `&nbsp;`. `None` for any other, which stays as it is.
-fn entity(chars: &[char]) -> Option<(char, usize)> {
-    let end = chars.iter().take(12).position(|&c| c == ';')?;
-    let name: String = chars.get(1..end)?.iter().collect();
-    let decoded = match name.as_str() {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => '\u{a0}',
-        _ => {
-            let number = name.strip_prefix('#')?;
-            let value = match number.strip_prefix(['x', 'X']) {
-                Some(hex)
-                    if (1..=6).contains(&hex.len())
-                        && hex.chars().all(|c| c.is_ascii_hexdigit()) =>
-                {
-                    u32::from_str_radix(hex, 16).ok()?
-                }
-                None if (1..=7).contains(&number.len())
-                    && number.chars().all(|c| c.is_ascii_digit()) =>
-                {
-                    number.parse().ok()?
-                }
-                _ => return None,
-            };
-            char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER)
-        }
-    };
-    Some((decoded, end + 1))
-}
-
-/// Where the text of the link or image whose `[` is at `open` ends, at its
-/// `]`, and where the link ends, after its `)`. `None` if no inline link
-/// starts there.
-fn link_end(chars: &[char], open: usize) -> Option<(usize, usize)> {
-    let mut depth = 0_usize;
-    let mut at = open;
-    let close = loop {
-        match *chars.get(at)? {
-            '\\' => at += 1,
-            '[' => depth += 1,
-            ']' => {
-                depth -= 1;
-                if depth == 0 {
-                    break at;
-                }
-            }
-            _ => {}
-        }
-        at += 1;
-    };
-    if chars.get(close + 1) != Some(&'(') {
-        return None;
-    }
-    let mut depth = 0_usize;
-    let mut at = close + 1;
-    loop {
-        match *chars.get(at)? {
-            '\\' => at += 1,
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((close, at + 1));
-                }
-            }
-            _ => {}
-        }
-        at += 1;
+        self.text(&without_entities(rest));
     }
 }
 
 /// The anchor that GitHub makes of a heading's text, before a repeated
-/// heading's number.
+/// heading's number: it keeps `-` and what Ruby's `\p{Word}` matches, such
+/// as letters, digits and `_`.
 fn slug(text: &str) -> String {
-    text.to_lowercase()
-        .chars()
-        .filter_map(|c| match c {
-            ' ' => Some('-'),
-            '-' | '_' => Some(c),
-            c if c.is_alphanumeric() => Some(c),
-            _ => None,
-        })
-        .collect()
+    let kept = |c: char| {
+        c == '-'
+            || c.is_alphabetic()
+            || matches!(
+                c.general_category(),
+                GeneralCategory::NonspacingMark
+                    | GeneralCategory::SpacingMark
+                    | GeneralCategory::EnclosingMark
+                    | GeneralCategory::DecimalNumber
+                    | GeneralCategory::ConnectorPunctuation
+            )
+    };
+    let mut anchor = text.to_lowercase().replace(' ', "-");
+    anchor.retain(kept);
+    anchor
 }
 
-/// The anchors that the `<a>` tags of `text` set, with `id` or `name`.
-fn named(text: &str) -> Vec<String> {
-    // The same length as `text`, so that a place in one is the same in the
-    // other.
-    let lower = text.to_ascii_lowercase();
-    let mut found = Vec::new();
-    let mut from = 0;
-    while let Some(at) = lower[from..].find("<a") {
-        let start = from + at + 2;
-        from = start;
-        if !lower[start..].starts_with(|c: char| c.is_ascii_whitespace()) {
-            continue;
-        }
-        let Some(length) = lower[start..].find('>') else {
-            break;
-        };
-        found.extend(
-            attributes(&text[start..start + length])
-                .into_iter()
-                .filter(|(name, _)| {
-                    name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")
-                })
-                .map(|(_, value)| value.to_owned()),
-        );
-        from = start + length;
+/// An HTML tag.
+struct HtmlTag {
+    /// Its name, in lower case, after a `/` when it ends an element.
+    name: String,
+    /// Its attributes: each one's name, in lower case, and its value, `""`
+    /// when it has none.
+    attributes: Vec<(String, String)>,
+}
+
+/// The tag that `html` starts with, if it starts with one, and what follows
+/// it.
+fn tag(html: &str) -> Option<(HtmlTag, &str)> {
+    let html = html.strip_prefix('<')?;
+    let slash = usize::from(html.starts_with('/'));
+    if !html[slash..].starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
     }
-    found
-}
-
-/// The attributes of an HTML tag, from after its name: each one's name, and
-/// its value, `""` when it has none.
-fn attributes(tag: &str) -> Vec<(&str, &str)> {
-    let mut found = Vec::new();
-    let mut rest = tag;
+    let ends = |c: char| c.is_whitespace() || matches!(c, '/' | '>');
+    let (name, mut rest) = html.split_at(slash + html[slash..].find(ends)?);
+    let mut attributes = Vec::new();
     loop {
         rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
-        let length = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '=' | '/'))
-            .unwrap_or(rest.len());
-        if length == 0 {
-            return found;
+        if let Some(after) = rest.strip_prefix('>') {
+            let name = name.to_ascii_lowercase();
+            return Some((HtmlTag { name, attributes }, after));
         }
-        let (name, after) = rest.split_at(length);
-        let after = after.trim_start();
-        let Some(value) = after.strip_prefix('=') else {
-            found.push((name, ""));
-            rest = after;
-            continue;
-        };
-        let value = value.trim_start();
-        let (value, left) = match value.chars().next() {
-            Some(quote @ ('"' | '\'')) => {
-                let inside = &value[1..];
-                inside.split_once(quote).unwrap_or((inside, ""))
-            }
-            _ => value.split_at(value.find(char::is_whitespace).unwrap_or(value.len())),
-        };
-        found.push((name, value));
-        rest = left;
+        let (name, after) = rest.split_at(rest.find(|c| ends(c) || c == '=')?);
+        rest = after.trim_start();
+        let mut value = "";
+        if let Some(after) = rest.strip_prefix('=') {
+            let after = after.trim_start();
+            (value, rest) = match after.chars().next()? {
+                quote @ ('"' | '\'') => after[1..].split_once(quote)?,
+                _ => after.split_at(after.find(|c: char| c.is_whitespace() || c == '>')?),
+            };
+        }
+        attributes.push((name.to_ascii_lowercase(), without_entities(value)));
     }
+}
+
+/// `html` with each entity, such as `&amp;`, made the character that it
+/// stands for.
+fn without_entities(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let name = |c: char| c.is_ascii_alphanumeric() || c == '#';
+        let end = 1 + rest[1..].find(|c| !name(c)).unwrap_or(rest.len() - 1);
+        let end = end + usize::from(rest[end..].starts_with(';'));
+        // Markdown has HTML's entities, so its reader knows them all.
+        for event in Parser::new(&rest[..end]) {
+            if let Event::Text(text) = event {
+                out.push_str(&text);
+            }
+        }
+        rest = &rest[end..];
+    }
+    out + rest
 }
 
 /// The anchor of `anchors` nearest to `wanted`: the one with the fewest
@@ -960,15 +566,20 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// Whether `target` starts with a scheme, as `https:` and `mailto:` do.
-fn has_scheme(target: &str) -> bool {
-    target.split_once(':').is_some_and(|(scheme, _)| {
-        scheme.len() > 1
-            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+/// Whether `target` names a page elsewhere, by its scheme, as `https://…` and
+/// `mailto:…` do, or by its host, `//…`. A path such as `README.md:12` does
+/// neither.
+fn is_elsewhere(target: &str) -> bool {
+    let is_scheme = |scheme: &str| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
             && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-    })
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
+    };
+    target.starts_with("//")
+        || target.split_once(':').is_some_and(|(scheme, rest)| {
+            scheme.eq_ignore_ascii_case("mailto") || rest.starts_with("//") && is_scheme(scheme)
+        })
 }
 
 /// `text` with each `%` and two hexadecimal digits made the byte they
@@ -994,19 +605,6 @@ fn decoded(text: &str) -> String {
         }
     }
     String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
-}
-
-/// `text` without the backslashes that escape punctuation.
-fn unescaped(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match chars.peek() {
-            Some(next) if c == '\\' && next.is_ascii_punctuation() => {}
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 /// The path that `path` names from `folder`, both from the root, or from
@@ -1059,19 +657,27 @@ mod tests {
     /// The problems of a repository that holds the Markdown files
     /// `markdown`, by path and text, and the other files `others`.
     fn checked(markdown: &[(&str, &str)], others: &[&str]) -> Vec<String> {
-        let markdown: Vec<Markdown> = markdown
-            .iter()
-            .map(|(path, text)| Markdown {
-                path: (*path).to_owned(),
-                text: (*text).to_owned(),
-            })
-            .collect();
         let files = markdown
             .iter()
-            .map(|file| file.path.clone())
-            .chain(others.iter().map(|path| (*path).to_owned()))
+            .map(|(path, _)| *path)
+            .chain(others.iter().copied())
+            .map(str::to_owned)
             .collect();
-        problems(&markdown, &files)
+        problems(&files, "", &|path| {
+            let file = markdown.iter().find(|(known, _)| *known == path);
+            Ok(file.map_or("", |(_, text)| text).to_owned())
+        })
+    }
+
+    /// The links of a file with the text `text`: each one's line and
+    /// target.
+    fn links(text: &str) -> Vec<(usize, String)> {
+        let links = Page::read(text).links;
+        links.into_iter().map(|l| (l.line, l.target)).collect()
+    }
+
+    fn anchors(text: &str) -> BTreeSet<String> {
+        Page::read(text).anchors
     }
 
     fn one(problems: Vec<String>) -> String {
@@ -1272,6 +878,36 @@ Inline `[x](gone.md)`, and ``[x](gone.md) with a ` in it``.
     }
 
     #[test]
+    fn a_link_is_read_as_github_reads_it() {
+        for (text, expected) in [
+            // A backtick that nothing closes in its item, its cell or its
+            // paragraph hides none of the next one's links.
+            ("- The ` key\n- [x](a.md) `", &[(2, "a.md")][..]),
+            ("| a | b |\n|---|---|\n| ` | [x](a.md) ` |", &[(3, "a.md")]),
+            ("The ` key\n\n[x](a.md) `", &[(3, "a.md")]),
+            // A line of a paragraph that looks like another block.
+            ("See [the check of\n#269](a.md)", &[(1, "a.md")]),
+            ("See [the port\n5432. It](a.md)", &[(1, "a.md")]),
+            // An escaped `!` makes no image.
+            ("\\![x](a.md) ![y](b.png)", &[(1, "a.md")]),
+            // The text of an image shows no link.
+            ("![An [x](a.md) image](b.png)", &[]),
+            // A fence ends with the item that holds it.
+            ("- ```\n  [x](a.md)\n\n[y](b.md)", &[(4, "b.md")]),
+            // Code by its indentation, and HTML, whose text is not Markdown.
+            ("Text\n\n    [x](a.md)", &[]),
+            ("<div>\n[x](a.md)\n</div>", &[]),
+            ("<div>\n\n[x](a.md)\n\n</div>", &[(3, "a.md")]),
+        ] {
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|(line, to)| (*line, (*to).to_owned()))
+                .collect();
+            assert_eq!(links(text), expected, "{text}");
+        }
+    }
+
+    #[test]
     fn an_external_link_is_not_checked() {
         let external = "\
 [a](https://example.com/gone.md#nowhere), [b](http://example.com), [c](mailto:someone@example.com),
@@ -1309,6 +945,35 @@ Inline `[x](gone.md)`, and ``[x](gone.md) with a ` in it``.
     }
 
     #[test]
+    fn a_link_that_names_a_line_as_an_editor_does_fails_and_says_how() {
+        let lines = "[a](README.md:3), [b](Makefile:12:5) and [c](Makefile:all)\n";
+        let found = checked(&[("docs/README.md", lines)], &["docs/Makefile"]);
+        assert_eq!(found.len(), 3, "{found:#?}");
+        assert!(
+            found[0].starts_with(
+                "docs/README.md:1: `README.md:3` names docs/README.md:3, which is not in the \
+                 repository"
+            ) && found[0].ends_with("in the anchor, as README.md?plain=1#L3 does."),
+            "{found:#?}"
+        );
+        assert!(found[1].ends_with("as Makefile#L12 does."), "{found:#?}");
+        assert!(found[2].ends_with("or remove the link."), "{found:#?}");
+    }
+
+    #[test]
+    fn a_problem_takes_one_line_of_the_log() {
+        // CI's log reads a command, `::error::`, from the start of a line.
+        let found = one(checked(
+            &[("README.md", "[x](a%0A::error::b.md%1B[0m)\n")],
+            &[],
+        ));
+        assert!(
+            found.contains("names a\\n::error::b.md\\u{1b}[0m, which is not"),
+            "{found}"
+        );
+    }
+
+    #[test]
     fn an_image_is_not_checked_but_a_link_around_it_is() {
         let images = "![A diagram](gone.png)\n\n[![A badge](gone.svg)](docs/gone.md)\n";
         let found = one(checked(&[("README.md", images)], &[]));
@@ -1319,9 +984,9 @@ Inline `[x](gone.md)`, and ``[x](gone.md) with a ` in it``.
     }
 
     #[test]
-    fn a_link_reference_definition_is_checked() {
+    fn a_link_reference_definition_is_checked_where_it_is() {
         let definitions = "\
-See [the guide][guide] and the note.[^1]
+See [the guide][guide], [guide] and the note.[^1]
 
 [guide]: <docs/gone.md> \"The guide\"
 [^1]: A footnote, which is no link.
@@ -1332,19 +997,23 @@ See [the guide][guide] and the note.[^1]
             "{found}"
         );
 
-        // Text after the target that is no title makes the line text, as
-        // a citation is: GitHub shows it as it is, and links nothing.
+        // In a quote or a list, over two lines, and one that nothing uses.
+        let places = "> [a]: a.md\n\n- [b]: b.md\n\n[c]:\n  c.md\n";
+        assert_eq!(
+            links(places),
+            [(1, "a.md"), (3, "b.md"), (5, "c.md")].map(|(line, to)| (line, to.to_owned()))
+        );
+
+        // GitHub shows these lines as they are, and links nothing: text
+        // after the target that is no title, as in a citation, or a line
+        // that continues a paragraph.
         let citations = "\
 See the grant [1] and the guide [2].
 
 [1]: RFC 6749, section 4.4
 [2]: docs/gone.md 'The guide'
 ";
-        let found = one(checked(&[("README.md", citations)], &[]));
-        assert!(
-            found.starts_with("README.md:4: `docs/gone.md` names docs/gone.md"),
-            "{found}"
-        );
+        assert_eq!(links(citations), []);
     }
 
     #[test]
@@ -1397,9 +1066,13 @@ See the grant [1] and the guide [2].
             ("Q&amp;A on `Vec&lt;T&gt;`", "qa-on-veclttgt"),
             ("Vec&lt;T&gt; and Step&nbsp;1", "vect-and-step1"),
             ("&#35;1 &#x41;&#X42; &unknown;", "1-ab-unknown"),
+            ("_sqlx_migrations and *", "_sqlx_migrations-and-"),
+            ("[Verus][proofs] proofs", "verus-proofs"),
+            ("10 m² in ~~one~~ step", "10-m-in-one-step"),
+            ("⚠️ Cafe\u{301} №1", "\u{fe0f}-cafe\u{301}-1"),
         ] {
             assert_eq!(
-                anchors(&format!("## {heading}\n")),
+                anchors(&format!("## {heading}\n\n[proofs]: proofs.md\n")),
                 BTreeSet::from([anchor.to_owned()]),
                 "{heading}"
             );
@@ -1420,7 +1093,7 @@ Setup
 -----
 
 A heading of
-two lines, which makes none
+two lines
 ---------
 
 - A list item, then a rule
@@ -1433,11 +1106,37 @@ After a rule
 ";
         assert_eq!(
             anchors(guide),
-            BTreeSet::from([
-                "setup".to_owned(),
-                "setup-1".to_owned(),
-                "setup-2".to_owned(),
-            ])
+            // GitHub drops a line's end, as it does punctuation.
+            BTreeSet::from(
+                ["a-heading-oftwo-lines", "setup", "setup-1", "setup-2"].map(str::to_owned)
+            )
+        );
+    }
+
+    #[test]
+    fn a_heading_in_html_makes_its_anchor() {
+        let readme = "\
+<h1 align=\"center\">Q&amp;A <img alt=\"logo\" src=\"logo.png\"></h1>
+
+## Q&A
+
+<h2>
+
+**Bold** and [linked](docs/)
+
+</h2>
+
+<!-- <h2>Hidden</h2> -->
+Text.
+";
+        assert_eq!(
+            anchors(readme),
+            BTreeSet::from(["bold-and-linked", "qa", "qa-"].map(str::to_owned))
+        );
+        // One that nothing ends, ends with the next one or with the file.
+        assert_eq!(
+            anchors("<h2>One\n<h3>Two\n"),
+            BTreeSet::from(["one", "two"].map(str::to_owned))
         );
     }
 
@@ -1458,12 +1157,31 @@ Text <!-- [y](gone.md) --> and `<!--` [z](#hidden), [w](#hidden-too).
     }
 
     #[test]
-    fn an_a_tag_makes_an_anchor() {
-        let tags =
-            "<a id=\"custom\"></a>\n\nText <A NAME='old-name'>here</A>.\n\n`<a id=\"in-code\">`\n";
+    fn an_a_tag_makes_an_anchor_and_a_link() {
+        let tags = "\
+<a id=\"custom\"></a>
+
+Text <A NAME='old-name' title=\"a > b\">here</A>, <a id=bare>there</a>.
+
+`<a id=\"in-code\">`, <abbr id=\"abbr\"> and <b id=\"b\">.
+";
         assert_eq!(
             anchors(tags),
-            BTreeSet::from(["custom".to_owned(), "old-name".to_owned()])
+            BTreeSet::from(["bare", "custom", "old-name"].map(str::to_owned))
+        );
+
+        let html = "\
+<p>
+  <!-- <a href=\"hidden.md\"> -->
+  <a class=\"button\"
+     href=\"a.md?x=1&amp;y=2\">A</a>
+</p>
+
+See <a href=b.md>B</a> and `<a href=\"in-code.md\">`.
+";
+        assert_eq!(
+            links(html),
+            [(3, "a.md?x=1&y=2"), (7, "b.md")].map(|(line, to)| (line, to.to_owned()))
         );
     }
 
@@ -1526,8 +1244,11 @@ Text <!-- [y](gone.md) --> and `<!--` [z](#hidden), [w](#hidden-too).
         fixture.write(
             "api/README.md",
             "# API\n\n[The web](../web/README.md#web), [from the top](/web/README.md) and \
-             [gone](../gone.md)\n",
+             [gone](../gone.md)\n\n[No heading of it](../web/README.md#wbe)\n",
         );
+        // Not the workspace's to fix, nor read, since no link names it.
+        fixture.write("web/notes.md", "[Gone](gone.md)\n");
+        fs::write(fixture.0.join("web/latin-1.md"), b"caf\xe9").expect("write a file");
         let output = std::process::Command::new("git")
             .args(["init", "-q"])
             .current_dir(&fixture.0)
@@ -1538,11 +1259,16 @@ Text <!-- [y](gone.md) --> and `<!--` [z](#hidden), [w](#hidden-too).
         // As GitHub reads them: from the repository's root, and only the
         // workspace's own files.
         let found = check(&fixture.0.join("api"));
-        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found.len(), 2, "{found:#?}");
         assert!(
             found[0].starts_with(
                 "api/README.md:3: `../gone.md` names gone.md, which is not in the repository"
             ),
+            "{found:#?}"
+        );
+        assert!(
+            found[1].starts_with("api/README.md:5: `../web/README.md#wbe` names the anchor #wbe")
+                && found[1].contains("such as #web,"),
             "{found:#?}"
         );
     }
