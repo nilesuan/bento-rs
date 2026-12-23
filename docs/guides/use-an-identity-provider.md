@@ -188,7 +188,7 @@ The API does not hear of it. To shut them out:
 
    - Give it each of their subjects that you know of. A subject is their ID at the provider, as the claim that `AUTH_OIDC_SUBJECT_CLAIM` names gives it: with the settings above, `oid` for Entra ID, `uid` for Okta, and `sub` for the others. With any other ID of theirs, the query finds nobody, though they have a user here.
    - It lists every identity that leads to those users, so perhaps one that you did not know of: block that one too, in step 2. One of another issuer, such as a former provider's, lets nobody in any more.
-   - Where people may also come as themselves, not for their company, leave out an account that is theirs to keep: these steps end it, and what it owns with it. If the identity that comes through their company leads to that account too, block or unlink that identity alone, and take away the roles, groups and policies that the account has for the company.
+   - Where people may also come as themselves, not for their company, leave out an account that is theirs to keep: these steps end it, and what it owns with it. Take away the roles, groups and policies that it has for the company. If the identity that comes through their company leads to it too, block that identity alone, at the provider; where it shares a user there with one of theirs, unlink it there first. Deleting its row here is not enough: its next call can link it again.
 
    ```sh
    # Once, with an admin's token: the policy.
@@ -204,7 +204,7 @@ The API does not hear of it. To shut them out:
 
    An identity that the query does not find has no user here yet, but a token it already has can still make one, which may do what every signed-in user may. So run the query again as soon as step 2 is done, and again until that token has expired, which takes as long as your provider lets a token live, a day by default at Auth0, and give each user it finds the policy.
 
-   If they could change who may do what here, as an admin can, read what they changed too: `GET /api/v1/audit/changes?actor=<user_id>&limit=100`, then each next page with `&after=<nextCursor>`. A role, a group or a policy that they gave another account stays with it until you take it away.
+   If they could change who may do what here, as an admin can, read what they changed too: `GET /api/v1/audit/changes?actor=<user_id>&limit=100`, then each next page with `&after=<nextCursor>`. A role, a group or a policy that they gave another account stays with it until you take it away. Read what each account that they gave such access to changed, the same way.
 
 2. **Block each of their identities at the provider in `AUTH_OIDC_ISSUER`**: the one that comes through their company, and any other, such as one with Google, or one that the query listed. Where blocking does not end its sessions and refresh tokens there, end those too. Where that provider is not the company's own, do so even if the company has removed them: the company's provider no longer signs them in, but yours may go on renewing the tokens of a sign-in it already has. While the company's provider would still sign them in, block them rather than delete them, or yours lets them in again.
 
