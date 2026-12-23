@@ -1418,8 +1418,9 @@ pub struct Declarations {
     pub modules: BTreeMap<PathBuf, Vec<Vec<String>>>,
     /// The modules that the build compiles, where rustc reads them from a
     /// file that is not there, or from one that the walk cannot name, or
-    /// does not try ([`Missing::many`]). In any build, only the last: each
-    /// place it looks in is one that a build may give.
+    /// does not try ([`Missing::many`]). In any build, only the last, and
+    /// those whose path goes up out of a symbolic link ([`Missing::linked`]):
+    /// each other place it looks in is one that a build may give.
     pub missing: BTreeSet<Missing>,
 }
 
@@ -1436,7 +1437,8 @@ pub struct Missing {
     /// `inline::missing`.
     pub module: String,
     /// Where rustc reads it from, as `queue.rs` or `queue/mod.rs`, in a
-    /// build that compiles it. Empty where its name, or that of an inline
+    /// build that compiles it, as rustc joins the path, `..` and all, where
+    /// it is [`Self::linked`]. Empty where its name, or that of an inline
     /// module around it that names the directory it is in, is not all
     /// ASCII: rustc names the file after the name's normalization, NFC,
     /// which the walk does not do, so it cannot tell which file that is;
@@ -1447,6 +1449,49 @@ pub struct Missing {
     /// it does not read the module, in any build, nor tell which file a
     /// build reads it from.
     pub many: bool,
+    /// Whether a `..` of the path that rustc reads it from goes up out of a
+    /// directory that is a symbolic link: the OS, and so rustc, goes up from
+    /// where the link leads, which the walk does not follow, so it does not
+    /// read the module, nor tell which file that is ([`Files::link`]).
+    pub linked: bool,
+}
+
+/// The files that [`declared`] reads, by their paths from the workspace's
+/// root. The checks read them from the disk, through [`Disk`]; in tests, a
+/// closure that gives a file's contents is one too, with no symbolic link.
+pub trait Files {
+    /// A file's contents: `None` when there is no such file.
+    fn read(&self, path: &Path) -> Option<String>;
+
+    /// Whether `path` is a symbolic link, out of which a `..` goes up from
+    /// where the link leads, as the OS reads it, not from the directory that
+    /// holds the link.
+    fn link(&self, path: &Path) -> bool;
+}
+
+/// The files under a directory, the workspace's root, as the OS opens them.
+#[derive(Debug, Clone, Copy)]
+pub struct Disk<'a>(pub &'a Path);
+
+impl Files for Disk<'_> {
+    fn read(&self, path: &Path) -> Option<String> {
+        fs::read_to_string(self.0.join(path)).ok()
+    }
+
+    fn link(&self, path: &Path) -> bool {
+        self.0.join(path).is_symlink()
+    }
+}
+
+#[cfg(test)]
+impl<F: Fn(&Path) -> Option<String>> Files for F {
+    fn read(&self, path: &Path) -> Option<String> {
+        self(path)
+    }
+
+    fn link(&self, _: &Path) -> bool {
+        false
+    }
 }
 
 /// The ignored tests of one test binary in `build`, as its files declare
@@ -1456,15 +1501,11 @@ pub struct Missing {
 /// reads it from, the one its `#[path]` names included, and so on down, so
 /// each test has the path that its module's declaration gives it, wherever
 /// its file is. In a build, what a `cfg` leaves out is not read, and a
-/// `cfg_attr` gives what it gives there. `read` gives a file's contents:
-/// `None` when there is no such file.
-pub fn declared(
-    root: &Path,
-    build: Build<'_>,
-    read: impl Fn(&Path) -> Option<String>,
-) -> Declarations {
+/// `cfg_attr` gives what it gives there. `files` gives each file's contents,
+/// and tells which of the directories on their way are symbolic links.
+pub fn declared(root: &Path, build: Build<'_>, files: impl Files) -> Declarations {
     let mut walk = Walk {
-        read: &read,
+        files: &files,
         build,
         found: Declarations::default(),
         open: Vec::new(),
@@ -1483,7 +1524,7 @@ pub fn declared(
 
 /// A test binary's modules, as [`declared`] reads them.
 struct Walk<'a> {
-    read: &'a dyn Fn(&Path) -> Option<String>,
+    files: &'a dyn Files,
     build: Build<'a>,
     found: Declarations,
     /// The files being read, outermost first. One that a `#[path]` makes a
@@ -1515,7 +1556,7 @@ impl Walk<'_> {
         if self.open.iter().any(|open| open == file) {
             return true;
         }
-        let Some(contents) = (self.read)(file) else {
+        let Some(contents) = self.files.read(file) else {
             return false;
         };
         if !self.found.files.iter().any(|found| found == file) {
@@ -1570,6 +1611,7 @@ impl Walk<'_> {
                         module: name,
                         looked: Vec::new(),
                         many: true,
+                        linked: false,
                     });
                 }
                 continue;
@@ -1578,7 +1620,7 @@ impl Walk<'_> {
             // it there, in the order the walk first finds it.
             let mut reads: Vec<(Source, Vec<Condition>)> = Vec::new();
             let mut index: BTreeMap<Source, usize> = BTreeMap::new();
-            for place in &each {
+            for place in each.iter().filter(|place| !place.linked) {
                 let key = (place.file.clone(), place.own.clone());
                 match index.get(&key).and_then(|at| reads.get_mut(*at)) {
                     Some((_, conditions)) => conditions.push(place.condition.clone()),
@@ -1606,8 +1648,11 @@ impl Walk<'_> {
                 }
             }
             for place in each {
+                // In any build, each place is one that a build may give, but
+                // the walk cannot name the file of one whose path goes up
+                // out of a symbolic link, which such a build reads.
                 let needed = match self.build {
-                    Build::Any => false,
+                    Build::Any => place.linked,
                     Build::Of(_) => true,
                     Build::OutsideTests => place.condition.possible(),
                 };
@@ -1618,12 +1663,13 @@ impl Walk<'_> {
                     file: file.to_path_buf(),
                     line: module.line,
                     module: name.clone(),
-                    looked: if place.named {
+                    looked: if place.named || place.linked {
                         place.looked
                     } else {
                         Vec::new()
                     },
                     many: false,
+                    linked: place.linked,
                 });
             }
         }
@@ -1705,33 +1751,45 @@ impl Walk<'_> {
                         // directory, beside this file outside inline
                         // modules. rustc reads it as a `mod.rs`: its modules
                         // are beside it.
-                        let found = tidy(&inner.join(path));
+                        let joined = inner.join(path);
+                        let Some(found) = tidy(&joined, self.files) else {
+                            each.push(Looked::linked(vec![joined], condition));
+                            continue;
+                        };
                         each.push(Looked {
                             file: found.clone(),
                             own: None,
                             condition,
                             named: module.within.is_empty() || named,
                             looked: vec![found],
+                            linked: false,
                         });
                     }
                     None => {
                         let mut usual = inner.clone();
                         usual.extend(own);
-                        let flat = tidy(&usual.join(format!("{}.rs", module.name)));
-                        let nested = tidy(&usual.join(&module.name));
-                        let (found, own) = if (self.read)(&flat).is_some() {
+                        let flat = usual.join(format!("{}.rs", module.name));
+                        let nested = usual.join(&module.name).join("mod.rs");
+                        let (Some(flat), Some(nested)) =
+                            (tidy(&flat, self.files), tidy(&nested, self.files))
+                        else {
+                            each.push(Looked::linked(vec![flat, nested], condition));
+                            continue;
+                        };
+                        let (found, own) = if self.files.read(&flat).is_some() {
                             (flat.clone(), Some(module.name.clone()))
                         } else {
-                            (nested.join("mod.rs"), None)
+                            (nested.clone(), None)
                         };
                         // rustc refuses to read a module whose name is not
                         // ASCII from the file named after it (E0754).
                         each.push(Looked {
                             file: found,
-                            looked: vec![flat, nested.join("mod.rs")],
+                            looked: vec![flat, nested],
                             own,
                             condition,
                             named: named && module.name.is_ascii(),
+                            linked: false,
                         });
                     }
                 }
@@ -1754,6 +1812,25 @@ struct Looked {
     named: bool,
     /// The files that rustc looks for there.
     looked: Vec<PathBuf>,
+    /// Whether a `..` of its path goes up out of a symbolic link, from where
+    /// the link leads, so that the walk cannot name the file: it reads none
+    /// there ([`Missing::linked`]).
+    linked: bool,
+}
+
+impl Looked {
+    /// A place whose path goes up out of a symbolic link: `looked`, as rustc
+    /// joins it, `..` and all.
+    fn linked(looked: Vec<PathBuf>, condition: Condition) -> Self {
+        Self {
+            file: looked.first().cloned().unwrap_or_default(),
+            own: None,
+            condition,
+            named: false,
+            looked,
+            linked: true,
+        }
+    }
 }
 
 /// A file that the walk reads a module from, and the name of the module
@@ -1765,8 +1842,13 @@ fn parent(path: &Path) -> PathBuf {
     path.parent().unwrap_or(Path::new("")).to_path_buf()
 }
 
-/// `path` without `.`, nor a `..` that a directory before it cancels.
-fn tidy(path: &Path) -> PathBuf {
+/// `path` without `.`, nor a `..` that a directory before it cancels, as
+/// the OS reads it: `None` where a `..` goes up out of a directory that
+/// `files` says is a symbolic link, as the OS does from where the link
+/// leads, not from the directory that holds it, which the walk does not
+/// follow. So `src/link/../real.rs` is not `src/real.rs` where src/link is a
+/// link to ../elsewhere/inner: rustc reads elsewhere/real.rs there.
+fn tidy(path: &Path, files: &dyn Files) -> Option<PathBuf> {
     let mut tidy = PathBuf::new();
     for component in path.components() {
         match component {
@@ -1774,12 +1856,15 @@ fn tidy(path: &Path) -> PathBuf {
             Component::ParentDir
                 if matches!(tidy.components().next_back(), Some(Component::Normal(_))) =>
             {
+                if files.link(&tidy) {
+                    return None;
+                }
                 tidy.pop();
             }
             other => tidy.push(other),
         }
     }
-    tidy
+    Some(tidy)
 }
 
 /// The files that the workspace's test binaries start from, relative to
@@ -1807,22 +1892,41 @@ pub fn test_roots(root: &Path) -> Result<Vec<PathBuf>, String> {
 /// the file holds. A helper of the binary's tests gives `binary`, wherever
 /// it is.
 pub fn built_from(root: &Path) -> Result<BTreeMap<PathBuf, BTreeSet<&'static str>>, String> {
-    built_from_roots(&test_roots(root)?, |path| {
-        fs::read_to_string(root.join(path)).ok()
-    })
+    built_from_roots(&test_roots(root)?, Disk(root))
 }
 
 /// What [`built_from`] gives for the test binaries whose modules start from
-/// `roots`, with `read` giving a file's contents. An error where the walk
-/// does not tell which files a module may be read from ([`Missing::many`]),
-/// which a change to any of them may call for.
+/// `roots`, with `files` giving their files. An error where the walk does
+/// not tell which files a module may be read from ([`Missing::many`]), which
+/// a change to any of them may call for, or which file it is read from
+/// ([`Missing::linked`]).
 fn built_from_roots(
     roots: &[PathBuf],
-    read: impl Fn(&Path) -> Option<String>,
+    files: impl Files + Copy,
 ) -> Result<BTreeMap<PathBuf, BTreeSet<&'static str>>, String> {
     let mut built: BTreeMap<PathBuf, BTreeSet<&'static str>> = BTreeMap::new();
     for root in roots {
-        let declarations = declared(root, Build::Any, &read);
+        let declarations = declared(root, Build::Any, files);
+        if let Some(linked) = declarations.missing.iter().find(|missing| missing.linked) {
+            let looked: Vec<String> = linked
+                .looked
+                .iter()
+                .map(|path| affected::printable(path))
+                .collect();
+            return Err(format!(
+                "{file}:{line}: rustc reads the module `{module}` from {looked}, whose `..` goes \
+                 up out of a symbolic link: the OS, and so rustc, goes up from the directory that \
+                 the link leads to, which xtask does not follow, so it cannot tell which file the \
+                 tests of {root} are built from there, nor which integrations a change calls for. \
+                 Write the `#[path]` of the module, and those of the inline modules around it, \
+                 without a `..` after a symbolic link.",
+                file = affected::printable(&linked.file),
+                line = linked.line,
+                module = linked.module,
+                looked = looked.join(" or "),
+                root = affected::printable(root),
+            ));
+        }
         if let Some(many) = declarations.missing.iter().find(|missing| missing.many) {
             return Err(format!(
                 "{file}:{line}: the `cfg_attr`s of the module `{module}`, of the inline modules \
@@ -1848,7 +1952,7 @@ fn built_from_roots(
         // A file whose syntax cannot be read holds each integration whose
         // reason its text holds.
         for file in &declarations.unread {
-            if let Some(contents) = read(file) {
+            if let Some(contents) = files.read(file) {
                 held.extend(held_in(&contents));
             }
         }
@@ -2108,9 +2212,7 @@ pub fn check(root: &Path, options: &[&str]) -> Result<Checked, String> {
         // What rustc compiles for this binary, and nothing that a `cfg`
         // leaves out, which may name a test that a macro makes.
         let configuration = target.and(&binary.configuration);
-        let declarations = declared(file, Build::Of(&configuration), |path| {
-            fs::read_to_string(root.join(path)).ok()
-        });
+        let declarations = declared(file, Build::Of(&configuration), Disk(root));
         problems.extend(
             misnamed(&list)
                 .into_iter()
@@ -3464,6 +3566,7 @@ cargo() {{
             module: module.to_owned(),
             looked: looked.iter().map(PathBuf::from).collect(),
             many: false,
+            linked: false,
         };
         let gone = missing("gone", 2, &["src/gone.rs", "src/gone/mod.rs"]);
         let optional = missing("optional", 4, &["src/optional.rs", "src/optional/mod.rs"]);
@@ -3536,6 +3639,7 @@ cargo() {{
                 .join("::"),
             looked: Vec::new(),
             many: true,
+            linked: false,
         };
         assert_eq!(nested(14).lines().nth(many.line - 1), Some("mod leaf;"));
         let started = std::time::Instant::now();
@@ -3567,6 +3671,71 @@ cargo() {{
         });
         assert_eq!(1 << 10, PLACES);
         assert_eq!(found.missing, BTreeSet::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_goes_up_out_of_a_symbolic_link_names_no_file_the_walk_reads() {
+        // The review of c729ea1: with tests/link a symbolic link to
+        // ../elsewhere/inner, rustc 1.97.0 and 1.100.1 read the module of
+        // `#[path = "link/../real.rs"] mod m;` from elsewhere/real.rs, as the
+        // OS goes up from where the link leads, where the walk read
+        // tests/real.rs, as it dropped `link/..` as written, and so gave
+        // the binary a test that it does not have, and not the file that
+        // it is built from.
+        let fixture = crate::Fixture::new();
+        let ignored = |name: &str| {
+            format!("#[test]\n#[ignore = \"needs DATABASE_URL to be set\"]\nfn {name}() {{}}\n")
+        };
+        fixture.write("tests/root.rs", "#[path = \"link/../real.rs\"]\nmod m;\n");
+        fixture.write("tests/real.rs", &ignored("read"));
+        fixture.write("elsewhere/real.rs", &ignored("compiled"));
+        fixture.write("elsewhere/inner/.keep", "");
+        std::os::unix::fs::symlink("../elsewhere/inner", fixture.0.join("tests/link"))
+            .expect("a symbolic link");
+        let disk = Disk(&fixture.0);
+        let linked = Missing {
+            file: PathBuf::from("tests/root.rs"),
+            line: 2,
+            module: "m".to_owned(),
+            looked: vec![PathBuf::from("tests/link/../real.rs")],
+            many: false,
+            linked: true,
+        };
+        let unix = Configuration::from_lines(["unix"]);
+        for build in [Build::Any, Build::OutsideTests, Build::Of(&unix)] {
+            let found = declared(Path::new("tests/root.rs"), build, disk);
+            assert_eq!(found.files, [PathBuf::from("tests/root.rs")], "{build:?}");
+            assert_eq!(found.tests, [], "{build:?}");
+            assert_eq!(found.missing, BTreeSet::from([linked.clone()]), "{build:?}");
+        }
+        let error = built_from_roots(&[PathBuf::from("tests/root.rs")], disk)
+            .expect_err("the walk cannot tell which file the module is read from");
+        assert!(
+            error.starts_with(
+                "tests/root.rs:2: rustc reads the module `m` from tests/link/../real.rs, whose \
+                 `..` goes up out of a symbolic link"
+            ) && error.contains("the tests of tests/root.rs"),
+            "{error}"
+        );
+        // Through a directory, the `..` goes up where it is written.
+        fs::remove_file(fixture.0.join("tests/link")).expect("remove the link");
+        fixture.write("tests/link/.keep", "");
+        let found = declared(Path::new("tests/root.rs"), Build::Any, disk);
+        assert_eq!(
+            found.files,
+            [
+                PathBuf::from("tests/root.rs"),
+                PathBuf::from("tests/real.rs")
+            ]
+        );
+        assert_eq!(found.missing, BTreeSet::new());
+        let built = built_from_roots(&[PathBuf::from("tests/root.rs")], disk)
+            .expect("the walk reads each file");
+        assert_eq!(
+            built.keys().collect::<Vec<_>>(),
+            [Path::new("tests/real.rs"), Path::new("tests/root.rs")]
+        );
     }
 
     #[test]
@@ -4137,7 +4306,9 @@ cargo() {{
         let root = PathBuf::from("tests/root.rs");
         let files = chain(16);
         let started = std::time::Instant::now();
-        let built = built_from_roots(std::slice::from_ref(&root), |path| files.get(path).cloned());
+        let built = built_from_roots(std::slice::from_ref(&root), |path: &Path| {
+            files.get(path).cloned()
+        });
         assert!(
             started.elapsed() < std::time::Duration::from_secs(10),
             "{:?}",
@@ -4152,8 +4323,10 @@ cargo() {{
         );
         // Within the bound, each file that a build may read.
         let files = chain(6);
-        let built = built_from_roots(std::slice::from_ref(&root), |path| files.get(path).cloned())
-            .expect("3^6 places are within the bound");
+        let built = built_from_roots(std::slice::from_ref(&root), |path: &Path| {
+            files.get(path).cloned()
+        })
+        .expect("3^6 places are within the bound");
         assert_eq!(
             built.keys().collect::<Vec<_>>(),
             files.keys().collect::<Vec<_>>()
@@ -4219,7 +4392,7 @@ cargo() {{
         .into_iter()
         .map(PathBuf::from)
         .collect();
-        let built = built_from_roots(&roots, |path| files.get(path).cloned())
+        let built = built_from_roots(&roots, |path: &Path| files.get(path).cloned())
             .expect("the walk tries each place");
         let into = |file: &str| -> Vec<&'static str> {
             built

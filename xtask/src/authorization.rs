@@ -248,7 +248,7 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
 fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
     let build = Build::OutsideTests;
     let read = |path: &Path| fs::read_to_string(root.join(path)).ok();
-    let declared = integrations::declared(lib, build, read);
+    let declared = integrations::declared(lib, build, integrations::Disk(root));
     let mut problems: Vec<String> = declared
         .unread
         .iter()
@@ -263,7 +263,22 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
     for missing in &declared.missing {
         let file = missing.file.display();
         let (line, module) = (missing.line, &missing.module);
-        problems.push(if missing.many {
+        problems.push(if missing.linked {
+            let looked: Vec<String> = missing
+                .looked
+                .iter()
+                .map(|file| file.display().to_string())
+                .collect();
+            format!(
+                "{file}:{line}: the check that use cases ask their Authorizer cannot tell which \
+                 file rustc reads the module `{module}` from, so it cannot read the use cases in \
+                 it: rustc reads it from {looked}, whose `..` goes up out of a symbolic link, and \
+                 the OS, and so rustc, goes up from the directory that the link leads to, which \
+                 the check does not follow. Write the `#[path]` of the module, and those of the \
+                 inline modules around it, without a `..` after a symbolic link.",
+                looked = looked.join(" or "),
+            )
+        } else if missing.many {
             format!(
                 "{file}:{line}: the check that use cases ask their Authorizer cannot tell which \
                  file rustc reads the module `{module}` from, so it cannot read the use cases in \
@@ -6356,6 +6371,78 @@ impl crate::invoices::GetInvoice {
         );
         fixture.write(&format!("{SRC}/cafe/inner.rs"), &use_case(ASK, LOAD));
         assert_eq!(check(&fixture.0), Ok(Vec::new()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_module_whose_path_goes_up_out_of_a_symbolic_link_is_refused() {
+        // The review of c729ea1: with src/link a symbolic link to
+        // ../elsewhere/inner, rustc 1.97.0 and 1.100.1 read the module of
+        // `#[path = "link/../real.rs"] mod m;` from elsewhere/real.rs, as the
+        // OS goes up from where the link leads, and the check read
+        // src/real.rs, as it dropped `link/..` as written. So it did where
+        // the `..` goes up out of the link from the directory of the file
+        // that declares the `mod`, read through the link, or from that of an
+        // inline module's `#[path]`.
+        let application = SRC.trim_end_matches("/src");
+        for (files, refused, module) in [
+            (
+                &[("lib.rs", "#[path = \"link/../real.rs\"]\npub mod m;\n")][..],
+                "lib.rs:2",
+                "m",
+            ),
+            (
+                &[
+                    ("lib.rs", "pub mod link;\n"),
+                    (
+                        "../elsewhere/inner/mod.rs",
+                        "#[path = \"../real.rs\"]\npub mod m;\n",
+                    ),
+                ][..],
+                "link/mod.rs:2",
+                "m",
+            ),
+            (
+                &[(
+                    "lib.rs",
+                    "#[path = \"link/..\"]\npub mod inline {\n    pub mod real;\n}\n",
+                )][..],
+                "lib.rs:3",
+                "inline::real",
+            ),
+        ] {
+            let fixture = crate::Fixture::new();
+            // What the check read, which asks, and what rustc reads, which
+            // does not.
+            fixture.write(&format!("{SRC}/real.rs"), &use_case(ASK, LOAD));
+            fixture.write(
+                &format!("{application}/elsewhere/real.rs"),
+                &use_case(LOAD, LOAD),
+            );
+            fixture.write(&format!("{application}/elsewhere/inner/.keep"), "");
+            for (path, text) in files {
+                fixture.write(&format!("{SRC}/{path}"), text);
+            }
+            std::os::unix::fs::symlink("../elsewhere/inner", fixture.0.join(SRC).join("link"))
+                .expect("a symbolic link");
+            let found = check(&fixture.0).expect("the fixture can be read");
+            assert!(
+                found.len() == 1
+                    && found[0].starts_with(&format!("{SRC}/{refused}: "))
+                    && found[0].contains(&format!("module `{module}`"))
+                    && found[0].contains("symbolic link"),
+                "{found:#?}"
+            );
+            // Through a directory, the `..` goes up where it is written.
+            fs::remove_file(fixture.0.join(SRC).join("link")).expect("remove the link");
+            fixture.write(&format!("{SRC}/link/.keep"), "");
+            for (path, text) in files {
+                if path.starts_with("../") {
+                    fixture.write(&format!("{SRC}/link/mod.rs"), text);
+                }
+            }
+            assert_eq!(check(&fixture.0), Ok(Vec::new()), "{files:?}");
+        }
     }
 
     #[test]
