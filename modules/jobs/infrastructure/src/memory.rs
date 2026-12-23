@@ -109,7 +109,7 @@ impl JobQueue for InMemoryJobQueue {
         &self,
         job: &ClaimedJob,
         run_at: Timestamp,
-        since: Timestamp,
+        since: Option<Timestamp>,
     ) -> Result<(), AppError> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = jobs
@@ -123,7 +123,7 @@ impl JobQueue for InMemoryJobQueue {
                 run_at,
                 job.attempts().saturating_sub(1),
                 job.last_error(),
-                Some(since),
+                since,
             );
             entry.lease = None;
         }

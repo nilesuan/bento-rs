@@ -66,7 +66,7 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 ## Run work in the background
 
-Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is declared in the module's `domain/src/jobs.rs`, in `JOBS`, and its handler, a `kernel::JobHandler` in the application layer, is listed in `<Module>UseCases::job_handlers()`. A handler is idempotent, since a job can run twice, and returns `Internal` only for what may pass: any other error kills the job at once. A payload holds ids and values, never secrets. Whatever the queue, count on neither order nor a single run. The steps, with code and tests: [the guide](../docs/guides/run-work-in-the-background.md).
+Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is declared in the module's `domain/src/jobs.rs`, in `JOBS`, and its handler, a `kernel::JobHandler` in the application layer, is listed in `<Module>UseCases::job_handlers()`. A handler is idempotent, since a job can run twice, and returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills the job at once. A payload holds ids and values, never secrets. Whatever the queue, count on neither order nor a single run. The steps, with code and tests: [the guide](../docs/guides/run-work-in-the-background.md).
 
 ## Erase a deleted user
 

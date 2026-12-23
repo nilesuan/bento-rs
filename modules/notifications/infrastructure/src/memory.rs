@@ -1,13 +1,16 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use async_trait::async_trait;
-use kernel::{AppError, Timestamp};
+use kernel::{AppError, TimeDelta, Timestamp};
 use notifications_domain::{
-    DeliveryHold, Message, Notification, NotificationId, NotificationRepository, NotificationStatus,
+    Claim, DeliveryHold, Message, Notification, NotificationId, NotificationRepository,
+    NotificationStatus,
 };
+use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 /// [`NotificationRepository`] kept in memory, for tests and for running the
@@ -39,6 +42,24 @@ impl InMemoryNotificationRepository {
             .clone()
     }
 
+    /// Holds the notification `id`, once whoever holds it lets go of it. It
+    /// fails after `patience`, as Postgres ends a statement that waits.
+    async fn hold(
+        &self,
+        id: NotificationId,
+        patience: Duration,
+    ) -> Result<OwnedMutexGuard<()>, AppError> {
+        tokio::time::timeout(patience, self.lock_of(id).lock_owned())
+            .await
+            .map_err(|_| AppError::internal(format!("notification {id} is held")))
+    }
+
+    /// Whether a worker's send, or a deletion, holds the notification at
+    /// this moment, which Postgres's `SKIP LOCKED` passes over.
+    fn is_locked(&self, id: NotificationId) -> bool {
+        self.lock_of(id).try_lock().is_err()
+    }
+
     fn forget_locks(&self, ids: impl IntoIterator<Item = NotificationId>) {
         let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
         for id in ids {
@@ -57,29 +78,72 @@ impl NotificationRepository for InMemoryNotificationRepository {
         Ok(())
     }
 
-    async fn claim_due(
+    async fn claim(
         &self,
+        id: NotificationId,
         now: Timestamp,
         lease_until: Timestamp,
-        limit: u32,
-    ) -> Result<Vec<Notification>, AppError> {
+    ) -> Result<Claim, AppError> {
         let mut notifications = self
             .notifications
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut due: Vec<&mut Notification> = notifications
+        let Some(stored) = notifications.iter_mut().find(|stored| stored.id() == id) else {
+            return Ok(Claim::Settled);
+        };
+        match stored.status() {
+            NotificationStatus::Pending => {}
+            NotificationStatus::Failed => return Ok(Claim::GivenUp),
+            NotificationStatus::Sent => return Ok(Claim::Settled),
+        }
+        if !stored.is_due(now) || self.is_locked(id) {
+            return Ok(Claim::NotBefore(stored.next_attempt_at()));
+        }
+        stored.lease(lease_until);
+        Ok(Claim::Due(stored.clone()))
+    }
+
+    async fn take_overdue(
+        &self,
+        due_before: Timestamp,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<NotificationId>, AppError> {
+        let mut notifications = self
+            .notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut overdue: Vec<&mut Notification> = notifications
             .iter_mut()
-            .filter(|notification| notification.is_due(now))
+            .filter(|stored| stored.is_overdue(due_before, now) && !self.is_locked(stored.id()))
             .collect();
-        due.sort_by_key(|notification| (notification.next_attempt_at(), notification.id()));
-        Ok(due
+        overdue.sort_by_key(|stored| (stored.next_attempt_at(), stored.id()));
+        Ok(overdue
             .into_iter()
             .take(limit as usize)
-            .map(|notification| {
-                notification.lease(lease_until);
-                notification.clone()
+            .map(|stored| {
+                stored.lease(now);
+                stored.id()
             })
             .collect())
+    }
+
+    async fn give_back_overdue(
+        &self,
+        ids: &[NotificationId],
+        taken_at: Timestamp,
+    ) -> Result<(), AppError> {
+        self.notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter_mut()
+            .filter(|stored| {
+                ids.contains(&stored.id())
+                    && stored.status() == NotificationStatus::Pending
+                    && stored.next_attempt_at() == taken_at
+            })
+            .for_each(|stored| stored.lease(stored.created_at()));
+        Ok(())
     }
 
     async fn update(
@@ -97,7 +161,7 @@ impl NotificationRepository for InMemoryNotificationRepository {
             .iter()
             .any(|stored| stored.id() == notification.id());
         let _held = if exists {
-            Some(self.lock_of(notification.id()).lock_owned().await)
+            Some(self.hold(notification.id(), Duration::from_secs(8)).await?)
         } else {
             None
         };
@@ -125,6 +189,7 @@ impl NotificationRepository for InMemoryNotificationRepository {
         id: NotificationId,
         lease_until: Timestamp,
         now: Timestamp,
+        send: TimeDelta,
     ) -> Result<Option<DeliveryHold>, AppError> {
         // Nothing to hold once it is gone. Else its lock, which deleting it
         // takes too, as Postgres holds the row's; then the check, against
@@ -138,7 +203,7 @@ impl NotificationRepository for InMemoryNotificationRepository {
         if !exists {
             return Ok(None);
         }
-        let held = self.lock_of(id).lock_owned().await;
+        let held = self.hold(id, Duration::from_secs(3)).await?;
         let now = now.max(Timestamp::now());
         let claimed = self
             .notifications
@@ -149,7 +214,7 @@ impl NotificationRepository for InMemoryNotificationRepository {
                 stored.id() == id
                     && stored.status() == NotificationStatus::Pending
                     && stored.next_attempt_at() == lease_until
-                    && now < lease_until
+                    && now < lease_until - send
             });
         Ok(claimed.then(|| Box::new(held) as DeliveryHold))
     }

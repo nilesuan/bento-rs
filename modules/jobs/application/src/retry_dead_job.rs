@@ -203,7 +203,7 @@ mod tests {
             &self,
             job: &ClaimedJob,
             run_at: Timestamp,
-            since: Timestamp,
+            since: Option<Timestamp>,
         ) -> Result<(), AppError> {
             self.queue.pass_over(job, run_at, since).await
         }
