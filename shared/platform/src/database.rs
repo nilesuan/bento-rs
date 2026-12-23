@@ -1,6 +1,14 @@
 //! Postgres: a module's database, pools, and the migration runner.
 
-use std::{mem, num::NonZeroU32, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    future::Future,
+    mem,
+    num::NonZeroU32,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use kernel::{
     AppError, Author, Change, ChangeFilter, Direction, Page, PageRequest, TimeAndId, Timestamp,
@@ -9,12 +17,14 @@ use sqlx::{
     Decode, Encode, PgConnection, PgPool, Postgres, QueryBuilder, Type,
     encode::IsNull,
     error::BoxDynError,
-    migrate::{MigrateError, Migrator},
+    migrate::{Migrate as _, MigrateError, Migrator},
     postgres::{PgArgumentBuffer, PgPoolOptions, PgTypeInfo, PgValueFormat, PgValueRef},
     types::Uuid,
 };
 use time::{OffsetDateTime, macros::format_description};
 use tokio::time::Instant;
+
+use crate::cache::{Cache, Namespaced};
 
 /// A module's database, as its Postgres adapters see it: a writer, and a
 /// reader that may lag behind it.
@@ -25,7 +35,9 @@ use tokio::time::Instant;
 /// - [`reader`](Self::reader) takes the reads that may be a moment out of
 ///   date, such as lists. It is a replica (`DATABASE_READ_URL`, or the
 ///   module's own `<MODULE>_DATABASE_READ_URL`) when one is configured, and
-///   the writer otherwise.
+///   the writer otherwise. Within [`reading_from_writer`], it is the writer
+///   too: `server` runs a request there while its caller has just written,
+///   so that their lists show what they wrote ([`ReadYourWrites`]).
 ///
 /// Cloning is cheap: both are handles to shared pools.
 #[derive(Debug, Clone)]
@@ -43,8 +55,14 @@ impl Database {
         &self.writer
     }
 
+    /// The replica, or the writer when there is none, or when the task
+    /// runs within [`reading_from_writer`].
     pub fn reader(&self) -> &PgPool {
-        &self.reader
+        if FROM_WRITER.try_with(|_| ()).is_ok() {
+            &self.writer
+        } else {
+            &self.reader
+        }
     }
 }
 
@@ -55,6 +73,162 @@ impl From<PgPool> for Database {
             writer: pool.clone(),
             reader: pool,
         }
+    }
+}
+
+tokio::task_local! {
+    /// Set while a task runs within [`reading_from_writer`].
+    static FROM_WRITER: ();
+}
+
+/// Runs `future` with every [`Database::reader`] answering its writer, so
+/// that each read it makes sees the latest writes: for a caller who has
+/// just written, whose lists must show it ([`ReadYourWrites`]). It holds
+/// in the future's own task, and in none that the future spawns.
+pub async fn reading_from_writer<F: Future>(future: F) -> F::Output {
+    FROM_WRITER.scope((), future).await
+}
+
+/// A caller reads their own writes: for a window after they write, their
+/// reads go to the writers, so that their next list shows what they wrote
+/// while the replicas catch up, and the other callers' reads still go to
+/// the replicas ([ADR 0087](../../../docs/adr/0087-send-a-callers-reads-to-the-writers-after-they-write.md)).
+///
+/// `server` opens a caller's window after each request of theirs that may
+/// have written ([`wrote`](Self::wrote)), and asks about it before each
+/// other request ([`must_read_writer`](Self::must_read_writer)), which it
+/// then runs within [`reading_from_writer`] while the window is open. The
+/// windows are kept in a cache, under the caller's principal id, for
+/// [`window`](Self::window): one that every instance shares, on its writer
+/// alone, since a replica of it could miss a window just opened.
+///
+/// When the cache cannot be read, the caller's reads go to the writers,
+/// which are always current: an outage moves the replicas' load to the
+/// writers. When it cannot keep a window, that window is lost, and the
+/// caller's next lists may miss what they wrote, once the cache can be
+/// read. The two fail apart: a server out of memory, or whose ACL allows
+/// `GET` alone, answers reads and refuses windows. Each is logged at
+/// `WARN` as it starts and at `INFO` as it ends ([`Failing`]).
+///
+/// Cloning is cheap: clones share the cache.
+#[derive(Clone)]
+pub struct ReadYourWrites {
+    cache: Arc<dyn Cache>,
+    window: Duration,
+    /// Whether windows cannot be read, and whether they cannot be opened.
+    unread: Arc<Failing>,
+    unopened: Arc<Failing>,
+}
+
+impl ReadYourWrites {
+    /// Where the windows are kept in the cache: under
+    /// `read-your-writes:<principal id>`.
+    pub const NAMESPACE: &str = "read-your-writes";
+
+    /// Windows of `window`, kept in `cache` under [`NAMESPACE`](Self::NAMESPACE).
+    pub fn new(cache: Arc<dyn Cache>, window: Duration) -> Self {
+        Self {
+            cache: Arc::new(Namespaced::new(cache, Self::NAMESPACE)),
+            window,
+            unread: Arc::default(),
+            unopened: Arc::default(),
+        }
+    }
+
+    /// How long a caller's reads go to the writers after they write.
+    pub fn window(&self) -> Duration {
+        self.window
+    }
+
+    /// Opens `principal`'s window, for the whole [`window`](Self::window)
+    /// from now, however much of an earlier one was left: they may have
+    /// just written.
+    pub async fn wrote(&self, principal: Uuid) {
+        let opened = self
+            .cache
+            .set(&principal.to_string(), b"1", self.window)
+            .await;
+        // An error's `Debug` says what failed, naming the cache's variable,
+        // never its URL.
+        match opened {
+            Ok(()) if self.unopened.ends(Instant::now()) => tracing::info!(
+                "callers' windows of read-your-writes are opened again, as they write"
+            ),
+            Ok(()) => {}
+            Err(err) if self.unopened.starts(Instant::now()) => tracing::warn!(
+                error = ?err,
+                "callers' windows of read-your-writes cannot be opened: until the cache keeps \
+                 them, a signed-in caller's lists may miss what they just wrote"
+            ),
+            Err(err) => tracing::debug!(error = ?err, "a window of read-your-writes was lost"),
+        }
+    }
+
+    /// Whether `principal`'s window is open, so that their reads must go to
+    /// the writers: also when the cache cannot say.
+    pub async fn must_read_writer(&self, principal: Uuid) -> bool {
+        let window = self.cache.get(&principal.to_string()).await;
+        match &window {
+            Ok(_) if self.unread.ends(Instant::now()) => tracing::info!(
+                "callers' windows of read-your-writes can be read again: lists outside them \
+                 read from the replicas"
+            ),
+            Ok(_) => {}
+            Err(err) if self.unread.starts(Instant::now()) => tracing::warn!(
+                error = ?err,
+                "callers' windows of read-your-writes cannot be read: until the cache answers, \
+                 every signed-in caller's lists read from the writers"
+            ),
+            Err(err) => tracing::debug!(
+                error = ?err,
+                "a window of read-your-writes could not be read; the reads go to the writers"
+            ),
+        }
+        // Open, unless the cache says that it is not.
+        !matches!(window, Ok(None))
+    }
+}
+
+/// Whether something keeps failing, so that it is logged as it starts and
+/// as it ends, not for each request.
+///
+/// It ends with the first success once none has failed for
+/// [`QUIET`](Self::QUIET). A cache server that is asked for more than it
+/// keeps up with fails some requests and answers others, by turns: with the
+/// next success as the end, whoever sends the most requests would decide
+/// how much is logged.
+#[derive(Debug, Default)]
+struct Failing {
+    /// When it last failed, until it has ended.
+    last: Mutex<Option<Instant>>,
+}
+
+impl Failing {
+    const QUIET: Duration = Duration::from_secs(5);
+
+    /// Whether the failure at `now` is the first.
+    fn starts(&self, now: Instant) -> bool {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(now)
+            .is_none()
+    }
+
+    /// Whether the success at `now` is its end.
+    fn ends(&self, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        last.take_if(|last| now.duration_since(*last) >= Self::QUIET)
+            .is_some()
+    }
+}
+
+/// Written by hand: a cache has nothing worth logging.
+impl fmt::Debug for ReadYourWrites {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadYourWrites")
+            .field("window", &self.window)
+            .finish_non_exhaustive()
     }
 }
 
@@ -292,6 +466,118 @@ async fn migration_lock_holders(connection: &mut PgConnection) -> String {
         [holder] => format!("{holder} holds the migrations' lock"),
         holders => format!("{} hold the migrations' lock", holders.join(" and ")),
     }
+}
+
+/// One of a module's migrations, as [`migration_status`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationStatus {
+    pub version: i64,
+    /// What it does, from its file's name. `None` where this build lacks it.
+    pub description: Option<String>,
+    pub state: MigrationState,
+}
+
+/// Where a migration stands, between this build and a module's history. It
+/// displays as `bento migrations` prints it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationState {
+    /// The history holds it, as this build has it.
+    Applied,
+    /// The history lacks it: [`migrate`] would apply it.
+    Pending,
+    /// The history holds it with another checksum: it was edited after it
+    /// ran.
+    Changed,
+    /// The history holds it and this build lacks it, as the build before an
+    /// upgrade does.
+    NotInThisBuild,
+    /// The history marks it as failed. sqlx looks for the lowest version so
+    /// marked, and so does this: another shows once that one is repaired.
+    /// sqlx never marks one itself, so someone, or something else, did.
+    Failed,
+}
+
+impl MigrationState {
+    /// Whether [`migrate`] fails on it, rather than bring the module's
+    /// tables to this build's.
+    pub fn stops_migrate(self) -> bool {
+        match self {
+            Self::Applied | Self::Pending => false,
+            Self::Changed | Self::NotInThisBuild | Self::Failed => true,
+        }
+    }
+}
+
+impl fmt::Display for MigrationState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Applied => "applied",
+            Self::Pending => "pending",
+            Self::Changed => "changed",
+            Self::NotInThisBuild => "not in this build",
+            Self::Failed => "failed",
+        })
+    }
+}
+
+/// Each migration that `migrator` has or that the module's history holds,
+/// oldest first, and where it stands. `table` is the history's name in the
+/// database, `<module>._sqlx_migrations`, from code and never from input:
+/// sqlx writes it into its queries. Where that table, or its schema, does
+/// not exist, every migration is pending.
+///
+/// It only reads, and takes no lock: while another process migrates, it
+/// shows what that one has committed so far. So it never calls what
+/// `Migrator::run` starts with, which creates the schema and the table.
+pub async fn migration_status(
+    pool: &PgPool,
+    migrator: &Migrator,
+    table: &str,
+) -> Result<Vec<MigrationStatus>, MigrateError> {
+    let mut connection = pool.acquire().await?;
+    let recorded = sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
+        .bind(table)
+        .fetch_one(&mut *connection)
+        .await?;
+    let (failed, history) = if recorded {
+        (
+            connection.dirty_version(table).await?,
+            connection.list_applied_migrations(table).await?,
+        )
+    } else {
+        (None, Vec::new())
+    };
+
+    let mut history: BTreeMap<_, _> = history
+        .into_iter()
+        .map(|migration| (migration.version, migration.checksum))
+        .collect();
+    let mut statuses: Vec<MigrationStatus> = migrator
+        .iter()
+        // The half of a reversible migration that `migrate` never runs.
+        .filter(|migration| !migration.migration_type.is_down_migration())
+        .map(|migration| MigrationStatus {
+            version: migration.version,
+            description: Some(migration.description.to_string()),
+            state: match history.remove(&migration.version) {
+                None => MigrationState::Pending,
+                Some(checksum) if checksum == migration.checksum => MigrationState::Applied,
+                Some(_) => MigrationState::Changed,
+            },
+        })
+        .collect();
+    statuses.extend(history.into_keys().map(|version| MigrationStatus {
+        version,
+        description: None,
+        state: MigrationState::NotInThisBuild,
+    }));
+    statuses.sort_by_key(|migration| migration.version);
+    for migration in &mut statuses {
+        if Some(migration.version) == failed {
+            migration.state = MigrationState::Failed;
+        }
+    }
+    Ok(statuses)
 }
 
 /// A cheap round trip, used by the readiness probe.
@@ -600,10 +886,291 @@ pub async fn list_changes(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
     use kernel::CursorKey as _;
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
     use uuid::Uuid;
 
     use super::*;
+    use crate::cache::MemoryCache;
+
+    const ADA: Uuid = Uuid::from_u128(1);
+    const GRACE: Uuid = Uuid::from_u128(2);
+
+    /// The host of the database `pool` connects to.
+    fn host(pool: &PgPool) -> String {
+        pool.connect_options().get_host().to_owned()
+    }
+
+    /// A cache that keeps entries in memory, and fails every command while
+    /// it is `down`, as a server that does not answer does, or only the
+    /// writes while it is `full`, as a server out of memory does.
+    #[derive(Default)]
+    struct Flaky {
+        down: AtomicBool,
+        full: AtomicBool,
+        entries: MemoryCache,
+    }
+
+    impl Flaky {
+        fn check(&self, writes: bool) -> Result<(), AppError> {
+            if self.down.load(Ordering::Relaxed) {
+                Err(AppError::internal(
+                    "the cache at TEST_CACHE_URL failed: down",
+                ))
+            } else if writes && self.full.load(Ordering::Relaxed) {
+                Err(AppError::internal(
+                    "the cache at TEST_CACHE_URL refused the command: OOM",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Cache for Flaky {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError> {
+            self.check(false)?;
+            self.entries.get(key).await
+        }
+
+        async fn set(&self, key: &str, value: &[u8], ttl: Duration) -> Result<(), AppError> {
+            self.check(true)?;
+            self.entries.set(key, value, ttl).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<(), AppError> {
+            self.check(true)?;
+            self.entries.delete(key).await
+        }
+    }
+
+    /// What `platform::database` logs at `INFO` and above, in a future that
+    /// has it as its subscriber: each event's level, message and error.
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<String>>>);
+
+    impl Logged {
+        /// What was logged since the last call.
+        fn take(&self) -> Vec<String> {
+            mem::take(&mut *self.0.lock().expect("no test panicked holding it"))
+        }
+    }
+
+    /// An event's fields, one after the other.
+    #[derive(Default)]
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+            self.0 += &format!(" {field}={value:?}");
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let metadata = event.metadata();
+            if metadata.target() == "platform::database"
+                && *metadata.level() <= tracing::Level::INFO
+            {
+                let mut fields = Fields::default();
+                event.record(&mut fields);
+                self.0
+                    .lock()
+                    .expect("no test panicked holding it")
+                    .push(format!("{}{}", metadata.level(), fields.0));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_go_to_the_writer_within_reading_from_writer_alone() {
+        let pool = |host: &str| {
+            PgPoolOptions::new()
+                .connect_lazy(&format!("postgres://{host}/app"))
+                .unwrap()
+        };
+        let database = Database::new(pool("writer"), pool("replica"));
+
+        assert_eq!(host(database.reader()), "replica");
+        let within = reading_from_writer(async {
+            let reader = host(database.reader());
+            let spawned = tokio::spawn({
+                let database = database.clone();
+                async move { host(database.reader()) }
+            });
+            (reader, spawned.await.unwrap())
+        })
+        .await;
+        assert_eq!(
+            within,
+            ("writer".to_owned(), "replica".to_owned()),
+            "within, but not in a task it spawns"
+        );
+        assert_eq!(host(database.reader()), "replica", "and after");
+        assert_eq!(host(database.writer()), "writer");
+    }
+
+    #[tokio::test]
+    async fn a_callers_window_opens_when_they_write_and_closes_after_it() {
+        let window = Duration::from_millis(200);
+        let windows = ReadYourWrites::new(Arc::new(MemoryCache::default()), window);
+        assert!(
+            !windows.must_read_writer(ADA).await,
+            "not before they write"
+        );
+
+        windows.wrote(ADA).await;
+
+        assert!(windows.must_read_writer(ADA).await);
+        assert!(
+            !windows.must_read_writer(GRACE).await,
+            "another caller's reads still go to the replicas"
+        );
+        tokio::time::sleep(window + Duration::from_millis(100)).await;
+        assert!(
+            !windows.must_read_writer(ADA).await,
+            "the window has closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_are_kept_under_their_callers_ids_in_their_own_namespace() {
+        let cache = Arc::new(MemoryCache::default());
+        let windows = ReadYourWrites::new(cache.clone(), Duration::from_secs(60));
+
+        windows.wrote(ADA).await;
+
+        let key = format!("read-your-writes:{ADA}");
+        assert!(cache.get(&key).await.unwrap().is_some(), "{key}");
+    }
+
+    /// Checks that `logged` holds one line for each of `expected`: its
+    /// level, and words of its message or its error.
+    fn assert_logged(logged: &Logged, expected: &[(&str, &[&str])]) {
+        let lines = logged.take();
+        assert_eq!(lines.len(), expected.len(), "{lines:#?}");
+        for (line, (level, words)) in lines.iter().zip(expected) {
+            assert!(line.starts_with(level), "{level}: {line}");
+            for word in *words {
+                assert!(line.contains(word), "{word}: {line}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn while_the_cache_fails_every_callers_reads_go_to_the_writer() {
+        let cache = Arc::new(Flaky::default());
+        let windows = ReadYourWrites::new(cache.clone(), Duration::from_secs(60));
+        let logged = Logged::default();
+
+        async {
+            cache.down.store(true, Ordering::Relaxed);
+            for caller in [ADA, GRACE, ADA] {
+                assert!(windows.must_read_writer(caller).await, "{caller}");
+            }
+            // Lost: the cache is down.
+            windows.wrote(ADA).await;
+            windows.wrote(GRACE).await;
+            assert_logged(
+                &logged,
+                &[
+                    ("WARN", &["cannot be read", "TEST_CACHE_URL failed: down"]),
+                    ("WARN", &["cannot be opened", "TEST_CACHE_URL failed: down"]),
+                ],
+            );
+
+            cache.down.store(false, Ordering::Relaxed);
+            tokio::time::advance(Failing::QUIET).await;
+            assert!(!windows.must_read_writer(ADA).await, "her window was lost");
+            assert_logged(&logged, &[("INFO", &["can be read again"])]);
+            windows.wrote(ADA).await;
+            assert!(windows.must_read_writer(ADA).await);
+            assert_logged(&logged, &[("INFO", &["are opened again"])]);
+        }
+        .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_that_refuses_windows_but_answers_reads_is_logged_once() {
+        let cache = Arc::new(Flaky::default());
+        let windows = ReadYourWrites::new(cache.clone(), Duration::from_secs(60));
+        let logged = Logged::default();
+
+        async {
+            cache.full.store(true, Ordering::Relaxed);
+            for _ in 0..3 {
+                windows.wrote(ADA).await;
+                assert!(!windows.must_read_writer(ADA).await, "her window was lost");
+            }
+            assert_logged(
+                &logged,
+                &[("WARN", &["cannot be opened", "refused the command: OOM"])],
+            );
+
+            cache.full.store(false, Ordering::Relaxed);
+            tokio::time::advance(Failing::QUIET).await;
+            windows.wrote(ADA).await;
+            assert!(windows.must_read_writer(ADA).await);
+            assert_logged(&logged, &[("INFO", &["are opened again"])]);
+        }
+        .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+        .await;
+    }
+
+    /// As one that is asked for more than it keeps up with does. Otherwise
+    /// each turn would be logged, as often as requests make one.
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_that_fails_by_turns_is_logged_as_that_starts_and_once_it_is_over() {
+        let cache = Arc::new(Flaky::default());
+        let windows = ReadYourWrites::new(cache.clone(), Duration::from_secs(60));
+        let logged = Logged::default();
+        let ask = async || {
+            windows.wrote(ADA).await;
+            windows.must_read_writer(ADA).await;
+        };
+
+        async {
+            for turn in 0..100 {
+                cache.down.store(turn % 2 == 0, Ordering::Relaxed);
+                ask().await;
+                tokio::time::advance(Duration::from_millis(100)).await;
+            }
+            assert_logged(
+                &logged,
+                &[
+                    ("WARN", &["cannot be opened"]),
+                    ("WARN", &["cannot be read"]),
+                ],
+            );
+
+            // The last failure was 200 ms ago.
+            let almost = Failing::QUIET - Duration::from_millis(201);
+            tokio::time::advance(almost).await;
+            ask().await;
+            assert_logged(&logged, &[]);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            ask().await;
+            assert_logged(
+                &logged,
+                &[
+                    ("INFO", &["are opened again"]),
+                    ("INFO", &["can be read again"]),
+                ],
+            );
+        }
+        .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+        .await;
+    }
 
     fn sql(page: &PageRequest, filtered: bool) -> String {
         let mut query = QueryBuilder::new("SELECT * FROM orders");

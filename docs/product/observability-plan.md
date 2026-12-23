@@ -161,9 +161,11 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | INFO | `deleted rows kept past their retention period`, when a sweep deleted any | how many, for each table: `identity.refresh_tokens`, `identity.one_time_tokens`, `identity.client_secrets`, `notifications.notifications`, `jobs.dead_jobs` | [retention.rs] |
 | ERROR | `deleting rows past their retention period failed` | `module`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [retention.rs] |
 | WARN | `the cache failed; …`, when a command gets no answer, until INFO `the cache answers again` | `cache` (its variable), `error` | [cache.rs] |
-| WARN | `the cache refused a command; …`, when the server answers a command with an error, such as an ACL's `NOPERM`, or `OOM` or `MISCONF` for a write, once every 5 s at most for each module's cache and for the identity module's cache server; the cache is not skipped | `cache` (its variable), `error` (what the server answered) | [cache.rs] |
+| WARN | `the cache refused a command; …`, when the server answers a command with an error, such as an ACL's `NOPERM`, or `OOM` or `MISCONF` for a write, once every 5 s at most for each module's cache, for the identity module's cache server, and for the callers' windows of read-your-writes; the cache is not skipped | `cache` (its variable), `error` (what the server answered) | [cache.rs] |
 | WARN | `a command waited … behind others for the cache, and was not sent; …`, when 256 were under way on its connection for all of 50 ms, for a cached value, or 2 s, for any other command: the server is slow, or is asked for more than it keeps up with; once every 5 s at most for each cache; the cache is not skipped | `cache` (its variable) | [cache.rs] |
-| WARN | `AUTH_JWT_PREVIOUS_SECRETS is set: …`, once at each start but `migrate`'s while it lists a secret, since whoever knows one can sign a token for any user | `listed` (how many, never which) | [modules.rs] |
+| WARN | `callers' windows of read-your-writes cannot be read: …`, as the cache that keeps them starts to fail, until INFO `callers' windows of read-your-writes can be read again: …`, once none has failed for 5 s; meanwhile every signed-in caller's lists read from the writers | `error` (its `Debug`, with the cause) | [database.rs] |
+| WARN | `callers' windows of read-your-writes cannot be opened: …`, as that cache starts to fail, or to refuse them alone, as when it is out of memory, until INFO `callers' windows of read-your-writes are opened again, …`, once none has failed for 5 s; meanwhile a signed-in caller's lists may miss what they just wrote | `error` (its `Debug`, with the cause) | [database.rs] |
+| WARN | `AUTH_JWT_PREVIOUS_SECRETS is set: …`, once at each start but those of `migrate`, `migrations` and `routes` while it lists a secret, since whoever knows one can sign a token for any user | `listed` (how many, never which) | [modules.rs] |
 | WARN | `the identity module's cache server may evict keys when it runs out of memory, …`, once as `serve` and `work` start, when the server names a `maxmemory-policy` other than `noeviction` | `policy` | [modules.rs] |
 | WARN | `the eviction policy of the identity module's cache server could not be read: …`, once as `serve` and `work` start, when the server refuses `CONFIG`, as ElastiCache and MemoryDB do, or does not answer | none | [modules.rs] |
 | WARN | `the identity module's cache server did not answer as this process started, so whether the list of revoked access tokens can be read there was not checked: …`, once as `serve` and `work` start, where this server keeps the accounts | `cache` (its variable), `error` | [modules.rs] |
@@ -336,6 +338,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [telemetry_names.rs]: ../../server/tests/telemetry_names.rs
 [config.rs]: ../../shared/platform/src/config.rs
 [cache.rs]: ../../shared/platform/src/cache.rs
+[database.rs]: ../../shared/platform/src/database.rs
 [error.rs]: ../../shared/web/src/error.rs
 [provider.rs]: ../../modules/identity/application/src/provider.rs
 [oidc.rs]: ../../modules/identity/infrastructure/src/oidc.rs

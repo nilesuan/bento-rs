@@ -1,0 +1,10 @@
+//! Warehouse transport adapters: REST routes ([`router`]) and the warehouse
+//! part of the GraphQL schema ([`WarehouseQuery`], [`WarehouseMutation`]).
+
+mod dto;
+mod graphql;
+mod rest;
+
+pub use dto::{CreateTinyWidgetRequest, TinyWidgetDto};
+pub use graphql::{WarehouseMutation, WarehouseQuery};
+pub use rest::router;

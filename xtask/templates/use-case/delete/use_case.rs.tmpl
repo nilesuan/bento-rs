@@ -1,0 +1,110 @@
+use std::sync::Arc;
+
+use kernel::{Actor, AppError, Authorizer};
+use uuid::Uuid;
+use warehouse_domain::{
+    TinyWidgetError, TinyWidgetId, TinyWidgetRepository,
+    authorization::{self, DELETE_TINY_WIDGET, GET_TINY_WIDGET, on_tiny_widget},
+};
+
+/// Deletes a tiny widget. Needs `warehouse:DeleteTinyWidget` on
+/// `urn:<app>::warehouse:tiny-widget/<id>`, with its facts.
+///
+/// Someone who may read it but not delete it is told so (403); to anyone
+/// else it does not exist (404).
+#[derive(Clone)]
+pub struct DeleteTinyWidget {
+    authorizer: Arc<dyn Authorizer>,
+    tiny_widgets: Arc<dyn TinyWidgetRepository>,
+}
+
+impl DeleteTinyWidget {
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        tiny_widgets: Arc<dyn TinyWidgetRepository>,
+    ) -> Self {
+        Self {
+            authorizer,
+            tiny_widgets,
+        }
+    }
+
+    pub async fn execute(&self, actor: &Actor, id: Uuid) -> Result<(), AppError> {
+        let id = TinyWidgetId::from_uuid(id);
+        // Policies test its facts, so it is loaded first.
+        let tiny_widget = self.tiny_widgets.find_by_id(id).await?;
+        let request = match &tiny_widget {
+            Some(tiny_widget) => on_tiny_widget(DELETE_TINY_WIDGET, tiny_widget),
+            None => DELETE_TINY_WIDGET.on(authorization::tiny_widget(id)),
+        };
+        let read = tiny_widget
+            .as_ref()
+            .map(|tiny_widget| on_tiny_widget(GET_TINY_WIDGET, tiny_widget));
+        self.authorizer
+            .authorize_or_hide_unless_readable(
+                actor,
+                &request,
+                read.as_ref(),
+                TinyWidgetError::NotFound.into(),
+            )
+            .await?;
+        let tiny_widget = tiny_widget.ok_or(TinyWidgetError::NotFound)?;
+
+        // TODO: the deletion, and its test. A method of
+        // `TinyWidgetRepository` deletes it in every adapter, with a record
+        // when it is someone else's (ADR 0054): see
+        // docs/guides/add-a-use-case.md, and files' `DeleteFile`. Until then
+        // it fails, so that nobody takes it for done.
+        Err(AppError::internal(format!(
+            "DeleteTinyWidget is not written yet: {} is still there",
+            tiny_widget.id()
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kernel::testing::FakeAuthorizer;
+    use warehouse_infrastructure::InMemoryTinyWidgetRepository;
+
+    use super::*;
+    use crate::testing::stored_tiny_widget;
+
+    #[tokio::test]
+    async fn asks_about_the_tiny_widget_with_its_facts() {
+        let tiny_widgets = Arc::new(InMemoryTinyWidgetRepository::default());
+        let ada = Uuid::now_v7();
+        let tiny_widget = stored_tiny_widget(&tiny_widgets, ada).await;
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+
+        let _ = DeleteTinyWidget::new(authorizer.clone(), tiny_widgets)
+            .execute(&Actor::user(ada), tiny_widget.id().as_uuid())
+            .await;
+
+        assert_eq!(
+            authorizer.asked(),
+            [on_tiny_widget(DELETE_TINY_WIDGET, &tiny_widget)]
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_a_reader_and_hides_it_from_everyone_else() {
+        let tiny_widgets = Arc::new(InMemoryTinyWidgetRepository::default());
+        let tiny_widget = stored_tiny_widget(&tiny_widgets, Uuid::now_v7()).await;
+        let id = tiny_widget.id().as_uuid();
+        let may_read = FakeAuthorizer::allowing(|_, request| request.action() == GET_TINY_WIDGET);
+        let to_readers = DeleteTinyWidget::new(Arc::new(may_read), tiny_widgets.clone());
+        let to_others = DeleteTinyWidget::new(Arc::new(FakeAuthorizer::deny_all()), tiny_widgets);
+        let caller = Actor::user(Uuid::now_v7());
+
+        let refused = to_readers.execute(&caller, id).await.unwrap_err();
+        let missing = to_readers.execute(&caller, Uuid::now_v7()).await.unwrap_err();
+        let hidden = to_others.execute(&caller, id).await.unwrap_err();
+        let anonymous = to_others.execute(&Actor::anonymous(), id).await.unwrap_err();
+
+        assert_eq!(refused.code(), "authorization.denied");
+        assert_eq!(missing.code(), "warehouse.not_found");
+        assert_eq!(hidden.code(), "warehouse.not_found");
+        assert_eq!(anonymous.code(), "authentication.required");
+    }
+}
