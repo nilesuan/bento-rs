@@ -56,6 +56,8 @@ export MAIL_FROM="Shop <no-reply@mg.shop.example>"
 
 The server posts a form to `/v3/<domain>/messages`. The key is the password of basic authentication, with the user name `api`.
 
+From a sandbox domain, or a free account without a card, Mailgun sends only to [authorized recipients](https://help.mailgun.com/hc/en-us/articles/217531258), 5 at most. Where strangers can sign up, use a domain of your own, and an account with a card: an email to anyone else [holds up every other](#when-the-provider-refuses-the-sender).
+
 ### Mailchimp Transactional
 
 ```sh
@@ -99,7 +101,7 @@ export MAIL_API_KEY="re_<a key with sending access>"
 export MAIL_FROM="Shop <no-reply@shop.example>"
 ```
 
-The server posts JSON to `https://api.resend.com/emails`, with the key as a bearer token. The sending domain must be verified at Resend.
+The server posts JSON to `https://api.resend.com/emails`, with the key as a bearer token. The sending domain must be verified at Resend. Until one is, Resend sends only to your account's own address, and an email to anyone else [holds up every other](#when-the-provider-refuses-the-sender).
 
 ### Amazon SES
 
@@ -137,7 +139,7 @@ With `JOBS_QUEUE=sqs`, the SQS adapter still loads its own AWS SDK settings at s
   }
   ```
 
-  Without it, SES answers 403 `AccessDeniedException`, and emails [wait](#when-the-provider-refuses-the-sender) until you allow it. Do not limit the recipients here (`ses:Recipients`) where strangers can sign up: SES gives their addresses the same 403, which holds up every email.
+  Without it, SES answers 403 `AccessDeniedException`, and emails [wait](#when-the-provider-refuses-the-sender) until you allow it. Do not limit the recipients here (`ses:Recipients`) where strangers can sign up: SES gives their addresses the same 403, which [holds up every email](#when-the-provider-refuses-the-sender).
 - **Verify the sender** in that region: its domain, with the DKIM records that SES gives you, or the address itself. SES refuses an email from an identity it has not verified (`MessageRejected`), and the email fails at once.
 - **Leave the sandbox** before you go live. A new account is in SES's sandbox, in each region: it sends only to verified addresses and domains, at most 200 messages in 24 hours, and one a second. An email to anyone else fails at once (`MessageRejected`); one over the rate is tried again. Ask AWS for [production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html).
 - **Its limits are waited out.** Over the account's sending rate or its daily quota, SES answers `ThrottlingException` with a 400, and the email is tried again, as [SES asks](https://docs.aws.amazon.com/ses/latest/dg/manage-sending-quotas-errors.html). The retries last about 15 minutes, while a daily quota counts 24 hours: raise it before you need it.
@@ -205,6 +207,7 @@ A provider that does not accept your key, password, account or address refuses e
 
 - **The log says so**, in an error with the `provider` and the `status`: `the email provider refuses the sender: emails wait in the outbox until its key, its password or what it may do is put right`. The provider's own words are in `last_error`, with the email that it refused: the query above shows them.
 - **After a refusal, a process holds every email for a minute**, then tries again with the first that is due. Each email waits for as long as it has waited already, from 1 minute to 15, and no attempt counts.
+- **A 401 or a 403 about one recipient counts as one about the sender**, and holds up every email each time that one is tried, for up to a day. So where strangers can sign up, do not send in a way that limits who may get email: from a Mailgun [sandbox domain](#mailgun), with Resend [before your domain is verified](#resend), or under an AWS policy with [`ses:Recipients`](#amazon-ses).
 - **Put the cause right.** For a new key or password, change the setting and restart the processes that run the workers. A permission, a domain or a plan is put right at the provider, and needs no restart. The emails then go within about 15 minutes.
 - **An email waits for 24 hours at most.** Then it is tried once more, whatever the provider said of others, and fails as a refused one does if the provider still refuses the sender. A password reset's link works for an hour, so after a longer wait it has expired when it arrives, and the user asks for another.
 
