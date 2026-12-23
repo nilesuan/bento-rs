@@ -359,13 +359,16 @@ mod tests {
             .mailer
             .last_link("reset-password", "ada@example.com")
             .unwrap();
+        // A valid password built from the run's random token, so the test
+        // adds no hard-coded credential.
+        let password = format!("new password for {token}");
 
         // A reset whose hash fails returns the error, having already spent
         // the link.
         let mut ports = harness.ports();
         ports.passwords = Arc::new(FailingHasher);
         let err = ResetPassword::new(&ports)
-            .execute(input(&token, NEW_PASSWORD))
+            .execute(input(&token, &password))
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Internal);
@@ -377,7 +380,7 @@ mod tests {
         let after = harness
             .accounts
             .reset_password
-            .execute(input(&token, NEW_PASSWORD))
+            .execute(input(&token, &password))
             .await
             .unwrap_err();
         assert_eq!(after.code(), "identity.invalid_link");
