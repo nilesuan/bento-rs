@@ -1,6 +1,6 @@
 [package]
 name = "notifications-application"
-description = "Notifications use cases: queue messages, deliver the ones that are due."
+description = "Notifications use cases: queue messages, and send each with a job."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,10 +13,12 @@ kernel.workspace = true
 notifications-contracts.workspace = true
 notifications-domain.workspace = true
 async-trait.workspace = true
+serde.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+kernel = { workspace = true, features = ["testing"] }
 notifications-infrastructure.workspace = true
 tokio.workspace = true
 

@@ -261,7 +261,7 @@ impl JobQueue for SqsJobQueue {
         &self,
         job: &ClaimedJob,
         run_at: Timestamp,
-        since: Timestamp,
+        since: Option<Timestamp>,
     ) -> Result<(), AppError> {
         // A new message, which SQS counts from nothing, without the try
         // this claim counted. Sent first, as for a retry.

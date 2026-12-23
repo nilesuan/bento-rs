@@ -11,6 +11,7 @@ mod attempts;
 mod built_ins;
 mod changes;
 mod cors;
+mod emails;
 mod erasure;
 mod features;
 mod files;

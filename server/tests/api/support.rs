@@ -1,7 +1,7 @@
 use std::{
     num::NonZeroU32,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use access_application::Principal;
@@ -15,7 +15,7 @@ use http_body_util::BodyExt;
 use identity_application::{AttemptLimits, ProviderSettings};
 use identity_infrastructure::testing::FakeProvider;
 use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
-use notifications_domain::Email;
+use notifications_domain::{DeliveryError, Email, EmailSender, jobs::SEND_EMAIL};
 use notifications_infrastructure::InMemoryMailbox;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
 use orders_infrastructure::InMemoryOrderRepository;
@@ -72,12 +72,36 @@ pub struct TestApp {
     modules: Modules,
     /// What the probes answer, as the process keeps it.
     health: Health,
-    mailbox: InMemoryMailbox,
+    mail_server: Arc<MailServer>,
     orders: Arc<InMemoryOrderRepository>,
     /// Every email delivered so far, oldest first.
     sent: Mutex<Vec<Email>>,
     clock: Arc<TestClock>,
     blobs: InMemoryBlobStore,
+}
+
+/// Where the app's emails go: a mailbox, but while a test has the mail
+/// server refuse them ([`TestApp::refuse_emails`]).
+#[derive(Default)]
+struct MailServer {
+    mailbox: InMemoryMailbox,
+    refusal: Mutex<Option<Refusal>>,
+}
+
+/// Makes a [`DeliveryError`] of a mail server's reply:
+/// `DeliveryError::temporary` or `DeliveryError::permanent`.
+type Refusal = fn(String) -> DeliveryError;
+
+#[async_trait::async_trait]
+impl EmailSender for MailServer {
+    async fn send(&self, email: &Email, deadline: Instant) -> Result<(), DeliveryError> {
+        let refusal = *self.refusal.lock().unwrap_or_else(PoisonError::into_inner);
+        match refusal {
+            // As a mail server's reply does, it repeats the address.
+            Some(refusal) => Err(refusal(format!("no mail for {} now", email.to().as_str()))),
+            None => self.mailbox.send(email, deadline).await,
+        }
+    }
 }
 
 /// The app's clock: the real time, moved forward as far as a test asks
@@ -269,13 +293,13 @@ impl TestApp {
     /// The app, whose requests time out after `settings.request_timeout`,
     /// as the erasure of a deleted user's data expects.
     async fn build(settings: &Settings, http: Http) -> Self {
-        let mailbox = InMemoryMailbox::default();
+        let mail_server = Arc::new(MailServer::default());
         let clock = Arc::new(TestClock::default());
         let blobs = InMemoryBlobStore::default();
         let orders = Arc::new(InMemoryOrderRepository::default());
         let modules = Modules::in_memory_with_orders(
             settings,
-            Arc::new(mailbox.clone()),
+            mail_server.clone(),
             Arc::new(blobs.clone()),
             clock.clone(),
             orders.clone(),
@@ -299,7 +323,7 @@ impl TestApp {
             router,
             modules,
             health,
-            mailbox,
+            mail_server,
             orders,
             sent: Mutex::default(),
             clock,
@@ -358,6 +382,14 @@ impl TestApp {
     pub async fn sweep(&self) -> Swept {
         let (_running, shutdown) = watch::channel(false);
         Sweeper::new(&self.modules).sweep(&shutdown).await
+    }
+
+    /// Queues a job for each email that no job has sent though it was due a
+    /// while ago, as the server's sweeper does every minute, and returns how
+    /// many there were.
+    pub async fn requeue_emails(&self) -> u32 {
+        let (_running, shutdown) = watch::channel(false);
+        Sweeper::new(&self.modules).requeue_emails(&shutdown).await
     }
 
     pub async fn get(&self, uri: &str) -> TestResponse {
@@ -627,7 +659,8 @@ impl TestApp {
     }
 
     /// Runs the jobs that are due, and any that they queue, as the server's
-    /// worker does. Returns how many tries ran.
+    /// worker does. Returns how many tries ran, leaving out those of emails:
+    /// every user who signs up is sent one.
     pub async fn run_jobs(&self) -> usize {
         let worker = Worker::new(
             &self.modules.jobs,
@@ -636,25 +669,43 @@ impl TestApp {
         );
         let mut ran = 0;
         loop {
-            match worker.run_due().await {
-                0 => return ran,
-                tries => ran += tries,
+            // The jobs of emails, which no request waits for.
+            self.modules.queue.settled().await;
+            let tries = worker.run_due().await;
+            if tries.is_empty() {
+                return ran;
             }
+            ran += tries.iter().filter(|kind| **kind != SEND_EMAIL).count();
         }
     }
 
-    /// Delivers the queued emails, as the server's worker does, and returns
+    /// Runs the jobs that are due, which send the queued emails, and returns
     /// every email delivered so far.
     pub async fn emails(&self) -> Vec<Email> {
-        self.modules
-            .notifications
-            .deliver_due
-            .execute()
-            .await
-            .expect("delivering emails");
+        self.run_jobs().await;
         let mut sent = self.sent.lock().expect("not poisoned");
-        sent.extend(self.mailbox.take());
+        sent.extend(self.mail_server.mailbox.take());
         sent.clone()
+    }
+
+    /// Has the mail server refuse every email from now on, for good
+    /// (`DeliveryError::permanent`) or for now (`DeliveryError::temporary`),
+    /// with a reply that repeats the address.
+    pub fn refuse_emails(&self, refusal: Refusal) {
+        self.set_refusal(Some(refusal));
+    }
+
+    /// Has the mail server take every email again.
+    pub fn accept_emails(&self) {
+        self.set_refusal(None);
+    }
+
+    fn set_refusal(&self, refusal: Option<Refusal>) {
+        *self
+            .mail_server
+            .refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = refusal;
     }
 
     /// The token in the last `page` link (`verify-email`, `reset-password`)
