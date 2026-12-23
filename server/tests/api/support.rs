@@ -74,6 +74,24 @@ pub fn jwt_settings(secret: &str, previous: &[&str]) -> Settings {
     settings
 }
 
+/// The limits on requests that `limits` sets, the routes' own that
+/// `server::route_limits` declares, and `routes`, counted by `counters`.
+fn request_limits(
+    settings: &Settings,
+    limits: &RequestLimitsConfig,
+    routes: Vec<RouteLimit>,
+    counters: RequestCounters,
+) -> RequestLimits {
+    let keys = settings
+        .attempt_keys()
+        .expect("the test settings keep the accounts")
+        .clone();
+    RequestLimits::new(limits, keys, counters)
+        .and_then(|limits| limits.with_routes(server::route_limits()))
+        .and_then(|limits| limits.with_routes(routes))
+        .expect("valid limits")
+}
+
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
 pub struct TestApp {
     router: Router,
@@ -297,16 +315,8 @@ impl TestApp {
         counters: RequestCounters,
     ) -> Self {
         let settings = Settings::for_tests();
-        let keys = settings
-            .attempt_keys()
-            .expect("the test settings keep the accounts")
-            .clone();
-        let request_limits = RequestLimits::new(&limits, keys, counters)
-            .and_then(|limits| limits.with_routes(server::route_limits()))
-            .and_then(|limits| limits.with_routes(routes))
-            .expect("valid limits");
         let http = Http {
-            request_limits: Some(request_limits),
+            request_limits: Some(request_limits(&settings, &limits, routes, counters)),
             ..Http::default()
         };
         Self::build(&settings, http).await
@@ -333,6 +343,22 @@ impl TestApp {
             ..Http::default()
         };
         Self::build(&Settings::for_tests(), http).await
+    }
+
+    /// The same, with the limits on requests that `limits` sets too,
+    /// counted in memory.
+    pub async fn with_read_your_writes_and_request_limits(
+        windows: ReadYourWrites,
+        limits: RequestLimitsConfig,
+    ) -> Self {
+        let settings = Settings::for_tests();
+        let counters = RequestCounters::in_memory();
+        let http = Http {
+            read_your_writes: Some(windows),
+            request_limits: Some(request_limits(&settings, &limits, Vec::new(), counters)),
+            ..Http::default()
+        };
+        Self::build(&settings, http).await
     }
 
     /// The app, with explicit timeout and CORS settings.

@@ -105,17 +105,22 @@ pub async fn reading_from_writer<F: Future>(future: F) -> F::Output {
 ///
 /// When the cache cannot be read, the caller's reads go to the writers,
 /// which are always current: an outage moves the replicas' load to the
-/// writers, and never shows a caller a list without their write. Its
-/// failures are logged at `WARN` as they start and at `INFO` as they end.
+/// writers. When it cannot keep a window, that window is lost, and the
+/// caller's next lists may miss what they wrote, once the cache can be
+/// read. The two fail apart: a server out of memory, or whose ACL allows
+/// `GET` alone, answers reads and refuses windows. Each is logged at
+/// `WARN` as it starts and at `INFO` as it ends.
 ///
 /// Cloning is cheap: clones share the cache.
 #[derive(Clone)]
 pub struct ReadYourWrites {
     cache: Arc<dyn Cache>,
     window: Duration,
-    /// Whether the cache failed last time, so that an outage is logged
-    /// once rather than for each request.
-    failing: Arc<AtomicBool>,
+    /// Whether the cache failed the last time a window was asked about,
+    /// and the last time one was opened, so that each is logged as it
+    /// starts and as it ends, rather than for each request.
+    unread: Arc<AtomicBool>,
+    unopened: Arc<AtomicBool>,
 }
 
 impl ReadYourWrites {
@@ -128,7 +133,8 @@ impl ReadYourWrites {
         Self {
             cache: Arc::new(Namespaced::new(cache, Self::NAMESPACE)),
             window,
-            failing: Arc::default(),
+            unread: Arc::default(),
+            unopened: Arc::default(),
         }
     }
 
@@ -145,40 +151,44 @@ impl ReadYourWrites {
             .cache
             .set(&principal.to_string(), b"1", self.window)
             .await;
-        self.record(opened.err());
+        // An error's `Debug` says what failed, naming the cache's variable,
+        // never its URL.
+        match opened {
+            Ok(()) if self.unopened.swap(false, Ordering::Relaxed) => tracing::info!(
+                "callers' windows of read-your-writes are opened again, as they write"
+            ),
+            Ok(()) => {}
+            Err(err) if !self.unopened.swap(true, Ordering::Relaxed) => tracing::warn!(
+                error = ?err,
+                "callers' windows of read-your-writes cannot be opened: until the cache keeps \
+                 them, a signed-in caller's lists may miss what they just wrote"
+            ),
+            Err(err) => tracing::debug!(error = ?err, "a window of read-your-writes was lost"),
+        }
     }
 
     /// Whether `principal`'s window is open, so that their reads must go to
     /// the writers: also when the cache cannot say.
     pub async fn must_read_writer(&self, principal: Uuid) -> bool {
-        match self.cache.get(&principal.to_string()).await {
-            Ok(window) => {
-                self.record(None);
-                window.is_some()
-            }
-            Err(err) => {
-                self.record(Some(err));
-                true
-            }
-        }
-    }
-
-    /// Logs a failure of the cache as an outage starts, and its end. The
-    /// error names the cache's variable, never its URL.
-    fn record(&self, failure: Option<AppError>) {
-        match failure {
-            Some(err) if !self.failing.swap(true, Ordering::Relaxed) => tracing::warn!(
-                error = %err,
-                "callers' windows of read-your-writes cannot be read or opened: until the \
-                 cache answers, every signed-in caller's lists read from the writers"
+        let window = self.cache.get(&principal.to_string()).await;
+        match &window {
+            Ok(_) if self.unread.swap(false, Ordering::Relaxed) => tracing::info!(
+                "callers' windows of read-your-writes can be read again: lists outside them \
+                 read from the replicas"
             ),
-            Some(err) => tracing::debug!(error = %err, "read-your-writes: the cache failed"),
-            None if self.failing.swap(false, Ordering::Relaxed) => tracing::info!(
-                "callers' windows of read-your-writes are kept again: lists outside them read \
-                 from the replicas"
+            Ok(_) => {}
+            Err(err) if !self.unread.swap(true, Ordering::Relaxed) => tracing::warn!(
+                error = ?err,
+                "callers' windows of read-your-writes cannot be read: until the cache answers, \
+                 every signed-in caller's lists read from the writers"
             ),
-            None => {}
+            Err(err) => tracing::debug!(
+                error = ?err,
+                "a window of read-your-writes could not be read; the reads go to the writers"
+            ),
         }
+        // Open, unless the cache says that it is not.
+        !matches!(window, Ok(None))
     }
 }
 
@@ -752,19 +762,25 @@ mod tests {
         pool.connect_options().get_host().to_owned()
     }
 
-    /// A cache that fails every command while it is down, as a server that
-    /// does not answer does, and keeps entries in memory while it is up.
+    /// A cache that keeps entries in memory, and fails every command while
+    /// it is `down`, as a server that does not answer does, or only the
+    /// writes while it is `full`, as a server out of memory does.
     #[derive(Default)]
     struct Flaky {
         down: AtomicBool,
+        full: AtomicBool,
         entries: MemoryCache,
     }
 
     impl Flaky {
-        fn check(&self) -> Result<(), AppError> {
+        fn check(&self, writes: bool) -> Result<(), AppError> {
             if self.down.load(Ordering::Relaxed) {
                 Err(AppError::internal(
                     "the cache at TEST_CACHE_URL failed: down",
+                ))
+            } else if writes && self.full.load(Ordering::Relaxed) {
+                Err(AppError::internal(
+                    "the cache at TEST_CACHE_URL refused the command: OOM",
                 ))
             } else {
                 Ok(())
@@ -775,29 +791,40 @@ mod tests {
     #[async_trait]
     impl Cache for Flaky {
         async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError> {
-            self.check()?;
+            self.check(false)?;
             self.entries.get(key).await
         }
 
         async fn set(&self, key: &str, value: &[u8], ttl: Duration) -> Result<(), AppError> {
-            self.check()?;
+            self.check(true)?;
             self.entries.set(key, value, ttl).await
         }
 
         async fn delete(&self, key: &str) -> Result<(), AppError> {
-            self.check()?;
+            self.check(true)?;
             self.entries.delete(key).await
         }
     }
 
-    /// The levels of what `platform::database` logs at `INFO` and above,
-    /// in a future that has it as its subscriber.
+    /// What `platform::database` logs at `INFO` and above, in a future that
+    /// has it as its subscriber: each event's level, message and error.
     #[derive(Clone, Default)]
-    struct Logged(Arc<Mutex<Vec<tracing::Level>>>);
+    struct Logged(Arc<Mutex<Vec<String>>>);
 
     impl Logged {
-        fn levels(&self) -> Vec<tracing::Level> {
-            self.0.lock().expect("no test panicked holding it").clone()
+        /// What was logged since the last call.
+        fn take(&self) -> Vec<String> {
+            mem::take(&mut *self.0.lock().expect("no test panicked holding it"))
+        }
+    }
+
+    /// An event's fields, one after the other.
+    #[derive(Default)]
+    struct Fields(String);
+
+    impl tracing::field::Visit for Fields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0 += &format!(" {field}={value:?}");
         }
     }
 
@@ -811,10 +838,12 @@ mod tests {
             if metadata.target() == "platform::database"
                 && *metadata.level() <= tracing::Level::INFO
             {
+                let mut fields = Fields::default();
+                event.record(&mut fields);
                 self.0
                     .lock()
                     .expect("no test panicked holding it")
-                    .push(*metadata.level());
+                    .push(format!("{}{}", metadata.level(), fields.0));
             }
         }
     }
@@ -881,33 +910,76 @@ mod tests {
         assert!(cache.get(&key).await.unwrap().is_some(), "{key}");
     }
 
+    /// Checks that `logged` holds one line for each of `expected`: its
+    /// level, and words of its message or its error.
+    fn assert_logged(logged: &Logged, expected: &[(&str, &[&str])]) {
+        let lines = logged.take();
+        assert_eq!(lines.len(), expected.len(), "{lines:#?}");
+        for (line, (level, words)) in lines.iter().zip(expected) {
+            assert!(line.starts_with(level), "{level}: {line}");
+            for word in *words {
+                assert!(line.contains(word), "{word}: {line}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn while_the_cache_fails_every_callers_reads_go_to_the_writer() {
         let cache = Arc::new(Flaky::default());
         let windows = ReadYourWrites::new(cache.clone(), Duration::from_secs(60));
         let logged = Logged::default();
 
-        let answers = async {
+        async {
             cache.down.store(true, Ordering::Relaxed);
-            let during = [
-                windows.must_read_writer(ADA).await,
-                windows.must_read_writer(GRACE).await,
-            ];
+            for caller in [ADA, GRACE, ADA] {
+                assert!(windows.must_read_writer(caller).await, "{caller}");
+            }
             // Lost: the cache is down.
             windows.wrote(ADA).await;
+            windows.wrote(GRACE).await;
+            assert_logged(
+                &logged,
+                &[
+                    ("WARN", &["cannot be read", "TEST_CACHE_URL failed: down"]),
+                    ("WARN", &["cannot be opened", "TEST_CACHE_URL failed: down"]),
+                ],
+            );
+
             cache.down.store(false, Ordering::Relaxed);
-            let after = windows.must_read_writer(ADA).await;
-            (during, after)
+            assert!(!windows.must_read_writer(ADA).await, "her window was lost");
+            assert_logged(&logged, &[("INFO", &["can be read again"])]);
+            windows.wrote(ADA).await;
+            assert!(windows.must_read_writer(ADA).await);
+            assert_logged(&logged, &[("INFO", &["are opened again"])]);
         }
         .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
         .await;
+    }
 
-        assert_eq!(answers, ([true, true], false));
-        assert_eq!(
-            logged.levels(),
-            [tracing::Level::WARN, tracing::Level::INFO],
-            "once as the outage starts, once as it ends"
-        );
+    #[tokio::test]
+    async fn a_cache_that_refuses_windows_but_answers_reads_is_logged_once() {
+        let cache = Arc::new(Flaky::default());
+        let windows = ReadYourWrites::new(cache.clone(), Duration::from_secs(60));
+        let logged = Logged::default();
+
+        async {
+            cache.full.store(true, Ordering::Relaxed);
+            for _ in 0..3 {
+                windows.wrote(ADA).await;
+                assert!(!windows.must_read_writer(ADA).await, "her window was lost");
+            }
+            assert_logged(
+                &logged,
+                &[("WARN", &["cannot be opened", "refused the command: OOM"])],
+            );
+
+            cache.full.store(false, Ordering::Relaxed);
+            windows.wrote(ADA).await;
+            assert!(windows.must_read_writer(ADA).await);
+            assert_logged(&logged, &[("INFO", &["are opened again"])]);
+        }
+        .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+        .await;
     }
 
     fn sql(page: &PageRequest, filtered: bool) -> String {
