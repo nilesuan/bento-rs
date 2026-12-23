@@ -482,22 +482,33 @@ Wire type in `modules/users/api/src/dto.rs`:
 
 ```rust
 /// Body of `PATCH /api/v1/users/{id}`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RenameUserRequest {
+    /// The user's new display name.
     pub name: String,
 }
 ```
 
-Add `Deserialize` to the file's `serde` import if it is not there yet.
+Add `Deserialize` to the file's `serde` import if it is not there yet. `ToSchema` puts the type in the [OpenAPI document](../adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md), with its doc comments as descriptions.
 
-Route and handler in `modules/users/api/src/rest.rs`, importing `crate::dto::RenameUserRequest` and `users_application::RenameUserInput`:
+Route and handler in `modules/users/api/src/rest.rs`, importing `crate::dto::RenameUserRequest` and `users_application::RenameUserInput`. `routes!` registers the handler with its entry in the OpenAPI document, which `#[utoipa::path]` describes; the body's schema comes from `Json<RenameUserRequest>`:
 
 ```rust
-.route("/api/v1/users/{id}", get(get_user).patch(rename_user).delete(delete_user))
+.routes(routes!(get_user, rename_user, delete_user))
 ```
 
 ```rust
+/// Renames a user.
+///
+/// Yourself, or anyone a policy lets you rename (`users:UpdateUser`).
+#[utoipa::path(
+    patch,
+    path = "/api/v1/users/{id}",
+    tag = "users",
+    params(("id" = Uuid, Path, description = "The user's id.")),
+    responses((status = OK, description = "The user, renamed.", body = UserDto))
+)]
 async fn rename_user(
     State(use_cases): State<UsersUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -658,9 +669,12 @@ async fn the_one_list_says_who_renamed_someone_else() {
 
 ## 7. Snapshot and checks
 
+The route adds an operation on a path the API already has: raise `OPERATIONS`, in `server/tests/api/openapi.rs`, by one, and leave `PATHS` as it is.
+
 ```sh
-UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema
+UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi
 git diff server/schema.graphql      # expect only the new renameUser mutation
+git diff server/openapi.json        # expect only PATCH /api/v1/users/{id} and RenameUserRequest
 UPDATE_SNAPSHOTS=1 cargo test -p server --test api built_ins
 git diff server/built-ins.json      # expect the new revision, and UsersSelfService's statement and description
 cargo fmt --all
