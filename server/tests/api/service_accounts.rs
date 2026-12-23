@@ -37,13 +37,13 @@ fn basic(client_id: &str, client_secret: &str) -> String {
 }
 
 /// A service account that an admin created, with one client secret.
-struct Account {
-    id: String,
+pub(crate) struct Account {
+    pub(crate) id: String,
     secret_id: String,
-    client_secret: String,
+    pub(crate) client_secret: String,
 }
 
-async fn create(app: &TestApp, admin: &TestUser, name: &str) -> Account {
+pub(crate) async fn create(app: &TestApp, admin: &TestUser, name: &str) -> Account {
     let created = app
         .post_as(
             admin,

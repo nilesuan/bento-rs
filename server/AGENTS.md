@@ -27,6 +27,7 @@ src/rate_limits.rs     middleware: the limits on requests to every route but the
                        and the check that they can be counted, as serve starts
 src/features.rs        CountedFlags, the kernel::FeatureFlags that modules ask: counts each check, the features.checks metric
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
+src/read_your_writes.rs  middleware: a signed-in caller's reads go to the writers for a window after they write (ADR 0087)
 src/graphql.rs         the GraphQL schema, merged from every module
 src/graphql_telemetry.rs  each GraphQL operation's span and duration (ADR 0111)
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
@@ -52,6 +53,7 @@ tests/mail_transport.rs  a start that sends no email does not warn of MAIL_TRANS
                        of an http APP_WEB_URL off this machine
 tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue;
                        serve limits requests once APP_RATE_LIMIT_* sets a limit, but never the probes
+tests/read_your_writes.rs  on Postgres, with a replica that lags: a caller lists their own write at once, others read the replica
 tests/support/         what the tests that run the binary share: a database of their own, requests over TCP
 ```
 

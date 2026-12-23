@@ -5,10 +5,11 @@
 //! GraphQL schema, the REST API's OpenAPI document ([`openapi()`]) and the
 //! HTTP router ([`App`]), resolves the caller of
 //! each request (`auth.rs`), holds callers to the limits on requests
-//! ([`RequestLimits`]), runs background work (the job [`Worker`] and the
-//! [`Sweeper`]), and owns process concerns (configuration, startup,
-//! shutdown, health, and each request's telemetry). Modules never depend on
-//! it.
+//! ([`RequestLimits`]), sends a caller's reads to the writers just after
+//! they write (`read_your_writes.rs`), runs background work (the job
+//! [`Worker`] and the [`Sweeper`]), and owns process concerns
+//! (configuration, startup, shutdown, health, and each request's
+//! telemetry). Modules never depend on it.
 
 mod app;
 mod attempts;
@@ -25,6 +26,7 @@ mod modules;
 mod observability;
 mod openapi;
 mod rate_limits;
+mod read_your_writes;
 mod retention;
 mod routes;
 mod serve;

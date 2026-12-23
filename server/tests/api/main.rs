@@ -23,6 +23,7 @@ mod jobs;
 mod openapi;
 mod provider;
 mod rate_limits;
+mod read_your_writes;
 mod refusals;
 mod rest;
 mod retention;

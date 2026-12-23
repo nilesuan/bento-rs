@@ -1,0 +1,18 @@
+/// One tiny widget.
+///
+/// `warehouse:GetTinyWidget`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/tiny-widgets/{id}",
+    tag = "warehouse",
+    params(("id" = Uuid, Path, description = "The tiny widget's id.")),
+    responses((status = OK, description = "The tiny widget.", body = TinyWidgetDto))
+)]
+async fn get_tiny_widget(
+    State(use_cases): State<WarehouseUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<TinyWidgetDto>> {
+    let tiny_widget = use_cases.get_tiny_widget.execute(&actor, id).await?;
+    Ok(Json(tiny_widget.into()))
+}

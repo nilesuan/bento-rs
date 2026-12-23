@@ -20,7 +20,7 @@ use notifications_domain::{DeliveryError, Email, EmailSender, jobs::SEND_EMAIL};
 use notifications_infrastructure::InMemoryMailbox;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
 use orders_infrastructure::InMemoryOrderRepository;
-use platform::config::RequestLimitsConfig;
+use platform::{config::RequestLimitsConfig, database::ReadYourWrites};
 use serde_json::{Value, json};
 use server::{
     App, Authentication, ClientIp, Health, Modules, RequestCounters, RequestLimits, RouteLimit,
@@ -44,12 +44,14 @@ pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
 
 /// The settings of the router that `Settings` does not hold. By default,
 /// those of a deployment that sets none of them: no CORS, no GraphiQL, no
-/// introspection, no OpenAPI document and no limit on requests.
+/// introspection, no OpenAPI document and no limit on requests; and of one
+/// without a replica, which keeps no window of read-your-writes.
 #[derive(Default)]
 struct Http {
     cors_allowed_origins: Vec<HeaderValue>,
     graphiql: bool,
     introspection: bool,
+    read_your_writes: Option<ReadYourWrites>,
     openapi: bool,
     request_limits: Option<RequestLimits>,
 }
@@ -70,6 +72,24 @@ pub fn jwt_settings(secret: &str, previous: &[&str]) -> Settings {
     secret.clone_into(jwt_secret);
     *jwt_previous_secrets = previous.iter().map(|&secret| secret.to_owned()).collect();
     settings
+}
+
+/// The limits on requests that `limits` sets, the routes' own that
+/// `server::route_limits` declares, and `routes`, counted by `counters`.
+fn request_limits(
+    settings: &Settings,
+    limits: &RequestLimitsConfig,
+    routes: Vec<RouteLimit>,
+    counters: RequestCounters,
+) -> RequestLimits {
+    let keys = settings
+        .attempt_keys()
+        .expect("the test settings keep the accounts")
+        .clone();
+    RequestLimits::new(limits, keys, counters)
+        .and_then(|limits| limits.with_routes(server::route_limits()))
+        .and_then(|limits| limits.with_routes(routes))
+        .expect("valid limits")
 }
 
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
@@ -295,16 +315,8 @@ impl TestApp {
         counters: RequestCounters,
     ) -> Self {
         let settings = Settings::for_tests();
-        let keys = settings
-            .attempt_keys()
-            .expect("the test settings keep the accounts")
-            .clone();
-        let request_limits = RequestLimits::new(&limits, keys, counters)
-            .and_then(|limits| limits.with_routes(server::route_limits()))
-            .and_then(|limits| limits.with_routes(routes))
-            .expect("valid limits");
         let http = Http {
-            request_limits: Some(request_limits),
+            request_limits: Some(request_limits(&settings, &limits, routes, counters)),
             ..Http::default()
         };
         Self::build(&settings, http).await
@@ -319,6 +331,34 @@ impl TestApp {
             ..Http::default()
         };
         Self::build(&Settings::for_tests(), http).await
+    }
+
+    /// The app, keeping callers' windows of read-your-writes in `windows`,
+    /// as it does when a module reads a replica. Its in-memory stores have
+    /// no replica, so a window changes no answer: ask `windows` which are
+    /// open.
+    pub async fn with_read_your_writes(windows: ReadYourWrites) -> Self {
+        let http = Http {
+            read_your_writes: Some(windows),
+            ..Http::default()
+        };
+        Self::build(&Settings::for_tests(), http).await
+    }
+
+    /// The same, with the limits on requests that `limits` sets too,
+    /// counted in memory.
+    pub async fn with_read_your_writes_and_request_limits(
+        windows: ReadYourWrites,
+        limits: RequestLimitsConfig,
+    ) -> Self {
+        let settings = Settings::for_tests();
+        let counters = RequestCounters::in_memory();
+        let http = Http {
+            read_your_writes: Some(windows),
+            request_limits: Some(request_limits(&settings, &limits, Vec::new(), counters)),
+            ..Http::default()
+        };
+        Self::build(&settings, http).await
     }
 
     /// The app, with explicit timeout and CORS settings.
@@ -384,6 +424,7 @@ impl TestApp {
             introspection: http.introspection,
             openapi: http.openapi,
             request_limits: http.request_limits.unwrap_or_else(RequestLimits::off),
+            read_your_writes: http.read_your_writes,
         }
         .router();
         Self {
