@@ -14,7 +14,8 @@ use sqlx::{
     error::BoxDynError,
     migrate::{Migrate as _, MigrateError, Migrator},
     postgres::{
-        PgArgumentBuffer, PgConnectOptions, PgPoolOptions, PgTypeInfo, PgValueFormat, PgValueRef,
+        PgArgumentBuffer, PgConnectOptions, PgDatabaseError, PgPoolOptions, PgSeverity, PgTypeInfo,
+        PgValueFormat, PgValueRef,
     },
     types::Uuid,
 };
@@ -190,12 +191,7 @@ impl Client {
         let answer = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
         match timeout(self.patience, answer.fetch_one(&mut self.connection)).await {
             Ok(Ok(answer)) => Ok(self.shown_by(&answer)),
-            // The statement's name "already exists", or "does not exist".
-            Ok(Err(sqlx::Error::Database(err)))
-                if matches!(err.code().as_deref(), Some("42P05" | "26000")) =>
-            {
-                Ok(Lending::MixedStatements)
-            }
+            Ok(Err(err)) if comes_of_another_statement(&err) => Ok(Lending::MixedStatements),
             Ok(Err(err)) => Err(err),
             Err(_) => Err(sqlx::Error::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -228,6 +224,25 @@ impl Client {
     /// says nothing of the database.
     async fn leave(self) {
         let _ = self.connection.close().await;
+    }
+}
+
+/// Whether `err`, where the statement of a [`Client`] should have answered,
+/// comes of someone else's: that one's name was in the way, or it ran in its
+/// place. A client's own takes no value, and answers one row, of one text.
+fn comes_of_another_statement(err: &sqlx::Error) -> bool {
+    match err {
+        // The name "already exists", "does not exist", or "requires" values.
+        // PgBouncer's own errors have the last code too, but they are fatal.
+        sqlx::Error::Database(err) => {
+            err.try_downcast_ref::<PgDatabaseError>()
+                .is_some_and(|err| {
+                    matches!(err.code(), "42P05" | "26000" | "08P01")
+                        && err.severity() == PgSeverity::Error
+                })
+        }
+        sqlx::Error::RowNotFound | sqlx::Error::ColumnDecode { .. } => true,
+        _ => false,
     }
 }
 
@@ -880,7 +895,10 @@ mod tests {
     use tokio::{io::AsyncReadExt as _, net::TcpListener};
     use uuid::Uuid;
 
-    use crate::testing::pooler::{GONE, Lend, NONE_LEFT, Names, OTHERS, USED, pooler};
+    use crate::testing::pooler::{
+        GIVES_UP, GONE, Lend, NO_ROW, NO_TEXT, NONE_LEFT, Names, OTHERS, TAKES_A_VALUE, USED,
+        pooler,
+    };
 
     use super::*;
 
@@ -1006,8 +1024,21 @@ mod tests {
         // The second client runs its statement where there is none, so sqlx
         // prepares it again.
         let unknown: Lend = |client, trip| but(3, 9, client, trip);
+        // It runs it where someone else's statement has its name, and does
+        // not answer as its own would.
+        let takes_a_value: Lend = |client, trip| but(3, TAKES_A_VALUE, client, trip);
+        let no_row: Lend = |client, trip| but(3, NO_ROW, client, trip);
+        let no_text: Lend = |client, trip| but(3, NO_TEXT, client, trip);
 
-        for lend in [taken, another, another_visitor, unknown] {
+        for lend in [
+            taken,
+            another,
+            another_visitor,
+            unknown,
+            takes_a_value,
+            no_row,
+            no_text,
+        ] {
             let pool = pool(&pooler(lend, Names::PassedOn).await, NonZeroU32::MIN).unwrap();
 
             assert_eq!(lending(&pool).await.unwrap(), Lending::MixedStatements);
@@ -1026,6 +1057,16 @@ mod tests {
         let err = lending(&pool).await.unwrap_err().to_string();
 
         assert!(err.contains("fewer than two left"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_pooler_that_gives_up_on_a_client_does_not_mix_statements() {
+        let gives_up: Lend = |_, _| GIVES_UP;
+        let pool = pool(&pooler(gives_up, Names::KeptApart).await, NonZeroU32::MIN).unwrap();
+
+        let err = lending(&pool).await.unwrap_err().to_string();
+
+        assert!(err.contains("query_wait_timeout"), "{err}");
     }
 
     fn sql(page: &PageRequest, filtered: bool) -> String {

@@ -17,14 +17,22 @@ use tokio::{
 /// Which of its connections to Postgres the pooler lends for a round trip, by
 /// the client's number and the round trip's, both from 0. From [`OTHERS`] on,
 /// they are those of another pooler at the same address, which passes names
-/// on. From [`USED`] on, they already ran a statement of someone else's. After
-/// a statement ran on [`GONE`], the pooler resets the client's connection.
+/// on. From [`USED`] on, they already ran a statement of someone else's. On
+/// [`TAKES_A_VALUE`], [`NO_ROW`] and [`NO_TEXT`], someone else's has every
+/// name: one that takes a value, one that answers no row, and one whose
+/// answer is no text. After a statement ran on [`GONE`], the pooler resets the
+/// client's connection. With [`GIVES_UP`], it ends it with an error of its
+/// own, as PgBouncer does with a client that waited too long, and
 /// [`NONE_LEFT`] has the client wait for good.
 pub type Lend = fn(usize, usize) -> usize;
 
 pub const OTHERS: usize = 50;
 pub const USED: usize = 100;
-pub const GONE: usize = 1000;
+pub const TAKES_A_VALUE: usize = 1000;
+pub const NO_ROW: usize = 1001;
+pub const NO_TEXT: usize = 1002;
+pub const GONE: usize = 1003;
+pub const GIVES_UP: usize = 1004;
 pub const NONE_LEFT: usize = usize::MAX;
 
 /// What the pooler does with the names of its clients' statements.
@@ -111,8 +119,13 @@ async fn serve(
             postgres.round_trips += 1;
             lend(number, postgres.round_trips - 1)
         });
-        if on == NONE_LEFT {
-            return future::pending().await;
+        match on {
+            NONE_LEFT => return future::pending().await,
+            GIVES_UP => {
+                let error = b"E\0\0\0\x27SFATAL\0C08P01\0Mquery_wait_timeout\0\0";
+                return client.write_all(error).await;
+            }
+            _ => {}
         }
         let names = match on {
             OTHERS..USED => Names::PassedOn,
@@ -141,6 +154,12 @@ async fn serve(
                     postgres.statements.insert(name, mark.to_vec());
                     Ok(b"1\0\0\0\x04")
                 }
+            }
+            b'B' if on == TAKES_A_VALUE => Err(b"08P01"),
+            b'B' if matches!(on, NO_ROW | NO_TEXT) => Ok(b"2\0\0\0\x04"),
+            b'E' if on == NO_ROW => Ok(b"C\0\0\0\x0dSELECT 0\0"),
+            b'E' if on == NO_TEXT => {
+                Ok(b"D\0\0\0\x0b\0\x01\0\0\0\x01\xffC\0\0\0\x0dSELECT 1\0")
             }
             // Describe: no parameter, and a column `n`, a text.
             b'D' => Ok(b"t\0\0\0\x06\0\0T\0\0\0\x1a\0\x01n\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0"),
