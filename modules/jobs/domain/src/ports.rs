@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 
-use crate::{ClaimedJob, DeadJob, JobId, QueuedJob};
+use crate::{ClaimedJob, DeadJob, JobId, QueuedJob, UniqueKey};
 
 /// Where jobs wait until a worker runs them. Implemented in
 /// `jobs-infrastructure`: Postgres, SQS and in memory. Every implementation
@@ -35,7 +35,9 @@ pub trait JobQueue: Send + Sync {
     /// Takes up to `limit` jobs that are due at `now`, and leases each until
     /// `lease_until`, when it is due again unless its try has ended. Each
     /// claim counts as a try, so a job claimed again because its worker
-    /// stopped counts that try too.
+    /// stopped counts that try too. Each job comes with all that it was
+    /// pushed with, its [unique key](QueuedJob::unique_key) included, which
+    /// is released only by the claim that ends the job.
     ///
     /// A lease keeps other claims away as a rule, not a promise. Postgres
     /// and memory never hand a leased job to another claim, but a standard
@@ -57,6 +59,10 @@ pub trait JobQueue: Send + Sync {
     /// `false`, and changes nothing, when the queue knows that the lease
     /// has run out and another claim holds the job. A queue that cannot
     /// tell, such as SQS, removes it if it can and returns `true`.
+    ///
+    /// The caller releases the job's [unique key](UniqueKeys::release) next.
+    /// Postgres, which keeps both, frees the key with the job when no lock
+    /// keeps it from that, so that nothing comes between the two.
     async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError>;
 
     /// Gives the job back, due again at `run_at`, with the `error` of the
@@ -78,6 +84,59 @@ pub trait JobQueue: Send + Sync {
         run_at: Timestamp,
         since: Timestamp,
     ) -> Result<(), AppError>;
+}
+
+/// Where the keys of unique jobs are kept, whatever queue the jobs wait in:
+/// a key of a kind is held by one job at a time, until it is released or
+/// expires. Implemented in `jobs-infrastructure` (Postgres and in-memory).
+/// Keys are kept as hashes ([`UniqueKey`]).
+#[async_trait]
+pub trait UniqueKeys: Send + Sync {
+    /// Takes `key` of `kind` for `job`, which is about to be queued, to
+    /// expire at `until`, unless another job holds it at `now`: one whose
+    /// key expires after `now`. An expired key is free. Calls made at once,
+    /// from any number of instances, give the key to one job.
+    ///
+    /// Returns the job that holds the key once this is done: `job` if it
+    /// took it, or another that is queued. While another is still being
+    /// queued, which may fail, this waits to see, until that job is queued
+    /// ([`refresh`](Self::refresh)) or frees the key. After a few seconds of
+    /// that it fails, rather than name a job that may never run.
+    ///
+    /// If this fails, `job` may have taken the key all the same, with only
+    /// the answer lost. The key is then freed soon after, as a rule, and
+    /// expires at `until` at the latest.
+    async fn take(
+        &self,
+        kind: &str,
+        key: UniqueKey,
+        job: JobId,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Result<JobId, AppError>;
+
+    /// Keeps each of `held`, a kind, its key and a job that is queued: the
+    /// key expires no earlier than `until`, if that job holds it, as it does
+    /// after the key expired while no other job took it. Changes nothing for
+    /// the others. One call for them all: a worker keeps the keys of every
+    /// job it claimed before it runs any, while their leases run.
+    ///
+    /// Fails after a few seconds without an answer, and then goes on trying
+    /// in the background for a few minutes.
+    async fn refresh(
+        &self,
+        held: &[(&str, UniqueKey, JobId)],
+        until: Timestamp,
+    ) -> Result<(), AppError>;
+
+    /// Frees each of `held`, a kind, its key and a job, if that job holds
+    /// the key. Changes nothing for the others. One call for them all, as in
+    /// [`refresh`](Self::refresh).
+    ///
+    /// Fails, and goes on trying, as `refresh` does: the jobs have ended, or
+    /// were never queued, so nothing else frees their keys before these
+    /// expire.
+    async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError>;
 }
 
 /// Where dead jobs are kept until an admin retries or deletes them.

@@ -34,8 +34,8 @@ use jobs_infrastructure::{PgJobQueue, RabbitJobQueue, SqsJobQueue};
 use kernel::{Actor, Clock, SystemClock};
 use notifications_domain::EmailSender;
 use notifications_infrastructure::{
-    ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, SesEmailSender, SesSettings,
-    SmtpEmailSender,
+    ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, RefusingEmailSender,
+    SesEmailSender, SesSettings, SmtpEmailSender,
 };
 use platform::{
     config::{AuthConfig, Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
@@ -94,9 +94,10 @@ impl Command {
 
     /// Whether it sends email: `work`, and `serve` while it runs the
     /// workers (`APP_RUN_WORKERS`), since only the worker delivers it. They
-    /// read SES's settings as they start; the others start while those
-    /// cannot be read, such as a region that only the instance's metadata
-    /// names.
+    /// make the configured sender as they start, and stop where it refuses
+    /// a mail setting; the others start whatever it would refuse. A new
+    /// command that sends email says so here: otherwise a sender that
+    /// refuses each one gets it.
     fn sends_email(&self, config: &Config) -> bool {
         match self {
             Self::Work => true,
@@ -277,9 +278,11 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
 
 /// The modules, wired to their databases and caches, and to the configured
 /// mail transport, file storage and job queue. Installs the built-in roles
-/// and policies. Reaches the identity provider, the job queue and SES's
-/// settings as it starts only for a `command` that uses them, so that
-/// `work` and the commands that repair access run while they are down.
+/// and policies. Reaches the identity provider and the job queue, and makes
+/// the configured email sender, only for a `command` that uses them, so
+/// that `work` and the commands that repair access run while a service that
+/// they do not use is down, and those commands while the sender would
+/// refuse a mail setting.
 async fn modules(
     config: &Config,
     resources: &Resources,
@@ -356,9 +359,14 @@ async fn job_queue(
 }
 
 /// How email leaves: `MAIL_TRANSPORT`. The notifications module sees only
-/// its `EmailSender` port, so choosing another changes nothing else. For a
-/// command that `sends` no email, nothing reaches a service as it starts.
+/// its `EmailSender` port, so choosing another changes nothing else. A
+/// command that `sends` no email gets a sender that refuses each, made from
+/// no setting, whatever the transport (ADR 0101): it starts while the
+/// configured sender would refuse a mail setting, and warns of none.
 async fn email_sender(config: &Config, sends: bool) -> anyhow::Result<Arc<dyn EmailSender>> {
+    if !sends {
+        return Ok(Arc::new(RefusingEmailSender));
+    }
     let from = &config.mail.from;
     Ok(match &config.mail.transport {
         MailTransport::Smtp { url } => Arc::new(
@@ -370,13 +378,9 @@ async fn email_sender(config: &Config, sends: bool) -> anyhow::Result<Arc<dyn Em
                 region: ses.region.clone(),
                 configuration_set: ses.configuration_set.clone(),
             };
-            let sender = if sends {
-                SesEmailSender::from_env(settings, from).await
-            } else {
-                SesEmailSender::lazy(settings, from)
-            };
             Arc::new(
-                sender
+                SesEmailSender::from_env(settings, from)
+                    .await
                     .context("setting up email through Amazon SES (MAIL_SES_REGION, MAIL_FROM)")?,
             )
         }

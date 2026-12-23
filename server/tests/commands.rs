@@ -5,9 +5,13 @@
 //! down, `serve`, which checks tokens and queues jobs, refuses to start, and
 //! so does `work` without RabbitMQ, while `work` without the provider, and the
 //! commands that repair access without either, still run. Where SES's
-//! settings name no region, `work`, and `serve` while it runs the workers,
-//! which send email, refuse to start, while `serve` without them, and the
-//! other commands, which read none of those settings, still run. A pool of
+//! settings name no region, or the configured sender refuses the SMTP URL,
+//! the sender's address or a provider's API URL, `work`, and `serve` while
+//! it runs the workers, which send email, refuse to start, and say what was
+//! refused, while `serve` without them, and the other commands, which read
+//! none of those settings, still run. `work`, and `serve` while it runs the
+//! workers, warn once as they start with `MAIL_TRANSPORT=log` that no email
+//! is sent, and `serve` without them, which sends none, does not. A pool of
 //! no connections is refused as every command starts, with an error rather
 //! than a panic. While `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each
 //! start but `migrate`'s warns so, once. With a cache server for the
@@ -732,6 +736,127 @@ mod binary {
             command(&["serve"], &database.url, dir.path(), &files, &env),
             "background workers off",
         );
+    }
+
+    /// Mail settings that the configuration takes and the sender they choose
+    /// refuses, each with what that sender says of it.
+    const REFUSED_BY_THE_SENDER: [(&[(&str, &str)], &str); 3] = [
+        (
+            // `tls`, misspelt.
+            &[
+                ("MAIL_TRANSPORT", "smtp"),
+                ("MAIL_SMTP_URL", "smtp://smtp.example:587?tsl=required"),
+            ],
+            "invalid SMTP URL",
+        ),
+        (
+            &[("MAIL_TRANSPORT", "smtp"), ("MAIL_FROM", "not an address")],
+            "invalid sender address",
+        ),
+        (
+            &[
+                ("MAIL_TRANSPORT", "resend"),
+                ("MAIL_API_KEY", "key"),
+                ("MAIL_API_URL", "http://api.example"),
+            ],
+            "invalid MAIL_API_URL",
+        ),
+    ];
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn only_the_commands_that_send_email_stop_at_a_mail_setting_that_the_sender_refuses() {
+        let database = Database::create(
+            "mail_settings",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let port = free_port();
+
+        for (settings, refusal) in REFUSED_BY_THE_SENDER {
+            let mut env = vec![
+                JWT_SECRET,
+                ("APP_PORT", port.as_str()),
+                ("LOG_FORMAT", "json"),
+            ];
+            env.extend(settings);
+            let run = |args: &[&str]| bento_with(args, &database.url, dir.path(), &files, &env);
+
+            for args in [
+                &["migrate"][..],
+                &["detach-policy", "admin", "AdministratorAccess"],
+                &["attach-policy", "admin", "AdministratorAccess"],
+            ] {
+                let output = run(args);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.status.success(), "{args:?}, {settings:?}: {stderr}");
+            }
+            // Through startup to its own error: nobody has signed up.
+            let grant = run(&["grant-role", NOBODY, "admin"]);
+            let stderr = String::from_utf8_lossy(&grant.stderr);
+            assert!(stderr.contains(NO_USER), "{settings:?}: {stderr}");
+
+            for args in ["serve", "work"] {
+                let (started, stderr) =
+                    run_to_the_end(command(&[args], &database.url, dir.path(), &files, &env));
+                assert!(!started, "{args} started with {settings:?}");
+                assert!(stderr.contains(refusal), "{args}, {settings:?}: {stderr}");
+            }
+
+            // Without its workers, `serve` sends no email either. It listens
+            // for SIGTERM before it logs this.
+            env.push(("APP_RUN_WORKERS", "false"));
+            runs_until_told_to_stop(
+                command(&["serve"], &database.url, dir.path(), &files, &env),
+                "background workers off",
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn each_start_that_uses_the_log_transport_warns_once() {
+        const NO_EMAIL: &str = "no email is sent (MAIL_TRANSPORT=log)";
+        let database = Database::create(
+            "log_transport",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let port = free_port();
+
+        // The transport; whether the workers run, which alone send email; and
+        // how many times the start warns.
+        for (args, transport, workers, expected) in [
+            ("work", "log", "true", 1),
+            ("work", "smtp", "true", 0),
+            ("serve", "log", "true", 1),
+            ("serve", "log", "false", 0),
+        ] {
+            let env = [
+                JWT_SECRET,
+                ("APP_PORT", port.as_str()),
+                ("APP_RUN_WORKERS", workers),
+                ("MAIL_TRANSPORT", transport),
+                ("LOG_FORMAT", "json"),
+            ];
+            // Each has made its sender, and listens for SIGTERM, before it
+            // logs this.
+            let said = match args {
+                "work" => "running background jobs",
+                _ => "listening",
+            };
+            let lines = runs_until_told_to_stop(
+                command(&[args], &database.url, dir.path(), &files, &env),
+                said,
+            );
+            assert_eq!(
+                warnings(&lines, NO_EMAIL),
+                expected,
+                "{args}, {transport}, APP_RUN_WORKERS={workers}: {lines:#?}"
+            );
+        }
     }
 
     /// A cache server on this machine, for the identity module

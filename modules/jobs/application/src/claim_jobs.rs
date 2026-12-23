@@ -1,11 +1,15 @@
 use std::{error::Error as _, sync::Arc, time::Duration};
 
 use jobs_domain::{
-    ClaimedJob, DeadJobRepository, JobCatalog, JobQueue, UNKNOWN_KIND_PATIENCE, pass_over_delay,
+    ClaimedJob, DeadJobRepository, JobCatalog, JobQueue, UNKNOWN_KIND_PATIENCE, UniqueKeys,
+    pass_over_delay,
 };
 use kernel::{AppError, Clock, Job, JobKind, TimeDelta, Timestamp};
 
-use crate::finish_job::bury;
+use crate::{
+    enqueue_job::{refresh, release},
+    finish_job::bury,
+};
 
 /// How much longer than the longest try a lease lasts: time for a worker
 /// to end a try that has timed out.
@@ -15,11 +19,17 @@ pub const LEASE_GRACE: Duration = Duration::from_secs(60);
 /// finds only jobs it sets aside.
 const MOST_CLAIMS: usize = 10;
 
+/// How long after the first of these claims it may make another. Where the
+/// queue or a store answers slowly, each claim takes seconds, and a worker
+/// that has not gone round for a minute counts as stuck.
+const CLAIMS_AGAIN_WITHIN: TimeDelta = TimeDelta::seconds(3);
+
 /// Claims due jobs for a worker, for one try each.
 #[derive(Clone)]
 pub struct ClaimJobs {
     queue: Arc<dyn JobQueue>,
     dead: Arc<dyn DeadJobRepository>,
+    keys: Arc<dyn UniqueKeys>,
     catalog: Arc<JobCatalog>,
     clock: Arc<dyn Clock>,
 }
@@ -28,12 +38,14 @@ impl ClaimJobs {
     pub fn new(
         queue: Arc<dyn JobQueue>,
         dead: Arc<dyn DeadJobRepository>,
+        keys: Arc<dyn UniqueKeys>,
         catalog: Arc<JobCatalog>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             queue,
             dead,
+            keys,
             catalog,
             clock,
         }
@@ -54,13 +66,20 @@ impl ClaimJobs {
     ///   worker stopped during its last try, is kept as a dead job.
     ///
     /// While a claim finds only jobs that it sets aside, this claims again,
-    /// so that jobs it cannot run do not crowd out those it can. Each claim
+    /// so that jobs it cannot run do not crowd out those it can, unless it
+    /// has taken 3 seconds: the worker's next round then goes on. Each claim
     /// leases its jobs from the time it is made, however long setting aside
     /// the jobs of the one before took. The first claim that holds a job to
     /// run is the last: a later one would make that job wait, and could
     /// claim it again once its lease ran out. Its lease covers its try while
-    /// setting aside the rest of its own claim takes less than
-    /// [`LEASE_GRACE`].
+    /// keeping the unique keys of its own claim, and setting aside the rest
+    /// of it, takes less than [`LEASE_GRACE`].
+    ///
+    /// A job unique by a key keeps it until [`KEY_HOLD`](jobs_domain::KEY_HOLD)
+    /// after its lease ends, and releases it if it is kept as a dead job. If
+    /// the store of keys fails, it goes on trying for a few minutes, and a
+    /// key that it still could not keep expires when it would have, an hour
+    /// after its job was due.
     pub async fn execute(&self, limit: u32) -> Result<Vec<Claim>, AppError> {
         let lease = TimeDelta::from_std(self.catalog.longest_timeout() + LEASE_GRACE)
             .map_err(AppError::internal)?;
@@ -68,22 +87,37 @@ impl ClaimJobs {
         if limit == 0 {
             return Ok(claims);
         }
+        let started = self.clock.now();
+        let mut now = started;
         for _ in 0..MOST_CLAIMS {
-            let now = self.clock.now();
-            let claimed = self.queue.claim(now, now + lease, limit).await?;
+            let lease_until = now + lease;
+            let claimed = self.queue.claim(now, lease_until, limit).await?;
             if claimed.is_empty() {
                 break;
             }
+            refresh(
+                &*self.keys,
+                claimed.iter().map(ClaimedJob::job),
+                lease_until,
+            )
+            .await;
+            let mut ended = Vec::new();
             for job in claimed {
-                match self.catalog.find(job.job().kind()) {
+                let died = match self.catalog.find(job.job().kind()) {
                     Some(kind) if job.job().attempts() <= kind.max_attempts() => {
                         claims.push(Claim { job, kind });
+                        continue;
                     }
                     Some(kind) => self.out_of_tries(&job, kind, now).await,
                     None => self.pass_over(&job, now).await,
+                };
+                if died {
+                    ended.push(job);
                 }
             }
-            if !claims.is_empty() {
+            release(&*self.keys, ended.iter().map(ClaimedJob::job)).await;
+            now = self.clock.now();
+            if !claims.is_empty() || now - started >= CLAIMS_AGAIN_WITHIN {
                 break;
             }
         }
@@ -91,8 +125,9 @@ impl ClaimJobs {
     }
 
     /// Keeps `job` as a dead job: it was claimed again after the last try
-    /// its `kind` allows, which never ended.
-    async fn out_of_tries(&self, job: &ClaimedJob, kind: JobKind, now: Timestamp) {
+    /// its `kind` allows, which never ended. Returns whether it left the
+    /// queue.
+    async fn out_of_tries(&self, job: &ClaimedJob, kind: JobKind, now: Timestamp) -> bool {
         let before = job
             .job()
             .last_error()
@@ -103,13 +138,14 @@ impl ClaimJobs {
              {before}",
             kind.max_attempts()
         );
-        self.bury(job, &reason, now).await;
+        self.bury(job, &reason, now).await
     }
 
     /// Leaves `job`, of a kind that this catalog does not hold, for a worker
     /// that knows the kind, untried. Once workers have passed it over for
-    /// [`UNKNOWN_KIND_PATIENCE`], keeps it as a dead job instead.
-    async fn pass_over(&self, job: &ClaimedJob, now: Timestamp) {
+    /// [`UNKNOWN_KIND_PATIENCE`], keeps it as a dead job instead. Returns
+    /// whether it left the queue.
+    async fn pass_over(&self, job: &ClaimedJob, now: Timestamp) -> bool {
         let queued = job.job();
         let since = queued.passed_over_at().unwrap_or(now);
         if now - since >= UNKNOWN_KIND_PATIENCE {
@@ -119,8 +155,7 @@ impl ClaimJobs {
                 UNKNOWN_KIND_PATIENCE.num_hours(),
                 queued.kind()
             );
-            self.bury(job, &reason, now).await;
-            return;
+            return self.bury(job, &reason, now).await;
         }
         let due_at = now + pass_over_delay(now - since);
         match self.queue.pass_over(job, due_at, since).await {
@@ -145,26 +180,34 @@ impl ClaimJobs {
                  again when its lease runs out"
             ),
         }
+        false
     }
 
-    /// Keeps `job` as a dead job, because of `reason`.
-    async fn bury(&self, job: &ClaimedJob, reason: &str, now: Timestamp) {
+    /// Keeps `job` as a dead job, because of `reason`. Returns whether it
+    /// left the queue.
+    async fn bury(&self, job: &ClaimedJob, reason: &str, now: Timestamp) -> bool {
         let queued = job.job();
         // This claim runs nothing: the job was tried one time fewer.
         let tries = queued.attempts().saturating_sub(1);
         match bury(&*self.queue, &*self.dead, job, tries, reason, now).await {
-            Ok(()) => tracing::error!(
-                error = %reason,
-                job.id = %queued.id(),
-                job.kind = queued.kind(),
-                "the job died; an admin can retry it"
-            ),
-            Err(err) => tracing::error!(
-                error = err.source().unwrap_or(&err),
-                details = ?err,
-                job.id = %queued.id(),
-                "could not keep a dead job; it will be claimed again"
-            ),
+            Ok(ended) => {
+                tracing::error!(
+                    error = %reason,
+                    job.id = %queued.id(),
+                    job.kind = queued.kind(),
+                    "the job died; an admin can retry it"
+                );
+                ended
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = err.source().unwrap_or(&err),
+                    details = ?err,
+                    job.id = %queued.id(),
+                    "could not keep a dead job; it will be claimed again"
+                );
+                false
+            }
         }
     }
 }
@@ -195,11 +238,14 @@ impl Claim {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use async_trait::async_trait;
-    use jobs_domain::{DeadJob, JobId, QueuedJob};
-    use kernel::{Change, FixedClock, Page, PageRequest, testing::TracedErrors};
+    use jobs_domain::{DeadJob, JobId, KEY_HOLD, QueuedJob, UniqueKey};
+    use kernel::{Change, FixedClock, NewJob, Page, PageRequest, testing::TracedErrors};
 
     use super::*;
     use crate::testing::{DELETE_CONTENT, Jobs, SEND_RECEIPT, at, enqueue, internal};
@@ -228,6 +274,7 @@ mod tests {
         ClaimJobs::new(
             jobs.queue.clone(),
             jobs.dead.clone(),
+            jobs.keys.clone(),
             Arc::new(JobCatalog::new([DELETE_CONTENT, SEND_RECEIPT]).unwrap()),
             Arc::new(Slow {
                 read: AtomicBool::new(false),
@@ -276,6 +323,56 @@ mod tests {
         }
     }
 
+    /// A store of unique keys that does not answer, and how many keys each
+    /// call asked it to keep or to free.
+    #[derive(Default)]
+    struct KeysDown {
+        refreshes: Mutex<Vec<usize>>,
+        releases: Mutex<Vec<usize>>,
+    }
+
+    #[async_trait]
+    impl UniqueKeys for KeysDown {
+        async fn take(
+            &self,
+            _: &str,
+            _: UniqueKey,
+            _: JobId,
+            _: Timestamp,
+            _: Timestamp,
+        ) -> Result<JobId, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn refresh(
+            &self,
+            held: &[(&str, UniqueKey, JobId)],
+            _: Timestamp,
+        ) -> Result<(), AppError> {
+            self.refreshes.lock().unwrap().push(held.len());
+            Err(internal("the store did not answer"))
+        }
+
+        async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError> {
+            self.releases.lock().unwrap().push(held.len());
+            Err(internal("the store did not answer"))
+        }
+    }
+
+    /// `ClaimJobs` on `jobs`' queue at `now`, with a store of keys that does
+    /// not answer.
+    fn keys_down(jobs: &Jobs, now: Timestamp) -> (ClaimJobs, Arc<KeysDown>) {
+        let keys = Arc::new(KeysDown::default());
+        let claim = ClaimJobs::new(
+            jobs.queue.clone(),
+            jobs.dead.clone(),
+            keys.clone(),
+            Arc::new(JobCatalog::new([DELETE_CONTENT]).unwrap()),
+            Arc::new(FixedClock(now)),
+        );
+        (claim, keys)
+    }
+
     /// Queues a job of a kind that no worker here knows, due at `run_at`.
     async fn unknown(jobs: &Jobs, run_at: Timestamp) {
         let job = QueuedJob::new(
@@ -301,7 +398,7 @@ mod tests {
         let ours = enqueue(&jobs, at(-1)).await;
         let lease = 300 + 60; // SEND_RECEIPT's timeout, then the grace
 
-        let claims = slow(&jobs, at(0), at(1_000)).execute(3).await.unwrap();
+        let claims = slow(&jobs, at(0), at(2)).execute(3).await.unwrap();
 
         assert_eq!(claims.len(), 1);
         assert_eq!(
@@ -310,7 +407,7 @@ mod tests {
             "claimed after three passed over"
         );
         let again = jobs
-            .at(at(1_000 + lease - 1))
+            .at(at(2 + lease - 1))
             .claim_jobs
             .execute(10)
             .await
@@ -319,6 +416,24 @@ mod tests {
             again.iter().all(|claim| claim.job().id() != ours),
             "leased until {lease} seconds after it was claimed"
         );
+    }
+
+    /// Else ten claims that each take seconds, as when the queue or a store
+    /// answers slowly, would make the worker look stuck.
+    #[tokio::test]
+    async fn a_round_that_has_taken_seconds_claims_no_more() {
+        let jobs = Jobs::new();
+        for seconds in [-3, -2] {
+            unknown(&jobs, at(seconds)).await;
+        }
+        let ours = enqueue(&jobs, at(-1)).await;
+
+        let round = slow(&jobs, at(0), at(3)).execute(2).await.unwrap();
+
+        assert!(round.is_empty(), "both set aside: {round:?}");
+        let next = jobs.at(at(3)).claim_jobs.execute(2).await.unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].job().id(), ours);
     }
 
     /// The claim that holds a job to run is the last: a later one, once
@@ -356,6 +471,7 @@ mod tests {
         let claim = ClaimJobs::new(
             jobs.queue.clone(),
             Arc::new(Down),
+            jobs.keys.clone(),
             Arc::new(JobCatalog::new([DELETE_CONTENT, SEND_RECEIPT]).unwrap()),
             Arc::new(FixedClock(at(2 * lease + 1))),
         );
@@ -381,13 +497,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_claim_keeps_the_key_of_each_job_it_takes() {
+        let jobs = Jobs::new();
+        let keys = ["files/1", "files/2"];
+        let dispatch = async |now, key: &str| {
+            let job = NewJob::new(DELETE_CONTENT, &key).unwrap().unique_by(key);
+            let queued = jobs.at(now).enqueue_job.execute(job, None).await;
+            queued.unwrap()
+        };
+        let first = [
+            dispatch(at(0), keys[0]).await,
+            dispatch(at(0), keys[1]).await,
+        ];
+
+        let claims = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+
+        assert_eq!(claims.len(), 2);
+        let later = at(0) + KEY_HOLD;
+        let again = [
+            dispatch(later, keys[0]).await,
+            dispatch(later, keys[1]).await,
+        ];
+        assert_eq!(again, first, "held for longer than before the claim");
+    }
+
+    /// Each call to keep keys may wait seconds for an answer, while the
+    /// leases run: a claim makes one for all its jobs. A store that fails
+    /// goes on trying to keep what it was asked to, so each claim of a round
+    /// asks, whatever became of the one before. The jobs run all the same.
+    #[tokio::test]
+    async fn each_claim_of_a_round_asks_once_for_the_keys_of_its_jobs() {
+        let jobs = Jobs::new();
+        for key in ["files/1", "files/2"] {
+            // Due the longest, and set aside: the first claim's.
+            let id = JobId::generate();
+            let unknown = QueuedJob::new(id, "files:Unknown", "{}", at(0), at(0), None)
+                .with_unique_key(Some(UniqueKey::of(key)));
+            jobs.queue.push(&unknown).await.unwrap();
+            let job = NewJob::new(DELETE_CONTENT, &key).unwrap().unique_by(key);
+            jobs.at(at(1)).enqueue_job.execute(job, None).await.unwrap();
+        }
+        let (claim, keys) = keys_down(&jobs, at(1));
+
+        let claims = claim.execute(2).await.unwrap();
+
+        assert_eq!(claims.len(), 2, "claimed to run, by the second claim");
+        assert_eq!(*keys.refreshes.lock().unwrap(), [2, 2]);
+    }
+
+    /// As for keeping keys: each call may wait seconds for an answer, while
+    /// the leases of the claim's other jobs run.
+    #[tokio::test]
+    async fn a_claim_releases_the_keys_of_all_that_died_in_it_together() {
+        let jobs = Jobs::new();
+        for key in ["files/1", "files/2"] {
+            let job = NewJob::new(DELETE_CONTENT, &key).unwrap().unique_by(key);
+            jobs.at(at(0)).enqueue_job.execute(job, None).await.unwrap();
+        }
+        let lease = 300 + 60; // SEND_RECEIPT's timeout, then the grace
+        // Both of DELETE_CONTENT's tries never end.
+        jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+        jobs.at(at(lease)).claim_jobs.execute(10).await.unwrap();
+        let (claim, keys) = keys_down(&jobs, at(2 * lease));
+
+        let claims = claim.execute(10).await.unwrap();
+
+        assert!(claims.is_empty(), "out of tries: {claims:?}");
+        assert_eq!(jobs.dead_jobs().await.len(), 2);
+        assert_eq!(*keys.releases.lock().unwrap(), [2]);
+    }
+
+    #[tokio::test]
     async fn a_mixed_round_returns_runnable_work_before_scanning_again() {
         let jobs = Jobs::new();
         let first = enqueue(&jobs, at(-3)).await;
         unknown(&jobs, at(-2)).await;
         let next = enqueue(&jobs, at(-1)).await;
 
-        let claims = slow(&jobs, at(0), at(1_000)).execute(2).await.unwrap();
+        let claims = slow(&jobs, at(0), at(1)).execute(2).await.unwrap();
 
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].job().id(), first);
