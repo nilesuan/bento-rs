@@ -26,7 +26,8 @@
 //! `readable_file(…)` or `get_file::readable_file(…)` to the function of the
 //! module that the path names, through `crate`, `self`, `super` and the names
 //! that the caller's module brings in with `use`. Names are compared as Rust
-//! compares them: `r#check` is `check`. A type is known by its module as well
+//! compares them, an attribute's too: `r#check` is `check`, and
+//! `#[r#cfg(test)]` is `#[cfg(test)]`. A type is known by its module as well
 //! as its name, wherever its `impl` is and however a path or a `use` names
 //! it. A call it cannot follow, such as one through a local variable or into
 //! another crate, does not ask. It sees that a use case asks, not what it
@@ -37,15 +38,22 @@
 //! function's body, a statement, an expression, a match arm or a field whose
 //! `cfg` or `cfg_attr` may leave it out of one of those builds, as one on a
 //! feature or the target can, is read as absent, and so are the items
-//! declared in the body, such as a nested `fn`: their calls are their own. It
+//! declared in the body, such as a nested `fn`: their calls are their own. A
+//! function that an attribute named `test` marks, as `#[test]`,
+//! `#[core::prelude::v1::test]` or `#[tokio::test]` do, itself or through a
+//! `cfg_attr`, is in no build without `test`, as one under `#[cfg(test)]`: no
+//! call is followed to it, and it is not checked. It
 //! reads a macro's arguments as written, as expressions where they parse as
 //! some, not what the macro expands them to: an ask there counts, though the
 //! expansion may put it under such a `cfg`, or run it only in some builds, as
 //! `debug_assert!` does. A name that a local binding or an item of the body
 //! takes there, as a closure does, is not followed to the module's function
-//! of that name; but one that a macro's statement in the body declares, as
-//! `bind!(check);` may, is not seen as taken, and the call is followed to the
-//! module's function, though Rust runs what the macro declared. Where a call
+//! of that name, and after a macro in a pattern, as `let bind!(check) = …;`
+//! or a parameter `bind!(check): Check`, which may bind any name, no name is,
+//! to the end of the pattern's scope; but one that a macro's statement in the
+//! body declares, as `bind!(check);` may, is not seen as taken, and the call
+//! is followed to the module's function, though Rust runs what the macro
+//! declared. Where a call
 //! may lead to more than one function, as to a helper with a version for each
 //! target, or to a field whose type a `cfg` chooses, it asks only if each of
 //! them asks, and only where every build has one of them: in a build with
