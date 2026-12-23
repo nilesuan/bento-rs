@@ -340,11 +340,12 @@ jobs:
   # pattern can show: a secret in a `Debug` output or in telemetry, a span
   # that records every argument, a handler that acts as the system or asks
   # the authorizer, a JWT read unchecked, SQL built with `format!` (ADR
-  # 0067). sgconfig.yml names the rules, in ast-grep/rules, and their tests,
-  # in ast-grep/tests. It fails on any finding but those an
-  # `// ast-grep-ignore: <rule>` comment ignores, with its reason. ast-grep
-  # publishes no image: the job downloads its release and checks it against
-  # the SHA-256 below (ADR 0030). CodeRabbit runs the same version.
+  # 0067), std's I/O in an inner layer (ADR 0107). sgconfig.yml names the
+  # rules, in ast-grep/rules, and their tests, in ast-grep/tests. It fails
+  # on any finding but those an `// ast-grep-ignore: <rule>` comment
+  # ignores, with its reason. ast-grep publishes no image: the job downloads
+  # its release and checks it against the SHA-256 below (ADR 0030).
+  # CodeRabbit runs the same version.
   code-patterns:
     name: Code patterns
     runs-on: ubuntu-latest
