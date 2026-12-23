@@ -103,7 +103,7 @@ fn turns_statement_names_off(url: &str) -> bool {
 }
 
 /// How connections to a database reach Postgres, as [`lending`] finds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lending {
     /// Each has a session of its own: straight to Postgres, or through a
     /// connection pooler in session mode.
@@ -113,10 +113,11 @@ pub enum Lending {
     /// own.
     Transactions,
     /// A pooler lends them so, and gives those statements no names of its own,
-    /// as PgBouncer does before 1.21 or with `max_prepared_statements = 0`.
-    /// The names that sqlx gives are the same on every connection, `sqlx_s_1`
-    /// and so on, so a request can run another request's statement, with its
-    /// own values (ADR 0125).
+    /// as PgBouncer does before 1.21 or with `max_prepared_statements = 0`, or
+    /// one of several poolers that share the address does. The names that
+    /// sqlx gives are the same on every connection, `sqlx_s_1` and so on, so a
+    /// request can run another request's statement, with its own values
+    /// (ADR 0125).
     MixedStatements,
 }
 
@@ -130,14 +131,18 @@ pub enum Lending {
 /// several poolers may share one address: of nine connections to eight
 /// poolers, two reach the same one.
 pub async fn lending(pool: &PgPool) -> Result<Lending, sqlx::Error> {
-    let mut lending = Lending::Sessions;
     let mut stays = Client::connect(pool).await?;
+    let lending = stays.lending().await?;
+    if lending == Lending::MixedStatements {
+        return Ok(lending);
+    }
     for _ in 1..=8 {
         let mut visitor = Client::connect(pool).await?;
-        for client in [&mut stays, &mut visitor] {
-            lending = lending.max(client.lending().await?);
-            if lending == Lending::MixedStatements {
-                return Ok(lending);
+        for client in [&mut visitor, &mut stays] {
+            // An answer that differs comes from another of several poolers at
+            // the address, and one of the two passes sqlx's names on.
+            if client.lending().await? != lending {
+                return Ok(Lending::MixedStatements);
             }
         }
         visitor.leave().await;
@@ -761,7 +766,7 @@ mod tests {
     use tokio::{io::AsyncReadExt as _, net::TcpListener};
     use uuid::Uuid;
 
-    use crate::testing::pooler::{GONE, Lend, NONE_LEFT, Names, USED, pooler};
+    use crate::testing::pooler::{GONE, Lend, NONE_LEFT, Names, OTHERS, USED, pooler};
 
     use super::*;
 
@@ -828,22 +833,28 @@ mod tests {
         let in_turn: Lend = |_, trip| trip % 2;
         // Only the second client gets one that someone else had before.
         let used: Lend = |client, _| if client == 1 { USED } else { client };
+        // The first client gets such a one, and it is the last one left.
+        let last_one: Lend = |client, _| if client == 0 { USED } else { NONE_LEFT };
         // Only the second client and the third reach the same one.
         let shared: Lend = |client, _| if client == 2 { 1 } else { client };
         // Only the last two clients reach the same one of eight poolers.
         let of_eight: Lend = |client, _| client.min(7);
+        // All but the first client reach another pooler.
+        let others: Lend = |client, _| if client == 0 { 0 } else { OTHERS + client };
         // All but the first client are gone before they close.
         let gone: Lend = |client, _| if client == 0 { 0 } else { GONE };
 
         for (lend, names, expected) in [
             (one_each, Names::PassedOn, Lending::Sessions),
             (used, Names::PassedOn, Lending::MixedStatements),
+            (last_one, Names::PassedOn, Lending::MixedStatements),
             (one_each, Names::AddedTo, Lending::MixedStatements),
             (one_each, Names::TakenAway, Lending::MixedStatements),
             (one_each, Names::KeptApart, Lending::Transactions),
             (one_for_all, Names::KeptApart, Lending::Transactions),
             (in_turn, Names::KeptApart, Lending::Transactions),
             (gone, Names::KeptApart, Lending::Transactions),
+            (others, Names::KeptApart, Lending::MixedStatements),
             (one_for_all, Names::PassedOn, Lending::MixedStatements),
             (in_turn, Names::PassedOn, Lending::MixedStatements),
             (shared, Names::PassedOn, Lending::MixedStatements),
@@ -874,11 +885,13 @@ mod tests {
         let another: Lend = |client, trip| but(3, 0, client, trip);
         // The third client runs the second's.
         let another_visitor: Lend = |client, trip| but(6, 1, client, trip);
+        // The first client, asked again, runs the second's.
+        let another_later: Lend = |client, trip| but(4, client.max(1), client, trip);
         // The second client runs its statement where there is none, so sqlx
         // prepares it again.
         let unknown: Lend = |client, trip| but(3, 9, client, trip);
 
-        for lend in [taken, another, another_visitor, unknown] {
+        for lend in [taken, another, another_visitor, another_later, unknown] {
             let pool = pool(&pooler(lend, Names::PassedOn).await, NonZeroU32::MIN).unwrap();
 
             assert_eq!(lending(&pool).await.unwrap(), Lending::MixedStatements);

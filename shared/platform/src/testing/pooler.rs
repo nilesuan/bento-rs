@@ -15,12 +15,14 @@ use tokio::{
 };
 
 /// Which of its connections to Postgres the pooler lends for a round trip, by
-/// the client's number and the round trip's, both from 0. From [`USED`] on,
-/// they already ran a statement of someone else's. After a statement ran on
-/// [`GONE`], the pooler resets the client's connection. [`NONE_LEFT`] has the
-/// client wait for good.
+/// the client's number and the round trip's, both from 0. From [`OTHERS`] on,
+/// they are those of another pooler at the same address, which passes names
+/// on. From [`USED`] on, they already ran a statement of someone else's. After
+/// a statement ran on [`GONE`], the pooler resets the client's connection.
+/// [`NONE_LEFT`] has the client wait for good.
 pub type Lend = fn(usize, usize) -> usize;
 
+pub const OTHERS: usize = 50;
 pub const USED: usize = 100;
 pub const GONE: usize = 1000;
 pub const NONE_LEFT: usize = usize::MAX;
@@ -109,6 +111,10 @@ async fn serve(
         if on == NONE_LEFT {
             return future::pending().await;
         }
+        let names = match on {
+            OTHERS..USED => Names::PassedOn,
+            _ => names,
+        };
         let mut postgres = postgres.lock().expect("no other client panicked");
         let named = |name: &[u8]| match names {
             Names::PassedOn | Names::AddedTo => (on, name.to_vec()),
