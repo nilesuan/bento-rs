@@ -462,20 +462,16 @@ fn copies_only_where_nothing_is_compiled() {
 fn leaves_out_what_leads_back_to_the_checkout() {
     let checkouts = Checkouts::new(&["first", "second"]);
     // It builds outside, where the path of what it compiled is not its own,
-    // through a link, which was another when the script ran.
-    checkouts.build_in("first", "../link");
-    checkouts.link("build", "link");
-    let fetched = "build/debug/build/fetched";
-    let (first, out) = (
-        checkouts.full("first"),
-        checkouts.full(fetched) + "/4567/out",
-    );
+    // and each of the two has a link.
+    checkouts.build_in("first", "../link-to-build");
+    checkouts.link("build", "link-to-build");
+    checkouts.link("first", "link-to-first");
+    let [first, first_link, build, build_link] =
+        ["first", "link-to-first", "build", "link-to-build"].map(|path| checkouts.full(path));
+    let way = "debug/build/fetched/4567";
+    let out = format!("{build}/{way}/out");
     let up_to_first = format!("{out}/../../../../../../first");
-    checkouts.write(&format!("{fetched}/4567/out/text.rs"), "");
-    checkouts.write(
-        &format!("{fetched}/4567/run/root-output"),
-        &checkouts.full("then/debug/build/fetched/4567/out"),
-    );
+    checkouts.write(&format!("build/{way}/out/text.rs"), "");
 
     let copies = |text: &str| {
         let copied = printed(checkouts.copy("first", "second")).expect(text);
@@ -489,19 +485,21 @@ fn leaves_out_what_leads_back_to_the_checkout() {
     };
     let source = |path: &str| format!("{}:\n", path.replace(' ', "\\ "));
     let shared = checkouts.full("crates-io/fetched/src/lib.rs");
-    let read = format!("{fetched}/0123/out/fetched.d");
-    let told = format!("{fetched}/4567/run/stdout");
-    let wrote = format!("{fetched}/4567/out/cmake/cache.txt");
+    let read = "build/debug/build/fetched/0123/out/fetched.d".to_owned();
+    let given = format!("build/{way}/run/root-output");
+    let told = format!("build/{way}/run/stdout");
+    let wrote = format!("build/{way}/out/cmake/cache.txt");
     checkouts.write(&read, &source(&shared));
+    checkouts.write(&given, &out);
     checkouts.write(&told, "");
     copies("nothing that leads back");
     for (file, leads_back, does_not) in [
-        // The files that rustc read.
+        // The files that rustc read, and the variables.
         (&read, source("patched/src/lib.rs"), source(&shared)),
         (
             &read,
             source(&format!("{first}/name.txt")),
-            source(&format!("{out}/text.rs")) + "\n# env-dep:OUT_DIR=/out:\n",
+            source(&format!("{out}/text.rs")),
         ),
         (
             &read,
@@ -509,40 +507,57 @@ fn leaves_out_what_leads_back_to_the_checkout() {
             source(&shared),
         ),
         (&read, source(&checkouts.full("gone.rs")), source(&shared)),
+        (
+            &read,
+            format!("{}\n# env-dep:PWD={first_link}\n", source(&shared)),
+            format!("{}\n# env-dep:OUT_DIR={out}:\n", source(&shared)),
+        ),
         // What the script told Cargo.
         (
             &told,
-            format!("cargo:rerun-if-changed={first}/name.txt\n"),
-            format!("cargo:rerun-if-changed={shared}\n"),
+            format!("cargo:rerun-if-changed={first_link}/gone.txt\n"),
+            format!("cargo:rerun-if-changed={out}/gone.txt\n"),
         ),
         (
             &told,
-            format!("cargo::rustc-flags=-L {first}/lib -l static=name\n"),
-            format!("cargo::rustc-flags=-L {out}/lib -l static=name\n"),
+            format!("cargo::rustc-flags=-L {first} -l static=name\n"),
+            format!("cargo::rustc-flags=-L {out} -l static=name\n"),
         ),
         (
             &told,
-            format!("cargo::rustc-link-search=native={up_to_first}/lib\n"),
-            format!("cargo::rustc-link-search=native={out}/lib\n"),
+            format!("cargo::rustc-link-arg=-Wl,-rpath,{up_to_first},-z,now\n"),
+            format!("cargo::rustc-link-arg=-Wl,-rpath,{out}/../out,-z,now\n"),
         ),
-        // What it wrote.
+        // What it wrote, by the path that Cargo gave it or by the real one.
         (&wrote, format!("{first}/lib"), "lib".to_owned()),
-        (&wrote, checkouts.full("build/lib"), shared.clone()),
-        (&wrote, checkouts.full("then/lib"), shared.clone()),
+        (
+            &given,
+            checkouts.full(&format!("moved/{way}/out")),
+            format!("{build_link}/{way}/out"),
+        ),
+        (&wrote, format!("{build_link}/lib"), shared.clone()),
+        (&wrote, format!("{build}/lib"), shared.clone()),
+        (
+            &given,
+            format!("{build}/debug/build/fetched/89ab/out"),
+            format!("{first_link}/../build/{way}/out"),
+        ),
+        (&wrote, format!("{first_link}/lib"), shared.clone()),
     ] {
         checkouts.write(file, &leads_back);
         refuses(&leads_back);
         checkouts.write(file, &does_not);
         copies(&does_not);
     }
-    checkouts.link("cmake", &format!("{fetched}/4567/out/link"));
+    checkouts.link("cmake", &format!("build/{way}/out/link"));
     refuses("a link");
     fs::remove_file(out + "/link").expect("remove the link");
 
     // Neither a script that a build stopped before, nor what another program
     // left, is in the way.
     for folder in ["89ab/run", "89ab/out"] {
-        fs::create_dir_all(checkouts.folder.join(fetched).join(folder)).expect("a folder");
+        let folder = format!("build/debug/build/fetched/{folder}");
+        fs::create_dir_all(checkouts.folder.join(folder)).expect("a folder");
     }
     checkouts.write("build/debug/build/.DS_Store", "");
     copies("a script that did not run");

@@ -147,7 +147,7 @@ fn is_the_same_elsewhere(package: &Path, checkout: &Metadata) -> Result<bool, St
         let way = way.path();
         let out = way.join("out");
         if way.join("run").is_dir() {
-            if script_leads_back(&way, checkout)? {
+            if script_leads_back(&way, &root, &build)? {
                 return Ok(false);
             }
         } else if out.is_dir() {
@@ -160,14 +160,20 @@ fn is_the_same_elsewhere(package: &Path, checkout: &Metadata) -> Result<bool, St
                 // each space. The path of a package in a folder of the
                 // checkout starts there.
                 let text = read(&file.path())?.replace("\\ ", " ");
-                let lines = text.lines().filter(|line| !line.starts_with('#'));
-                for source in lines.filter_map(|line| line.strip_suffix(':')) {
-                    let is_shared = fs::canonicalize(root.join(source))
-                        .is_ok_and(|file| !file.starts_with(&root) || file.starts_with(&build));
+                for line in text.lines() {
+                    let is_shared = if line.starts_with('#') {
+                        // `# env-dep:NAME=value`, for each `env!("NAME")`.
+                        !leads_into(line, &root, &build)
+                    } else if let Some(source) = line.strip_suffix(':') {
+                        has_sources = true;
+                        fs::canonicalize(root.join(source))
+                            .is_ok_and(|file| !file.starts_with(&root) || file.starts_with(&build))
+                    } else {
+                        true
+                    };
                     if !is_shared {
                         return Ok(false);
                     }
-                    has_sources = true;
                 }
             }
         }
@@ -175,49 +181,56 @@ fn is_the_same_elsewhere(package: &Path, checkout: &Metadata) -> Result<bool, St
     Ok(has_sources)
 }
 
-/// Whether the build script that ran in `way` told Cargo of a file of
-/// `checkout`, or wrote where the checkout is.
-fn script_leads_back(way: &Path, checkout: &Metadata) -> Result<bool, String> {
-    // The paths of the checkout and of its build folder, each as it is and as
-    // `{:?}` writes it.
-    let (mut roots, mut builds) = (BTreeSet::new(), BTreeSet::new());
-    let mut add = |root: &Path, build: &Path| {
-        for (texts, path) in [(&mut roots, root), (&mut builds, build)] {
-            texts.insert(path.to_string_lossy().into_owned());
-            texts.insert(format!("{path:?}").trim_matches('"').to_owned());
-        }
-    };
-    let (root, build) = (&checkout.workspace_root, &checkout.build_directory);
-    add(&real(root), &real(build));
-    let mut told = String::new();
+/// Whether the build script that ran in `way` told Cargo of a file of the
+/// checkout at `root`, or wrote where the checkout or `build`, its build
+/// folder, is.
+fn script_leads_back(way: &Path, root: &Path, build: &Path) -> Result<bool, String> {
+    let out = way.join("out");
+    let mut places = vec![root.to_owned(), build.to_owned()];
     // Not there when the script failed, or when the build stopped before it ran.
     let given = way.join("run/root-output");
     if given.is_file() {
-        // As Cargo gave them to the script, which may be by a link:
-        // `<build folder>/debug/build/<package>/<way>/out`.
+        // `out`, by the path that Cargo gave the script, which may have links.
         let given = PathBuf::from(read(&given)?);
-        let given = given.ancestors().nth(5).unwrap_or(&given);
-        let inside = build.strip_prefix(root).unwrap_or(Path::new(""));
-        let depth = if given.ends_with(inside) {
-            inside.iter().count()
-        } else {
-            0
-        };
-        add(given.ancestors().nth(depth).unwrap_or(given), given);
+        if real(&given) != real(&out) {
+            // The checkout was elsewhere then: what the script told and wrote
+            // of it may lead anywhere.
+            return Ok(true);
+        }
+        let is_a_place = |path: &&Path| [root, build].contains(&real(path).as_path());
+        places.extend(given.ancestors().filter(is_a_place).map(Path::to_owned));
         // `cargo::rerun-if-changed=<path>`, `cargo::rustc-flags=-L <path>`.
-        told = read(&way.join("run/stdout"))?;
+        let told = read(&way.join("run/stdout"))?;
+        if told.lines().any(|line| leads_into(line, root, build)) {
+            return Ok(true);
+        }
     }
-
-    // What the script told of the build folder is in the other's too, unless
-    // the path climbs out of it.
-    let told_of_the_checkout = told.lines().any(|line| {
-        let climbs = |build: &String| line.split(build).skip(1).any(|rest| rest.contains("/.."));
-        let elsewhere = builds.iter().fold(line.to_owned(), |line, build| {
-            line.replace(&format!("{build}/"), "")
-        });
-        builds.iter().any(climbs) || roots.iter().any(|root| elsewhere.contains(root))
+    // As a path is, and as `{:?}` writes it.
+    let texts = places.iter().flat_map(|place| {
+        let debug = format!("{place:?}");
+        [
+            place.to_string_lossy().into_owned(),
+            debug.trim_matches('"').to_owned(),
+        ]
     });
-    Ok(told_of_the_checkout || holds_one_of(&way.join("out"), &(&roots | &builds))?)
+    holds_one_of(&out, &texts.collect())
+}
+
+/// Whether a path in `line` leads into `root`, through links and `..` too, but
+/// not into `build`.
+fn leads_into(line: &str, root: &Path, build: &Path) -> bool {
+    line.match_indices('/').any(|(start, _)| {
+        // The line does not say where a path ends, as in
+        // `-L <path> -l static=name`, and its last part may be gone. So the
+        // longest that is there counts.
+        let text = &line[start..];
+        let ends = text.match_indices(|end: char| !end.is_alphanumeric());
+        ends.map(|(end, _)| end)
+            .chain([text.len()])
+            .rev()
+            .find_map(|end| fs::canonicalize(&text[..end]).ok())
+            .is_some_and(|path| path.starts_with(root) && !path.starts_with(build))
+    })
 }
 
 /// Whether a file in `folder`, at any depth, holds one of `texts`, or is a
