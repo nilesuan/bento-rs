@@ -681,6 +681,14 @@ async fn serve(
         tracing::info!("background workers off (APP_RUN_WORKERS=false): run `bento work`");
         Vec::new()
     };
+    let read_your_writes = resources.read_your_writes();
+    if let Some(windows) = &read_your_writes {
+        tracing::info!(
+            "a signed-in caller's reads go to the writers for {:?} after they write \
+             (DATABASE_READ_YOUR_WRITES_SECS), and other reads to the replicas",
+            windows.window()
+        );
+    }
     let health = Health::new(Some(Arc::new(resources)), Vec::new());
 
     let client_ip = match &config.http.client_ip_header {
@@ -724,6 +732,7 @@ async fn serve(
         introspection: config.http.graphql_introspection,
         openapi: config.http.openapi,
         request_limits,
+        read_your_writes,
     };
     let addr = config.http.addr();
     let listener = TcpListener::bind(addr)

@@ -5,6 +5,7 @@ use std::{
     error::Error as StdError,
     num::NonZeroU32,
     sync::Arc,
+    time::Duration,
 };
 
 use redis::RedisError;
@@ -16,7 +17,7 @@ use crate::{
         redis_connection_apart,
     },
     config::{Config, Endpoint},
-    database::{self, Database, Lending},
+    database::{self, Database, Lending, ReadYourWrites},
 };
 
 /// What a module is given: its database, and its cache.
@@ -49,6 +50,9 @@ pub struct Resources {
     /// Each distinct cache connection, with the variable that first named its
     /// URL.
     caches: Vec<(String, RedisConnection)>,
+    /// Where callers' windows of read-your-writes are kept: see
+    /// [`read_your_writes`](Self::read_your_writes).
+    read_your_writes: Option<ReadYourWrites>,
 }
 
 /// Names the variable at fault, never its URL, which may hold a password.
@@ -128,6 +132,7 @@ impl Resources {
                 cache_servers: BTreeMap::new(),
                 pools: Vec::new(),
                 caches: Vec::new(),
+                read_your_writes: None,
             },
         };
         for (name, module) in &config.modules {
@@ -165,7 +170,26 @@ impl Resources {
                 },
             );
         }
+        if config.keeps_read_your_writes() {
+            connections.resources.read_your_writes = Some(connections.read_your_writes(
+                config.cache.as_ref().map(|endpoints| &endpoints.writer),
+                config.database.read_your_writes,
+            )?);
+        }
         Ok(connections.resources)
+    }
+
+    /// Where callers' windows of read-your-writes are kept, for `server` to
+    /// send a caller's reads to the writers for
+    /// `DATABASE_READ_YOUR_WRITES_SECS` after they write. `None` when no
+    /// module reads from a replica, since every read is then the writer's,
+    /// and when the setting is 0: nothing asks a cache then.
+    ///
+    /// The windows are kept on the central cache server's writer
+    /// (`CACHE_URL`, never `CACHE_READ_URL`), which every instance shares;
+    /// without one, in this process's memory, which suits one instance.
+    pub fn read_your_writes(&self) -> Option<ReadYourWrites> {
+        self.read_your_writes.clone()
     }
 
     /// The database and cache of the module called `name`.
@@ -263,6 +287,27 @@ impl Connections {
             .caches
             .push((endpoint.variable.clone(), connection.clone()));
         Ok(connection)
+    }
+
+    /// Windows of `window`, on the cache server at `writer`, read and
+    /// written there alone, or in this process's memory without one.
+    fn read_your_writes(
+        &mut self,
+        writer: Option<&Endpoint>,
+        window: Duration,
+    ) -> Result<ReadYourWrites, ResourceError> {
+        let cache: Arc<dyn Cache> = match writer {
+            None => Arc::new(MemoryCache::default()),
+            Some(writer) => {
+                let connection = self.cache(writer)?;
+                Arc::new(RedisCache::new(
+                    &writer.variable,
+                    connection.clone(),
+                    connection,
+                ))
+            }
+        };
+        Ok(ReadYourWrites::new(cache, window))
     }
 }
 
@@ -432,6 +477,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn callers_windows_are_kept_only_where_a_module_reads_a_replica() {
+        let window = |vars: &[(&str, &str)]| {
+            resources(vars)
+                .unwrap()
+                .read_your_writes()
+                .map(|windows| windows.window())
+        };
+        let central = ("DATABASE_URL", "postgres://central/app");
+        let replica = ("DATABASE_READ_URL", "postgres://replica/app");
+        let secs = |secs| ("DATABASE_READ_YOUR_WRITES_SECS", secs);
+
+        assert_eq!(window(&[central]), None, "every read is the writer's");
+        assert_eq!(
+            window(&[central, ("DATABASE_READ_URL", "postgres://central/app")]),
+            None,
+            "the writer under another name"
+        );
+        assert_eq!(window(&[central, replica]), Some(Duration::from_secs(5)));
+        assert_eq!(
+            window(&[
+                central,
+                ("FILES_DATABASE_READ_URL", "postgres://files-replica/app")
+            ]),
+            Some(Duration::from_secs(5)),
+            "one module's own replica"
+        );
+        assert_eq!(
+            window(&[central, replica, secs("2")]),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(window(&[central, replica, secs("0")]), None, "turned off");
+    }
+
+    #[tokio::test]
+    async fn callers_windows_are_kept_on_the_central_cache_servers_writer() {
+        // Each module has a cache of its own, so that only the windows
+        // could use the central one.
+        let own_caches = [
+            ("DATABASE_URL", "postgres://central/app"),
+            ("CACHE_URL", "redis://central:6379"),
+            ("CACHE_READ_URL", "redis://central-replica:6379"),
+            ("ORDERS_CACHE_URL", "redis://orders:6379"),
+            ("FILES_CACHE_URL", "redis://files:6379"),
+        ];
+        let replica = [("DATABASE_READ_URL", "postgres://replica/app")];
+
+        let without = resources(&own_caches).unwrap();
+        let with = resources(&[&own_caches[..], &replica[..]].concat()).unwrap();
+
+        assert_eq!(caches(&without), ["FILES_CACHE_URL", "ORDERS_CACHE_URL"]);
+        assert_eq!(
+            caches(&with),
+            ["CACHE_URL", "FILES_CACHE_URL", "ORDERS_CACHE_URL"],
+            "the central server's writer, never its replica"
+        );
+    }
+
+    #[tokio::test]
     async fn a_cache_server_apart_has_a_pause_of_its_own() {
         // Nothing listens on port 1.
         let resources = resources(&[
@@ -468,6 +571,8 @@ mod tests {
     // In a module named after the service it needs, which CI selects it by
     // (xtask/src/integrations.rs).
     mod redis {
+        use uuid::Uuid;
+
         use super::*;
 
         #[tokio::test]
@@ -497,6 +602,31 @@ mod tests {
             assert_ne!(first, modules);
             assert_ne!(second, modules);
             assert_ne!(first, second);
+        }
+
+        /// A caller's next request may reach another instance than the one
+        /// that served their write.
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        async fn instances_that_share_the_central_cache_share_callers_windows() {
+            let instance = || {
+                resources(&[
+                    ("DATABASE_URL", "postgres://central/app"),
+                    ("DATABASE_READ_URL", "postgres://replica/app"),
+                    ("CACHE_URL", "redis://localhost:6379"),
+                ])
+                .unwrap()
+                .read_your_writes()
+                .expect("windows, with a replica")
+            };
+            let (one, other) = (instance(), instance());
+            let (ada, grace) = (Uuid::new_v4(), Uuid::new_v4());
+
+            one.wrote(ada).await;
+
+            assert!(other.must_read_writer(ada).await);
+            // Were the cache not read, hers would seem open too.
+            assert!(!other.must_read_writer(grace).await);
         }
 
         /// It lives on a thread of its own, so what keeps the runtime that
