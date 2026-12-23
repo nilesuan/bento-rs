@@ -80,7 +80,7 @@ Every table goes in the module's schema, and its primary key is made of UUIDs (`
 - `server/Cargo.toml`: depend on `billing-domain`, `billing-application`, `billing-infrastructure` and `billing-api`.
 - `server/src/modules.rs`:
   - if billing needs another module, implement billing's port in a bridge, `server/src/bridges/billing.rs` (with `pub mod billing;` in `server/src/bridges.rs`), using that module's contract, as `bridges/orders.rs` does for orders, and give it to `BillingUseCases::new`;
-  - add the module's repository to `Adapters` (`invoices: Arc<dyn InvoiceRepository>`), and create it in `Modules::postgres` on the module's database (`PgInvoiceRepository::new(database("billing")?)`) and in `Modules::in_memory_with_orders`, which every in-memory start goes through (`InMemoryInvoiceRepository::default()`);
+  - add the module's repository to `Adapters` (`invoices: Arc<dyn InvoiceRepository>`), and create it in `Modules::postgres` on the module's database (`PgInvoiceRepository::new(database("billing")?)`) and in `Modules::in_memory_with_revoked_tokens`, which every in-memory start goes through (`InMemoryInvoiceRepository::default()`);
   - build `BillingUseCases::new(authorizer.clone(), ...)` in `wire`, and return it in a new `pub billing: BillingUseCases` field of `Modules`;
   - add `billing_domain::authorization::MODULE_ACCESS` to `catalog()`, so that policies may name billing's actions and the module's built-in policies are installed;
   - if billing releases features, add `billing_domain::features::FEATURES` to `feature_catalog()`, and pass the flags to `BillingUseCases::new` as orders gets them;
@@ -147,16 +147,16 @@ Admins read, in one list, who did what to whom. A use case that succeeds leaves 
 - **It changes something that only admins may change until a policy says otherwise**, or who may do what: each time, whoever the caller is ([ADR 0049](../adr/0049-record-every-admin-action.md), [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). `UpdateFeature` does, in the features module.
 - **It changes a user's data in any other way**: only when someone else does it ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). `CancelOrder` does, and the copy brings it. What billing's erasure (step 6) or the `Sweeper` deletes leaves none ([ADR 0049](../adr/0049-record-every-admin-action.md), [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)).
 
-If billing has a use case of either kind:
+If billing has a use case of either kind, do what follows. A module that was not copied from orders also needs the `ChangeLog` port in `domain/src/ports.rs`, its `list` in both adapters (`platform::database::list_changes` in Postgres), and `application/src/change_records.rs`, as the features module has them.
 
-- **Make the table**, `billing.changes`, in a migration of its own. Every module's has the same columns and indexes, and a trigger that refuses to have a record edited or removed ([ADR 0046](../adr/0046-refuse-edits-to-records-of-changes.md)), so start from orders':
+- **Make the table**, `billing.changes`, in a migration of its own. Every module's has the same columns and indexes, and a trigger that refuses to have a record edited or removed ([ADR 0046](../adr/0046-refuse-edits-to-records-of-changes.md)), so start from the features module's:
 
   ```sh
-  sed 's/orders/billing/g' modules/orders/infrastructure/migrations/*_create_changes.sql \
+  sed 's/features/billing/g' modules/features/infrastructure/migrations/*_create_changes.sql \
     > "$(cargo xtask new-migration billing create_changes)"
   ```
 
-  Then correct its comments, which tell of cancelled orders. In `infrastructure/tests/postgres.rs`, `platform::testing::changes_refuse_edits(&pool, "billing.changes")` checks the trigger.
+  Then correct its comments, which tell of rollouts. In `infrastructure/tests/postgres.rs`, `platform::testing::changes_refuse_edits(&pool, "billing.changes")` checks the trigger.
 - **Make the record in the use case**: the caller, the action and the resource as it named them to the authorizer, the time from its `Clock`, and, where it is about someone, their id as its principal, such as the user whose data it is. A resource that the change creates goes by its own URN, not by its collection's, which is what the use case asked on (`urn:bento::billing:invoice/*`):
 
   ```rust
@@ -208,8 +208,8 @@ DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace 
 
 Then update what describes the modules:
 
-- [architecture.md](../architecture.md): its tables of [modules](../architecture.md#modules), of [actions, condition keys and built-in policies](../architecture.md#what-they-may-do), of [bridges](../architecture.md#talking-to-another-module), if billing has one, of [what is deleted after a retention period](../architecture.md#data), if the `Sweeper` deletes rows of billing's, and of [what each module erases](../architecture.md#erasing-a-user), and the [HTTP surface](../architecture.md#http-surface);
+- [architecture.md](../architecture.md): its tables of [modules](../architecture.md#modules), of [actions, condition keys and built-in policies](../architecture.md#what-they-may-do), of [bridges](../architecture.md#talking-to-another-module), if billing has one, of [what is deleted after a retention period](../architecture.md#data), if the `Sweeper` deletes rows of billing's, and of [what each module erases](../architecture.md#erasing-a-user), the [HTTP surface](../architecture.md#http-surface), and, if billing records changes, the paragraph "Changes are recorded" under [What they may do](../architecture.md#what-they-may-do);
 - `README.md`: its diagram, its list and its counts of modules;
-- the root's `AGENTS.md`: "What this is" and "Where things are". Keep it short, and run `cargo xtask architecture` again, which holds the root's and those on the way to any one folder, together, to 32,768 bytes;
-- `docs/product/`, if your project keeps it: the [data inventory](../product/privacy.md#data-inventory), for what billing keeps about users and what it records, the [data model](../product/data-model.md), the [API contract](../product/api-contract.md), the [C4 views](../product/c4.md), the [threat model](../product/threat-model.md), and, if billing keeps records of changes, the revokes for [two database roles](../product/build-and-deployment.md#two-database-roles), which name each module that does: run them for billing too, if your project uses those roles;
+- the root's `AGENTS.md`: "What this is" and "Where things are". Cut as many bytes there as you add: the root's and those on the way to any one folder may hold 32,768 bytes together, and are nearly there. Then run `cargo xtask architecture` again, which checks it;
+- `docs/product/`, if your project keeps it: the [data inventory](../product/privacy.md#data-inventory), for what billing keeps about users and what it records, the [data model](../product/data-model.md), the [API contract](../product/api-contract.md), the [C4 views](../product/c4.md) and the [threat model](../product/threat-model.md). There too, the first of the revokes for [two database roles](../product/build-and-deployment.md#two-database-roles) names each module that keeps records of changes. If your project uses those roles and these revokes, run them for billing once its migrations have run: the one on `billing._sqlx_migrations` whatever billing keeps, and the one on `billing.changes` if it keeps records;
 - `CHANGELOG.md`: an entry in its Unreleased section.
