@@ -133,6 +133,17 @@ async fn do_what_is_recorded() {
         );
     }
 
+    // A GraphQL operation of each type. The schema has no subscriptions, so
+    // that one fails.
+    for query in [
+        "query Named { __typename }",
+        "mutation { __typename }",
+        "subscription { __typename }",
+    ] {
+        let answer = app.graphql(query, json!({})).await;
+        assert!(answer.is_object(), "{query}: {answer}");
+    }
+
     // A try of a job for each way that one can end.
     let mut handlers = Handlers::default();
     handlers

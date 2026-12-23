@@ -22,6 +22,7 @@ src/attempts.rs        the identity module's limits on attempts: settings -> Att
                        the identity.attempts.refused metric, and the check of their script as serve and work start
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module
+src/graphql_telemetry.rs  each GraphQL operation's span and duration (ADR 0111)
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
 src/retention.rs       the Sweeper: every hour, runs each module's use case that deletes what it keeps past its retention period;
                        every minute, queues a job for each email that is overdue

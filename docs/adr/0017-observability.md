@@ -4,6 +4,7 @@
 - Date: 2026-12-04
 - Amended by [0103](0103-send-email-through-jobs.md): `jobs.try.duration`, by `job.kind`, replaces `notifications.deliveries`, and no worker of the notifications module counts deliveries any more
 - Amended by [0110](0110-promise-the-names-of-spans-metrics-and-attributes.md): the names of spans, metrics, attributes and resource attributes are promised across releases, and each process exports a `service.instance.id` of its own
+- Amended by [0111](0111-give-each-graphql-operation-a-span-and-a-duration.md): each GraphQL operation has a span inside its request's, and a duration, which say why a failed one failed
 
 ## Context
 
