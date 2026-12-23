@@ -96,13 +96,18 @@
 //! what the macro declared. Where a call may lead to more than one function,
 //! as to a helper with a version for each target, or to a field whose type a
 //! `cfg` chooses, it asks only if each of them asks, and only where every
-//! build has one of them: in a build with none, the prelude, a glob, a macro's
-//! item or a trait's method may answer it. A function or a type that several
+//! build that compiles the caller has one of them, as rustc needs what a
+//! function calls only where it compiles the function: a caller under
+//! `#[cfg(feature = "export")]` may call a helper under it, and a `use`, a
+//! field or a type that the call goes through need be there only where the
+//! caller is. In such a build with none, the prelude, a glob, a macro's item
+//! or a trait's method may answer it. A function or a type that several
 //! `use`s lead to is one, and the `use`s of a name in a module are followed
 //! once for each number of `use`s that led there, not once for each way: a
 //! chain of modules that each bring a name in by several `use`s, of which
 //! `cfg`s choose one, is read at once, as rustc reads it. A call that
-//! something else may answer in some build does not ask: one through a glob, a
+//! something else may answer in some build of the caller does not ask: one
+//! through a glob, a
 //! type alias, a `use` or a re-export of another crate's, or a module that a
 //! build may leave out or read from another file, but for the module that the
 //! path is written in and those around it, which each build that compiles the
@@ -184,7 +189,17 @@
 //! many as ten `cfg_attr`s on their own options give, the check tries none,
 //! and refuses the `mod`, as it cannot tell which file a build reads. A chain
 //! of files that each choose the next with two `cfg_attr`s, and so three
-//! places, the usual one too, is refused at its seventh `mod`, at once.
+//! places, the usual one too, is refused at its seventh `mod`, at once. It
+//! reads a `cfg` as rustc 1.97.0 does, one predicate and a comma after it or
+//! none, `cfg(not(test),)` as `cfg(not(test))`, and refuses a `mod` under one
+//! that it cannot read, which rustc refuses, as `cfg()` or `cfg(a, b)`, on the
+//! `mod`, on an inline module around it, or as its file's own `#![cfg]`: it
+//! cannot tell whether a build compiles the module. It parses each file once,
+//! and reads it once for each module that it may be and each way down to it:
+//! where modules beside each other may be read from the same files, each of
+//! which declares more, the ways multiply, and past 1024 files and `mod`s
+//! read again, it reads no more, and refuses each `mod` that it has yet to
+//! read, at once.
 //!
 //! It reads the items of each module that a build without `test` compiles,
 //! at the module's top level and in the modules declared inline there:
@@ -406,7 +421,7 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              that does not ask, or that something else may answer in some build, as another \
              crate's function or a trait's method may: through a name that only a glob brings \
              in, a type alias, a `use` or a re-export of another crate's, a module that some \
-             builds leave out or move, a function or a method that some builds lack, a field \
+             builds leave out or move, a function or a method that some builds of the caller lack, a field \
              that the caller cannot name, which Rust passes over for one that `Deref` gives, a \
              method that the caller cannot name, that only a trait gives, or whose `self` the \
              call does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
@@ -4854,7 +4869,7 @@ impl<'a> GetInvoice<'a> {{
             let found = problems(&[("get_invoice", &text)]);
             assert_eq!(found.len(), 1, "{text}");
             assert!(
-                found[0].contains("a function or a method that some builds lack"),
+                found[0].contains("a function or a method that some builds of the caller lack"),
                 "{}",
                 found[0]
             );

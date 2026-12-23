@@ -1522,7 +1522,8 @@ pub struct Declarations {
 
 /// A module that a build compiles, as [`declared`] reads it, whose file is
 /// not where rustc reads it from, which fails the build (E0583), or whose
-/// file the walk cannot name, or does not try to.
+/// file the walk cannot name, does not try to, or has yet to read where it
+/// stops.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Missing {
     /// The file that declares it.
@@ -1662,7 +1663,9 @@ impl Walk<'_> {
     /// or in the directory named `own` beside it, where it has one. `count`
     /// is how many places the `mod`s on its way from the root, and the
     /// inline modules around them, may give it, each the product of those
-    /// that the one before gives and its own ([`Self::places`]).
+    /// that the one before gives and its own ([`Self::places`]). Past
+    /// [`READS`] read again, it reads no more, and has each module that it
+    /// has yet to read missing ([`Missing::stopped`]).
     fn file(
         &mut self,
         file: &Path,
