@@ -416,12 +416,19 @@ mod tests {
     use super::*;
     use crate::{Fixture, generate::stand_in_left, new_module};
 
-    /// A copy of this workspace with a module `zoo`, which keeps arctic
-    /// foxes, as `cargo xtask new-module` leaves it.
-    fn with_a_zoo() -> Fixture {
+    /// A copy of this workspace with a module `menagerie`, which keeps arctic
+    /// foxes, as `cargo xtask new-module` leaves it. A project made from the
+    /// template runs these tests too, so the modules in them have names that
+    /// it gives none of its own.
+    fn with_a_menagerie() -> Fixture {
         let copy = Fixture::of_workspace();
-        new_module::write(&copy.0, "zoo", Some("arctic_fox"), UtcDateTime::UNIX_EPOCH)
-            .expect("a module");
+        new_module::write(
+            &copy.0,
+            "menagerie",
+            Some("arctic_fox"),
+            UtcDateTime::UNIX_EPOCH,
+        )
+        .expect("a module");
         copy
     }
 
@@ -442,7 +449,7 @@ mod tests {
     /// passes its tests, is for CI's last step of "Tests without services".
     #[test]
     fn each_kind_of_use_case_fits_a_new_module() {
-        let copy = with_a_zoo();
+        let copy = with_a_menagerie();
         let [paths, operations] = counts(&copy);
 
         for (use_case, file, finished) in [
@@ -451,10 +458,10 @@ mod tests {
             ("FeedArcticFox", "feed_arctic_fox.rs", false),
             ("MarkFedArcticFox", "mark_fed_arctic_fox.rs", false),
         ] {
-            let made = write(&copy.0, "zoo", use_case).expect("a use case");
+            let made = write(&copy.0, "menagerie", use_case).expect("a use case");
 
-            let file = Path::new("modules/zoo/application/src").join(file);
-            assert_eq!(made.action, format!("zoo:{use_case}"));
+            let file = Path::new("modules/menagerie/application/src").join(file);
+            assert_eq!(made.action, format!("menagerie:{use_case}"));
             assert_eq!(made.new_action, !finished, "lists ask to read each fox");
             assert_eq!(made.unfinished, (!finished).then(|| file.clone()));
             assert_eq!(made.written.new, [file]);
@@ -467,18 +474,26 @@ mod tests {
         assert_eq!(copy.new_violations(), [""; 0]);
     }
 
-    /// A lion of the sea's is no sea lion, and where the table has a bear
-    /// already, the den's is another.
+    /// An okapi of the vivarium's is no vivarium okapi, and where the table
+    /// has a quokka already, the terrarium's is another.
     #[test]
     fn a_row_asks_for_what_its_own_module_keeps() {
         let copy = Fixture::of_workspace();
-        let known = "\n// \"<bear>\", stands for another module's.\n";
+        let known = "\n// \"<quokka>\", stands for another module's.\n";
         copy.write(REFUSALS, &(copy.read(REFUSALS) + known));
         let mut rows = Vec::new();
         for (module, entity, row) in [
-            ("zoo", "sea_lion", "GET /api/v1/sea-lions/<sea-lion>"),
-            ("sea", "lion", "GET /api/v1/lions/<lion>"),
-            ("den", "bear", "GET /api/v1/bears/<den:bear>"),
+            (
+                "menagerie",
+                "vivarium_okapi",
+                "GET /api/v1/vivarium-okapis/<vivarium-okapi>",
+            ),
+            ("vivarium", "okapi", "GET /api/v1/okapis/<okapi>"),
+            (
+                "terrarium",
+                "quokka",
+                "GET /api/v1/quokkas/<terrarium:quokka>",
+            ),
         ] {
             new_module::write(&copy.0, module, Some(entity), UtcDateTime::UNIX_EPOCH)
                 .expect("a module");
@@ -514,8 +529,8 @@ mod tests {
     /// What it refuses, it refuses before it writes anything.
     #[test]
     fn a_use_case_that_the_command_cannot_write_is_refused() {
-        let copy = with_a_zoo();
-        write(&copy.0, "zoo", "GetArcticFox").expect("a use case");
+        let copy = with_a_menagerie();
+        write(&copy.0, "menagerie", "GetArcticFox").expect("a use case");
         copy.write(
             "server/openapi.json",
             r#"{ "paths": { "/api/v1/arctic-foxes/{id}/feed": { "post": {} } } }"#,
@@ -524,15 +539,19 @@ mod tests {
             "server/schema.graphql",
             "type Mutation {\n\tdeleteArcticFox(id: UUID!): Boolean!\n}\n",
         );
-        copy.write("modules/cave/domain/src/lib.rs", "");
+        copy.write("modules/terrarium/domain/src/lib.rs", "");
+        copy.write(
+            "modules/aviary/domain/src/ports.rs",
+            "pub trait HoopoeRepository {}\n",
+        );
         // Written by hand, a module may keep what `new-module` refuses.
         let word = |text| Name::snake(text).expect("a word");
-        let by_hand = Names::of(&copy.0, &word("den"), &word("hidden"))
+        let by_hand = Names::of(&copy.0, &word("vivarium"), &word("hidden"))
             .expect("the project has a name")
             .with_text("<row-id>", "<hidden>")
             .with_text("…", "id");
         copy.write(
-            "modules/den/domain/src/ports.rs",
+            "modules/vivarium/domain/src/ports.rs",
             "pub trait HiddenRepository {\n",
         );
         for (path, text) in NEEDS {
@@ -540,36 +559,53 @@ mod tests {
             let known = fs::read_to_string(copy.0.join(&path)).unwrap_or_default();
             copy.write(&path, &format!("{known}{}\n", by_hand.fill(text)));
         }
-        new_module::write(&copy.0, "pond", Some("frog"), UtcDateTime::UNIX_EPOCH)
-            .expect("a module");
-        let rest = "modules/pond/api/src/rest.rs";
+        new_module::write(
+            &copy.0,
+            "formicarium",
+            Some("axolotl"),
+            UtcDateTime::UNIX_EPOCH,
+        )
+        .expect("a module");
+        let rest = "modules/formicarium/api/src/rest.rs";
         copy.write(rest, &format!("use std::path::Path;\n{}", copy.read(rest)));
         let files = || crate::links::files(&copy.0, &mut Vec::new());
         let before = files();
         for (module, use_case, why) in [
-            ("shop", "GetHat", "there is no module `shop`"),
-            ("cave", "GetEcho", "the module `cave` keeps nothing"),
-            ("zoo", "getArcticFox", "a use case is named by a verb"),
-            ("zoo", "ArcticFox", "a use case is named by a verb"),
-            ("zoo", "GetPenguin", "The module `zoo` keeps `ArcticFox`"),
-            ("zoo", "CreateArcticFox", "acts on no one `ArcticFox`"),
-            ("zoo", "ListArcticFox", "acts on no one `ArcticFox`"),
-            ("zoo", "GetArcticFox", "get_arctic_fox.rs is there already"),
+            ("kernel", "GetHat", "there is no module `kernel`"),
             (
-                "zoo",
+                "terrarium",
+                "GetGecko",
+                "the module `terrarium` keeps nothing",
+            ),
+            ("menagerie", "getArcticFox", "a use case is named by a verb"),
+            ("menagerie", "ArcticFox", "a use case is named by a verb"),
+            (
+                "menagerie",
+                "GetPenguin",
+                "The module `menagerie` keeps `ArcticFox`",
+            ),
+            ("menagerie", "CreateArcticFox", "acts on no one `ArcticFox`"),
+            ("menagerie", "ListArcticFox", "acts on no one `ArcticFox`"),
+            (
+                "menagerie",
+                "GetArcticFox",
+                "get_arctic_fox.rs is there already",
+            ),
+            (
+                "menagerie",
                 "FeedArcticFox",
                 "has `POST /api/v1/arctic-foxes/{id}/feed`",
             ),
             (
-                "zoo",
+                "menagerie",
                 "DeleteArcticFox",
                 "has `Mutation.deleteArcticFox` already",
             ),
-            ("users", "JuggleUser", "which the command's use cases need"),
-            ("den", "FindHidden", "`hidden` would mean two things"),
+            ("aviary", "GetHoopoe", "which the command's use cases need"),
+            ("vivarium", "FindHidden", "`hidden` would mean two things"),
             (
-                "pond",
-                "FindFrog",
+                "formicarium",
+                "FindAxolotl",
                 "rest.rs imports `std::path::Path`, so `Path` would mean two",
             ),
         ] {

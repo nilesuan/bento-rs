@@ -292,11 +292,7 @@ pub fn write(
 
     let files = templates(root, "module")?;
     if let Some(why) = clash(root, &files, &names)? {
-        return Err(format!(
-            "the module cannot call what it keeps `{}`: {why}. Give it another name with \
-             `--entity`, such as one of two words: `--entity line_item`",
-            entity.to_snake()
-        ));
+        return Err(not_called(&entity, &why));
     }
 
     let mut plan = Plan::new(root, names);
@@ -365,16 +361,27 @@ fn is_rust_keyword(text: &str) -> bool {
 /// plural of.
 fn entity_name(module: &Name, given: Option<&str>) -> Result<Name, String> {
     let entity = named_or_only(&module.to_snake(), given)?;
-    for name in [entity.to_snake(), entity.plural().to_snake()] {
-        if is_rust_keyword(&name) {
-            return Err(format!(
-                "the module cannot call what it keeps `{}`: Rust keeps `{name}` for itself. Give \
-                 it another name with `--entity`, such as one of two words: `--entity line_item`",
-                entity.to_snake()
-            ));
-        }
-    }
-    Ok(entity)
+    let (one, several) = (entity.to_snake(), entity.plural().to_snake());
+    let why = if let Some(name) = [&one, &several]
+        .into_iter()
+        .find(|name| is_rust_keyword(name))
+    {
+        format!("Rust keeps `{name}` for itself")
+    } else if ["lib", "main"].contains(&one.as_str()) {
+        format!("Cargo takes a src/{one}.rs for the root of a crate")
+    } else {
+        return Ok(entity);
+    };
+    Err(not_called(&entity, &why))
+}
+
+/// That what a module keeps cannot be called `entity`, and what to do.
+fn not_called(entity: &Name, why: &str) -> String {
+    format!(
+        "the module cannot call what it keeps `{}`: {why}. Give it another name with `--entity`, \
+         such as one of two words: `--entity line_item`",
+        entity.to_snake()
+    )
 }
 
 fn named_or_only(module: &str, given: Option<&str>) -> Result<Name, String> {
@@ -497,6 +504,11 @@ fn clash(root: &Path, files: &[(String, String)], names: &Names) -> Result<Optio
         return Ok(taken(&field, MODULES));
     }
 
+    // Every schema has these, so the server leaves them out of the file.
+    let name = names.fill("TinyWidget");
+    if ["Boolean", "Float", "ID", "Int", "String"].contains(&name.as_str()) {
+        return Ok(Some(format!("GraphQL has a type `{name}` of its own")));
+    }
     let schema = read("server/schema.graphql");
     let of_schema = names_in_schema(&schema);
     for name in [
@@ -649,7 +661,7 @@ mod tests {
     fn a_new_module_fits_this_workspace() {
         let copy = Fixture::of_workspace();
 
-        let made = write(&copy.0, "zoo", Some("arctic_fox"), noon()).expect("a module");
+        let made = write(&copy.0, "menagerie", Some("arctic_fox"), noon()).expect("a module");
 
         assert_eq!(made.entity, "ArcticFox");
         assert_eq!(
@@ -658,10 +670,13 @@ mod tests {
              xtask/src/new_module.rs, where each of these goes"
         );
         let migration =
-            "modules/zoo/infrastructure/migrations/20270101120000_create_arctic_foxes.sql";
+            "modules/menagerie/infrastructure/migrations/20270101120000_create_arctic_foxes.sql";
         assert!(made.written.new.contains(&migration.into()), "{made:#?}");
         let modules = migrations::modules(&copy.0).expect("the modules");
-        assert_eq!(migrations::lint("zoo", &modules, &copy.read(migration)), []);
+        assert_eq!(
+            migrations::lint("menagerie", &modules, &copy.read(migration)),
+            []
+        );
         assert_eq!(stand_in_left(&copy, &made.written), None);
         assert_eq!(copy.new_violations(), [""; 0]);
     }
@@ -705,52 +720,70 @@ mod tests {
         let retired = "RETIRED_BUILT_IN_POLICIES: &[&str] = &[";
         let modules = copy
             .read(MODULES)
-            .replace(retired, &format!("{retired}\"CircusSelfService\", "));
+            .replace(retired, &format!("{retired}\"VivariumSelfService\", "));
         copy.write(MODULES, &modules);
         let files = || crate::links::files(&copy.0, &mut Vec::new());
         let before = files();
         for (module, entity, why) in [
-            ("Zoo", None, "one word of lower-case letters"),
+            ("Menagerie", None, "one word of lower-case letters"),
             ("pet_shop", None, "one word of lower-case letters"),
-            ("users", None, "there is a module `users` already"),
+            ("access", None, "there is a module `access` already"),
             ("match", None, "Rust keeps it for itself"),
             ("gen", None, "Rust keeps it for itself"),
             ("order", None, "Postgres reserves it"),
             ("kernel", None, "something else in the workspace"),
             ("queue", None, "has a field `queue` that is no module's"),
-            ("circus", None, "a retired name is never used again"),
-            ("zoo", Some("sea-lion"), "words of lower-case letters"),
-            ("zoo", Some("type"), "Rust keeps `type` for itself"),
+            ("vivarium", None, "a retired name is never used again"),
+            ("menagerie", Some("sea-lion"), "words of lower-case letters"),
+            ("menagerie", Some("type"), "Rust keeps `type` for itself"),
+            ("menagerie", Some("main"), "Cargo takes a src/main.rs for"),
             // In its own code, in its use cases', in the server's, and in
             // both of its APIs.
             (
-                "zoo",
+                "menagerie",
                 Some("owner"),
-                "`OwnerId` would mean two things in modules/zoo/",
+                "`OwnerId` would mean two things in modules/menagerie/",
             ),
             (
-                "zoo",
+                "menagerie",
                 Some("hidden"),
                 "`hidden` would mean two things in what `cargo xtask new-use-case`",
             ),
             (
-                "zoo",
+                "menagerie",
                 Some("role"),
                 "server/src/modules.rs has `RoleRepository`",
             ),
             (
-                "zoo",
+                "menagerie",
                 Some("feature"),
                 "server/src/modules.rs has `features`",
             ),
-            ("zoo", Some("me"), "server/schema.graphql has `Query.me`"),
             (
-                "zoo",
+                "menagerie",
+                Some("me"),
+                "server/schema.graphql has `Query.me`",
+            ),
+            (
+                "menagerie",
                 Some("session"),
                 "server/schema.graphql has `Session`",
             ),
-            ("zoo", Some("job"), "server/openapi.json has `/api/v1/jobs`"),
-            ("zoo", Some("member"), "server/openapi.json has `MemberDto`"),
+            (
+                "menagerie",
+                Some("float"),
+                "GraphQL has a type `Float` of its own",
+            ),
+            (
+                "menagerie",
+                Some("job"),
+                "server/openapi.json has `/api/v1/jobs`",
+            ),
+            (
+                "menagerie",
+                Some("member"),
+                "server/openapi.json has `MemberDto`",
+            ),
         ] {
             let refused = write(&copy.0, module, entity, noon()).expect_err(why);
             assert!(refused.contains(why), "{module} {entity:?}: {refused}");

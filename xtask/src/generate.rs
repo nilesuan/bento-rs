@@ -631,16 +631,24 @@ impl<'a> Plan<'a> {
     /// Imports `name` of `from`, a crate or a module of one, into the Rust
     /// file at `path`, unless the file imports it already. It refuses a file
     /// that imports something else as `name`, which the plan's code would then
-    /// mean.
+    /// mean, or that imports it for some builds, such as the tests'.
     pub fn import(&mut self, path: &str, from: &str, name: &str) -> Result<(), String> {
         let file = self.fill(path);
         let text = self.read(path)?;
         let code =
             syn::parse_file(text).map_err(|err| format!("{file} is not Rust code: {err}"))?;
         let wanted = format!("{from}::{name}");
-        match imports(&code).find_map(|import| brought_in(&import.tree, name)) {
-            Some(known) if known == wanted => {}
-            Some(known) => {
+        let known = imports(&code).find_map(|import| {
+            let known = brought_in(&import.tree, name)?;
+            let sometimes = import.attrs.iter().any(|attr| attr.path().is_ident("cfg"));
+            Some((known, sometimes))
+        });
+        match known {
+            Some((known, true)) => {
+                return Err(format!("{file} imports `{known}` in some builds only"));
+            }
+            Some((known, false)) if known == wanted => {}
+            Some((known, false)) => {
                 return Err(format!(
                     "{file} imports `{known}`, so `{name}` would mean two things there"
                 ));
@@ -1297,20 +1305,31 @@ mod tests {
     }
 
     #[test]
-    fn a_name_that_a_file_imports_from_elsewhere_is_refused() {
-        for (text, known) in [
-            ("use std::path::{self, Path};\n", "std::path::Path"),
-            ("use uuid::{Uuid as Path};\n", "uuid::Uuid"),
-            ("use web::old::Path;\nuse web::Json;\n", "web::old::Path"),
+    fn a_name_that_a_file_imports_from_elsewhere_or_for_some_builds_is_refused() {
+        for (text, why) in [
+            (
+                "use std::path::{self, Path};\n",
+                "imports `std::path::Path`, so `Path` would mean two things there",
+            ),
+            (
+                "use uuid::{Uuid as Path};\n",
+                "imports `uuid::Uuid`, so `Path` would mean two things there",
+            ),
+            (
+                "use web::old::Path;\nuse web::Json;\n",
+                "imports `web::old::Path`, so `Path` would mean two things there",
+            ),
+            (
+                "use web::Json;\n#[cfg(test)]\nuse web::Path;\n",
+                "imports `web::Path` in some builds only",
+            ),
         ] {
             let project = Fixture::new();
             project.write("known.rs", text);
             let mut plan = Plan::new(&project.0, Names::default());
             assert_eq!(
                 plan.import("known.rs", "web", "Path"),
-                Err(format!(
-                    "known.rs imports `{known}`, so `Path` would mean two things there"
-                ))
+                Err(format!("known.rs {why}"))
             );
         }
     }
