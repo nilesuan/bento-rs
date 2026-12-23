@@ -440,6 +440,12 @@ impl<'r> Decode<'r, Postgres> for PgTimestamp {
 /// the filter's columns, then the time and the id, lets Postgres seek to
 /// the cursor: `CREATE INDEX … ON orders (customer_id, placed_at, id)`.
 ///
+/// A cursor is only a position, which a client may have made up, and its
+/// time may be one that Postgres does not hold ([`PgTimestamp::holds`]), and
+/// would refuse, from before 4714 BC. Every row is newer than that one, so
+/// it is not bound: the page after it is empty, and the page before it holds
+/// the oldest rows, as [`PageRequest::read`] gives them in memory.
+///
 /// The column names go into the SQL as they are written, so they are
 /// `'static`: names from code, never from a request. The cursor's values
 /// are bound.
@@ -454,13 +460,22 @@ pub fn push_page(
         Direction::Backward => (">", "ASC"),
     };
     if let Some(position) = page.position::<TimeAndId>()? {
-        query
-            .push(if filtered { " AND (" } else { " WHERE (" })
-            .push(format_args!("{time}, {id}) {operator} ("))
-            .push_bind(PgTimestamp::from(position.time))
-            .push(", ")
-            .push_bind(position.id)
-            .push(")");
+        query.push(if filtered { " AND " } else { " WHERE " });
+        if PgTimestamp::holds(position.time) {
+            query
+                .push(format_args!("({time}, {id}) {operator} ("))
+                .push_bind(PgTimestamp::from(position.time))
+                .push(", ")
+                .push_bind(position.id)
+                .push(")");
+        } else {
+            // Every row is newer than the cursor. So going forward, toward
+            // older rows, none is past it; going backward, each one is.
+            query.push(match page.direction() {
+                Direction::Forward => "FALSE",
+                Direction::Backward => "TRUE",
+            });
+        }
     }
     query
         .push(format_args!(
@@ -700,6 +715,32 @@ mod tests {
             "SELECT * FROM orders WHERE customer_id = $1 AND (placed_at, id) > ($2, $3) \
              ORDER BY placed_at ASC, id ASC LIMIT $4"
         );
+    }
+
+    #[test]
+    fn a_page_binds_no_time_that_postgres_does_not_hold() {
+        let cursor = |time| TimeAndId::new(time, Uuid::nil()).to_cursor();
+        // 4714-11-24T00:00:00Z BC, the earliest that it holds, and the
+        // microsecond before it.
+        let earliest = cursor(at(-210_866_803_200, 0));
+        let before = cursor(at(-210_866_803_201, 999_999_000));
+
+        assert_eq!(
+            sql(&PageRequest::after(earliest, 5).unwrap(), false),
+            "SELECT * FROM orders WHERE (placed_at, id) < ($1, $2) \
+             ORDER BY placed_at DESC, id DESC LIMIT $3"
+        );
+        for cursor in [before, cursor(Timestamp::MIN)] {
+            assert_eq!(
+                sql(&PageRequest::after(cursor.clone(), 5).unwrap(), false),
+                "SELECT * FROM orders WHERE FALSE ORDER BY placed_at DESC, id DESC LIMIT $1"
+            );
+            assert_eq!(
+                sql(&PageRequest::before(cursor, 5).unwrap(), true),
+                "SELECT * FROM orders WHERE customer_id = $1 AND TRUE \
+                 ORDER BY placed_at ASC, id ASC LIMIT $2"
+            );
+        }
     }
 
     #[test]
