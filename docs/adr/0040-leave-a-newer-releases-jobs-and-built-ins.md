@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-06
 - Amends [0019](0019-background-jobs.md), [0020](0020-jobs-on-sqs.md) and [0032](0032-retire-built-ins-by-name.md)
+- Amended by [0103](0103-send-email-through-jobs.md): a worker whose handler puts its job off gives the job back through `JobQueue::pass_over` too, with no `since`, which forgets an earlier pass-over as `retry` does
 
 ## Context
 
