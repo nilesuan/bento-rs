@@ -641,7 +641,7 @@ enum Given {
 /// Whether `attrs` leave their item in `build`, in a crate that may take
 /// the names that `taken` says: false when a `cfg` among them, or one that a
 /// `cfg_attr` gives, leaves it out there, or the built-in `#[test]` does.
-pub(crate) fn compiled(attrs: &[syn::Attribute], build: Build<'_>, taken: Taken) -> bool {
+pub(crate) fn compiled(attrs: &[syn::Attribute], build: Build<'_>, taken: &Taken) -> bool {
     attributes_in(attrs, build, taken).is_some()
 }
 
@@ -652,8 +652,11 @@ pub(crate) fn compiled(attrs: &[syn::Attribute], build: Build<'_>, taken: Taken)
 /// `#[core::prelude::v1::test]` as a path through the `core` that the
 /// module declares or brings in. A glob that brings in a `test`, or a macro
 /// that writes a `use` of one, makes the attribute ambiguous, and rustc
-/// refuses it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// refuses it. And the names by which the crate may bring in the built-in
+/// one under another name, as `use std::prelude::rust_2024::test as
+/// only_in_tests;` does: rustc 1.97.0 reads `#[only_in_tests]` there as
+/// `#[test]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Taken {
     /// Whether the crate brings in a `test` by a `use`, or loads macros by
     /// `#[macro_use] extern crate`, anywhere.
@@ -661,6 +664,25 @@ pub(crate) struct Taken {
     /// Whether it declares, brings in, or names by `extern crate … as`, a
     /// `core` or a `std` anywhere.
     pub(crate) prelude: bool,
+    /// The names, as [`name_of`] gives them, that a `use` of the crate
+    /// brings in, anywhere, for a path whose last name is `test`, or is one
+    /// of these, renamed or not: `only_in_tests` after `use
+    /// std::prelude::rust_2024::test as only_in_tests;`, and after `use
+    /// shim::only_in_tests;` too, or a glob of `shim`, which brings it in by
+    /// that name. Each may be the built-in `#[test]`.
+    pub(crate) tests: BTreeSet<String>,
+}
+
+impl Taken {
+    /// Whether `name`, an attribute's last, as [`name_of`] gives it, may be
+    /// the built-in `#[test]` that a `use` brings in under another name
+    /// ([`Self::tests`]): one of those names, or one that is not all ASCII
+    /// where one of them is not either, since rustc compares names after
+    /// Unicode's normalization, NFC, which the check does not do.
+    pub(crate) fn may_name_a_test(&self, name: &str) -> bool {
+        self.tests.contains(name)
+            || !name.is_ascii() && self.tests.iter().any(|test| !test.is_ascii())
+    }
 }
 
 /// The preludes of `core` and `std` that hold the built-in `#[test]` in
@@ -683,7 +705,7 @@ const PRELUDES: [&str; 6] = [
 /// the crate takes `core` or `std` ([`Taken::prelude`]). Another crate's
 /// attribute of that name, such as `#[tokio::test]` or a `test` that a `use`
 /// brings in, may leave the item in, whatever it writes.
-fn is_the_test_attribute(path: &syn::Path, taken: Taken) -> bool {
+fn is_the_test_attribute(path: &syn::Path, taken: &Taken) -> bool {
     if path
         .segments
         .iter()
@@ -694,7 +716,7 @@ fn is_the_test_attribute(path: &syn::Path, taken: Taken) -> bool {
     let names: Vec<String> = path
         .segments
         .iter()
-        .map(|segment| segment.ident.unraw().to_string())
+        .map(|segment| name_of(&segment.ident))
         .collect();
     match names.as_slice() {
         [name] => path.leading_colon.is_none() && name == "test" && !taken.test,
@@ -709,13 +731,16 @@ fn is_the_test_attribute(path: &syn::Path, taken: Taken) -> bool {
     }
 }
 
-/// Whether `attrs` leave their item in every build without `test`, as far
-/// as their syntax shows: each `cfg` among them holds in all of them, and
-/// so does each that a `cfg_attr` gives where its own condition may hold.
-/// False where that depends on another option, such as a feature or the
-/// target, and for a `cfg` or `cfg_attr` that does not parse.
-pub(crate) fn always_compiled(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().all(|attr| kept_outside_tests(&attr.meta))
+/// Whether `attrs` leave their item in every build without `test`, in a
+/// crate that may take the names that `taken` says, as far as their syntax
+/// shows: each `cfg` among them holds in all of them, and so does each that
+/// a `cfg_attr` gives where its own condition may hold, and none marks a
+/// test. False where that depends on another option, such as a feature or
+/// the target, and for a `cfg` or `cfg_attr` that does not parse.
+pub(crate) fn always_compiled(attrs: &[syn::Attribute], taken: &Taken) -> bool {
+    attrs
+        .iter()
+        .all(|attr| kept_outside_tests(&attr.meta, taken))
 }
 
 /// The builds that keep an item, as the `cfg`s and `cfg_attr`s among its
@@ -725,12 +750,19 @@ pub(crate) fn always_compiled(attrs: &[syn::Attribute]) -> bool {
 pub(crate) struct Condition(Predicate);
 
 impl Condition {
-    /// That of an item whose attributes are `attrs`. A `cfg` or a
-    /// `cfg_attr` that does not parse keeps it in no build.
-    pub(crate) fn of(attrs: &[syn::Attribute]) -> Self {
+    /// That of an item whose attributes are `attrs`, in a crate that may
+    /// take the names that `taken` says. A `cfg` or a `cfg_attr` that does
+    /// not parse keeps it in no build.
+    pub(crate) fn of(attrs: &[syn::Attribute], taken: &Taken) -> Self {
         Self(Predicate::All(
-            attrs.iter().map(|attr| keeps(&attr.meta)).collect(),
+            attrs.iter().map(|attr| keeps(&attr.meta, taken)).collect(),
         ))
+    }
+
+    /// That of an item without attributes, which every build keeps where it
+    /// keeps the items around it.
+    pub(crate) fn everywhere() -> Self {
+        Self(Predicate::All(Vec::new()))
     }
 
     /// That of an item inside another, whose condition is `self`, with
@@ -777,25 +809,43 @@ pub(crate) fn one_always<'a>(each: impl IntoIterator<Item = &'a Condition>) -> b
     })
 }
 
-/// Whether `path`, an attribute's, is `name`, as rustc reads it: `cfg` is
-/// `#[r#cfg(…)]` too. `cfg`, `cfg_attr`, `ignore` and `path` are named by
-/// their name alone, never by a path to them.
-fn is_named(path: &syn::Path, name: &str) -> bool {
-    path.get_ident().is_some_and(|ident| ident.unraw() == name)
+/// The name that `ident` writes, as Rust compares names: `check` for
+/// `r#check` too, which takes the same name, and `K` for the Kelvin sign,
+/// `\u{212a}`, which rustc reads as `K`, as it compares names after
+/// Unicode's normalization, NFC. Of the characters that a name may hold, NFC
+/// makes no other ASCII, in Unicode 15.1, so a name that is not all ASCII
+/// here is no ASCII name to rustc either; but two that are not may be one,
+/// which the checks do not tell, as `che\u{301}ck`, written with a
+/// combining accent, and `ch\u{e9}ck`.
+pub(crate) fn name_of(ident: &syn::Ident) -> String {
+    ident.unraw().to_string().replace('\u{212a}', "K")
 }
 
-/// Whether `path`, an attribute's, may mark a test: `#[test]`, however a
-/// path names it, as `#[r#test]` or `#[core::prelude::v1::test]` do, or
-/// another attribute whose last name is `test`, such as `#[tokio::test]`,
-/// which puts `#[test]` on the function it writes. rustc compiles a test
+/// Whether `path`, an attribute's, is `name`, as rustc reads it: `cfg` is
+/// `#[r#cfg(…)]` too. `cfg`, `cfg_attr`, `ignore` and `path` are named by
+/// their name alone, never by a path to them, and rustc 1.97.0 refuses a
+/// `use` that brings in `cfg` or `cfg_attr` for an attribute.
+fn is_named(path: &syn::Path, name: &str) -> bool {
+    path.get_ident().is_some_and(|ident| name_of(ident) == name)
+}
+
+/// Whether `path`, an attribute's, may mark a test, in a crate that may take
+/// the names that `taken` says: `#[test]`, however a path names it, as
+/// `#[r#test]` or `#[core::prelude::v1::test]` do, or another attribute
+/// whose last name is `test`, such as `#[tokio::test]`, which puts `#[test]`
+/// on the function it writes, or one whose last name a `use` of the crate
+/// may bring in for the built-in one ([`Taken::tests`]), as
+/// `#[only_in_tests]` or `#[shim::only_in_tests]` after `use
+/// std::prelude::rust_2024::test as only_in_tests;`. rustc compiles a test
 /// only in a build with `test`, as if `#[cfg(test)]` were on it, so no
 /// build without `test` is known to keep an item that such an attribute
-/// marks; but only the built-in one ([`is_the_test_attribute`]) is known to
-/// leave it out.
-fn marks_a_test(path: &syn::Path) -> bool {
-    path.segments
-        .last()
-        .is_some_and(|segment| segment.ident.unraw() == "test")
+/// marks; but only the built-in one, by the names that
+/// [`is_the_test_attribute`] reads, is known to leave it out.
+fn marks_a_test(path: &syn::Path, taken: &Taken) -> bool {
+    path.segments.last().is_some_and(|segment| {
+        let name = name_of(&segment.ident);
+        name == "test" || taken.may_name_a_test(&name)
+    })
 }
 
 /// What a `cfg` on an item that `#[test]` marks would test.
@@ -803,13 +853,13 @@ fn test() -> Predicate {
     Predicate::Option("test".to_owned(), None)
 }
 
-/// Where `meta`, an attribute, keeps its item: everywhere, but for a `cfg`
-/// or a `cfg_attr` that may give one, and a test's, which keeps it where
-/// `test` holds, and nowhere for one that does not parse, which rustc
-/// refuses.
-fn keeps(meta: &syn::Meta) -> Predicate {
+/// Where `meta`, an attribute, keeps its item, in a crate that may take the
+/// names that `taken` says: everywhere, but for a `cfg` or a `cfg_attr` that
+/// may give one, and a test's, which keeps it where `test` holds, and
+/// nowhere for one that does not parse, which rustc refuses.
+fn keeps(meta: &syn::Meta, taken: &Taken) -> Predicate {
     let path = meta.path();
-    if marks_a_test(path) {
+    if marks_a_test(path, taken) {
         return test();
     }
     if !is_named(path, "cfg") && !is_named(path, "cfg_attr") {
@@ -826,17 +876,24 @@ fn keeps(meta: &syn::Meta) -> Predicate {
     match list.parse_args::<CfgAttr>() {
         Ok(cfg_attr) => Predicate::Any(vec![
             Predicate::Not(Box::new(cfg_attr.predicate)),
-            Predicate::All(cfg_attr.attributes.iter().map(keeps).collect()),
+            Predicate::All(
+                cfg_attr
+                    .attributes
+                    .iter()
+                    .map(|meta| keeps(meta, taken))
+                    .collect(),
+            ),
         ]),
         Err(_) => Predicate::Literal(false),
     }
 }
 
 /// Whether `meta`, an attribute, leaves its item in every build without
-/// `test`: not a test's.
-fn kept_outside_tests(meta: &syn::Meta) -> bool {
+/// `test`, in a crate that may take the names that `taken` says: not a
+/// test's.
+fn kept_outside_tests(meta: &syn::Meta, taken: &Taken) -> bool {
     let path = meta.path();
-    if marks_a_test(path) {
+    if marks_a_test(path, taken) {
         return false;
     }
     if !is_named(path, "cfg") && !is_named(path, "cfg_attr") {
@@ -852,7 +909,10 @@ fn kept_outside_tests(meta: &syn::Meta) -> bool {
     }
     list.parse_args::<CfgAttr>().is_ok_and(|cfg_attr| {
         cfg_attr.predicate.outside_tests() == Some(false)
-            || cfg_attr.attributes.iter().all(kept_outside_tests)
+            || cfg_attr
+                .attributes
+                .iter()
+                .all(|meta| kept_outside_tests(meta, taken))
     })
 }
 
@@ -860,7 +920,7 @@ fn kept_outside_tests(meta: &syn::Meta) -> bool {
 /// looks for, in a crate that may take the names that `taken` says: `None`
 /// when a `cfg` among them leaves the item out there, and otherwise the
 /// others, each `cfg_attr` replaced by what it gives there.
-fn attributes_in(attrs: &[syn::Attribute], build: Build<'_>, taken: Taken) -> Option<Vec<Given>> {
+fn attributes_in(attrs: &[syn::Attribute], build: Build<'_>, taken: &Taken) -> Option<Vec<Given>> {
     let mut given = Vec::new();
     attrs
         .iter()
@@ -874,7 +934,7 @@ fn attributes_in(attrs: &[syn::Attribute], build: Build<'_>, taken: Taken) -> Op
 /// built-in `#[test]` where `test` does not; another attribute named `test`
 /// holds, since what it writes is not known. One that does not parse, which
 /// rustc refuses, holds.
-fn give(meta: &syn::Meta, build: Build<'_>, taken: Taken, given: &mut Vec<Given>) -> bool {
+fn give(meta: &syn::Meta, build: Build<'_>, taken: &Taken, given: &mut Vec<Given>) -> bool {
     if is_the_test_attribute(meta.path(), taken) {
         return build.holds(&test());
     }
@@ -963,7 +1023,7 @@ struct Inline {
 fn read(contents: &str, build: Build<'_>) -> Option<Read> {
     let file = syn::parse_file(contents).ok()?;
     let mut read = Read::default();
-    if attributes_in(&file.attrs, build, Taken::default()).is_none() {
+    if attributes_in(&file.attrs, build, &Taken::default()).is_none() {
         return Some(read);
     }
     collect(&file.items, build, &mut Vec::new(), &mut read).then_some(read)
@@ -981,7 +1041,7 @@ fn collect(
     for item in items {
         match item {
             syn::Item::Mod(module) => {
-                let Some(attrs) = attributes_in(&module.attrs, build, Taken::default()) else {
+                let Some(attrs) = attributes_in(&module.attrs, build, &Taken::default()) else {
                     continue;
                 };
                 // rustc reads `mod r#match;` from match.rs: `r#match` is
@@ -1040,7 +1100,7 @@ fn collect(
                 }
             }
             syn::Item::Fn(function) => {
-                let Some(attrs) = attributes_in(&function.attrs, build, Taken::default()) else {
+                let Some(attrs) = attributes_in(&function.attrs, build, &Taken::default()) else {
                     continue;
                 };
                 if let Some(reason) = ignore_reason(&attrs) {
@@ -1057,7 +1117,7 @@ fn collect(
                     .last()
                     .is_some_and(|segment| segment.ident == "contract_tests") =>
             {
-                if attributes_in(&item.attrs, build, Taken::default()).is_none() {
+                if attributes_in(&item.attrs, build, &Taken::default()).is_none() {
                     continue;
                 }
                 let Ok(contract) = item.mac.parse_body::<ContractTests>() else {
@@ -1065,7 +1125,8 @@ fn collect(
                 };
                 for adapter in &contract.adapters {
                     // The macro gives each check its adapter's attributes.
-                    let Some(attrs) = attributes_in(&adapter.attrs, build, Taken::default()) else {
+                    let Some(attrs) = attributes_in(&adapter.attrs, build, &Taken::default())
+                    else {
                         continue;
                     };
                     let Some(reason) = ignore_reason(&attrs) else {
@@ -2776,7 +2837,7 @@ cargo() {{
         let given = |attributes: &str, build: Build<'_>| {
             let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
                 .expect("the attributes are a function's");
-            attributes_in(&function.attrs, build, Taken::default())
+            attributes_in(&function.attrs, build, &Taken::default())
         };
         for attributes in [
             "#[cfg(unix)]",
@@ -3026,7 +3087,7 @@ cargo() {{
         let given = |attributes: &str| {
             let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
                 .expect("the attributes are a function's");
-            attributes_in(&function.attrs, Build::OutsideTests, Taken::default())
+            attributes_in(&function.attrs, Build::OutsideTests, &Taken::default())
         };
         for attributes in [
             "#[cfg(unix)]",
@@ -3093,25 +3154,33 @@ cargo() {{
             let plain = attributes(&raw.replace("r#", ""));
             for build in [Build::Any, Build::Of(&configuration), Build::OutsideTests] {
                 assert_eq!(
-                    attributes_in(&written, build, Taken::default()),
-                    attributes_in(&plain, build, Taken::default()),
+                    attributes_in(&written, build, &Taken::default()),
+                    attributes_in(&plain, build, &Taken::default()),
                     "{raw} in {build:?}"
                 );
             }
-            assert_eq!(always_compiled(&written), always_compiled(&plain), "{raw}");
-            assert_eq!(Condition::of(&written), Condition::of(&plain), "{raw}");
+            assert_eq!(
+                always_compiled(&written, &Taken::default()),
+                always_compiled(&plain, &Taken::default()),
+                "{raw}"
+            );
+            assert_eq!(
+                Condition::of(&written, &Taken::default()),
+                Condition::of(&plain, &Taken::default()),
+                "{raw}"
+            );
         }
         let test_only = attributes("#[r#cfg(test)]");
-        assert!(attributes_in(&test_only, Build::OutsideTests, Taken::default()).is_none());
-        assert!(!always_compiled(&test_only));
-        assert!(!Condition::of(&test_only).always());
+        assert!(attributes_in(&test_only, Build::OutsideTests, &Taken::default()).is_none());
+        assert!(!always_compiled(&test_only, &Taken::default()));
+        assert!(!Condition::of(&test_only, &Taken::default()).always());
         assert_eq!(
             attributes_in(
                 &attributes(
                     "#[r#cfg_attr(unix, r#ignore = \"needs DATABASE_URL\")]\n#[r#path = \"unix.rs\"]"
                 ),
                 Build::Of(&configuration),
-                Taken::default(),
+                &Taken::default(),
             ),
             Some(vec![
                 Given::Ignore(Some("needs DATABASE_URL".to_owned())),
@@ -3186,14 +3255,17 @@ cargo() {{
         for written in built_in {
             let attrs = attributes(written);
             assert!(
-                attributes_in(&attrs, Build::OutsideTests, Taken::default()).is_none(),
+                attributes_in(&attrs, Build::OutsideTests, &Taken::default()).is_none(),
                 "{written}"
             );
-            assert!(!always_compiled(&attrs), "{written}");
-            assert!(!Condition::of(&attrs).always(), "{written}");
+            assert!(!always_compiled(&attrs, &Taken::default()), "{written}");
+            assert!(
+                !Condition::of(&attrs, &Taken::default()).always(),
+                "{written}"
+            );
             for build in [Build::Any, Build::Of(&configuration)] {
                 assert!(
-                    attributes_in(&attrs, build, Taken::default()).is_some(),
+                    attributes_in(&attrs, build, &Taken::default()).is_some(),
                     "{written} in {build:?}"
                 );
             }
@@ -3233,11 +3305,43 @@ cargo() {{
         {
             let attrs = attributes(written);
             assert!(
-                attributes_in(&attrs, Build::OutsideTests, taken).is_some(),
+                attributes_in(&attrs, Build::OutsideTests, &taken).is_some(),
                 "{written} with {taken:?}"
             );
-            assert!(!always_compiled(&attrs), "{written}");
-            assert!(!Condition::of(&attrs).always(), "{written}");
+            assert!(!always_compiled(&attrs, &Taken::default()), "{written}");
+            assert!(
+                !Condition::of(&attrs, &Taken::default()).always(),
+                "{written}"
+            );
+        }
+        // The review of bd5e240: a name that a `use` brings in for the
+        // built-in one is read as another attribute named `test`, as rustc
+        // 1.97.0 may read it as `#[test]`, by its last name, as rustc
+        // compares names. Not one of another name, nor where no `use` brings
+        // in the name.
+        let renamed = Taken {
+            tests: ["only".to_owned(), "Keep".to_owned(), "caf\u{e9}".to_owned()].into(),
+            ..Taken::default()
+        };
+        for written in [
+            "#[only]",
+            "#[r#only]",
+            "#[shim::only]",
+            "#[cfg_attr(not(test), only)]",
+            "#[\u{212a}eep]",
+            "#[cafe\u{301}]",
+        ] {
+            let attrs = attributes(written);
+            assert!(
+                attributes_in(&attrs, Build::OutsideTests, &renamed).is_some(),
+                "{written}"
+            );
+            assert!(!always_compiled(&attrs, &renamed), "{written}");
+            assert!(!Condition::of(&attrs, &renamed).always(), "{written}");
+            assert!(always_compiled(&attrs, &Taken::default()), "{written}");
+        }
+        for written in ["#[inline]", "#[async_trait]", "#[tracing::instrument]"] {
+            assert!(always_compiled(&attributes(written), &renamed), "{written}");
         }
         // Each name taken leaves the other's paths as they were.
         let test = attributes("#[core::prelude::v1::test]");
@@ -3245,19 +3349,19 @@ cargo() {{
             test: true,
             ..Taken::default()
         };
-        assert!(attributes_in(&test, Build::OutsideTests, crate_test).is_none());
+        assert!(attributes_in(&test, Build::OutsideTests, &crate_test).is_none());
         let plain = attributes("#[test]");
         let crate_core = Taken {
             prelude: true,
             ..Taken::default()
         };
-        assert!(attributes_in(&plain, Build::OutsideTests, crate_core).is_none());
+        assert!(attributes_in(&plain, Build::OutsideTests, &crate_core).is_none());
         // Some builds without `test` compile one that a `cfg_attr` on
         // another option marks, and others do not.
         let unix = attributes("#[cfg_attr(unix, test)]");
-        assert!(attributes_in(&unix, Build::OutsideTests, Taken::default()).is_some());
-        assert!(!always_compiled(&unix));
-        assert!(!Condition::of(&unix).always());
+        assert!(attributes_in(&unix, Build::OutsideTests, &Taken::default()).is_some());
+        assert!(!always_compiled(&unix, &Taken::default()));
+        assert!(!Condition::of(&unix, &Taken::default()).always());
         // One that only a build with `test` marks is in every build without
         // it.
         for written in [
@@ -3266,18 +3370,21 @@ cargo() {{
         ] {
             let attrs = attributes(written);
             assert!(
-                attributes_in(&attrs, Build::OutsideTests, Taken::default()).is_some(),
+                attributes_in(&attrs, Build::OutsideTests, &Taken::default()).is_some(),
                 "{written}"
             );
-            assert!(always_compiled(&attrs), "{written}");
-            assert!(Condition::of(&attrs).always(), "{written}");
+            assert!(always_compiled(&attrs, &Taken::default()), "{written}");
+            assert!(
+                Condition::of(&attrs, &Taken::default()).always(),
+                "{written}"
+            );
         }
         // A test binary still reads why a test is ignored.
         assert_eq!(
             attributes_in(
                 &attributes("#[tokio::test]\n#[ignore = \"needs DATABASE_URL\"]"),
                 Build::Of(&configuration),
-                Taken::default(),
+                &Taken::default(),
             ),
             Some(vec![Given::Ignore(Some("needs DATABASE_URL".to_owned()))])
         );
@@ -3288,7 +3395,7 @@ cargo() {{
         let always = |attributes: &str| {
             let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
                 .expect("the attributes are a function's");
-            always_compiled(&function.attrs)
+            always_compiled(&function.attrs, &Taken::default())
         };
         for attributes in [
             "",
@@ -3325,7 +3432,7 @@ cargo() {{
         let condition = |attributes: &str| {
             let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
                 .expect("the attributes are a function's");
-            Condition::of(&function.attrs)
+            Condition::of(&function.attrs, &Taken::default())
         };
         let covered = |each: &[&str]| {
             let conditions: Vec<Condition> = each.iter().map(|each| condition(each)).collect();

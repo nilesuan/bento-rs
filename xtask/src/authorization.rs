@@ -145,11 +145,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use syn::{ext::IdentExt, visit::Visit};
+use syn::visit::Visit;
 
 use crate::{
     architecture::{entries, file_name},
-    integrations::{self, Build, Condition, one_always},
+    integrations::{self, Build, Condition, name_of, one_always},
 };
 
 /// The methods of `kernel::Authorizer` that refuse a caller whom no policy
@@ -223,6 +223,7 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
         taken: integrations::Taken {
             test: own.contains("test"),
             prelude: own.contains("core") || own.contains("std"),
+            tests: tests(parsed.iter().map(|(_, _, syntax)| syntax)),
         },
         own,
         ..Code::default()
@@ -230,7 +231,7 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
     for (file, text, syntax) in &parsed {
         let file = *file;
         // A file that its own `#![cfg]` leaves out holds nothing there.
-        if !integrations::compiled(&syntax.attrs, build, code.taken) {
+        if !integrations::compiled(&syntax.attrs, build, &code.taken) {
             continue;
         }
         let lines: Vec<&str> = text.lines().collect();
@@ -241,7 +242,7 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
         for module in modules {
             // One that its file's `#![cfg]` may leave out may be another
             // crate's where it is.
-            if !integrations::always_compiled(&syntax.attrs) {
+            if !integrations::always_compiled(&syntax.attrs, &code.taken) {
                 code.conditional.insert(module.clone());
             }
             let source = Source {
@@ -650,7 +651,7 @@ impl Code {
         for item in items {
             match item {
                 syn::Item::Fn(function)
-                    if integrations::compiled(&function.attrs, build, self.taken) =>
+                    if integrations::compiled(&function.attrs, build, &self.taken) =>
                 {
                     let public = matches!(function.vis, syn::Visibility::Public(_));
                     let head = Head {
@@ -658,14 +659,14 @@ impl Code {
                         vis: &function.vis,
                         sig: &function.sig,
                         around: None,
-                        condition: Condition::of(&function.attrs),
+                        condition: Condition::of(&function.attrs, &self.taken),
                         seen: seen(&function.vis, &source.module),
                         kind: Kind::Free,
                     };
                     self.add(source, None, public, &head, &function.block);
                 }
                 syn::Item::Impl(block)
-                    if integrations::compiled(&block.attrs, build, self.taken) =>
+                    if integrations::compiled(&block.attrs, build, &self.taken) =>
                 {
                     // An `impl` whose type the check cannot name still has
                     // entry points, though no call through its type asks;
@@ -688,12 +689,12 @@ impl Code {
                     } else {
                         Kind::Other
                     };
-                    let around = Condition::of(&block.attrs);
+                    let around = Condition::of(&block.attrs, &self.taken);
                     for inner in &block.items {
                         let syn::ImplItem::Fn(method) = inner else {
                             continue;
                         };
-                        if !integrations::compiled(&method.attrs, build, self.taken) {
+                        if !integrations::compiled(&method.attrs, build, &self.taken) {
                             continue;
                         }
                         // A trait's method can be called wherever the trait
@@ -705,7 +706,7 @@ impl Code {
                             vis: &method.vis,
                             sig: &method.sig,
                             around: Some(&block.generics),
-                            condition: around.and(&Condition::of(&method.attrs)),
+                            condition: around.and(&Condition::of(&method.attrs, &self.taken)),
                             seen: if block.trait_.is_some() {
                                 Vec::new()
                             } else {
@@ -717,7 +718,7 @@ impl Code {
                     }
                 }
                 syn::Item::Trait(definition)
-                    if integrations::compiled(&definition.attrs, build, self.taken) =>
+                    if integrations::compiled(&definition.attrs, build, &self.taken) =>
                 {
                     self.declare(
                         source,
@@ -729,7 +730,7 @@ impl Code {
                     // each type that implements it and does not replace it.
                     let public = matches!(definition.vis, syn::Visibility::Public(_));
                     let inherited = syn::Visibility::Inherited;
-                    let around = Condition::of(&definition.attrs);
+                    let around = Condition::of(&definition.attrs, &self.taken);
                     for inner in &definition.items {
                         let syn::TraitItem::Fn(method) = inner else {
                             continue;
@@ -737,7 +738,7 @@ impl Code {
                         let Some(block) = &method.default else {
                             continue;
                         };
-                        if !integrations::compiled(&method.attrs, build, self.taken) {
+                        if !integrations::compiled(&method.attrs, build, &self.taken) {
                             continue;
                         }
                         let head = Head {
@@ -745,7 +746,7 @@ impl Code {
                             vis: &inherited,
                             sig: &method.sig,
                             around: Some(&definition.generics),
-                            condition: around.and(&Condition::of(&method.attrs)),
+                            condition: around.and(&Condition::of(&method.attrs, &self.taken)),
                             seen: Vec::new(),
                             kind: Kind::Provided,
                         };
@@ -754,7 +755,7 @@ impl Code {
                     }
                 }
                 syn::Item::Struct(structure)
-                    if integrations::compiled(&structure.attrs, build, self.taken) =>
+                    if integrations::compiled(&structure.attrs, build, &self.taken) =>
                 {
                     self.declare(
                         source,
@@ -764,10 +765,10 @@ impl Code {
                     );
                     let mut owner = source.module.clone();
                     owner.push(name_of(&structure.ident));
-                    let around = Condition::of(&structure.attrs);
+                    let around = Condition::of(&structure.attrs, &self.taken);
                     for field in &structure.fields {
                         if let Some(name) = &field.ident
-                            && integrations::compiled(&field.attrs, build, self.taken)
+                            && integrations::compiled(&field.attrs, build, &self.taken)
                         {
                             let written = type_path(&field.ty, &pointers)
                                 .filter(|path| !generic(&structure.generics, path))
@@ -781,13 +782,14 @@ impl Code {
                                 .push(Field {
                                     written,
                                     passed: passed(&field.ty, &pointers),
-                                    condition: around.and(&Condition::of(&field.attrs)),
+                                    condition: around
+                                        .and(&Condition::of(&field.attrs, &self.taken)),
                                 });
                         }
                     }
                 }
                 syn::Item::Enum(enumeration)
-                    if integrations::compiled(&enumeration.attrs, build, self.taken) =>
+                    if integrations::compiled(&enumeration.attrs, build, &self.taken) =>
                 {
                     self.declare(
                         source,
@@ -799,13 +801,13 @@ impl Code {
                     named.push(name_of(&enumeration.ident));
                     let variants = self.variants.entry(named).or_default();
                     for variant in &enumeration.variants {
-                        if integrations::compiled(&variant.attrs, build, self.taken) {
+                        if integrations::compiled(&variant.attrs, build, &self.taken) {
                             variants.insert(name_of(&variant.ident));
                         }
                     }
                 }
                 syn::Item::Union(union)
-                    if integrations::compiled(&union.attrs, build, self.taken) =>
+                    if integrations::compiled(&union.attrs, build, &self.taken) =>
                 {
                     self.declare(
                         source,
@@ -815,11 +817,11 @@ impl Code {
                     );
                 }
                 syn::Item::Type(alias)
-                    if integrations::compiled(&alias.attrs, build, self.taken) =>
+                    if integrations::compiled(&alias.attrs, build, &self.taken) =>
                 {
                     self.declare(source, &alias.ident, Declared::Alias, &alias.attrs);
                 }
-                syn::Item::Use(used) if integrations::compiled(&used.attrs, build, self.taken) => {
+                syn::Item::Use(used) if integrations::compiled(&used.attrs, build, &self.taken) => {
                     // `use ::other::f;` names another crate, which no module
                     // of this one is.
                     let mut prefix: Vec<String> =
@@ -828,18 +830,18 @@ impl Code {
                     let start = uses.len();
                     brought_in(&used.tree, &mut prefix, uses);
                     for brought in uses.iter_mut().skip(start) {
-                        brought.condition = Condition::of(&used.attrs);
+                        brought.condition = Condition::of(&used.attrs, &self.taken);
                     }
                 }
                 syn::Item::Mod(module)
-                    if integrations::compiled(&module.attrs, build, self.taken) =>
+                    if integrations::compiled(&module.attrs, build, &self.taken) =>
                 {
                     let mut inner = source.module.clone();
                     inner.push(name_of(&module.ident));
                     self.declarations
                         .entry(inner.clone())
                         .or_default()
-                        .push(integrations::always_compiled(&module.attrs));
+                        .push(integrations::always_compiled(&module.attrs, &self.taken));
                     if let Some((_, items)) = &module.content {
                         let inner = Source {
                             module: inner,
@@ -872,7 +874,7 @@ impl Code {
             let syn::Item::Use(used) = item else {
                 continue;
             };
-            if !integrations::compiled(&used.attrs, build, self.taken) {
+            if !integrations::compiled(&used.attrs, build, &self.taken) {
                 continue;
             }
             // `use ::std::sync::Arc;` and `use std::sync::Arc;` lead to the
@@ -886,7 +888,7 @@ impl Code {
                     conditions
                         .entry(brought.name)
                         .or_default()
-                        .push(Condition::of(&used.attrs));
+                        .push(Condition::of(&used.attrs, &self.taken));
                 }
             }
         }
@@ -913,7 +915,7 @@ impl Code {
             .push(Type {
                 name: name_of(name),
                 declared,
-                condition: Condition::of(attrs),
+                condition: Condition::of(attrs, &self.taken),
             });
     }
 
@@ -931,7 +933,7 @@ impl Code {
             matches!(input, syn::FnArg::Typed(typed) if type_name(&typed.ty).as_deref() == Some("Actor"))
         });
         let mut calls = Calls {
-            taken: self.taken,
+            taken: self.taken.clone(),
             ..Calls::default()
         };
         calls.enter(head);
@@ -1609,7 +1611,7 @@ fn brought_in(tree: &syn::UseTree, prefix: &mut Vec<String>, uses: &mut Vec<Use>
         syn::UseTree::Glob(_) => uses.push(Use {
             name: "*".to_owned(),
             path: prefix.clone(),
-            condition: Condition::of(&[]),
+            condition: Condition::everywhere(),
         }),
         syn::UseTree::Group(group) => {
             for tree in &group.items {
@@ -1634,7 +1636,7 @@ fn used(prefix: &[String], item: &syn::Ident, name: &syn::Ident) -> Use {
     Use {
         name,
         path,
-        condition: Condition::of(&[]),
+        condition: Condition::everywhere(),
     }
 }
 
@@ -1710,6 +1712,49 @@ fn taken<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> BTreeSet<&'stati
         names.visit_file(file);
     }
     names.0
+}
+
+/// The names by which the crate whose files' syntax is `files` may bring in
+/// the built-in `#[test]` with a `use`, anywhere, whatever `cfg` gates it
+/// ([`integrations::Taken::tests`]): each that a `use` brings in for a path
+/// whose last name is `test`, renamed or not, as `use
+/// std::prelude::rust_2024::test as only_in_tests;` does, then each that a
+/// `use` brings in for a path whose last name is one of those, as `use
+/// shim::only_in_tests as only;` does, until no `use` adds one. A glob
+/// brings in each name as it is, so it adds none. A `use` that a macro
+/// writes, and one of another crate's, are not read.
+fn tests<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> BTreeSet<String> {
+    /// The last name of the path of each `use`, with the name it brings in.
+    struct Uses(Vec<(String, String)>);
+    impl<'ast> Visit<'ast> for Uses {
+        fn visit_item_use(&mut self, used: &'ast syn::ItemUse) {
+            let mut uses = Vec::new();
+            brought_in(&used.tree, &mut Vec::new(), &mut uses);
+            for used in uses {
+                if used.name != "*"
+                    && let Some(last) = used.path.last()
+                {
+                    self.0.push((last.clone(), used.name));
+                }
+            }
+        }
+    }
+    let mut uses = Uses(Vec::new());
+    for file in files {
+        uses.visit_file(file);
+    }
+    let mut taken = integrations::Taken::default();
+    loop {
+        let before = taken.tests.len();
+        for (last, name) in &uses.0 {
+            if last == "test" || taken.may_name_a_test(last) {
+                taken.tests.insert(name.clone());
+            }
+        }
+        if taken.tests.len() == before {
+            return taken.tests;
+        }
+    }
 }
 
 /// What comes before a function's body, and what the item around it gives
@@ -2217,7 +2262,7 @@ impl<'ast> Visit<'ast> for Calls {
         let mut scope = Scope::default();
         for stmt in &block.stmts {
             if let syn::Stmt::Item(item) = stmt
-                && integrations::compiled(item_attributes(item), Build::OutsideTests, self.taken)
+                && integrations::compiled(item_attributes(item), Build::OutsideTests, &self.taken)
             {
                 declares(item, &mut scope);
             }
@@ -2232,10 +2277,10 @@ impl<'ast> Visit<'ast> for Calls {
     fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
         match stmt {
             syn::Stmt::Local(local) => {
-                if !integrations::always_compiled(&local.attrs) {
+                if !integrations::always_compiled(&local.attrs, &self.taken) {
                     // Its calls count in no build, but where a build
                     // compiles it, its names are bound.
-                    if integrations::compiled(&local.attrs, Build::OutsideTests, self.taken) {
+                    if integrations::compiled(&local.attrs, Build::OutsideTests, &self.taken) {
                         self.bind(&local.pat);
                     }
                     return;
@@ -2252,7 +2297,7 @@ impl<'ast> Visit<'ast> for Calls {
             syn::Stmt::Item(_) => {}
             syn::Stmt::Expr(expr, _) => self.visit_expr(expr),
             syn::Stmt::Macro(mac) => {
-                if integrations::always_compiled(&mac.attrs) {
+                if integrations::always_compiled(&mac.attrs, &self.taken) {
                     self.visit_macro(&mac.mac);
                 }
             }
@@ -2263,13 +2308,13 @@ impl<'ast> Visit<'ast> for Calls {
 
     fn visit_expr(&mut self, expr: &'ast syn::Expr) {
         // What some build without `test` leaves out asks in none.
-        if attributes(expr).is_some_and(integrations::always_compiled) {
+        if attributes(expr).is_some_and(|attrs| integrations::always_compiled(attrs, &self.taken)) {
             syn::visit::visit_expr(self, expr);
         }
     }
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-        if !integrations::always_compiled(&arm.attrs) {
+        if !integrations::always_compiled(&arm.attrs, &self.taken) {
             return;
         }
         self.scopes.push(Scope::default());
@@ -2282,7 +2327,7 @@ impl<'ast> Visit<'ast> for Calls {
     }
 
     fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
-        if integrations::always_compiled(&field.attrs) {
+        if integrations::always_compiled(&field.attrs, &self.taken) {
             syn::visit::visit_field_value(self, field);
         }
     }
@@ -2435,17 +2480,6 @@ fn receiver(sig: &syn::Signature) -> Receiver {
         ty if is_self(ty) => Receiver::Value,
         _ => Receiver::Other,
     }
-}
-
-/// The name that `ident` writes, as Rust compares names: `check` for
-/// `r#check` too, which takes the same name, and `K` for the Kelvin sign,
-/// `\u{212a}`, which rustc reads as `K`, as it compares names after
-/// Unicode's normalization, NFC. Of the characters that a name may hold, NFC
-/// makes no other ASCII, in Unicode 15.1, so a name that is not all ASCII
-/// here is no ASCII name to rustc either; but two that are not may be one,
-/// which the check does not tell: it follows no call by one ([`ascii`]).
-fn name_of(ident: &syn::Ident) -> String {
-    ident.unraw().to_string().replace('\u{212a}', "K")
 }
 
 /// Whether each of `names`, as [`name_of`] gives them, is all ASCII, so
@@ -5535,6 +5569,117 @@ impl Other {
                 "{body}"
             );
         }
+    }
+
+    /// `GetInvoice`, whose `execute` calls `readable`, in a file that starts
+    /// with `imports`, then a module `stubs` whose `readable` asks nothing,
+    /// brought in by a glob, then the module's own `readable`, which asks,
+    /// under `attribute`.
+    fn beside_stubs(imports: &str, attribute: &str) -> String {
+        format!(
+            "{imports}\nmod stubs {{\n    pub(crate) async fn readable(_: &dyn Authorizer, _: &Actor, \
+             _: u64) -> Result<(), AppError> {{\n        Ok(())\n    }}\n}}\n\nuse stubs::*;\n\n\
+             {attribute}\nasync fn readable(authorizer: &dyn Authorizer, actor: &Actor, id: u64) \
+             -> Result<(), AppError> {{\n    \
+             authorizer.authorize(actor, &GET_INVOICE.on(invoice(id))).await\n}}\n\n{}",
+            use_case("readable(self.authorizer.as_ref(), actor, id).await", LOAD)
+        )
+    }
+
+    #[test]
+    fn a_test_attribute_that_a_use_names_otherwise_is_a_test() {
+        // The review of bd5e240: after `use std::prelude::rust_2024::test as
+        // only_in_tests;`, rustc 1.97.0 and 1.100.1 read `#[only_in_tests]`
+        // as the built-in `#[test]`, so that a build without `test` left out
+        // the `readable` under `#[cfg_attr(not(test), only_in_tests)]`, and
+        // ran the glob's, which asks nothing. rustc 1.97.0 did so for each of
+        // these, the asking `readable` under the attribute alone.
+        let shim = |used: &str| format!("mod shim {{\n    pub use {used};\n}}\n");
+        let mut wrong = Vec::new();
+        for (imports, attribute) in [
+            (
+                "use std::prelude::rust_2024::test as only_in_tests;".to_owned(),
+                "#[cfg_attr(not(test), only_in_tests)]",
+            ),
+            (
+                "use std::prelude::rust_2024::test as only_in_tests;".to_owned(),
+                "#[only_in_tests]",
+            ),
+            (
+                "use core::prelude::v1::{test as only};".to_owned(),
+                "#[only]",
+            ),
+            (
+                "use std::prelude::v1::r#test as r#only;".to_owned(),
+                "#[r#only]",
+            ),
+            (
+                "use std::prelude::v1::test as only;".to_owned(),
+                "#[self::only]",
+            ),
+            // Through the crate's own modules: a `use` of a `use`, a glob,
+            // and a path.
+            (
+                format!(
+                    "{}use shim::t as only;",
+                    shim("std::prelude::v1::test as t")
+                ),
+                "#[only]",
+            ),
+            (
+                format!("{}use shim::*;", shim("std::prelude::v1::test as only")),
+                "#[only]",
+            ),
+            (shim("std::prelude::v1::test as only"), "#[shim::only]"),
+            // Names as rustc compares them, after NFC.
+            (
+                "use std::prelude::v1::test as \u{212a}eep;".to_owned(),
+                "#[Keep]",
+            ),
+            (
+                "use std::prelude::v1::test as Keep;".to_owned(),
+                "#[\u{212a}eep]",
+            ),
+            (
+                "use std::prelude::v1::test as caf\u{e9};".to_owned(),
+                "#[cafe\u{301}]",
+            ),
+            (
+                format!(
+                    "{}use shim::cafe\u{301} as only;",
+                    shim("std::prelude::v1::test as caf\u{e9}")
+                ),
+                "#[only]",
+            ),
+        ] {
+            let text = beside_stubs(&imports, attribute);
+            let found = problems(&[("get_invoice", &text)]);
+            if found.len() != 1 || !found[0].contains("`GetInvoice::execute` takes") {
+                wrong.push(format!("{imports} {attribute}: {}", found.len()));
+            }
+        }
+        // Where every build without `test` keeps it, and for the attributes
+        // of other names, the function asks as before: another crate's, as
+        // `#[async_trait]` or `#[tracing::instrument]`, is read as written.
+        for (imports, attribute) in [
+            (
+                "use std::prelude::v1::test as only;",
+                "#[cfg_attr(test, only)]",
+            ),
+            ("use std::prelude::v1::test as only;", "#[inline]"),
+            (
+                "use std::prelude::v1::test as only;",
+                "#[tracing::instrument]",
+            ),
+            ("use async_trait::async_trait;", "#[async_trait]"),
+        ] {
+            let text = beside_stubs(imports, attribute);
+            let found = problems(&[("get_invoice", &text)]);
+            if !found.is_empty() {
+                wrong.push(format!("{imports} {attribute}: {}", found.len()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
