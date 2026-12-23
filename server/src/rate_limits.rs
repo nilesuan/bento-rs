@@ -26,7 +26,9 @@ use axum::{
 };
 use identity_api::TOKEN_PATH;
 use identity_domain::{Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter, Limit};
-use identity_infrastructure::{InMemoryAttemptLimiter, RedisAttemptLimiter};
+use identity_infrastructure::{
+    InMemoryAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter,
+};
 use kernel::{Actor, AppError, TimeDelta};
 use platform::{
     cache::{RedisCache, Unchecked},
@@ -52,10 +54,12 @@ const MAX_WINDOW: TimeDelta = TimeDelta::days(1);
 /// `identity:attempts:<hex>`.
 const KEY_PREFIX: &str = "server:requests";
 
-/// The most callers of each kind counted at once in this process's memory,
-/// in about 15 MB: a flood from ever new addresses must not take all there
-/// is. Past it, every count of that kind starts again
-/// ([`InMemoryAttemptLimiter::holding_at_most`]).
+/// The most callers of each kind held at once in this process's memory, in
+/// about 15 MB: a flood from ever new addresses must not take all there is.
+/// They are the callers it counts, and past that many, every count of that
+/// kind starts again ([`InMemoryAttemptLimiter::holding_at_most`]); or, with
+/// a cache server, those that it refused, and past that many, it is asked
+/// about each again ([`RememberingAttemptLimiter`]).
 const MOST_IN_MEMORY: usize = 200_000;
 
 /// How often a bucket's refusals are logged, at most, and requests that no
@@ -186,9 +190,14 @@ impl RequestCounters {
     /// there, and in a flood, every other command on the same connection
     /// would wait behind the flood's, or fail with them. So the counts
     /// hold up neither the list of revoked tokens, which each signed-in
-    /// request asks, nor each other.
+    /// request asks, nor each other. And so that no one caller holds up the
+    /// others of its kind, once that server has refused it, each process
+    /// refuses it by itself until its window ends, and sends no command.
     pub fn on_the_cache_server(principals: RedisCache, addresses: RedisCache) -> Self {
-        let counter = |server| Arc::new(RedisAttemptLimiter::with_prefix(server, KEY_PREFIX));
+        let counter = |server| {
+            let counter = RedisAttemptLimiter::with_prefix(server, KEY_PREFIX);
+            Arc::new(RememberingAttemptLimiter::new(counter, MOST_IN_MEMORY))
+        };
         Self {
             principals: counter(principals),
             addresses: counter(addresses),

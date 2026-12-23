@@ -1225,7 +1225,9 @@ mod attempts {
     use identity_domain::{
         Attempt, AttemptFlow, AttemptKey, AttemptKeys, AttemptLimit, AttemptLimiter, Limit,
     };
-    use identity_infrastructure::{InMemoryAttemptLimiter, RedisAttemptLimiter};
+    use identity_infrastructure::{
+        InMemoryAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter,
+    };
     use kernel::TimeDelta;
     use platform::cache::{RedisCache, redis_connection};
     use uuid::Uuid;
@@ -1248,13 +1250,21 @@ mod attempts {
         in_memory_with_a_most() => InMemoryAttemptLimiter::holding_at_most(1_000);
 
         #[tokio::test]
+        remembering() => RememberingAttemptLimiter::new(InMemoryAttemptLimiter::default(), 1_000);
+
+        #[tokio::test]
         #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
-        redis() => redis();
+        redis() => redis(&prefix());
+    }
+
+    /// What the keys of one check's own start with.
+    fn prefix() -> String {
+        format!("test:attempts:{}", Uuid::now_v7())
     }
 
     /// The Valkey of `docker-compose.yml`, on the writer alone, as
-    /// `server` gives it, with keys of the check's own.
-    fn redis() -> RedisAttemptLimiter {
+    /// `server` gives it, with keys that start with `prefix`.
+    fn redis(prefix: &str) -> RedisAttemptLimiter {
         let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
         RedisAttemptLimiter::with_prefix(
             RedisCache::new(
@@ -1262,7 +1272,7 @@ mod attempts {
                 connection.clone(),
                 connection,
             ),
-            format!("test:attempts:{}", Uuid::now_v7()),
+            prefix,
         )
     }
 
@@ -1409,20 +1419,9 @@ mod attempts {
             #[tokio::test]
             #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
             redis() => {
-                let prefix = format!("test:requests:{}", Uuid::now_v7());
-                let client = |prefix: &str| {
-                    let connection =
-                        redis_connection("redis://localhost:6379").expect("a valid URL");
-                    RedisAttemptLimiter::with_prefix(
-                        RedisCache::new(
-                            "the Valkey of docker-compose.yml",
-                            connection.clone(),
-                            connection,
-                        ),
-                        prefix,
-                    )
-                };
-                (client(&prefix), client(&prefix))
+                let prefix = prefix();
+                let instance = || RememberingAttemptLimiter::new(redis(&prefix), 1_000);
+                (instance(), instance())
             };
         }
 

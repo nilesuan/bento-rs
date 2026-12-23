@@ -866,7 +866,7 @@ mod binary {
     /// an error, as ElastiCache and MemoryDB do; `MGET` as a list of revoked
     /// tokens that began long ago and holds none; `EVAL` as a script that
     /// returns 0 does, by which a count allows what it counts, or with the
-    /// error it is given, for every script or for those whose first key
+    /// reply it is given, for every script or for those whose first key
     /// starts as it is told; and anything else with an error, which the
     /// client ignores as it connects. It keeps each command it is sent.
     struct FakeCache {
@@ -903,6 +903,23 @@ mod binary {
             refusal: Option<&'static str>,
             keys: &'static str,
         ) -> Self {
+            Self::replying(policy, refusal.map(|error| format!("-{error}")), keys)
+        }
+
+        /// One that answers `EVAL` with a wait of a minute where the
+        /// script's first key starts with `keys`: whoever is counted there
+        /// has made its most, whatever that is.
+        fn full(keys: &'static str) -> Self {
+            Self::replying(Some("noeviction"), Some(":60000".to_owned()), keys)
+        }
+
+        /// One that answers `EVAL` with `reply`, as the protocol writes it,
+        /// where the script's first key starts with `keys`.
+        fn replying(
+            policy: Option<&'static str>,
+            reply: Option<String>,
+            keys: &'static str,
+        ) -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
             let address = listener.local_addr().expect("a bound address");
             let url = format!("redis://{address}");
@@ -919,7 +936,8 @@ mod binary {
                             key,
                         });
                     };
-                    thread::spawn(move || answer(client, policy, refusal, keys, keep));
+                    let reply = reply.clone();
+                    thread::spawn(move || answer(client, policy, reply.as_deref(), keys, keep));
                 }
             });
             Self { url, commands }
@@ -945,7 +963,7 @@ mod binary {
     fn answer(
         client: TcpStream,
         policy: Option<&str>,
-        refusal: Option<&str>,
+        reply: Option<&str>,
         keys: &str,
         keep: impl Fn(String, String),
     ) {
@@ -958,8 +976,8 @@ mod binary {
             // `EVAL <script> <number of keys> <first key> …`.
             let first_key = arguments.get(if name == "EVAL" { 2 } else { 0 });
             let first_key = first_key.cloned().unwrap_or_default();
-            let refusal = refusal.filter(|_| first_key.starts_with(keys));
-            let reply = match (name.as_str(), policy, refusal) {
+            let reply = reply.filter(|_| first_key.starts_with(keys));
+            let reply = match (name.as_str(), policy, reply) {
                 ("PING", _, _) => "+PONG\r\n".to_owned(),
                 ("AUTH", _, _) => "+OK\r\n".to_owned(),
                 ("CONFIG", Some(policy), _) => {
@@ -977,7 +995,7 @@ mod binary {
                     )
                 }
                 ("EVAL", _, None) => ":0\r\n".to_owned(),
-                ("EVAL", _, Some(refusal)) => format!("-{refusal}\r\n"),
+                ("EVAL", _, Some(reply)) => format!("{reply}\r\n"),
                 _ => format!("-ERR unknown command '{name}'\r\n"),
             };
             keep(name, first_key);
@@ -1402,17 +1420,7 @@ mod binary {
             ("APP_RATE_LIMIT_PER_PRINCIPAL", "100"),
             ("APP_RATE_LIMIT_PER_ADDRESS", "100"),
         ];
-        let now = Timestamp::now();
-        let ada = JwtAccessTokens::new(JWT_SECRET.1.as_bytes(), "bento")
-            .expect("the server takes it")
-            .sign(&AccessClaims {
-                subject: Subject::User(Uuid::now_v7()),
-                session: None,
-                issued_at: now,
-                expires_at: now + TimeDelta::minutes(15),
-            })
-            .expect("a token");
-        let signed_in = format!("authorization: Bearer {ada}\r\n");
+        let signed_in = signed_in();
 
         runs_until_told_to_stop_after(
             command(&["serve"], &database.url, dir.path(), &files, &env),
@@ -1448,6 +1456,66 @@ mod binary {
         );
         let all = &(&revoked | &attempts) | &requests;
         assert_eq!(all.len(), 4, "{revoked:?} {attempts:?} {requests:?}");
+    }
+
+    /// The header of a request with a good access token, for the id of a
+    /// user that nobody has.
+    fn signed_in() -> String {
+        let now = Timestamp::now();
+        let token = JwtAccessTokens::new(JWT_SECRET.1.as_bytes(), "bento")
+            .expect("the server takes it")
+            .sign(&AccessClaims {
+                subject: Subject::User(Uuid::now_v7()),
+                session: None,
+                issued_at: now,
+                expires_at: now + TimeDelta::minutes(15),
+            })
+            .expect("a token");
+        format!("authorization: Bearer {token}\r\n")
+    }
+
+    /// The cache server is asked once about a caller that has made its most
+    /// requests, however many more it sends: otherwise one caller could hold
+    /// up the counts of every other one of its kind (ADR 0084).
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn a_caller_past_its_limit_costs_the_cache_server_nothing_more() {
+        let database = Database::create(
+            "refused_requests",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let cache = FakeCache::full("server:requests:");
+        let port = http::free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_HOST", "127.0.0.1"),
+            ("APP_PORT", &port.to_string()),
+            ("IDENTITY_CACHE_URL", cache.url.as_str()),
+            ("APP_RATE_LIMIT_PER_PRINCIPAL", "100"),
+            ("APP_RATE_LIMIT_PER_ADDRESS", "100"),
+        ];
+        let signed_in = signed_in();
+
+        runs_until_told_to_stop_after(
+            command(&["serve"], &database.url, dir.path(), &files, &env),
+            "listening",
+            || {
+                // Not what it asked as it started.
+                cache.commands.lock().expect("the commands").clear();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                for headers in ["", &signed_in].repeat(5) {
+                    let status = http::send(port, "GET /api/v1/users/me", headers, "", deadline);
+                    assert_eq!(status, Some(429), "{}", headers.len());
+                }
+            },
+        );
+
+        let asked = cache.connections_of("server:requests:");
+        let names = cache.names();
+        let counts = names.iter().filter(|name| *name == "EVAL").count();
+        assert_eq!((asked.len(), counts), (2, 2), "once for each: {names:?}");
     }
 
     #[test]
