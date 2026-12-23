@@ -80,7 +80,7 @@ A module with users' data has an idempotent `kernel::UserEraser` in `server`'s `
 
 ## Cache something
 
-Caching is an adapter's concern: wrap the port in one, as `orders_infrastructure::CachedCustomerDirectory` does, and add it to the port's contract. Cache only what can go stale safely or not at all, and treat a cache error as a miss. What must not be lost before it expires, such as the identity module's revoked tokens, is not a cache: it runs on the module's `cache_server`, and an error is an error. How each is wired: [caches](../docs/architecture.md#databases-and-caches-per-module).
+Follow [the guide](../docs/guides/cache-what-a-module-reads.md): wrap the port in an adapter, and add that to the port's contract. A cache error is a miss. Cache only what can go stale safely or not at all: never a decision, a changing fact that a policy may test, a rollout, or what is read to be changed. What must not be lost before it expires, such as the identity module's revoked tokens, is not a cache: it runs on the module's `cache_server`, and an error is an error.
 
 ## Add a module
 
