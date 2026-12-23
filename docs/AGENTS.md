@@ -3,7 +3,7 @@
 These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules apply here too. People and agents read the same docs: neither has a copy of its own.
 
 - **Decision records** ([adr/](adr/README.md)) hold one decision each, numbered in order.
-  - Never rewrite an accepted one. Write a new one, and mark the old one `superseded by NNNN`, or `amended by NNNN` when the new one changes only part of it.
+  - Never rewrite an accepted one. Write a new one, and mark the old one `superseded by NNNN`, or `amended by NNNN` when the new one changes only part of it. Only its links are repaired in place.
   - Add each new one to the index.
 - **Guides** are worked examples, checked against the code. When the code they show changes, change them in the same pull request, and run what they show.
 - **The product's documents** ([product/register.md](product/register.md)) hold the release's scope, risks, known issues and evidence:
