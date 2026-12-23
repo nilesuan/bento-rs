@@ -236,6 +236,98 @@ async fn one_time_tokens_work_once(store: &dyn OneTimeTokenRepository) {
     assert!(other_purpose.is_usable_for(TokenPurpose::VerifyEmail, now));
 }
 
+async fn claiming_a_reset_link_spends_it(store: &dyn OneTimeTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let issue =
+        |purpose| OneTimeToken::issue(SecretToken::generate().hash(), user_id, purpose, now);
+    let reset = issue(TokenPurpose::ResetPassword);
+    let verify = issue(TokenPurpose::VerifyEmail);
+    let expired = issue(TokenPurpose::ResetPassword);
+    for token in [&reset, &verify, &expired] {
+        store.insert(token).await.expect("insert");
+    }
+
+    // The first claim spends a usable reset link and returns its user.
+    assert_eq!(
+        store
+            .claim_for_reset(reset.hash(), now)
+            .await
+            .expect("claim"),
+        Some(user_id)
+    );
+    // A spent link cannot be claimed again, so one link starts one hash.
+    assert_eq!(
+        store
+            .claim_for_reset(reset.hash(), now)
+            .await
+            .expect("claim again"),
+        None
+    );
+
+    // A link of another purpose, an expired link, and an unknown link are
+    // not reset links to claim, and none is spent.
+    assert_eq!(
+        store
+            .claim_for_reset(verify.hash(), now)
+            .await
+            .expect("verify link"),
+        None
+    );
+    assert_eq!(
+        store
+            .claim_for_reset(expired.hash(), expired.expires_at())
+            .await
+            .expect("expired link"),
+        None
+    );
+    let unknown = SecretToken::generate().hash();
+    assert_eq!(
+        store
+            .claim_for_reset(&unknown, now)
+            .await
+            .expect("unknown link"),
+        None
+    );
+}
+
+async fn completing_a_reset_spends_the_users_reset_links(store: &dyn OneTimeTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let issue =
+        |purpose| OneTimeToken::issue(SecretToken::generate().hash(), user_id, purpose, now);
+    let claimed = issue(TokenPurpose::ResetPassword);
+    let other = issue(TokenPurpose::ResetPassword);
+    for token in [&claimed, &other] {
+        store.insert(token).await.expect("insert");
+    }
+
+    assert_eq!(
+        store
+            .claim_for_reset(claimed.hash(), now)
+            .await
+            .expect("claim"),
+        Some(user_id)
+    );
+    store
+        .complete_reset(user_id, PasswordHash::from_phc("$argon2id$done"), now)
+        .await
+        .expect("complete");
+
+    // Completing a reset spends the user's reset links — the claimed one and
+    // any other still unused — so none can start another hash.
+    for link in [&claimed, &other] {
+        assert!(
+            !store
+                .find(link.hash())
+                .await
+                .expect("find")
+                .expect("stored")
+                .is_usable_for(TokenPurpose::ResetPassword, now)
+        );
+    }
+}
+
 async fn expired_one_time_tokens_are_deleted_a_batch_at_a_time(store: &dyn OneTimeTokenRepository) {
     let now = SystemClock.now();
     let user_id = Uuid::now_v7();
@@ -862,6 +954,8 @@ mod one_time_tokens {
     kernel::contract_tests! {
         checks: [
             one_time_tokens_work_once,
+            claiming_a_reset_link_spends_it,
+            completing_a_reset_spends_the_users_reset_links,
             deleting_a_users_one_time_tokens_leaves_the_others,
             expired_one_time_tokens_are_deleted_a_batch_at_a_time,
         ];
@@ -1264,7 +1358,7 @@ mod postgres {
 
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    async fn reset_link_survives_a_failed_credential_write(pool: PgPool) {
+    async fn a_claimed_reset_link_is_spent_even_if_the_write_fails(pool: PgPool) {
         let links = PgOneTimeTokenRepository::new(pool.clone());
         let credentials = PgCredentialRepository::new(pool.clone());
         let now = SystemClock.now();
@@ -1276,28 +1370,72 @@ mod postgres {
             now,
         );
         links.insert(&link).await.expect("insert reset link");
+
+        // Claiming spends the link, before any password is hashed.
+        assert_eq!(
+            links
+                .claim_for_reset(link.hash(), now)
+                .await
+                .expect("claim"),
+            Some(user)
+        );
+        assert_eq!(
+            links
+                .claim_for_reset(link.hash(), now)
+                .await
+                .expect("claim again"),
+            None,
+            "the link is spent, so a dropped or retried request starts no second hash"
+        );
+
+        // A write that fails after the claim rolls back with no credential,
+        // but the link stays spent: a reset that fails needs a fresh link.
         sqlx::query("ALTER TABLE identity.credentials ADD CHECK (password_hash <> 'rejected')")
             .execute(&pool)
             .await
             .expect("install failure fixture");
         assert!(
             links
-                .reset_password(user, link.hash(), PasswordHash::from_phc("rejected"), now)
+                .complete_reset(user, PasswordHash::from_phc("rejected"), now)
                 .await
                 .is_err()
+        );
+        assert_eq!(
+            credentials.find(user).await.expect("read credential"),
+            None,
+            "the failed write left no credential"
         );
         assert!(
             links
                 .find(link.hash())
                 .await
-                .expect("read link after rollback")
-                .expect("link still exists")
-                .is_usable_for(TokenPurpose::ResetPassword, now)
+                .expect("read link")
+                .expect("link exists")
+                .used_at()
+                .is_some(),
+            "the link is still spent after the failed write"
+        );
+
+        // A fresh claim and a write that succeeds complete a reset, with the
+        // email verified.
+        let fresh = OneTimeToken::issue(
+            SecretToken::generate().hash(),
+            user,
+            TokenPurpose::ResetPassword,
+            now,
+        );
+        links.insert(&fresh).await.expect("insert fresh link");
+        assert_eq!(
+            links
+                .claim_for_reset(fresh.hash(), now)
+                .await
+                .expect("claim"),
+            Some(user)
         );
         links
-            .reset_password(user, link.hash(), PasswordHash::from_phc("accepted"), now)
+            .complete_reset(user, PasswordHash::from_phc("accepted"), now)
             .await
-            .expect("retry reset");
+            .expect("apply reset");
         assert!(
             credentials
                 .find(user)
@@ -1305,14 +1443,6 @@ mod postgres {
                 .expect("read credential")
                 .expect("credential exists")
                 .is_email_verified()
-        );
-        assert!(
-            !links
-                .find(link.hash())
-                .await
-                .expect("read consumed link")
-                .expect("link exists")
-                .is_usable_for(TokenPurpose::ResetPassword, now)
         );
     }
 }
