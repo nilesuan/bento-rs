@@ -10,16 +10,22 @@ pub mod agents;
 pub mod architecture;
 pub mod authorization;
 pub mod fuzzing;
+pub mod generate;
 pub mod integrations;
 pub mod links;
 mod metadata;
 pub mod migrations;
 pub mod new_migration;
+pub mod new_module;
+pub mod new_use_case;
 pub mod prove;
 pub mod rename;
 pub mod workflows;
 
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 /// The workspace root: the parent of this crate's directory.
 ///
@@ -31,6 +37,25 @@ pub fn workspace_root() -> PathBuf {
     let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
         .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
     manifest_dir.parent().unwrap_or(&manifest_dir).to_path_buf()
+}
+
+/// Cargo, to run in `root`, without what it says of xtask's own package to
+/// the command that it runs, which is xtask. A build script may read that,
+/// as ring's does: its crate, and all that is built from it, would be built
+/// again, and once more by the next `cargo` that someone runs.
+pub(crate) fn cargo(root: &Path) -> Command {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+    let mut command = Command::new(cargo);
+    command.current_dir(root);
+    for (name, _) in std::env::vars_os() {
+        let of_the_package = ["CARGO_MANIFEST_", "CARGO_PKG_"]
+            .iter()
+            .any(|start| name.to_string_lossy().starts_with(start));
+        if of_the_package {
+            command.env_remove(name);
+        }
+    }
+    command
 }
 
 /// A folder of a test's own, made afresh so that nothing else's is touched,
@@ -56,6 +81,36 @@ impl Fixture {
         Self(root)
     }
 
+    /// A copy of this workspace as its working tree is, in a repository of
+    /// its own, which has no history.
+    pub(crate) fn of_workspace() -> Self {
+        let (from, copy) = (workspace_root(), Self::new());
+        for path in links::files(&from, &mut Vec::new()) {
+            let (from, to) = (from.join(&path), copy.0.join(&path));
+            if from.is_file() {
+                std::fs::create_dir_all(to.parent().expect("a folder")).expect("make the folder");
+                std::fs::copy(from, to).expect("copy the file");
+            }
+        }
+        affected::git(&copy.0, &["init", "--quiet"]).expect("a repository");
+        copy
+    }
+
+    /// What the architecture check says of this copy of the workspace, and not
+    /// of the workspace itself, whose own test says that: what was written
+    /// into the copy breaks a rule.
+    pub(crate) fn new_violations(&self) -> Vec<String> {
+        let known = architecture::check(&workspace_root()).expect("the workspace");
+        let mut found = architecture::check(&self.0).expect("its copy");
+        found.retain(|violation| !known.contains(violation));
+        found
+    }
+
+    /// The text of the file at `path`, relative to the folder.
+    pub(crate) fn read(&self, path: impl AsRef<Path>) -> String {
+        std::fs::read_to_string(self.0.join(path)).expect("read the file")
+    }
+
     /// Writes `text` to `path`, relative to the folder, with the folders on
     /// its way.
     pub(crate) fn write(&self, path: &str, text: &str) {
@@ -69,5 +124,30 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::*;
+
+    /// Cargo sets the same variables for a test as for `cargo xtask`.
+    #[test]
+    fn cargo_is_not_told_of_xtasks_own_package() {
+        let command = cargo(&workspace_root());
+        let removed = |name: &str| {
+            let name = OsStr::new(name);
+            command.get_envs().any(|set| set == (name, None))
+        };
+        for name in [
+            "CARGO_MANIFEST_DIR",
+            "CARGO_PKG_NAME",
+            "CARGO_PKG_VERSION_MAJOR",
+        ] {
+            assert!(removed(name), "{name}");
+        }
+        assert!(!removed("CARGO"), "nor any other");
     }
 }

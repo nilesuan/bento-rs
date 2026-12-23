@@ -1,0 +1,83 @@
+//! Warehouse use cases, one file each, and [`EraseOwnerTinyWidgets`], which
+//! erases a deleted user's tiny widgets.
+
+mod create_tiny_widget;
+mod erase_owner;
+mod list_tiny_widgets;
+mod view;
+
+use std::sync::Arc;
+
+use kernel::{Authorizer, Clock, UserEraser};
+use warehouse_domain::TinyWidgetRepository;
+
+pub use create_tiny_widget::{CreateTinyWidget, CreateTinyWidgetInput};
+pub use erase_owner::EraseOwnerTinyWidgets;
+pub use list_tiny_widgets::ListTinyWidgets;
+pub use view::TinyWidgetView;
+
+/// Every warehouse use case, cloned into each transport (REST, GraphQL).
+#[derive(Clone)]
+pub struct WarehouseUseCases {
+    pub create_tiny_widget: CreateTinyWidget,
+    pub list_tiny_widgets: ListTinyWidgets,
+    erase_owner_tiny_widgets: EraseOwnerTinyWidgets,
+}
+
+impl WarehouseUseCases {
+    /// `authorizer` decides what each caller may do: the access module's,
+    /// in the server.
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        tiny_widgets: Arc<dyn TinyWidgetRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            create_tiny_widget: CreateTinyWidget::new(
+                authorizer.clone(),
+                tiny_widgets.clone(),
+                clock,
+            ),
+            list_tiny_widgets: ListTinyWidgets::new(authorizer, tiny_widgets.clone()),
+            erase_owner_tiny_widgets: EraseOwnerTinyWidgets::new(tiny_widgets),
+        }
+    }
+
+    /// What erases a deleted user's data in the module: `server` gives it
+    /// to the users module (ADR 0042).
+    pub fn user_eraser(&self) -> Arc<dyn UserEraser> {
+        Arc::new(self.erase_owner_tiny_widgets.clone())
+    }
+}
+
+/// Test doubles shared by the use-case tests. Authorization is faked with
+/// `kernel::testing::FakeAuthorizer`: these tests check which question a
+/// use case asks and what it does with each answer. What the real policies
+/// allow is tested end to end, in `server/tests/api/`.
+#[cfg(test)]
+mod testing {
+    use kernel::{Actor, FixedClock, Timestamp};
+    use uuid::Uuid;
+    use warehouse_domain::{OwnerId, TinyWidget, TinyWidgetRepository};
+    use warehouse_infrastructure::InMemoryTinyWidgetRepository;
+
+    pub fn clock() -> FixedClock {
+        FixedClock(Timestamp::from_timestamp(1_767_225_600, 0).unwrap())
+    }
+
+    /// A signed-in user.
+    pub fn user(id: Uuid) -> Actor {
+        Actor::user(id)
+    }
+
+    /// A tiny widget of `owner`, already stored.
+    pub async fn stored_tiny_widget(
+        tiny_widgets: &InMemoryTinyWidgetRepository,
+        owner: Uuid,
+    ) -> TinyWidget {
+        let tiny_widget =
+            TinyWidget::create(OwnerId::from_uuid(owner), "First", clock().0).unwrap();
+        tiny_widgets.insert(&tiny_widget).await.unwrap();
+        tiny_widget
+    }
+}

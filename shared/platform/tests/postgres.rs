@@ -9,8 +9,11 @@
 //! concurrently, and one whose migration fails leaves no lock held; one
 //! whose session sets `lock_timeout` or `statement_timeout` gives up once
 //! the smaller has passed, naming the session that holds the lock; and the
-//! runbook's query names only a session that holds it. Ignored by default,
-//! like the contracts' Postgres runs.
+//! runbook's query names only a session that holds it. About
+//! `migration_status`: it says where each migration stands, by the module's
+//! history alone, which it neither changes nor makes, while another process
+//! migrates too; and `migrate` fails on just the states said to stop it.
+//! Ignored by default, like the contracts' Postgres runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -23,10 +26,17 @@ use std::{
 };
 
 use kernel::{CursorKey as _, PageRequest, TimeAndId, Timestamp};
-use platform::database::{MIGRATION_LOCK, MigrationError, PgTimestamp, migrate, push_page};
+use platform::database::{
+    MIGRATION_LOCK, MigrationError, MigrationState, MigrationStatus, PgTimestamp, migrate,
+    migration_status, push_page,
+};
 use sqlx::{
     PgConnection, PgPool, QueryBuilder, Row as _, SqlSafeStr as _,
-    migrate::{Migrate as _, MigrateError, Migration, MigrationType, Migrator},
+    migrate::{
+        Migrate as _, MigrateError, Migration,
+        MigrationType::{self, ReversibleDown, ReversibleUp, Simple},
+        Migrator,
+    },
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use tracing::instrument::WithSubscriber as _;
@@ -310,13 +320,17 @@ mod postgres {
 
     /// A module's migrations, as `migrate` is given them: one, `sql`.
     fn migrator(sql: &'static str) -> Migrator {
-        Migrator::with_migrations(vec![Migration::new(
-            1,
-            "the only one".into(),
-            MigrationType::Simple,
-            sql.into_sql_str(),
-            false,
-        )])
+        Migrator::with_migrations(vec![migration(1, "the only one", Simple, sql)])
+    }
+
+    /// A migration that runs `sql` in a transaction.
+    fn migration(
+        version: i64,
+        description: &'static str,
+        kind: MigrationType,
+        sql: &'static str,
+    ) -> Migration {
+        Migration::new(version, description.into(), kind, sql.into_sql_str(), false)
     }
 
     /// The table `name`, if there is one.
@@ -802,5 +816,154 @@ mod postgres {
         waited.unwrap();
 
         assert_eq!(named, [pid(&mut holder).await], "{query}");
+    }
+
+    /// All that the history holds, a line for each migration.
+    async fn recorded(connection: &mut PgConnection) -> Vec<String> {
+        sqlx::query_scalar("SELECT to_jsonb(m)::text FROM _sqlx_migrations m ORDER BY version")
+            .fetch_all(connection)
+            .await
+            .expect("the history is read")
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_history_says_where_each_migration_stands_and_is_left_as_it_was(pool: PgPool) {
+        listen_to_migrate();
+        let ran = Migrator::with_migrations(vec![
+            migration(1, "stays as it was", Simple, "CREATE TABLE one (x int)"),
+            migration(2, "is edited", Simple, "CREATE TABLE two (x int)"),
+            migration(
+                3,
+                "is in a later build",
+                Simple,
+                "CREATE TABLE three (x int)",
+            ),
+            migration(4, "fails", Simple, "CREATE TABLE four (x int)"),
+        ]);
+        migrate(&pool, &[&ran]).await.unwrap();
+        let mut other = pool.acquire().await.unwrap();
+        // As sqlx never does itself.
+        sqlx::raw_sql("UPDATE _sqlx_migrations SET success = false WHERE version = 4")
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let before = recorded(&mut other).await;
+        let build = Migrator::with_migrations(vec![
+            migration(1, "stays as it was", Simple, "CREATE TABLE one (x int)"),
+            migration(2, "is edited", Simple, "CREATE TABLE two (x bigint)"),
+            migration(4, "fails", Simple, "CREATE TABLE four (x int)"),
+            migration(5, "is new", ReversibleUp, "CREATE TABLE five (x int)"),
+            migration(5, "is new", ReversibleDown, "DROP TABLE five"),
+        ]);
+
+        // Another process holds the locks that `migrate` takes.
+        hold_migration_lock(&mut other).await;
+        other.lock().await.unwrap();
+        let found = tokio::time::timeout(
+            Duration::from_secs(20),
+            migration_status(&pool, &build, "_sqlx_migrations"),
+        )
+        .await
+        .expect("it waits for no lock")
+        .unwrap();
+
+        let found: Vec<_> = found
+            .iter()
+            .map(|migration| {
+                let description = migration.description.as_deref().unwrap_or_default();
+                format!("{} {description}: {}", migration.version, migration.state)
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "1 stays as it was: applied",
+                "2 is edited: changed",
+                "3 : not in this build",
+                "4 fails: failed",
+                "5 is new: pending",
+            ]
+        );
+        assert_eq!(recorded(&mut other).await, before);
+        assert_eq!(table(&mut other, "five").await, None, "it migrated");
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn without_a_history_every_migration_is_pending_and_nothing_is_made(pool: PgPool) {
+        let mut connection = pool.acquire().await.unwrap();
+        let build = migrator("CREATE TABLE migrated (x int)");
+        let pending = [MigrationStatus {
+            version: 1,
+            description: Some("the only one".to_owned()),
+            state: MigrationState::Pending,
+        }];
+        let read = async || migration_status(&pool, &build, "billing._sqlx_migrations").await;
+
+        // Neither the module's schema nor its history exists, then the
+        // schema alone.
+        assert_eq!(read().await.unwrap(), pending);
+        let schema: Option<String> = sqlx::query_scalar("SELECT to_regnamespace('billing')::text")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(schema, None, "it made the schema");
+        sqlx::raw_sql("CREATE SCHEMA billing")
+            .execute(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(read().await.unwrap(), pending);
+
+        let history = table(&mut connection, "billing._sqlx_migrations").await;
+        assert_eq!(history, None, "it made the history");
+        assert_eq!(table(&mut connection, "migrated").await, None);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn migrate_fails_on_just_the_states_that_are_said_to_stop_it(pool: PgPool) {
+        listen_to_migrate();
+        // It can run again, where the history has lost it.
+        let build = migrator("CREATE TABLE IF NOT EXISTS migrated (x int)");
+        // What becomes of a history that holds the migration, and where the
+        // last migration then stands.
+        let cases = [
+            ("SELECT 1", MigrationState::Applied),
+            ("TRUNCATE _sqlx_migrations", MigrationState::Pending),
+            (
+                "UPDATE _sqlx_migrations SET checksum = 'another'",
+                MigrationState::Changed,
+            ),
+            (
+                "INSERT INTO _sqlx_migrations SELECT 2, description, installed_on, success, \
+                 checksum, execution_time FROM _sqlx_migrations",
+                MigrationState::NotInThisBuild,
+            ),
+            (
+                "UPDATE _sqlx_migrations SET success = false",
+                MigrationState::Failed,
+            ),
+        ];
+        for (becomes, state) in cases {
+            sqlx::raw_sql("DROP TABLE IF EXISTS _sqlx_migrations")
+                .execute(&pool)
+                .await
+                .unwrap();
+            migrate(&pool, &[&build]).await.unwrap();
+            sqlx::raw_sql(becomes).execute(&pool).await.unwrap();
+
+            let found = migration_status(&pool, &build, "_sqlx_migrations")
+                .await
+                .unwrap();
+            let last = found.last().expect("the migration is listed").state;
+            assert_eq!(last, state, "{becomes}");
+            let migrated = migrate(&pool, &[&build]).await;
+            assert_eq!(
+                migrated.is_err(),
+                state.stops_migrate(),
+                "{becomes}: {migrated:?}"
+            );
+        }
     }
 }

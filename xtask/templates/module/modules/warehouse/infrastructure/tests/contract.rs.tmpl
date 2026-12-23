@@ -1,0 +1,173 @@
+//! The contract of [`TinyWidgetRepository`]: checks that every adapter must
+//! pass, so that any of them can replace another. `kernel::contract_tests!`
+//! runs each check against each adapter, as `<adapter>::<check>`. Postgres
+//! is ignored by default, since it needs `DATABASE_URL`.
+
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
+use kernel::{
+    AppError, Clock, CursorKey as _, PageRequest, SystemClock, TimeAndId, TimeDelta, Timestamp,
+};
+use platform::testing::with_read_only_reader;
+use sqlx::PgPool;
+use uuid::Uuid;
+use warehouse_domain::{OwnerId, TinyWidget, TinyWidgetId, TinyWidgetRepository};
+use warehouse_infrastructure::{InMemoryTinyWidgetRepository, PgTinyWidgetRepository};
+
+kernel::contract_tests! {
+    checks: [
+        stores_and_finds_tiny_widgets,
+        lists_only_the_owners_tiny_widgets_newest_first,
+        pages_through_an_owners_tiny_widgets_both_ways,
+        a_cursor_from_before_4714_bc_is_older_than_every_tiny_widget,
+        deleting_an_owners_tiny_widgets_leaves_the_others,
+    ];
+
+    #[tokio::test]
+    in_memory() => InMemoryTinyWidgetRepository::default();
+
+    #[sqlx::test(migrator = "warehouse_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    postgres(pool: PgPool) => PgTinyWidgetRepository::new(with_read_only_reader(pool));
+}
+
+fn owner() -> OwnerId {
+    OwnerId::from_uuid(Uuid::now_v7())
+}
+
+fn tiny_widget_at(owner_id: OwnerId, at: Timestamp) -> TinyWidget {
+    TinyWidget::create(owner_id, "Résumé", at).expect("a valid name")
+}
+
+async fn stores_and_finds_tiny_widgets(tiny_widgets: &dyn TinyWidgetRepository) {
+    let tiny_widget = tiny_widget_at(owner(), SystemClock.now());
+
+    tiny_widgets.insert(&tiny_widget).await.expect("insert");
+
+    let found = tiny_widgets.find_by_id(tiny_widget.id()).await;
+    assert_eq!(found.expect("find"), Some(tiny_widget));
+    let missing = tiny_widgets.find_by_id(TinyWidgetId::generate()).await;
+    assert_eq!(missing.expect("find"), None);
+}
+
+async fn lists_only_the_owners_tiny_widgets_newest_first(tiny_widgets: &dyn TinyWidgetRepository) {
+    let ada = owner();
+    let now = SystemClock.now();
+    let newer = tiny_widget_at(ada, now);
+    let older = tiny_widget_at(ada, now - TimeDelta::hours(1));
+    for tiny_widget in [&older, &newer, &tiny_widget_at(owner(), now)] {
+        tiny_widgets.insert(tiny_widget).await.expect("insert");
+    }
+
+    let listed = tiny_widgets
+        .list_by_owner(ada, PageRequest::default())
+        .await
+        .expect("list");
+
+    assert_eq!(listed.items(), [newer, older]);
+}
+
+/// Five of one owner, as the list orders them, the second and third created
+/// at the same moment, so that a page of two ends between them; and one of
+/// someone else's from that moment too.
+async fn five(tiny_widgets: &dyn TinyWidgetRepository, ada: OwnerId) -> Vec<TinyWidget> {
+    let now = SystemClock.now();
+    let mut all = Vec::new();
+    for minutes_ago in [3, 2, 1, 1, 0] {
+        let tiny_widget = tiny_widget_at(ada, now - TimeDelta::minutes(minutes_ago));
+        tiny_widgets.insert(&tiny_widget).await.expect("insert");
+        all.push(tiny_widget);
+    }
+    let other = tiny_widget_at(owner(), now - TimeDelta::minutes(1));
+    tiny_widgets.insert(&other).await.expect("insert other");
+    all.sort_by_key(|tiny_widget| {
+        TimeAndId::new(tiny_widget.created_at(), tiny_widget.id().as_uuid())
+    });
+    all
+}
+
+async fn pages_through_an_owners_tiny_widgets_both_ways(tiny_widgets: &dyn TinyWidgetRepository) {
+    let ada = owner();
+    let all = five(tiny_widgets, ada).await;
+    let page = |request: Result<PageRequest, AppError>| async move {
+        tiny_widgets
+            .list_by_owner(ada, request.expect("a valid page"))
+            .await
+            .expect("list")
+    };
+    assert_eq!(all[1].created_at(), all[2].created_at(), "a tie");
+
+    let first = page(PageRequest::first(2)).await;
+    // One more, newer than all of them, moves no page that follows.
+    let newest = tiny_widget_at(ada, SystemClock.now() + TimeDelta::minutes(1));
+    tiny_widgets.insert(&newest).await.expect("insert newest");
+    let next = first.next_cursor().expect("more").clone();
+    let second = page(PageRequest::after(next.clone(), 2)).await;
+    let last = second.next_cursor().expect("more").clone();
+    let third = page(PageRequest::after(last, 2)).await;
+
+    assert_eq!(first.items(), &all[..2]);
+    assert_eq!(second.items(), &all[2..4], "past a tie, by id");
+    assert_eq!(third.items(), &all[4..], "only this owner's");
+    assert_eq!(third.next_cursor(), None);
+
+    let before = third.previous_cursor().expect("before").clone();
+    let back = page(PageRequest::before(before, 2)).await;
+    assert_eq!(back, second, "the same page, cursors included");
+    let across = page(PageRequest::after(next, 1)).await;
+    assert_eq!(across.items(), &all[2..3], "on past a tie, by id");
+    let before = second.previous_cursor().expect("before").clone();
+    let tie = page(PageRequest::before(before, 1)).await;
+    assert_eq!(tie.items(), &all[1..2], "back before a tie, by id");
+    let oldest = page(PageRequest::last(2)).await;
+    assert_eq!(oldest.items(), &all[3..]);
+}
+
+/// A client can make up a cursor, with a time that Postgres refuses: one
+/// from before 4714 BC. Nothing is older than it.
+async fn a_cursor_from_before_4714_bc_is_older_than_every_tiny_widget(
+    tiny_widgets: &dyn TinyWidgetRepository,
+) {
+    let ada = owner();
+    let all = five(tiny_widgets, ada).await;
+    let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+    let page = |request: Result<PageRequest, AppError>| async move {
+        tiny_widgets
+            .list_by_owner(ada, request.expect("a valid page"))
+            .await
+            .expect("list")
+    };
+
+    let after = page(PageRequest::after(cursor.clone(), 2)).await;
+    assert!(after.items().is_empty() && !after.has_next());
+
+    let before = page(PageRequest::before(cursor, 2)).await;
+    assert_eq!(before.items(), &all[3..], "the oldest");
+    assert!(before.has_previous(), "newer ones come before them");
+}
+
+async fn deleting_an_owners_tiny_widgets_leaves_the_others(
+    tiny_widgets: &dyn TinyWidgetRepository,
+) {
+    let (ada, bob) = (owner(), owner());
+    let now = SystemClock.now();
+    let hers = [tiny_widget_at(ada, now), tiny_widget_at(ada, now)];
+    let his = tiny_widget_at(bob, now);
+    for tiny_widget in hers.iter().chain([&his]) {
+        tiny_widgets.insert(tiny_widget).await.expect("insert");
+    }
+
+    let deleted = tiny_widgets.delete_by_owner(ada).await;
+    assert_eq!(deleted.expect("delete"), 2);
+    let again = tiny_widgets.delete_by_owner(ada).await;
+    assert_eq!(again.expect("delete again"), 0, "twice changes nothing");
+
+    for tiny_widget in &hers {
+        let found = tiny_widgets.find_by_id(tiny_widget.id()).await;
+        assert_eq!(found.expect("find"), None);
+    }
+    let found = tiny_widgets.find_by_id(his.id()).await;
+    assert_eq!(found.expect("find"), Some(his));
+}
