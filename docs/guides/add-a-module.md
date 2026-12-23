@@ -145,7 +145,7 @@ When an admin deletes a user (`DELETE /api/v1/users/{id}`), a `users:EraseUserDa
 Admins read, in one list, who did what to whom. A use case that succeeds leaves a record there, kept for good, in two cases:
 
 - **It changes something that only admins may change until a policy says otherwise**, or who may do what: each time, whoever the caller is ([ADR 0049](../adr/0049-record-every-admin-action.md), [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). `UpdateFeature` does, in the features module.
-- **It changes a user's data in any other way**: only when someone else does it ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). `CancelOrder` does, and the copy brings it. What an erasure (step 6) or the `Sweeper` deletes leaves none ([ADR 0049](../adr/0049-record-every-admin-action.md), [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)).
+- **It changes a user's data in any other way**: only when someone else does it ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). `CancelOrder` does, and the copy brings it. What billing's erasure (step 6) or the `Sweeper` deletes leaves none ([ADR 0049](../adr/0049-record-every-admin-action.md), [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)).
 
 If billing has a use case of either kind:
 
