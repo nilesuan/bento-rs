@@ -2,17 +2,12 @@ use std::{error::Error as _, sync::Arc};
 
 use identity_domain::{
     RevokedTokens, SessionId,
-    jobs::{LIST_REVOKED_TOKENS, RevocationFlow, RevocationToList},
+    jobs::{LIST_REVOKED_TOKENS, RevocationFlow, RevocationToList, SESSIONS_PER_JOB},
 };
 use kernel::{AppError, Clock, Jobs, NewJob, Timestamp};
 use uuid::Uuid;
 
 use crate::{IdentityPorts, sessions::REVOCATION_TTL};
-
-/// The most sessions that one `identity:ListRevokedTokens` job carries: at
-/// some 40 bytes each, its payload stays well within the 64 KiB that a job
-/// may carry. A password reset that ends more queues one job for each 500.
-const SESSIONS_PER_JOB: usize = 500;
 
 /// Lists the access tokens of the sessions that a flow ended, and when the
 /// list of revoked tokens cannot, as when its server refuses the list's
@@ -145,10 +140,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_listing_that_fails_queues_jobs_of_at_most_500_sessions_each() {
+    async fn a_listing_that_fails_queues_jobs_of_at_most_sessions_per_job_sessions_each() {
         let harness = Harness::new();
         let jobs = Arc::new(FakeJobs::new());
-        let sessions: Vec<SessionId> = (0..501).map(|_| SessionId::new()).collect();
+        let sessions: Vec<SessionId> = (0..=2 * SESSIONS_PER_JOB)
+            .map(|_| SessionId::new())
+            .collect();
         let traced = TracedWarnings::start();
 
         let err = revocations(&harness, jobs.clone())
@@ -168,12 +165,12 @@ mod tests {
                     .len()
             })
             .collect();
-        assert_eq!(sizes, [500, 1]);
+        assert_eq!(sizes, [SESSIONS_PER_JOB, SESSIONS_PER_JOB, 1]);
         assert!(
             queued.iter().all(|job| job.payload().len() < 32 * 1024),
             "well within what a job may carry"
         );
-        assert_eq!(traced.saying(UNLISTED).len(), 2, "one event for each job");
+        assert_eq!(traced.saying(UNLISTED).len(), 3, "one event for each job");
     }
 
     #[tokio::test]

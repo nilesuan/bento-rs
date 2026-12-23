@@ -22,6 +22,18 @@ use uuid::Uuid;
 pub const LIST_REVOKED_TOKENS: JobKind =
     JobKind::new("identity:ListRevokedTokens").with_max_attempts(12);
 
+/// The most sessions that one `identity:ListRevokedTokens` job carries: a
+/// password reset that ends more queues one job for each 100.
+///
+/// A try must list them all within the kind's timeout, 60 seconds, since a
+/// try that is cut off is tried again from the first session. The list in
+/// Redis writes one session a command, and each command may take up to the
+/// cache's timeout, half a second, on a server that is slow but answers:
+/// 100 take 50 seconds at most, as a test of `RedisRevokedTokens` checks.
+/// At some 40 bytes a session, the payload stays well within the 64 KiB
+/// that a job may carry.
+pub const SESSIONS_PER_JOB: usize = 100;
+
 /// Every kind of job the module runs, for `server` to collect.
 pub const JOBS: &[JobKind] = &[LIST_REVOKED_TOKENS];
 

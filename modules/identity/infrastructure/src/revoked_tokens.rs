@@ -313,3 +313,27 @@ impl RevokedTokens for RedisRevokedTokens {
         Ok(predates(issued_at, began) || entries.iter().any(Option::is_some))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use identity_domain::jobs::{LIST_REVOKED_TOKENS, SESSIONS_PER_JOB};
+
+    use super::*;
+
+    #[test]
+    fn a_listing_job_lists_all_its_sessions_in_one_try_even_at_the_commands_timeout() {
+        // One command for each session, each of which may take the cache's
+        // timeout on a server that is slow but answers. A try cut off at
+        // its timeout is tried again from the first session.
+        let sessions = u32::try_from(SESSIONS_PER_JOB).expect("a few hundred at most");
+        let slowest = RedisCache::TIMEOUT * sessions;
+        let spare = Duration::from_secs(10);
+
+        assert!(
+            slowest + spare <= LIST_REVOKED_TOKENS.timeout(),
+            "{SESSIONS_PER_JOB} sessions may take {slowest:?}: more than a try's {:?}, less \
+             {spare:?} to spare",
+            LIST_REVOKED_TOKENS.timeout()
+        );
+    }
+}
