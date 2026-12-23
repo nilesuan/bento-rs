@@ -2,6 +2,8 @@
 //! that dies waits for an admin to retry or delete it, over the API or from
 //! the command line (`bento dead-jobs`).
 
+use std::time::Duration;
+
 use axum::http::StatusCode;
 use files_domain::jobs::DELETE_CONTENT;
 use kernel::{AppError, NewJob, TimeDelta};
@@ -265,7 +267,7 @@ async fn graphql_lists_retries_and_deletes_dead_jobs() {
 async fn dead_jobs_command(app: &TestApp, args: &[&str]) -> Result<String, AppError> {
     DeadJobs::from_args(args.iter().map(|arg| (*arg).to_owned()))
         .expect("a call that it knows")
-        .run(&app.modules().jobs)
+        .run(&app.modules().jobs, Duration::from_secs(30))
         .await
 }
 

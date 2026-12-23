@@ -53,7 +53,7 @@ use platform::{
     config::{AuthConfig, Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
     database,
     resources::Resources,
-    telemetry::{self, Service},
+    telemetry::{self, LogOutput, Service},
 };
 use server::{
     App, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, Modules, RequestCounters,
@@ -95,6 +95,15 @@ enum Command {
 }
 
 impl Command {
+    /// Where it logs: `serve` and `work` on standard output, and the others,
+    /// which print what they answer there, on standard error.
+    fn log_output(&self) -> LogOutput {
+        match self {
+            Self::Serve | Self::Work => LogOutput::Stdout,
+            _ => LogOutput::Stderr,
+        }
+    }
+
     /// Whether it applies the pending migrations as it starts: `migrate`,
     /// and, while `DATABASE_RUN_MIGRATIONS` is true, the others, but for
     /// `migrations`, which only reads, and `dead-jobs`, which a script may
@@ -113,13 +122,11 @@ impl Command {
         matches!(self, Self::Serve)
     }
 
-    /// Whether it queues or claims jobs: `serve`, `work` and `dead-jobs
-    /// retry`. The others start while the job queue cannot be reached.
+    /// Whether it queues or claims jobs: `serve` and `work`. The others
+    /// start while the job queue cannot be reached, and `dead-jobs retry`
+    /// reaches it only once it has a job to queue.
     fn uses_job_queue(&self) -> bool {
-        matches!(
-            self,
-            Self::Serve | Self::Work | Self::DeadJobs(DeadJobs::Retry(_))
-        )
+        matches!(self, Self::Serve | Self::Work)
     }
 
     /// Whether it sends email: `work`, and `serve` while it runs the
@@ -232,8 +239,13 @@ fn main() -> anyhow::Result<()> {
     // Telemetry starts before the async runtime, so that every thread of it
     // reports errors, and stops after it, so that what was recorded until
     // the end is sent.
-    let telemetry =
-        telemetry::init(&config.log, &config.telemetry, SERVICE).context("setting up telemetry")?;
+    let telemetry = telemetry::init(
+        &config.log,
+        command.log_output(),
+        &config.telemetry,
+        SERVICE,
+    )
+    .context("setting up telemetry")?;
     tracing::info!(
         version = SERVICE.version,
         commit = SERVICE.commit.unwrap_or("unknown"),
@@ -324,7 +336,8 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
         }
         Command::DeadJobs(call) => {
             let modules = modules(config, &resources, &command).await?;
-            print!("{}", call.run(&modules.jobs).await.map_err(Failure)?);
+            let answer = call.run(&modules.jobs, config.http.request_timeout).await;
+            print!("{}", answer.map_err(Failure)?);
             Ok(())
         }
         Command::Serve => {

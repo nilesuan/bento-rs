@@ -151,7 +151,7 @@ impl TracedJobs {
 }
 
 /// The error of a job that the queue has not taken within `waited`.
-pub fn no_answer(waited: Duration) -> AppError {
+fn no_answer(waited: Duration) -> AppError {
     AppError::internal(format!("the job queue did not answer within {waited:?}"))
 }
 
@@ -1397,9 +1397,10 @@ mod tests {
         );
     }
 
-    /// It pushes to the queue itself, and no request times it out.
+    /// As when RabbitMQ is short of memory or disk: no request times out
+    /// what a shell runs.
     #[tokio::test(start_paused = true)]
-    async fn a_retry_from_a_shell_waits_only_so_long_for_the_queue_and_leaves_the_job_dead() {
+    async fn a_retry_from_a_shell_gives_up_when_a_request_would_and_leaves_the_job_dead() {
         let _traced = traced();
         let queue = Failing::holding_pushes();
         let setup = setup_with(queue.clone());
@@ -1410,20 +1411,18 @@ mod tests {
         let retry = DeadJobs::Retry(id);
         let started = tokio::time::Instant::now();
 
-        let failed = tokio::time::timeout(REQUEST_TIMEOUT, retry.run(&setup.jobs))
+        let run = retry.run(&setup.jobs, REQUEST_TIMEOUT);
+        let failed = tokio::time::timeout(REQUEST_TIMEOUT * 2, run)
             .await
             .expect("it gives up")
             .unwrap_err();
 
-        assert_eq!(started.elapsed(), ENQUEUE_TIMEOUT);
-        assert_eq!(
-            failed.source().unwrap().to_string(),
-            "the job queue did not answer within 6s"
-        );
+        assert_eq!(started.elapsed(), REQUEST_TIMEOUT);
+        assert_eq!(failed.code(), "request.timeout");
         assert_eq!(setup.dead().await.len(), 1, "it can be retried again");
 
         queue.pushes.add_permits(1);
-        retry.run(&setup.jobs).await.unwrap();
+        retry.run(&setup.jobs, REQUEST_TIMEOUT).await.unwrap();
         assert!(setup.dead().await.is_empty(), "the queue took it");
     }
 

@@ -529,7 +529,7 @@ A caller that tried too often gets `TooManyRequests` (`AppError::too_many_reques
 ## Telemetry
 
 Code records what happens with `tracing`, in any layer, and `platform::telemetry` sends it where the configuration says ([ADR 0017](adr/0017-observability.md)):
-- **stdout** always gets the log;
+- **stdout** always gets the log, or stderr in a command that runs once, whose stdout holds its answer alone;
 - **OpenTelemetry** sends traces, metrics and logs over OTLP once an endpoint is set;
 - **Sentry** gets errors and panics once `SENTRY_DSN` is set.
 

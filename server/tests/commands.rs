@@ -283,7 +283,7 @@ mod binary {
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         assert!(output.status.success(), "{stderr}");
-        // The list alone, without the log that other commands print too.
+        // The list alone: it does not even log that it starts.
         let lines = stdout_lines(&output);
         for line in ["GET\t/api/v1/users/me", "query\tme", "mutation\tsignUp"] {
             assert!(lines.iter().any(|listed| listed == line), "{lines:#?}");
@@ -300,13 +300,13 @@ mod binary {
          WHERE nspname NOT LIKE 'pg\\_%' AND nspname NOT IN ('public', 'information_schema')";
 
     /// The migrations that `output` lists, each as its module, its version,
-    /// where it stands and what it does.
+    /// where it stands and what it does, and nothing else beside them.
     fn listed(output: &Output) -> Vec<[String; 4]> {
         stdout_lines(output)
             .iter()
-            .filter_map(|line| {
+            .map(|line| {
                 let columns: Vec<String> = line.split('\t').map(str::to_owned).collect();
-                columns.try_into().ok()
+                columns.try_into().expect("four columns")
             })
             .collect()
     }
@@ -470,14 +470,14 @@ mod binary {
         let migrate = run(&["migrate"], "hunter2");
         let stderr = String::from_utf8_lossy(&migrate.stderr);
         assert!(migrate.status.success(), "{stderr}");
-        assert_eq!(warnings(&stdout_lines(&migrate), says), 0);
+        assert_eq!(warnings(&stderr_lines(&migrate), says), 0);
 
         // Through startup, with every module wired, to its own error.
         for (previous, listed) in [(one.as_str(), 1), (two.as_str(), 2), ("", 0)] {
             let grant = run(&grant_role, previous);
             let stderr = String::from_utf8_lossy(&grant.stderr);
             assert!(stderr.contains(NO_USER), "{stderr}");
-            let lines = stdout_lines(&grant);
+            let lines = stderr_lines(&grant);
             let warned = usize::from(listed > 0);
             assert_eq!(warnings(&lines, says), warned, "{lines:#?}");
             let how_many = format!(r#""listed":{listed}"#);
@@ -816,7 +816,7 @@ mod binary {
         let migrate = run(&["migrate"], &outage);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
         assert!(migrate.status.success(), "{stderr}");
-        assert!(String::from_utf8_lossy(&migrate.stdout).contains("migrations applied"));
+        assert!(stderr.contains("migrations applied"), "{stderr}");
         execute(
             &database,
             "INSERT INTO jobs.dead_jobs
@@ -829,20 +829,21 @@ mod binary {
         let list = run(&["dead-jobs", "list"], &outage);
         let stderr = String::from_utf8_lossy(&list.stderr);
         assert!(list.status.success(), "{stderr}");
-        let lines = stdout_lines(&list);
-        let line =
-            format!("{NOBODY}\tfiles:DeleteContent\t1\t2026-12-09T09:48:11Z\tjob.invalid_payload");
-        assert!(lines.contains(&line), "{lines:#?}");
-        assert!(
-            !lines.iter().any(|line| line.contains("migrations applied")),
-            "{lines:#?}"
+        assert!(!stderr.contains("migrations applied"), "{stderr}");
+        // A script reads the answer alone, and the log is beside it.
+        assert!(stderr.contains("starting"), "{stderr}");
+        assert_eq!(
+            stdout_lines(&list),
+            [format!(
+                "{NOBODY}\tfiles:DeleteContent\t1\t2026-12-09T09:48:11Z\tjob.invalid_payload"
+            )]
         );
 
         let retry = run(&["dead-jobs", "retry", NOBODY], &outage);
         let stderr = String::from_utf8_lossy(&retry.stderr);
         assert_eq!(retry.status.code(), Some(1), "{stderr}");
-        assert!(stderr.contains("opening the job queue"), "{stderr}");
-        assert!(stderr.contains("JOBS_RABBITMQ_URL"), "{stderr}");
+        assert!(stderr.contains("Error: internal: "), "{stderr}");
+        assert!(stderr.contains("Connection refused"), "{stderr}");
         let dead = "SELECT count(*) FROM jobs.dead_jobs";
         assert_eq!(count(&database, dead), 1, "still dead");
 
@@ -1360,9 +1361,18 @@ mod binary {
             .count()
     }
 
-    /// What `output` logged, line by line.
+    /// What a command that ended with `output` answered, line by line.
     fn stdout_lines(output: &Output) -> Vec<String> {
-        String::from_utf8_lossy(&output.stdout)
+        lines(&output.stdout)
+    }
+
+    /// What it logged, line by line, and the error it ended with.
+    fn stderr_lines(output: &Output) -> Vec<String> {
+        lines(&output.stderr)
+    }
+
+    fn lines(printed: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(printed)
             .lines()
             .map(str::to_owned)
             .collect()
@@ -1935,7 +1945,7 @@ mod binary {
         let grant = run(&["grant-role", NOBODY, "admin"]);
         let stderr = String::from_utf8_lossy(&grant.stderr);
         assert!(stderr.contains(NO_USER), "{stderr}");
-        let mut logs = vec![stdout_lines(&migrate), stdout_lines(&grant)];
+        let mut logs = vec![stderr_lines(&migrate), stderr_lines(&grant)];
         for args in [
             ["detach-policy", "admin", "AdministratorAccess"],
             ["attach-policy", "admin", "AdministratorAccess"],
@@ -1943,7 +1953,7 @@ mod binary {
             let output = run(&args);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success(), "{args:?}: {stderr}");
-            logs.push(stdout_lines(&output));
+            logs.push(stderr_lines(&output));
         }
 
         for lines in &logs {
@@ -2177,14 +2187,14 @@ mod binary {
             &files,
             &[JWT_SECRET, ("LOG_FORMAT", "json")],
         )
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .expect("the binary runs");
         let (lines, read) = mpsc::channel();
-        let stdout = child.stdout.take().expect("its stdout");
+        let stderr = child.stderr.take().expect("its stderr");
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if lines.send(line).is_err() {
                     return;
                 }
@@ -2197,8 +2207,8 @@ mod binary {
                 Ok(line) => logged.push(line),
                 Err(_) => {
                     let _ = child.kill();
-                    let (_, stderr) = ended(child);
-                    panic!("it never said that it waits: {logged:?} {stderr}");
+                    ended(child);
+                    panic!("it never said that it waits: {logged:?}");
                 }
             }
         }
@@ -2212,9 +2222,9 @@ mod binary {
         runtime
             .block_on(other.close())
             .expect("the other process ends");
-        let (migrated, stderr) = ended(child);
-        assert!(migrated, "{stderr}");
+        let (migrated, _) = ended(child);
         logged.extend(read.iter());
+        assert!(migrated, "{logged:?}");
         let waiting = logged.iter().filter(|line| line.contains(WAITING)).count();
         assert_eq!(waiting, 1, "{logged:?}");
         assert!(

@@ -199,7 +199,7 @@ Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: amon
 
 | Path | On when | What it gets |
 |---|---|---|
-| stdout | always | each event `RUST_LOG` lets through, as `pretty` text or `json` (`LOG_FORMAT`; the [Docker image](../../Dockerfile) sets `json`), with its span's fields |
+| stdout, or stderr for the commands that run once | always | each event `RUST_LOG` lets through, as `pretty` text or `json` (`LOG_FORMAT`; the [Docker image](../../Dockerfile) sets `json`), with its span's fields |
 | OTLP over HTTP with protobuf | an OTLP endpoint is set, or `OTEL_<SIGNAL>_EXPORTER=otlp`; `OTEL_SDK_DISABLED=true` turns it off | traces, log records and metrics, in batches from background threads |
 | Sentry | `SENTRY_DSN` is set | `ERROR` events and panics as issues, earlier `INFO` and `WARN` events as breadcrumbs |
 

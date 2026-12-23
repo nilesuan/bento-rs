@@ -5,7 +5,8 @@
 //! (`opentelemetry::global::meter`). It never names a backend: [`init`]
 //! sends what it records where [`TelemetryConfig`] says.
 //!
-//! - **stdout** gets the log, as `LOG_FORMAT` says.
+//! - **stdout** gets the log, as `LOG_FORMAT` says, or **stderr** does, in a
+//!   process that prints an answer on stdout ([`LogOutput`]).
 //! - **OpenTelemetry**, once an endpoint is set, exports spans as traces,
 //!   events as logs, and the metrics, over OTLP/HTTP: to a collector or an
 //!   agent, or straight to a backend that takes OTLP.
@@ -45,7 +46,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{
     EnvFilter, Layer, Registry,
     filter::{FilterFn, LevelFilter, ParseError, filter_fn},
-    fmt,
+    fmt::{self, writer::BoxMakeWriter},
     layer::{Layered, SubscriberExt},
     util::{SubscriberInitExt, TryInitError},
 };
@@ -152,12 +153,23 @@ impl Drop for Telemetry {
     }
 }
 
-/// Installs the global tracing subscriber and, when they are configured,
-/// the OpenTelemetry exporters and Sentry. Call it once, at startup, before
-/// the async runtime starts, and keep what it returns until the process
-/// ends.
+/// Which of its two streams a process writes its log to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogOutput {
+    /// For a process whose output is its log.
+    Stdout,
+    /// For one that prints an answer, which then has stdout to itself:
+    /// whoever reads it needs no filter that also drops the log elsewhere.
+    Stderr,
+}
+
+/// Installs the global tracing subscriber, which logs to `output`, and, when
+/// they are configured, the OpenTelemetry exporters and Sentry. Call it
+/// once, at startup, before the async runtime starts, and keep what it
+/// returns until the process ends.
 pub fn init(
     log: &LogConfig,
+    output: LogOutput,
     config: &TelemetryConfig,
     service: Service,
 ) -> Result<Telemetry, TelemetryError> {
@@ -172,7 +184,7 @@ pub fn init(
         None => Providers::default(),
     };
 
-    let mut layers = vec![stdout(log.format)];
+    let mut layers = vec![written(log.format, output)];
     layers.extend(export_layers(&providers, sentry.is_some(), service));
     filtered(filter).with(layers).try_init()?;
 
@@ -523,11 +535,15 @@ fn recordable(metadata: &Metadata<'_>) -> bool {
     !of_aws && !metadata.name().starts_with(UNREAD_BAGGAGE)
 }
 
-/// The log on stdout.
-fn stdout(format: LogFormat) -> BoxedLayer {
+/// The log on `output`.
+fn written(format: LogFormat, output: LogOutput) -> BoxedLayer {
+    let layer = fmt::layer().with_writer(match output {
+        LogOutput::Stdout => BoxMakeWriter::new(std::io::stdout),
+        LogOutput::Stderr => BoxMakeWriter::new(std::io::stderr),
+    });
     match format {
-        LogFormat::Pretty => fmt::layer().boxed(),
-        LogFormat::Json => fmt::layer().json().boxed(),
+        LogFormat::Pretty => layer.boxed(),
+        LogFormat::Json => layer.json().boxed(),
     }
 }
 

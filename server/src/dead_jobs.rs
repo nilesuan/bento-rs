@@ -2,12 +2,12 @@
 //! for the jobs that died, called as the system, so that an operator or a
 //! script needs no token, and no instance that serves.
 
+use std::time::Duration;
+
 use jobs_api::DeadJobDto;
 use jobs_application::JobsUseCases;
-use kernel::{Actor, AppError, PageRequest, SecondsFormat};
+use kernel::{Actor, AppError, ErrorKind, PageRequest, SecondsFormat};
 use uuid::Uuid;
-
-use crate::jobs::{ENQUEUE_TIMEOUT, no_answer};
 
 /// What to do with the dead jobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +57,10 @@ impl DeadJobs {
         args.next().is_none().then(|| act(id))
     }
 
-    /// Does it, as the system, and returns what to print.
+    /// Does it, as the system, and returns what to print. It takes no longer
+    /// than `limit`, as a request takes no longer than
+    /// `APP_REQUEST_TIMEOUT_SECS`, and fails with the same code: a RabbitMQ
+    /// broker short of memory or disk would hold a retry until it recovers.
     ///
     /// A list has a line for each job, with a tab between its id, its kind,
     /// how many times it was tried, when it died and why: the error up to
@@ -66,12 +69,23 @@ impl DeadJobs {
     /// neither is in a list, whose lines a log may keep. Where more follow,
     /// the last line is `next`, a tab, and the cursor of the page after.
     /// One job is shown whole, as `GET /api/v1/jobs/dead/{id}` answers.
-    ///
-    /// A retry fails once the queue has not taken the job within
-    /// [`ENQUEUE_TIMEOUT`], since here no request times out, and a broker
-    /// that holds whoever publishes would hold the command for as long. The
-    /// job stays dead, though the broker may still take it.
-    pub async fn run(&self, jobs: &JobsUseCases) -> Result<String, AppError> {
+    pub async fn run(&self, jobs: &JobsUseCases, limit: Duration) -> Result<String, AppError> {
+        tokio::time::timeout(limit, self.answer(jobs))
+            .await
+            .map_err(|_| {
+                AppError::new(
+                    ErrorKind::Internal,
+                    "request.timeout",
+                    format!(
+                        "it took longer than {} seconds, and was stopped; what it wrote before \
+                         then may have been saved",
+                        limit.as_secs_f64()
+                    ),
+                )
+            })?
+    }
+
+    async fn answer(&self, jobs: &JobsUseCases) -> Result<String, AppError> {
         let system = Actor::system();
         match self {
             Self::List { kind, limit, after } => {
@@ -100,10 +114,7 @@ impl DeadJobs {
                 Ok(format!("{job}\n"))
             }
             Self::Retry(id) => {
-                let retry = jobs.retry_dead_job.execute(&system, *id);
-                tokio::time::timeout(ENQUEUE_TIMEOUT, retry)
-                    .await
-                    .map_err(|_| no_answer(ENQUEUE_TIMEOUT))??;
+                jobs.retry_dead_job.execute(&system, *id).await?;
                 Ok(format!(
                     "{id} is queued again, with all its tries ahead of it.\n"
                 ))
