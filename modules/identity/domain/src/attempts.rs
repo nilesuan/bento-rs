@@ -335,7 +335,8 @@ mod tests {
         let key = keys.email(AttemptFlow::SignIn, "ada@example.com");
 
         assert_eq!(key.to_hex().len(), 64);
-        assert!(!format!("{key:?}").contains("ada"));
+        // Not `ada`, which is hex, so a key can hold it by chance.
+        assert!(!format!("{key:?}").contains("example"));
         assert_eq!(format!("{keys:?}"), "AttemptKeys(<redacted>)");
     }
 
