@@ -15,7 +15,9 @@
 //! - [`Json`], [`Path`], [`Query`] and [`Bytes`] replace axum's extractors
 //!   so that bad input is rejected in that same format. Always use these.
 //! - [`CurrentActor`] and [`graphql_actor`] give handlers and resolvers the
-//!   caller, to pass to use cases.
+//!   caller, to pass to use cases. [`CurrentUser`] is the same but rejects a
+//!   caller who is not a user before the handler runs, so a handler that
+//!   reads a large body can refuse an unauthenticated one before reading it.
 //! - [`Costly`] guards the GraphQL fields that check a password or send an
 //!   email, so that one HTTP request runs one of them.
 //! - [`PageDto`], [`graphql_page`] and [`connection`] read and return the
@@ -37,7 +39,7 @@ mod nullable_int_object;
 mod openapi;
 mod page;
 
-pub use actor::{CurrentActor, graphql_actor};
+pub use actor::{CurrentActor, CurrentUser, graphql_actor};
 pub use change::{ActorKindDto, ChangeDto, ChangeQuery};
 pub use costly::{Costly, CostlyCalls};
 pub use date_time::DateTime;
