@@ -17,7 +17,7 @@
 The template is meant to be the starting point for the maintainer's future Rust APIs ([product brief](product-brief.md)).
 - **Now** is the first release, 0.1.0, made on 2026-12-11, and 0.2.0, which the maintainer decided on 2026-12-15 to release with the fixes for five of its vulnerabilities.
 - **Next** holds what a project is likely to need before it faces the internet or grows.
-- **Later** holds the rest of what [architecture.md](../architecture.md#not-included-yet) leaves out.
+- **Later** holds the rest of what [architecture.md](../architecture.md#not-included-yet) lists as not included yet. What it [leaves out by design](../architecture.md#left-out-by-design) is not planned, so no horizon holds it.
 
 No date on this page is a commitment. The order of Next and Later is a forecast, and it changes when a real project needs something first.
 
@@ -74,6 +74,7 @@ No date on this page is a commitment. The order of Next and Later is a forecast,
 | 2026-12-09 | Advisory and licence checks in CI moved from Next to Now, done | Issue #69; [ADR 0056](../adr/0056-check-every-crates-advisories-and-licences.md) | Maintainer | Pull request #115 |
 | 2026-12-11 | The OpenAPI document set for the next release, when the maintainer decided the known issues still open, each as proposed | [KI-08](known-issues.md#ki-06-to-ki-09-and-ki-17-to-ki-20) | Maintainer | Pull request #137 |
 | 2026-12-23 | 0.1.0 marked released, and 0.2.0 added to Now: the maintainer decided on 2026-12-15 to release KI-27's fixes as 0.2.0, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28. The OpenAPI document and its check are in it; the outbox move and the telemetry, set for 0.2.0 on 2026-12-06, are not: their release is not set | [KI-27](known-issues.md#ki-27-five-vulnerabilities-of-010); [status](status.md#boundary-decision-and-updates) | Maintainer | Pull request #200 |
+| 2026-12-23 | Five features kept out of the template, and so on no horizon: server-rendered pages; cookie sessions; MySQL, MariaDB and SQLite; an ORM; and numbered pages | Each runs against a rule or a decision record ([left out by design](../architecture.md#left-out-by-design)) | Maintainer | Issue #208 |
 
 ## Links
 
