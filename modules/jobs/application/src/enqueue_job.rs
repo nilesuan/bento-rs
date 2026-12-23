@@ -118,9 +118,9 @@ pub(crate) async fn release(keys: &dyn UniqueKeys, job: &QueuedJob, key: UniqueK
 
 /// Keeps the keys of those of `jobs` that hold one until the [`key_expiry`]
 /// of `due`, when these jobs are next due, with one call to the store of
-/// keys. Returns whether it answered. A failure is logged for each: its key
-/// may then expire while the job waits or runs, and a dispatch queue
-/// another.
+/// keys. Returns whether it answered. A failure is logged for each: the
+/// store goes on trying for a few minutes, and if that fails too, its key
+/// may expire while the job waits or runs, and a dispatch queue another.
 pub(crate) async fn refresh<'a>(
     keys: &dyn UniqueKeys,
     jobs: impl IntoIterator<Item = &'a QueuedJob>,
@@ -141,8 +141,8 @@ pub(crate) async fn refresh<'a>(
             error = ?err,
             job.id = %id,
             job.kind = kind,
-            "could not keep a job's unique key; once it expires, a job with the same key \
-             can be queued beside it"
+            "could not keep a job's unique key; it is tried again for a few minutes, and once \
+             the key expires, a job with the same key can be queued beside it"
         );
     }
     false

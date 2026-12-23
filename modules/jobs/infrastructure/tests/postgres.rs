@@ -1,12 +1,12 @@
 //! What only Postgres can show: its table of changes refuses to have a
-//! record edited or removed (ADR 0046), and what becomes of a unique key
-//! when the database does not answer (ADR 0086). Ignored by default, like
-//! the contract's Postgres run.
+//! record edited or removed (ADR 0046), a job and its unique key end
+//! together, and what becomes of a key when the database does not answer
+//! (ADR 0086). Ignored by default, like the contract's Postgres run.
 
 use std::time::Duration;
 
-use jobs_domain::{JobId, UniqueKey, UniqueKeys};
-use jobs_infrastructure::PgUniqueKeys;
+use jobs_domain::{JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys};
+use jobs_infrastructure::{PgJobQueue, PgUniqueKeys};
 use kernel::{Clock, ErrorKind, SystemClock, TimeDelta};
 use sqlx::{PgPool, PgTransaction};
 
@@ -22,6 +22,36 @@ mod postgres {
     }
 
     const SWEEP: &str = "reports:Sweep";
+
+    /// Else a key could stay with a job that is gone, when an instance stops
+    /// between the two or only the answer to the first is lost.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_job_takes_its_key_with_it_when_it_leaves_the_queue(pool: PgPool) {
+        let (queue, keys) = (
+            PgJobQueue::new(pool.clone()),
+            PgUniqueKeys::new(pool.clone()),
+        );
+        let key = UniqueKey::of("reports/1");
+        let (job, other) = (JobId::generate(), JobId::generate());
+        let now = SystemClock.now();
+        let until = now + TimeDelta::hours(1);
+        for (kind, holder) in [(SWEEP, job), ("reports:Build", other)] {
+            let taken = keys.take(kind, key, holder, now, until).await;
+            assert_eq!(taken.expect("take"), holder);
+        }
+        let queued = QueuedJob::new(job, SWEEP, "{}", now, now, None).with_unique_key(Some(key));
+        queue.push(&queued).await.expect("push");
+        let claimed = queue.claim(now, until, 1).await.expect("claim");
+
+        assert!(queue.complete(&claimed[0]).await.expect("complete"));
+
+        let held: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT job_id FROM jobs.unique_keys")
+            .fetch_all(&pool)
+            .await
+            .expect("the keys");
+        assert_eq!(held, [other.as_uuid()], "only another kind's");
+    }
 
     /// Leaves the database's writes to the unique keys without an answer,
     /// until this is rolled back. A write that was given up on meanwhile is
@@ -42,26 +72,36 @@ mod postgres {
     /// so a statement that never ends would stop it for good.
     #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    async fn keeping_a_key_fails_within_seconds_without_an_answer(pool: PgPool) {
+    async fn a_key_that_could_not_be_kept_in_seconds_is_kept_once_the_database_answers(
+        pool: PgPool,
+    ) {
         let keys = PgUniqueKeys::new(pool.clone());
-        let held = [(SWEEP, UniqueKey::of("reports/1"), JobId::generate())];
-        let until = SystemClock.now() + TimeDelta::hours(1);
+        let (key, first, second) = (
+            UniqueKey::of("reports/1"),
+            JobId::generate(),
+            JobId::generate(),
+        );
+        let now = SystemClock.now();
+        let until = now + TimeDelta::hours(1);
+        let taken = keys.take(SWEEP, key, first, now, until).await;
+        assert_eq!(taken.expect("take"), first);
+
         let silence = silence(&pool, LOSES_WRITES).await;
-
+        let held = [(SWEEP, key, first)];
         let kept = tokio::time::timeout(Duration::from_secs(10), keys.refresh(&held, until)).await;
-
         let err = kept.expect("it ends").expect_err("no answer");
         assert_eq!(err.kind(), ErrorKind::Internal);
         silence.rollback().await.expect("rollback");
-        keys.refresh(&held, until).await.expect("answered again");
+
+        // It waits until the first job's key says that this job is queued.
+        let holder = keys.take(SWEEP, key, second, now, until).await;
+        assert_eq!(holder.expect("take"), first);
     }
 
     /// Else a job that has ended would hold back its dispatches for an hour.
     #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    async fn a_key_that_could_not_be_released_is_free_soon_after_the_database_answers(
-        pool: PgPool,
-    ) {
+    async fn a_key_that_could_not_be_released_is_free_once_the_database_answers(pool: PgPool) {
         let keys = PgUniqueKeys::new(pool.clone());
         let (key, first, second) = (
             UniqueKey::of("reports/1"),
@@ -78,15 +118,14 @@ mod postgres {
         released.expect_err("no answer");
         silence.rollback().await.expect("rollback");
 
-        let taken = keys.take(SWEEP, key, second, now, until).await;
-        assert_eq!(taken.expect("take"), second);
+        let holder = keys.take(SWEEP, key, second, now, until).await;
+        assert_eq!(holder.expect("take"), second);
     }
 
-    /// It may have taken the key all the same, for a job that is then never
-    /// queued.
+    /// Else it would be held, for a minute, by a job that is never queued.
     #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    async fn a_take_that_fails_leaves_no_key_held(pool: PgPool) {
+    async fn a_key_taken_by_a_statement_whose_answer_was_lost_is_freed_again(pool: PgPool) {
         let keys = PgUniqueKeys::new(pool.clone());
         let (key, first, second) = (
             UniqueKey::of("reports/1"),
@@ -104,7 +143,7 @@ mod postgres {
         taken.expect_err("no answer");
         silence.rollback().await.expect("rollback");
 
-        let taken = keys.take(SWEEP, key, second, now, until).await;
-        assert_eq!(taken.expect("take"), second);
+        let holder = keys.take(SWEEP, key, second, now, until).await;
+        assert_eq!(holder.expect("take"), second);
     }
 }

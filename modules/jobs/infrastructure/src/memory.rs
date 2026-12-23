@@ -212,7 +212,8 @@ impl UniqueKeys for InMemoryUniqueKeys {
     ) -> Result<JobId, AppError> {
         let mut wait = Wait::new();
         loop {
-            let held = self.take_if_free(kind, key, job, now, until);
+            // The other job's key may expire meanwhile.
+            let held = self.take_if_free(kind, key, job, now + wait.so_far(), until);
             if held.job == job || held.queued {
                 return Ok(held.job);
             }

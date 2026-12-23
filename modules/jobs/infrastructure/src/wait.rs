@@ -3,11 +3,11 @@
 use std::time::Duration;
 
 use jobs_domain::JobId;
-use kernel::AppError;
+use kernel::{AppError, TimeDelta};
 use tokio::time::Instant;
 
 /// How long a dispatch waits for another to queue the job that holds its
-/// key.
+/// key, from when it first asks for the key.
 const LONGEST: Duration = Duration::from_secs(5);
 
 /// How long it waits before it first asks again, then twice as long each
@@ -15,28 +15,30 @@ const LONGEST: Duration = Duration::from_secs(5);
 const AT_FIRST: Duration = Duration::from_millis(20);
 const AT_MOST: Duration = Duration::from_secs(1);
 
-/// A dispatch's wait for a key: from the first time that it finds the key's
-/// job still being queued.
+/// A dispatch's wait for a key.
 pub(crate) struct Wait {
-    ends: Option<Instant>,
+    since: Instant,
     next: Duration,
 }
 
 impl Wait {
     pub(crate) fn new() -> Self {
         Self {
-            ends: None,
+            since: Instant::now(),
             next: AT_FIRST,
         }
+    }
+
+    /// How long ago the dispatch first asked for its key.
+    pub(crate) fn so_far(&self) -> TimeDelta {
+        TimeDelta::from_std(self.since.elapsed()).unwrap_or_default()
     }
 
     /// Waits before the dispatch asks for its key again, since `holder`, the
     /// job that holds it, is still being queued. Fails once this has lasted
     /// for [`LONGEST`].
     pub(crate) async fn for_the_queuing_of(&mut self, holder: JobId) -> Result<(), AppError> {
-        let now = Instant::now();
-        let ends = *self.ends.get_or_insert(now + LONGEST);
-        let left = ends.saturating_duration_since(now);
+        let left = LONGEST.saturating_sub(self.since.elapsed());
         if left.is_zero() {
             return Err(AppError::internal(format!(
                 "job {holder}, which holds the same unique key, was still being queued after {}s",

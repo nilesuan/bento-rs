@@ -596,6 +596,7 @@ mod keys {
             takes_made_at_once_give_the_key_to_one_job,
             a_take_waits_to_see_the_job_that_holds_the_key_queued,
             a_take_that_waits_takes_the_key_once_it_is_released,
+            a_take_that_waits_takes_the_key_once_it_expires,
             a_take_fails_if_the_job_that_holds_the_key_is_not_queued_in_time,
         ];
 
@@ -861,6 +862,18 @@ mod keys {
         },);
 
         released.expect("release");
+        assert_eq!(holder.expect("take"), second);
+    }
+
+    async fn a_take_that_waits_takes_the_key_once_it_expires(keys: &dyn UniqueKeys) {
+        let (now, key) = (now(), UniqueKey::of("reports/1"));
+        let (soon, until) = (now + TimeDelta::seconds(1), now + TimeDelta::hours(1));
+        let (first, second) = (JobId::generate(), JobId::generate());
+        let taken = keys.take(SWEEP, key, first, now, soon).await;
+        assert_eq!(taken.expect("take"), first);
+
+        let holder = keys.take(SWEEP, key, second, now, until).await;
+
         assert_eq!(holder.expect("take"), second);
     }
 

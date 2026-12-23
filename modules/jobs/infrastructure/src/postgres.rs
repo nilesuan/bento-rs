@@ -146,13 +146,26 @@ impl JobQueue for PgJobQueue {
     }
 
     async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
-        let removed = sqlx::query("DELETE FROM jobs.jobs WHERE id = $1 AND lease = $2")
-            .bind(job.job().id().as_uuid())
-            .bind(lease(job)?)
-            .execute(self.db.writer())
-            .await
-            .map_err(AppError::internal)?;
-        Ok(removed.rows_affected() == 1)
+        // The job's unique key goes with it. Freed by a later statement
+        // alone, it would stay with a job that is gone if the answer to this
+        // one were lost.
+        let removed: i64 = sqlx::query_scalar(
+            "WITH removed AS ( \
+                 DELETE FROM jobs.jobs WHERE id = $1 AND lease = $2 \
+                 RETURNING id, kind, unique_key \
+             ), freed AS ( \
+                 DELETE FROM jobs.unique_keys AS held USING removed \
+                 WHERE held.kind = removed.kind AND held.key_hash = removed.unique_key \
+                     AND held.job_id = removed.id \
+             ) \
+             SELECT count(*) FROM removed",
+        )
+        .bind(job.job().id().as_uuid())
+        .bind(lease(job)?)
+        .fetch_one(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(removed == 1)
     }
 
     async fn retry(
@@ -252,34 +265,89 @@ impl PgUniqueKeys {
         Ok((JobId::from_uuid(holder), queued))
     }
 
-    /// Frees `key`, if `job` holds it.
-    async fn free(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError> {
-        let freed = sqlx::query(
-            "DELETE FROM jobs.unique_keys WHERE kind = $1 AND key_hash = $2 AND job_id = $3",
-        )
-        .bind(kind)
-        .bind(key.as_bytes().as_slice())
-        .bind(job.as_uuid())
-        .execute(self.db.writer());
-        answer(freed).await?;
-        Ok(())
+    /// Makes `change`. If the database does not answer, fails, and goes on
+    /// trying in the background.
+    async fn make(&self, change: KeyChange) -> Result<(), AppError> {
+        let made = self.try_to_make(&change).await;
+        if made.is_err() {
+            self.make_later(change);
+        }
+        made
     }
 
-    /// Frees `key` in the background, if `job` holds it: a second from now,
-    /// then twice as long after each failure, for about four minutes, which
-    /// is longer than a failover takes. An instance that stops meanwhile
-    /// leaves the key to expire.
-    fn free_later(&self, kind: &str, key: UniqueKey, job: JobId) {
-        let (keys, kind) = (self.clone(), kind.to_owned());
+    /// Makes `change` in the background: a second from now, then twice as
+    /// long after each failure, for about four minutes, which is longer than
+    /// a failover takes. An instance that stops meanwhile leaves the keys to
+    /// expire when they would have.
+    fn make_later(&self, change: KeyChange) {
+        let keys = self.clone();
         tokio::spawn(async move {
             for failures in 0..8 {
                 tokio::time::sleep(Duration::from_secs(1 << failures)).await;
-                if keys.free(&kind, key, job).await.is_ok() {
+                if keys.try_to_make(&change).await.is_ok() {
                     return;
                 }
             }
         });
     }
+
+    async fn try_to_make(&self, change: &KeyChange) -> Result<(), AppError> {
+        match change {
+            KeyChange::Keep { held, until } => {
+                let (kinds, hashes, jobs): (Vec<&str>, Vec<&[u8]>, Vec<Uuid>) = held
+                    .iter()
+                    .map(|(kind, key, job)| {
+                        (kind.as_str(), key.as_bytes().as_slice(), job.as_uuid())
+                    })
+                    .collect();
+                // Two claims that hold the same jobs, as SQS allows, may lock
+                // their rows in another order: Postgres then fails one, which
+                // is made again a second later.
+                let kept = sqlx::query(
+                    "UPDATE jobs.unique_keys AS held \
+                     SET queued = true, expires_at = GREATEST(held.expires_at, $4) \
+                     FROM UNNEST($1::text[], $2::bytea[], $3::uuid[]) \
+                         AS kept (kind, key_hash, job_id) \
+                     WHERE held.kind = kept.kind AND held.key_hash = kept.key_hash \
+                         AND held.job_id = kept.job_id",
+                )
+                .bind(kinds)
+                .bind(hashes)
+                .bind(jobs)
+                .bind(PgTimestamp::from(*until))
+                .execute(self.db.writer());
+                answer(kept).await?;
+            }
+            KeyChange::Free { kind, key, job } => {
+                let freed = sqlx::query(
+                    "DELETE FROM jobs.unique_keys \
+                     WHERE kind = $1 AND key_hash = $2 AND job_id = $3",
+                )
+                .bind(kind)
+                .bind(key.as_bytes().as_slice())
+                .bind(job.as_uuid())
+                .execute(self.db.writer());
+                answer(freed).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A change to keys that jobs hold. It leaves alone a key that the job it
+/// names no longer holds, so it may be made late, or twice.
+enum KeyChange {
+    /// Each kind, key and job of `held` is kept until `until`, as of a job
+    /// that is queued.
+    Keep {
+        held: Vec<(String, UniqueKey, JobId)>,
+        until: Timestamp,
+    },
+    Free {
+        kind: String,
+        key: UniqueKey,
+        job: JobId,
+    },
 }
 
 /// What `statement` answers, or an error once it has taken
@@ -310,14 +378,14 @@ impl UniqueKeys for PgUniqueKeys {
     ) -> Result<JobId, AppError> {
         let mut wait = Wait::new();
         loop {
-            let (holder, queued) = match self.take_if_free(kind, key, job, now, until).await {
-                Ok(taken) => taken,
-                Err(err) => {
-                    // The key may be taken all the same, its answer lost.
-                    self.free_later(kind, key, job);
-                    return Err(err);
-                }
-            };
+            // The other job's key may expire meanwhile.
+            let now = now + wait.so_far();
+            let taken = self.take_if_free(kind, key, job, now, until).await;
+            let (holder, queued) = taken.inspect_err(|_| {
+                // The key may be taken all the same, and only the answer lost.
+                let kind = kind.to_owned();
+                self.make_later(KeyChange::Free { kind, key, job });
+            })?;
             if holder == job || queued {
                 return Ok(holder);
             }
@@ -330,33 +398,16 @@ impl UniqueKeys for PgUniqueKeys {
         held: &[(&str, UniqueKey, JobId)],
         until: Timestamp,
     ) -> Result<(), AppError> {
-        let (kinds, hashes, jobs): (Vec<&str>, Vec<&[u8]>, Vec<Uuid>) = held
+        let held = held
             .iter()
-            .map(|(kind, key, job)| (*kind, key.as_bytes().as_slice(), job.as_uuid()))
+            .map(|(kind, key, job)| ((*kind).to_owned(), *key, *job))
             .collect();
-        // Two claims that hold the same jobs, as SQS allows, may lock their
-        // rows in another order: Postgres then fails one, and the other keeps
-        // the keys.
-        let kept = sqlx::query(
-            "UPDATE jobs.unique_keys AS held \
-             SET queued = true, expires_at = GREATEST(held.expires_at, $4) \
-             FROM UNNEST($1::text[], $2::bytea[], $3::uuid[]) AS kept (kind, key_hash, job_id) \
-             WHERE held.kind = kept.kind AND held.key_hash = kept.key_hash \
-                 AND held.job_id = kept.job_id",
-        )
-        .bind(kinds)
-        .bind(hashes)
-        .bind(jobs)
-        .bind(PgTimestamp::from(until))
-        .execute(self.db.writer());
-        answer(kept).await?;
-        Ok(())
+        self.make(KeyChange::Keep { held, until }).await
     }
 
     async fn release(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError> {
-        self.free(kind, key, job)
-            .await
-            .inspect_err(|_| self.free_later(kind, key, job))
+        let kind = kind.to_owned();
+        self.make(KeyChange::Free { kind, key, job }).await
     }
 }
 
