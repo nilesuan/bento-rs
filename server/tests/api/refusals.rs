@@ -750,11 +750,11 @@ const STATE: &[&str] = &[
     "/api/v1/features",
     "/api/v1/files?ownerId=<owner>",
     "/api/v1/files?ownerId=<plain>",
-    "/api/v1/files?ownerId=<trusted>",
+    "/api/v1/files?ownerId=<broad>",
     "/api/v1/files?ownerId=<allowed>",
     "/api/v1/orders?customerId=<owner>",
     "/api/v1/orders?customerId=<plain>",
-    "/api/v1/orders?customerId=<trusted>",
+    "/api/v1/orders?customerId=<broad>",
     "/api/v1/orders?customerId=<allowed>",
     "/api/v1/jobs/dead",
     "/api/v1/audit/changes?limit=100",
@@ -773,7 +773,7 @@ struct World {
     plain: TestUser,
     /// May do everything but what the row asks. A use case that asks for
     /// another action, or on another resource, lets them through.
-    trusted: TestUser,
+    broad: TestUser,
     /// May do what the request's rows ask, and nothing else, not even what
     /// every user may. A use case that asks for anything else refuses them.
     allowed: TestUser,
@@ -787,7 +787,7 @@ impl World {
         let admin = app.admin("admin@example.com").await;
         let owner = app.sign_up("owner@example.com").await;
         let plain = app.sign_up("plain@example.com").await;
-        let trusted = app.sign_up("trusted@example.com").await;
+        let broad = app.sign_up("broad@example.com").await;
         let allowed = app.sign_up("allowed@example.com").await;
 
         let id = |made: TestResponse| made.body["id"].as_str().expect("an id").to_owned();
@@ -807,7 +807,7 @@ impl World {
             ("<owner>", owner.id.clone()),
             ("<robot>", robot.id.clone()),
             ("<plain>", plain.id.clone()),
-            ("<trusted>", trusted.id.clone()),
+            ("<broad>", broad.id.clone()),
             ("<allowed>", allowed.id.clone()),
             ("<order>", order),
             ("<file>", file),
@@ -822,7 +822,7 @@ impl World {
             owner,
             robot,
             plain,
-            trusted,
+            broad,
             allowed,
             ids,
         };
@@ -835,7 +835,7 @@ impl World {
             world.set_up(&format!("DELETE {attached}"), None).await;
         }
         let (all_but, only) = (world.all_but(ask), world.only(ask));
-        world.allow(&world.trusted, "Trusted", all_but).await;
+        world.allow(&world.broad, "Broad", all_but).await;
         world.allow(&world.allowed, "Allowed", only).await;
         world
     }
@@ -1024,7 +1024,7 @@ async fn check(ask: &'static Ask, request: Request) -> Result<(), String> {
     let before = world.state().await;
     for (caller, may, may_read) in [
         (&world.plain, "what every user may", false),
-        (&world.trusted, "everything but this", true),
+        (&world.broad, "everything but this", true),
     ] {
         let answers = ask.refusal.answers(may_read);
         let (answer, body) = world.send(caller, request).await;
