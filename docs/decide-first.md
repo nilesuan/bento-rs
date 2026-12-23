@@ -31,8 +31,8 @@ Answer these questions before you write a module or a feature, in its issue. The
 | Module | Does it fit a module there is, or is it a capability with data of its own, and so a new one? What is a new one called? Its schema, its resources, its actions and its error codes all carry the name, and codes that have shipped never change. What does it need from other modules? It asks for that through a port of its own, which `server` bridges | [Modules](architecture.md#modules); [naming](conventions.md#naming); [rules 3 and 4](../AGENTS.md#rules); [add a module](guides/add-a-module.md) |
 | Data | Which tables and columns does it add, in its module's own schema, with keys made of UUIDs? Does the previous release keep working while the migration runs, and after a rollback? | [Rules 4, 10 and 16](../AGENTS.md#rules); [change the database schema](guides/change-the-database-schema.md) |
 | Users' data | What does it keep about a person, an id included? What is it for, who can read it, and who else is it sent to? What erases it when the user is deleted? | [Erase a deleted user's data](guides/add-a-module.md#6-erase-a-deleted-users-data); [the data inventory](product/privacy.md#data-inventory), which says so for each kind of data |
-| Secrets | Does it take, make or keep a password, a token or another secret? Then only a hash of it is stored, so that nothing can show it again, and it is never logged | [Rule 14](../AGENTS.md#rules) |
 | Retention | Which rows pile up with use, and stop being needed? How long after that are they deleted? | [Retention](conventions.md#retention) |
+| Secrets | Does it take, make or keep a password, a token or a client secret? Then only a hash of it is stored, so that nothing can show it again, and it is never logged | [Rule 14](../AGENTS.md#rules) |
 
 ## How it runs, and how you will know
 
