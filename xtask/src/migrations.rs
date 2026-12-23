@@ -6,8 +6,9 @@
 //! check reads each new migration statement by statement. It is a lint,
 //! not a parser: it knows the statements that break or block a running
 //! release. A person who has judged one of them safe says why in a
-//! `-- safe: <reason>` comment above it, and the check accepts it. Some
-//! rules take no such comment, because following them always costs little.
+//! `-- safe: <reason>` comment above it, and the check accepts it. A lock on
+//! a second table takes a `-- safe to wait: <reason>` instead. Some rules
+//! take no such comment, because following them always costs little.
 //!
 //! It also holds new tables to the schema's own rule: every primary key is
 //! made of UUIDs (ADR 0028).
@@ -149,6 +150,46 @@ fn module_of(path: &Path) -> Option<String> {
     }
 }
 
+/// A finding on a merged migration, which cannot change to follow a rule
+/// that is newer than it, nor take a comment that says why it is safe.
+#[derive(Debug)]
+pub struct Exception {
+    /// The migration, as the check prints it.
+    pub path: &'static str,
+    /// How the finding starts.
+    pub finding: &'static str,
+    /// Why the migration may stay as it is.
+    pub reason: &'static str,
+}
+
+/// The findings that [`lint_merged`] leaves out. A project lists its own
+/// here when it takes a rule that its merged migrations break. Listing a new
+/// migration changes nothing: [`lint`] checks it, so it is fixed, or says
+/// why it is safe.
+pub const EXCEPTIONS: &[Exception] = &[Exception {
+    path: "modules/access/infrastructure/migrations/\
+           20261205234439_record_which_revision_wrote_a_built_in.sql",
+    finding: "this locks `access.roles` while `access.policies` (line 12) stays locked",
+    reason: "Each statement adds a nullable column to a small table, which takes no time once it \
+             has the lock. The review of the migrations accepted it (#135, its M-3).",
+}];
+
+/// What [`lint`] finds in a migration that may be merged already, without
+/// its [`EXCEPTIONS`].
+pub fn lint_merged(migration: &Migration, modules: &[String], sql: &str) -> Vec<Finding> {
+    let findings = lint(&migration.module, modules, sql);
+    without(EXCEPTIONS, &migration.path, findings)
+}
+
+fn without(exceptions: &[Exception], path: &Path, mut findings: Vec<Finding>) -> Vec<Finding> {
+    findings.retain(|finding| {
+        !exceptions.iter().any(|exception| {
+            path == Path::new(exception.path) && finding.message.starts_with(exception.finding)
+        })
+    });
+    findings
+}
+
 /// The rules each new migration of `module` must follow. `modules` names
 /// every module, so that a reference to another's schema is caught.
 pub fn lint(module: &str, modules: &[String], sql: &str) -> Vec<Finding> {
@@ -164,6 +205,7 @@ pub fn lint(module: &str, modules: &[String], sql: &str) -> Vec<Finding> {
         created: BTreeSet::new(),
         views: BTreeSet::new(),
         constraints: BTreeSet::new(),
+        blocked: Vec::new(),
         lock_timeout: false,
         asked_for_lock_timeout: false,
         findings: Vec::new(),
@@ -201,6 +243,9 @@ struct File<'a> {
     views: BTreeSet<String>,
     /// Constraints this migration adds, by name.
     constraints: BTreeSet<String>,
+    /// The existing tables that this migration locks against reads, each
+    /// from the line beside it until the migration ends.
+    blocked: Vec<(String, usize)>,
     lock_timeout: bool,
     asked_for_lock_timeout: bool,
     findings: Vec<Finding>,
@@ -223,6 +268,8 @@ impl File<'_> {
             self.create(statement, &words);
         } else if words.starts_with(&["ALTER", "TABLE"]) {
             self.alter_table(statement, &words);
+        } else if words.starts_with(&["ALTER"]) && words.is_on_table() {
+            self.change_on_table(statement, &words);
         } else if words.starts_with(&["DROP", "INDEX"]) {
             self.drop_index(statement, &words);
         } else if words.starts_with(&["DROP"]) || words.starts_with(&["TRUNCATE"]) {
@@ -326,7 +373,9 @@ impl File<'_> {
         while MODIFIERS.iter().any(|word| words.is(at, word)) {
             at += 1;
         }
-        if words.is(at, "TABLE") {
+        if words.is(at, "POLICY") {
+            self.change_on_table(statement, words);
+        } else if words.is(at, "TABLE") {
             at += 1;
             // `IF NOT EXISTS` skips a table that exists, so the table may
             // be an old one that the running release uses.
@@ -364,7 +413,7 @@ impl File<'_> {
             };
             self.qualified(statement.line, table);
             if self.exists(table) {
-                self.needs_lock_timeout(statement.line, table);
+                self.blocks_reads(statement, table);
             }
         } else if KINDS.iter().any(|kind| words.is(at, kind)) {
             let view = words.is(at, "VIEW");
@@ -537,8 +586,8 @@ impl File<'_> {
         } else if kind == "DROP" {
             // DROP SCHEMA, TYPE, VIEW, FUNCTION, SEQUENCE...
             let what = words.get(1).unwrap_or_default().to_uppercase();
-            if ["TRIGGER", "RULE", "POLICY"].contains(&what.as_str()) {
-                self.drop_on_table(statement, words);
+            if words.is_on_table() {
+                self.change_on_table(statement, words);
             }
             self.unless_safe(
                 statement,
@@ -556,7 +605,7 @@ impl File<'_> {
             if !self.exists(table) {
                 continue;
             }
-            self.needs_lock_timeout(statement.line, table);
+            self.blocks_reads(statement, table);
             self.unless_safe(
                 statement,
                 &format!(
@@ -569,12 +618,11 @@ impl File<'_> {
         }
     }
 
-    /// `DROP TRIGGER`, `DROP RULE` and `DROP POLICY`, each
-    /// `[IF EXISTS] <name> ON <table>`, read by position, since a quoted
-    /// name may read as `ON`, or as `IF`. Each blocks every read and write
-    /// of its table until the migration ends, as creating a trigger or a
-    /// rule does.
-    fn drop_on_table(&mut self, statement: &Statement, words: &Words) {
+    /// `ALTER` and `DROP` of a trigger, a rule or a policy, and `CREATE
+    /// POLICY`, each `[IF EXISTS] <name> ON <table>`, read by position, since
+    /// a quoted name may read as `ON`, or as `IF`. Each blocks every read and
+    /// write of its table until the migration ends, as creating a rule does.
+    fn change_on_table(&mut self, statement: &Statement, words: &Words) {
         let mut at = 2;
         if words.is(at, "IF") && words.is(at + 1, "EXISTS") {
             at += 2;
@@ -587,7 +635,7 @@ impl File<'_> {
         };
         self.qualified(statement.line, table);
         if self.exists(table) {
-            self.needs_lock_timeout(statement.line, table);
+            self.blocks_reads(statement, table);
         }
     }
 
@@ -644,7 +692,9 @@ impl File<'_> {
         };
         self.qualified(statement.line, table);
         let existing = self.exists(table);
-        if existing {
+        if existing && actions.iter().any(Words::blocks_reads) {
+            self.blocks_reads(statement, table);
+        } else if existing {
             self.needs_lock_timeout(statement.line, table);
         }
         for action in actions {
@@ -683,6 +733,11 @@ impl File<'_> {
             && self.constraints.remove(old)
         {
             self.constraints.insert(new.to_owned());
+        }
+        if action.starts_with(&["RENAME", "TO"])
+            && let Some(new) = action.get(2)
+        {
+            self.renamed(table, new);
         }
         if !existing {
             return;
@@ -942,6 +997,57 @@ impl File<'_> {
         }
     }
 
+    /// The statement takes `ACCESS EXCLUSIVE` on `table`, which exists
+    /// already: no query reads the table until the migration ends. So it
+    /// needs a lock timeout, and a migration takes that lock on one table:
+    /// while it waits for a second, the first stays locked, for longer than
+    /// the timeout allows (ADR 0119).
+    fn blocks_reads(&mut self, statement: &Statement, table: &str) {
+        self.needs_lock_timeout(statement.line, table);
+        if self.views.contains(table) || self.blocked.iter().any(|(it, _)| it == table) {
+            return;
+        }
+        // A drop has a `-- safe:` of its own, which says nothing of the wait.
+        if !self.blocked.is_empty() && !statement.safe_to_wait {
+            let locked = self.blocked.iter();
+            let locked: Vec<String> = locked
+                .map(|(table, line)| format!("`{table}` (line {line})"))
+                .collect();
+            let (stay, them, both) = if locked.len() == 1 {
+                ("stays", "it", "both")
+            } else {
+                ("stay", "them", "all")
+            };
+            let message = format!(
+                "this locks `{table}` while {} {stay} locked until the migration commits, so \
+                 queries on {them} can wait out {both} lock timeouts. Change each table in a \
+                 migration of its own, each with `SET LOCAL lock_timeout = '5s';`. If a person \
+                 has judged that those queries may wait, say why above the statement: `-- safe \
+                 to wait: <reason>`.",
+                locked.join(" and ")
+            );
+            self.report(statement.line, &message);
+        }
+        self.blocked.push((table.to_owned(), statement.line));
+    }
+
+    /// `table` is the same one under its `new` name: this migration made it,
+    /// or locks it, already.
+    fn renamed(&mut self, table: &str, new: &str) {
+        let new = match table.rsplit_once('.') {
+            Some((schema, _)) => format!("{schema}.{new}"),
+            None => new.to_owned(),
+        };
+        if self.created.remove(table) {
+            self.created.insert(new.clone());
+        }
+        for (blocked, _) in &mut self.blocked {
+            if blocked == table {
+                blocked.clone_from(&new);
+            }
+        }
+    }
+
     /// Reports, once, that `lock` needs a lock timeout before it.
     fn ask_for_lock_timeout(&mut self, line: usize, lock: &str) {
         if self.lock_timeout || self.asked_for_lock_timeout {
@@ -1085,6 +1191,8 @@ struct Statement {
     atomic: bool,
     /// The reason in a `-- safe: <reason>` comment above or inside it.
     safe: Option<String>,
+    /// Whether a `-- safe to wait: <reason>` comment there gives one.
+    safe_to_wait: bool,
 }
 
 /// Splits a migration into statements, skipping comments and the inside of
@@ -1103,6 +1211,7 @@ fn statements(sql: &str) -> Vec<Statement> {
     let mut word = String::new();
     let mut body = Body::default();
     let mut safe = None;
+    let mut safe_to_wait = false;
     let mut first_line = None;
     let mut line = 1;
     let mut at = 0;
@@ -1125,8 +1234,11 @@ fn statements(sql: &str) -> Vec<Statement> {
                 .position(|c| matches!(c, '\n' | '\r'))
                 .map_or(chars.len(), |offset| at + offset);
             let comment: String = chars[at + 2..end].iter().collect();
-            if let Some(reason) = comment.trim().strip_prefix("safe:") {
+            let comment = comment.trim();
+            if let Some(reason) = comment.strip_prefix("safe:") {
                 safe = Some(reason.trim().to_owned());
+            } else if let Some(reason) = comment.strip_prefix("safe to wait:") {
+                safe_to_wait = !reason.trim().is_empty();
             }
             at = end;
         } else if c == '/' && next == Some('*') {
@@ -1244,12 +1356,14 @@ fn statements(sql: &str) -> Vec<Statement> {
                         literals: std::mem::take(&mut literals),
                         atomic: body.atomic,
                         safe: safe.take(),
+                        safe_to_wait,
                     });
                 }
                 tokens.clear();
                 literals.clear();
                 body = Body::default();
                 safe = None;
+                safe_to_wait = false;
             }
             at += 1;
         } else if c.is_whitespace() {
@@ -1283,6 +1397,7 @@ fn statements(sql: &str) -> Vec<Statement> {
             literals,
             atomic: body.atomic,
             safe,
+            safe_to_wait,
         });
     }
     statements
@@ -1562,6 +1677,44 @@ impl<'a> Words<'a> {
             1
         };
         self.is(0, "CREATE") && (self.is(at, "FUNCTION") || self.is(at, "PROCEDURE"))
+    }
+
+    /// Whether the statement alters or drops a trigger, a rule or a policy,
+    /// which is `ON` a table.
+    fn is_on_table(&self) -> bool {
+        ["TRIGGER", "RULE", "POLICY"]
+            .iter()
+            .any(|kind| self.is(1, kind))
+    }
+
+    /// Whether this action of an `ALTER TABLE` takes an `ACCESS EXCLUSIVE`
+    /// lock, which blocks reads too. All do, but these: Postgres 18.7 took a
+    /// weaker one for each (ADR 0119).
+    fn blocks_reads(&self) -> bool {
+        let action = self.get(0).unwrap_or_default().to_uppercase();
+        let weaker = match action.as_str() {
+            "ADD" => {
+                let kind = if self.is(1, "CONSTRAINT") { 3 } else { 1 };
+                self.is(kind, "FOREIGN") && self.is(kind + 1, "KEY")
+            }
+            "ENABLE" | "DISABLE" => {
+                let always = self.is(1, "ALWAYS") || self.is(1, "REPLICA");
+                self.is(if always { 2 } else { 1 }, "TRIGGER")
+            }
+            // How the table is stored and planned, not what a query reads.
+            "SET" | "RESET" => {
+                (self.is(1, "(") && !self.has("USER_CATALOG_TABLE"))
+                    || (self.is(1, "WITHOUT") && self.is(2, "CLUSTER"))
+            }
+            "ALTER" => {
+                let change = if self.is(1, "COLUMN") { 3 } else { 2 };
+                (self.is(change, "SET") || self.is(change, "RESET"))
+                    && (self.is(change + 1, "(") || self.is(change + 1, "STATISTICS"))
+            }
+            "ATTACH" | "CLUSTER" | "VALIDATE" => true,
+            _ => false,
+        };
+        !weaker
     }
 
     /// The functions called in a `DEFAULT`'s expression, parentheses or
@@ -1988,6 +2141,267 @@ mod tests {
              {safe}DROP RULE IF EXISTS notes_keep ON users.notes CASCADE;\n\
              {safe}DROP POLICY notes_own ON users.notes RESTRICT;"
         ));
+    }
+
+    /// Making a policy, or changing one, a trigger or a rule, takes the lock
+    /// that dropping one does.
+    const CHANGES: [&str; 4] = [
+        "CREATE POLICY users_own ON {table} USING (true)",
+        "ALTER POLICY users_own ON {table} USING (false)",
+        "ALTER TRIGGER users_touch ON {table} RENAME TO users_touched",
+        "ALTER RULE users_keep ON {table} RENAME TO users_kept",
+    ];
+
+    #[test]
+    fn a_change_on_an_existing_table_needs_a_lock_timeout() {
+        for change in CHANGES {
+            let on = |table: &str| format!("{};", change.replace("{table}", table));
+            fails(
+                &on("users.users"),
+                "1: this locks `users.users`, which exists already. No lock timeout is set",
+            );
+            passes(&format!(
+                "SET LOCAL lock_timeout = '5s';\n{}",
+                on("users.users")
+            ));
+            passes(&format!(
+                "CREATE TABLE users.notes (id UUID PRIMARY KEY);\n{}",
+                on("users.notes")
+            ));
+            fails(&on("users"), "Name it `users.users`");
+        }
+    }
+
+    /// Locks `users.users` against reads, on line 2.
+    const FIRST: &str = "SET LOCAL lock_timeout = '5s';\n\
+                         ALTER TABLE users.users ADD COLUMN nickname TEXT;\n";
+
+    /// Whether `statement`, after [`FIRST`], is refused for a second lock.
+    fn locks_a_second(statement: &str) -> bool {
+        findings(&format!("{FIRST}{statement};"))
+            .iter()
+            .any(|finding| finding.contains("locked until the migration commits"))
+    }
+
+    #[test]
+    fn a_migration_locks_one_existing_table_against_reads() {
+        assert_eq!(
+            findings(&format!(
+                "{FIRST}ALTER TABLE users.changes ADD COLUMN note TEXT;"
+            )),
+            [
+                "3: this locks `users.changes` while `users.users` (line 2) stays locked until \
+                 the migration commits, so queries on it can wait out both lock timeouts. Change \
+                 each table in a migration of its own, each with `SET LOCAL lock_timeout = \
+                 '5s';`. If a person has judged that those queries may wait, say why above the \
+                 statement: `-- safe to wait: <reason>`."
+            ]
+        );
+        for statement in ["DROP TABLE {table}", "TRUNCATE {table}"]
+            .iter()
+            .chain(&["CREATE RULE keep AS ON DELETE TO {table} DO INSTEAD NOTHING"])
+            .chain(&DROPS)
+            .chain(&CHANGES)
+        {
+            assert!(
+                locks_a_second(&statement.replace("{table}", "users.changes")),
+                "{statement}"
+            );
+            assert!(
+                !locks_a_second(&statement.replace("{table}", "users.users")),
+                "{statement}"
+            );
+        }
+        // Each further table is refused, as is a statement that locks two.
+        for sql in [
+            format!(
+                "{FIRST}ALTER TABLE users.changes ADD COLUMN note TEXT;\n\
+                 ALTER TABLE users.teams ADD COLUMN note TEXT;"
+            ),
+            "SET LOCAL lock_timeout = '5s';\nTRUNCATE users.users, users.changes, users.teams;"
+                .to_owned(),
+        ] {
+            fails(
+                &sql,
+                "this locks `users.changes` while `users.users` (line 2) stays locked",
+            );
+            fails(
+                &sql,
+                "this locks `users.teams` while `users.users` (line 2) and `users.changes`",
+            );
+            fails(&sql, "queries on them can wait out all lock timeouts");
+        }
+    }
+
+    #[test]
+    fn a_second_table_may_be_new_or_locked_against_writes_only() {
+        for second in [
+            "-- safe to wait: users.users holds a few rows.\n\
+             ALTER TABLE users.changes ADD COLUMN note TEXT;",
+            "ALTER TABLE users.users ADD COLUMN locale TEXT;",
+            "CREATE TABLE users.notes (id UUID PRIMARY KEY);\n\
+             ALTER TABLE users.notes ADD COLUMN body TEXT;",
+            "CREATE TABLE users.members (\n  user_id UUID REFERENCES users.users (id),\n  \
+             team_id UUID REFERENCES users.teams (id),\n  PRIMARY KEY (user_id, team_id)\n);",
+            "CREATE VIEW users.recent AS SELECT id FROM users.users;\n\
+             CREATE RULE recent_add AS ON INSERT TO users.recent DO INSTEAD NOTHING;",
+            "CREATE TRIGGER changes_touch BEFORE UPDATE ON users.changes \
+             FOR EACH ROW EXECUTE FUNCTION users.touch();",
+        ] {
+            passes(&format!("{FIRST}{second}"));
+        }
+        // The table that is locked first may be the one locked less.
+        passes(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.changes VALIDATE CONSTRAINT note_set;\n\
+             ALTER TABLE users.users ADD COLUMN nickname TEXT;",
+        );
+    }
+
+    /// A drop needs a reason of its own, which says nothing of the wait, and
+    /// the reason to wait says nothing of the drop.
+    #[test]
+    fn a_wait_and_a_change_each_need_a_reason() {
+        let stopped = "-- safe: 0.4.0 stopped using it.\n";
+        let wait = "-- safe to wait: users.users holds a few rows.\n";
+        for statement in [
+            "DROP TABLE users.changes;",
+            "TRUNCATE users.changes;",
+            "DROP TRIGGER changes_touch ON users.changes;",
+            "ALTER TABLE users.changes DROP COLUMN note;",
+        ] {
+            let found = |reasons: &str| findings(&format!("{FIRST}{reasons}{statement}"));
+            assert_eq!(found("").len(), 2, "{statement}");
+            assert_eq!(found(wait).len(), 1, "{statement}");
+            assert!(
+                found(stopped).concat().contains("stays locked"),
+                "{statement}"
+            );
+            passes(&format!("{FIRST}{stopped}{wait}{statement}"));
+            passes(&format!("{FIRST}{wait}{stopped}{statement}"));
+        }
+        // It needs a reason after it, and holds for one statement.
+        let change = "ALTER TABLE users.changes ADD COLUMN note TEXT";
+        assert!(locks_a_second(&format!("-- safe to wait:\n{change}")));
+        assert!(locks_a_second(&format!(
+            "{wait}{change};\nALTER TABLE users.teams ADD COLUMN note TEXT"
+        )));
+    }
+
+    /// Under a new name, a table is still the one that the migration made, or
+    /// locked first.
+    #[test]
+    fn a_renamed_table_is_the_same_one() {
+        let renamed = format!(
+            "{FIRST}-- safe: nothing reads it.\nALTER TABLE users.users RENAME TO members;\n"
+        );
+        passes(&format!(
+            "{renamed}ALTER TABLE users.members ADD COLUMN locale TEXT;"
+        ));
+        fails(
+            &format!("{renamed}ALTER TABLE users.changes ADD COLUMN note TEXT;"),
+            "5: this locks `users.changes` while `users.members` (line 2) stays locked",
+        );
+        passes(
+            "CREATE TABLE users.notes (id UUID PRIMARY KEY);\n\
+             ALTER TABLE users.notes RENAME TO remarks;\n\
+             ALTER TABLE users.remarks ADD COLUMN body TEXT;",
+        );
+        // Its old name is another table's from then on.
+        fails(
+            "CREATE TABLE users.notes (id UUID PRIMARY KEY);\n\
+             ALTER TABLE users.notes RENAME TO remarks;\n\
+             ALTER TABLE users.notes ADD COLUMN body TEXT;",
+            "3: this locks `users.notes`, which exists already",
+        );
+    }
+
+    /// Postgres 18.7 took a weaker lock than `ACCESS EXCLUSIVE` for the
+    /// second list, and that lock for the first (ADR 0119).
+    #[test]
+    fn most_actions_of_alter_table_block_reads() {
+        for action in [
+            "ADD COLUMN note TEXT",
+            "ADD trigger TEXT",
+            "ADD \"foreign\" TEXT",
+            "ADD COLUMN team_id UUID REFERENCES users.teams (id)",
+            "ADD CONSTRAINT note_set CHECK (note <> '') NOT VALID",
+            "ADD CONSTRAINT note_key UNIQUE USING INDEX changes_note_idx",
+            "DROP COLUMN note",
+            "DROP CONSTRAINT note_set",
+            "ALTER note SET DEFAULT ''",
+            "ALTER COLUMN note DROP NOT NULL",
+            "ALTER COLUMN note SET STORAGE EXTERNAL",
+            "RENAME COLUMN note TO body",
+            "ENABLE ROW LEVEL SECURITY",
+            "DISABLE RULE trigger",
+            "ENABLE ALWAYS RULE keep",
+            "SET (user_catalog_table = true)",
+            "SET LOGGED",
+            "SET WITHOUT OIDS",
+            "REPLICA IDENTITY FULL",
+            "DETACH PARTITION users.old_changes",
+            "VALIDATE CONSTRAINT note_set, ADD COLUMN body TEXT",
+        ] {
+            assert!(
+                locks_a_second(&format!("ALTER TABLE users.changes {action}")),
+                "{action}"
+            );
+        }
+        for action in [
+            "ADD FOREIGN KEY (user_id) REFERENCES users.users (id) NOT VALID",
+            "ADD CONSTRAINT user_exists FOREIGN KEY (user_id) REFERENCES users.users (id) NOT VALID",
+            "VALIDATE CONSTRAINT note_set",
+            "ENABLE TRIGGER touch",
+            "DISABLE TRIGGER ALL",
+            "ENABLE ALWAYS TRIGGER touch",
+            "ENABLE REPLICA TRIGGER touch",
+            "ALTER note SET STATISTICS 500",
+            "ALTER COLUMN note SET STATISTICS 500",
+            "ALTER note SET (n_distinct = 5)",
+            "ALTER COLUMN note RESET (n_distinct)",
+            "SET (fillfactor = 70)",
+            "RESET (fillfactor)",
+            "CLUSTER ON changes_note_idx",
+            "SET WITHOUT CLUSTER",
+            "ATTACH PARTITION users.new_changes DEFAULT",
+            "SET (fillfactor = 70), VALIDATE CONSTRAINT note_set",
+        ] {
+            assert!(
+                !locks_a_second(&format!("ALTER TABLE users.changes {action}")),
+                "{action}"
+            );
+        }
+    }
+
+    /// Any other finding of the migration, and the same one of another
+    /// migration, still fails the check.
+    #[test]
+    fn an_exception_leaves_out_one_finding_of_one_migration() {
+        let listed = "modules/users/infrastructure/migrations/20270101120000_notes.sql";
+        let exceptions = [Exception {
+            path: listed,
+            finding: "this locks `users.changes` while `users.users` (line 1) stays locked",
+            reason: "Both tables hold a few rows.",
+        }];
+        let left = |path: &str| -> Vec<usize> {
+            let found = lint(
+                "users",
+                &modules(),
+                "ALTER TABLE users.users ADD COLUMN note TEXT;\n\
+                 ALTER TABLE users.changes ADD COLUMN note TEXT;\n\
+                 ALTER TABLE users.teams ADD COLUMN note TEXT;",
+            );
+            without(&exceptions, Path::new(path), found)
+                .iter()
+                .map(|finding| finding.line)
+                .collect()
+        };
+        assert_eq!(left(listed), [1, 3]);
+        assert_eq!(
+            left("modules/users/infrastructure/migrations/20270101120001_notes.sql"),
+            [1, 2, 3]
+        );
     }
 
     #[test]
