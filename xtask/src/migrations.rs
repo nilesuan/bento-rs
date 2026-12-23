@@ -786,7 +786,7 @@ impl File<'_> {
     ) {
         let kind = action.get(kind_at).unwrap_or_default().to_uppercase();
         match kind.as_str() {
-            "CHECK" | "FOREIGN" if !action.not_valid() => {
+            "CHECK" | "FOREIGN" if !action.is_not("VALID") => {
                 let kind = if kind == "CHECK" {
                     "CHECK"
                 } else {
@@ -1610,11 +1610,12 @@ impl<'a> Words<'a> {
         !self.is(at, "NULL")
     }
 
-    /// Whether the constraint that this action adds is `NOT VALID`, which
-    /// follows its definition. In a check's parentheses, `valid` is a column.
-    fn not_valid(&self) -> bool {
+    /// Whether the constraint that this action adds is `NOT <what>`, such as
+    /// `NOT VALID`, which follows its definition. In a check's parentheses,
+    /// `valid` is a column.
+    fn is_not(&self, what: &str) -> bool {
         let end = self.tokens.iter().rposition(|token| token == ")");
-        Words::new(&self.tokens[end.unwrap_or(0)..]).has_sequence(&["NOT", "VALID"])
+        Words::new(&self.tokens[end.unwrap_or(0)..]).has_sequence(&["NOT", what])
     }
 
     /// The comma-separated items between the `(` at `open` and the `)`

@@ -252,8 +252,8 @@ impl Tables {
         }
         added.sort_by_key(|element| new_column(element).is_none());
         for element in &added {
-            let enforced = !element.has_sequence(&["NOT", "ENFORCED"]);
-            let unvalidated = (enforced && element.not_valid()).then(|| statement.clone());
+            let unvalidated = element.is_not("VALID") && !element.is_not("ENFORCED");
+            let unvalidated = unvalidated.then(|| statement.clone());
             self.add(table, element, unvalidated);
         }
         for action in actions {
@@ -603,6 +603,7 @@ mod tests {
             time TIME,\n\
             zone TEXT,\n\
             valid BOOLEAN,\n\
+            enforced BOOLEAN,\n\
             CONSTRAINT dated CHECK (date > '2027-01-01' OR year > 2026)\n\
         );\n\
         CREATE TABLE users.notes (id UUID PRIMARY KEY, phone TEXT);";
@@ -758,6 +759,7 @@ mod tests {
                 "users_phone_check",
             ),
             ("CHECK (phone <> name)", "users_check"),
+            ("CHECK (NOT valid OR NOT enforced)", "users_check"),
             ("CHECK (phone <> '' OR zone <> '')", "users_check"),
             ("CHECK ((ARRAY[year])[1:years] IS NOT NULL)", "users_check"),
             ("CHECK (now() > '2027-01-01')", "users_check"),
