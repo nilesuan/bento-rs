@@ -6,6 +6,7 @@
 - Amended by [0042](0042-erase-a-user-in-every-module.md): a deleted user's entry lives `APP_REQUEST_TIMEOUT_SECS` longer, since a refresh that was past its check of the account issues its token within the request timeout, not within a minute
 - Amended by [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md): deleting a user lists them in the request too, through a contract of the identity module, as deleting a service account does; an entry listed again keeps the later of its two ends, where it was written over
 - Amended by [0085](0085-rotate-the-jwt-secret-without-signing-anyone-out.md): a new `AUTH_JWT_SECRET` invalidates every token at once only when the secret it replaces is not listed in `AUTH_JWT_PREVIOUS_SECRETS`, which is still how a leaked secret is cut off
+- Amended by [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md): a sign-out, a reused refresh token, a password reset or the revocation of a client secret that cannot list its sessions queues a job that lists them once the list answers, rather than counting on the client to repeat it
 - Amended by [0099](0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md): the key that says when the list began counts only on the run of the server that the list began on, since a snapshot, a backup and a replica that lagged keep the key without the last entries; the list then begins again by itself, where an operator had to delete the key
 
 ## Context
