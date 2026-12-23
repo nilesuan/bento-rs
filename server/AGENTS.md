@@ -25,6 +25,7 @@ src/rate_limits.rs     middleware: the limits on requests to every route but the
                        and the check that they can be counted, as serve starts
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module
+src/graphql_telemetry.rs  each GraphQL operation's span and duration (ADR 0111)
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
 src/retention.rs       the Sweeper: every hour, runs each module's use case that deletes what it keeps past its retention period;
                        every minute, queues a job for each email that is overdue

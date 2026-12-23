@@ -16,6 +16,7 @@ mod auth;
 mod bridges;
 mod graphiql;
 mod graphql;
+mod graphql_telemetry;
 mod health;
 mod jobs;
 mod modules;
