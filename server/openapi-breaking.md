@@ -12,6 +12,3 @@ Each line holds, in any order, but with the method and the path together and a s
 oasdiff 1.46.0 ignores a finding of level ERR when one line of this file holds both its method, a space and its path, and its text, in any case. It takes the line's path to be the line's first word that starts with a slash, so that word must be the path alone, with no backtick or colon after it. A finding that names no operation, in `components` or `security`, is ignored by a line that holds its text and the word `components` or `security`. A line that holds no finding's text, as each above does, declares nothing. To see your change's findings, run the job's command from [`.github/AGENTS.md`](../.github/AGENTS.md#commands).
 
 The file is emptied at each release, once the changelog's section for the release lists the breaking changes it held.
-
-- 2026-12-22, #67: POST /api/v1/auth/token the request property `grant_type` became required. Nothing replaces it: the endpoint always refused a form without it, with OAuth's `invalid_request`, as it still does.
-- 2026-12-22, #67: POST /api/v1/auth/token the request property `grant_type` became not nullable. Nothing replaces it: a form cannot send a null, and the endpoint refuses an empty `grant_type` as one left out.
