@@ -61,8 +61,9 @@ pub(crate) fn job_for(id: NotificationId) -> Result<NewJob, AppError> {
 /// pause tries again. So the emails go once someone has fixed the setting.
 /// Two are tried even in a pause ([`Notification::is_held_by`]): one that
 /// has waited for [`Notification::LONGEST_WAIT_FOR_SENDER`], which is given
-/// up on if the provider refuses the sender then too, and a new one, if the
-/// refusal may have been about the other's recipient alone.
+/// up on if the provider refuses the sender then too, and one that has not
+/// waited for the sender before, if the refusal may have been about the
+/// other's recipient alone.
 ///
 /// The tries are those at sending the email: one that the outbox fails
 /// before the send counts for neither the email nor its job, which is put
@@ -174,7 +175,12 @@ impl SendEmail {
             }
         }
         let now = self.clock.now();
-        let saved = self.notifications.update(&notification, lease, now).await;
+        let mut saved = self.notifications.update(&notification, lease, now).await;
+        if waits_for_sender && saved.is_err() && Instant::now() < deadline {
+            // Once more, while there is time for that: the count that was
+            // saved before the send would stand.
+            saved = self.notifications.update(&notification, lease, now).await;
+        }
         if notification.status() == NotificationStatus::Sent && !matches!(saved, Ok(true)) {
             tracing::warn!(
                 notification = %id,
@@ -183,9 +189,10 @@ impl SendEmail {
             );
         }
         let saved = match saved {
-            // Nothing was sent, so its job loses no try for it either. The
-            // job of an email given up on does: if only the answer was lost,
-            // the job dies at its next try, and would end well at its first.
+            // Nothing was sent, so its job loses no try for it, though the
+            // email's counts, if that was saved before the send. The job of
+            // an email given up on does: if only the answer was lost, the
+            // job dies at its next try, and would end well at its first.
             Err(err) if waits_for_sender => return Err(self.outbox_failed(id, job, err)),
             saved => saved?,
         };
@@ -864,6 +871,9 @@ mod tests {
         NotHeld,
         /// The count of its try is saved, and nothing after that.
         DownOnceCounted,
+        /// The count of its try is saved, and what became of it only when
+        /// the outbox is asked once more.
+        FailsOnceCounted,
         /// What became of its try is saved, but the outbox's answer is lost.
         LastAnswerLost,
         /// The outbox saves nothing more.
@@ -930,19 +940,20 @@ mod tests {
             lease_until: Timestamp,
             now: Timestamp,
         ) -> Result<bool, AppError> {
-            let first = self.saves.fetch_add(1, Ordering::SeqCst) == 0;
-            if matches!(self.mishap, Mishap::Down)
-                || (matches!(self.mishap, Mishap::DownOnceCounted) && !first)
-            {
+            let before = self.saves.fetch_add(1, Ordering::SeqCst);
+            let fails = match self.mishap {
+                Mishap::Down => true,
+                Mishap::DownOnceCounted => before > 0,
+                Mishap::FailsOnceCounted => before == 1,
+                _ => false,
+            };
+            if fails {
                 return Err(AppError::internal("the connection broke"));
             }
             let saved = self.outbox.update(notification, lease_until, now).await?;
-            match self.mishap {
-                Mishap::Erased if first => assert_eq!(erase(&self.outbox, ADA).await, 1),
-                Mishap::AnswerLost if first => {
-                    return Err(AppError::internal("the connection broke"));
-                }
-                Mishap::LastAnswerLost if !first => {
+            match (self.mishap, before) {
+                (Mishap::Erased, 0) => assert_eq!(erase(&self.outbox, ADA).await, 1),
+                (Mishap::AnswerLost, 0) | (Mishap::LastAnswerLost, 1) => {
                     return Err(AppError::internal("the connection broke"));
                 }
                 _ => {}
@@ -1091,6 +1102,8 @@ mod tests {
     #[derive(Default)]
     struct Provider {
         accepts: AtomicBool,
+        /// Whether it has an outage, and refuses nobody.
+        is_down: AtomicBool,
         /// Whether it refuses with a 403, rather than a 401.
         forbids: AtomicBool,
         /// How often it was asked to take an email.
@@ -1111,6 +1124,9 @@ mod tests {
             self.asked.fetch_add(1, Ordering::SeqCst);
             // While another job's send may be under way too.
             tokio::task::yield_now().await;
+            if self.is_down.load(Ordering::SeqCst) {
+                return Err(DeliveryError::temporary("timed out"));
+            }
             if self.accepts.load(Ordering::SeqCst) {
                 return self.mailbox.send(email, deadline).await;
             }
@@ -1236,12 +1252,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_address_that_a_provider_forbids_holds_up_no_new_email() {
+    async fn an_address_that_a_provider_forbids_holds_up_no_other_email() {
         let outbox = InMemoryNotificationRepository::default();
         let clock = Arc::new(MovingClock::default());
         let provider = Arc::new(Provider::default());
-        provider.forbids.store(true, Ordering::SeqCst);
         let send = sending_by(&clock, Arc::new(outbox.clone()), &provider);
+        provider.is_down.store(true, Ordering::SeqCst);
+        let failed = queue_by(clock.clone(), &outbox, ADA).await;
+        send.handle(&job(failed, 1)).await.unwrap_err();
+        provider.is_down.store(false, Ordering::SeqCst);
+        assert_eq!(provider.asked(), 1);
+
+        provider.forbids.store(true, Ordering::SeqCst);
         let traced = TracedErrors::start();
         let forbidden = queue(&outbox, "stranger@example.com").await;
         send.handle(&job(forbidden, 1)).await.unwrap_err();
@@ -1250,13 +1272,15 @@ mod tests {
         send.handle(&job(another, 1)).await.unwrap_err();
         assert_eq!(provider.asked(), 2);
 
-        // It takes Ada's, in the pause that the last refusal began.
+        // It takes Ada's, in the pause that the last refusal began: a new
+        // one, and the one that its outage had failed.
         provider.accepts.store(true, Ordering::SeqCst);
         let new = queue_by(clock.clone(), &outbox, ADA).await;
         send.handle(&job(new, 1)).await.unwrap();
+        send.handle(&job(failed, 2)).await.unwrap();
 
-        assert_eq!(provider.mailbox.take().len(), 1);
-        assert_eq!(provider.asked(), 1);
+        assert_eq!(provider.mailbox.take().len(), 2);
+        assert_eq!(provider.asked(), 2);
         let err = send.handle(&job(forbidden, 1)).await.unwrap_err();
         assert_eq!(err.code(), "notifications.sender_refused");
         assert_eq!(provider.asked(), 0, "one refused before waits");
@@ -1392,6 +1416,32 @@ mod tests {
         assert_eq!(stored.attempts(), Notification::MAX_ATTEMPTS);
         assert!(stored.last_error().unwrap().starts_with("out of tries"));
         assert_eq!(body(stored), "");
+    }
+
+    #[tokio::test]
+    async fn no_try_counts_if_the_outbox_fails_once_to_save_that_the_sender_was_refused() {
+        let clock = Arc::new(MovingClock::default());
+        let provider = Arc::new(Provider::default());
+        for (mishap, code) in [
+            (Mishap::FailsOnceCounted, "notifications.sender_refused"),
+            // Saved, though it did not say so: the job looks again.
+            (Mishap::LastAnswerLost, "notifications.not_due"),
+        ] {
+            let outbox = InMemoryNotificationRepository::default();
+            let id = queue(&outbox, ADA).await;
+
+            let err = sending_by(&clock, With::mishap(&outbox, mishap), &provider)
+                .handle(&job(id, 1))
+                .await
+                .unwrap_err();
+
+            assert_eq!(err.code(), code, "{mishap:?}");
+            assert!(err.retry_after().is_some(), "its job is put off");
+            let stored = &outbox.all()[0];
+            assert_eq!(stored.attempts(), 0, "{mishap:?}: the email's");
+            assert!(stored.last_error().unwrap().contains("401"), "{mishap:?}");
+        }
+        assert_eq!(provider.asked(), 2);
     }
 
     #[tokio::test]

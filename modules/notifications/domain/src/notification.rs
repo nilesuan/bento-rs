@@ -267,19 +267,23 @@ impl Notification {
         }
     }
 
-    /// Whether it waits at `now`, untried, because the provider has just
-    /// refused the sender with another, as `refusal` says.
+    /// Whether it waits at `now`, though its try has
+    /// [started](Self::start_try), because the provider has just refused the
+    /// sender with another, as `refusal` says.
     ///
     /// One that has waited [`Self::LONGEST_WAIT_FOR_SENDER`] does not: it is
     /// tried once more, and given up on if the provider refuses the sender
-    /// then too. Nor does a new one, which nothing has kept from being sent
-    /// so far, unless the login itself was refused: any other refusal may
-    /// have been about the other's recipient alone, and a stranger who signs
-    /// up with a few addresses that the provider refuses would hold up
-    /// everyone's email for a day.
+    /// then too. Nor does one that has not waited for the sender before,
+    /// unless the login itself was refused: any other refusal may have been
+    /// about the other's recipient alone, and a stranger who signs up with a
+    /// few addresses that the provider refuses would hold up everyone's
+    /// email for a day. One that has failed for another reason too, as in an
+    /// outage, is taken for one that has not waited: nothing tells them
+    /// apart.
     pub fn is_held_by(&self, refusal: SenderRefusal, now: Timestamp) -> bool {
-        let is_new = self.last_error.is_none();
-        self.may_wait_for_sender(now) && (!is_new || refusal.is_of_the_login())
+        // It was not sent, and yet no try counts but the one under way.
+        let waited_before = self.last_error.is_some() && self.attempts <= 1;
+        self.may_wait_for_sender(now) && (waited_before || refusal.is_of_the_login())
     }
 
     /// Whether it may still wait at `now` for a provider that refuses the
@@ -682,11 +686,20 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_of_another_email_holds_one_for_a_day_but_a_new_one_only_if_of_the_login() {
-        let new = notification();
-        let mut refused_before = notification();
-        assert!(refused_before.start_try());
-        refused_before.record_failure(&refused(), now());
+    fn a_refusal_of_another_email_holds_one_that_waited_before_and_others_only_if_of_the_login() {
+        let started = |mut notification: Notification| {
+            assert!(notification.start_try());
+            notification
+        };
+        let failed_with = |error, mut notification: Notification| {
+            notification.record_failure(&error, now());
+            started(notification)
+        };
+        let new = started(notification());
+        let waited_before = failed_with(refused(), new.clone());
+        let failed_before = failed_with(DeliveryError::temporary("timed out"), new.clone());
+        let failed_and_waited = failed_with(refused(), failed_before.clone());
+        let others = [new, failed_before, failed_and_waited];
         let day = now() + TimeDelta::hours(24);
         let before = day - TimeDelta::seconds(1);
 
@@ -695,16 +708,19 @@ mod tests {
         // server's, and one that only a project's own sender reports.
         let of_the_login = [401, 523, 524, 525, 534, 535, 538].map(|status| (status, true));
         let perhaps_of_its_recipient = [403, 530, 402].map(|status| (status, false));
-        for (status, holds_new) in of_the_login.into_iter().chain(perhaps_of_its_recipient) {
+        for (status, holds_others) in of_the_login.into_iter().chain(perhaps_of_its_recipient) {
             let refusal = SenderRefusal {
                 provider: "SendGrid",
                 status,
             };
             for at in [now(), before] {
-                assert_eq!(new.is_held_by(refusal, at), holds_new, "{status} {at}");
-                assert!(refused_before.is_held_by(refusal, at), "{status} {at}");
+                assert!(waited_before.is_held_by(refusal, at), "{status} {at}");
+                for other in &others {
+                    let held = other.is_held_by(refusal, at);
+                    assert_eq!(held, holds_others, "{status} {at}: {other:?}");
+                }
             }
-            for old in [&new, &refused_before] {
+            for old in others.iter().chain([&waited_before]) {
                 assert!(!old.is_held_by(refusal, day), "{status}: its last try");
             }
         }
