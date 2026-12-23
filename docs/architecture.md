@@ -39,7 +39,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | `modules/<m>/application` | Use cases. They orchestrate the domain through ports. |
 | `modules/<m>/infrastructure` | **Adapters** that implement the ports: Postgres, in-memory, S3, caches. Owns the migrations. |
 | `modules/<m>/api` | Transport adapters: REST routes and GraphQL resolvers. |
-| `xtask` | Repository tooling: the architecture check and `rename`. |
+| `xtask` | Repository tooling: the checks, `rename`, and the commands that write a module, a use case or a migration. |
 
 ## The dependency rule
 
