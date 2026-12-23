@@ -65,10 +65,10 @@ table-name = "billing._sqlx_migrations"
 
 Keep the copied `build.rs`. `sqlx::migrate!` embeds the migrations, and the settings in `sqlx.toml`, as the crate compiles, and the script has Cargo compile it again when a migration is added or `sqlx.toml` changes. Without it, an incremental build can leave a new migration out of the binary, without a word. `cargo xtask architecture` checks that every module with migrations has it ([ADR 0055](../adr/0055-a-build-script-watches-the-migrations.md)).
 
-Delete the copied migrations and write the first one with a fresh timestamp:
+Delete the copied migrations, but keep their folder, and start the first one, which gets a fresh timestamp:
 
 ```sh
-touch "modules/billing/infrastructure/migrations/$(date -u +%Y%m%d%H%M%S)_create_invoices.sql"
+cargo xtask new-migration billing create_invoices
 ```
 
 Every table goes in the module's schema, and its primary key is made of UUIDs (`CREATE TABLE billing.invoices (id UUID PRIMARY KEY, ...)`; [ADR 0028](../adr/0028-uuid-primary-keys.md)). `cargo xtask migrations` checks both. Point the SQL in `postgres.rs` at those tables.
