@@ -32,14 +32,14 @@
 //! range, and when that cache server refuses the script on the requests'
 //! keys, with every limit on attempts off too; `work`, `serve` without a
 //! limit, and `serve` behind an identity provider, which counts requests in
-//! its memory, do not run it there. `serve` counts the requests of each kind
-//! of caller over a connection to that server that nothing else uses.
-//! Processes that migrate a database at once take turns: three `migrate`
-//! started together all succeed and leave no index invalid, and one that
-//! waits for its turn says so once. `grant-role` gives the role to the user
-//! with the id it is given, and names their address; it refuses an address,
-//! which anyone may have signed up with, before it reaches anything, and
-//! does not print what it refuses.
+//! its memory, do not run it there. `serve` counts attempts, and the
+//! requests of each kind of caller, over connections to that server that
+//! nothing else uses. Processes that migrate a database at once take turns:
+//! three `migrate` started together all succeed and leave no index invalid,
+//! and one that waits for its turn says so once. `grant-role` gives the role
+//! to the user with the id it is given, and names their address; it refuses
+//! an address, which anyone may have signed up with, before it reaches
+//! anything, and does not print what it refuses.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
