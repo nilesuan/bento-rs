@@ -610,7 +610,7 @@ mod postgres {
         // keys that `pg_locks` shows in the same columns, which blocks no
         // one that migrates.
         let mut holder = pool.acquire().await.unwrap();
-        sqlx::raw_sql("SET application_name = 'bento migrate'")
+        sqlx::raw_sql("SET application_name = 'a migration'")
             .execute(&mut *holder)
             .await
             .unwrap();
@@ -644,7 +644,7 @@ mod postgres {
                 .await
                 .unwrap();
         let named = format!(
-            "pid {holder_pid} (application_name \"bento migrate\", backend_start {}) holds the \
+            "pid {holder_pid} (application_name \"a migration\", backend_start {}) holds the \
              migrations' lock",
             Timestamp::from(started)
         );

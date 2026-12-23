@@ -18,6 +18,9 @@
 //! `xtask`, whose architecture test reads every package's manifest and
 //! migrations, and the code of each module's application crate.
 //!
+//! [`rename`](crate::rename) affects every package too: it writes the
+//! renamed copy of each that Format and lint compiles.
+//!
 //! The Docker image, and the build on the minimum Rust version, are checked
 //! again when the dependencies or the toolchain change: `Cargo.lock`, the
 //! root `Cargo.toml` or a package's, or the toolchain file, and, for the
@@ -42,10 +45,11 @@ use crate::{
     metadata::{Metadata, cargo_metadata},
 };
 
-/// Files that every build reads, and `deny.toml`, which the Dependencies job
-/// checks every package's dependencies against: a change to one affects
-/// every package. An entry that ends in `/` stands for everything in that
-/// directory.
+/// Files that every build reads; `deny.toml`, which the Dependencies job
+/// checks every package's dependencies against; and `rename`, which writes
+/// the renamed copy of every package that Format and lint compiles. A change
+/// to one affects every package. An entry that ends in `/` stands for
+/// everything in that directory.
 const EVERYTHING: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
@@ -58,6 +62,7 @@ const EVERYTHING: &[&str] = &[
     ".rustfmt.toml",
     ".github/workflows/",
     "deny.toml",
+    "xtask/src/rename.rs",
 ];
 
 /// A package's manifest, which names its dependencies: a change to one is
@@ -636,6 +641,17 @@ mod tests {
         let affected = changing(&["deny.toml"]);
         assert!(affected.everything);
         assert_eq!(affected.packages.len(), workspace().len());
+    }
+
+    #[test]
+    fn how_the_template_is_renamed_affects_everything() {
+        // It is xtask's code, but it writes the renamed copy of every
+        // package that Format and lint compiles.
+        let affected = changing(&["xtask/src/rename.rs"]);
+        assert!(affected.everything);
+        assert_eq!(affected.packages.len(), workspace().len());
+
+        assert_eq!(names(&changing(&["xtask/src/affected.rs"])), ["xtask"]);
     }
 
     #[test]

@@ -27,6 +27,11 @@ const KEEP: &[&str] = &["docs/guides/new-project.md"];
 /// Names a workspace package already uses; the binary must not take one.
 const RESERVED: &[&str] = &["kernel", "platform", "server", "web", "xtask"];
 
+/// Names that Cargo refuses for a binary, since its build directory has
+/// folders called that. It would then run no command in the project, not
+/// even this one, to pick another.
+const FORBIDDEN: &[&str] = &["build", "deps", "examples", "incremental"];
+
 pub fn run(root: &Path, new_name: &str) -> Result<Renamed, String> {
     validate(new_name)?;
     let manifest = read(&root.join("server/Cargo.toml"))?;
@@ -90,6 +95,11 @@ fn validate(name: &str) -> Result<(), String> {
     if RESERVED.contains(&name) {
         return Err(format!(
             "{name:?} is already the name of a workspace crate; pick another"
+        ));
+    }
+    if FORBIDDEN.contains(&name) {
+        return Err(format!(
+            "{name:?} is a folder of Cargo's build directory, so Cargo refuses a binary called that; pick another"
         ));
     }
     Ok(())
@@ -293,5 +303,15 @@ mod tests {
         ] {
             assert!(validate(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn refuses_what_cargo_forbids_a_binary_to_be_called() {
+        for name in ["build", "deps", "examples", "incremental"] {
+            let refusal = validate(name).unwrap_err();
+            assert!(refusal.contains("Cargo refuses"), "{name}: {refusal}");
+        }
+        // Only the whole name is a folder's.
+        assert!(validate("build-api").is_ok());
     }
 }
