@@ -17,8 +17,7 @@
 //! no connections is refused as every command starts, with an error rather
 //! than a panic. Behind a connection pooler that lends its connections for one
 //! transaction at a time, each command that would migrate, as all do unless
-//! told not to, stops before it takes a lock there, and one that gives the
-//! prepared statements no names of its own is warned of, once. While
+//! told not to, stops before it takes a lock there. While
 //! `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each start
 //! but `migrate`'s warns so, once. With a cache server for the identity module, `serve` and
 //! `work`, which use its list of revoked tokens, warn once as they start
@@ -65,7 +64,7 @@ use std::{
 use database::Database;
 use platform::{
     database::MIGRATION_LOCK,
-    testing::pooler::{Lend, Names, USED, pooler},
+    testing::pooler::{Lend, Names, pooler},
 };
 use sqlx::{Connection as _, PgConnection};
 
@@ -229,37 +228,6 @@ mod binary {
             assert_eq!(output.status.code(), Some(1), "{stderr}");
             let refused = stderr.contains("DATABASE_URL names a connection pooler that lends");
             assert_eq!(refused, stops, "{command}: {stderr}");
-        }
-    }
-
-    #[test]
-    fn a_pooler_that_gives_statements_no_names_is_warned_of_once() {
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        let dir = tempfile::tempdir().expect("a new directory");
-        let env = [
-            JWT_SECRET,
-            ("DATABASE_RUN_MIGRATIONS", "false"),
-            ("LOG_FORMAT", "json"),
-        ];
-        let one_each: Lend = |client, _| client;
-        // Each has run someone else's statement before.
-        let used: Lend = |client, _| USED + client;
-
-        for (lend, names, expected) in [
-            (used, Names::PassedOn, 1),
-            (one_each, Names::TakenAway, 1),
-            (used, Names::KeptApart, 0),
-            (one_each, Names::PassedOn, 0),
-        ] {
-            let pooler = runtime.block_on(pooler(lend, names));
-            let output = run_binary_with(&["serve"], &pooler, dir.path(), dir.path(), &env);
-
-            // It goes on, and stops later: the pooler answers no query of it.
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(!stderr.contains("the connection pooler at"), "{stderr}");
-            let lines = stdout_lines(&output);
-            let warned = warnings(&lines, "at DATABASE_URL gives its clients' prepared");
-            assert_eq!(warned, expected, "{lines:#?}");
         }
     }
 

@@ -59,14 +59,13 @@ pub enum ResourceError {
     },
     /// See [`Lending::MixedStatements`].
     #[error(
-        "the connection pooler at {0} does not keep its clients' prepared statements apart, so a \
-         request could run another request's statement: PgBouncer keeps them apart from 1.21 on, \
-         with max_prepared_statements above 0"
+        "the connection pooler at {0} does not keep its clients' prepared statements apart by \
+         names of its own, so a request could run another request's statement: PgBouncer gives \
+         them such names from 1.21 on, with max_prepared_statements above 0"
     )]
     MixesStatements(String),
-    /// See [`Lending::Transactions`] and [`Lending::NoNamesOfItsOwn`]. The
-    /// lock of a process that migrates, and what it sets for its session,
-    /// would stay with the pooler.
+    /// See [`Lending::Transactions`]. The lock of a process that migrates,
+    /// and what it sets for its session, would stay with the pooler.
     #[error(
         "{0} names a connection pooler that lends its connections for one transaction at a time, \
          and migrations need a session of their own: run `migrate` with a URL that names Postgres \
@@ -79,8 +78,8 @@ pub enum ResourceError {
 
 impl Resources {
     /// Sets up every module's database and cache, then checks that every
-    /// database answers, and that no connection pooler in front of one
-    /// mixes up its clients' statements, or, where this process `migrates`,
+    /// database answers, and that no connection pooler in front of one could
+    /// mix up its clients' statements, or, where this process `migrates`,
     /// stands in the way of that. Caches are not checked: see
     /// [`check_caches`](Self::check_caches).
     pub async fn connect(config: &Config, migrates: bool) -> Result<Self, ResourceError> {
@@ -99,15 +98,9 @@ impl Resources {
                 Ok(Lending::MixedStatements) => {
                     return Err(ResourceError::MixesStatements(variable.clone()));
                 }
-                Ok(Lending::Transactions | Lending::NoNamesOfItsOwn) if migrates_here => {
+                Ok(Lending::Transactions) if migrates_here => {
                     return Err(ResourceError::MigratesThroughAPooler(variable.clone()));
                 }
-                Ok(Lending::NoNamesOfItsOwn) => tracing::warn!(
-                    "the connection pooler at {variable} gives its clients' prepared statements \
-                     no names of its own, so a request could run another request's statement, \
-                     unless the pooler keeps them apart in another way. PgBouncer gives them \
-                     names from 1.21 on, with max_prepared_statements above 0"
-                ),
                 Ok(Lending::Transactions | Lending::Sessions) => {}
             }
         }
@@ -244,7 +237,7 @@ fn unavailable(variable: &str, err: impl StdError + Send + Sync + 'static) -> Re
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::pooler::{Lend, Names, USED, pooler};
+    use crate::testing::pooler::{Lend, Names, pooler};
 
     use super::*;
 
@@ -363,34 +356,29 @@ mod tests {
     async fn migrations_do_not_go_through_a_pooler_that_lends_for_a_transaction() {
         let one_each: Lend = |client, _| client;
         let one_for_all: Lend = |_, _| 0;
-        let used: Lend = |client, _| USED + client;
         let postgres = pooler(one_each, Names::PassedOn).await;
+        let lending = pooler(one_for_all, Names::KeptApart).await;
 
-        for lending in [
-            pooler(one_for_all, Names::KeptApart).await,
-            pooler(used, Names::PassedOn).await,
-        ] {
-            // Everything else does, and so do the reads of a process that
-            // migrates.
-            assert_eq!(refusal(&[("DATABASE_URL", &lending)], false).await, None);
-            let vars = [
-                ("DATABASE_URL", postgres.as_str()),
-                ("DATABASE_READ_URL", &lending),
-            ];
-            assert_eq!(refusal(&vars, true).await, None);
+        // Everything else does, and so do the reads of a process that
+        // migrates.
+        assert_eq!(refusal(&[("DATABASE_URL", &lending)], false).await, None);
+        let vars = [
+            ("DATABASE_URL", postgres.as_str()),
+            ("DATABASE_READ_URL", &lending),
+        ];
+        assert_eq!(refusal(&vars, true).await, None);
 
-            let vars = [
-                ("DATABASE_URL", postgres.as_str()),
-                ("ORDERS_DATABASE_URL", &lending),
-            ];
-            let refusal = refusal(&vars, true)
-                .await
-                .expect("no session to migrate in");
-            assert!(
-                refusal.starts_with("ORDERS_DATABASE_URL names a connection pooler that lends"),
-                "{refusal}"
-            );
-        }
+        let vars = [
+            ("DATABASE_URL", postgres.as_str()),
+            ("ORDERS_DATABASE_URL", &lending),
+        ];
+        let refusal = refusal(&vars, true)
+            .await
+            .expect("no session to migrate in");
+        assert!(
+            refusal.starts_with("ORDERS_DATABASE_URL names a connection pooler that lends"),
+            "{refusal}"
+        );
     }
 
     #[tokio::test]

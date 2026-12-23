@@ -112,14 +112,11 @@ pub enum Lending {
     /// keeps the prepared statements of its clients apart, by names of its
     /// own.
     Transactions,
-    /// A pooler lends them so, and gives those statements no names of its own.
-    /// It passes on those that sqlx gives, which are the same on every
-    /// connection, `sqlx_s_1` and so on, adds to them, or takes them away. So
-    /// it may mix the statements of its clients up, though nothing showed it.
-    NoNamesOfItsOwn,
-    /// A pooler lends them so, and mixes those statements up, as PgBouncer
-    /// does before 1.21 or with `max_prepared_statements = 0`: a request can
-    /// run another request's statement, with its own values (ADR 0125).
+    /// A pooler lends them so, and gives those statements no names of its own,
+    /// as PgBouncer does before 1.21 or with `max_prepared_statements = 0`.
+    /// The names that sqlx gives are the same on every connection, `sqlx_s_1`
+    /// and so on, so a request can run another request's statement, with its
+    /// own values (ADR 0125).
     MixedStatements,
 }
 
@@ -145,8 +142,6 @@ pub async fn lending(pool: &PgPool) -> Result<Lending, sqlx::Error> {
         }
         visitor.leave().await;
     }
-    // The last visitor's statement may have taken the place of this one's.
-    lending = lending.max(stays.lending().await?);
     stays.leave().await;
     Ok(lending)
 }
@@ -215,11 +210,9 @@ impl Client {
         }
         match name {
             "sqlx_s_1" if ran == self.ran.to_string() => Lending::Sessions,
-            // sqlx prepares a statement again, by its next name, where the
-            // session does not know the first.
-            _ if name.contains("sqlx_s_2") => Lending::MixedStatements,
-            // A session lists no statement without a name.
-            _ if name.contains("sqlx_s_") || name.is_empty() => Lending::NoNamesOfItsOwn,
+            // What a pooler adds to sqlx's name may be the same for every
+            // client, and a session lists no statement without a name.
+            _ if name.contains("sqlx_s_") || name.is_empty() => Lending::MixedStatements,
             _ => Lending::Transactions,
         }
     }
@@ -839,24 +832,20 @@ mod tests {
         let shared: Lend = |client, _| if client == 2 { 1 } else { client };
         // Only the last two clients reach the same one of eight poolers.
         let of_eight: Lend = |client, _| client.min(7);
-        // Only the last client gets the first one's.
-        let at_last: Lend = |client, _| client % 8;
         // All but the first client are gone before they close.
         let gone: Lend = |client, _| if client == 0 { 0 } else { GONE };
 
         for (lend, names, expected) in [
             (one_each, Names::PassedOn, Lending::Sessions),
-            (used, Names::PassedOn, Lending::NoNamesOfItsOwn),
-            (one_each, Names::AddedTo, Lending::NoNamesOfItsOwn),
-            (one_each, Names::TakenAway, Lending::NoNamesOfItsOwn),
+            (used, Names::PassedOn, Lending::MixedStatements),
+            (one_each, Names::AddedTo, Lending::MixedStatements),
+            (one_each, Names::TakenAway, Lending::MixedStatements),
             (one_each, Names::KeptApart, Lending::Transactions),
             (one_for_all, Names::KeptApart, Lending::Transactions),
             (in_turn, Names::KeptApart, Lending::Transactions),
             (gone, Names::KeptApart, Lending::Transactions),
             (one_for_all, Names::PassedOn, Lending::MixedStatements),
             (in_turn, Names::PassedOn, Lending::MixedStatements),
-            (one_for_all, Names::TakenAway, Lending::MixedStatements),
-            (at_last, Names::TakenAway, Lending::MixedStatements),
             (shared, Names::PassedOn, Lending::MixedStatements),
             (of_eight, Names::PassedOn, Lending::MixedStatements),
         ] {
@@ -890,11 +879,9 @@ mod tests {
         let unknown: Lend = |client, trip| but(3, 9, client, trip);
 
         for lend in [taken, another, another_visitor, unknown] {
-            for names in [Names::PassedOn, Names::AddedTo] {
-                let pool = pool(&pooler(lend, names).await, NonZeroU32::MIN).unwrap();
+            let pool = pool(&pooler(lend, Names::PassedOn).await, NonZeroU32::MIN).unwrap();
 
-                assert_eq!(lending(&pool).await.unwrap(), Lending::MixedStatements);
-            }
+            assert_eq!(lending(&pool).await.unwrap(), Lending::MixedStatements);
         }
     }
 
