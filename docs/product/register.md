@@ -14,7 +14,7 @@
 
 ## Product and scope
 
-- **Product and lifecycle stage:** bento-rs, a template for Rust APIs. 0.1.0 was released on 2026-12-11, with conditions, and no project has been made from it yet. On 2026-12-15 the maintainer decided to release 0.2.0, with the fixes for five vulnerabilities of 0.1.0; its tag is pending ([status](status.md)).
+- **Product and lifecycle stage:** bento-rs, a template for Rust APIs. 0.1.0 was released on 2026-12-11, with conditions, and no project has been made from it yet. 0.2.0, with the fixes for five vulnerabilities of 0.1.0, was released on 2026-12-23 ([status](status.md)).
 - **Documentation coordinator:** Maintainer.
 - **Shared terms and naming:**
   - Terms are defined in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
@@ -127,7 +127,7 @@ The current stage, the next boundary and its readiness are in the [lifecycle sta
 
 - **Discovery decision:** proceed, from the maintainer's requests of 2026-12-04 ([product brief](product-brief.md#decision)).
 - **Build scope agreed:** each capability was asked for by the maintainer, with no separate sign-off ([PRD](prd.md#open-questions-and-decision)).
-- **Launch readiness:** for 0.1.0, ready with conditions, as the maintainer decided on 2026-12-11, and released that day ([status](status.md#boundary-decision-and-updates), [test report](test-report.md#recommendation)). For 0.2.0, ready, as the maintainer decided on 2026-12-15, once #150, #175 and #182 had merged, and on 2026-12-16, once the fixes of KI-08, KI-17, KI-26 and KI-28 had merged; its tag is pending ([status](status.md#boundary-decision-and-updates)).
+- **Launch readiness:** for 0.1.0, ready with conditions, as the maintainer decided on 2026-12-11, and released that day ([status](status.md#boundary-decision-and-updates), [test report](test-report.md#recommendation)). For 0.2.0, ready, as the maintainer decided on 2026-12-15, once #150, #175 and #182 had merged, and on 2026-12-16, once the fixes of KI-08, KI-17, KI-26 and KI-28 had merged, and released on 2026-12-23 ([status](status.md#boundary-decision-and-updates)).
 - **Operational review:** N/A until a project deploys.
 - **Retirement decision:** N/A.
 
