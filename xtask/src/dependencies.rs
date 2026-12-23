@@ -26,10 +26,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{
-    affected::git,
-    metadata::{Metadata, cargo_metadata},
-};
+use crate::metadata::{Metadata, cargo_metadata};
 
 /// Where Cargo keeps what it compiles with the dev profile, which `build`,
 /// `test`, `clippy` and `run` use, for this machine: in a build folder, a
@@ -58,12 +55,20 @@ pub struct Copied {
 /// Copies what the checkout that holds `from` has compiled of its
 /// dependencies to the build folder of the one that holds `to`.
 ///
-/// Fails when both build in one folder, while something builds in either, when
-/// something is compiled in the other already, and when the first has moved
-/// since it was built.
+/// Fails when both are one checkout or build in one folder, while something
+/// builds in either, when something is compiled in the other already, and when
+/// the first has moved since it was built.
 pub fn copy(from: &Path, to: &Path) -> Result<Copied, String> {
     let from = cargo_metadata(from)?;
     let to = cargo_metadata(to)?;
+    if from.workspace_root == to.workspace_root {
+        return Err(format!(
+            "this copies from the checkout that you are in, {}, so name another. If this is the \
+             one to fill, run `cargo clean` here, since `cargo xtask` has compiled itself, and \
+             then this command in a checkout that is built.",
+            from.workspace_root.display()
+        ));
+    }
     if real(&from.build_directory) == real(&to.build_directory) {
         return Err(format!(
             "{} and {} build in one folder, {}, where Cargo takes what it compiled of one's \
@@ -149,7 +154,7 @@ struct First {
     /// Git's folder, which a worktree has outside.
     own: Vec<PathBuf>,
     /// [`COMPILED`] in its build folder, without links. The copy takes along
-    /// what is in it.
+    /// what is in the folder of a package there.
     compiled: PathBuf,
     /// Each path that Cargo had for `compiled`, which may have links.
     names: BTreeSet<PathBuf>,
@@ -189,12 +194,8 @@ impl First {
             }
         }
 
-        let mut own = vec![root, build];
-        let folders = ["rev-parse", "--show-toplevel", "--git-common-dir"];
-        // Without Git, there is neither.
-        for folder in git(&own[0], &folders).unwrap_or_default().lines() {
-            own.push(real(&own[0].join(folder)));
-        }
+        let mut own = repository(&root);
+        own.extend([root, build]);
         let texts = names
             .iter()
             .flat_map(|name| name.ancestors())
@@ -220,11 +221,13 @@ impl First {
     ///
     /// It has when the path goes through a folder of this one, also where a
     /// link or a `..` leads out again: in the other, that link may lead
-    /// elsewhere. It has not of what the copy takes along.
+    /// elsewhere. It has not when the copy takes `path` along, which leaves
+    /// what a build script put beside the packages' folders.
     fn owns(&self, path: &Path) -> bool {
         let is_own = |path: &Path| self.own.iter().any(|folder| path.starts_with(folder));
         let file = real(path);
-        if file.starts_with(&self.compiled) {
+        let inside = file.strip_prefix(&self.compiled);
+        if inside.is_ok_and(|inside| inside.iter().count() > 1) {
             return false;
         }
         // When the two are the same, nothing on the way leads elsewhere.
@@ -247,6 +250,23 @@ impl First {
                 .is_some_and(|path| self.owns(path))
         })
     }
+}
+
+/// The repository that holds `workspace`, if any, and the folder where Git keeps
+/// it, which a worktree shares with others and has outside. Git itself gives no
+/// answer where the files are another user's, and a wrong one where `GIT_DIR` is
+/// set.
+fn repository(workspace: &Path) -> Vec<PathBuf> {
+    let mut folders = workspace.ancestors();
+    let Some(repository) = folders.find(|folder| folder.join(".git").exists()) else {
+        return Vec::new();
+    };
+    // In a worktree, it is a file: `gitdir: <main>/.git/worktrees/<name>`. A
+    // file there, `commondir`, leads to what all worktrees share: `../..`.
+    let git = fs::read_to_string(repository.join(".git")).unwrap_or_default();
+    let git = repository.join(git.strip_prefix("gitdir:").unwrap_or_default().trim());
+    let shared = fs::read_to_string(git.join("commondir")).unwrap_or_default();
+    vec![repository.to_owned(), real(&git.join(shared.trim()))]
 }
 
 /// Whether another checkout can use what is in `package`, the folder of one

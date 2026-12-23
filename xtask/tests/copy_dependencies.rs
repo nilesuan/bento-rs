@@ -5,11 +5,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     os::unix::fs::symlink,
     path::{Path, PathBuf},
-    process::Command,
-    time::{Duration, SystemTime},
+    process::{Child, Command},
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 use tempfile::TempDir;
@@ -109,6 +110,10 @@ impl Checkouts {
         );
         for checkout in checkouts {
             this.checkout(checkout);
+        }
+        // Each is a repository of its own, in a folder that is in another.
+        for repository in checkouts.iter().chain(&[""]) {
+            fs::create_dir(this.folder.join(repository).join(".git")).expect("a folder");
         }
         this
     }
@@ -246,6 +251,7 @@ impl Checkouts {
             }
         }
         command.env("CARGO_HOME", self.folder.join("home"));
+        command.env("GIT_CONFIG_GLOBAL", "/dev/null");
         command
     }
 
@@ -276,6 +282,12 @@ impl Checkouts {
         command
     }
 
+    /// The file that Cargo locks while it builds in `checkout`.
+    fn lock(&self, checkout: &str) -> File {
+        let path = format!("{checkout}/target/debug/.cargo-build-lock");
+        File::open(self.folder.join(path)).expect("the file")
+    }
+
     /// The files that `checkout` has compiled, by package, with their dates.
     fn compiled(&self, checkout: &str) -> BTreeMap<String, BTreeMap<PathBuf, SystemTime>> {
         fn add(folder: &Path, root: &Path, files: &mut BTreeMap<PathBuf, SystemTime>) {
@@ -299,6 +311,16 @@ impl Checkouts {
             packages.insert(name, files);
         }
         packages
+    }
+}
+
+/// A program that ends with the test, also when that fails.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -353,12 +375,6 @@ fn another_checkout_compiles_only_its_own_code() {
         );
         return;
     }
-    // The command takes this lock, so it must be Cargo's own.
-    let lock = checkouts
-        .folder
-        .join("first/target/debug/.cargo-build-lock");
-    assert!(lock.exists(), "Cargo locks another file while it builds");
-
     // What a copy that was stopped leaves, and a build that compiled nothing.
     checkouts.write("second/target/debug/copying/half", "");
     fs::create_dir(checkouts.folder.join("second/target/debug/build")).expect("a folder");
@@ -498,16 +514,24 @@ fn copies_only_where_nothing_is_compiled() {
 /// The texts are as rustc and the build scripts of real packages write them.
 #[test]
 fn leaves_out_what_leads_back_to_the_checkout() {
-    let checkouts = Checkouts::new(&["repository/first", "repository/second"]);
-    // It builds outside, where the path of what it compiled is not its own,
-    // and each of the two has a link.
+    let checkouts = Checkouts::new(&[]);
+    // The checkouts are folders of a worktree, whose Git folder is another's.
+    for git in [
+        "init -q main",
+        "-C main -c user.name=a -c user.email=a commit -q --allow-empty -m one",
+        "-C main worktree add -q --detach ../repository",
+    ] {
+        let git: Vec<_> = git.split(' ').collect();
+        printed(checkouts.command("", "git", &git)).expect("git");
+    }
+    checkouts.checkout("repository/first");
+    checkouts.checkout("repository/second");
+    checkouts.write("repository/notes.txt", "");
+    // The first builds outside, where the path of what it compiled is not its
+    // own, and each of the two has a link.
     checkouts.build_in("repository/first", "../../link-to-build");
     checkouts.link("build", "link-to-build");
     checkouts.link("repository/first", "link-to-first");
-    // Git's folder is outside too, as a worktree's is.
-    let git = ["init", "-q", "--separate-git-dir", "../git"];
-    printed(checkouts.command("repository", "git", &git)).expect("a repository");
-    checkouts.write("repository/notes.txt", "");
     // A link in the checkout may lead elsewhere in each.
     checkouts.link("../../crates-io", "repository/first/vendor");
     let [first, first_link, build, build_link, git, notes, shared] = [
@@ -515,7 +539,7 @@ fn leaves_out_what_leads_back_to_the_checkout() {
         "link-to-first",
         "build",
         "link-to-build",
-        "git",
+        "main/.git",
         "repository/notes.txt",
         "crates-io/fetched/src/lib.rs",
     ]
@@ -524,9 +548,10 @@ fn leaves_out_what_leads_back_to_the_checkout() {
     let out = format!("{build}/{way}/out");
     let up_to_first = format!("{out}/../../../../../../repository/first");
     checkouts.write(&format!("build/{way}/out/text.rs"), "");
-    checkouts.write("build/debug/text.rs", "");
-    // What a C compiler noted is not rustc's.
+    checkouts.write("build/debug/build/text.rs", "");
+    // What a C compiler noted is not rustc's, and what it compiled not text.
     checkouts.write(&format!("build/{way}/out/text.d"), "text.h:\n");
+    fs::write(format!("{out}/text.o"), [0xff]).expect("a file");
 
     let copy = || printed(checkouts.copy("repository/first", "second"));
     let copies = |text: &str| {
@@ -570,7 +595,7 @@ fn leaves_out_what_leads_back_to_the_checkout() {
         ),
         (
             &read,
-            source(&format!("{build}/debug/text.rs")),
+            source(&format!("{build}/debug/build/text.rs")),
             source(&shared),
         ),
         (&read, source(&checkouts.full("gone.rs")), source(&shared)),
@@ -587,8 +612,8 @@ fn leaves_out_what_leads_back_to_the_checkout() {
         ),
         (
             &told,
-            format!("cargo::rustc-flags=-L {git} -l static=name\n"),
-            format!("cargo::rustc-flags=-L {out} -l static=name\n"),
+            format!("cargo::rustc-flags=-L {shared} -L {git} -l static=name\n"),
+            format!("cargo::rustc-flags=-L {shared} -L {out} -l static=name\n"),
         ),
         (
             &told,
@@ -599,6 +624,12 @@ fn leaves_out_what_leads_back_to_the_checkout() {
             &told,
             format!("cargo::rerun-if-changed={notes}\n"),
             format!("cargo::rerun-if-changed={shared}\n"),
+        ),
+        // Three folders up, where a script put its library before Cargo 1.100.
+        (
+            &told,
+            format!("cargo::rustc-link-search=native={build}/debug/build\n"),
+            format!("cargo::rustc-link-search=native={build}/{way}\n"),
         ),
         // What it wrote, by the real path or by the one that Cargo gave it.
         (&wrote, format!("{first}/lib"), "lib".to_owned()),
@@ -661,6 +692,8 @@ fn says_why_it_copies_nothing() {
     assert_refused(to_second(), &nothing_compiled);
     assert!(!checkouts.folder.join("second/target").exists());
 
+    let one_checkout = ["this copies from the checkout that you are in, "];
+    assert_refused(checkouts.copy("first", "first/app"), &one_checkout);
     let one_folder = ["build in one folder", "unset CARGO_TARGET_DIR"];
     let mut command = to_second();
     for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
@@ -685,24 +718,67 @@ fn says_why_it_copies_nothing() {
     assert_eq!(left.count(), 1, "more than Cargo's lock");
     fs::remove_file(checkouts.folder.join(compiled).join("link")).expect("remove the link");
 
-    let lock_of = |checkout: &str| {
-        let path = format!("{checkout}/target/debug/.cargo-build-lock");
-        checkouts.write(&path, "");
-        File::open(checkouts.folder.join(path)).expect("the file")
-    };
     let building_in = "something builds in ";
-    let build = lock_of("first");
+    let build = checkouts.lock("first");
     build.lock().expect("a lock that nothing has");
     assert_refused(to_second(), &[building_in, "/first/target: "]);
     drop(build);
-    let copy = lock_of("second");
+    let copy = checkouts.lock("second");
     copy.lock_shared().expect("a lock that nothing has");
     assert_refused(to_second(), &[building_in, "/second/target: "]);
     drop(copy);
     assert!(!checkouts.folder.join("second/target/debug/build").exists());
 
     // Two copies from one checkout may run at once.
-    let another = lock_of("first");
+    let another = checkouts.lock("first");
     another.lock_shared().expect("a lock that nothing has");
     printed(to_second()).expect("a copy");
+}
+
+#[test]
+fn nothing_builds_beside_a_copy_nor_finds_half_of_it() {
+    let checkouts = Checkouts::new(&["first", "second"]);
+    if cargo_is_1_100_or_later() {
+        // A build and a copy exclude each other: a build has the lock that a
+        // copy takes.
+        checkouts.build_script(
+            "fetched",
+            r#"{
+                let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+                let lock = out.ancestors().nth(4).unwrap().join(".cargo-build-lock");
+                let lock = std::fs::File::open(lock).unwrap().try_lock_shared();
+                assert!(matches!(lock, Err(std::fs::TryLockError::WouldBlock)), "{lock:?}");
+                ""
+            }"#,
+        );
+        checkouts.cargo("first", &["build", "-p", "fetched"]);
+    }
+
+    let compiled = "first/target/debug/build/fetched/0123/out";
+    let source = checkouts.full("crates-io/fetched/src/lib.rs");
+    checkouts.write(
+        &format!("{compiled}/fetched.d"),
+        &format!("{}:\n", source.replace(' ', "\\ ")),
+    );
+    // The copy waits here for what never comes.
+    let pipe = checkouts.full(&format!("{compiled}/pipe"));
+    printed(checkouts.command("", "mkfifo", &[&pipe])).expect("a pipe");
+    let copy = checkouts.copy("first", "second").spawn();
+    let _copy = Running(copy.expect("xtask runs"));
+
+    let to = checkouts.folder.join("second/target/debug");
+    let [copying, build] = ["copying", "build"].map(|folder| to.join(folder));
+    let started = Instant::now();
+    while !copying.exists() && !build.exists() {
+        assert!(started.elapsed() < Duration::from_secs(60), "no copy");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!build.exists(), "Cargo can find half of the copy");
+    for checkout in ["first", "second"] {
+        let lock = checkouts.lock(checkout).try_lock();
+        assert!(
+            matches!(lock, Err(TryLockError::WouldBlock)),
+            "{checkout}: {lock:?}"
+        );
+    }
 }
