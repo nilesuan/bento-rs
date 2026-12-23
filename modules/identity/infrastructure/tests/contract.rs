@@ -1337,11 +1337,28 @@ async fn the_revocation_scripts_check_tells_no_answer_from_a_refusal() {
     );
 }
 
+/// The same for the script that counts attempts.
+#[tokio::test]
+async fn the_attempt_scripts_check_tells_no_answer_from_a_refusal() {
+    // Nothing listens on port 1.
+    let connection = platform::cache::redis_connection("redis://127.0.0.1:1").expect("a valid URL");
+    let limits = identity_infrastructure::RedisAttemptLimiter::new(
+        platform::cache::RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection),
+    );
+
+    let answer = limits.check().await;
+
+    assert!(
+        matches!(answer, Err(platform::cache::Unchecked::NoAnswer { .. })),
+        "{answer:?}"
+    );
+}
+
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
 mod redis {
     use identity_domain::RevokedTokens;
-    use identity_infrastructure::RedisRevokedTokens;
+    use identity_infrastructure::{RedisAttemptLimiter, RedisRevokedTokens};
     use kernel::TimeDelta;
     use platform::cache::{RedisCache, Unchecked, redis_connection};
     use uuid::Uuid;
@@ -1453,6 +1470,83 @@ mod redis {
             "a server that refuses sessions' keys passed: {sessions:?}"
         );
         assert_eq!(both, &Ok(()), "the list's own keys are enough");
+    }
+
+    /// The keys under `prefix`, with how long each has left, in
+    /// milliseconds: -1 for none.
+    async fn keys_under(prefix: &str) -> Vec<(String, i64)> {
+        let mut command = ::redis::cmd("KEYS");
+        command.arg(format!("{prefix}:*"));
+        let keys: Vec<String> = admin().command(command).await.expect("list the keys");
+        let mut left = Vec::new();
+        for key in keys {
+            let mut pttl = ::redis::cmd("PTTL");
+            pttl.arg(&key);
+            let millis: i64 = admin().command(pttl).await.expect("ask");
+            left.push((key, millis));
+        }
+        left
+    }
+
+    /// The check counts once, by a key of the counts' kind, a prefix and 64
+    /// hex digits, which lasts a second at most.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_attempt_scripts_check_passes_where_the_server_runs_it_and_counts_for_a_second() {
+        let prefix = format!("test:attempts:{}", Uuid::now_v7());
+        let limits = RedisAttemptLimiter::with_prefix(admin(), prefix.clone());
+
+        limits.check().await.expect("the script runs");
+
+        let keys = keys_under(&prefix).await;
+        let [(key, left)] = &keys[..] else {
+            panic!("one count: {keys:?}");
+        };
+        let hex = key.strip_prefix(&format!("{prefix}:")).unwrap_or_default();
+        assert!(
+            hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()),
+            "{key}"
+        );
+        assert!((1..=1_000).contains(left), "{key} lasts {left} ms");
+    }
+
+    /// An ACL that refuses scripts, one of the commands that the script
+    /// runs, or the counts' keys while it gives the list of revoked tokens
+    /// its own: the check finds each out, as a refusal, and leaves no
+    /// count behind, though a script that the server stops after its
+    /// `INCR` keeps it.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_attempt_scripts_check_finds_out_a_server_that_refuses_it() {
+        let prefix = format!("test:attempts:{}", Uuid::now_v7());
+        let mut users = vec![
+            limited_user(&["~*", "+@all", "-@scripting"]).await,
+            limited_user(&["~test:revoked:*", "+@all"]).await,
+        ];
+        for command in ["-get", "-incr", "-pttl", "-pexpire"] {
+            users.push(limited_user(&["~*", "+@all", command]).await);
+        }
+        let mut answers = Vec::new();
+        for user in &users {
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let limits = RedisAttemptLimiter::with_prefix(server, prefix.clone());
+            answers.push((user.clone(), limits.check().await));
+        }
+        for user in &users {
+            remove_user(user).await;
+        }
+
+        for (user, answer) in answers {
+            match answer {
+                Err(Unchecked::Refused { cache, error }) => {
+                    assert_eq!(&*cache, "IDENTITY_CACHE_URL");
+                    assert!(!error.contains("secret"), "{error}");
+                }
+                other => panic!("{user}: {other:?}"),
+            }
+        }
+        let left = keys_under(&prefix).await;
+        assert!(left.is_empty(), "counts left behind: {left:?}");
     }
 
     /// A key on the list of revoked tokens that has no end, which only
