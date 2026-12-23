@@ -25,13 +25,45 @@ impl DeliveryReport {
     pub fn attempted(&self) -> usize {
         self.sent + self.retrying + self.failed
     }
+
+    /// Counts `notification`, whose outcome was just saved, and logs it
+    /// unless it was sent. The reason stays in `last_error`, out of the
+    /// log: a mail server's reply often repeats the recipient's address.
+    fn record(&mut self, notification: &Notification) {
+        let id = notification.id();
+        let attempts = notification.attempts();
+        match notification.status() {
+            NotificationStatus::Sent => self.sent += 1,
+            NotificationStatus::Pending => {
+                self.retrying += 1;
+                tracing::warn!(
+                    notification = %id,
+                    attempts,
+                    next_attempt_at = %notification.next_attempt_at(),
+                    "a delivery failed and will be tried again; its reason is in last_error"
+                );
+            }
+            NotificationStatus::Failed => {
+                self.failed += 1;
+                tracing::error!(
+                    notification = %id,
+                    attempts,
+                    "a notification was given up on; its reason is in last_error"
+                );
+            }
+        }
+    }
 }
 
 /// Delivers the notifications that are due, up to [`Self::BATCH_SIZE`] per
 /// run, and records each outcome. `server` runs it every few seconds.
 ///
 /// A notification is leased while it is being delivered, so several server
-/// instances can run this side by side. Each is held through its send
+/// instances can run this side by side. Each try counts as it starts: the
+/// count is saved before the send, so that a try whose outcome is never
+/// saved, as when the process stops mid-send, counts too, and a
+/// notification whose tries all end so is given up on, unsent, after
+/// [`Notification::MAX_ATTEMPTS`] of them. Each is held through its send
 /// ([`NotificationRepository::hold_claimed`]): one deleted since the claim,
 /// when its recipient was erased, is not sent, and an erasure that comes
 /// during the send waits until it has ended.
@@ -46,8 +78,9 @@ impl DeliverDueNotifications {
     pub const BATCH_SIZE: u32 = 20;
 
     /// The deadline for the whole batch. A notification claimed by a worker
-    /// that then died is retried after this. `server` reads it to know how
-    /// long a batch may keep the worker.
+    /// that then died is retried after this, and the try that the worker
+    /// started counts. `server` reads it to know how long a batch may keep
+    /// the worker.
     pub const LEASE: TimeDelta = TimeDelta::minutes(5);
 
     /// How long a worker told to stop may take to give the rest of its
@@ -124,10 +157,29 @@ impl DeliverDueNotifications {
             if std::time::Instant::now() >= deadline {
                 break;
             }
-            // Erasing its recipient may have deleted it since the claim
-            // (ADR 0042): send it only if it is still there, and still ours,
-            // and hold it until the send has ended, so that an erasure that
-            // comes meanwhile waits for the send.
+            // The try counts as it starts, saved before the send, so that
+            // one whose outcome is never saved counts too. One claimed again
+            // after its last try, which never ended, is given up on instead,
+            // unsent.
+            let send = notification.start_try();
+            match self
+                .notifications
+                .update(&notification, lease, self.clock.now())
+                .await
+            {
+                Ok(true) => {}
+                // No longer ours: its lease ran out, or it was deleted.
+                Ok(false) => continue,
+                Err(err) => return Err(self.end_batch(err, due, &stop, timer).await),
+            }
+            if !send {
+                report.record(&notification);
+                continue;
+            }
+            // Erasing its recipient may have deleted it since its try was
+            // counted (ADR 0042): send it only if it is still there, and
+            // still ours, and hold it until the send has ended, so that an
+            // erasure that comes meanwhile waits for the send.
             let Some(held) = self
                 .notifications
                 .hold_claimed(notification.id(), lease, self.clock.now())
@@ -144,56 +196,39 @@ impl DeliverDueNotifications {
                 Ok(()) => notification.record_delivery(self.clock.now()),
                 Err(err) => notification.record_failure(&err, self.clock.now()),
             }
-            let saved = match self
+            match self
                 .notifications
                 .update(&notification, lease, self.clock.now())
                 .await
             {
-                Ok(saved) => saved,
-                Err(err) => {
-                    // The error ends the batch. Told to stop, the rest of it
-                    // goes back even so, rather than wait for its lease; the
-                    // email in hand was tried, so it keeps its own.
-                    if stop()
-                        && let Err(also) = self.give_back(due, timer).await
-                    {
-                        tracing::warn!(
-                            error = ?also,
-                            "told to stop, could not give the rest of the batch back; it is due once its lease runs out"
-                        );
-                    }
-                    return Err(err);
-                }
-            };
-            if !saved {
-                continue;
-            }
-            // The reason stays in `last_error`, out of the log: a mail
-            // server's reply often repeats the recipient's address.
-            let id = notification.id();
-            let attempts = notification.attempts();
-            match notification.status() {
-                NotificationStatus::Sent => report.sent += 1,
-                NotificationStatus::Pending => {
-                    report.retrying += 1;
-                    tracing::warn!(
-                        notification = %id,
-                        attempts,
-                        next_attempt_at = %notification.next_attempt_at(),
-                        "a delivery failed and will be tried again; its reason is in last_error"
-                    );
-                }
-                NotificationStatus::Failed => {
-                    report.failed += 1;
-                    tracing::error!(
-                        notification = %id,
-                        attempts,
-                        "a notification was given up on; its reason is in last_error"
-                    );
-                }
+                Ok(true) => report.record(&notification),
+                Ok(false) => {}
+                Err(err) => return Err(self.end_batch(err, due, &stop, timer).await),
             }
         }
         Ok(report)
+    }
+
+    /// Ends the batch at the outbox's error `err`, and returns it. Told to
+    /// stop, it gives `rest` back even so, rather than leave it to its
+    /// lease. The email in hand keeps its own: it was tried, or its count
+    /// may have been saved.
+    async fn end_batch<F: Future<Output = ()>>(
+        &self,
+        err: AppError,
+        rest: impl Iterator<Item = Notification>,
+        stop: impl Fn() -> bool,
+        timer: impl FnOnce(Duration) -> F,
+    ) -> AppError {
+        if stop()
+            && let Err(also) = self.give_back(rest, timer).await
+        {
+            tracing::warn!(
+                error = ?also,
+                "told to stop, could not give the rest of the batch back; it is due once its lease runs out"
+            );
+        }
+        err
     }
 
     /// Gives `notifications`, claimed and not tried, back to the outbox:
@@ -472,6 +507,90 @@ mod tests {
         assert_eq!(deliver.execute().await.unwrap().attempted(), 0);
     }
 
+    /// Starts each send and never ends it, as a process that stops in the
+    /// middle of a send: it counts the sends, and tells `sending` of each.
+    #[derive(Default)]
+    struct StopsMidSend {
+        sends: std::sync::atomic::AtomicUsize,
+        sending: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl EmailSender for StopsMidSend {
+        async fn send(
+            &self,
+            _email: &Email,
+            _deadline: std::time::Instant,
+        ) -> Result<(), DeliveryError> {
+            self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.sending.notify_one();
+            pending().await
+        }
+    }
+
+    /// The real time, moved on as far as a test asks.
+    #[derive(Default)]
+    struct MovingClock(std::sync::Mutex<TimeDelta>);
+
+    impl MovingClock {
+        fn advance(&self, by: TimeDelta) {
+            *self.0.lock().unwrap() += by;
+        }
+    }
+
+    impl Clock for MovingClock {
+        fn now(&self) -> Timestamp {
+            SystemClock.now() + *self.0.lock().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn tries_with_no_saved_outcome_count_and_after_five_the_email_fails_unsent() {
+        let outbox = Arc::new(InMemoryNotificationRepository::default());
+        queue(&outbox, "ada@example.com").await;
+        let sender = Arc::new(StopsMidSend::default());
+        let clock = Arc::new(MovingClock::default());
+        let deliver = DeliverDueNotifications::new(outbox.clone(), sender.clone(), clock.clone());
+
+        for tries in 1..=Notification::MAX_ATTEMPTS {
+            // The process stops in the middle of the send: the run ends
+            // there, and no outcome is saved.
+            tokio::select! {
+                _ = deliver.execute() => panic!("the send never ends"),
+                () = sender.sending.notified() => {}
+            }
+            let stored = &outbox.all()[0];
+            assert_eq!(
+                (stored.status(), stored.attempts()),
+                (NotificationStatus::Pending, tries),
+                "the try counts, though its outcome was never saved"
+            );
+            // Claimed again once its lease has run out.
+            clock.advance(DeliverDueNotifications::LEASE);
+        }
+
+        let report = deliver.execute().await.unwrap();
+
+        assert_eq!((report.attempted(), report.failed), (1, 1));
+        assert_eq!(
+            sender.sends.load(std::sync::atomic::Ordering::SeqCst),
+            Notification::MAX_ATTEMPTS as usize,
+            "one send for each try, and none once it is out of tries"
+        );
+        let stored = &outbox.all()[0];
+        assert_eq!(stored.status(), NotificationStatus::Failed);
+        assert_eq!(stored.attempts(), Notification::MAX_ATTEMPTS);
+        assert!(
+            stored
+                .last_error()
+                .is_some_and(|error| error.starts_with("out of tries")),
+            "{:?}",
+            stored.last_error()
+        );
+        let Message::Email(email) = stored.message();
+        assert_eq!(email.body(), "", "given up on, it keeps no body");
+    }
+
     /// Hands each email to the mailbox, and is told to stop by the first.
     struct StopsAtTheFirst {
         mailbox: InMemoryMailbox,
@@ -600,17 +719,19 @@ mod tests {
         assert_eq!(report.attempted(), 0);
     }
 
-    /// The in-memory outbox, whose first update fails, as on a connection
-    /// that broke. With `stalled`, its third never ends, as with a database
-    /// that stops answering, and it tells `stalled` so.
-    struct FailsTheFirstUpdate {
+    /// The in-memory outbox, whose update number `fails`, counted from 0,
+    /// fails, as on a connection that broke. With `stalls`, the update of
+    /// that number never ends, as with a database that stops answering, and
+    /// it tells the `Notify` so.
+    struct FailsAnUpdate {
         outbox: Arc<InMemoryNotificationRepository>,
         updates: std::sync::atomic::AtomicUsize,
-        stalled: Option<Arc<tokio::sync::Notify>>,
+        fails: usize,
+        stalls: Option<(usize, Arc<tokio::sync::Notify>)>,
     }
 
     #[async_trait]
-    impl NotificationRepository for FailsTheFirstUpdate {
+    impl NotificationRepository for FailsAnUpdate {
         async fn insert(&self, notification: &Notification) -> Result<(), AppError> {
             self.outbox.insert(notification).await
         }
@@ -633,13 +754,14 @@ mod tests {
             let update = self
                 .updates
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            match (update, &self.stalled) {
-                (0, _) => return Err(AppError::internal("the connection broke")),
-                (2, Some(stalled)) => {
-                    stalled.notify_one();
-                    return pending().await;
-                }
-                _ => {}
+            if update == self.fails {
+                return Err(AppError::internal("the connection broke"));
+            }
+            if let Some((stalls, stalled)) = &self.stalls
+                && update == *stalls
+            {
+                stalled.notify_one();
+                return pending().await;
             }
             self.outbox.update(notification, lease_until, now).await
         }
@@ -670,6 +792,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_email_whose_try_cannot_be_counted_is_not_sent() {
+        let outbox = Arc::new(InMemoryNotificationRepository::default());
+        for to in ["ada@example.com", "grace@example.com"] {
+            queue(&outbox, to).await;
+        }
+        let mailbox = InMemoryMailbox::default();
+        let deliver = DeliverDueNotifications::new(
+            Arc::new(FailsAnUpdate {
+                outbox: outbox.clone(),
+                updates: 0.into(),
+                fails: 0,
+                stalls: None,
+            }),
+            Arc::new(mailbox.clone()),
+            Arc::new(SystemClock),
+        );
+
+        let counting = deliver.execute().await.unwrap_err();
+
+        assert_eq!(
+            std::error::Error::source(&counting).unwrap().to_string(),
+            "the connection broke"
+        );
+        assert!(
+            mailbox.take().is_empty(),
+            "the error ends the batch before its first send"
+        );
+        let now = SystemClock.now();
+        assert!(
+            outbox
+                .all()
+                .iter()
+                .all(|stored| !stored.is_due(now) && stored.attempts() == 0),
+            "both keep their leases, with no try counted"
+        );
+    }
+
+    #[tokio::test]
     async fn told_to_stop_it_gives_the_rest_back_even_when_the_email_in_hand_is_not_saved() {
         assert_failed_save(false).await;
     }
@@ -695,11 +855,16 @@ mod tests {
         let mailbox = InMemoryMailbox::default();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stalled = stall.then(|| Arc::new(tokio::sync::Notify::new()));
+        // The first update counts the try of the email in hand, and the
+        // second, which saves its outcome, fails; then the rest is given
+        // back, and with `stall`, the second update that gives one back
+        // never ends.
         let deliver = DeliverDueNotifications::new(
-            Arc::new(FailsTheFirstUpdate {
+            Arc::new(FailsAnUpdate {
                 outbox: outbox.clone(),
                 updates: 0.into(),
-                stalled: stalled.clone(),
+                fails: 1,
+                stalls: stalled.clone().map(|stalled| (3, stalled)),
             }),
             Arc::new(StopsAtTheFirst {
                 mailbox: mailbox.clone(),
@@ -747,6 +912,14 @@ mod tests {
             leased.len(),
             if stall { 3 } else { 1 },
             "the email in hand, and those not given back, keep their leases"
+        );
+        assert_eq!(
+            leased
+                .iter()
+                .map(Notification::attempts)
+                .collect::<Vec<_>>(),
+            if stall { &[1, 0, 0][..] } else { &[1][..] },
+            "the try of the email in hand counts, though its outcome was not saved"
         );
     }
 }
