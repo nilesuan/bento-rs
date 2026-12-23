@@ -109,7 +109,8 @@ Each push checks what its branch has changed since it left `main`, so the checks
 | The root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `clippy.toml`, `rustfmt.toml`, `deny.toml`, `xtask/src/rename.rs` or a workflow | Everything | Every integration | Checked |
 | The `Dockerfile`, `.dockerignore`, or the scan's settings, `.github/grype.yaml` | Nothing | None | The image alone |
 | An `AGENTS.md` or `CLAUDE.md`, in any folder | `xtask`, whose architecture test checks them | None | Skipped |
-| The docs, or any other file outside every crate | Nothing | None | Skipped |
+| Another Markdown file outside every crate, such as the docs | `xtask`, whose architecture test checks its links | None | Skipped |
+| Any other file outside every crate, such as `.env.example` | Nothing | None | Skipped |
 
 `server` links every module, so it is checked whenever any module changes, and so is `xtask`, whose architecture test reads every crate's manifest. The Migrations job checks every migration of the branch against where it left the default branch, whenever a package is affected ([guide](guides/change-the-database-schema.md#the-check)).
 
@@ -130,7 +131,7 @@ As a pull request does, they stop if a service does not start, make every run wh
 
 Each package runs the tests of the integrations that the change calls for there. When a change calls for RabbitMQ's tests in `jobs-infrastructure` and Postgres's in `users-infrastructure`, a run with both filters would also run the Postgres tests of `jobs-infrastructure`, which the change does not call for, so each package gets a run of its own.
 
-**Fuzzing.** A pull request fuzzes for five minutes whenever a package is affected or `.clusterfuzzlite/` changes, which `cargo xtask affected --github` prints as `fuzz=true` ([below](#fuzzing)). A change to agents' instructions alone does not count.
+**Fuzzing.** A pull request fuzzes for five minutes whenever a package is affected or `.clusterfuzzlite/` changes, which `cargo xtask affected --github` prints as `fuzz=true` ([below](#fuzzing)). A change to agents' instructions, or to other Markdown files outside every crate, alone does not count.
 
 ## Fuzzing
 
