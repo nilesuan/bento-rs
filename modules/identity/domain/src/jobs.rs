@@ -26,6 +26,11 @@ use uuid::Uuid;
 /// or with nothing left to list, before it runs out of tries, and never
 /// waits dead for an admin, even on a worker whose clock is up to an hour
 /// behind the flow's.
+///
+/// Once another run of the list's server answers, as after a restart, a
+/// failover or a restore, the list begins again (ADR 0099), and refuses the
+/// tokens of every job queued before, as it refuses every token issued
+/// before it began: such a job lists them all the same, which does no harm.
 pub const LIST_REVOKED_TOKENS: JobKind =
     JobKind::new("identity:ListRevokedTokens").with_max_attempts(12);
 
