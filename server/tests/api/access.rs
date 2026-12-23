@@ -7,6 +7,21 @@ use uuid::Uuid;
 
 use crate::support::{TestApp, names};
 
+/// The built-in policies, by name, that `server/built-ins.json` holds and
+/// `attached` says yes to, given the roles that each is attached to. The
+/// test `built_ins` keeps that file in step with what the modules ship, so
+/// a module's new policy is reviewed there and listed nowhere else.
+fn built_in_policies(attached: impl Fn(&[Value]) -> bool) -> Vec<String> {
+    let built_ins: Value =
+        serde_json::from_str(include_str!("../../built-ins.json")).expect("JSON");
+    let policies = built_ins["policies"].as_array().expect("a list");
+    policies
+        .iter()
+        .filter(|policy| attached(policy["attachTo"].as_array().expect("a list")))
+        .map(|policy| policy["name"].as_str().expect("a name").to_owned())
+        .collect()
+}
+
 #[tokio::test]
 async fn admins_see_every_role_and_policy_and_nobody_else_does() {
     let app = TestApp::in_memory().await;
@@ -28,38 +43,11 @@ async fn admins_see_every_role_and_policy_and_nobody_else_does() {
             "name": "authenticated",
             "description": "Every signed-in user holds it, without being given it.",
             "builtIn": true,
-            "policies": [
-                "AccessSelfService",
-                "FeaturesSelfService",
-                "FilesSelfService",
-                "OrdersSelfService",
-                "UsersSelfService"
-            ]
+            "policies": built_in_policies(|roles| roles.contains(&json!("authenticated"))),
         })
     );
     let policies = app.get_as(&admin, "/api/v1/policies").await;
-    assert_eq!(
-        names(&policies.body),
-        [
-            "AccessReadOnlyAccess",
-            "AccessSelfService",
-            "AdministratorAccess",
-            "FeaturesFullAccess",
-            "FeaturesReadOnlyAccess",
-            "FeaturesSelfService",
-            "FilesReadOnlyAccess",
-            "FilesSelfService",
-            "IdentityReadOnlyAccess",
-            "IdentitySelfService",
-            "JobsFullAccess",
-            "JobsReadOnlyAccess",
-            "OrdersFullAccess",
-            "OrdersReadOnlyAccess",
-            "OrdersSelfService",
-            "UsersReadOnlyAccess",
-            "UsersSelfService"
-        ]
-    );
+    assert_eq!(names(&policies.body), built_in_policies(|_| true));
     let administrator = app
         .get_as(&admin, "/api/v1/policies/AdministratorAccess")
         .await;

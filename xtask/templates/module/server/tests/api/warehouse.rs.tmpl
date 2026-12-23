@@ -1,0 +1,93 @@
+//! Tiny widgets over REST and GraphQL: users create and list their own, a
+//! policy decides who sees someone else's, and a deleted user's are erased.
+
+use axum::http::StatusCode;
+use serde_json::json;
+
+use crate::support::TestApp;
+
+const LIST: &str = "/api/v1/tiny-widgets";
+
+#[tokio::test]
+async fn users_create_and_list_their_own_tiny_widgets() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+
+    let created = app.post_as(&ada, LIST, json!({ "name": "First" })).await;
+    let mutation = r#"mutation { createTinyWidget(input: { name: "Second" }) { ownerId } }"#;
+    let second = app.graphql_as(&ada, mutation, json!({})).await;
+
+    assert_eq!(created.status, StatusCode::CREATED, "{created:?}");
+    assert_eq!(created.body["ownerId"], ada.id.as_str());
+    assert_eq!(created.body["name"], "First");
+    assert_eq!(
+        second["data"]["createTinyWidget"]["ownerId"],
+        ada.id.as_str(),
+        "{second}"
+    );
+    let query = "{ tinyWidgets { nodes { name } } }";
+    let (rest, graphql) = app.list_as(&ada, LIST, query).await;
+    assert_eq!(rest.body["items"][1], created.body, "{rest:?}");
+    assert_eq!(
+        graphql["data"]["tinyWidgets"]["nodes"],
+        json!([{ "name": "Second" }, { "name": "First" }]),
+        "{graphql}"
+    );
+}
+
+#[tokio::test]
+async fn a_name_that_breaks_the_rules_is_refused() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+
+    let refused = app.post_as(&ada, LIST, json!({ "name": " " })).await;
+
+    assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(refused.body["code"], "warehouse.invalid_name");
+}
+
+#[tokio::test]
+async fn someone_elses_tiny_widgets_need_a_policy_that_allows_listing_and_reading_them() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let created = app.post_as(&ada, LIST, json!({ "name": "First" })).await;
+    let callers = app
+        .list_callers(
+            &admin,
+            "warehouse:ListTinyWidgets",
+            "warehouse:GetTinyWidget",
+        )
+        .await;
+    let hers = format!("{LIST}?ownerId={}", ada.id);
+
+    let anonymous = app.get(&hers).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    for caller in [&bob, &callers.listing, &callers.denied_reading] {
+        let refused = app.get_as(caller, &hers).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{refused:?}");
+    }
+    let listed = app.get_as(&callers.reading, &hers).await;
+    assert_eq!(listed.body["items"], json!([created.body]), "{listed:?}");
+}
+
+#[tokio::test]
+async fn a_deleted_users_tiny_widgets_are_erased() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    app.post_as(&ada, LIST, json!({ "name": "First" })).await;
+    let hers = format!("{LIST}?ownerId={}", ada.id);
+    let before = app.get_as(&admin, &hers).await;
+    assert_eq!(before.body["items"][0]["name"], "First", "{before:?}");
+
+    let deleted = app
+        .delete_as(&admin, &format!("/api/v1/users/{}", ada.id))
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    app.run_jobs().await;
+
+    let after = app.get_as(&admin, &hers).await;
+    assert_eq!(after.body["items"], json!([]), "{after:?}");
+}

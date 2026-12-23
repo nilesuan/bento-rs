@@ -9,6 +9,11 @@
 //!   scale them apart from the API, and answers the health probes on
 //!   `APP_HEALTH_PORT` when that is set.
 //! - `bento migrate` applies pending migrations and exits.
+//! - `bento migrations` lists each module's migrations, and which have run.
+//!   It only reads, and fails where `bento migrate` would refuse what it
+//!   finds.
+//! - `bento routes` lists the REST routes and the GraphQL fields. It reads no
+//!   configuration, and reaches nothing.
 //! - `bento grant-role <user-id> <role>` gives a user a role, such as the
 //!   first `admin`. The person reads their id with their own token, from
 //!   `GET /api/v1/users/me`.
@@ -47,6 +52,7 @@ use server::{
     App, ClientIp, ConnectionLimits, Health, Heartbeat, Modules, RequestCounters, RequestLimits,
     Settings, Sweeper, Worker, check_attempt_script, check_eviction_policy, check_request_script,
     check_revocation_reads, check_revocation_script, migrations, module_names, route_limits,
+    routes,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use uuid::Uuid;
@@ -73,12 +79,25 @@ enum Command {
     Serve,
     Work,
     Migrate,
+    Migrations,
+    Routes,
     GrantRole { user: Uuid, role: RoleName },
     AttachPolicy { role: String, policy: String },
     DetachPolicy { role: String, policy: String },
 }
 
 impl Command {
+    /// Whether it applies the pending migrations as it starts: `migrate`,
+    /// and, while `DATABASE_RUN_MIGRATIONS` is true, the others, but for
+    /// `migrations`, which only reads.
+    fn migrates(&self, config: &Config) -> bool {
+        match self {
+            Self::Migrate => true,
+            Self::Migrations => false,
+            _ => config.database.run_migrations,
+        }
+    }
+
     /// Whether it answers requests, and so checks tokens: only `serve`.
     /// The others start while the identity provider cannot be reached.
     fn checks_tokens(&self) -> bool {
@@ -123,7 +142,20 @@ impl Command {
         Ok(match args.next().as_deref() {
             None | Some("serve") => Self::Serve,
             Some("work") => Self::Work,
-            Some("migrate") => Self::Migrate,
+            Some("migrate") => match args.next() {
+                None => Self::Migrate,
+                Some(_) => {
+                    bail!("usage: bento migrate (to list the migrations instead: bento migrations)")
+                }
+            },
+            Some("migrations") => match args.next() {
+                None => Self::Migrations,
+                Some(_) => bail!("usage: bento migrations"),
+            },
+            Some("routes") => match args.next() {
+                None => Self::Routes,
+                Some(_) => bail!("usage: bento routes"),
+            },
             Some("grant-role") => match (args.next(), args.next()) {
                 (Some(user), Some(role)) => Self::GrantRole {
                     user: user_id(&user)?,
@@ -142,8 +174,8 @@ impl Command {
             },
             Some(other) => bail!(
                 "unknown command {other:?}; expected `serve` (default), `work`, `migrate`, \
-                 `grant-role <user-id> <role>`, `attach-policy <role> <policy>` or \
-                 `detach-policy <role> <policy>`"
+                 `migrations`, `routes`, `grant-role <user-id> <role>`, \
+                 `attach-policy <role> <policy>` or `detach-policy <role> <policy>`"
             ),
         })
     }
@@ -164,6 +196,10 @@ fn user_id(text: &str) -> anyhow::Result<Uuid> {
 
 fn main() -> anyhow::Result<()> {
     let command = Command::from_args()?;
+    // Before the configuration, which it does not need.
+    if matches!(command, Command::Routes) {
+        return list_routes();
+    }
 
     // A missing .env is fine: deployments set real environment variables.
     dotenvy::dotenv().ok();
@@ -210,8 +246,7 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
         .await
         .context("connecting to the databases")?;
 
-    let migrate_only = matches!(command, Command::Migrate);
-    if migrate_only || config.database.run_migrations {
+    if command.migrates(config) {
         // Each module's migrations run on its database: the central one,
         // unless the module has one of its own.
         for (module, migrator) in migrations() {
@@ -259,7 +294,9 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
     }
 
     match &command {
-        Command::Migrate => Ok(()),
+        // Done by now: the one above, the other in `main`.
+        Command::Migrate | Command::Routes => Ok(()),
+        Command::Migrations => list_migrations(&resources).await,
         Command::GrantRole { user, role } => {
             grant_role(&modules(config, &resources, &command).await?, *user, role).await
         }
@@ -643,6 +680,14 @@ async fn serve(
         tracing::info!("background workers off (APP_RUN_WORKERS=false): run `bento work`");
         Vec::new()
     };
+    let read_your_writes = resources.read_your_writes();
+    if let Some(windows) = &read_your_writes {
+        tracing::info!(
+            "a signed-in caller's reads go to the writers for {:?} after they write \
+             (DATABASE_READ_YOUR_WRITES_SECS), and other reads to the replicas",
+            windows.window()
+        );
+    }
     let health = Health::new(Some(Arc::new(resources)), Vec::new());
 
     let client_ip = match &config.http.client_ip_header {
@@ -686,6 +731,7 @@ async fn serve(
         introspection: config.http.graphql_introspection,
         openapi: config.http.openapi,
         request_limits,
+        read_your_writes,
     };
     let addr = config.http.addr();
     let listener = TcpListener::bind(addr)
@@ -714,6 +760,62 @@ async fn serve(
     stop_workers(workers).await?;
     queue.settled().await;
     tracing::info!("stopped");
+    Ok(())
+}
+
+/// Prints each REST route, and each field of GraphQL's `Query` and
+/// `Mutation` ([`routes`]). The modules it lists them from are in memory, so
+/// it reads no setting and reaches nothing.
+fn list_routes() -> anyhow::Result<()> {
+    let modules = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?
+        .block_on(Modules::in_memory(
+            Arc::new(RefusingEmailSender),
+            Arc::new(SystemClock),
+        ));
+    print!("{}", routes(&modules));
+    Ok(())
+}
+
+/// Prints each module's migrations, oldest first, a line each: the module,
+/// the version, where it stands ([`database::MigrationState`]) and what it
+/// does, with a tab between them. Then fails if `migrate` would refuse any of
+/// them, so that a deployment can ask before it migrates.
+async fn list_migrations(resources: &Resources) -> anyhow::Result<()> {
+    let mut lines = String::new();
+    let mut refused = Vec::new();
+    for (module, migrator) in migrations() {
+        let found = database::migration_status(
+            resources.module(module)?.database.writer(),
+            migrator,
+            &format!("{module}._sqlx_migrations"),
+        )
+        .await
+        .with_context(|| format!("reading which of the {module} module's migrations have run"))?;
+        for migration in &found {
+            let description = migration.description.as_deref().unwrap_or_default();
+            lines.push_str(&format!(
+                "{module}\t{}\t{}\t{description}\n",
+                migration.version, migration.state
+            ));
+        }
+        if found
+            .iter()
+            .any(|migration| migration.state.stops_migrate())
+        {
+            refused.push(module);
+        }
+    }
+    print!("{lines}");
+    if !refused.is_empty() {
+        bail!(
+            "`bento migrate` would refuse the migrations of {}: those listed above as changed, \
+             failed or not in this build",
+            refused.join(", ")
+        );
+    }
     Ok(())
 }
 

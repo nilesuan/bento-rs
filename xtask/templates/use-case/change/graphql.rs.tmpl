@@ -1,0 +1,11 @@
+    /// Buffs up a tiny widget, if a policy lets you
+    /// (`warehouse:BuffUpTinyWidget`).
+    async fn buff_up_tiny_widget(&self, ctx: &Context<'_>, id: Uuid) -> Result<TinyWidgetDto> {
+        let tiny_widget = self
+            .use_cases
+            .buff_up_tiny_widget
+            .execute(graphql_actor(ctx), id)
+            .await
+            .map_err(graphql_error)?;
+        Ok(tiny_widget.into())
+    }
