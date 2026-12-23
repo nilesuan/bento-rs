@@ -135,11 +135,12 @@ if self.cached(kid, true).is_none() && self.due() {
 - **Count a load that found nothing, or failed.** `due()` lets one start each minute, so the requests that waited do not each try again.
 - **The lock is tokio's `Mutex`**, which can be held across an `.await`. The [conventions](../conventions.md#async-and-traits) say not to hold one there; this is the exception, since waiting for the load is the point. One lock suits one entry, here the whole set of keys.
 
-**Over the `Cache` port, a lock is not enough.** While the cache is down, each request that waited misses again, and they load one after another: the last of 20 waits for 20 loads, not for one as it would without a lock. Share the load instead, so that it holds up only the requests for its own key:
+**Over the `Cache` port, a lock is not enough.** While the cache is down, each request that waited misses again, and they load one after another: the last of 20 waits for 20 loads, not for one as it would without a lock. There, the requests for a key must share what its one load got, an error too, and not look in the cache again. Nothing in the template needs that yet, so it has no code for it. A wrapper that does can keep a tokio `OnceCell` for each load in progress. Test that:
 
-- **Keep a map from each key to its load in progress**: a `Weak` to a tokio `OnceCell`, which the requests for that key hold. The first of them fills it, with `get_or_init`, and the others take what it got, an error too. The cell goes with the last of them, so a later request loads again.
-- **Drop the loads that have ended** as you add one, with `loads.retain(|_, load| load.strong_count() > 0)`. Otherwise the map grows with every key ever asked for.
-- **Keep an error in an `Arc`**, since an `AppError` cannot be cloned. Give each request `AppError::internal(arc)` if it is internal, so that the logs still say what failed, and if not, a new one with its kind, code and message.
+- it loads once, with the cache up, with it down, and when the source fails;
+- another request takes over when the one that loads is cut short;
+- nothing is kept for a key once its load has ended;
+- each request gets the error that it would have got alone, down to the cause that an internal one logs.
 
 Either way, give the load a timeout, as the provider's HTTP client has: every request that waits, waits for it. Each instance loads once for itself, which is few enough.
 
@@ -155,7 +156,7 @@ Without a cache server, two instances may give different answers until their ent
 
 Every cache server runs without cluster mode, whichever module it serves ([ADR 0104](../adr/0104-run-every-modules-cache-server-without-cluster-mode.md)).
 
-The server that `CACHE_URL` names also keeps what must not be lost, such as the identity module's revoked tokens and counts of attempts, unless `IDENTITY_CACHE_URL` names another. The one that keeps them must be set to `noeviction`: a revoked token whose entry is evicted works again until it expires. Once full, it refuses what is new. A module whose cache fills it only misses more, but signing in and signing out fail. So before a module caches much, keep the two apart:
+The server that `CACHE_URL` names also keeps the identity module's revoked tokens and counts of attempts, unless `IDENTITY_CACHE_URL` names another. The one that keeps them must be set to `noeviction`: a revoked token whose entry is evicted works again until it expires. Once full, it refuses what is new. A module whose cache fills it only misses more, but signing in and signing out fail. So before a module caches much, keep the two apart:
 
 - **Give that module a server of its own**, with `<MODULE>_CACHE_URL`. Its cache starts empty there, and nothing else moves.
 - **Or give the identity module one**, with `IDENTITY_CACHE_URL`, by the steps of "Moving the list" in [run the image](run-the-image.md#3-run-it-in-kubernetes): every instance stops for them.
