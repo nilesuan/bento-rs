@@ -213,6 +213,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo xtask architecture` | Check the dependency rule, the migration layout, the AGENTS.md files, and that each job's and step's `uses:` names its action, reusable workflow or `docker://` image by commit or digest, or a path in the repository. The images that `container:`, `services:` or a script start, and what a step's local action runs, are left to review ([ADR 0075](docs/adr/0075-check-that-workflows-pin-what-they-run.md), [ADR 0081](docs/adr/0081-pass-a-local-step-action-until-the-repository-has-one.md)). Also that each step that runs ClusterFuzzLite's images ends its listing of the repository's artifacts at the last page ([ADR 0095](docs/adr/0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md)) |
 | `cargo xtask prove` | Prove, with Verus, the contracts that some functions state, such as the matcher of policies' wildcards ([guide](docs/guides/prove-a-function.md)) |
 | `cargo xtask migrations` | Check that your new migrations keep the running release working, and that merged ones are unchanged |
+| `cargo xtask new-migration <module> <description>` | Start a new migration of a module, named by the current time in UTC, for you to fill in ([guide](docs/guides/change-the-database-schema.md)) |
 | `cargo xtask rename <name>` | Turn the template into your project |
 | `docker build -t bento .` | Build the production image |
 

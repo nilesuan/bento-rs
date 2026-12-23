@@ -609,7 +609,7 @@ fn first_string(arguments: syn::buffer::Cursor<'_>) -> Option<String> {
     }
 }
 
-fn is_migration_file_name(name: &str) -> bool {
+pub(crate) fn is_migration_file_name(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".sql") else {
         return false;
     };
@@ -622,8 +622,13 @@ fn is_migration_file_name(name: &str) -> bool {
     };
     version.len() == 14
         && version.bytes().all(|byte| byte.is_ascii_digit())
-        && !description.is_empty()
-        && description
+        && is_migration_description(description)
+}
+
+/// Whether `text` may be what the name of a migration says after its version.
+pub(crate) fn is_migration_description(text: &str) -> bool {
+    !text.is_empty()
+        && text
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
