@@ -96,11 +96,15 @@ fn main() -> ExitCode {
                 for file in &renamed.files {
                     println!("  {}", file.display());
                 }
+                for (from, to) in &renamed.moved {
+                    println!("  {} -> {}", from.display(), to.display());
+                }
                 println!(
-                    "\nrenamed {} -> {name} in {} files. Next: review `git diff`, rewrite \
-                     README.md for your project, then commit.",
+                    "\nrenamed {} -> {name} in {} files, and moved {}. Next: review `git status` \
+                     and `git diff`, rewrite README.md for your project, then commit.",
                     renamed.from,
-                    renamed.files.len()
+                    renamed.files.len(),
+                    renamed.moved.len()
                 );
                 ExitCode::SUCCESS
             }
