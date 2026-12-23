@@ -311,10 +311,12 @@ fn unknown(err: sqlx::Error) -> AppError {
     }
 }
 
-/// What saving a role, a policy or a group did. A name is unique: when
-/// another id holds it, the upsert updates nothing, as for a request that
-/// lost a race to create it. Nor does it overwrite a role or policy that a
-/// later revision of the built-ins wrote.
+/// What saving, installing or syncing a role, a policy or a group did. A
+/// name is unique: when another id holds it, the upsert updates nothing, as
+/// for a request that lost a race to create it. Nor does it overwrite a role
+/// or policy that a later revision of the built-ins wrote. An install inserts
+/// nothing when the name or the id is taken, and a sync updates nothing once
+/// the built-in that was read is gone, ordinary or a later revision's.
 fn saved(rows: u64) -> Result<(), AppError> {
     if rows == 0 {
         Err(AccessError::ChangedConcurrently.into())
@@ -354,9 +356,9 @@ impl PolicyRepository for PgAccessStore {
     }
 
     async fn save(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
-        // A later revision of the built-ins wrote what an earlier one may
-        // not overwrite: one that reads it first leaves it, and this keeps
-        // a build that started at the same moment from doing so.
+        // For what admins write: a start uses `install` and `sync`. Even so,
+        // an earlier revision of the built-ins never overwrites what a later
+        // one wrote.
         let mut tx = self.begin().await?;
         let saved_rows = sqlx::query(
             "INSERT INTO access.policies \
@@ -395,12 +397,17 @@ impl PolicyRepository for PgAccessStore {
         roles: &[RoleName],
         change: &Change,
     ) -> Result<(), AppError> {
+        // No index is named, so that a conflict on any of them counts, once
+        // the transaction that holds the row has ended: another server that
+        // creates the same built-in takes its id as well as its name, and
+        // Postgres may meet either first.
         let mut tx = self.begin().await?;
-        sqlx::query(
+        let installed_rows = sqlx::query(
             "INSERT INTO access.policies \
                  (id, name, description, document, built_in, built_in_revision, created_at, \
                   updated_at) \
-             VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8)",
+             VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8) \
+             ON CONFLICT DO NOTHING",
         )
         .bind(policy.id().as_uuid())
         .bind(policy.name().as_str())
@@ -412,7 +419,9 @@ impl PolicyRepository for PgAccessStore {
         .bind(PgTimestamp::from(policy.updated_at()))
         .execute(&mut *tx)
         .await
-        .map_err(AppError::internal)?;
+        .map_err(AppError::internal)?
+        .rows_affected();
+        saved(installed_rows)?;
         for role in roles {
             sqlx::query(concat!(
                 "INSERT INTO access.role_policies (role_id, policy_id, attached_at) VALUES (",
@@ -426,6 +435,33 @@ impl PolicyRepository for PgAccessStore {
             .await
             .map_err(unknown)?;
         }
+        commit(tx, change, true).await.map(drop)
+    }
+
+    async fn sync(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
+        // An update, not an upsert: another server may have retired the
+        // policy since it was read, and an insert would bring it back
+        // without its attachments.
+        let mut tx = self.begin().await?;
+        let synced_rows = sqlx::query(
+            "UPDATE access.policies \
+             SET description = $3, document = $4::json, built_in = $5, built_in_revision = $6, \
+                 updated_at = $7 \
+             WHERE name = $1 AND id = $2 AND built_in \
+                 AND COALESCE(built_in_revision, -1) <= COALESCE($6, -1)",
+        )
+        .bind(policy.name().as_str())
+        .bind(policy.id().as_uuid())
+        .bind(policy.description())
+        .bind(policy.document().to_value().to_string())
+        .bind(policy.is_built_in())
+        .bind(revision_column(policy.built_in_revision())?)
+        .bind(PgTimestamp::from(policy.updated_at()))
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?
+        .rows_affected();
+        saved(synced_rows)?;
         commit(tx, change, true).await.map(drop)
     }
 
@@ -449,34 +485,42 @@ impl PolicyRepository for PgAccessStore {
         commit(tx, change, deleted.rows_affected() > 0).await
     }
 
-    async fn retire(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError> {
+    async fn retire(
+        &self,
+        name: &PolicyName,
+        revision: u32,
+        change: &Change,
+    ) -> Result<bool, AppError> {
+        // The policy is locked before its attachments go: one that is being
+        // made is waited for, and goes too, and a later one waits, and then
+        // finds no policy. Were the policy found last, an attachment made
+        // since would stop its deletion.
         let mut tx = self.begin().await?;
-        let mut retired = false;
-        for statement in [
-            concat!(
-                "DELETE FROM access.role_policies WHERE policy_id = ",
-                policy_id!(1)
-            ),
-            concat!(
-                "DELETE FROM access.group_policies WHERE policy_id = ",
-                policy_id!(1)
-            ),
-            concat!(
-                "DELETE FROM access.principal_policies WHERE policy_id = ",
-                policy_id!(1)
-            ),
-            "DELETE FROM access.policies WHERE name = $1",
-        ] {
-            // The last statement's count says whether the policy was there.
-            retired = sqlx::query(statement)
-                .bind(name.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(AppError::internal)?
-                .rows_affected()
-                > 0;
+        let id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM access.policies \
+             WHERE name = $1 AND built_in AND COALESCE(built_in_revision, -1) <= $2 \
+             FOR UPDATE",
+        )
+        .bind(name.as_str())
+        .bind(revision_column(Some(revision))?)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        if let Some(id) = id {
+            for statement in [
+                "DELETE FROM access.role_policies WHERE policy_id = $1",
+                "DELETE FROM access.group_policies WHERE policy_id = $1",
+                "DELETE FROM access.principal_policies WHERE policy_id = $1",
+                "DELETE FROM access.policies WHERE id = $1",
+            ] {
+                sqlx::query(statement)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(AppError::internal)?;
+            }
         }
-        commit(tx, change, retired).await
+        commit(tx, change, id.is_some()).await
     }
 
     async fn policies_of(&self, principal_id: Uuid) -> Result<Vec<Policy>, AppError> {
@@ -600,16 +644,12 @@ impl RoleRepository for PgAccessStore {
         policies: &[PolicyName],
         change: &Change,
     ) -> Result<(), AppError> {
+        // As for a policy: whichever index a conflict is on, it counts.
         let mut tx = self.begin().await?;
-        let saved_rows = sqlx::query(
+        let installed_rows = sqlx::query(
             "INSERT INTO access.roles (id, name, description, built_in, built_in_revision) \
              VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (name) DO UPDATE SET \
-                 description = EXCLUDED.description, built_in = EXCLUDED.built_in, \
-                 built_in_revision = EXCLUDED.built_in_revision \
-             WHERE access.roles.id = EXCLUDED.id \
-                 AND COALESCE(access.roles.built_in_revision, -1) \
-                     <= COALESCE(EXCLUDED.built_in_revision, -1)",
+             ON CONFLICT DO NOTHING",
         )
         .bind(role.id().as_uuid())
         .bind(role.name().as_str())
@@ -620,7 +660,7 @@ impl RoleRepository for PgAccessStore {
         .await
         .map_err(AppError::internal)?
         .rows_affected();
-        saved(saved_rows)?;
+        saved(installed_rows)?;
         for policy in policies {
             sqlx::query(concat!(
                 "INSERT INTO access.role_policies (role_id, policy_id, attached_at) VALUES ($1, ",
@@ -634,6 +674,29 @@ impl RoleRepository for PgAccessStore {
             .await
             .map_err(unknown)?;
         }
+        commit(tx, change, true).await.map(drop)
+    }
+
+    async fn sync(&self, role: &Role, change: &Change) -> Result<(), AppError> {
+        // As for a policy: an update, which brings nothing back. An admin may
+        // have deleted a role once another server had retired it.
+        let mut tx = self.begin().await?;
+        let synced_rows = sqlx::query(
+            "UPDATE access.roles \
+             SET description = $3, built_in = $4, built_in_revision = $5 \
+             WHERE name = $1 AND id = $2 AND built_in \
+                 AND COALESCE(built_in_revision, -1) <= COALESCE($5, -1)",
+        )
+        .bind(role.name().as_str())
+        .bind(role.id().as_uuid())
+        .bind(role.description())
+        .bind(role.is_built_in())
+        .bind(revision_column(role.built_in_revision())?)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?
+        .rows_affected();
+        saved(synced_rows)?;
         commit(tx, change, true).await.map(drop)
     }
 

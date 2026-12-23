@@ -77,6 +77,17 @@ fn same_id<Id: PartialEq>(stored: Option<Id>, saved: Id) -> Result<(), AppError>
     }
 }
 
+/// A role or a policy is installed only while its name and its id are both
+/// free, as in Postgres: another server that creates the same built-in takes
+/// both.
+fn free(taken: bool) -> Result<(), AppError> {
+    if taken {
+        Err(AccessError::ChangedConcurrently.into())
+    } else {
+        Ok(())
+    }
+}
+
 /// What a later revision of the built-ins wrote, an earlier one may not
 /// overwrite, as in Postgres. None counts as earlier than any.
 fn not_older(stored: Option<Option<u32>>, saved: Option<u32>) -> Result<(), AppError> {
@@ -84,6 +95,21 @@ fn not_older(stored: Option<Option<u32>>, saved: Option<u32>) -> Result<(), AppE
         Some(stored) if stored > saved => Err(AccessError::ChangedConcurrently.into()),
         _ => Ok(()),
     }
+}
+
+/// `policy` as an update stores it over `stored`: it keeps the time of its
+/// creation, as in Postgres.
+fn updated(stored: &Policy, policy: &Policy) -> Policy {
+    Policy::restore(
+        policy.id(),
+        policy.name().clone(),
+        policy.description().to_owned(),
+        policy.document().clone(),
+        policy.is_built_in(),
+        policy.built_in_revision(),
+        stored.created_at(),
+        policy.updated_at(),
+    )
 }
 
 impl InMemoryAccessStore {
@@ -188,20 +214,7 @@ impl PolicyRepository for InMemoryAccessStore {
             stored.map(Policy::built_in_revision),
             policy.built_in_revision(),
         )?;
-        let policy = match stored {
-            // An upsert keeps the first creation time, as in Postgres.
-            Some(stored) => Policy::restore(
-                policy.id(),
-                policy.name().clone(),
-                policy.description().to_owned(),
-                policy.document().clone(),
-                policy.is_built_in(),
-                policy.built_in_revision(),
-                stored.created_at(),
-                policy.updated_at(),
-            ),
-            None => policy.clone(),
-        };
+        let policy = stored.map_or_else(|| policy.clone(), |stored| updated(stored, policy));
         state.record(change, true)?;
         state.policies.insert(policy.name().clone(), policy);
         Ok(())
@@ -214,9 +227,12 @@ impl PolicyRepository for InMemoryAccessStore {
         change: &Change,
     ) -> Result<(), AppError> {
         let mut state = self.write();
-        if state.policies.contains_key(policy.name()) {
-            return Err(AppError::internal("policy already exists"));
-        }
+        free(
+            state
+                .policies
+                .values()
+                .any(|stored| stored.name() == policy.name() || stored.id() == policy.id()),
+        )?;
         if roles.iter().any(|role| !state.roles.contains_key(role)) {
             return Err(AccessError::UnknownRole.into());
         }
@@ -227,6 +243,20 @@ impl PolicyRepository for InMemoryAccessStore {
                 .iter()
                 .map(|role| (role.clone(), policy.name().clone())),
         );
+        Ok(())
+    }
+
+    async fn sync(&self, policy: &Policy, change: &Change) -> Result<(), AppError> {
+        let mut state = self.write();
+        let stored = state
+            .policies
+            .get(policy.name())
+            .filter(|stored| stored.is_built_in() && stored.id() == policy.id())
+            .ok_or(AccessError::ChangedConcurrently)?;
+        not_older(Some(stored.built_in_revision()), policy.built_in_revision())?;
+        let policy = updated(stored, policy);
+        state.record(change, true)?;
+        state.policies.insert(policy.name().clone(), policy);
         Ok(())
     }
 
@@ -250,17 +280,26 @@ impl PolicyRepository for InMemoryAccessStore {
         Ok(exists)
     }
 
-    async fn retire(&self, name: &PolicyName, change: &Change) -> Result<bool, AppError> {
+    async fn retire(
+        &self,
+        name: &PolicyName,
+        revision: u32,
+        change: &Change,
+    ) -> Result<bool, AppError> {
         let mut state = self.write();
-        let exists = state.policies.contains_key(name);
-        state.record(change, exists)?;
-        state.attachments.retain(|(_, policy)| policy != name);
-        state.group_policies.retain(|(_, policy)| policy != name);
-        state
-            .principal_policies
-            .retain(|(_, policy)| policy != name);
-        state.policies.remove(name);
-        Ok(exists)
+        let retired = state.policies.get(name).is_some_and(|stored| {
+            stored.is_built_in() && stored.built_in_revision() <= Some(revision)
+        });
+        state.record(change, retired)?;
+        if retired {
+            state.attachments.retain(|(_, policy)| policy != name);
+            state.group_policies.retain(|(_, policy)| policy != name);
+            state
+                .principal_policies
+                .retain(|(_, policy)| policy != name);
+            state.policies.remove(name);
+        }
+        Ok(retired)
     }
 
     async fn policies_of(&self, principal_id: Uuid) -> Result<Vec<Policy>, AppError> {
@@ -342,11 +381,11 @@ impl RoleRepository for InMemoryAccessStore {
         change: &Change,
     ) -> Result<(), AppError> {
         let mut state = self.write();
-        let stored = state.roles.get(role.name());
-        same_id(stored.map(|stored| stored.id), role.id())?;
-        not_older(
-            stored.map(|stored| stored.built_in_revision),
-            role.built_in_revision(),
+        free(
+            state
+                .roles
+                .iter()
+                .any(|(name, stored)| name == role.name() || stored.id == role.id()),
         )?;
         if policies
             .iter()
@@ -363,6 +402,21 @@ impl RoleRepository for InMemoryAccessStore {
                 .iter()
                 .map(|policy| (role.name().clone(), policy.clone())),
         );
+        Ok(())
+    }
+
+    async fn sync(&self, role: &Role, change: &Change) -> Result<(), AppError> {
+        let mut state = self.write();
+        let stored = state
+            .roles
+            .get(role.name())
+            .filter(|stored| stored.built_in && stored.id == role.id())
+            .ok_or(AccessError::ChangedConcurrently)?;
+        not_older(Some(stored.built_in_revision), role.built_in_revision())?;
+        state.record(change, true)?;
+        state
+            .roles
+            .insert(role.name().clone(), StoredRole::of(role));
         Ok(())
     }
 
