@@ -79,11 +79,26 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// this call did.
     async fn mark_used(&self, hash: &TokenHash, at: Timestamp) -> Result<bool, AppError>;
 
-    /// Consumes a valid link, sets the verified credential, invalidates reset links and revokes sessions atomically.
-    async fn reset_password(
+    /// Spends a usable reset link (unused, unexpired, purpose
+    /// `ResetPassword`) by its hash, atomically, and returns its user.
+    /// `None` when there is no such link.
+    ///
+    /// The link is spent even when the caller never goes on to set a
+    /// password: a request that stops after this leaves the link used, so
+    /// one link starts at most one password hash, across every instance. A
+    /// reset that fails after this needs a fresh link.
+    async fn claim_for_reset(
+        &self,
+        hash: &TokenHash,
+        at: Timestamp,
+    ) -> Result<Option<Uuid>, AppError>;
+
+    /// Sets the verified credential, invalidates the user's reset links and
+    /// revokes their sessions atomically, for a link already spent with
+    /// [`OneTimeTokenRepository::claim_for_reset`].
+    async fn complete_reset(
         &self,
         user_id: Uuid,
-        hash: &TokenHash,
         password: PasswordHash,
         at: Timestamp,
     ) -> Result<(), AppError>;
@@ -166,8 +181,12 @@ pub trait AccessTokens: Send + Sync {
 
 /// The access tokens refused before they expire: those of a session that
 /// ended, of a client secret that was revoked, and of a service account
-/// that was deleted (ADR 0026). Each entry is kept for the time to live it
-/// is given: until every token it stops has expired.
+/// that was deleted (ADR 0026), and of a user who was deleted (ADR 0074).
+/// Each entry is kept for the time to live it is given: until every token
+/// it stops has expired. An entry listed again keeps the later of its two
+/// ends, never the earlier: instances whose `APP_REQUEST_TIMEOUT_SECS`
+/// differ list a deleted user for different times, and the last to write
+/// must not cut short what another needed (ADR 0074).
 ///
 /// Unlike a cache, it must never forget an entry early, and must fail
 /// rather than answer when it cannot tell: a forgotten entry lets a
@@ -176,22 +195,38 @@ pub trait AccessTokens: Send + Sync {
 ///
 /// A list knows when it began, and refuses every token issued before then,
 /// since it cannot tell which of them were revoked: a list in memory begins
-/// when its process starts, and a list in Redis when it finds that the
-/// server lost its data. The client gets a 401, and refreshes.
+/// when its process starts, and a list in Redis when it finds that its
+/// server is new, restarted, was replaced or lost its data, any of which may
+/// have lost entries (ADR 0099). The client gets a 401, and refreshes: once,
+/// since no token is issued before the list has begun
+/// ([`begin`](Self::begin)).
 #[async_trait]
 pub trait RevokedTokens: Send + Sync {
-    /// Refuses the access tokens of each of `sessions` for `ttl`.
+    /// Has the list begin, where it has not, and waits for the second it
+    /// began in to end: a token issued from then on is not refused for its
+    /// age. Every flow that issues an access token calls it before it reads
+    /// the time to issue it at. A list whose server has just restarted would
+    /// otherwise begin at the first check of a token, and refuse the one
+    /// that a client has just signed in or refreshed to get. Fails when the
+    /// list cannot say that it has begun, or began too far ahead of this
+    /// instance's clock to wait for: tokens issued meanwhile are refused.
+    async fn begin(&self) -> Result<(), AppError>;
+
+    /// Refuses the access tokens of each of `sessions` for `ttl`, or for
+    /// longer where a session is listed already until later.
     async fn revoke_sessions(&self, sessions: &[SessionId], ttl: TimeDelta)
     -> Result<(), AppError>;
 
-    /// Refuses every access token that names `principal` for `ttl`.
+    /// Refuses every access token that names `principal` for `ttl`, or for
+    /// longer when `principal` is listed already until later.
     async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError>;
 
     /// Whether a token that names `principal`, of `session`, issued at
     /// `issued_at`, is refused: it is listed, or it was issued before the
     /// list began. `issued_at` has whole seconds, as `iat` does, so a token
-    /// of the second the list began is refused too. Fails when the answer
-    /// cannot be had, and the token must then be refused too.
+    /// of the second the list began is refused too, and the answer waits
+    /// for that second to end. Fails when the answer cannot be had, and the
+    /// token must then be refused too.
     async fn is_revoked(
         &self,
         principal: Uuid,

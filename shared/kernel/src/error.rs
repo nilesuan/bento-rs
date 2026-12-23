@@ -32,7 +32,11 @@ pub enum ErrorKind {
 /// branch on it, so never change one that has shipped. `message` is for
 /// humans and may change. Each module's domain error enum converts into
 /// `AppError` and is where its codes are defined.
-#[derive(Debug)]
+///
+/// Its `Debug`, which the logs print, is written by hand: it shows the
+/// kind, the code, the message, `retry_after`, and each cause's message,
+/// never a cause's own `Debug`, which may hold what no log may: a database
+/// error's quotes the values of the row that broke a constraint.
 pub struct AppError {
     kind: ErrorKind,
     code: &'static str,
@@ -79,7 +83,8 @@ impl AppError {
     }
 
     /// The caller has tried too often, and may try again `retry_after`
-    /// from now.
+    /// from now. A job whose handler returns this is put off until then
+    /// ([`JobHandler::handle`](crate::JobHandler::handle)).
     pub fn too_many_requests(
         code: &'static str,
         message: impl Into<String>,
@@ -92,7 +97,8 @@ impl AppError {
     }
 
     /// An unexpected failure (database down, corrupt row, bug). The source is
-    /// kept for the logs; the caller only ever sees "internal error".
+    /// kept for the logs, which print its message, and those of its own
+    /// causes, never its `Debug`; the caller only ever sees "internal error".
     pub fn internal(source: impl Into<Box<dyn StdError + Send + Sync>>) -> Self {
         Self {
             kind: ErrorKind::Internal,
@@ -123,10 +129,41 @@ impl AppError {
 }
 
 /// Only the message: `Display` output may reach clients, the source must not.
-/// Log with `{:?}` to see the source.
+/// Log with `{:?}` to see the code, and each cause's message.
 impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
+    }
+}
+
+/// What the logs print: the kind, the code, the message, `retry_after`, and
+/// `causes`, the message of each error that caused this one, the source's
+/// first. A cause's message is its `Display`, never its `Debug`: sqlx's
+/// `Debug` prints Postgres's detail, which quotes the row in a unique, check
+/// or not-null violation (`Key (email)=(ada@example.com) already exists.`),
+/// where its message names the constraint, or the column, and no value.
+impl fmt::Debug for AppError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppError")
+            .field("kind", &self.kind)
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .field("retry_after", &self.retry_after)
+            .field("causes", &Causes(self))
+            .finish()
+    }
+}
+
+/// The message of each error that caused an [`AppError`], in turn: its
+/// source's, then that of the source's own source, and so on.
+struct Causes<'a>(&'a AppError);
+
+impl fmt::Debug for Causes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let causes = std::iter::successors(self.0.source(), |&cause| cause.source());
+        f.debug_list()
+            .entries(causes.map(ToString::to_string))
+            .finish()
     }
 }
 
@@ -141,6 +178,85 @@ impl StdError for AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const VIOLATION: &str = r#"duplicate key value violates unique constraint "users_email_key""#;
+
+    /// What Postgres answers a second sign-up with the same address, as
+    /// sqlx holds it: its message names the constraint that the row broke,
+    /// and only its `Debug` quotes the row's values, in Postgres's detail.
+    struct UniqueViolation;
+
+    impl fmt::Display for UniqueViolation {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(VIOLATION)
+        }
+    }
+
+    impl fmt::Debug for UniqueViolation {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("PgDatabaseError")
+                .field("message", &VIOLATION)
+                .field("detail", &"Key (email)=(ada@example.com) already exists.")
+                .field("constraint", &"users_email_key")
+                .finish()
+        }
+    }
+
+    impl StdError for UniqueViolation {}
+
+    /// The error that a driver wraps it in, as `sqlx::Error::Database`
+    /// does: a message of its own, and the database's error as its source.
+    #[derive(Debug)]
+    struct Returned(UniqueViolation);
+
+    impl fmt::Display for Returned {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "error returned from database: {}", self.0)
+        }
+    }
+
+    impl StdError for Returned {
+        fn source(&self) -> Option<&(dyn StdError + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    fn email_taken() -> Returned {
+        Returned(UniqueViolation)
+    }
+
+    #[test]
+    fn an_internal_errors_debug_holds_its_causes_messages_and_never_their_debug() {
+        let err = AppError::internal(email_taken());
+
+        for debug in [format!("{err:?}"), format!("{err:#?}")] {
+            assert!(!debug.contains("ada@example.com"), "{debug}");
+            assert!(
+                debug.contains("Internal") && debug.contains(r#"code: "internal""#),
+                "{debug}"
+            );
+            assert!(
+                debug.contains("error returned from database: duplicate key value")
+                    && debug.contains("users_email_key"),
+                "{debug}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_shows_the_kind_code_message_wait_and_each_cause_in_turn() {
+        let refused = AppError::too_many_requests("x.too_many", "wait", Duration::from_secs(90));
+        let internal = AppError::internal(email_taken());
+
+        assert_eq!(
+            format!("{refused:?}"),
+            r#"AppError { kind: TooManyRequests, code: "x.too_many", message: "wait", retry_after: Some(90s), causes: [] }"#
+        );
+        assert_eq!(
+            format!("{internal:?}"),
+            r#"AppError { kind: Internal, code: "internal", message: "internal error", retry_after: None, causes: ["error returned from database: duplicate key value violates unique constraint \"users_email_key\"", "duplicate key value violates unique constraint \"users_email_key\""] }"#
+        );
+    }
 
     #[test]
     fn internal_errors_keep_their_source_out_of_the_message() {

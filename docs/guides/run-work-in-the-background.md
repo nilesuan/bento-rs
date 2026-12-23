@@ -54,10 +54,26 @@ impl JobHandler for DeleteContent {
 Three rules:
 
 - **Be idempotent.** A job runs at least once, and sometimes twice: a worker can stop after the work and before it records that the work was done. Running a job twice must leave things as running it once would. Deleting content that is gone already succeeds, so this handler is. When a job calls a service that takes an idempotency key, pass `job.id()`: it is the same on every try.
-- **Let the error say whether to try again.** An `Internal` error, such as a store that does not answer, is tried again later. Any other kind, such as `NotFound` or `Validation`, means the job can never succeed: it dies at once, and an admin sees why. `job.payload()` fails with `job.invalid_payload`, a validation error.
+- **Let the error say whether to try again.** An `Internal` error, such as a store that does not answer, is tried again later. Any other kind, such as `NotFound` or `Validation`, means the job can never succeed: it dies at once, and an admin sees why. `job.payload()` fails with `job.invalid_payload`, a validation error. One kind of error does neither: it [puts the job off](#put-a-job-off).
 - **Act as the system.** A handler that calls a use case passes `Actor::system()`, which every policy allows. The use case that queued the job asked whether its caller may do it, so the handler does that, and no more.
 
-List the handler in the module's bundle, `FilesUseCases::job_handlers()`:
+### Put a job off
+
+A handler that cannot do its work yet, though nothing failed, says when to come back: the service it calls asks its callers to wait, or another worker holds what the job needs.
+
+```rust
+return Err(AppError::too_many_requests(
+    "billing.provider_busy",
+    "the payment provider asks to wait",
+    Duration::from_secs(60),
+));
+```
+
+The job is due again then, a second to a day later, and this one did not count as a try: `job.attempt()` is the same the next time. Nothing else bounds how often a job is put off, so decide in the handler when to give up, such as by the age of what it works on, and return another error then. `SendEmail`, in the notifications module, puts its job off until its email is due, when another job is sending it or has just tried it, and when the outbox fails before the send, for as long as the job has waited since it was queued, from 15 seconds to 5 minutes ([ADR 0103](../adr/0103-send-email-through-jobs.md)). It does so too while the email's provider refuses the sender, and gives up if the provider still does once the email is a day old ([ADR 0102](../adr/0102-keep-emails-while-the-provider-refuses-the-sender.md)).
+
+### List the handler
+
+List it in the module's bundle, `FilesUseCases::job_handlers()`:
 
 ```rust
 pub fn job_handlers(&self) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
@@ -65,7 +81,7 @@ pub fn job_handlers(&self) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
 }
 ```
 
-`Modules::wire` adds each module's `job_handlers()`. The server does not start unless every kind in the catalog has one handler, and every handler a kind.
+`Modules::wire` adds each module's `job_handlers()`. The server does not start unless every kind in the catalog has one handler, and every handler a kind. For handlers that hold something scarce while they run, such as a database connection, it adds them with `job_handlers.add_at_most(at_once, …)` instead of `add`, as it does the one that sends emails. At most `at_once` of their jobs then run at a time in each process, and hold as many of the worker's slots. Any other is [put off](#put-a-job-off) at once, and those come back one after another, 50 a second for each that may run at once. So the other slots run other jobs, however many of these wait.
 
 ## 3. Queue jobs from a use case
 
@@ -90,20 +106,46 @@ async fn remove_content(&self, file: &File) -> Result<(), AppError> {
 }
 ```
 
-- **Queue after the change is saved.** The queue is in another module, with no transaction in common, so queue once the change has happened. If queuing fails, the change stands: return the error, or log it when the job is only a clean-up, as `DeleteFile` does.
+- **Queue after the change is saved.** The queue is in another module, with no transaction in common, so queue once the change has happened. If queuing fails, the change stands: return the error, or log it when the job is only a clean-up, as `DeleteFile` does. Queuing fails once the queue has not answered for 6 seconds, or for half of `APP_REQUEST_TIMEOUT_SECS` if that is less, so a broker that holds whoever publishes does not hold the request. An error does not prove that the job will not run: it may still get into the queue in the minute after that, and then runs. So do not tell the caller that nothing will happen.
+- **Do not wait for the queue where the wait would tell something.** A password reset queues an email only for an address that has an account, so waiting would tell which addresses do. `self.jobs.enqueue_without_waiting(job, Box::new(|err| …))` returns at once, and gives the error to the closure, to log, if queuing fails. The job is lost if the process is killed first, so something must find the work that has none, as the sweeper finds each email whose job is missing.
 - **Put ids in the payload, not records.** The job then reads what is current when it runs. A payload may be 64 KiB at most, whatever the queue: queuing a larger one fails.
 - **Never put a secret in a payload.** Payloads wait in the queue, and admins read those of the jobs that die.
 - **For later**, queue `NewJob::new(KIND, &payload)?.at(when)`. A job never runs before its time, and runs as soon after it as a worker is free.
+- **Once at a time**, queue `NewJob::new(KIND, &payload)?.unique_by(key)`: see below.
+
+### A job unique by a key
+
+A sweep, a resync or a report rebuild should not pile up when a button is pressed twice, or when a schedule fires while the last run still goes. Give such a job a key:
+
+```rust
+let job = NewJob::new(REBUILD_REPORT, &report)?.unique_by(report.id.to_string());
+let id = self.jobs.enqueue(job).await?;
+```
+
+While a job of the same kind with the same key waits, runs, or waits to be tried again, `enqueue` queues nothing and returns that job's id: the caller cannot tell the two apart, and needs not. The key is free again once the job succeeds, fails for good or dies, so the next dispatch queues a new job ([ADR 0086](../adr/0086-let-a-job-be-unique-by-a-key.md)).
+
+- **Build the key from what makes two jobs the same work**, such as the id of the report it rebuilds, and from ids rather than emails: the jobs module keeps only a hash of the key, never the key, and never logs it, but a hash of a guessable value can be matched. For one job of a kind at a time, give every job the same key.
+- **Keys are per kind**: two kinds may use the same key.
+- **A dispatch while the job runs is dropped.** If the job must see a change made while it runs, do not make it unique, or have it check again before it ends.
+- **A job queued for later, with `.at(when)`, holds its key while it waits for its time**: until it has run, a dispatch with that key queues nothing, even one for now.
+- **Every queue keeps it the same way.** Keys live in the jobs module's database whatever `JOBS_QUEUE` is, and the job carries its key's hash with it. On SQS alone, a worker whose lease ran out, or the first of two that SQS handed the job to at once, releases the key when its try ends the job, while the other may still run it.
+- **A key expires an hour after its job is next due**: its time, the end of a worker's lease on it, or the time a failed try gives it back for. A key that nothing releases, as when a broker loses the job's message or an instance stops before it releases the key, holds back its dispatches until then. A job that waits more than an hour past its time for a worker loses its key, and a dispatch can then queue a second one.
+- **The id that `enqueue` returns is always that of a job that was queued.** While another dispatch is still queuing the job that holds the key, `enqueue` waits for that. If queuing it fails, `enqueue` queues its own job. If it takes more than 5 seconds, `enqueue` fails, and can be called again.
+- **Queuing the job goes on when its request ends**, as when the client goes away or the request runs out of time, and when `enqueue` fails because the queue has not answered in time, for a minute at most, as for any job. Only an instance that stops cuts it short, once it has waited 6 seconds for the jobs it is queuing. If the job was not queued yet, the key holds for a minute, and dispatches with it fail meanwhile. If it just was, the key may expire in a minute while the job waits, and a dispatch can then queue a second one.
+- **An admin's retry of a dead job** runs without its key: a job queued since with that key may run beside it.
+- **Take this release everywhere first.** A worker of a release from before unique keys runs a unique job without releasing its key, which then holds for an hour after the job was due.
+
+Test it with `FakeJobs`: `enqueued()` holds each `NewJob` it kept, and `unique_key()` says what it is unique by. `FakeJobs` runs no job, so a job unique by a key holds it for good there: another of its kind with that key is not kept, and gets the first one's id.
 
 ## 4. Test it
 
-- **The use case** queues the right job: use `kernel::testing::FakeJobs` and check `enqueued()`. `FakeJobs::down()` is a queue that does not answer.
+- **The use case** queues the right job: use `kernel::testing::FakeJobs` and check `enqueued()`, which holds those that nobody waits for too. `FakeJobs::down()` is a queue that does not answer.
 - **The handler**, on its own: build a `kernel::Job` with `Job::new(id, KIND, payload, 1, enqueued_at)` and call `handle`. Test what it does with a payload it cannot read, and that running it twice does no harm.
 - **End to end**, in `server/tests/api/`: `app.run_jobs()` runs every job that is due, as the worker does, and returns how many tries ran. `server/tests/api/jobs.rs` deletes a file, then runs the job that removes its content.
 
 ## Running the workers
 
-`bento serve` runs the worker beside the API, `JOBS_CONCURRENCY` jobs at once (8). To scale the two apart, set `APP_RUN_WORKERS=false` on the API, and run `bento work` (`cargo run -p server -- work`) where the jobs should run. Every instance can run a worker: two never run the same try. On SIGTERM, a worker claims nothing more and lets its tries in hand end. A try that is cut short runs again once its lease runs out. With `APP_HEALTH_PORT`, `bento work` answers `/health/live` and `/health/ready` on that port, and nothing else: liveness fails when the job or the notification worker is stuck or has stopped, readiness when a database does not answer, until the worker's first claim reaches the queue, and whenever its last claim failed ([run the image](run-the-image.md#3-run-it-in-kubernetes)).
+`bento serve` runs the worker beside the API, `JOBS_CONCURRENCY` jobs at once (8). To scale the two apart, set `APP_RUN_WORKERS=false` on the API, and run `bento work` (`cargo run -p server -- work`) where the jobs should run. Every instance can run a worker: two never run the same try. On SIGTERM, a worker claims nothing more, lets its tries in hand end, and waits until the queue has taken back the jobs to try again. A try that is cut short runs again once its lease runs out. With `APP_HEALTH_PORT`, `bento work` answers `/health/live` and `/health/ready` on that port, and nothing else: liveness fails when the job worker, or the search for overdue emails, is stuck or has stopped, readiness when a database does not answer, until the worker's first claim reaches the queue, and whenever its last claim failed ([run the image](run-the-image.md#3-run-it-in-kubernetes)).
 
 | A failed try | Waits | Then |
 | --- | --- | --- |
@@ -112,6 +154,7 @@ async fn remove_content(&self, file: &File) -> Result<(), AppError> {
 | 3rd | 30 to 60 seconds | the 4th |
 | each after | twice as long, up to 30 to 60 minutes | until the kind's last try |
 | the last, or one that can never succeed | | the job dies |
+| none: the handler [puts the job off](#put-a-job-off) | as long as it says, from a second to a day | the same try |
 
 ### Kinds that only some releases know
 
@@ -149,7 +192,7 @@ What every queue promises is less than Postgres keeps, so code must not count on
    ```
    Credentials are read as every AWS SDK reads them: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, or the instance, task or pod role.
 3. **Allow** `sqs:SendMessage`, `sqs:ReceiveMessage` and `sqs:DeleteMessage` on the queue: the API instances send, and the workers do all three. A queue encrypted with a key of your own also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key. Allow nobody else to send: a worker runs whatever job a message holds, so sending to the queue is as powerful as writing to the jobs module's tables.
-4. **A redrive policy is optional.** It moves away messages that hold no job, which a worker logs and leaves alone. Its `maxReceiveCount` must be higher than the most tries of any kind of job: 10 by default, and 20 for `users:EraseUserData`, so above 20 in the template. Otherwise SQS moves a job to its own dead-letter queue before the job has had all its tries, and admins never see it.
+4. **A redrive policy is optional.** It moves away messages that hold no job, which a worker logs and leaves alone. Its `maxReceiveCount` must be higher than the most tries of any kind of job: 10 by default, 12 for `identity:ListRevokedTokens` and 20 for `users:EraseUserData`, so above 20 in the template. Otherwise SQS moves a job to its own dead-letter queue before the job has had all its tries, and admins never see it.
 5. **Keep the retention period** (4 days by default) longer than any backlog you expect. A message that waits longer is lost. Retries and long waits send new messages, so only jobs that no worker reaches are at risk.
 
 Locally, `docker compose up -d` runs ElasticMQ, an SQS API, with a queue:
@@ -177,7 +220,7 @@ What differs from Postgres:
    ```
    The URL's path is the virtual host: leave it out for `/`. To a broker off this machine, a URL with a password must be `amqps://`: lapin, the AMQP client, signs in by sending the password as written, so with `amqp://` no command starts, and the error names `JOBS_RABBITMQ_URL` but not its value. lapin trusts the system's certificate authorities, as the server's HTTPS clients do: for a broker whose certificate a private one signed, on Linux, point `SSL_CERT_FILE` at a PEM file that holds it, the public ones, and any other that the server already needs, such as one that signed the identity provider's certificate; on macOS, which ignores `SSL_CERT_FILE`, add it to the system keychain. Either way, check that a new `bento serve` starts, since it reaches both RabbitMQ and the identity provider as it starts, before it replaces the instances that serve. That file, or the keychain, is then the trust of every HTTPS client of the server too, the one that fetches an identity provider's signing keys included, so a private certificate authority added there for the broker could sign a certificate for that provider as well: add only one that you would trust for every host, or give the broker a certificate that a public one signed. `bento serve` and `bento work` declare the queue as they start, durable and of the quorum type, unless it exists, and do not start while RabbitMQ cannot be reached. `grant-role` and the policy commands queue no job, and start without it. A queue of that name of another type stops `serve` and `work` from starting, and so does one declared with arguments: RabbitMQ refuses to declare a queue again with arguments other than those it has. Give the queue what else it needs with policies.
 3. **Allow** the server's user to configure and read the queue, and to write to the default exchange, which sends to it: `rabbitmqctl set_permissions -p bento bento '^bento-jobs$' '^amq\.default$' '^bento-jobs$'`.
-4. **Keep the delivery limit higher than the most tries** of any kind of job: 10 by default, and 20 for `users:EraseUserData`, so above 20 in the template. A quorum queue drops a message once it has had it back more often than the limit, which is 20 unless a policy sets another: too few for the template. A lease that runs out counts, and so does a worker that stops, and so does a job that died while the dead jobs' database was down: it stays in the queue, and comes back when its lease runs out. A dead-letter exchange, set by a policy, keeps what the queue drops instead, and also the messages that hold no job, which a worker logs and rejects. RabbitMQ dead-letters at most once unless told otherwise: a message is lost if the exchange cannot take it then. Ask for `at-least-once`, which needs `reject-publish` as the queue's overflow.
+4. **Keep the delivery limit higher than the most tries** of any kind of job: 10 by default, 12 for `identity:ListRevokedTokens` and 20 for `users:EraseUserData`, so above 20 in the template. A quorum queue drops a message once it has had it back more often than the limit, which is 20 unless a policy sets another: too few for the template. A lease that runs out counts, and so does a worker that stops, and so does a job that died while the dead jobs' database was down: it stays in the queue, and comes back when its lease runs out. A dead-letter exchange, set by a policy, keeps what the queue drops instead, and also the messages that hold no job, which a worker logs and rejects. RabbitMQ dead-letters at most once unless told otherwise: a message is lost if the exchange cannot take it then. Ask for `at-least-once`, which needs `reject-publish` as the queue's overflow.
 5. **Keep the consumer timeout longer than the longest lease**, which is the longest timeout of any kind of job plus a minute. RabbitMQ's is 30 minutes, unless `consumer_timeout` in `rabbitmq.conf` or a `consumer-timeout` policy sets another. Past it, RabbitMQ closes the worker's channel, and every job the worker holds goes back in the queue and runs again, perhaps while it still runs.
 
 One policy can set both, and send what the queue drops to `bento-jobs-dead`, an exchange that you declare and bind a queue to, at least once:
@@ -225,3 +268,5 @@ It is kept, with its payload, how many times it was tried, and its last error an
 GraphQL has the same as `deadJobs`, `deadJob`, `retryDeadJob` and `deleteDeadJob`. To share them, attach `JobsReadOnlyAccess` or `JobsFullAccess` to a role. To give a team only its module's jobs, write a policy with a condition on `jobs:Kind`, such as `"StringLike": { "jobs:Kind": "files:*" }`. The list shows each job's payload and error, as reading it does, so it needs `jobs:GetDeadJob` as well as `jobs:ListDeadJobs`, under the same condition, for each kind on the page. A page that holds a kind the caller may not read is refused: REST returns HTTP 403, and GraphQL returns HTTP 200 with an error whose `extensions.code` is `FORBIDDEN`. Such a team lists its own kinds one at a time, with `?kind=files:DeleteContent` over REST or by passing `kind: "files:DeleteContent"` to `deadJobs` over GraphQL. This gives the initial authorization check the kind ([ADR 0071](../adr/0071-ask-about-each-item-a-list-returns.md)). A `Deny` of `jobs:ListDeadJobs` alone does not stop `jobs:GetDeadJob`: deny both, or the kind it hides from the list can still be read by id.
 
 A job that dies is logged at `ERROR`, so it reaches Sentry: as `job <kind>` when a try killed it. Each try is a trace of its own, named `job <kind>` and linked to the request that queued the job, and its duration goes into `jobs.try.duration`, by `job.kind` and `outcome`. A rising count of `outcome=dead` is worth an alert ([observability](observability.md)).
+
+Not every dead job is worth a retry. A `notifications:SendEmail` job that died after its email was given up on sends nothing when it is retried, since the email's body is gone: its user asks for another link ([RB-06](../product/runbook.md#rb-06-email-that-is-not-delivered)).

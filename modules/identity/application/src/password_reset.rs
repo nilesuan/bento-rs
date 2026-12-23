@@ -1,12 +1,8 @@
-use std::{
-    collections::HashSet,
-    fmt,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::{fmt, sync::Arc};
 
 use identity_domain::{
     AttemptFlow, IdentityError, IdentityMailer, OneTimeTokenRepository, Password, PasswordHasher,
-    RefreshTokenRepository, RevokedTokens, TokenHash, TokenPurpose, UserAccounts,
+    RefreshTokenRepository, TokenHash, TokenPurpose, UserAccounts, jobs::RevocationFlow,
 };
 use kernel::{Actor, AppError, Clock};
 
@@ -14,6 +10,7 @@ use crate::{
     AttemptLimits, IdentityPorts,
     attempts::{Attempts, Target},
     links::issue_link_token,
+    revocations::SessionRevocations,
     sessions::REVOCATION_TTL,
 };
 
@@ -46,6 +43,9 @@ impl RequestPasswordReset {
 
     /// `actor` is whoever is calling, signed in or not: only its address
     /// counts.
+    // authorization: asking for a password reset, identity's flow that proves
+    // who the caller is by a link to their address, which no policy governs
+    // (ADR 0033).
     pub async fn execute(&self, actor: &Actor, email: &str) -> Result<(), AppError> {
         self.attempts
             .count(AttemptFlow::PasswordReset, actor, Target::Email(email))
@@ -90,20 +90,20 @@ impl fmt::Debug for ResetPasswordInput {
 /// A user who has no password yet, because sign-up failed half way, gets
 /// one: this is how such accounts are repaired.
 ///
-/// A link works for one request at a time. The link is used up only once
-/// the new password is hashed, so requests that brought it at once would
-/// each hash one, at 19 MiB and tens of milliseconds each: the others are
-/// refused as if they came after. Each instance of the server keeps its own
-/// count, so the same link runs at most one hash in each.
+/// A link works once. It is spent in the store before the new password is
+/// hashed, so of the requests that bring one link at once only the first
+/// hashes it, at 19 MiB and tens of milliseconds; the rest are refused.
+/// Because the link is spent before the hash, and in the store that every
+/// instance shares, a request that stops partway cannot free the link for
+/// another: one link starts at most one hash anywhere. A reset that fails
+/// after the link is spent needs a fresh link.
 #[derive(Clone)]
 pub struct ResetPassword {
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
-    revoked: Arc<dyn RevokedTokens>,
+    revocations: SessionRevocations,
     passwords: Arc<dyn PasswordHasher>,
     clock: Arc<dyn Clock>,
-    /// The links that a request is using.
-    in_use: Arc<Mutex<HashSet<TokenHash>>>,
 }
 
 impl ResetPassword {
@@ -111,82 +111,113 @@ impl ResetPassword {
         Self {
             one_time_tokens: ports.one_time_tokens.clone(),
             refresh_tokens: ports.refresh_tokens.clone(),
-            revoked: ports.revoked_tokens.clone(),
+            revocations: SessionRevocations::new(ports),
             passwords: ports.passwords.clone(),
             clock: ports.clock.clone(),
-            in_use: Arc::default(),
         }
     }
 
     pub async fn execute(&self, input: ResetPasswordInput) -> Result<(), AppError> {
         let password = Password::parse(&input.password)?;
         let hash = TokenHash::of(&input.token);
-        let _in_use = InUse::take(&self.in_use, hash).ok_or(IdentityError::InvalidLink)?;
         let now = self.clock.now();
-        let token = self
+        // Spend the link in the store first, before the expensive hash, so
+        // that a client who drops the request once the hash starts cannot
+        // free the link to start another: one link runs at most one hash,
+        // across every instance.
+        let user_id = self
             .one_time_tokens
-            .find(&hash)
+            .claim_for_reset(&hash, now)
             .await?
-            .filter(|token| token.is_usable_for(TokenPurpose::ResetPassword, now))
             .ok_or(IdentityError::InvalidLink)?;
         let password_hash = self.passwords.hash(&password).await?;
         self.one_time_tokens
-            .reset_password(token.user_id(), &hash, password_hash, now)
+            .complete_reset(user_id, password_hash, now)
             .await?;
-        // The password, the link and the refresh tokens changed in one
+        // The password, the links and the refresh tokens changed in one
         // transaction. Then the access tokens of every session that issued
-        // one that may still work, under any setting, revoked before or not,
-        // so that if listing them fails, the next reset lists them again.
+        // one that may still work, under any setting, revoked before or not.
+        // If listing them fails, a job lists them once the list answers
+        // (ADR 0093), and the next reset lists them again.
         let sessions = self
             .refresh_tokens
-            .revoke_all(token.user_id(), now, now - REVOCATION_TTL)
+            .revoke_all(user_id, now, now - REVOCATION_TTL)
             .await?;
-        self.revoked
-            .revoke_sessions(&sessions, REVOCATION_TTL)
+        self.revocations
+            .revoke(RevocationFlow::PasswordReset, user_id, &sessions)
             .await
-    }
-}
-
-/// A link that a request is using, until it is dropped.
-struct InUse {
-    links: Arc<Mutex<HashSet<TokenHash>>>,
-    hash: TokenHash,
-}
-
-impl InUse {
-    /// `None` when another request is using the link.
-    fn take(links: &Arc<Mutex<HashSet<TokenHash>>>, hash: TokenHash) -> Option<Self> {
-        let free = links
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(hash);
-        free.then(|| Self {
-            links: Arc::clone(links),
-            hash,
-        })
-    }
-}
-
-impl Drop for InUse {
-    fn drop(&mut self) {
-        self.links
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.hash);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{LazyLock, Mutex};
+
+    use async_trait::async_trait;
+    use identity_domain::{PasswordHash, jobs::RevocationToList};
     use kernel::{ErrorKind, TimeDelta};
+    use uuid::Uuid;
 
     use super::*;
     use crate::{
-        FlowLimits,
-        testing::{ADDRESS, Harness, PASSWORD, limit},
+        FlowLimits, MAX_ACCESS_TOKEN_TTL, RefreshSession, Session, SessionSettings,
+        testing::{ADDRESS, Harness, MovingClock, PASSWORD, TracedWarnings, UNLISTED, limit},
     };
 
-    const NEW_PASSWORD: &str = "a brand new passphrase";
+    /// The password that the resets set: drawn once, as a test first reads
+    /// it, the same for every test after, and 36 characters long, within
+    /// the 12 to 128 that a password takes.
+    static NEW_PASSWORD: LazyLock<String> = LazyLock::new(|| Uuid::now_v7().to_string());
+
+    /// A hasher whose work always fails, to show what a reset does when the
+    /// password cannot be hashed.
+    struct FailingHasher;
+
+    #[async_trait]
+    impl PasswordHasher for FailingHasher {
+        async fn hash(&self, _: &Password) -> Result<PasswordHash, AppError> {
+            Err(AppError::internal("hashing failed"))
+        }
+
+        async fn verify(&self, _: &str, _: &PasswordHash) -> Result<bool, AppError> {
+            unreachable!("a reset only hashes")
+        }
+
+        async fn verify_decoy(&self, _: &str) -> Result<(), AppError> {
+            unreachable!("a reset only hashes")
+        }
+    }
+
+    /// A hash that takes two minutes on the reset's clock, as a reset may
+    /// on an instance whose requests may run that long. Meanwhile the
+    /// session of `refresh_token` refreshes, on the same clock, as a client
+    /// may while the reset runs. The test reads the times and the job, not
+    /// the hash, so it hashes nothing; a reset only hashes, so it checks no
+    /// password.
+    struct RefreshedWhileHashing {
+        clock: Arc<MovingClock>,
+        refresh: RefreshSession,
+        refresh_token: String,
+        refreshed: Mutex<Option<Session>>,
+    }
+
+    #[async_trait]
+    impl PasswordHasher for RefreshedWhileHashing {
+        async fn hash(&self, _: &Password) -> Result<PasswordHash, AppError> {
+            self.clock.advance(TimeDelta::minutes(2));
+            let refreshed = self.refresh.execute(&self.refresh_token).await?;
+            *self.refreshed.lock().unwrap() = Some(refreshed);
+            Ok(PasswordHash::from_phc("$argon2id$new"))
+        }
+
+        async fn verify(&self, _: &str, _: &PasswordHash) -> Result<bool, AppError> {
+            unreachable!("a reset only hashes")
+        }
+
+        async fn verify_decoy(&self, _: &str) -> Result<(), AppError> {
+            unreachable!("a reset only hashes")
+        }
+    }
 
     fn input(token: &str, password: &str) -> ResetPasswordInput {
         ResetPasswordInput {
@@ -281,7 +312,7 @@ mod tests {
         harness
             .accounts
             .reset_password
-            .execute(input(&token, NEW_PASSWORD))
+            .execute(input(&token, &NEW_PASSWORD))
             .await
             .unwrap();
 
@@ -291,7 +322,7 @@ mod tests {
             "the old session's access tokens stop"
         );
         let signed_in = harness
-            .sign_in("ada@example.com", NEW_PASSWORD)
+            .sign_in("ada@example.com", &NEW_PASSWORD)
             .await
             .unwrap();
         assert!(signed_in.email_verified, "the link proved the address");
@@ -306,10 +337,166 @@ mod tests {
         let reused = harness
             .accounts
             .reset_password
-            .execute(input(&token, NEW_PASSWORD))
+            .execute(input(&token, &NEW_PASSWORD))
             .await
             .unwrap_err();
         assert_eq!(reused.code(), "identity.invalid_link");
+    }
+
+    #[tokio::test]
+    async fn a_reset_while_the_list_refuses_queues_a_job_that_lists_every_session_once_it_answers()
+    {
+        let harness = Harness::new();
+        let first = harness.sign_up("ada@example.com").await;
+        let second = harness.sign_in("ada@example.com", PASSWORD).await.unwrap();
+        harness
+            .accounts
+            .request_password_reset
+            .execute(&Actor::anonymous(), "ada@example.com")
+            .await
+            .unwrap();
+        let token = harness
+            .mailer
+            .last_link("reset-password", "ada@example.com")
+            .unwrap();
+        let refusing = harness.with_revocations_refused();
+        let traced = TracedWarnings::start();
+
+        let refused = refusing
+            .accounts()
+            .unwrap()
+            .reset_password
+            .execute(input(&token, &NEW_PASSWORD))
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::Internal, "a 500, as before");
+        assert!(harness.works(&first.access_token).await, "not listed yet");
+        assert!(harness.works(&second.access_token).await, "not listed yet");
+        let queued = harness.revocations_to_list();
+        let [
+            RevocationToList {
+                flow,
+                principal,
+                sessions,
+                until,
+            },
+        ] = &queued[..]
+        else {
+            panic!("one job: {queued:?}");
+        };
+        assert_eq!(flow, "password_reset");
+        assert_eq!(*principal, first.user_id);
+        let mut sessions = sessions.clone();
+        sessions.sort();
+        let mut ended = vec![
+            harness.session_of(&first.access_token),
+            harness.session_of(&second.access_token),
+        ];
+        ended.sort();
+        assert_eq!(sessions, ended, "every session of hers");
+        assert_eq!(*until, harness.now() + REVOCATION_TTL);
+        let logged = traced.saying(UNLISTED);
+        let [event] = &logged[..] else {
+            panic!("one event: {:?}", traced.events());
+        };
+        assert_eq!(event.fields["flow"], "password_reset");
+        for secret in [
+            token.as_str(),
+            NEW_PASSWORD.as_str(),
+            &first.access_token,
+            "ada@example.com",
+        ] {
+            assert!(!event.text().contains(secret), "{event:?}");
+        }
+
+        harness.run_listing_jobs().await;
+
+        assert!(!harness.works(&first.access_token).await);
+        assert!(!harness.works(&second.access_token).await);
+        assert!(
+            harness
+                .sign_in("ada@example.com", &NEW_PASSWORD)
+                .await
+                .is_ok(),
+            "her new password stands"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reset_that_runs_long_queues_a_job_that_outlives_a_token_refreshed_meanwhile() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        harness
+            .accounts
+            .request_password_reset
+            .execute(&Actor::anonymous(), "ada@example.com")
+            .await
+            .unwrap();
+        let link = harness
+            .mailer
+            .last_link("reset-password", "ada@example.com")
+            .unwrap();
+        // The reset's clock, which its hash moves on, while her session
+        // refreshes, with access tokens that live an hour.
+        let ports = harness.ports();
+        let clock = Arc::new(MovingClock::at(harness.now()));
+        let hashing = Arc::new(RefreshedWhileHashing {
+            clock: clock.clone(),
+            refresh: RefreshSession::new(
+                &IdentityPorts {
+                    clock: clock.clone(),
+                    ..ports.clone()
+                },
+                SessionSettings {
+                    access_token_ttl: MAX_ACCESS_TOKEN_TTL,
+                    ..SessionSettings::default()
+                },
+            ),
+            refresh_token: ada.refresh_token.clone(),
+            refreshed: Mutex::default(),
+        });
+        let reset = ResetPassword::new(&IdentityPorts {
+            passwords: hashing.clone(),
+            revoked_tokens: harness.refusing_writes(),
+            clock: clock.clone(),
+            ..ports.clone()
+        });
+
+        let refused = reset
+            .execute(input(&link, &NEW_PASSWORD))
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::Internal);
+        let refreshed = hashing
+            .refreshed
+            .lock()
+            .unwrap()
+            .take()
+            .expect("refreshed while the reset ran");
+        let queued = harness.revocations_to_list();
+        let [job] = &queued[..] else {
+            panic!("one job: {queued:?}");
+        };
+        assert_eq!(job.sessions, [harness.session_of(&refreshed.access_token)]);
+        let refused_at = harness.now() + TimeDelta::minutes(2);
+        assert_eq!(
+            job.until,
+            refused_at + REVOCATION_TTL,
+            "a revocation's time from when the list refused it, not from when the reset began"
+        );
+        let expires = ports
+            .access_tokens
+            .read(&refreshed.access_token)
+            .expect("a token the server signed")
+            .expires_at;
+        assert!(
+            job.until >= expires + TimeDelta::minutes(1),
+            "the job lists the session until the token refreshed meanwhile has expired, with a \
+             minute for clocks: until {}, the token expires at {expires}",
+            job.until
+        );
     }
 
     #[tokio::test]
@@ -329,10 +516,11 @@ mod tests {
         let reset = &harness.accounts.reset_password;
         let hashed = harness.password_work();
 
-        // The first waits for its hash when the second starts.
+        // Both bring the same link: the first to claim it spends it and
+        // hashes, the other finds it spent and is refused before hashing.
         let (first, second) = tokio::join!(
-            reset.execute(input(&token, NEW_PASSWORD)),
-            reset.execute(input(&token, NEW_PASSWORD)),
+            reset.execute(input(&token, &NEW_PASSWORD)),
+            reset.execute(input(&token, &NEW_PASSWORD)),
         );
 
         first.unwrap();
@@ -340,15 +528,56 @@ mod tests {
         assert_eq!(harness.password_work() - hashed, 1, "one hash, not two");
         assert!(
             harness
-                .sign_in("ada@example.com", NEW_PASSWORD)
+                .sign_in("ada@example.com", &NEW_PASSWORD)
                 .await
                 .is_ok()
         );
         let after = reset
-            .execute(input(&token, NEW_PASSWORD))
+            .execute(input(&token, &NEW_PASSWORD))
             .await
             .unwrap_err();
         assert_eq!(after.code(), "identity.invalid_link", "used up");
+    }
+
+    #[tokio::test]
+    async fn a_reset_whose_hash_fails_still_spends_the_link() {
+        let harness = Harness::new();
+        harness.sign_up("ada@example.com").await;
+        harness
+            .accounts
+            .request_password_reset
+            .execute(&Actor::anonymous(), "ada@example.com")
+            .await
+            .unwrap();
+        let token = harness
+            .mailer
+            .last_link("reset-password", "ada@example.com")
+            .unwrap();
+        // A valid password built from the run's random token, so the test
+        // adds no hard-coded credential.
+        let password = format!("new password for {token}");
+
+        // A reset whose hash fails returns the error, having already spent
+        // the link.
+        let mut ports = harness.ports();
+        ports.passwords = Arc::new(FailingHasher);
+        let err = ResetPassword::new(&ports)
+            .execute(input(&token, &password))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal);
+
+        // The real use case shares the same store, so it cannot reuse the
+        // spent link: a request that stops after the claim cannot free a
+        // link to start a second hash. A reset that failed needs a fresh
+        // link.
+        let after = harness
+            .accounts
+            .reset_password
+            .execute(input(&token, &password))
+            .await
+            .unwrap_err();
+        assert_eq!(after.code(), "identity.invalid_link");
     }
 
     #[tokio::test]
@@ -387,13 +616,13 @@ mod tests {
         let wrong_purpose = harness
             .accounts
             .reset_password
-            .execute(input(&verify, NEW_PASSWORD))
+            .execute(input(&verify, &NEW_PASSWORD))
             .await
             .unwrap_err();
         let expired = harness
             .accounts_at(TimeDelta::hours(1))
             .reset_password
-            .execute(input(&reset, NEW_PASSWORD))
+            .execute(input(&reset, &NEW_PASSWORD))
             .await
             .unwrap_err();
         let weak = harness

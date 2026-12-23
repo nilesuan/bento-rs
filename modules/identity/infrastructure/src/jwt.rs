@@ -4,7 +4,9 @@ use kernel::{AppError, Timestamp};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// An access-token setting that cannot work. Reported at startup.
+/// An access-token setting that cannot work. Reported at startup. A
+/// previous secret is named by where it is in the list, from 1, never by
+/// its value.
 #[derive(Debug, thiserror::Error)]
 pub enum AccessTokenSetupError {
     #[error("the JWT secret must be at least {min} bytes long", min = JwtAccessTokens::MIN_SECRET_BYTES)]
@@ -14,8 +16,56 @@ pub enum AccessTokenSetupError {
          tokens with it; generate one with `openssl rand -base64 48`"
     )]
     PublishedSecret,
+    #[error(
+        "previous JWT secret number {0} must be at least {min} bytes long",
+        min = JwtAccessTokens::MIN_SECRET_BYTES
+    )]
+    PreviousSecretTooShort(usize),
+    #[error(
+        "previous JWT secret number {0} is the current secret: list only the secrets that it \
+         replaced"
+    )]
+    PreviousSecretIsCurrent(usize),
+    #[error(
+        "previous JWT secret number {0} is the example once published in .env.example, so \
+         anyone could sign tokens with it: leave it out"
+    )]
+    PublishedPreviousSecret(usize),
     #[error("invalid JWT key: {0}")]
     Key(#[source] jsonwebtoken::errors::Error),
+}
+
+/// Why a secret may not sign or read tokens.
+enum Unfit {
+    TooShort,
+    Published,
+}
+
+/// What a secret signs to make its `kid`. What a token's signature signs
+/// holds no spaces, so a `kid` is never the signature of a token; nor is it
+/// another value derived from the secret, such as the key of the attempt
+/// limits' counts, which has a label of its own.
+const KEY_ID_LABEL: &[u8] = b"bento identity access token key id";
+
+/// What reads the tokens that a secret signed, and what names the secret in
+/// them.
+#[derive(Clone)]
+struct Key {
+    /// The `kid` of the tokens that the secret signs: its signature of
+    /// [`KEY_ID_LABEL`], HMAC-SHA256 in base64url, which tells nothing of
+    /// the secret that a token's own signature does not.
+    kid: String,
+    decoding: DecodingKey,
+}
+
+impl Key {
+    fn new(secret: &[u8]) -> Result<Self, jsonwebtoken::errors::Error> {
+        let signing = EncodingKey::from_secret(secret)?;
+        Ok(Self {
+            kid: jsonwebtoken::crypto::sign(KEY_ID_LABEL, &signing, Algorithm::HS256)?,
+            decoding: DecodingKey::from_secret(secret)?,
+        })
+    }
 }
 
 /// What the JWT carries: registered claims (RFC 7519), `sid`, and
@@ -47,11 +97,24 @@ struct Claims {
 /// Only this server reads its tokens, so a shared secret is enough. To let
 /// other services check tokens themselves, switch to an asymmetric
 /// algorithm such as EdDSA and publish the public key.
+///
+/// It signs with one secret, the current one, and names it in each token's
+/// `kid`. It reads tokens signed with that secret, and with each of the
+/// secrets it replaced that it was told to accept
+/// ([`accepting`](Self::accepting)), so that a new secret signs nobody out
+/// (ADR 0085). The `kid` picks the secret that checks the signature, and a
+/// token that names no secret it knows is refused. A token without a `kid`,
+/// signed before tokens named their secret, is checked with each of them.
 #[derive(Clone)]
 pub struct JwtAccessTokens {
     issuer: String,
+    /// Signs every token, with the current secret.
     encoding: EncodingKey,
-    decoding: DecodingKey,
+    /// The current secret, which reads what it signed.
+    current: Key,
+    /// The secrets that the current one replaced, and that still read what
+    /// they signed.
+    previous: Vec<Key>,
     validation: Validation,
 }
 
@@ -63,17 +126,13 @@ impl JwtAccessTokens {
     /// has read them could sign a token for any user.
     const PUBLISHED_SECRETS: &[&str] = &["local-development-only-change-me-0123456789"];
 
-    /// `issuer` goes in the `iss` claim, and tokens with another issuer
-    /// are refused.
+    /// Signs and reads with `secret` alone. `issuer` goes in the `iss`
+    /// claim, and tokens with another issuer are refused.
     pub fn new(secret: &[u8], issuer: &str) -> Result<Self, AccessTokenSetupError> {
-        if secret.len() < Self::MIN_SECRET_BYTES {
-            return Err(AccessTokenSetupError::SecretTooShort);
-        }
-        if Self::PUBLISHED_SECRETS
-            .iter()
-            .any(|published| published.as_bytes() == secret)
-        {
-            return Err(AccessTokenSetupError::PublishedSecret);
+        match Self::unfit(secret) {
+            Some(Unfit::TooShort) => return Err(AccessTokenSetupError::SecretTooShort),
+            Some(Unfit::Published) => return Err(AccessTokenSetupError::PublishedSecret),
+            None => {}
         }
         let mut validation = Validation::new(Algorithm::HS256);
         // The use case checks expiry against its clock, so tests can move time.
@@ -83,9 +142,80 @@ impl JwtAccessTokens {
         Ok(Self {
             issuer: issuer.to_owned(),
             encoding: EncodingKey::from_secret(secret).map_err(AccessTokenSetupError::Key)?,
-            decoding: DecodingKey::from_secret(secret).map_err(AccessTokenSetupError::Key)?,
+            current: Key::new(secret).map_err(AccessTokenSetupError::Key)?,
+            previous: Vec::new(),
             validation,
         })
+    }
+
+    /// The same, reading too the tokens that each of `previous` signed: the
+    /// secrets that the current one replaced, which sign nothing more. Each
+    /// must be fit to sign, as the current one, and not be it: an error
+    /// names it by where it is in `previous`, from 1, never by its value.
+    pub fn accepting<S: AsRef<[u8]>>(
+        self,
+        previous: impl IntoIterator<Item = S>,
+    ) -> Result<Self, AccessTokenSetupError> {
+        let mut keys = Vec::new();
+        for (index, secret) in previous.into_iter().enumerate() {
+            let number = index + 1;
+            let secret = secret.as_ref();
+            match Self::unfit(secret) {
+                Some(Unfit::TooShort) => {
+                    return Err(AccessTokenSetupError::PreviousSecretTooShort(number));
+                }
+                Some(Unfit::Published) => {
+                    return Err(AccessTokenSetupError::PublishedPreviousSecret(number));
+                }
+                None => {}
+            }
+            let key = Key::new(secret).map_err(AccessTokenSetupError::Key)?;
+            // Two secrets never make one `kid`: it is an HMAC-SHA256.
+            if key.kid == self.current.kid {
+                return Err(AccessTokenSetupError::PreviousSecretIsCurrent(number));
+            }
+            keys.push(key);
+        }
+        Ok(Self {
+            previous: keys,
+            ..self
+        })
+    }
+
+    /// Why `secret` may not sign or read tokens, if it may not.
+    fn unfit(secret: &[u8]) -> Option<Unfit> {
+        if secret.len() < Self::MIN_SECRET_BYTES {
+            Some(Unfit::TooShort)
+        } else if Self::is_published(secret) {
+            Some(Unfit::Published)
+        } else {
+            None
+        }
+    }
+
+    /// Whether `secret` is one that was published as an example, which
+    /// keeps nothing: no setting that holds a secret may be it.
+    pub fn is_published(secret: &[u8]) -> bool {
+        Self::PUBLISHED_SECRETS
+            .iter()
+            .any(|published| published.as_bytes() == secret)
+    }
+
+    /// The claims of `token`, if the secret that its `kid` names signed it,
+    /// or, without a `kid`, if any of the secrets did.
+    fn verified(&self, token: &str) -> Option<Claims> {
+        // Read before the signature is checked, only to pick the secret
+        // that checks it: a `kid` that names a secret which did not sign
+        // the token fails that check.
+        let kid = jsonwebtoken::decode_header(token).ok()?.kid;
+        std::iter::once(&self.current)
+            .chain(&self.previous)
+            .filter(|key| kid.as_ref().is_none_or(|kid| *kid == key.kid))
+            .find_map(|key| {
+                jsonwebtoken::decode::<Claims>(token, &key.decoding, &self.validation)
+                    .ok()
+                    .map(|data| data.claims)
+            })
     }
 }
 
@@ -103,14 +233,13 @@ impl AccessTokens for JwtAccessTokens {
             iat: claims.issued_at.timestamp(),
             exp: claims.expires_at.timestamp(),
         };
-        jsonwebtoken::encode(&Header::new(Algorithm::HS256), &claims, &self.encoding)
-            .map_err(AppError::internal)
+        let mut header = Header::new(Algorithm::HS256);
+        header.kid = Some(self.current.kid.clone());
+        jsonwebtoken::encode(&header, &claims, &self.encoding).map_err(AppError::internal)
     }
 
     fn read(&self, token: &str) -> Option<AccessClaims> {
-        let claims = jsonwebtoken::decode::<Claims>(token, &self.decoding, &self.validation)
-            .ok()?
-            .claims;
+        let claims = self.verified(token)?;
         let subject = match claims.client_id {
             None => Subject::User(Uuid::parse_str(&claims.sub).ok()?),
             Some(client) if claims.sub == service_account_subject(client) => {
@@ -249,8 +378,12 @@ mod tests {
         }
         let tokens = JwtAccessTokens::new(SECRET, "bento").unwrap();
         let read_earlier = |token: &str| {
-            jsonwebtoken::decode::<EarlierClaims>(token, &tokens.decoding, &tokens.validation)
-                .is_ok()
+            jsonwebtoken::decode::<EarlierClaims>(
+                token,
+                &tokens.current.decoding,
+                &tokens.validation,
+            )
+            .is_ok()
         };
 
         let user = tokens.sign(&claims()).unwrap();
@@ -314,6 +447,171 @@ mod tests {
         tampered.insert(tampered.len() - 2, 'x');
         assert_eq!(tokens.read(&tampered), None);
         assert_eq!(tokens.read("not a token"), None);
+    }
+
+    /// A secret that `SECRET` replaced.
+    const PREVIOUS: &[u8] = b"token-secret-token-secret-token-secret";
+
+    /// A secret in neither setting.
+    const OTHER: &[u8] = b"another secret, at least 32 bytes long";
+
+    /// Signs with `SECRET`, and reads what `PREVIOUS` signed too.
+    fn rotated() -> JwtAccessTokens {
+        JwtAccessTokens::new(SECRET, "bento")
+            .unwrap()
+            .accepting([PREVIOUS])
+            .unwrap()
+    }
+
+    /// A user's `claims`, signed with `secret` and `kid` in the header.
+    fn signed_with(secret: &[u8], kid: Option<&str>, claims: &AccessClaims) -> String {
+        let Subject::User(id) = claims.subject else {
+            panic!("a user's claims");
+        };
+        let mut header = Header::new(Algorithm::HS256);
+        header.kid = kid.map(str::to_owned);
+        let claims = Claims {
+            sub: id.to_string(),
+            client_id: None,
+            sid: claims.session.map(SessionId::as_uuid),
+            iss: "bento".to_owned(),
+            iat: claims.issued_at.timestamp(),
+            exp: claims.expires_at.timestamp(),
+        };
+        let key = EncodingKey::from_secret(secret).unwrap();
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    }
+
+    /// The `kid` that `secret` signs with.
+    fn kid(secret: &[u8]) -> String {
+        Key::new(secret).unwrap().kid
+    }
+
+    #[test]
+    fn new_tokens_carry_the_current_secrets_kid_and_only_it_signs_them() {
+        let tokens = rotated();
+
+        let token = tokens.sign(&claims()).unwrap();
+
+        let header = jsonwebtoken::decode_header(&token).unwrap();
+        assert_eq!(header.kid.as_deref(), Some(kid(SECRET).as_str()));
+        assert_ne!(kid(SECRET), kid(PREVIOUS));
+        assert_eq!(
+            JwtAccessTokens::new(PREVIOUS, "bento")
+                .unwrap()
+                .read(&token),
+            None,
+            "signed with the current secret alone"
+        );
+        // A release before the `kid`, during a rollout or after a rollback,
+        // reads past it, with the same secret.
+        let earlier = DecodingKey::from_secret(SECRET).unwrap();
+        assert!(jsonwebtoken::decode::<Claims>(&token, &earlier, &tokens.validation).is_ok());
+    }
+
+    /// ADR 0085. Every instance, of every release, must make the same `kid`
+    /// from a secret, or one refuses the tokens that another signs.
+    #[test]
+    fn a_kid_is_its_secrets_signature_of_a_fixed_label() {
+        let label = b"bento identity access token key id";
+        for secret in [SECRET, PREVIOUS] {
+            let key = DecodingKey::from_secret(secret).unwrap();
+            let signed =
+                jsonwebtoken::crypto::verify(&kid(secret), label, &key, Algorithm::HS256).unwrap();
+            assert!(signed, "{}", kid(secret));
+        }
+    }
+
+    #[test]
+    fn reads_what_a_listed_previous_secret_signed() {
+        let before = JwtAccessTokens::new(PREVIOUS, "bento").unwrap();
+        let several = JwtAccessTokens::new(SECRET, "bento")
+            .unwrap()
+            .accepting([OTHER, PREVIOUS])
+            .unwrap();
+        let unlisted = JwtAccessTokens::new(SECRET, "bento").unwrap();
+
+        for claims in [claims(), claims_of(Subject::ServiceAccount(Uuid::now_v7()))] {
+            let token = before.sign(&claims).unwrap();
+
+            assert_eq!(rotated().read(&token), Some(claims.clone()));
+            assert_eq!(several.read(&token), Some(claims));
+            assert_eq!(unlisted.read(&token), None, "once it is no longer listed");
+        }
+    }
+
+    #[test]
+    fn refuses_an_unlisted_secret_and_a_kid_that_names_none() {
+        let tokens = rotated();
+        let claims = claims();
+
+        let unlisted = JwtAccessTokens::new(OTHER, "bento")
+            .unwrap()
+            .sign(&claims)
+            .unwrap();
+        assert_eq!(tokens.read(&unlisted), None);
+        for named in [kid(SECRET), kid(PREVIOUS)] {
+            let forged = signed_with(OTHER, Some(&named), &claims);
+            assert_eq!(tokens.read(&forged), None, "another secret, a known kid");
+        }
+        let unknown = signed_with(SECRET, Some(&kid(OTHER)), &claims);
+        assert_eq!(
+            tokens.read(&unknown),
+            None,
+            "a kid that names no secret, though the current one signed it"
+        );
+        assert_eq!(
+            tokens.read(&signed_with(SECRET, Some(&kid(SECRET)), &claims)),
+            Some(claims)
+        );
+    }
+
+    /// Signed before tokens named their secret: read with any of them, so
+    /// that the release that adds the `kid` signs nobody out, even when the
+    /// secret changes with it.
+    #[test]
+    fn a_token_without_a_kid_is_read_with_each_configured_secret() {
+        let tokens = rotated();
+        let claims = claims();
+
+        for secret in [SECRET, PREVIOUS] {
+            let token = signed_with(secret, None, &claims);
+            assert_eq!(tokens.read(&token), Some(claims.clone()));
+        }
+        let unlisted = signed_with(OTHER, None, &claims);
+        assert_eq!(tokens.read(&unlisted), None, "signed with neither");
+    }
+
+    #[test]
+    fn previous_secrets_that_are_short_published_or_the_current_one_are_refused() {
+        let current = || JwtAccessTokens::new(SECRET, "bento").unwrap();
+        let published = b"local-development-only-change-me-0123456789".as_slice();
+
+        let short = current().accepting([PREVIOUS, b"too short".as_slice()]);
+        let again = current().accepting([SECRET]);
+        let example = current().accepting([OTHER, PREVIOUS, published]);
+
+        assert!(
+            matches!(short, Err(AccessTokenSetupError::PreviousSecretTooShort(2))),
+            "named by where it is, from 1"
+        );
+        assert!(matches!(
+            again,
+            Err(AccessTokenSetupError::PreviousSecretIsCurrent(1))
+        ));
+        assert!(matches!(
+            example,
+            Err(AccessTokenSetupError::PublishedPreviousSecret(3))
+        ));
+        for (err, secret) in [(short, "too short"), (example, "local-development")] {
+            let message = err.err().map(|err| err.to_string()).unwrap_or_default();
+            assert!(
+                message.starts_with("previous JWT secret number"),
+                "it names which one"
+            );
+            assert!(!message.contains(secret), "and never the secret");
+        }
+        assert!(current().accepting(Vec::<String>::new()).is_ok());
     }
 
     #[test]

@@ -173,6 +173,27 @@ async fn uploads_are_checked() {
 }
 
 #[tokio::test]
+async fn an_anonymous_upload_is_refused_before_its_body_is_read() {
+    let app = TestApp::in_memory().await;
+
+    // A body over the upload limit, sent without a token, is refused with
+    // 401 because the caller is not a user, not 413 after the body has been
+    // read up to the limit: the authentication check runs before the body
+    // (GHSA-cwx3-gmf8-v3hc).
+    let over_the_limit = app
+        .send_raw(
+            Method::POST,
+            "/api/v1/files?name=big.bin",
+            Body::from(vec![0; MAX_UPLOAD_BYTES + 1]),
+            &[],
+        )
+        .await
+        .json();
+    assert_eq!(over_the_limit.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(over_the_limit.body["code"], "authentication.required");
+}
+
+#[tokio::test]
 async fn files_are_private_to_their_owner() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;

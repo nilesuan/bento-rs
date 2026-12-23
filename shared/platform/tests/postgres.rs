@@ -1,10 +1,16 @@
 //! What only Postgres can show. About `PgTimestamp` (ADR 0058): a time reads
-//! back as it was bound, and a stored time reads as chrono read it, in the
+//! back as it was bound, Postgres takes a bound time where `holds` says it
+//! holds it, and a stored time reads as chrono read it, in the
 //! binary form of a prepared query and in the text form of the simple query
-//! protocol, in any session time zone. About `migrate`: a process that waits
+//! protocol, in any session time zone. About `push_page`: next to any cursor
+//! that a client can send, it reads the page that the in-memory adapters
+//! read. About `migrate`: a process that waits
 //! for its turn to migrate lets the process that migrates build an index
-//! concurrently, and one whose migration fails leaves no lock held. Ignored
-//! by default, like the contracts' Postgres runs.
+//! concurrently, and one whose migration fails leaves no lock held; one
+//! whose session sets `lock_timeout` or `statement_timeout` gives up once
+//! the smaller has passed, naming the session that holds the lock; and the
+//! runbook's query names only a session that holds it. Ignored by default,
+//! like the contracts' Postgres runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -12,19 +18,20 @@
 
 use std::{
     fmt,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
     time::{Duration, Instant},
 };
 
-use kernel::Timestamp;
-use platform::database::{MIGRATION_LOCK, PgTimestamp, migrate};
+use kernel::{CursorKey as _, PageRequest, TimeAndId, Timestamp};
+use platform::database::{MIGRATION_LOCK, MigrationError, PgTimestamp, migrate, push_page};
 use sqlx::{
-    PgConnection, PgPool, Row as _, SqlSafeStr as _,
+    PgConnection, PgPool, QueryBuilder, Row as _, SqlSafeStr as _,
     migrate::{Migrate as _, MigrateError, Migration, MigrationType, Migrator},
-    postgres::PgPoolOptions,
+    postgres::{PgConnectOptions, PgPoolOptions},
 };
 use tracing::instrument::WithSubscriber as _;
 use tracing_subscriber::layer::SubscriberExt as _;
+use uuid::Uuid;
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -86,6 +93,98 @@ mod postgres {
 
             assert_eq!(times.at, read, "{bound:?}");
             assert_eq!(times.never, None);
+        }
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn postgres_takes_a_bound_time_where_holds_says_it_holds_it(pool: PgPool) {
+        // 4714-11-24T00:00:00Z BC, the earliest that Postgres holds, and
+        // the microsecond before it.
+        let earliest = at(-210_866_803_200, 0);
+        let before = at(-210_866_803_201, 999_999_000);
+
+        for bound in [earliest, before, Timestamp::MIN, Timestamp::MAX] {
+            let read = sqlx::query_scalar::<_, PgTimestamp>("SELECT $1::timestamptz")
+                .bind(PgTimestamp::from(bound))
+                .fetch_one(&pool)
+                .await;
+
+            assert_eq!(
+                read.is_ok(),
+                PgTimestamp::holds(bound),
+                "{bound:?}: {read:?}"
+            );
+        }
+        assert!(PgTimestamp::holds(earliest) && !PgTimestamp::holds(before));
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_page_next_to_any_cursor_is_the_one_that_is_read_in_memory(pool: PgPool) {
+        // 4714-11-24T00:00:00Z BC, the earliest that Postgres holds, and
+        // the microsecond before it.
+        let earliest = at(-210_866_803_200, 0);
+        let before = at(-210_866_803_201, 999_999_000);
+        // In the list's order, the newest first.
+        let rows = [
+            TimeAndId::new(at(1_796_809_691, 0), Uuid::from_u128(1)),
+            TimeAndId::new(Timestamp::UNIX_EPOCH, Uuid::from_u128(3)),
+            TimeAndId::new(earliest, Uuid::from_u128(1)),
+        ];
+        sqlx::raw_sql("CREATE TABLE items (at timestamptz NOT NULL, id uuid NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for row in rows {
+            sqlx::query("INSERT INTO items (at, id) VALUES ($1, $2)")
+                .bind(PgTimestamp::from(row.time))
+                .bind(row.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        // Each cursor's time, the rows after it, which are older, and those
+        // before it, which are newer: two at most, as each page asks.
+        let cases = [
+            (Timestamp::MIN, &rows[3..], &rows[1..]),
+            (before, &rows[3..], &rows[1..]),
+            (earliest, &rows[2..], &rows[..2]),
+            (Timestamp::UNIX_EPOCH, &rows[2..], &rows[..2]),
+            (Timestamp::MAX, &rows[..2], &rows[..0]),
+        ];
+        for (time, older, newer) in cases {
+            let cursor = TimeAndId::new(time, Uuid::from_u128(2)).to_cursor();
+            for (request, expected) in [
+                (PageRequest::after(cursor.clone(), 2), older),
+                (PageRequest::before(cursor, 2), newer),
+            ] {
+                let request = request.expect("a page");
+                for (sql, filtered) in [
+                    ("SELECT at, id FROM items", false),
+                    ("SELECT at, id FROM items WHERE id IS NOT NULL", true),
+                ] {
+                    let mut query = QueryBuilder::new(sql);
+                    push_page(&mut query, &request, ("at", "id"), filtered).expect("a page");
+                    let read: Vec<TimeAndId> = query
+                        .build_query_as::<(PgTimestamp, Uuid)>()
+                        .fetch_all(&pool)
+                        .await
+                        .unwrap_or_else(|error| panic!("{time:?}, {request:?}: {error}"))
+                        .into_iter()
+                        .map(|(time, id)| TimeAndId::new(time.into(), id))
+                        .collect();
+                    let page = request.page(read, |row| *row);
+
+                    assert_eq!(page.items(), expected, "{time:?}, {request:?}");
+                    assert_eq!(
+                        page,
+                        request.read(rows, |row| *row).expect("a page"),
+                        "{time:?}, {request:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -240,8 +339,31 @@ mod postgres {
         .expect("Postgres counts its locks")
     }
 
+    /// Makes a subscriber that listens to what `platform::database` logs at
+    /// `INFO`, and keeps none of it, the test binary's global one, the first
+    /// time. Each test that migrates calls it before it does. `tracing` works
+    /// out once whether anyone listens at a call site, and keeps the answer
+    /// for every thread: a test without a subscriber of its own that reached
+    /// `migrate`'s line while [`Logged`] was being set up could leave it at
+    /// no, and [`Logged`] then missed the line.
+    fn listen_to_migrate() {
+        static LISTENING: Once = Once::new();
+        LISTENING.call_once(|| {
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::registry().with(
+                    tracing_subscriber::filter::Targets::new()
+                        .with_target("platform::database", tracing::Level::INFO),
+                ),
+            )
+            .expect("no other global subscriber in this test binary");
+            // A call site reached while it was being set asked no one.
+            tracing::callsite::rebuild_interest_cache();
+        });
+    }
+
     /// What `platform::database` logs at `INFO`, in a future that has it
-    /// as its subscriber.
+    /// as its subscriber. A test that uses it calls [`listen_to_migrate`]
+    /// first.
     #[derive(Clone, Default)]
     struct Logged(Arc<Mutex<Vec<String>>>);
 
@@ -288,6 +410,7 @@ mod postgres {
     async fn a_process_that_waits_its_turn_to_migrate_lets_an_index_be_built_concurrently(
         pool: PgPool,
     ) {
+        listen_to_migrate();
         // Another process migrates: it holds both locks that `migrate`
         // takes, the server's and sqlx's, and builds an index concurrently.
         let mut other = pool.acquire().await.unwrap();
@@ -360,6 +483,7 @@ mod postgres {
     #[sqlx::test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_migration_that_fails_leaves_no_lock_held(pool: PgPool) {
+        listen_to_migrate();
         // A pool that keeps an idle connection for minutes, as the server's
         // do. The test's own closes one within a second, which would free
         // its locks all the same.
@@ -368,7 +492,13 @@ mod postgres {
             .connect_lazy_with((*pool.connect_options()).clone());
         let failed = migrate(&server, &[&migrator("SELECT 1 / 0")]).await;
         assert!(
-            matches!(failed, Err(MigrateError::ExecuteMigration(_, 1))),
+            matches!(
+                failed,
+                Err(MigrationError::Migrate(MigrateError::ExecuteMigration(
+                    _,
+                    1
+                )))
+            ),
             "{failed:?}"
         );
 
@@ -383,5 +513,294 @@ mod postgres {
         }
         // Only now: closing its connections frees their locks.
         server.close().await;
+    }
+
+    /// The two `int4` values that `pg_locks` shows `MIGRATION_LOCK` with,
+    /// as its `classid` and `objid`. A lock taken with these two as its
+    /// keys shows them too, with `objsubid` 2 where `MIGRATION_LOCK` has 1,
+    /// and does not block it.
+    const CLASSID: i32 = 1_650_814_580;
+    const OBJID: i32 = 1_869_441_383;
+
+    /// The pid of `connection`'s session.
+    async fn pid(connection: &mut PgConnection) -> i32 {
+        sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(connection)
+            .await
+            .expect("Postgres names the session")
+    }
+
+    /// Takes `MIGRATION_LOCK` in `connection`'s session, as another process
+    /// that migrates does, and keeps it.
+    async fn hold_migration_lock(connection: &mut PgConnection) {
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .execute(connection)
+            .await
+            .expect("the lock is free");
+    }
+
+    /// A pool of one connection to the test's database, whose sessions set
+    /// `settings`, each as `-c <setting>=<value>` in a URL's `options`.
+    fn sessions_that_set(pool: &PgPool, settings: &[(&str, &str)]) -> PgPool {
+        PgPoolOptions::new().max_connections(1).connect_lazy_with(
+            (*pool.connect_options())
+                .clone()
+                .options(settings.iter().copied()),
+        )
+    }
+
+    /// A pool of one connection to the test's database, through
+    /// `DATABASE_URL` with `query` added to its query string, such as
+    /// `options=-c%20lock_timeout%3D5min`, which sets `lock_timeout` in each
+    /// of its sessions.
+    fn through_database_url(pool: &PgPool, query: &str) -> PgPool {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let options = format!("{url}{separator}{query}")
+            .parse::<PgConnectOptions>()
+            .expect("a database URL")
+            .database(
+                pool.connect_options()
+                    .get_database()
+                    .expect("the test's database"),
+            );
+        PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(options)
+    }
+
+    /// How long `migrate` takes on `pool` while another session holds
+    /// `MIGRATION_LOCK`, and the error that it gives up with.
+    async fn give_up_waiting(pool: &PgPool) -> (Duration, String) {
+        listen_to_migrate();
+        let started = Instant::now();
+        let migrated = tokio::time::timeout(
+            Duration::from_secs(20),
+            migrate(pool, &[&migrator("CREATE TABLE migrated (x int)")]),
+        )
+        .await
+        .expect("it stops waiting once its session's timeout has passed");
+        let waited = started.elapsed();
+        let error = migrated.expect_err("another session holds the lock");
+        (waited, error.to_string())
+    }
+
+    /// The pids that `message` names, each as `pid <n>`.
+    fn pids_named(message: &str) -> Vec<i32> {
+        message
+            .match_indices("pid ")
+            .filter_map(|(at, word)| {
+                let digits: String = message[at + word.len()..]
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                digits.parse().ok()
+            })
+            .collect()
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_process_that_waits_longer_than_its_lock_timeout_gives_up_naming_the_holder(
+        pool: PgPool,
+    ) {
+        // Another process migrates, and stays: it holds the lock, and its
+        // session goes on. A third session holds the lock on the two `int4`
+        // keys that `pg_locks` shows in the same columns, which blocks no
+        // one that migrates.
+        let mut holder = pool.acquire().await.unwrap();
+        sqlx::raw_sql("SET application_name = 'a migration'")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        hold_migration_lock(&mut holder).await;
+        let mut lookalike = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1, $2)")
+            .bind(CLASSID)
+            .bind(OBJID)
+            .execute(&mut *lookalike)
+            .await
+            .unwrap();
+
+        // Its session sets `lock_timeout` through the URL's `options`, as a
+        // deployment can.
+        let waiting = through_database_url(&pool, "options=-c%20lock_timeout%3D1s");
+        let (waited, error) = give_up_waiting(&waiting).await;
+
+        assert!(
+            (Duration::from_secs(1)..Duration::from_secs(5)).contains(&waited),
+            "it gave up after {waited:?}: {error}"
+        );
+        assert!(error.contains("lock_timeout"), "{error}");
+        let holder_pid = pid(&mut holder).await;
+        assert_eq!(pids_named(&error), [holder_pid], "{error}");
+        // It names the holder as `pg_stat_activity` shows it: its pid,
+        // `application_name` and `backend_start`.
+        let started: PgTimestamp =
+            sqlx::query_scalar("SELECT backend_start FROM pg_stat_activity WHERE pid = $1")
+                .bind(holder_pid)
+                .fetch_one(&mut *holder)
+                .await
+                .unwrap();
+        let named = format!(
+            "pid {holder_pid} (application_name \"a migration\", backend_start {}) holds the \
+             migrations' lock",
+            Timestamp::from(started)
+        );
+        assert!(error.ends_with(&named), "{error}");
+        // It closed its connection, as on any other error, and migrated
+        // nothing.
+        assert_eq!(waiting.size(), 0, "its connection is still open");
+        assert_eq!(table(&mut holder, "migrated").await, None);
+        // Once the others let go, no lock is held: it took none.
+        for connection in [&mut holder, &mut lookalike] {
+            sqlx::query("SELECT pg_advisory_unlock_all()")
+                .execute(&mut **connection)
+                .await
+                .unwrap();
+        }
+        assert_eq!(advisory_locks(&mut holder).await, 0, "a lock is still held");
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_process_that_waits_longer_than_its_statement_timeout_gives_up_naming_the_holder(
+        pool: PgPool,
+    ) {
+        let mut holder = pool.acquire().await.unwrap();
+        hold_migration_lock(&mut holder).await;
+
+        let waiting = sessions_that_set(&pool, &[("statement_timeout", "1s")]);
+        let (waited, error) = give_up_waiting(&waiting).await;
+
+        assert!(
+            (Duration::from_secs(1)..Duration::from_secs(5)).contains(&waited),
+            "it gave up after {waited:?}: {error}"
+        );
+        assert!(error.contains("statement_timeout"), "{error}");
+        assert_eq!(pids_named(&error), [pid(&mut holder).await], "{error}");
+        assert_eq!(waiting.size(), 0, "its connection is still open");
+        sqlx::query("SELECT pg_advisory_unlock_all()")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        assert_eq!(advisory_locks(&mut holder).await, 0, "a lock is still held");
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn with_both_timeouts_set_the_smaller_one_ends_the_wait(pool: PgPool) {
+        let mut holder = pool.acquire().await.unwrap();
+        hold_migration_lock(&mut holder).await;
+
+        // The settings, and the one that ends the wait, after 1 s. A
+        // timeout of 0 is no timeout: the other one ends the wait.
+        let cases = [
+            (
+                [("lock_timeout", "1s"), ("statement_timeout", "4s")],
+                "lock_timeout",
+            ),
+            (
+                [("lock_timeout", "4s"), ("statement_timeout", "1s")],
+                "statement_timeout",
+            ),
+            (
+                [("lock_timeout", "0"), ("statement_timeout", "1s")],
+                "statement_timeout",
+            ),
+        ];
+        for (settings, ends) in cases {
+            let other = if ends == "lock_timeout" {
+                "statement_timeout"
+            } else {
+                "lock_timeout"
+            };
+            let (waited, error) = give_up_waiting(&sessions_that_set(&pool, &settings)).await;
+
+            assert!(
+                (Duration::from_secs(1)..Duration::from_secs(4)).contains(&waited),
+                "{settings:?}: it gave up after {waited:?}: {error}"
+            );
+            assert!(
+                error.contains(ends) && !error.contains(other),
+                "{settings:?}: {error}"
+            );
+        }
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn rb_01s_query_names_the_session_that_holds_the_migration_lock_and_no_other(
+        pool: PgPool,
+    ) {
+        // RB-01 step 3, as the runbook gives it.
+        let runbook = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/product/runbook.md"
+        ))
+        .expect("the runbook can be read");
+        let query = runbook
+            .split('`')
+            .find(|code| code.starts_with("SELECT a.pid") && code.contains("pg_locks"))
+            .expect("RB-01 gives the query that names the process a migration waits for");
+        assert_eq!(
+            (i64::from(CLASSID) << 32) | i64::from(OBJID),
+            MIGRATION_LOCK
+        );
+
+        // One session holds the lock. Another holds the lock on the two
+        // `int4` keys that `pg_locks` shows in the same columns, which
+        // blocks no one that migrates; a third waits for the lock within a
+        // statement, as sqlx would.
+        let mut holder = pool.acquire().await.unwrap();
+        hold_migration_lock(&mut holder).await;
+        let mut lookalike = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1, $2)")
+            .bind(CLASSID)
+            .bind(OBJID)
+            .execute(&mut *lookalike)
+            .await
+            .unwrap();
+        let mut waiter = pool.acquire().await.unwrap();
+        let waiter_pid = pid(&mut waiter).await;
+        let mut operator = pool.acquire().await.unwrap();
+
+        let waiting = sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .execute(&mut *waiter);
+        let asking = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE pid = $1 AND NOT granted)",
+            )
+            .bind(waiter_pid)
+            .fetch_one(&mut *operator)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let named: Vec<i32> = sqlx::query(sqlx::AssertSqlSafe(query))
+                .fetch_all(&mut *operator)
+                .await
+                .expect("RB-01's query runs")
+                .iter()
+                .map(|row| row.get("pid"))
+                .collect();
+            // The holder is done: the waiter takes its turn.
+            sqlx::query("SELECT pg_advisory_unlock_all()")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            named
+        };
+        let (waited, named) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(waiting, asking)
+        })
+        .await
+        .expect("the waiter takes the lock once it is free");
+        waited.unwrap();
+
+        assert_eq!(named, [pid(&mut holder).await], "{query}");
     }
 }

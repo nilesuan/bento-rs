@@ -73,6 +73,8 @@ impl SignUp {
 
     /// `actor` is whoever is calling, signed in or not: only its address
     /// counts.
+    // authorization: signing up, identity's flow that gives the caller who
+    // they are, which no policy governs (ADR 0033).
     pub async fn execute(&self, actor: &Actor, input: SignUpInput) -> Result<Session, AppError> {
         // Check and hash the password before creating the user, so that a
         // weak password leaves nothing behind.
@@ -86,6 +88,9 @@ impl SignUp {
         // user exists without a password; a password reset repairs that. A
         // reset can also land before the insert below, from whoever controls
         // the mailbox: their password stands, and this sign-up fails.
+        // The session is issued as of before the account is made, however
+        // long the steps below take (ADR 0074).
+        let now = self.sessions.issue_time().await;
         let account = self.accounts.register(&input.email, &input.name).await?;
         let inserted = self
             .credentials
@@ -111,7 +116,10 @@ impl SignUp {
             .await?;
 
         let session_id = SessionId::new();
-        let session = self.sessions.issue(account.id, session_id, false).await?;
+        let session = self
+            .sessions
+            .issue(account.id, session_id, false, now)
+            .await?;
         // A password reset that lands after the insert above replaces the
         // password and revokes the sessions it finds, which may not include
         // this one. Only whoever chose the stored password is signed in.
@@ -126,12 +134,16 @@ impl SignUp {
 
 #[cfg(test)]
 mod tests {
-    use kernel::ErrorKind;
+    use identity_domain::{Account, IdentityMailer, SecretToken};
+    use kernel::{ErrorKind, TimeDelta};
 
     use super::*;
     use crate::{
-        FlowLimits,
-        testing::{ADDRESS, Harness, IssuedRefreshTokens, OTHER_ADDRESS, PASSWORD, limit},
+        FlowLimits, MAX_ACCESS_TOKEN_TTL,
+        testing::{
+            ADDRESS, DeletedWhileUnderWay, Harness, IssuedRefreshTokens, OTHER_ADDRESS, PASSWORD,
+            limit,
+        },
     };
 
     fn input(email: &str, password: &str) -> SignUpInput {
@@ -373,5 +385,74 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Internal);
         assert_eq!(harness.password_work(), 0);
         assert!(harness.users.all().is_empty());
+    }
+
+    /// Sends the verification email, then deletes the user it went to, as
+    /// an admin may while sign-up goes on, which then takes long.
+    struct MailedThenDeleted(Arc<dyn IdentityMailer>, Arc<DeletedWhileUnderWay>);
+
+    #[async_trait::async_trait]
+    impl IdentityMailer for MailedThenDeleted {
+        async fn send_email_verification(
+            &self,
+            to: &Account,
+            token: &SecretToken,
+        ) -> Result<(), AppError> {
+            self.0.send_email_verification(to, token).await?;
+            self.1.delete(to.id).await
+        }
+
+        async fn send_password_reset(
+            &self,
+            to: &Account,
+            token: &SecretToken,
+        ) -> Result<(), AppError> {
+            self.0.send_password_reset(to, token).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_signed_up_for_as_its_user_is_deleted_expires_before_their_entry_however_long_the_sign_up_runs()
+     {
+        let harness = Harness::new();
+        // The instance that deletes her lets a request run 30 seconds, the
+        // default. The one she signs up on lets it run ten minutes, and the
+        // sign-up takes them, once it has made her account.
+        let deletion = Arc::new(DeletedWhileUnderWay::new(
+            &harness,
+            std::time::Duration::from_secs(30),
+            TimeDelta::minutes(10),
+        ));
+        let ports = harness.ports();
+        let sign_up = SignUp::new(
+            &IdentityPorts {
+                mailer: Arc::new(MailedThenDeleted(ports.mailer.clone(), deletion.clone())),
+                clock: deletion.clock.clone(),
+                ..ports.clone()
+            },
+            SessionSettings {
+                access_token_ttl: MAX_ACCESS_TOKEN_TTL,
+                ..SessionSettings::default()
+            },
+            &harness.limits(),
+        );
+
+        let late = sign_up
+            .execute(&Actor::anonymous(), input("ada@example.com", PASSWORD))
+            .await
+            .unwrap();
+
+        assert!(!harness.works(&late.access_token).await, "refused at once");
+        let expires = ports
+            .access_tokens
+            .read(&late.access_token)
+            .expect("a token the server signed")
+            .expires_at;
+        let listed_until = deletion.listed_until(&harness);
+        assert!(
+            listed_until >= expires + TimeDelta::minutes(1),
+            "her entry alone refuses the token until it has expired, with a minute for \
+             clocks: listed until {listed_until}, the token expires at {expires}"
+        );
     }
 }

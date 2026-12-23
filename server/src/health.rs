@@ -238,7 +238,7 @@ impl Heartbeat {
 
     /// Whether the loop goes round: it has not ended, and has beaten
     /// within `stalls_after`.
-    fn alive(&self) -> Result<(), String> {
+    pub(crate) fn alive(&self) -> Result<(), String> {
         let name = self.0.name;
         let last = self.0.last.load(Ordering::Relaxed);
         if last == ENDED {
@@ -346,7 +346,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn liveness_fails_when_a_loop_stalls_or_ends() {
         let beating = Heartbeat::new("the job worker", Duration::from_secs(60));
-        let stalling = Heartbeat::new("the notification worker", Duration::from_millis(20));
+        let stalling = Heartbeat::new("a slower loop", Duration::from_millis(20));
         let health = Health::new(None, vec![beating.clone(), stalling.clone()]);
         let running = stalling.running();
         assert_eq!(status(&health, "/health/live").await.0, StatusCode::OK);
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(body["status"], "stalled");
         let problem = stalling.alive().unwrap_err();
         assert!(
-            problem.starts_with("the notification worker has not gone round in "),
+            problem.starts_with("a slower loop has not gone round in "),
             "{problem}"
         );
 
@@ -366,10 +366,7 @@ mod tests {
 
         let _guard = beating.running();
         drop(running);
-        assert_eq!(
-            stalling.alive(),
-            Err("the notification worker has ended".to_owned())
-        );
+        assert_eq!(stalling.alive(), Err("a slower loop has ended".to_owned()));
         assert_eq!(
             status(&health, "/health/live").await.0,
             StatusCode::SERVICE_UNAVAILABLE
@@ -403,8 +400,8 @@ mod tests {
     async fn readiness_fails_until_a_loop_first_reaches_what_it_depends_on() {
         let claims = Heartbeat::reaching("the job worker", Duration::from_secs(60));
         // It depends on nothing, so it never holds readiness back.
-        let delivers = Heartbeat::new("the notification worker", Duration::from_secs(60));
-        let health = Health::new(None, vec![claims.clone(), delivers]);
+        let ticks = Heartbeat::new("a loop that needs nothing", Duration::from_secs(60));
+        let health = Health::new(None, vec![claims.clone(), ticks]);
 
         let (ready, body) = status(&health, "/health/ready").await;
         assert_eq!(ready, StatusCode::SERVICE_UNAVAILABLE);

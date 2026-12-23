@@ -1,15 +1,22 @@
 use std::{error::Error as _, sync::Arc};
 
-use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobQueue, clip_error, retry_delay};
+use jobs_domain::{
+    ClaimedJob, DeadJob, DeadJobRepository, JobQueue, UniqueKeys, clip_error, put_off_delay,
+    retry_delay,
+};
 use kernel::{AppError, Clock, ErrorKind, Timestamp};
 
-use crate::Claim;
+use crate::{
+    Claim,
+    enqueue_job::{refresh, release},
+};
 
 /// Ends a try with what its handler returned.
 #[derive(Clone)]
 pub struct FinishJob {
     queue: Arc<dyn JobQueue>,
     dead: Arc<dyn DeadJobRepository>,
+    keys: Arc<dyn UniqueKeys>,
     clock: Arc<dyn Clock>,
 }
 
@@ -20,17 +27,21 @@ pub enum Outcome {
     Done,
     /// The try failed, and the job will be tried again from `at`.
     Retried { at: Timestamp },
+    /// The job could not run yet, and will be tried from `at`: this one did
+    /// not count as a try.
+    PutOff { at: Timestamp },
     /// The job is kept as a dead job: the try failed for good, or it was
     /// the last one the job's kind allows.
     Dead,
 }
 
 impl Outcome {
-    /// `done`, `retried` or `dead`: for logs and metrics.
+    /// `done`, `retried`, `put_off` or `dead`: for logs and metrics.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Done => "done",
             Self::Retried { .. } => "retried",
+            Self::PutOff { .. } => "put_off",
             Self::Dead => "dead",
         }
     }
@@ -40,19 +51,30 @@ impl FinishJob {
     pub fn new(
         queue: Arc<dyn JobQueue>,
         dead: Arc<dyn DeadJobRepository>,
+        keys: Arc<dyn UniqueKeys>,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        Self { queue, dead, clock }
+        Self {
+            queue,
+            dead,
+            keys,
+            clock,
+        }
     }
 
     /// Ends `claim`'s try with what its handler returned:
     /// - success completes the job;
+    /// - an error that says when to try again
+    ///   ([`AppError::retry_after`]) puts it off until then
+    ///   ([`put_off_delay`]), and the try does not count;
     /// - an `Internal` error gives it back, to be tried again after
     ///   [`retry_delay`], while its kind allows more tries;
     /// - any other error, or one on the last try, keeps it as a dead job.
     ///
-    /// If the claim's lease has run out and another worker has claimed the
-    /// job since, this changes nothing.
+    /// A job unique by a key releases it once it is done or dead, and keeps
+    /// it while it waits to be tried again. If the claim's lease has run out
+    /// and another worker has claimed the job since, this changes nothing,
+    /// the key included.
     pub async fn execute(
         &self,
         claim: &Claim,
@@ -61,8 +83,10 @@ impl FinishJob {
         let err = match outcome {
             Ok(()) => {
                 // Another claim may hold it, its lease having run out: then
-                // that claim's try ends it.
-                self.queue.complete(&claim.job).await?;
+                // that claim's try ends it, and releases its key.
+                if self.queue.complete(&claim.job).await? {
+                    release(&*self.keys, [claim.job.job()]).await;
+                }
                 return Ok(Outcome::Done);
             }
             Err(err) => err,
@@ -70,15 +94,27 @@ impl FinishJob {
         let now = self.clock.now();
         let job = claim.job.job();
         let error = describe(&err);
+        if let Some(wait) = err.retry_after() {
+            let at = now + put_off_delay(wait);
+            self.queue.pass_over(&claim.job, at, None).await?;
+            refresh(&*self.keys, [job], at).await;
+            tracing::debug!(
+                reason = %error,
+                retry_at = %at,
+                "the job cannot run yet; it is put off"
+            );
+            return Ok(Outcome::PutOff { at });
+        }
         if err.kind() == ErrorKind::Internal && job.attempts() < claim.kind.max_attempts() {
             let at = now + retry_delay(job.id(), job.attempts());
             self.queue
                 .retry(&claim.job, at, &clip_error(&error))
                 .await?;
+            refresh(&*self.keys, [job], at).await;
             tracing::warn!(error = %error, retry_at = %at, "the job failed; it will be tried again");
             return Ok(Outcome::Retried { at });
         }
-        bury(
+        let ended = bury(
             &*self.queue,
             &*self.dead,
             &claim.job,
@@ -87,6 +123,9 @@ impl FinishJob {
             now,
         )
         .await?;
+        if ended {
+            release(&*self.keys, [job]).await;
+        }
         tracing::error!(
             error = err.source().unwrap_or(&err),
             details = %error,
@@ -97,9 +136,11 @@ impl FinishJob {
 }
 
 /// Keeps `job` as a dead job, dead at `now` after `tries` tries because of
-/// `error`, then takes it out of the queue. If its lease has run out and
+/// `error`, then takes it out of the queue. Returns whether it did: the
+/// caller then releases the job's unique key. If its lease has run out and
 /// another claim holds it, the dead job is forgotten again: the job is not
-/// dead, and the other claim's try decides what becomes of it.
+/// dead, and the other claim's try decides what becomes of it, and of its
+/// key.
 pub(crate) async fn bury(
     queue: &dyn JobQueue,
     dead: &dyn DeadJobRepository,
@@ -107,7 +148,7 @@ pub(crate) async fn bury(
     tries: u32,
     error: &str,
     now: Timestamp,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     // Kept before it leaves the queue: if taking it out fails, it is
     // claimed and dies again, but it is never lost.
     let record = DeadJob::new(job.job(), tries, error, now);
@@ -117,8 +158,9 @@ pub(crate) async fn bury(
         // kept a dead job of its own in place of this one, which stays.
         dead.forget(&record).await?;
         tracing::warn!("the job's lease ran out before it died; another worker holds it");
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Why a try failed, for admins and the logs: the error's code and
@@ -141,15 +183,15 @@ fn describe(err: &AppError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, time::Duration};
 
     use kernel::{
-        TimeDelta,
+        JobKind, NewJob, TimeDelta,
         testing::{ErrorEvent, TracedErrors},
     };
 
     use super::*;
-    use crate::testing::{Jobs, at, enqueue, internal};
+    use crate::testing::{DELETE_CONTENT, Jobs, at, enqueue, internal};
 
     #[tokio::test]
     async fn a_job_that_succeeds_is_done() {
@@ -310,6 +352,133 @@ mod tests {
         assert_eq!(dead[0].attempts, 1);
         assert_eq!(dead[0].error, "files.not_found: no file has that id");
         assert_eq!(dead[0].payload, r#""files/1""#);
+    }
+
+    fn come_back_in(seconds: u64) -> AppError {
+        AppError::too_many_requests(
+            "mail.busy",
+            "the provider asks to wait",
+            Duration::from_secs(seconds),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_job_put_off_runs_when_its_handler_asked_and_counts_no_try() {
+        let jobs = Jobs::new();
+        enqueue(&jobs, at(0)).await;
+        // Far more often than its kind, DELETE_CONTENT, allows tries: 2.
+        for round in 0..5 {
+            let due = at(round * 60);
+            let claims = jobs.at(due).claim_jobs.execute(10).await.unwrap();
+            assert_eq!(claims.len(), 1, "round {round}");
+            assert_eq!(claims[0].job().attempt(), 1, "none before it counted");
+
+            let outcome = jobs
+                .at(due)
+                .finish_job
+                .execute(&claims[0], Err(come_back_in(60)))
+                .await
+                .unwrap();
+
+            let again = at((round + 1) * 60);
+            assert_eq!(outcome, Outcome::PutOff { at: again });
+            let not_yet = again - TimeDelta::milliseconds(1);
+            let early = jobs.at(not_yet).claim_jobs.execute(10).await.unwrap();
+            assert!(early.is_empty(), "not before it asked");
+        }
+        assert!(jobs.dead_jobs().await.is_empty());
+    }
+
+    /// A day is past the end of the claim's lease, and the hour more that a
+    /// claim keeps the key for.
+    #[tokio::test]
+    async fn a_unique_job_put_off_for_a_day_holds_its_key_until_then() {
+        let jobs = Jobs::new();
+        let dispatch = async |seconds: i64| {
+            let job = NewJob::new(DELETE_CONTENT, &"files/1").unwrap();
+            jobs.at(at(seconds))
+                .enqueue_job
+                .execute(job.unique_by("files/1"), None)
+                .await
+                .unwrap()
+        };
+        let first = dispatch(0).await;
+        let claims = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+        jobs.at(at(0))
+            .finish_job
+            .execute(&claims[0], Err(come_back_in(24 * 60 * 60)))
+            .await
+            .unwrap();
+
+        let second = dispatch(24 * 60 * 60 - 1).await;
+
+        assert_eq!(second, first, "nothing else was queued");
+    }
+
+    /// As after a rollback. The day that workers which do not know its kind
+    /// leave it for one that does starts when one of them first meets it,
+    /// however long it has been due by then.
+    #[tokio::test]
+    async fn a_job_put_off_gets_a_day_from_when_a_worker_that_does_not_know_it_comes() {
+        const REPORT: JobKind = JobKind::new("reports:Build");
+        const DAY: i64 = 24 * 60 * 60;
+        let jobs = Jobs::new();
+        let job = NewJob::new(REPORT, &()).unwrap();
+        let newer = jobs.knowing(at(0), REPORT);
+        newer.enqueue_job.execute(job, None).await.unwrap();
+        let left_by_an_older_worker = async |seconds: i64| {
+            let older = jobs.at(at(seconds)).claim_jobs.execute(10).await.unwrap();
+            assert!(older.is_empty());
+            assert!(jobs.dead_jobs().await.is_empty(), "left, not killed");
+        };
+        left_by_an_older_worker(0).await;
+        let newer = jobs.knowing(at(15), REPORT);
+        let claims = newer.claim_jobs.execute(10).await.unwrap();
+        newer
+            .finish_job
+            .execute(&claims[0], Err(come_back_in(60)))
+            .await
+            .unwrap();
+
+        // No worker ran for two days.
+        let met = 2 * DAY;
+        left_by_an_older_worker(met).await;
+        left_by_an_older_worker(met + DAY - 1).await;
+
+        let newer = jobs.knowing(at(met + DAY + 299), REPORT);
+        let claims = newer.claim_jobs.execute(10).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].job().attempt(), 1, "still untried");
+    }
+
+    #[tokio::test]
+    async fn a_job_put_off_after_a_failed_try_keeps_its_count_and_its_error() {
+        let jobs = Jobs::new();
+        enqueue(&jobs, at(0)).await;
+        let first = jobs.at(at(0)).claim_jobs.execute(10).await.unwrap();
+        jobs.at(at(1))
+            .finish_job
+            .execute(&first[0], Err(internal("the store did not answer")))
+            .await
+            .unwrap();
+        let second = jobs.at(at(60)).claim_jobs.execute(10).await.unwrap();
+
+        jobs.at(at(60))
+            .finish_job
+            .execute(&second[0], Err(come_back_in(60)))
+            .await
+            .unwrap();
+
+        let third = jobs.at(at(120)).claim_jobs.execute(10).await.unwrap();
+        assert_eq!(third[0].job().attempt(), 2, "the last its kind allows");
+        let outcome = jobs
+            .at(at(121))
+            .finish_job
+            .execute(&third[0], Err(internal("still down")))
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Dead);
+        assert_eq!(jobs.dead_jobs().await[0].attempts, 2);
     }
 
     #[tokio::test]

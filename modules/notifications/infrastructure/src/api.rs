@@ -15,7 +15,7 @@ use std::{error::Error, fmt, net::IpAddr, time::Duration};
 
 use async_trait::async_trait;
 use lettre::message::Mailbox;
-use notifications_domain::{DeliveryError, Email, EmailSender};
+use notifications_domain::{DeliveryError, Email, EmailSender, SenderRefusal};
 use reqwest::{RequestBuilder, Response, StatusCode, Url, header::HeaderValue, redirect};
 use serde_json::Value;
 
@@ -105,14 +105,17 @@ impl fmt::Debug for EmailApiSettings {
 /// Mailchimp Transactional, SendGrid, Postmark or Resend.
 ///
 /// It sorts failures as [`SmtpEmailSender`](crate::SmtpEmailSender) does.
-/// A refusal is permanent, so the email fails at once: an HTTP 4xx, as an
-/// SMTP server's 5xx, says that the same request would be refused again,
-/// because of the recipient, the message, the key, the account or the
-/// sender; and so does a rejection in Mailchimp's answer. Anything else is
-/// temporary, and the email is tried again: the provider could not be
-/// reached, took too long, asked to be asked later (408, 420, 425, 429) or
-/// failed (5xx). An email the provider took is never sent again, even if
-/// its answer is cut short.
+/// A 401 or a 403, as an SMTP server's refusal of the login, refuses the
+/// sender: the key is wrong or was revoked, or the account or the address
+/// may not send. The email waits until the provider accepts the sender
+/// again. Any other refusal is permanent, so the email fails at once: an
+/// HTTP 4xx, as an SMTP server's 5xx, says that the same request would be
+/// refused again, because of the recipient, the message or the plan; and so
+/// does a rejection in Mailchimp's answer. Anything else is temporary, and
+/// the email is tried again: the provider could not be reached, took too
+/// long, asked to be asked later (408, 420, 425, 429) or failed (5xx). An
+/// email the provider took is never sent again, even if its answer is cut
+/// short.
 #[derive(Clone)]
 pub struct ApiEmailSender {
     http: reqwest::Client,
@@ -243,24 +246,30 @@ struct Outgoing<'a> {
 }
 
 /// What a provider's answer means for the email.
-fn outcome(provider: &str, status: StatusCode, answer: &[u8]) -> Result<(), DeliveryError> {
+fn outcome(provider: &'static str, status: StatusCode, answer: &[u8]) -> Result<(), DeliveryError> {
     if status.is_success() {
         return Ok(());
     }
     let reason = format!("{provider} answered {status}: {}", message(answer));
-    if is_final(status) {
-        Err(DeliveryError::permanent(reason))
-    } else {
-        Err(DeliveryError::temporary(reason))
-    }
+    Err(failure(provider, status, reason))
 }
 
-/// Whether the provider would refuse the same request again: it refused
-/// it (4xx) without asking to be asked later, as it does with 408 Request
-/// Timeout, Mailgun's 420 for too many recipients at once, 425 Too Early
-/// and 429 Too Many Requests.
-pub(crate) fn is_final(status: StatusCode) -> bool {
-    status.is_client_error() && !matches!(status.as_u16(), 408 | 420 | 425 | 429)
+/// What a `provider` that answered `status`, no success, says of the email,
+/// for that `reason`.
+///
+/// With 401 Unauthorized or 403 Forbidden it refuses the sender. With 408
+/// Request Timeout, 420, Mailgun's for too many recipients at once, 425 Too
+/// Early or 429 Too Many Requests it asks to be asked later. With any other
+/// 4xx it would refuse the same request again.
+pub(crate) fn failure(provider: &'static str, status: StatusCode, reason: String) -> DeliveryError {
+    match status.as_u16() {
+        status @ (401 | 403) => {
+            DeliveryError::sender_refused(SenderRefusal { provider, status }, reason)
+        }
+        408 | 420 | 425 | 429 => DeliveryError::temporary(reason),
+        400..=499 => DeliveryError::permanent(reason),
+        _ => DeliveryError::temporary(reason),
+    }
 }
 
 /// The provider's own words about a failure. Providers answer with JSON
@@ -367,7 +376,10 @@ pub(crate) fn is_this_machine(url: &Url) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use notifications_domain::{EmailAddress, Subject};
+    use notifications_domain::{
+        DeliveryErrorKind::{Permanent, SenderRefused, Temporary},
+        EmailAddress, Subject,
+    };
     use tokio::net::TcpListener;
 
     use super::{
@@ -428,7 +440,7 @@ mod tests {
     async fn what_a_provider_refuses_is_not_tried_again() {
         let api = FakeApi::start().await;
         for provider in every_api() {
-            for status in [400, 401, 402, 403, 404, 413, 422] {
+            for status in [400, 402, 404, 413, 422] {
                 api.answer(status, r#"{"message": "'to' is not a valid address"}"#);
 
                 let err = sender(provider.clone(), api.url(), FROM)
@@ -436,13 +448,36 @@ mod tests {
                     .await
                     .unwrap_err();
 
-                assert!(err.permanent, "{provider:?} {status}: {err:?}");
+                assert_eq!(err.kind, Permanent, "{provider:?} {status}: {err:?}");
                 assert!(err.reason.starts_with(provider.name()), "{}", err.reason);
                 assert!(
                     err.reason.contains("'to' is not a valid address"),
                     "{}",
                     err.reason
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_refuses_the_key_or_the_sender_refuses_no_email() {
+        let api = FakeApi::start().await;
+        for provider in every_api() {
+            for status in [401, 403] {
+                api.answer(status, r#"{"message": "bad key"}"#);
+
+                let err = sender(provider.clone(), api.url(), FROM)
+                    .send(&email(), later())
+                    .await
+                    .unwrap_err();
+
+                let refusal = SenderRefusal {
+                    provider: provider.name(),
+                    status,
+                };
+                assert_eq!(err.kind, SenderRefused(refusal), "{err:?}");
+                assert!(err.reason.starts_with(provider.name()), "{}", err.reason);
+                assert!(err.reason.ends_with(": bad key"), "{}", err.reason);
             }
         }
     }
@@ -459,7 +494,7 @@ mod tests {
                     .await
                     .unwrap_err();
 
-                assert!(!err.permanent, "{provider:?} {status}: {err:?}");
+                assert_eq!(err.kind, Temporary, "{provider:?} {status}: {err:?}");
                 assert!(err.reason.contains(&status.to_string()), "{}", err.reason);
             }
         }
@@ -476,7 +511,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(!err.permanent, "{err:?}");
+        assert_eq!(err.kind, Temporary, "{err:?}");
         assert!(
             err.reason.starts_with("Resend could not be reached"),
             "{}",
@@ -499,14 +534,14 @@ mod tests {
                 .send(&email(), later())
                 .await
                 .unwrap_err();
-            assert!(err.permanent, "{provider:?}: {err:?}");
+            assert_eq!(err.kind, Permanent, "{provider:?}: {err:?}");
 
             api.answer_cut_short(503);
             let err = sender(provider.clone(), api.url(), FROM)
                 .send(&email(), later())
                 .await
                 .unwrap_err();
-            assert!(!err.permanent, "{provider:?}: {err:?}");
+            assert_eq!(err.kind, Temporary, "{provider:?}: {err:?}");
         }
     }
 
@@ -535,14 +570,14 @@ mod tests {
             .send(&email(), soon())
             .await
             .unwrap_err();
-        assert!(err.permanent, "{err:?}");
+        assert_eq!(err.kind, Permanent, "{err:?}");
 
         stalled(503);
         let err = sender(EmailApi::Resend, api.url(), FROM)
             .send(&email(), soon())
             .await
             .unwrap_err();
-        assert!(!err.permanent, "{err:?}");
+        assert_eq!(err.kind, Temporary, "{err:?}");
     }
 
     #[tokio::test]
@@ -554,7 +589,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(!err.permanent, "{err:?}");
+        assert_eq!(err.kind, Temporary, "{err:?}");
         assert!(api.requests().is_empty());
     }
 
@@ -569,7 +604,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(!err.permanent, "{err:?}");
+        assert_eq!(err.kind, Temporary, "{err:?}");
         assert_eq!(api.requests().len(), 1);
         assert!(elsewhere.requests().is_empty(), "the key went elsewhere");
     }

@@ -7,10 +7,10 @@
 // test, as it should (ADR 0063).
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 
-use kernel::{Clock, SystemClock, TimeDelta, Timestamp};
+use kernel::{Clock, ErrorKind, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::{
-    DeliveryError, Email, EmailAddress, Message, Notification, NotificationRepository,
-    NotificationStatus, Subject,
+    Claim, DeliveryError, Email, EmailAddress, Message, Notification, NotificationId,
+    NotificationRepository, NotificationStatus, Subject,
 };
 use notifications_infrastructure::{InMemoryNotificationRepository, PgNotificationRepository};
 use platform::testing::with_read_only_reader;
@@ -19,15 +19,20 @@ use uuid::Uuid;
 
 kernel::contract_tests! {
     checks: [
-        claims_due_notifications_once_and_saves_outcomes,
-        a_failed_attempt_is_retried_after_the_back_off,
-        claims_the_longest_waiting_first_up_to_the_limit,
-        does_not_claim_what_is_not_due,
+        claims_a_due_notification_once_and_saves_its_outcome,
+        a_failed_try_leaves_the_notification_due_after_a_wait_with_its_count,
+        a_try_counted_with_no_outcome_is_claimed_again_with_its_count,
+        a_try_taken_back_leaves_the_notification_due_with_the_count_it_had,
+        says_when_a_notification_that_is_not_due_will_be,
+        finds_nothing_to_send_once_it_is_deleted,
+        finds_the_longest_overdue_first_up_to_the_limit_and_each_once,
+        finds_what_was_given_back_again_unless_it_has_changed,
         rejects_stale_results,
         rejects_results_saved_after_the_lease,
         deletes_every_email_addressed_to_someone,
         holds_a_claim_through_each_send,
-        one_given_back_is_due_at_once_with_no_try_counted,
+        holds_no_claim_that_a_send_could_outlive,
+        a_send_that_outlives_its_claim_keeps_other_workers_away,
         deletes_what_was_settled_first_and_nothing_pending,
     ];
 
@@ -38,6 +43,9 @@ kernel::contract_tests! {
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     postgres(pool: PgPool) => PgNotificationRepository::new(with_read_only_reader(pool));
 }
+
+/// What a send takes, where that is not what a check is about.
+const NO_TIME: TimeDelta = TimeDelta::zero();
 
 fn email_at(to: &str, at: Timestamp) -> Notification {
     let email = Email::new(
@@ -52,123 +60,311 @@ fn email_to(to: &str) -> Notification {
     email_at(to, SystemClock.now())
 }
 
-async fn claims_due_notifications_once_and_saves_outcomes(outbox: &dyn NotificationRepository) {
-    let notification = email_to("ada@example.com");
-    outbox.insert(&notification).await.expect("insert");
-    let now = SystemClock.now();
-    let lease = now + TimeDelta::minutes(5);
-
-    let mut claimed = outbox.claim_due(now, lease, 10).await.expect("claim");
-    let again = outbox.claim_due(now, lease, 10).await.expect("claim again");
-
-    assert_eq!(claimed.len(), 1);
-    assert_eq!(claimed[0].message(), notification.message());
-    assert_eq!(claimed[0].next_attempt_at(), lease);
-    assert!(
-        again.is_empty(),
-        "a leased notification is not claimed twice"
-    );
-
-    let mut delivered = claimed.remove(0);
-    delivered.record_delivery(now);
-    assert!(outbox.update(&delivered, lease, now).await.expect("update"));
-    let later = outbox
-        .claim_due(lease + TimeDelta::minutes(1), lease, 10)
-        .await
-        .expect("claim later");
-    assert!(
-        later.is_empty(),
-        "a sent notification is never claimed again"
-    );
+/// Claims the notification `id`, which must be due at `now`.
+async fn claim(
+    outbox: &dyn NotificationRepository,
+    id: NotificationId,
+    now: Timestamp,
+    lease: Timestamp,
+) -> Notification {
+    match outbox.claim(id, now, lease).await.expect("claim") {
+        Claim::Due(notification) => notification,
+        other => panic!("not due: {other:?}"),
+    }
 }
 
-/// A worker told to stop gives back what it claimed and did not try: its
-/// lease ends then, and the notification is claimed again before the lease
-/// would have run out, as it was.
-async fn one_given_back_is_due_at_once_with_no_try_counted(outbox: &dyn NotificationRepository) {
-    let notification = email_to("ada@example.com");
-    outbox.insert(&notification).await.expect("insert");
+async fn claims_a_due_notification_once_and_saves_its_outcome(outbox: &dyn NotificationRepository) {
+    let (notification, other) = (email_to("ada@example.com"), email_to("bob@example.com"));
+    for email in [&notification, &other] {
+        outbox.insert(email).await.expect("insert");
+    }
     let now = SystemClock.now();
     let lease = now + TimeDelta::minutes(5);
-    let mut claimed = outbox.claim_due(now, lease, 10).await.expect("claim");
 
-    let mut given_back = claimed.remove(0);
-    let back = SystemClock.now();
-    given_back.lease(back);
-    assert!(
-        outbox
-            .update(&given_back, lease, back)
-            .await
-            .expect("update")
-    );
-
+    let mut claimed = claim(outbox, notification.id(), now, lease).await;
     let again = outbox
-        .claim_due(SystemClock.now(), now + TimeDelta::minutes(10), 10)
+        .claim(notification.id(), now, lease + TimeDelta::minutes(1))
         .await
         .expect("claim again");
-    assert_eq!(again.len(), 1, "due before its lease would have run out");
-    assert_eq!(again[0].status(), NotificationStatus::Pending);
-    assert_eq!(again[0].attempts(), 0);
-    assert_eq!(again[0].message(), notification.message());
-}
 
-async fn a_failed_attempt_is_retried_after_the_back_off(outbox: &dyn NotificationRepository) {
-    outbox
-        .insert(&email_to("ada@example.com"))
-        .await
-        .expect("insert");
-    let now = SystemClock.now();
-    let lease = now + TimeDelta::minutes(5);
-    let mut claimed = outbox.claim_due(now, lease, 10).await.expect("claim");
+    assert_eq!(claimed.id(), notification.id());
+    assert_eq!(claimed.message(), notification.message());
+    assert_eq!(claimed.next_attempt_at(), lease);
+    assert_eq!(
+        again,
+        Claim::NotBefore(lease),
+        "one worker at a time holds it, and the others know until when"
+    );
+    let mut refused = claim(outbox, other.id(), now, lease).await;
 
-    let mut attempt = claimed.remove(0);
-    attempt.record_failure(&DeliveryError::temporary("timeout"), now);
-    assert!(outbox.update(&attempt, lease, now).await.expect("update"));
-
-    let retry = outbox
-        .claim_due(attempt.next_attempt_at(), now + TimeDelta::minutes(10), 10)
-        .await
-        .expect("claim retry");
-    assert_eq!(retry.len(), 1);
-    assert_eq!(retry[0].status(), NotificationStatus::Pending);
-    assert_eq!(retry[0].attempts(), 1);
-    assert_eq!(retry[0].last_error(), Some("timeout"));
-}
-
-async fn claims_the_longest_waiting_first_up_to_the_limit(outbox: &dyn NotificationRepository) {
-    let now = SystemClock.now();
-    let recent = email_at("recent@example.com", now);
-    let oldest = email_at("oldest@example.com", now - TimeDelta::hours(2));
-    let older = email_at("older@example.com", now - TimeDelta::hours(1));
-    for notification in [&recent, &oldest, &older] {
-        outbox.insert(notification).await.expect("insert");
+    claimed.record_delivery(now);
+    refused.record_failure(&DeliveryError::permanent("no such mailbox"), now);
+    let later = lease + TimeDelta::minutes(1);
+    for (settled, found) in [(&claimed, Claim::Settled), (&refused, Claim::GivenUp)] {
+        assert!(outbox.update(settled, lease, now).await.expect("update"));
+        assert_eq!(
+            outbox
+                .claim(settled.id(), later, later + TimeDelta::minutes(5))
+                .await
+                .expect("claim later"),
+            found,
+            "it is never claimed again"
+        );
     }
-    let lease = now + TimeDelta::minutes(5);
-
-    let first = outbox.claim_due(now, lease, 2).await.expect("claim");
-    let rest = outbox
-        .claim_due(now, lease, 2)
-        .await
-        .expect("claim the rest");
-
-    let ids = |claimed: &[Notification]| claimed.iter().map(Notification::id).collect::<Vec<_>>();
-    assert_eq!(ids(&first), [oldest.id(), older.id()]);
-    assert_eq!(ids(&rest), [recent.id()]);
 }
 
-async fn does_not_claim_what_is_not_due(outbox: &dyn NotificationRepository) {
+/// A worker's try: counted and saved, held through its send, then its
+/// outcome saved, all under one claim, which ends with it.
+async fn a_failed_try_leaves_the_notification_due_after_a_wait_with_its_count(
+    outbox: &dyn NotificationRepository,
+) {
+    let notification = email_to("ada@example.com");
+    outbox.insert(&notification).await.expect("insert");
     let now = SystemClock.now();
-    outbox
-        .insert(&email_at("later@example.com", now + TimeDelta::hours(1)))
-        .await
-        .expect("insert");
+    let lease = now + TimeDelta::minutes(5);
 
-    let claimed = outbox
-        .claim_due(now, now + TimeDelta::minutes(5), 10)
+    let mut attempt = claim(outbox, notification.id(), now, lease).await;
+    assert!(attempt.start_try());
+    assert!(
+        outbox
+            .update(&attempt, lease, now)
+            .await
+            .expect("count the try")
+    );
+    let sending = outbox
+        .hold_claimed(attempt.id(), lease, now, NO_TIME)
+        .await
+        .expect("hold")
+        .expect("still claimed once its try is counted");
+    drop(sending);
+    attempt.record_failure(&DeliveryError::temporary("timeout"), now);
+    assert!(
+        outbox
+            .update(&attempt, lease, now)
+            .await
+            .expect("save the outcome")
+    );
+
+    let due_at = attempt.next_attempt_at();
+    assert!(due_at > now, "it waits before its next try");
+    assert_eq!(
+        outbox
+            .claim(notification.id(), now, lease)
+            .await
+            .expect("claim too soon"),
+        Claim::NotBefore(due_at),
+        "whichever job comes"
+    );
+    let retry = claim(outbox, notification.id(), due_at, lease).await;
+    assert_eq!(retry.status(), NotificationStatus::Pending);
+    assert_eq!(retry.attempts(), 1);
+    assert_eq!(retry.last_error(), Some("timeout"));
+    assert_eq!(retry.message(), notification.message(), "with its body");
+}
+
+/// A try whose outcome is never saved, as when its worker stops mid-send,
+/// leaves the notification claimed until its lease runs out, and then due,
+/// with that try counted.
+async fn a_try_counted_with_no_outcome_is_claimed_again_with_its_count(
+    outbox: &dyn NotificationRepository,
+) {
+    let notification = email_to("ada@example.com");
+    outbox.insert(&notification).await.expect("insert");
+    let now = SystemClock.now();
+    let lease = now + TimeDelta::minutes(5);
+    let mut claimed = claim(outbox, notification.id(), now, lease).await;
+
+    assert!(claimed.start_try());
+    assert!(
+        outbox
+            .update(&claimed, lease, now)
+            .await
+            .expect("count the try")
+    );
+
+    assert_eq!(
+        outbox
+            .claim(notification.id(), now, lease)
+            .await
+            .expect("claim again"),
+        Claim::NotBefore(lease),
+        "still claimed until its lease runs out"
+    );
+    let again = claim(
+        outbox,
+        notification.id(),
+        lease,
+        lease + TimeDelta::minutes(5),
+    )
+    .await;
+    assert_eq!(again.status(), NotificationStatus::Pending);
+    assert_eq!(again.attempts(), 1, "the try counts");
+    assert_eq!(
+        again.message(),
+        notification.message(),
+        "with its body, to be sent again"
+    );
+}
+
+/// A try that ended before its send, taken back under the claim it was made
+/// with.
+async fn a_try_taken_back_leaves_the_notification_due_with_the_count_it_had(
+    outbox: &dyn NotificationRepository,
+) {
+    let notification = email_to("ada@example.com");
+    outbox.insert(&notification).await.expect("insert");
+    let now = SystemClock.now();
+    let lease = now + TimeDelta::minutes(5);
+    let mut claimed = claim(outbox, notification.id(), now, lease).await;
+    assert!(claimed.start_try());
+    assert!(
+        outbox
+            .update(&claimed, lease, now)
+            .await
+            .expect("count the try")
+    );
+
+    claimed.take_back_try(now);
+    assert!(
+        outbox
+            .update(&claimed, lease, now)
+            .await
+            .expect("take it back")
+    );
+
+    let again = claim(outbox, notification.id(), now, lease).await;
+    assert_eq!(again.attempts(), 0, "it does not count");
+    assert_eq!(again.message(), notification.message(), "with its body");
+}
+
+async fn says_when_a_notification_that_is_not_due_will_be(outbox: &dyn NotificationRepository) {
+    let now = SystemClock.now();
+    let due_at = now + TimeDelta::hours(1);
+    let later = email_at("later@example.com", due_at);
+    outbox.insert(&later).await.expect("insert");
+
+    let found = outbox
+        .claim(later.id(), now, now + TimeDelta::minutes(5))
         .await
         .expect("claim");
 
-    assert!(claimed.is_empty());
+    assert_eq!(found, Claim::NotBefore(due_at));
+    claim(outbox, later.id(), due_at, due_at + TimeDelta::minutes(5)).await;
+}
+
+async fn finds_nothing_to_send_once_it_is_deleted(outbox: &dyn NotificationRepository) {
+    let now = SystemClock.now();
+    let erased = email_at("ada@example.com", now);
+    outbox.insert(&erased).await.expect("insert");
+    let deleted = outbox
+        .delete_addressed_to(Uuid::now_v7(), "ada@example.com", now)
+        .await
+        .expect("erase");
+    assert_eq!(deleted, 1);
+
+    let found = outbox
+        .claim(erased.id(), now, now + TimeDelta::minutes(5))
+        .await
+        .expect("claim");
+
+    assert_eq!(found, Claim::Settled);
+}
+
+/// The sweep of emails that no job has sent for a while: each is found once
+/// it has been due for long enough, by one sweep, and not again until it
+/// has been due for as long as it had existed.
+async fn finds_the_longest_overdue_first_up_to_the_limit_and_each_once(
+    outbox: &dyn NotificationRepository,
+) {
+    let now = SystemClock.now();
+    let (hours_ago, in_hours) = (
+        |hours| now - TimeDelta::hours(hours),
+        |hours| now + TimeDelta::hours(hours),
+    );
+    let recent = email_at("recent@example.com", hours_ago(1));
+    let oldest = email_at("oldest@example.com", hours_ago(4));
+    let older = email_at("older@example.com", hours_ago(3));
+    let held = email_at("held@example.com", hours_ago(5));
+    let sent = email_at("sent@example.com", hours_ago(5));
+    let last = email_at("last@example.com", hours_ago(2));
+    for notification in [&recent, &oldest, &older, &held, &sent, &last] {
+        outbox.insert(notification).await.expect("insert");
+    }
+    let lease = now + TimeDelta::minutes(5);
+    claim(outbox, held.id(), now, lease).await;
+    let mut delivered = claim(outbox, sent.id(), now, lease).await;
+    delivered.record_delivery(now);
+    assert!(outbox.update(&delivered, lease, now).await.expect("update"));
+
+    let take = |due_before, at, limit| outbox.take_overdue(due_before, at, limit);
+    let mut first = take(hours_ago(2), now, 2).await.expect("take");
+    let rest = take(hours_ago(2), now, 2).await.expect("take the rest");
+    let none = take(hours_ago(2), now, 2).await.expect("take again");
+
+    first.sort();
+    let mut longest = vec![oldest.id(), older.id()];
+    longest.sort();
+    assert_eq!(first, longest, "the two that waited the longest");
+    assert_eq!(rest, [last.id()], "due for two hours to the moment");
+    assert_eq!(none, [], "each once, and none that is held or settled");
+    // Each is due from now on, for the job that the sweep queues. Two hours
+    // from now, the one that is two hours old is overdue again, and so is
+    // the one that was not yet; two hours later, the two older ones are.
+    let mut again = take(now, in_hours(2), 10).await.expect("take again");
+    again.sort();
+    let mut overdue = vec![last.id(), recent.id()];
+    overdue.sort();
+    assert_eq!(again, overdue);
+    let mut again = take(in_hours(2), in_hours(4), 10)
+        .await
+        .expect("take the older ones again");
+    again.sort();
+    assert_eq!(again, longest);
+    claim(outbox, oldest.id(), in_hours(4), in_hours(5)).await;
+}
+
+/// The sweep gives back what it could queue no job for, and the next finds
+/// it, but for what a job claimed meanwhile or another sweep took since.
+async fn finds_what_was_given_back_again_unless_it_has_changed(
+    outbox: &dyn NotificationRepository,
+) {
+    let now = SystemClock.now();
+    let (waiting, claimed) = (
+        email_at("waiting@example.com", now - TimeDelta::hours(1)),
+        email_at("claimed@example.com", now - TimeDelta::hours(1)),
+    );
+    for notification in [&waiting, &claimed] {
+        outbox.insert(notification).await.expect("insert");
+    }
+    let take = |at| outbox.take_overdue(at - TimeDelta::minutes(10), at, 10);
+    let taken = take(now).await.expect("take");
+    assert_eq!(taken.len(), 2);
+    let lease = now + TimeDelta::hours(2);
+    claim(outbox, claimed.id(), now, lease).await;
+
+    outbox
+        .give_back_overdue(&taken, now)
+        .await
+        .expect("give back");
+
+    let later = now + TimeDelta::minutes(1);
+    let found = take(later).await.expect("take again");
+    assert_eq!(found, [waiting.id()], "at once");
+    assert_eq!(
+        outbox
+            .claim(claimed.id(), later, lease)
+            .await
+            .expect("claim"),
+        Claim::NotBefore(lease),
+        "the other is still claimed"
+    );
+    outbox
+        .give_back_overdue(&taken, now)
+        .await
+        .expect("give back what another sweep took since");
+    let even_later = later + TimeDelta::minutes(11);
+    let found = take(even_later).await.expect("take once more");
+    assert_eq!(found, [], "it is that sweep's");
 }
 
 async fn rejects_stale_results(outbox: &dyn NotificationRepository) {
@@ -177,11 +373,7 @@ async fn rejects_stale_results(outbox: &dyn NotificationRepository) {
     let now = SystemClock.now();
     let first = now + TimeDelta::seconds(5);
     let second = first + TimeDelta::seconds(5);
-    let mut stale = outbox
-        .claim_due(now, first, 1)
-        .await
-        .expect("claim first lease")
-        .remove(0);
+    let mut stale = claim(outbox, notification.id(), now, first).await;
     stale.record_delivery(first);
     assert!(
         !outbox
@@ -189,11 +381,7 @@ async fn rejects_stale_results(outbox: &dyn NotificationRepository) {
             .await
             .expect("reject an expired lease even without a reclaim")
     );
-    let mut current = outbox
-        .claim_due(first, second, 1)
-        .await
-        .expect("claim second lease")
-        .remove(0);
+    let mut current = claim(outbox, notification.id(), first, second).await;
     assert!(
         !outbox
             .update(&stale, first, now)
@@ -216,11 +404,7 @@ async fn rejects_results_saved_after_the_lease(outbox: &dyn NotificationReposito
     outbox.insert(&notification).await.expect("queue email");
     let now = SystemClock.now();
     let lease = now + TimeDelta::milliseconds(50);
-    let mut claimed = outbox
-        .claim_due(now, lease, 1)
-        .await
-        .expect("claim")
-        .remove(0);
+    let mut claimed = claim(outbox, notification.id(), now, lease).await;
     claimed.record_delivery(now);
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(
@@ -240,21 +424,20 @@ async fn holds_a_claim_through_each_send(outbox: &dyn NotificationRepository) {
         outbox.insert(email).await.expect("insert");
     }
     let lease = now + TimeDelta::minutes(5);
-    let claimed = outbox.claim_due(now, lease, 10).await.expect("claim");
-    assert!(
-        claimed
-            .iter()
-            .any(|email| email.id() == hers.id() && email.account_id() == Some(ada)),
+    assert_eq!(
+        claim(outbox, hers.id(), now, lease).await.account_id(),
+        Some(ada),
         "the account it is about is kept"
     );
+    let mut sent = claim(outbox, new_accounts.id(), now, lease).await;
     // A worker sends each, holding it until the send has ended.
     let sending_hers = outbox
-        .hold_claimed(hers.id(), lease, now)
+        .hold_claimed(hers.id(), lease, now, NO_TIME)
         .await
         .expect("hold")
         .expect("hers may be sent");
     let sending_theirs = outbox
-        .hold_claimed(new_accounts.id(), lease, now)
+        .hold_claimed(new_accounts.id(), lease, now, NO_TIME)
         .await
         .expect("hold")
         .expect("the new account's may be sent");
@@ -283,7 +466,7 @@ async fn holds_a_claim_through_each_send(outbox: &dyn NotificationRepository) {
     assert_eq!(erased, 1, "only hers, claimed as it is");
     assert!(
         outbox
-            .hold_claimed(hers.id(), lease, now)
+            .hold_claimed(hers.id(), lease, now, NO_TIME)
             .await
             .expect("hold")
             .is_none(),
@@ -291,7 +474,7 @@ async fn holds_a_claim_through_each_send(outbox: &dyn NotificationRepository) {
     );
     assert!(
         outbox
-            .hold_claimed(new_accounts.id(), lease, now)
+            .hold_claimed(new_accounts.id(), lease, now, NO_TIME)
             .await
             .expect("hold")
             .is_some(),
@@ -299,7 +482,12 @@ async fn holds_a_claim_through_each_send(outbox: &dyn NotificationRepository) {
     );
     assert!(
         outbox
-            .hold_claimed(new_accounts.id(), lease + TimeDelta::seconds(1), now)
+            .hold_claimed(
+                new_accounts.id(),
+                lease + TimeDelta::seconds(1),
+                now,
+                NO_TIME
+            )
             .await
             .expect("hold")
             .is_none(),
@@ -307,7 +495,7 @@ async fn holds_a_claim_through_each_send(outbox: &dyn NotificationRepository) {
     );
     assert!(
         outbox
-            .hold_claimed(new_accounts.id(), lease, lease)
+            .hold_claimed(new_accounts.id(), lease, lease, NO_TIME)
             .await
             .expect("hold")
             .is_none(),
@@ -316,14 +504,10 @@ async fn holds_a_claim_through_each_send(outbox: &dyn NotificationRepository) {
 
     // Saving the outcome of a send is a write too: it waits for the send.
     let sending = outbox
-        .hold_claimed(new_accounts.id(), lease, now)
+        .hold_claimed(new_accounts.id(), lease, now, NO_TIME)
         .await
         .expect("hold")
         .expect("still claimed");
-    let mut sent = claimed
-        .into_iter()
-        .find(|email| email.id() == new_accounts.id())
-        .expect("claimed");
     sent.record_delivery(now);
     let mut saving = std::pin::pin!(outbox.update(&sent, lease, now));
     assert!(
@@ -339,6 +523,84 @@ async fn holds_a_claim_through_each_send(outbox: &dyn NotificationRepository) {
             .expect("then it is saved")
             .expect("update")
     );
+}
+
+/// The claim must last for as long as the send may, by the worker's clock
+/// and by the store's own.
+async fn holds_no_claim_that_a_send_could_outlive(outbox: &dyn NotificationRepository) {
+    let notification = email_to("ada@example.com");
+    outbox.insert(&notification).await.expect("insert");
+    let now = SystemClock.now();
+    let lease = now + TimeDelta::minutes(5);
+    claim(outbox, notification.id(), now, lease).await;
+    let behind = now - TimeDelta::minutes(2);
+    let ahead = now + TimeDelta::minutes(2);
+
+    for (now, minutes, held) in [
+        (now, 4, true),
+        (now, 5, false),
+        // By their own clocks, this worker's claim lasts for 7 minutes, and
+        // that one's for 3. By the store's, it lasts for 5.
+        (behind, 4, true),
+        (behind, 6, false),
+        (ahead, 2, true),
+        (ahead, 4, false),
+    ] {
+        let hold = outbox
+            .hold_claimed(notification.id(), lease, now, TimeDelta::minutes(minutes))
+            .await
+            .expect("hold");
+        assert_eq!(hold.is_some(), held, "at {now}, for {minutes} minutes");
+    }
+}
+
+/// A worker that stalled in a send past the end of its claim still holds
+/// the notification: no other sends it meanwhile, or waits for it.
+async fn a_send_that_outlives_its_claim_keeps_other_workers_away(
+    outbox: &dyn NotificationRepository,
+) {
+    let notification = email_to("ada@example.com");
+    outbox.insert(&notification).await.expect("insert");
+    let now = SystemClock.now();
+    let lease = now + TimeDelta::milliseconds(200);
+    claim(outbox, notification.id(), now, lease).await;
+    let sending = outbox
+        .hold_claimed(notification.id(), lease, now, NO_TIME)
+        .await
+        .expect("hold")
+        .expect("claimed");
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+    let after = SystemClock.now();
+    let next = after + TimeDelta::minutes(5);
+    assert_eq!(
+        outbox
+            .claim(notification.id(), after, next)
+            .await
+            .expect("claim"),
+        Claim::NotBefore(lease),
+        "a time that has passed: ask again soon"
+    );
+    let overdue = outbox
+        .take_overdue(after, after + TimeDelta::minutes(1), 10)
+        .await
+        .expect("take");
+    assert_eq!(overdue, [], "nor does a sweep find it");
+
+    drop(sending);
+    // On Postgres, a hold ends a moment after it is dropped.
+    let claimed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match outbox.claim(notification.id(), after, next).await {
+                Ok(Claim::NotBefore(at)) if at == lease => tokio::task::yield_now().await,
+                claimed => break claimed,
+            }
+        }
+    })
+    .await
+    .expect("nobody holds it any more")
+    .expect("claim");
+    assert!(matches!(claimed, Claim::Due(_)), "{claimed:?}");
 }
 
 async fn deletes_every_email_addressed_to_someone(outbox: &dyn NotificationRepository) {
@@ -370,12 +632,10 @@ async fn deletes_every_email_addressed_to_someone(outbox: &dyn NotificationRepos
     }
     let now = SystemClock.now() + TimeDelta::seconds(1);
     let lease = now + TimeDelta::minutes(5);
-    for mut claimed in outbox.claim_due(now, lease, 10).await.expect("claim") {
-        if claimed.id() == sent.id() {
-            claimed.record_delivery(now);
-            assert!(outbox.update(&claimed, lease, now).await.expect("update"));
-        }
-    }
+    claim(outbox, pending.id(), now, lease).await;
+    let mut delivered = claim(outbox, sent.id(), now, lease).await;
+    delivered.record_delivery(now);
+    assert!(outbox.update(&delivered, lease, now).await.expect("update"));
 
     assert_eq!(
         outbox
@@ -394,21 +654,25 @@ async fn deletes_every_email_addressed_to_someone(outbox: &dyn NotificationRepos
     );
 
     let after = lease + TimeDelta::minutes(1);
-    let mut left: Vec<_> = outbox
-        .claim_due(after, after + TimeDelta::minutes(5), 10)
-        .await
-        .expect("claim")
-        .iter()
-        .map(|notification| (notification.id(), notification.account_id()))
-        .collect();
-    left.sort();
-    let mut kept = vec![
-        (bobs.id(), Some(bob)),
-        (new_adas.id(), Some(new_ada)),
-        (later.id(), None),
-    ];
-    kept.sort();
-    assert_eq!(left, kept, "the account each is about is kept too");
+    let next = after + TimeDelta::minutes(5);
+    for gone in [&pending, &sent, &late, &old_address] {
+        assert_eq!(
+            outbox.claim(gone.id(), after, next).await.expect("claim"),
+            Claim::Settled,
+            "hers is gone"
+        );
+    }
+    for (kept, about) in [
+        (&bobs, Some(bob)),
+        (&new_adas, Some(new_ada)),
+        (&later, None),
+    ] {
+        assert_eq!(
+            claim(outbox, kept.id(), after, next).await.account_id(),
+            about,
+            "the account each is about is kept too"
+        );
+    }
 }
 
 /// Sent and failed notifications are deleted once settled before the time
@@ -418,44 +682,29 @@ async fn deletes_what_was_settled_first_and_nothing_pending(outbox: &dyn Notific
     // An outcome is saved only while its lease holds, by the store's clock
     // too: the leases end in the real future.
     let (first_lease, second_lease) = (now + TimeDelta::minutes(5), now + TimeDelta::minutes(6));
-    let settle = |mut notification: Notification, lease| async move {
-        let Message::Email(email) = notification.message().clone();
-        match email.to().as_str() {
-            "sent@example.com" => notification.record_delivery(now),
+    let settle = async |to: &str, lease| {
+        let queued = email_at(to, now);
+        outbox.insert(&queued).await.expect("insert");
+        let mut claimed = claim(outbox, queued.id(), now, lease).await;
+        match to {
+            "sent@example.com" => claimed.record_delivery(now),
             "failed@example.com" => {
-                notification.record_failure(&DeliveryError::permanent("no such mailbox"), now);
+                claimed.record_failure(&DeliveryError::permanent("no such mailbox"), now);
             }
             "busy@example.com" => {
-                notification.record_failure(&DeliveryError::temporary("busy"), now);
+                claimed.record_failure(&DeliveryError::temporary("busy"), now);
             }
             // Still held by its worker.
-            _ => return,
+            _ => return queued.id(),
         }
-        assert!(
-            outbox
-                .update(&notification, lease, now)
-                .await
-                .expect("update")
-        );
+        assert!(outbox.update(&claimed, lease, now).await.expect("update"));
+        queued.id()
     };
 
-    outbox
-        .insert(&email_at("sent@example.com", now))
-        .await
-        .expect("insert");
-    for claimed in outbox.claim_due(now, first_lease, 10).await.expect("claim") {
-        settle(claimed, first_lease).await;
-    }
-    for to in ["failed@example.com", "busy@example.com", "held@example.com"] {
-        outbox.insert(&email_at(to, now)).await.expect("insert");
-    }
-    for claimed in outbox
-        .claim_due(now, second_lease, 10)
-        .await
-        .expect("claim")
-    {
-        settle(claimed, second_lease).await;
-    }
+    settle("sent@example.com", first_lease).await;
+    settle("failed@example.com", second_lease).await;
+    let busy = settle("busy@example.com", second_lease).await;
+    let held = settle("held@example.com", second_lease).await;
 
     let delete = |before, limit| outbox.delete_settled(before, limit);
     assert_eq!(
@@ -478,17 +727,83 @@ async fn deletes_what_was_settled_first_and_nothing_pending(outbox: &dyn Notific
         "never a pending one"
     );
 
-    let pending = outbox
-        .claim_due(much_later, much_later + TimeDelta::minutes(5), 10)
+    let mut pending = outbox
+        .take_overdue(much_later, much_later, 10)
         .await
-        .expect("claim");
-    let mut recipients: Vec<String> = pending
-        .iter()
-        .map(|notification| {
-            let Message::Email(email) = notification.message();
-            email.to().as_str().to_owned()
-        })
-        .collect();
-    recipients.sort();
-    assert_eq!(recipients, ["busy@example.com", "held@example.com"]);
+        .expect("take");
+    pending.sort();
+    let mut left = vec![busy, held];
+    left.sort();
+    assert_eq!(pending, left);
+}
+
+/// How long it waits for whoever holds a notification.
+mod patience {
+    use std::time::Duration;
+
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            waits_for_whoever_holds_it_for_seconds_only,
+            waits_to_save_an_outcome_for_over_5_seconds,
+        ];
+
+        // Its clock jumps ahead whenever nothing but time is waited for.
+        #[tokio::test(start_paused = true)]
+        in_memory() => InMemoryNotificationRepository::default();
+
+        #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => PgNotificationRepository::new(with_read_only_reader(pool));
+    }
+
+    /// Else a try would wait until its job's timeout ends it, and count.
+    async fn waits_for_whoever_holds_it_for_seconds_only(outbox: &dyn NotificationRepository) {
+        let notification = email_to("ada@example.com");
+        outbox.insert(&notification).await.expect("insert");
+        let now = SystemClock.now();
+        let lease = now + TimeDelta::minutes(5);
+        let claimed = claim(outbox, notification.id(), now, lease).await;
+        let _held = outbox
+            .hold_claimed(notification.id(), lease, now, NO_TIME)
+            .await
+            .expect("hold")
+            .expect("claimed");
+
+        let waited = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                outbox.update(&claimed, lease, now),
+                outbox.hold_claimed(notification.id(), lease, now, NO_TIME),
+            )
+        });
+        let (saved, held) = waited.await.expect("each ends");
+
+        assert_eq!(saved.expect_err("held").kind(), ErrorKind::Internal);
+        let held = held.map(|hold| hold.is_some()).expect_err("held");
+        assert_eq!(held.kind(), ErrorKind::Internal);
+    }
+
+    /// Else an email that went out while a migration waits for its lock, 5
+    /// seconds at most, would go out again.
+    async fn waits_to_save_an_outcome_for_over_5_seconds(outbox: &dyn NotificationRepository) {
+        let notification = email_to("ada@example.com");
+        outbox.insert(&notification).await.expect("insert");
+        let now = SystemClock.now();
+        let lease = now + TimeDelta::minutes(5);
+        let mut sent = claim(outbox, notification.id(), now, lease).await;
+        sent.record_delivery(now);
+        let held = outbox
+            .hold_claimed(notification.id(), lease, now, NO_TIME)
+            .await
+            .expect("hold")
+            .expect("claimed");
+
+        let (saved, ()) = tokio::join!(outbox.update(&sent, lease, now), async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(held);
+        });
+
+        assert!(saved.expect("it waits"), "saved");
+    }
 }

@@ -1,14 +1,17 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, PoisonError, RwLock},
 };
 
 use async_trait::async_trait;
 use jobs_domain::{
-    ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease, QueuedJob,
+    ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease,
+    QueuedJob, UniqueKey, UniqueKeys,
 };
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 use uuid::Uuid;
+
+use crate::wait::Wait;
 
 /// [`JobQueue`] kept in memory, for tests and for running the server
 /// without a database. Behaves like [`PgJobQueue`](crate::PgJobQueue),
@@ -106,7 +109,7 @@ impl JobQueue for InMemoryJobQueue {
         &self,
         job: &ClaimedJob,
         run_at: Timestamp,
-        since: Timestamp,
+        since: Option<Timestamp>,
     ) -> Result<(), AppError> {
         let mut jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = jobs
@@ -120,7 +123,7 @@ impl JobQueue for InMemoryJobQueue {
                 run_at,
                 job.attempts().saturating_sub(1),
                 job.last_error(),
-                Some(since),
+                since,
             );
             entry.lease = None;
         }
@@ -153,6 +156,99 @@ fn with(
         job.trace().map(str::to_owned),
         passed_over_at,
     )
+    .with_unique_key(job.unique_key())
+}
+
+/// [`UniqueKeys`] kept in memory, for tests and for running the server
+/// without a database. Behaves like [`PgUniqueKeys`](crate::PgUniqueKeys):
+/// the lock gives a key to one of the calls made at once.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryUniqueKeys {
+    keys: Arc<Mutex<HashMap<(String, UniqueKey), Held>>>,
+}
+
+/// What holds a key of a kind: a job, queued or about to be, until the key
+/// expires.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    job: JobId,
+    queued: bool,
+    expires_at: Timestamp,
+}
+
+impl InMemoryUniqueKeys {
+    /// Gives `key` to `job` if it is free, and returns what holds it then.
+    fn take_if_free(
+        &self,
+        kind: &str,
+        key: UniqueKey,
+        job: JobId,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Held {
+        let taken = Held {
+            job,
+            queued: false,
+            expires_at: until,
+        };
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = keys.entry((kind.to_owned(), key)).or_insert(taken);
+        if held.expires_at <= now {
+            *held = taken;
+        }
+        *held
+    }
+}
+
+#[async_trait]
+impl UniqueKeys for InMemoryUniqueKeys {
+    async fn take(
+        &self,
+        kind: &str,
+        key: UniqueKey,
+        job: JobId,
+        now: Timestamp,
+        until: Timestamp,
+    ) -> Result<JobId, AppError> {
+        let mut wait = Wait::new();
+        loop {
+            // The other job's key may expire meanwhile.
+            let held = self.take_if_free(kind, key, job, now + wait.so_far(), until);
+            if held.job == job || held.queued {
+                return Ok(held.job);
+            }
+            wait.for_the_queuing_of(held.job).await?;
+        }
+    }
+
+    async fn refresh(
+        &self,
+        held: &[(&str, UniqueKey, JobId)],
+        until: Timestamp,
+    ) -> Result<(), AppError> {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        for (kind, key, job) in held {
+            if let Some(held) = keys
+                .get_mut(&((*kind).to_owned(), *key))
+                .filter(|held| held.job == *job)
+            {
+                held.queued = true;
+                held.expires_at = held.expires_at.max(until);
+            }
+        }
+        Ok(())
+    }
+
+    async fn release(&self, held: &[(&str, UniqueKey, JobId)]) -> Result<(), AppError> {
+        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        for (kind, key, job) in held {
+            let slot = ((*kind).to_owned(), *key);
+            if keys.get(&slot).is_some_and(|held| held.job == *job) {
+                keys.remove(&slot);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// [`DeadJobRepository`] and [`ChangeLog`] kept in memory, for tests and

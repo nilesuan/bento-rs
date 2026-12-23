@@ -203,7 +203,7 @@ mod tests {
             &self,
             job: &ClaimedJob,
             run_at: Timestamp,
-            since: Timestamp,
+            since: Option<Timestamp>,
         ) -> Result<(), AppError> {
             self.queue.pass_over(job, run_at, since).await
         }
@@ -230,6 +230,7 @@ mod tests {
         let outcome = FinishJob::new(
             queue.clone(),
             jobs.dead.clone(),
+            jobs.keys.clone(),
             Arc::new(FixedClock(at(1))),
         )
         .execute(&claims[0], Err(gone))
@@ -306,6 +307,7 @@ mod tests {
             jobs.queue.clone(),
             jobs.dead.clone(),
             jobs.dead.clone(),
+            jobs.keys.clone(),
             JobCatalog::new([crate::testing::SEND_RECEIPT]).unwrap(),
             Arc::new(kernel::FixedClock(at(60))),
             kernel::TimeDelta::days(90),

@@ -1,9 +1,19 @@
 //! Signing up, signing in, sessions, email links and access tokens.
 
-use axum::http::{Method, StatusCode, header};
-use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
-use crate::support::{PASSWORD, TestApp, TestUser};
+use async_trait::async_trait;
+use axum::http::{Method, StatusCode, header};
+use identity_domain::{RevokedTokens, SessionId};
+use identity_infrastructure::InMemoryRevokedTokens;
+use kernel::{AppError, TimeDelta, Timestamp};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::support::{PASSWORD, TestApp, TestUser, jwt_settings};
 
 #[tokio::test]
 async fn signing_up_returns_a_session_that_is_never_cached() {
@@ -128,6 +138,131 @@ async fn signing_out_ends_the_session_and_its_access_tokens_at_once() {
         app.get_as(&other_session, "/api/v1/users/me").await.status,
         StatusCode::OK,
         "another session goes on"
+    );
+}
+
+/// A list of revoked tokens that refuses to write while it is told to, as
+/// a Redis server whose ACL stopped allowing the list's script under
+/// running instances, and reads all along.
+#[derive(Default)]
+struct RefusedWhileTold {
+    list: InMemoryRevokedTokens,
+    refusing: AtomicBool,
+}
+
+impl RefusedWhileTold {
+    fn refuse(&self, refusing: bool) {
+        self.refusing.store(refusing, Ordering::SeqCst);
+    }
+
+    fn written(&self) -> Result<(), AppError> {
+        if self.refusing.load(Ordering::SeqCst) {
+            Err(AppError::internal(
+                "NOPERM this user has no permissions to run the 'eval' command",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[async_trait]
+impl RevokedTokens for RefusedWhileTold {
+    async fn begin(&self) -> Result<(), AppError> {
+        self.list.begin().await
+    }
+
+    async fn revoke_sessions(
+        &self,
+        sessions: &[SessionId],
+        ttl: TimeDelta,
+    ) -> Result<(), AppError> {
+        self.written()?;
+        self.list.revoke_sessions(sessions, ttl).await
+    }
+
+    async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError> {
+        self.written()?;
+        self.list.revoke_principal(principal, ttl).await
+    }
+
+    async fn is_revoked(
+        &self,
+        principal: Uuid,
+        session: Option<SessionId>,
+        issued_at: Timestamp,
+    ) -> Result<bool, AppError> {
+        self.list.is_revoked(principal, session, issued_at).await
+    }
+}
+
+#[tokio::test]
+async fn a_sign_out_that_the_list_refuses_is_listed_by_a_job_once_it_answers() {
+    let list = Arc::new(RefusedWhileTold::default());
+    let app = TestApp::with_revoked_tokens(list.clone()).await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    list.refuse(true);
+
+    let rest = app
+        .post(
+            "/api/v1/auth/sign-out",
+            json!({ "refreshToken": ada.refresh_token }),
+        )
+        .await;
+    let graphql = app
+        .graphql(
+            "mutation($token: String!) { signOut(refreshToken: $token) }",
+            json!({ "token": bob.refresh_token }),
+        )
+        .await;
+
+    assert_eq!(rest.status, StatusCode::INTERNAL_SERVER_ERROR, "{rest:?}");
+    assert_eq!(rest.body["code"], "internal", "as before");
+    assert_eq!(
+        graphql["errors"][0]["extensions"]["reason"], "internal",
+        "{graphql}"
+    );
+    // A client that tries again gets the same answer, and queues nothing.
+    for _ in 0..2 {
+        let again = app
+            .post(
+                "/api/v1/auth/sign-out",
+                json!({ "refreshToken": ada.refresh_token }),
+            )
+            .await;
+        assert_eq!(again.status, StatusCode::INTERNAL_SERVER_ERROR, "{again:?}");
+    }
+    for user in [&ada, &bob] {
+        assert_eq!(
+            app.get_as(user, "/api/v1/users/me").await.status,
+            StatusCode::OK,
+            "not listed yet"
+        );
+    }
+    let tried = app.run_jobs().await;
+    assert_eq!(tried, 2, "a job for each, tried while the list refuses");
+    assert_eq!(
+        app.get_as(&ada, "/api/v1/users/me").await.status,
+        StatusCode::OK,
+        "still not listed"
+    );
+
+    // The list answers again. The jobs' next tries list the sessions,
+    // without a second sign-out.
+    list.refuse(false);
+    app.advance(TimeDelta::minutes(1));
+    assert_eq!(app.run_jobs().await, 2);
+
+    for user in [&ada, &bob] {
+        let me = app.get_as(user, "/api/v1/users/me").await;
+        assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{me:?}");
+    }
+    let carol = app.sign_up("carol@example.com").await;
+    assert_eq!(
+        app.get_as(&carol, "/api/v1/users/me").await.status,
+        StatusCode::OK,
+        "others go on"
     );
 }
 
@@ -294,4 +429,74 @@ async fn a_bad_access_token_makes_the_caller_anonymous() {
         )
         .await;
     assert!(without.headers.get("www-authenticate").is_none());
+}
+
+/// ADR 0085: a new `AUTH_JWT_SECRET` reads the tokens of the secret that
+/// it replaced while `AUTH_JWT_PREVIOUS_SECRETS` lists it, and signs with
+/// itself alone. Once the old one is not listed, as after a leak, its
+/// tokens are refused.
+#[tokio::test]
+async fn a_new_jwt_secret_reads_the_old_ones_tokens_while_it_is_listed() {
+    let (old, new) = ("secret".repeat(6), "hunter2".repeat(5));
+    let before = TestApp::with_jwt_secrets(&old, &[]).await;
+    let ada = before.sign_up("ada@example.com").await;
+    let orders = before.get_as(&ada, "/api/v1/orders").await;
+    assert_eq!(orders.status, StatusCode::OK, "{orders:?}");
+
+    // The app again, as a restart with the new secret makes it.
+    let rotated = TestApp::with_jwt_secrets(&new, &[&old]).await;
+
+    let orders = rotated.get_as(&ada, "/api/v1/orders").await;
+    assert_eq!(orders.status, StatusCode::OK, "{orders:?}");
+    let bob = rotated.sign_up("bob@example.com").await;
+    let orders = before.get_as(&bob, "/api/v1/orders").await;
+    assert_eq!(
+        orders.status,
+        StatusCode::UNAUTHORIZED,
+        "signed with the new secret, which the old alone does not read: {orders:?}"
+    );
+
+    // Again, without the old one.
+    let replaced = TestApp::with_jwt_secrets(&new, &[]).await;
+
+    let orders = replaced.get_as(&ada, "/api/v1/orders").await;
+    assert_eq!(orders.status, StatusCode::UNAUTHORIZED, "{orders:?}");
+    assert_eq!(
+        orders.headers[header::WWW_AUTHENTICATE],
+        r#"Bearer error="invalid_token""#
+    );
+    let orders = replaced.get_as(&bob, "/api/v1/orders").await;
+    assert_eq!(orders.status, StatusCode::OK, "{orders:?}");
+}
+
+/// The server does not start with a previous secret that is the current
+/// one, shorter than 32 bytes, or the example once published, and says
+/// which setting and which of its secrets, never the secret.
+#[tokio::test]
+async fn a_previous_jwt_secret_that_cannot_be_one_stops_the_server_unshown() {
+    let secret = "secret".repeat(6);
+    let published = "local-development-only-change-me-0123456789";
+    for (previous, why) in [
+        (secret.as_str(), "number 1 is the current secret"),
+        ("hunter2", "number 1 must be at least 32 bytes long"),
+        (published, "number 1 is the example once published"),
+    ] {
+        let err = server::Modules::in_memory_with(
+            &jwt_settings(&secret, &[previous]),
+            std::sync::Arc::new(notifications_infrastructure::LogEmailSender),
+            std::sync::Arc::new(files_infrastructure::InMemoryBlobStore::default()),
+            std::sync::Arc::new(kernel::SystemClock),
+        )
+        .await
+        .err()
+        .map(|err| format!("{err:#}"))
+        .unwrap_or_default();
+
+        assert!(
+            err.starts_with("invalid AUTH_JWT_PREVIOUS_SECRETS: previous JWT secret"),
+            "{err}"
+        );
+        assert!(err.contains(why), "{err}");
+        assert!(!err.contains(previous), "never the secret: {err}");
+    }
 }

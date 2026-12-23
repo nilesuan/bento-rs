@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use features_domain::{ChangeLog, FeatureState, FeatureStore, Rollout};
+use features_domain::{ChangeLog, FeatureError, FeatureState, FeatureStore, Rollout};
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 use platform::database::{Database, PgTimestamp, list_changes, record_change};
 use uuid::Uuid;
@@ -93,28 +93,73 @@ impl FeatureStore for PgFeatureStore {
         .collect()
     }
 
-    async fn save(&self, state: &FeatureState, change: &Change) -> Result<(), AppError> {
+    async fn save(
+        &self,
+        state: &FeatureState,
+        read: Option<Timestamp>,
+        change: &Change,
+    ) -> Result<(), AppError> {
+        // No rollout was set at a time that Postgres holds no row of, and
+        // it would refuse to compare with one: only a client could make up
+        // such a version, before 4714 BC.
+        if read.is_some_and(|read| !PgTimestamp::holds(read)) {
+            return Err(FeatureError::ChangedConcurrently.into());
+        }
         let users: Vec<Uuid> = state.rollout.users().iter().copied().collect();
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
-        sqlx::query(concat!(
-            "INSERT INTO features.rollouts (",
-            columns!(),
-            ", id) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (feature) DO UPDATE SET \
-             everyone = EXCLUDED.everyone, percent = EXCLUDED.percent, users = EXCLUDED.users, \
-             updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by"
-        ))
-        .bind(&state.name)
-        .bind(state.rollout.everyone())
-        .bind(i16::from(state.rollout.percent()))
-        .bind(users)
-        .bind(PgTimestamp::from(state.updated_at))
-        .bind(state.updated_by)
-        // The row's key, made with its first rollout and kept after
-        // (ADR 0028): a rollout is found by its feature.
-        .bind(Uuid::now_v7())
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
+        match read {
+            None => {
+                sqlx::query(concat!(
+                    "INSERT INTO features.rollouts (",
+                    columns!(),
+                    ", id) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (feature) DO UPDATE \
+                     SET everyone = EXCLUDED.everyone, percent = EXCLUDED.percent, \
+                     users = EXCLUDED.users, updated_at = EXCLUDED.updated_at, \
+                     updated_by = EXCLUDED.updated_by"
+                ))
+                .bind(&state.name)
+                .bind(state.rollout.everyone())
+                .bind(i16::from(state.rollout.percent()))
+                .bind(users)
+                .bind(PgTimestamp::from(state.updated_at))
+                .bind(state.updated_by)
+                // The row's key, made with its first rollout and kept after
+                // (ADR 0028): a rollout is found by its feature.
+                .bind(Uuid::now_v7())
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::internal)?;
+            }
+            Some(read) => {
+                // Only while the row still holds the rollout that was read,
+                // so that a change decided on it never overwrites one made
+                // since, by an admin or by erasing a user. Of two such
+                // changes at once, the second waits for the first's lock
+                // on the row, then finds it set at another time.
+                let result = sqlx::query(
+                    "UPDATE features.rollouts \
+                     SET everyone = $2, percent = $3, users = $4, updated_at = $5, \
+                     updated_by = $6 \
+                     WHERE feature = $1 AND updated_at = $7",
+                )
+                .bind(&state.name)
+                .bind(state.rollout.everyone())
+                .bind(i16::from(state.rollout.percent()))
+                .bind(users)
+                .bind(PgTimestamp::from(state.updated_at))
+                .bind(state.updated_by)
+                .bind(PgTimestamp::from(read))
+                .execute(&mut *tx)
+                .await
+                .map_err(AppError::internal)?;
+                if result.rows_affected() == 0 {
+                    // Set again since it was read, or never set. Nothing
+                    // changed, and nothing is recorded: the transaction
+                    // rolls back as it is dropped.
+                    return Err(FeatureError::ChangedConcurrently.into());
+                }
+            }
+        }
         record_change(&mut tx, CHANGES, change).await?;
         tx.commit().await.map_err(AppError::internal)?;
         Ok(())

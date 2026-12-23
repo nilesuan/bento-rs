@@ -14,11 +14,14 @@ mod view;
 use std::sync::Arc;
 
 use features_domain::{ChangeLog, FeatureCatalog, FeatureStore};
-use kernel::{Authorizer, ChangeRecords, Clock, UserEraser};
+use kernel::{Authorizer, ChangeRecords, Clock, FeatureFlags, UserEraser};
 
 use crate::change_records::Records;
 
 pub use erase_user::RemoveFromRollouts;
+/// Re-exported so that transports give out and read a rollout's version
+/// without depending on the domain (ADR 0083).
+pub use features_domain::RolloutVersion;
 pub use flags::RolloutFlags;
 pub use list_enabled_features::ListEnabledFeatures;
 pub use list_features::ListFeatures;
@@ -32,9 +35,10 @@ pub struct FeaturesUseCases {
     pub list_features: ListFeatures,
     pub update_feature: UpdateFeature,
     pub list_enabled_features: ListEnabledFeatures,
-    /// Whether a feature is on for a caller: `server` gives it to every
-    /// module that has use cases behind a feature.
-    pub flags: Arc<RolloutFlags>,
+    /// Whether a feature is on for a caller: `server` wraps it, to count
+    /// what is asked, and gives it to every module that has use cases behind
+    /// a feature.
+    pub flags: Arc<dyn FeatureFlags>,
     remove_from_rollouts: RemoveFromRollouts,
     changes: Arc<dyn ChangeLog>,
 }
@@ -127,6 +131,7 @@ mod testing {
                     updated_at: clock().0,
                     updated_by: Some(admin),
                 },
+                None,
                 &change,
             )
             .await

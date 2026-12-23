@@ -114,9 +114,15 @@ impl FeatureFlags for FakeFeatures {
 /// none. Check what a use case queues with [`enqueued`](Self::enqueued),
 /// and test each job's handler on its own. What the worker does with a job
 /// is tested in the jobs module and end to end.
+///
+/// Since every job it keeps waits for good, a job [unique by a
+/// key](NewJob::unique_by) holds its key for good: another of its kind with
+/// that key is not kept, and gets the id of the first, as from the jobs
+/// module while the first waits.
 #[derive(Debug, Default)]
 pub struct FakeJobs {
-    enqueued: Mutex<Vec<NewJob>>,
+    /// Each job kept, with the id it was given.
+    enqueued: Mutex<Vec<(NewJob, Uuid)>>,
     down: bool,
 }
 
@@ -139,21 +145,42 @@ impl FakeJobs {
         self.enqueued
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .iter()
+            .map(|(job, _)| job.clone())
+            .collect()
+    }
+
+    /// Keeps `job`, unless this is down or holds one with its key.
+    fn keep(&self, job: NewJob) -> Result<Uuid, AppError> {
+        if self.down {
+            return Err(AppError::internal("the queue does not answer"));
+        }
+        let mut enqueued = self.enqueued.lock().unwrap_or_else(PoisonError::into_inner);
+        let holder = job.unique_key().and_then(|key| {
+            enqueued.iter().find(|(kept, _)| {
+                kept.kind().name() == job.kind().name() && kept.unique_key() == Some(key)
+            })
+        });
+        if let Some((_, id)) = holder {
+            return Ok(*id);
+        }
+        let id = Uuid::now_v7();
+        enqueued.push((job, id));
+        Ok(id)
     }
 }
 
 #[async_trait]
 impl Jobs for FakeJobs {
     async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError> {
-        if self.down {
-            return Err(AppError::internal("the queue does not answer"));
+        self.keep(job)
+    }
+
+    /// The job is kept, or `failed` called, before this returns.
+    fn enqueue_without_waiting(&self, job: NewJob, failed: Box<dyn FnOnce(AppError) + Send>) {
+        if let Err(err) = self.keep(job) {
+            failed(err);
         }
-        self.enqueued
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(job);
-        Ok(Uuid::now_v7())
     }
 }
 
@@ -544,4 +571,39 @@ macro_rules! contract_tests {
             super::$check(&$make).await;
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::JobKind;
+
+    const SWEEP: JobKind = JobKind::new("reports:Sweep");
+    const BUILD: JobKind = JobKind::new("reports:Build");
+
+    /// A job of `kind` unique by `key`.
+    fn unique(kind: JobKind, key: &str) -> NewJob {
+        NewJob::new(kind, &key).unwrap().unique_by(key)
+    }
+
+    #[tokio::test]
+    async fn fake_jobs_keep_one_job_of_a_kind_for_each_key_as_jobs_do() {
+        let jobs = FakeJobs::new();
+
+        let first = jobs.enqueue(unique(SWEEP, "reports/1")).await.unwrap();
+        let again = jobs.enqueue(unique(SWEEP, "reports/1")).await.unwrap();
+        let other_key = jobs.enqueue(unique(SWEEP, "reports/2")).await.unwrap();
+        let other_kind = jobs.enqueue(unique(BUILD, "reports/1")).await.unwrap();
+        let plain = NewJob::new(SWEEP, &"reports/1").unwrap();
+        let twice = [
+            jobs.enqueue(plain.clone()).await.unwrap(),
+            jobs.enqueue(plain).await.unwrap(),
+        ];
+
+        assert_eq!(again, first, "the id of the job that holds the key");
+        assert_ne!(other_key, first);
+        assert_ne!(other_kind, first, "keys are per kind");
+        assert_ne!(twice[0], twice[1], "a job unique by nothing");
+        assert_eq!(jobs.enqueued().len(), 5, "all but the second");
+    }
 }

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use identity_domain::{
-    AccessClaims, AccessTokens, AttemptFlow, ClientSecretRepository, IdentityError, SessionId,
-    Subject, TokenHash,
+    AccessClaims, AccessTokens, AttemptFlow, ClientSecretRepository, IdentityError, RevokedTokens,
+    SessionId, Subject, TokenHash,
 };
 use kernel::{Actor, AppError, Clock};
 use uuid::Uuid;
@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::{
     AttemptLimits, IdentityPorts, ServiceToken, SessionSettings,
     attempts::{Attempts, Target},
+    sessions::issue_time,
 };
 
 /// Exchanges a service account's client id and secret for an access token,
@@ -29,6 +30,7 @@ use crate::{
 pub struct IssueServiceToken {
     secrets: Arc<dyn ClientSecretRepository>,
     access_tokens: Arc<dyn AccessTokens>,
+    revoked: Arc<dyn RevokedTokens>,
     clock: Arc<dyn Clock>,
     attempts: Attempts,
     settings: SessionSettings,
@@ -39,6 +41,7 @@ impl IssueServiceToken {
         Self {
             secrets: ports.client_secrets.clone(),
             access_tokens: ports.access_tokens.clone(),
+            revoked: ports.revoked_tokens.clone(),
             clock: ports.clock.clone(),
             attempts: Attempts::new(ports.attempts.clone(), limits),
             settings,
@@ -47,6 +50,8 @@ impl IssueServiceToken {
 
     /// `actor` is whoever is calling, with or without a token: only its
     /// address counts.
+    // authorization: the token endpoint, identity's flow that proves who the
+    // caller is by a client secret, which no policy governs (ADR 0033).
     pub async fn execute(
         &self,
         actor: &Actor,
@@ -57,7 +62,9 @@ impl IssueServiceToken {
             .count(AttemptFlow::ClientCredentials, actor, Target::None)
             .await?;
         let id = Uuid::parse_str(client_id).map_err(|_| IdentityError::InvalidClient)?;
-        let now = self.clock.now();
+        // Before the secret is found, so that what lists its tokens as it is
+        // revoked, or as its account is deleted, outlives this one.
+        let now = issue_time(&*self.revoked, &*self.clock).await;
         // Found by its hash: secrets are random and 256 bits long, so the
         // hash gives nothing away, and the lookup takes no longer for a
         // secret that nearly matches.

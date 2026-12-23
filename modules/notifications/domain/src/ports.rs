@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use kernel::{AppError, Timestamp};
+use kernel::{AppError, TimeDelta, Timestamp};
 use uuid::Uuid;
 
 use crate::{DeliveryError, Email, Notification, NotificationId};
@@ -9,24 +9,76 @@ use crate::{DeliveryError, Email, Notification, NotificationId};
 /// [`NotificationRepository::hold_claimed`].
 pub type DeliveryHold = Box<dyn Send>;
 
+/// What [`NotificationRepository::claim`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Claim {
+    /// It was due, and is now leased to whoever asked.
+    Due(Notification),
+    /// It is pending, and not due before this time: another worker holds it
+    /// until then, or its last try has just failed. A time that has passed
+    /// means that a worker holds it at this moment: ask again soon.
+    NotBefore(Timestamp),
+    /// It was given up on: nothing delivers it any more.
+    GivenUp,
+    /// There is nothing to deliver: it was sent or deleted.
+    Settled,
+}
+
 /// The outbox: where notifications wait for delivery. Implemented in
 /// `notifications-infrastructure` (Postgres and in-memory); every
 /// implementation must behave the same.
+///
+/// What a try at sending one asks of it, [`claim`](Self::claim),
+/// [`update`](Self::update) and [`hold_claimed`](Self::hold_claimed), waits
+/// for seconds only, for whoever holds the notification or for a store that
+/// does not answer, then fails. A try that waited for longer would end by
+/// its job's timeout, and count, though nothing was sent.
 #[async_trait]
 pub trait NotificationRepository: Send + Sync {
     async fn insert(&self, notification: &Notification) -> Result<(), AppError>;
 
-    /// Takes up to `limit` notifications that are due at `now`, oldest
-    /// first, and leases each until `lease_until` (see
-    /// [`Notification::lease`]). Two workers never get the same one.
-    async fn claim_due(
+    /// Takes the notification `id` if it is due at `now`, and leases it
+    /// until `lease_until` (see [`Notification::lease`]): two workers never
+    /// get the same one. One that a send still
+    /// [holds](Self::hold_claimed), though its lease has run out, is not
+    /// taken, and is not waited for. One that cannot be read, as after an
+    /// edit by hand, is given up on, and this fails with
+    /// [`NotificationError::GivenUp`](crate::NotificationError::GivenUp).
+    async fn claim(
         &self,
+        id: NotificationId,
         now: Timestamp,
         lease_until: Timestamp,
-        limit: u32,
-    ) -> Result<Vec<Notification>, AppError>;
+    ) -> Result<Claim, AppError>;
 
-    /// Saves an outcome only while the original lease is still held.
+    /// Finds up to `limit` notifications that are
+    /// [overdue](Notification::is_overdue) at `now`, having been due since
+    /// `due_before` or longer, those due the longest first, makes each due
+    /// at `now`, and returns their ids. So callers that run at once find
+    /// different ones, and one is found again only after twice as long. One
+    /// that a worker holds is not found.
+    async fn take_overdue(
+        &self,
+        due_before: Timestamp,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<NotificationId>, AppError>;
+
+    /// Undoes what [`take_overdue`](Self::take_overdue) did at `taken_at`
+    /// to `ids`: they are due since they were created, as if they had never
+    /// been taken, so the next call finds them. One that has changed since,
+    /// as when a job claimed it, is left as it is.
+    async fn give_back_overdue(
+        &self,
+        ids: &[NotificationId],
+        taken_at: Timestamp,
+    ) -> Result<(), AppError>;
+
+    /// Saves a try's count or its outcome, only while the lease that the
+    /// notification was claimed with, until `lease_until`, still holds at
+    /// `now`. Returns whether it did. It waits for longer than the others,
+    /// for over 5 seconds if it must, as while a migration waits for its own
+    /// lock: an email that went out goes out again if this fails.
     async fn update(
         &self,
         notification: &Notification,
@@ -36,20 +88,26 @@ pub trait NotificationRepository: Send + Sync {
 
     /// Holds the notification for its send, if it may be sent now: it is
     /// still in the outbox, pending, and the claim that leased it until
-    /// `lease_until` still holds at `now`. `None` if not. The hold is the
-    /// notification's lock, which a write takes too: taking it waits for a
-    /// [`delete_addressed_to`](Self::delete_addressed_to) that is deleting
-    /// the notification, and then finds it gone, and a deletion of it that
-    /// comes while it is held waits until it is dropped. A worker takes it
-    /// right before each send and drops it once the send has ended, so
-    /// that once a deletion has returned, no send of what it deleted is
-    /// under way or starts. A deletion of other notifications does not
-    /// wait for it.
+    /// `lease_until` lasts longer than `send` from `now`, and from now by
+    /// the outbox's own clock. `send` is the most that the send and saving
+    /// its outcome may take: under a claim that ends sooner, an email could
+    /// go out and its outcome be refused, and it would go out again. `None`
+    /// if not.
+    ///
+    /// The hold is the notification's lock, which a write takes too: taking
+    /// it waits for a [`delete_addressed_to`](Self::delete_addressed_to)
+    /// that is deleting the notification, and then finds it gone, and a
+    /// deletion of it that comes while it is held waits until it is
+    /// dropped. A worker takes it right before each send and drops it once
+    /// the send has ended, so that once a deletion has returned, no send of
+    /// what it deleted is under way or starts. A deletion of other
+    /// notifications does not wait for it.
     async fn hold_claimed(
         &self,
         id: NotificationId,
         lease_until: Timestamp,
         now: Timestamp,
+        send: TimeDelta,
     ) -> Result<Option<DeliveryHold>, AppError>;
 
     /// Deletes the emails of a user being erased, whatever their status,
@@ -82,6 +140,6 @@ pub trait NotificationRepository: Send + Sync {
 /// in-memory mailbox for tests.
 #[async_trait]
 pub trait EmailSender: Send + Sync {
-    /// Stop the send attempt by the absolute batch deadline.
+    /// Hands `email` over, and stops trying at `deadline`.
     async fn send(&self, email: &Email, deadline: std::time::Instant) -> Result<(), DeliveryError>;
 }

@@ -1,0 +1,151 @@
+id: no-std-io-in-inner-layers
+language: rust
+severity: error
+message: An inner layer does I/O through std. Define a port (a trait) for it, and do the I/O in the adapter that implements the port.
+note: |
+  Rule 2 of AGENTS.md: inner layers (`shared/kernel`, and each module's
+  `contracts`, `domain` and `application`) stay pure, so that they run and
+  are tested without a file, a process, a socket, an environment variable or
+  a standard stream. Define the port in `domain`, in the words of the code
+  that needs it, and implement it in `infrastructure`. Take a setting as a
+  value, which `server` reads and passes in. Record what happens with
+  `tracing`, not `println!`.
+files:
+  - shared/kernel/src/**/*.rs
+  - modules/*/contracts/src/**/*.rs
+  - modules/*/domain/src/**/*.rs
+  - modules/*/application/src/**/*.rs
+# Modules of test code in files of their own, whose `#[cfg(test)]` is in the
+# file that declares them. One of another name starts with `#![cfg(test)]`.
+ignores:
+  - "**/testing.rs"
+  - "**/testing/**"
+  - "**/tests.rs"
+  - "**/tests/**"
+utils:
+  # What a path names right after `std::`: `fs` in `std::fs::read`, and
+  # `fs::File` in `use std::{fmt, fs::File}`. A macro's arguments are tokens,
+  # not paths, but the same words stand there in the same order.
+  after-std:
+    any:
+      - follows:
+          regex: ^::$
+          follows:
+            regex: ^(::\s*)?std$
+      - inside:
+          any:
+            - kind: use_list
+            - kind: token_tree
+          follows:
+            regex: ^::$
+            follows:
+              regex: ^(::\s*)?std$
+  # The same right after `io::`, `net::` or `path::`, with `std::` before it
+  # or not.
+  after-io-net-or-path:
+    any:
+      - follows:
+          regex: ^::$
+          follows:
+            regex: (^|::\s*)(io|net|path)$
+      - inside:
+          any:
+            - kind: use_list
+            - kind: token_tree
+          follows:
+            regex: ^::$
+            follows:
+              regex: (^|::\s*)(io|net|path)$
+  # The name of a macro that is called: `println!(…)`, `std::println!(…)`.
+  macro-name:
+    any:
+      - precedes:
+          regex: ^!$
+      - inside:
+          kind: scoped_identifier
+          precedes:
+            regex: ^!$
+  # The name of a method that is called with no argument: `path.exists()`.
+  method-without-arguments:
+    follows:
+      regex: ^\.$
+    any:
+      - precedes:
+          regex: ^\(\s*\)$
+      - inside:
+          kind: field_expression
+          precedes:
+            regex: ^\(\s*\)$
+  # The name of a method after its type, called or not: `Path::exists(path)`,
+  # `.all(Path::is_file)`.
+  method-of-path:
+    follows:
+      regex: ^::$
+      follows:
+        regex: (^|::\s*)Path$
+  # Test code: what `#[cfg(test)]` marks, such as a `mod tests`, and what is
+  # in a file or a module that starts with `#![cfg(test)]`.
+  in-tests:
+    inside:
+      stopBy: end
+      any:
+        - follows:
+            kind: attribute_item
+            regex: ^#\[cfg\((all\()?test\b
+            # Other attributes and comments may stand between the two.
+            stopBy:
+              not:
+                any:
+                  - kind: attribute_item
+                  - kind: line_comment
+                  - kind: block_comment
+        - has:
+            kind: inner_attribute_item
+            regex: ^#!\[cfg\((all\()?test\b
+rule:
+  all:
+    - any:
+        - kind: identifier
+        - kind: type_identifier
+        - kind: field_identifier
+        - kind: scoped_identifier
+        - kind: scoped_use_list
+        - kind: use_as_clause
+        - kind: use_wildcard
+    - any:
+        # Files, processes, the environment, and what one operating system
+        # alone has, such as Unix's sockets. `std::env!` is no I/O: it reads
+        # a variable as the crate compiles.
+        - all:
+            - regex: ^(fs|process|env|os)\b
+            - matches: after-std
+            - not:
+                matches: macro-name
+        # The standard streams, pipes, sockets, the lookup of a host's
+        # addresses, and the current directory. The rest of these modules is
+        # plain data, or works on what it is given: `io::Error`, `io::Read`,
+        # `net::IpAddr`, `path::Path`.
+        - all:
+            - regex: ^(stdin|stdout|stderr|Stdin|Stdout|Stderr|StdinLock|StdoutLock|StderrLock|pipe|PipeReader|PipeWriter|TcpListener|TcpStream|UdpSocket|ToSocketAddrs|absolute)\b
+            - matches: after-io-net-or-path
+        - all:
+            - regex: ^(print|println|eprint|eprintln)$
+            - matches: macro-name
+        # The methods of `Path` that ask the file system, in a file that
+        # names `std::path`: a call does not show its receiver's type.
+        - all:
+            - regex: ^(canonicalize|exists|is_dir|is_file|is_symlink|metadata|read_dir|read_link|symlink_metadata|try_exists)$
+            - any:
+                - matches: method-without-arguments
+                - matches: method-of-path
+            - inside:
+                stopBy: end
+                kind: source_file
+                has:
+                  stopBy: end
+                  regex: ^path\b
+                  matches: after-std
+                  not:
+                    matches: in-tests
+    - not:
+        matches: in-tests

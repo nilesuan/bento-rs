@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-04
+- Amended by [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md): an upload with no user behind it is refused before its body is read, so the consequence that "a caller without a token can send up to `FILES_MAX_BYTES` before getting its 401" no longer holds
 
 ## Context
 

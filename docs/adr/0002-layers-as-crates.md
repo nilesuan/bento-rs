@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-04
+- Amended by [0082](0082-list-the-external-crates-that-inner-layers-may-use.md): the check names the external crates that inner layers may use, and refuses every other, rather than naming the framework crates they may not use
 
 ## Context
 

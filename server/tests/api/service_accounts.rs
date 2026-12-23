@@ -73,7 +73,7 @@ pub(crate) async fn create(app: &TestApp, admin: &TestUser, name: &str) -> Accou
 }
 
 /// The service account `id`, with an access token bought with `secret`.
-pub(crate) async fn signed_in(app: &TestApp, id: &str, secret: &str) -> TestUser {
+pub async fn signed_in(app: &TestApp, id: &str, secret: &str) -> TestUser {
     let response = token(
         app,
         "grant_type=client_credentials",
@@ -502,6 +502,66 @@ async fn service_accounts_are_managed_over_graphql_too() {
         )
         .await;
     assert_eq!(gone["data"]["serviceAccount"], json!(null));
+}
+
+#[tokio::test]
+async fn listing_service_accounts_needs_the_right_to_read_them() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let callers = app
+        .list_callers(
+            &admin,
+            "identity:ListServiceAccounts",
+            "identity:GetServiceAccount",
+        )
+        .await;
+    let (uri, query) = (
+        "/api/v1/service-accounts",
+        "{ serviceAccounts { nodes { name } } }",
+    );
+    let (empty, none) = app.list_as(&callers.listing, uri, query).await;
+    assert_eq!(empty.status, StatusCode::OK, "nothing to read: {empty:?}");
+    assert_eq!(empty.body["items"], json!([]));
+    assert_eq!(
+        none["data"]["serviceAccounts"]["nodes"],
+        json!([]),
+        "{none}"
+    );
+
+    create(&app, &admin, "billing-worker").await;
+
+    let (rest, graphql) = app.list_as(&callers.reading, uri, query).await;
+    assert_eq!(rest.status, StatusCode::OK, "{rest:?}");
+    assert_eq!(names(&rest.body["items"]), ["billing-worker"]);
+    assert!(graphql.get("errors").is_none(), "{graphql}");
+    assert_eq!(
+        names(&graphql["data"]["serviceAccounts"]["nodes"]),
+        ["billing-worker"]
+    );
+    for (caller, why) in [
+        (&callers.listing, "no policy allows it"),
+        (&callers.denied_reading, "a policy denies it"),
+    ] {
+        let (rest, graphql) = app.list_as(caller, uri, query).await;
+        let refusal = format!(
+            "you may not perform identity:GetServiceAccount on \
+             urn:bento::identity:service-account/*: {why}"
+        );
+        assert_eq!(
+            rest.status,
+            StatusCode::FORBIDDEN,
+            "{}: {rest:?}",
+            caller.email
+        );
+        assert_eq!(rest.body["code"], "authorization.denied");
+        assert_eq!(rest.body["detail"], refusal, "it names no service account");
+        assert_eq!(
+            graphql["errors"][0]["extensions"]["code"], "FORBIDDEN",
+            "{}: {graphql}",
+            caller.email
+        );
+        assert_eq!(graphql["errors"][0]["message"], refusal);
+    }
 }
 
 #[tokio::test]

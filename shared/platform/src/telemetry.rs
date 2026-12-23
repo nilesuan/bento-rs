@@ -48,6 +48,7 @@ use tracing_subscriber::{
     layer::{Layered, SubscriberExt},
     util::{SubscriberInitExt, TryInitError},
 };
+use uuid::Uuid;
 
 use crate::config::{LogConfig, LogFormat, OtelConfig, Propagators, SentryConfig, TelemetryConfig};
 
@@ -111,6 +112,10 @@ impl Service {
 /// The OpenTelemetry semantic convention for the revision that a program
 /// was built from: in Git, the commit's full hash.
 const VCS_REVISION: &str = "vcs.ref.head.revision";
+
+/// The OpenTelemetry semantic convention for which of a service's running
+/// processes sent a signal.
+const INSTANCE_ID: &str = "service.instance.id";
 
 /// How long stopping waits for each exporter to send what it holds.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -200,16 +205,16 @@ pub fn continue_trace<'h>(span: &Span, header: impl Fn(&str) -> Option<&'h str>)
     let _ = span.set_parent(parent);
 }
 
-/// What it takes to link to `span` later: the headers that
-/// `OTEL_PROPAGATORS` names, as a request to another service would carry
-/// them. Empty while traces are not exported. A queued job keeps them, so
-/// that each of its tries can link to the trace that queued it.
+/// What it takes to link to `span` later: the headers of W3C Trace Context,
+/// `traceparent` and `tracestate`, whatever `OTEL_PROPAGATORS` says. Empty
+/// while traces are not exported. A queued job keeps them, so that each of
+/// its tries can link to the trace that queued it.
+///
+/// Never `baggage`, in which a caller may send anything: a link has no use
+/// for it (ADR 0124).
 pub fn trace_headers(span: &Span) -> Vec<(String, String)> {
-    let context = span.context();
     let mut headers = Injected::default();
-    global::get_text_map_propagator(|propagator| {
-        propagator.inject_context(&context, &mut headers);
-    });
+    TraceContextPropagator::new().inject_context(&span.context(), &mut headers);
     headers.0
 }
 
@@ -221,7 +226,7 @@ pub fn trace_headers(span: &Span) -> Vec<(String, String)> {
 /// entered.
 pub fn link_trace<'h>(span: &Span, header: impl Fn(&str) -> Option<&'h str>) {
     let headers = Headers(header, PhantomData);
-    let context = global::get_text_map_propagator(|propagator| propagator.extract(&headers));
+    let context = TraceContextPropagator::new().extract(&headers);
     let linked = context.span().span_context().clone();
     if linked.is_valid() {
         span.add_link(linked);
@@ -295,7 +300,11 @@ impl Providers {
     /// variables; they batch on threads of their own, so they need no
     /// async runtime.
     fn otlp(otel: &OtelConfig, service: Service) -> Result<Self, TelemetryError> {
-        let resource = resource(otel.service_name.as_deref(), service);
+        let resource = resource(
+            otel.service_name.as_deref(),
+            service,
+            Box::new(EnvResourceDetector::new()),
+        );
         let failed = |signal| move |source| TelemetryError::Exporter { signal, source };
         let mut providers = Self::default();
         if otel.traces {
@@ -398,16 +407,29 @@ impl sentry::TransportFactory for NoRedirects {
 }
 
 /// What every signal says it comes from: `service.name`,
-/// `service.version` and, when the build named it, the commit
-/// ([`VCS_REVISION`]); the SDK's own attributes; and those of
-/// `OTEL_RESOURCE_ATTRIBUTES`, such as `deployment.environment.name`, which
-/// win over the code's. `OTEL_SERVICE_NAME` names the service over all of
-/// them, as the specification says.
-fn resource(service_name: Option<&str>, service: Service) -> Resource {
-    let detectors: [Box<dyn ResourceDetector>; 2] = [
-        Box::new(TelemetryResourceDetector),
-        Box::new(EnvResourceDetector::new()),
-    ];
+/// `service.version`, the process ([`INSTANCE_ID`]) and, when the build
+/// named it, the commit ([`VCS_REVISION`]); the SDK's own attributes; and
+/// those of `environment`, which reads `OTEL_RESOURCE_ATTRIBUTES`, such as
+/// `deployment.environment.name`, and which win over the code's.
+/// `OTEL_SERVICE_NAME` names the service over all of them, as the
+/// specification says.
+///
+/// The process is named by a new UUID, unless the environment names it. A
+/// blank name there is none, as a blank setting is: it is what
+/// `service.instance.id=$POD_NAME` says where `POD_NAME` is not set, and
+/// instances that share it would be one again. So a process calls this once,
+/// and gives every signal what it returns.
+fn resource(
+    service_name: Option<&str>,
+    service: Service,
+    environment: Box<dyn ResourceDetector>,
+) -> Resource {
+    let process_is_named = environment
+        .detect()
+        .get(&INSTANCE_ID.into())
+        .is_some_and(|id| !id.as_str().trim().is_empty());
+    let detectors: [Box<dyn ResourceDetector>; 2] =
+        [Box::new(TelemetryResourceDetector), environment];
     let mut attributes = vec![
         KeyValue::new("service.name", service.name),
         KeyValue::new("service.version", service.version),
@@ -415,14 +437,16 @@ fn resource(service_name: Option<&str>, service: Service) -> Resource {
     if let Some(commit) = service.commit {
         attributes.push(KeyValue::new(VCS_REVISION, commit));
     }
-    let resource = Resource::builder_empty()
+    let mut resource = Resource::builder_empty()
         .with_attributes(attributes)
         .with_detectors(&detectors);
-    match service_name {
-        Some(name) => resource.with_service_name(name.to_owned()),
-        None => resource,
+    if !process_is_named {
+        resource = resource.with_attribute(KeyValue::new(INSTANCE_ID, Uuid::new_v4().to_string()));
     }
-    .build()
+    if let Some(name) = service_name {
+        resource = resource.with_service_name(name.to_owned());
+    }
+    resource.build()
 }
 
 fn propagator(propagators: Propagators) -> TextMapCompositePropagator {
@@ -588,15 +612,14 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error as _;
+    use std::{collections::BTreeSet, error::Error as _};
 
     use opentelemetry::{
+        baggage::BaggageExt as _,
         logs::{AnyValue, Severity},
         trace::{SpanKind, Status},
     };
-    use opentelemetry_sdk::{
-        logs::InMemoryLogExporter, propagation::TraceContextPropagator, trace::InMemorySpanExporter,
-    };
+    use opentelemetry_sdk::{logs::InMemoryLogExporter, trace::InMemorySpanExporter};
     use sentry::protocol::{Breadcrumb, Event};
 
     use super::*;
@@ -641,7 +664,29 @@ mod tests {
     fn with_rust_log(providers: &Providers, sentry: bool, directives: &str, f: impl FnOnce()) {
         let filter = EnvFilter::try_new(directives).unwrap();
         let subscriber = filtered(filter).with(export_layers(providers, sentry, SERVICE));
-        tracing::subscriber::with_default(subscriber, f);
+        let subscriber = tracing::Dispatch::new(subscriber);
+        // Keeps the subscriber until the process ends, or the tests could
+        // wait for themselves. As another test makes its own, tracing-core
+        // locks its list of them all, and may then be the last to let go of
+        // this one. The logger provider in it logs that it is dropped, and
+        // tracing-core takes the same lock to register that event (issue
+        // 3644 of tokio-rs/tracing).
+        std::mem::forget(subscriber.clone());
+        tracing::dispatcher::with_default(&subscriber, f);
+    }
+
+    /// Dropped with its test, a subscriber could hang them all.
+    #[test]
+    fn a_subscriber_stays_when_its_test_is_over() {
+        let (providers, _, _) = in_memory();
+        let mut subscriber = None;
+        with_layers(&providers, false, || {
+            subscriber = Some(tracing::dispatcher::get_default(
+                tracing::Dispatch::downgrade,
+            ));
+        });
+        let subscriber = subscriber.expect("the closure ran");
+        assert!(subscriber.upgrade().is_some(), "it went with its test");
     }
 
     /// The bodies of the log records that `logs` got, in order.
@@ -658,6 +703,47 @@ mod tests {
             .iter()
             .find(|attribute| attribute.key.as_str() == key)
             .map(|attribute| attribute.value.to_string())
+    }
+
+    /// What a deployment sets in `OTEL_RESOURCE_ATTRIBUTES`, which a test
+    /// cannot set without setting it for every test of the process.
+    struct Environment(&'static [(&'static str, &'static str)]);
+
+    impl ResourceDetector for Environment {
+        fn detect(&self) -> Resource {
+            Resource::builder_empty()
+                .with_attributes(
+                    self.0
+                        .iter()
+                        .map(|(key, value)| KeyValue::new(*key, *value)),
+                )
+                .build()
+        }
+    }
+
+    /// What `service` says it comes from, where the environment says nothing.
+    fn resource_of(service_name: Option<&str>, service: Service) -> Resource {
+        resource(service_name, service, Box::new(Environment(&[])))
+    }
+
+    /// Without the id, the series of two instances are one to a backend.
+    #[test]
+    fn a_process_names_itself_with_a_new_uuid_unless_the_environment_names_it() {
+        let instance = |environment| {
+            resource(None, SERVICE, Box::new(Environment(environment)))
+                .get(&INSTANCE_ID.into())
+                .expect("every process has an id")
+                .to_string()
+        };
+
+        let first = instance(&[]);
+        assert!(Uuid::parse_str(&first).is_ok(), "{first} is not a UUID");
+        assert_ne!(first, instance(&[]), "two processes, two ids");
+        assert_eq!(instance(&[(INSTANCE_ID, "web-1")]), "web-1");
+        for blank in [&[(INSTANCE_ID, "")], &[(INSTANCE_ID, " ")]] {
+            let id = instance(blank);
+            assert!(Uuid::parse_str(&id).is_ok(), "{blank:?} gave {id:?}");
+        }
     }
 
     #[test]
@@ -697,10 +783,19 @@ mod tests {
         assert_eq!(event.name, "found");
     }
 
+    /// Sets the propagators that `OTEL_PROPAGATORS` names by default. They
+    /// are the whole process's, so every test that needs some sets these.
+    fn propagate_by_default() {
+        global::set_text_map_propagator(propagator(Propagators {
+            trace_context: true,
+            baggage: true,
+        }));
+    }
+
     #[test]
     fn a_request_continues_its_callers_trace() {
         let (providers, spans, _) = in_memory();
-        global::set_text_map_propagator(TraceContextPropagator::new());
+        propagate_by_default();
 
         let mut id = None;
         with_layers(&providers, false, || {
@@ -724,14 +819,18 @@ mod tests {
     #[test]
     fn a_trace_written_down_can_be_linked_to_later() {
         let (providers, spans, _) = in_memory();
-        global::set_text_map_propagator(TraceContextPropagator::new());
+        propagate_by_default();
 
         let mut written = Vec::new();
         with_layers(&providers, false, || {
             let request = tracing::info_span!("request");
-            continue_trace(&request, |name| {
-                (name == "traceparent").then_some(TRACEPARENT)
+            continue_trace(&request, |name| match name {
+                "traceparent" => Some(TRACEPARENT),
+                "baggage" => Some("k=v"),
+                _ => None,
             });
+            let context = request.context();
+            assert!(context.baggage().get("k").is_some(), "the request has it");
             written = trace_headers(&request);
         });
         with_layers(&providers, false, || {
@@ -1072,7 +1171,7 @@ mod tests {
     #[test]
     fn a_requests_errors_carry_its_name_tags_and_trace() {
         let (providers, _, _) = in_memory();
-        global::set_text_map_propagator(TraceContextPropagator::new());
+        propagate_by_default();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -1122,7 +1221,7 @@ mod tests {
 
     #[test]
     fn the_resource_names_the_service_unless_the_environment_does() {
-        let resource = resource(None, SERVICE);
+        let resource = resource_of(None, SERVICE);
         assert_eq!(
             resource
                 .get(&"service.name".into())
@@ -1136,7 +1235,7 @@ mod tests {
             Some("1.2.3".to_owned())
         );
 
-        let resource = self::resource(Some("orders-eu"), SERVICE);
+        let resource = resource_of(Some("orders-eu"), SERVICE);
         assert_eq!(
             resource
                 .get(&"service.name".into())
@@ -1157,16 +1256,56 @@ mod tests {
             commit: Some(COMMIT),
             ..SERVICE
         };
-        assert_eq!(read(&resource(None, built)).as_deref(), Some(COMMIT));
+        assert_eq!(read(&resource_of(None, built)).as_deref(), Some(COMMIT));
         assert_eq!(
-            resource(None, built)
+            resource_of(None, built)
                 .get(&"service.version".into())
                 .map(|value| value.to_string())
                 .as_deref(),
             Some("1.2.3"),
             "the version stays the version"
         );
-        assert_eq!(read(&resource(None, SERVICE)), None);
+        assert_eq!(read(&resource_of(None, SERVICE)), None);
+    }
+
+    /// The names of what every export says it comes from are a promise (ADR
+    /// 0110), which the plan makes; `server/tests/telemetry_names.rs` holds
+    /// the server to those of its spans and metrics.
+    #[test]
+    fn the_resource_has_the_attributes_that_are_promised_and_no_other() {
+        let plan = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/product/observability-plan.md"
+        ))
+        .expect("the plan can be read");
+        let (_, section) = plan
+            .split_once("\n#### Resource attributes\n")
+            .expect("the plan lists them");
+        let promised: BTreeSet<&str> = section
+            .lines()
+            .skip_while(|line| !line.starts_with('|'))
+            .map_while(|line| line.strip_prefix('|'))
+            .filter_map(|row| row.trim_start().strip_prefix('`')?.split('`').next())
+            .collect();
+
+        let resource = resource_of(
+            None,
+            Service {
+                commit: Some(COMMIT),
+                ..SERVICE
+            },
+        );
+        let has: BTreeSet<&str> = resource
+            .iter()
+            .map(|(key, _)| key.as_str())
+            // The SDK's own, which are its to name.
+            .filter(|key| !key.starts_with("telemetry.sdk."))
+            .collect();
+        assert_eq!(
+            has, promised,
+            "the resource, and docs/product/observability-plan.md, \"Resource attributes\". A \
+             promised name changes only as ADR 0110 says. A new one gets a row there"
+        );
     }
 
     #[test]

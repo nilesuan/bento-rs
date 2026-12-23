@@ -126,7 +126,8 @@ struct Held {
 
 /// What a delivery brings a claim.
 enum Taken {
-    Job(ClaimedJob),
+    /// Boxed: a job is far larger than the other answers.
+    Job(Box<ClaimedJob>),
     /// A message that holds no job, which is rejected.
     Nothing,
     /// A job that came before its time, sent again. The broker would hand
@@ -294,10 +295,10 @@ impl RabbitJobQueue {
         }
         let token = Uuid::now_v7().to_string();
         self.hold(token.clone(), delivery.acker, lease_until);
-        Ok(Taken::Job(ClaimedJob::new(
+        Ok(Taken::Job(Box::new(ClaimedJob::new(
             body.into_job(lease_until, returned.saturating_add(1)),
             Lease::new(token),
-        )))
+        ))))
     }
 
     /// Takes messages one at a time into `claimed`, until it holds `limit`,
@@ -331,7 +332,7 @@ impl RabbitJobQueue {
                 break;
             };
             match self.take(message.delivery, now, lease_until, ends).await? {
-                Taken::Job(job) => claimed.push(job),
+                Taken::Job(job) => claimed.push(*job),
                 Taken::Nothing => {}
                 Taken::Early => break,
             }
@@ -436,7 +437,7 @@ impl JobQueue for RabbitJobQueue {
         &self,
         job: &ClaimedJob,
         run_at: Timestamp,
-        since: Timestamp,
+        since: Option<Timestamp>,
     ) -> Result<(), AppError> {
         // A new message, which RabbitMQ counts from nothing, without the try
         // this claim counted.

@@ -14,8 +14,8 @@ use access_domain::{
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use kernel::{
-    Action, Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeAndId,
-    TimeDelta, Timestamp,
+    Action, Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
+    TimeAndId, TimeDelta, Timestamp,
 };
 use platform::testing::with_read_only_reader;
 use serde_json::json;
@@ -31,14 +31,19 @@ kernel::contract_tests! {
         the_policies_of_a_caller,
         groups_with_roles_and_policies,
         pages_through_group_members_both_ways,
+        a_cursor_from_before_4714_bc_is_older_than_every_member,
         policies_attached_to_a_principal,
         a_retired_policy_leaves_every_attachment,
         a_role_is_installed_with_its_policies_or_not_at_all,
+        an_install_is_refused_once_its_name_or_its_id_is_taken,
+        a_sync_changes_only_the_built_in_that_was_read,
+        a_retirement_deletes_only_what_is_still_built_in,
         what_a_later_revision_of_the_built_ins_wrote_stays,
         what_groups_and_principal_policies_give_a_caller,
         forgetting_a_principal_takes_away_what_it_was_given,
         a_write_and_its_record_are_saved_together,
         lists_changes_newest_first_narrowed_and_paged,
+        a_cursor_from_before_4714_bc_is_older_than_every_change,
     ];
 
     #[tokio::test]
@@ -143,6 +148,27 @@ fn policy(name: &str, action: &str) -> Policy {
         policy_name(name),
         "Test policy.",
         document,
+        SystemClock.now(),
+    )
+    .expect("a valid policy")
+}
+
+/// Policies that ship with the code, as revision 1 of the built-ins has them.
+async fn install_policies(store: &dyn PolicyRepository, names: &[&str]) {
+    for name in names {
+        PolicyRepository::install(store, &built_in_policy(name, 1), &[], &change())
+            .await
+            .expect("install the policy");
+    }
+}
+
+fn built_in_policy(name: &str, revision: u32) -> Policy {
+    let document = policy(name, "orders:GetOrder").document().clone();
+    Policy::built_in(
+        policy_name(name),
+        "Built in.",
+        document,
+        revision,
         SystemClock.now(),
     )
     .expect("a valid policy")
@@ -291,7 +317,7 @@ async fn ids_last_and_a_name_has_one(store: &dyn AccessStore) {
     for _ in 0..2 {
         RoleRepository::save(store, &admin(), &change())
             .await
-            .expect("a built-in has one id, so two instances can install it at once");
+            .expect("a built-in has one id, so two instances can save it at once");
     }
     PolicyRepository::save(store, &team, &change())
         .await
@@ -809,6 +835,43 @@ async fn pages_through_group_members_both_ways(store: &dyn AccessStore) {
     );
 }
 
+/// A client can make up a cursor, with a time that Postgres refuses: one
+/// from before 4714 BC. No member was added before it.
+async fn a_cursor_from_before_4714_bc_is_older_than_every_member(store: &dyn AccessStore) {
+    save_groups(store, &["ops"]).await;
+    let (ops, now) = (group_name("ops"), SystemClock.now());
+    // In the list's order: the most recently added first.
+    let mut all = Vec::new();
+    for minutes_ago in [0, 1, 2] {
+        let member = Member {
+            principal_id: Uuid::now_v7(),
+            added_at: now - TimeDelta::minutes(minutes_ago),
+        };
+        GroupRepository::add_member(
+            store,
+            &ops,
+            member.principal_id,
+            &change_at(member.added_at),
+        )
+        .await
+        .expect("add");
+        all.push(member);
+    }
+    let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+    let page = |request: Result<PageRequest, AppError>| async {
+        GroupRepository::members(store, &ops, request.expect("a valid page"))
+            .await
+            .expect("members")
+    };
+
+    let after = page(PageRequest::after(cursor.clone(), 2)).await;
+    assert!(after.items().is_empty() && !after.has_next());
+
+    let before = page(PageRequest::before(cursor, 2)).await;
+    assert_eq!(before.items(), &all[1..], "the first added");
+    assert!(before.has_previous(), "newer ones come before them");
+}
+
 async fn policies_attached_to_a_principal(store: &dyn AccessStore) {
     save_policies(store, &["Write", "Read"]).await;
     let (ada, bob, now) = (Uuid::now_v7(), Uuid::now_v7(), SystemClock.now());
@@ -864,7 +927,7 @@ async fn policies_attached_to_a_principal(store: &dyn AccessStore) {
 async fn a_retired_policy_leaves_every_attachment(store: &dyn AccessStore) {
     save_roles(store, &["support"]).await;
     save_groups(store, &["ops"]).await;
-    save_policies(store, &["Old", "Kept"]).await;
+    install_policies(store, &["Old", "Kept"]).await;
     let (ada, now) = (Uuid::now_v7(), SystemClock.now());
     for policy in ["Old", "Kept"] {
         let policy = policy_name(policy);
@@ -881,14 +944,13 @@ async fn a_retired_policy_leaves_every_attachment(store: &dyn AccessStore) {
             .expect("attach to ada");
     }
 
-    store
-        .retire(&policy_name("Old"), &change())
-        .await
-        .expect("retire");
-    store
-        .retire(&policy_name("Old"), &change())
-        .await
-        .expect("retiring a missing policy changes nothing");
+    for retires in [true, false] {
+        let retired = store
+            .retire(&policy_name("Old"), 1, &change())
+            .await
+            .expect("retire");
+        assert_eq!(retired, retires, "retiring it again changes nothing");
+    }
 
     assert_eq!(
         PolicyRepository::find(store, &policy_name("Old"))
@@ -1109,20 +1171,295 @@ async fn a_role_is_installed_with_its_policies_or_not_at_all(store: &dyn AccessS
     )
     .await
     .expect("install");
-    RoleRepository::install(
-        store,
-        &auditor,
-        std::slice::from_ref(&read),
-        &change_at(now),
-    )
-    .await
-    .expect("a second instance installs it too");
     let stored = RoleRepository::find(store, auditor.name())
         .await
         .expect("find")
         .expect("installed");
     assert!(stored.is_built_in());
     assert_eq!(stored.policies(), [read, write]);
+}
+
+/// An install only creates (ADR 0122). Another server that starts at the
+/// same moment takes a built-in's name and its id, which comes from the name,
+/// an admin the name alone, and a row renamed by hand keeps the id alone.
+/// Each time the install is refused, and leaves what is stored as it was,
+/// attachments included, with no record.
+async fn an_install_is_refused_once_its_name_or_its_id_is_taken(store: &dyn AccessStore) {
+    save_roles(store, &["support"]).await;
+    save_policies(store, &["Read", "Write"]).await;
+    let (support, read, write) = (
+        role_name("support"),
+        policy_name("Read"),
+        policy_name("Write"),
+    );
+    let now = SystemClock.now();
+    let document = policy("Any", "orders:GetOrder").document().clone();
+    let reports = |description: &str, revision| {
+        let name = policy_name("Reports");
+        Policy::built_in(name, description, document.clone(), revision, now)
+            .expect("a valid policy")
+    };
+    let auditor =
+        |description: &str, revision| Role::built_in(role_name("auditor"), description, revision);
+    PolicyRepository::install(store, &reports("First.", 1), &[], &change())
+        .await
+        .expect("install");
+    RoleRepository::install(store, &auditor("First.", 1), &[read], &change())
+        .await
+        .expect("install");
+    let everything = ChangeFilter::default();
+    let stored = || async {
+        (
+            RoleRepository::list(store).await.expect("list"),
+            PolicyRepository::list(store).await.expect("list"),
+            recorded(store, &everything).await,
+        )
+    };
+    let before = stored().await;
+
+    for taken in [
+        reports("Second.", 2),
+        policy("Reports", "orders:*"),
+        Policy::restore(
+            reports("", 1).id(),
+            policy_name("Renamed"),
+            "Second.".to_owned(),
+            document.clone(),
+            true,
+            Some(2),
+            now,
+            now,
+        ),
+    ] {
+        let roles = std::slice::from_ref(&support);
+        let err = PolicyRepository::install(store, &taken, roles, &change())
+            .await
+            .expect_err("its name or its id is taken");
+        assert_eq!(err.code(), "access.changed_concurrently", "{err:?}");
+    }
+    for taken in [
+        auditor("Second.", 2),
+        Role::create(role_name("auditor"), "Second.").expect("a role"),
+        Role::restore(
+            auditor("", 1).id(),
+            role_name("renamed"),
+            "Second.".to_owned(),
+            true,
+            Some(2),
+            Vec::new(),
+        ),
+    ] {
+        let policies = std::slice::from_ref(&write);
+        let err = RoleRepository::install(store, &taken, policies, &change())
+            .await
+            .expect_err("its name or its id is taken");
+        assert_eq!(err.code(), "access.changed_concurrently", "{err:?}");
+    }
+
+    assert_eq!(stored().await, before);
+}
+
+/// A sync changes the built-in that was read, and creates nothing (ADR
+/// 0122): another server may have retired it since, and an admin may have
+/// made one of its name after that. Each time it is refused, and leaves what
+/// is stored as it was, with no record.
+async fn a_sync_changes_only_the_built_in_that_was_read(store: &dyn AccessStore) {
+    let reports = built_in_policy("Reports", 1);
+    let auditor = Role::built_in(role_name("auditor"), "Built in.", 1);
+    // As a start that read them at revision 1 would write them.
+    let later = reports.created_at() + TimeDelta::seconds(5);
+    let mut synced_policy = reports.clone();
+    let document = policy("Any", "orders:*").document().clone();
+    synced_policy.sync_built_in("Synced.", document, 2, later);
+    let mut synced_role = auditor.clone();
+    synced_role.sync_built_in(Some("Synced."), 2);
+    let everything = ChangeFilter::default();
+    let stored = || async {
+        (
+            RoleRepository::list(store).await.expect("list"),
+            PolicyRepository::list(store).await.expect("list"),
+            recorded(store, &everything).await,
+        )
+    };
+    let check_that_both_are_refused = |why: &'static str| {
+        let (synced_policy, synced_role) = (&synced_policy, &synced_role);
+        async move {
+            let before = stored().await;
+            for refused in [
+                PolicyRepository::sync(store, synced_policy, &change()).await,
+                RoleRepository::sync(store, synced_role, &change()).await,
+            ] {
+                let err = refused.expect_err(why);
+                assert_eq!(err.code(), "access.changed_concurrently", "{why}: {err:?}");
+            }
+            assert_eq!(stored().await, before, "{why}");
+        }
+    };
+
+    check_that_both_are_refused("it is gone").await;
+
+    // As it was read: it changes, and keeps its attachments and the time of
+    // its creation, whatever the caller says that was.
+    PolicyRepository::install(store, &reports, &[], &change())
+        .await
+        .expect("install");
+    let attached = [reports.name().clone()];
+    RoleRepository::install(store, &auditor, &attached, &change())
+        .await
+        .expect("install");
+    let of_policy = change_at(later);
+    let of_role = change_at(later + TimeDelta::seconds(1));
+    let mistaken = Policy::restore(
+        synced_policy.id(),
+        synced_policy.name().clone(),
+        synced_policy.description().to_owned(),
+        synced_policy.document().clone(),
+        true,
+        synced_policy.built_in_revision(),
+        later,
+        later,
+    );
+    PolicyRepository::sync(store, &mistaken, &of_policy)
+        .await
+        .expect("sync");
+    RoleRepository::sync(store, &synced_role, &of_role)
+        .await
+        .expect("sync");
+    let (roles, policies, records) = stored().await;
+    assert_eq!(policies, [synced_policy.clone()]);
+    let [role] = &roles[..] else {
+        panic!("one role: {roles:?}");
+    };
+    assert_eq!(
+        (role.description(), role.built_in_revision()),
+        ("Synced.", Some(2))
+    );
+    assert_eq!(role.policies(), attached);
+    assert_eq!(records[..2], [of_role, of_policy], "one record for each");
+
+    // Retired since, and made again under another id: only SQL can do that.
+    assert!(
+        store
+            .retire(reports.name(), 2, &change())
+            .await
+            .expect("retire")
+    );
+    RoleRepository::delete(store, auditor.name(), &change())
+        .await
+        .expect("delete");
+    let other_policy = Policy::restore(
+        policy("Any", "orders:*").id(),
+        reports.name().clone(),
+        String::new(),
+        reports.document().clone(),
+        true,
+        Some(1),
+        later,
+        later,
+    );
+    let other_role = Role::restore(
+        Role::create(role_name("any"), "").expect("a role").id(),
+        auditor.name().clone(),
+        String::new(),
+        true,
+        Some(1),
+        Vec::new(),
+    );
+    PolicyRepository::install(store, &other_policy, &[], &change())
+        .await
+        .expect("install");
+    RoleRepository::install(store, &other_role, &[], &change())
+        .await
+        .expect("install");
+    check_that_both_are_refused("another id holds the name").await;
+
+    // Retired, which leaves an ordinary role with the id that was read.
+    PolicyRepository::delete(store, reports.name(), &change())
+        .await
+        .expect("delete");
+    RoleRepository::delete(store, auditor.name(), &change())
+        .await
+        .expect("delete");
+    let ordinary = |policy: &Policy| {
+        Policy::restore(
+            policy.id(),
+            policy.name().clone(),
+            "Ours.".to_owned(),
+            policy.document().clone(),
+            false,
+            Some(1),
+            later,
+            later,
+        )
+    };
+    PolicyRepository::save(store, &ordinary(&reports), &change())
+        .await
+        .expect("save");
+    let mut retired = auditor.clone();
+    retired.sync_built_in(None, 1);
+    RoleRepository::save(store, &retired, &change())
+        .await
+        .expect("save");
+    check_that_both_are_refused("it is ordinary now").await;
+}
+
+/// A retirement deletes the built-in that the code retires (ADR 0122), and
+/// neither an admin's policy of that name, made once another server had
+/// retired the built-in, nor one that a later release ships again.
+async fn a_retirement_deletes_only_what_is_still_built_in(store: &dyn AccessStore) {
+    save_roles(store, &["support"]).await;
+    save_policies(store, &["Ours"]).await;
+    let before_revisions = built_in_policy("BeforeRevisions", 1);
+    let before_revisions = Policy::restore(
+        before_revisions.id(),
+        before_revisions.name().clone(),
+        String::new(),
+        before_revisions.document().clone(),
+        true,
+        None,
+        before_revisions.created_at(),
+        before_revisions.updated_at(),
+    );
+    let support = role_name("support");
+    for policy in [built_in_policy("Again", 3), before_revisions] {
+        PolicyRepository::install(store, &policy, &[], &change())
+            .await
+            .expect("install");
+    }
+    for name in ["Again", "BeforeRevisions", "Ours"] {
+        store
+            .attach(&support, &policy_name(name), &change())
+            .await
+            .expect("attach");
+    }
+    let everything = ChangeFilter::default();
+    let stored = || async {
+        (
+            RoleRepository::list(store).await.expect("list"),
+            PolicyRepository::list(store).await.expect("list"),
+            recorded(store, &everything).await,
+        )
+    };
+    let retire = |name: &'static str, revision| async move {
+        store
+            .retire(&policy_name(name), revision, &change())
+            .await
+            .expect("retire")
+    };
+    let before = stored().await;
+
+    for (name, revision) in [("Ours", 3), ("Again", 2), ("Missing", 3)] {
+        assert!(!retire(name, revision).await, "{name}");
+    }
+    assert_eq!(stored().await, before, "with their attachments, unrecorded");
+
+    for name in ["Again", "BeforeRevisions"] {
+        assert!(retire(name, 3).await, "{name}");
+    }
+    let (roles, policies, records) = stored().await;
+    assert_eq!(roles[0].policies(), [policy_name("Ours")]);
+    assert_eq!(policies.len(), 1);
+    assert_eq!(records.len(), before.2.len() + 2, "one record for each");
 }
 
 /// Each built-in records the revision of the built-ins that wrote it, read
@@ -1173,10 +1510,10 @@ async fn what_a_later_revision_of_the_built_ins_wrote_stays(store: &dyn AccessSt
     );
 
     let newer = built_in(3, "orders:*");
-    PolicyRepository::save(store, &newer, &change())
+    PolicyRepository::sync(store, &newer, &change())
         .await
         .expect("a later revision writes");
-    RoleRepository::save(store, &support(3), &change())
+    RoleRepository::sync(store, &support(3), &change())
         .await
         .expect("a later revision writes");
     let synced = older_policy.sync_built_in("Revision 2.", document("*"), 2, now);
@@ -1188,7 +1525,10 @@ async fn what_a_later_revision_of_the_built_ins_wrote_stays(store: &dyn AccessSt
     let everything = ChangeFilter::default();
     let before = recorded(store, &everything).await;
     for refused in [
+        PolicyRepository::sync(store, &older_policy, &change()).await,
         PolicyRepository::save(store, &older_policy, &change()).await,
+        RoleRepository::sync(store, &older_role, &change()).await,
+        RoleRepository::sync(store, &retired, &change()).await,
         RoleRepository::save(store, &older_role, &change()).await,
         RoleRepository::save(store, &retired, &change()).await,
         RoleRepository::install(store, &older_role, &[], &change_at(now)).await,
@@ -1233,12 +1573,12 @@ async fn what_a_later_revision_of_the_built_ins_wrote_stays(store: &dyn AccessSt
 
     // The same revision, or a later one, writes; and so does an admin, over
     // what admins made.
-    PolicyRepository::save(store, &built_in(3, "orders:*"), &change())
+    PolicyRepository::sync(store, &built_in(3, "orders:*"), &change())
         .await
         .expect("the same revision");
     let mut later = role.clone();
     later.sync_built_in(None, 4);
-    RoleRepository::save(store, &later, &change())
+    RoleRepository::sync(store, &later, &change())
         .await
         .expect("a later revision retires it");
     let kept = RoleRepository::find(store, &role_name("support"))
@@ -1447,4 +1787,39 @@ async fn lists_changes_newest_first_narrowed_and_paged(store: &dyn AccessStore) 
         [c1],
         "the oldest"
     );
+}
+
+/// A client can make up a cursor, with a time that Postgres refuses: one
+/// from before 4714 BC. No change was made before it. Every module reads its
+/// records of changes in the same way, with
+/// `platform::database::list_changes`.
+async fn a_cursor_from_before_4714_bc_is_older_than_every_change(store: &dyn AccessStore) {
+    let now = SystemClock.now();
+    // In the list's order: the newest first.
+    let mut all = Vec::new();
+    for (name, minutes_ago) in [("support", 0), ("billing", 1), ("ops", 2)] {
+        let role = Role::create(role_name(name), "").expect("a role");
+        let saved = change_at(now - TimeDelta::minutes(minutes_ago));
+        RoleRepository::save(store, &role, &saved)
+            .await
+            .expect("save");
+        all.push(saved);
+    }
+    let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+    let page = |request: Result<PageRequest, AppError>| async {
+        ChangeLog::list(
+            store,
+            &ChangeFilter::default(),
+            request.expect("a valid page"),
+        )
+        .await
+        .expect("the changes")
+    };
+
+    let after = page(PageRequest::after(cursor.clone(), 2)).await;
+    assert!(after.items().is_empty() && !after.has_next());
+
+    let before = page(PageRequest::before(cursor, 2)).await;
+    assert_eq!(before.items(), &all[1..], "the oldest");
+    assert!(before.has_previous(), "newer ones come before them");
 }

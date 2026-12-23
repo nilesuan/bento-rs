@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use access_application::{AccessGrantsService, AccessPorts, AccessUseCases};
 use access_domain::{
@@ -17,12 +17,12 @@ use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepo
 use identity_application::{
     AttemptLimits, EraseUserIdentity, IdentityPorts, IdentityStores, IdentityUseCases,
     MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts, ProviderSettings,
-    ServiceAccountDirectoryService, SessionSettings,
+    ServiceAccountDirectoryService, SessionSettings, TokenRevocationService,
 };
 use identity_domain::{
-    AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository, CredentialRepository,
-    ExternalIdentityRepository, OneTimeTokenRepository, PasswordHasher, RefreshTokenRepository,
-    RevokedTokens, ServiceAccountRepository,
+    AttemptKeys, AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository,
+    CredentialRepository, ExternalIdentityRepository, OneTimeTokenRepository, PasswordHasher,
+    RefreshTokenRepository, RevokedTokens, ServiceAccountRepository,
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, EmailIdentityMailer, InMemoryAttemptLimiter,
@@ -33,9 +33,12 @@ use identity_infrastructure::{
     PgServiceAccountStore, RedisRevokedTokens,
 };
 use jobs_application::JobsUseCases;
-use jobs_domain::{ChangeLog as JobChangeLog, DeadJobRepository, JobCatalog, JobQueue};
-use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, PgDeadJobRepository};
-use kernel::{Clock, FeatureFlags, Jobs, TimeDelta};
+use jobs_domain::{ChangeLog as JobChangeLog, DeadJobRepository, JobCatalog, JobQueue, UniqueKeys};
+use jobs_infrastructure::{
+    InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys, PgDeadJobRepository,
+    PgUniqueKeys,
+};
+use kernel::{Clock, Jobs, TimeDelta};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
@@ -44,7 +47,7 @@ use orders_application::OrdersUseCases;
 use orders_domain::{ChangeLog as OrderChangeLog, CustomerDirectory, OrderRepository};
 use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
 use platform::{
-    cache::{Cache, MemoryCache, RedisCache},
+    cache::{Cache, MemoryCache, RedisCache, Unchecked},
     config::{AttemptLimitsConfig, AuthConfig, Config},
     database::Database,
     resources::Resources,
@@ -56,12 +59,14 @@ use users_domain::{ChangeLog as UserChangeLog, UserRepository};
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 
 use crate::{
-    attempts::{CountedAttempts, attempt_limiter, attempt_limits},
+    attempts::{CountedAttempts, attempt_limiter, attempt_limits, attempts_key},
     bridges::{
         access::UsersAndServiceAccounts,
         identity::{AccessPrincipalGrants, NotificationsEmailOutbox, UsersAccounts},
         orders::UsersCustomerDirectory,
+        users::IdentityUserSessions,
     },
+    features::CountedFlags,
     jobs::{Handlers, TracedJobs},
 };
 
@@ -119,6 +124,9 @@ pub struct Modules {
     pub audit: AuditUseCases,
     /// The handler of each kind of job, for the worker.
     pub job_handlers: Handlers,
+    /// What the modules queue their jobs through: a process that ends waits
+    /// for those still being queued.
+    pub queue: TracedJobs,
     /// The users module's contract, for the command line (`bento grant-role`).
     pub user_directory: Arc<dyn UserDirectory>,
 }
@@ -179,7 +187,12 @@ pub fn feature_catalog() -> anyhow::Result<FeatureCatalog> {
 /// module with jobs: add its `jobs::JOBS` here, and its `job_handlers()` in
 /// `Modules::wire`.
 pub fn job_catalog() -> anyhow::Result<JobCatalog> {
-    let jobs = [files_domain::jobs::JOBS, users_domain::jobs::JOBS];
+    let jobs = [
+        files_domain::jobs::JOBS,
+        identity_domain::jobs::JOBS,
+        users_domain::jobs::JOBS,
+        notifications_domain::jobs::JOBS,
+    ];
     JobCatalog::new(jobs.into_iter().flatten().copied())
         .map_err(anyhow::Error::msg)
         .context("the modules' job declarations are inconsistent")
@@ -205,6 +218,9 @@ pub struct Settings {
     pub checks_tokens: bool,
     /// How long an email is kept once it was sent or given up on.
     pub email_retention: TimeDelta,
+    /// How many emails the process sends at once, at most
+    /// ([`emails_at_once`]).
+    pub emails_at_once: NonZeroU32,
     /// How long a dead job waits for an admin before it is forgotten,
     /// unless its kind is never swept.
     pub dead_job_retention: TimeDelta,
@@ -221,8 +237,12 @@ pub enum Authentication {
         /// How often the account flows and the token endpoint may be
         /// tried (`AUTH_LIMIT_*`).
         attempts: AttemptLimits,
-        /// Signs access tokens. At least 32 bytes.
+        /// Signs access tokens, and reads them. At least 32 bytes.
         jwt_secret: String,
+        /// The secrets that `jwt_secret` replaced: they sign no more, and
+        /// still read the tokens they signed, until those expire. Each at
+        /// least 32 bytes, and none of them `jwt_secret` (ADR 0085).
+        jwt_previous_secrets: Vec<String>,
         jwt_issuer: String,
     },
     /// An identity provider, whose tokens are checked over OpenID Connect.
@@ -269,6 +289,20 @@ fn retention(period: std::time::Duration) -> TimeDelta {
     TimeDelta::from_std(period).expect("platform::config keeps retention periods to ten years")
 }
 
+/// How many emails a process sends at once: a quarter of the
+/// `max_connections` that its pools hold and of the `jobs` that its worker
+/// runs at once, whichever is fewer, and one at least. Without a limit, a
+/// slow mail server would hold up everything else:
+/// - each send holds a connection of the notifications module's database
+///   until the mail server has answered
+///   (`NotificationRepository::hold_claimed`), which requests and other jobs
+///   would wait for;
+/// - each takes one of the worker's slots ([`Handlers::add_at_most`]), and
+///   other jobs would wait for theirs.
+fn emails_at_once(max_connections: NonZeroU32, jobs: NonZeroU32) -> NonZeroU32 {
+    NonZeroU32::new(max_connections.min(jobs).get() / 4).unwrap_or(NonZeroU32::MIN)
+}
+
 impl Settings {
     pub fn from_config(config: &Config) -> anyhow::Result<Self> {
         let authentication = match &config.auth {
@@ -277,13 +311,15 @@ impl Settings {
                     "missing required environment variable AUTH_JWT_SECRET: every command but \
                      `migrate` signs or checks access tokens",
                 )?;
+                let counted_by = attempts_key(auth.attempts_key.as_deref(), &jwt_secret)?;
                 Authentication::Builtin {
                     sessions: SessionSettings {
                         access_token_ttl: access_token_ttl(auth.access_token_ttl)?,
                         refresh_token_ttl: refresh_token_ttl(auth.refresh_token_ttl)?,
                         token_retention: retention(auth.token_retention),
                     },
-                    attempts: attempt_limits(&auth.limits, &jwt_secret)?,
+                    attempts: attempt_limits(&auth.limits, counted_by)?,
+                    jwt_previous_secrets: auth.jwt_previous_secrets.clone(),
                     jwt_secret,
                     jwt_issuer: auth.jwt_issuer.clone(),
                 }
@@ -310,6 +346,10 @@ impl Settings {
             request_timeout: config.http.request_timeout,
             checks_tokens: true,
             email_retention: retention(config.mail.retention),
+            emails_at_once: emails_at_once(
+                config.database.max_connections,
+                config.workers.job_concurrency,
+            ),
             dead_job_retention: retention(config.jobs.dead_retention),
         })
     }
@@ -325,13 +365,29 @@ impl Settings {
                 attempts: attempt_limits(&AttemptLimitsConfig::default(), jwt_secret)
                     .expect("the default limits are valid"),
                 jwt_secret: jwt_secret.to_owned(),
+                jwt_previous_secrets: Vec::new(),
                 jwt_issuer: "bento".to_owned(),
             },
             web_url: "http://localhost:3000".to_owned(),
             request_timeout: Duration::from_secs(30),
             checks_tokens: true,
             email_retention: TimeDelta::days(30),
+            // No fewer than a test's worker runs at once: an email put off
+            // would wait for a clock that only the test moves.
+            emails_at_once: NonZeroU32::new(16).expect("not zero"),
             dead_job_retention: TimeDelta::days(90),
+        }
+    }
+
+    /// The keys that the limits on attempts count by, derived from
+    /// `AUTH_ATTEMPTS_KEY` or `AUTH_JWT_SECRET` ([`attempts_key`]), which
+    /// every instance shares, or `None` when an identity provider keeps the
+    /// accounts, and this server has no such secret. The limits on requests
+    /// count by them too (ADR 0084).
+    pub fn attempt_keys(&self) -> Option<&AttemptKeys> {
+        match &self.authentication {
+            Authentication::Builtin { attempts, .. } => Some(&attempts.keys),
+            Authentication::Provider { .. } => None,
         }
     }
 
@@ -407,6 +463,7 @@ struct Adapters {
     job_queue: Arc<dyn JobQueue>,
     dead_jobs: Arc<dyn DeadJobRepository>,
     job_changes: Arc<dyn JobChangeLog>,
+    job_keys: Arc<dyn UniqueKeys>,
 }
 
 impl Modules {
@@ -436,6 +493,12 @@ impl Modules {
         let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
         let identity = database("identity")?;
         let identity_cache = resources.module("identity")?.cache_server;
+        // Apart from the list of revoked tokens, which each signed-in
+        // request asks: anyone can make attempts, as many at once as they
+        // like, and neither their counts nor what each asks the list before
+        // it gets a token must hold it up (ADR 0084).
+        let attempt_counts = resources.cache_server_apart("identity")?;
+        let list_begins = resources.cache_server_apart("identity")?;
         let service_accounts = PgServiceAccountStore::new(identity.clone());
         let adapters = Adapters {
             users: Arc::new(users.clone()),
@@ -464,11 +527,13 @@ impl Modules {
             service_accounts: Arc::new(service_accounts.clone()),
             identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
-            attempts: attempt_limiter(identity_cache.clone()),
-            revoked_tokens: revoked_tokens(identity_cache, &*clock),
+            attempts: attempt_limiter(attempt_counts),
+            revoked_tokens: revoked_tokens(identity_cache.zip(list_begins), &*clock),
             job_queue,
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
+            // Whatever the queue, unique keys stay in the jobs database.
+            job_keys: Arc::new(PgUniqueKeys::new(database("jobs")?)),
         };
         Self::wire(adapters, settings, clock).await
     }
@@ -518,6 +583,27 @@ impl Modules {
         clock: Arc<dyn Clock>,
         orders: Arc<InMemoryOrderRepository>,
     ) -> anyhow::Result<Self> {
+        Self::in_memory_with_revoked_tokens(
+            settings,
+            email,
+            blobs,
+            clock,
+            orders,
+            Arc::new(InMemoryRevokedTokens::default()),
+        )
+        .await
+    }
+
+    /// The same, with a caller-owned list of revoked access tokens, for
+    /// tests that make it fail.
+    pub async fn in_memory_with_revoked_tokens(
+        settings: &Settings,
+        email: Arc<dyn EmailSender>,
+        blobs: Arc<dyn BlobStore>,
+        clock: Arc<dyn Clock>,
+        orders: Arc<InMemoryOrderRepository>,
+        revoked_tokens: Arc<dyn RevokedTokens>,
+    ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
         let features = InMemoryFeatureStore::default();
         let users = InMemoryUserRepository::default();
@@ -553,11 +639,12 @@ impl Modules {
             service_accounts: Arc::new(service_accounts.clone()),
             identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
-            revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
+            revoked_tokens,
             attempts: Arc::new(InMemoryAttemptLimiter::default()),
             job_queue: Arc::new(InMemoryJobQueue::default()),
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
+            job_keys: Arc::new(InMemoryUniqueKeys::default()),
         };
         Self::wire(adapters, settings, clock).await
     }
@@ -569,17 +656,6 @@ impl Modules {
     ) -> anyhow::Result<Self> {
         // Modules never depend on each other: where one needs another, a
         // bridge (crate::bridges) answers its port with the other's contract.
-
-        // notifications: bridges queue other modules' messages through its
-        // contract.
-        let notifications = NotificationsUseCases::new(
-            adapters.notifications,
-            adapters.email,
-            clock.clone(),
-            settings.email_retention,
-        );
-        let notifier: Arc<dyn Notifier> =
-            Arc::new(NotifierService::new(notifications.queue_email.clone()));
 
         let user_directory: Arc<dyn UserDirectory> =
             Arc::new(UserDirectoryService::new(adapters.users.clone()));
@@ -643,6 +719,16 @@ impl Modules {
                  more, so a statement in them may never apply: fix or delete them"
             );
         }
+        for (role, policy) in &installed.unattached {
+            tracing::warn!(
+                %role,
+                %policy,
+                "a role that this start created lacks a policy that ships with it: a server of \
+                 an older release, which does not attach it to that role, started at the same \
+                 moment and created it. Attach it (bento attach-policy <role> <policy>), \
+                 unless an admin has just detached it"
+            );
+        }
         let authorizer = access.authorizer.clone();
 
         // jobs: modules queue work through kernel::Jobs, which this module
@@ -653,29 +739,51 @@ impl Modules {
             adapters.job_queue,
             adapters.dead_jobs,
             adapters.job_changes,
+            adapters.job_keys,
             job_catalog()?,
             clock.clone(),
             settings.dead_job_retention,
         );
-        let queue: Arc<dyn Jobs> = Arc::new(TracedJobs::new(jobs.enqueue_job.clone()));
+        let traced_jobs = TracedJobs::new(jobs.enqueue_job.clone(), settings.request_timeout);
+        let queue: Arc<dyn Jobs> = Arc::new(traced_jobs.clone());
+
+        // notifications: bridges queue other modules' messages through its
+        // contract, and a job sends each.
+        let notifications = NotificationsUseCases::new(
+            adapters.notifications,
+            adapters.email,
+            queue.clone(),
+            clock.clone(),
+            settings.email_retention,
+        );
+        let notifier: Arc<dyn Notifier> =
+            Arc::new(NotifierService::new(notifications.queue_email.clone()));
 
         // features: who each feature is on for. Modules ask through
-        // kernel::FeatureFlags, so none of them depends on this one.
-        let features = FeaturesUseCases::new(
+        // kernel::FeatureFlags, so none of them depends on this one, and
+        // what they ask is counted.
+        let mut features = FeaturesUseCases::new(
             authorizer.clone(),
             adapters.features,
             adapters.feature_changes,
             feature_catalog()?,
             clock.clone(),
         );
-        let flags: Arc<dyn FeatureFlags> = features.flags.clone();
+        features.flags = Arc::new(CountedFlags::new(features.flags));
 
         // users: deleting one queues a job that erases their data in every
-        // module, through the erasers collected below.
+        // module, through the erasers collected below, and ends their
+        // sessions at once, through a bridge to the identity module, which
+        // lists them as its eraser does (ADR 0074).
+        let token_revocation = Arc::new(TokenRevocationService::new(
+            adapters.revoked_tokens.clone(),
+            settings.request_timeout,
+        ));
         let users = UsersUseCases::new(
             authorizer.clone(),
             adapters.users,
             adapters.user_changes,
+            Arc::new(IdentityUserSessions::new(token_revocation)),
             queue.clone(),
             clock.clone(),
         );
@@ -690,7 +798,7 @@ impl Modules {
         ));
         let orders = OrdersUseCases::new(
             authorizer.clone(),
-            flags,
+            features.flags.clone(),
             adapters.orders,
             adapters.order_changes,
             customers,
@@ -704,7 +812,7 @@ impl Modules {
             adapters.files,
             adapters.file_changes,
             adapters.blobs,
-            queue,
+            queue.clone(),
             clock.clone(),
         );
 
@@ -712,6 +820,10 @@ impl Modules {
         // go to the notifications module's outbox, and a deleted service
         // account's grants are taken away by the access module, through
         // bridges. It keeps the accounts, or an identity provider does.
+        // Its jobs list the revoked tokens that a flow could not, under
+        // either way of keeping the accounts (ADR 0093).
+        let identity_jobs =
+            identity_application::job_handlers(adapters.revoked_tokens.clone(), clock.clone());
         let access_grants = Arc::new(AccessGrantsService::new(adapters.grants, clock.clone()));
         let grants = Arc::new(AccessPrincipalGrants::new(access_grants.clone()));
         // What identity keeps about a user, under either way of keeping
@@ -734,10 +846,26 @@ impl Modules {
                 sessions,
                 attempts,
                 jwt_secret,
+                jwt_previous_secrets,
                 jwt_issuer,
             } => {
+                // Each error names its setting, and a previous secret by
+                // where it is in the list, never by its value.
                 let access_tokens = JwtAccessTokens::new(jwt_secret.as_bytes(), jwt_issuer)
-                    .context("invalid AUTH_JWT_SECRET")?;
+                    .context("invalid AUTH_JWT_SECRET")?
+                    .accepting(jwt_previous_secrets)
+                    .context("invalid AUTH_JWT_PREVIOUS_SECRETS")?;
+                // Accepted until it is removed, so each start says so, and
+                // how many, never which.
+                let listed = jwt_previous_secrets.len();
+                if listed > 0 {
+                    tracing::warn!(
+                        listed,
+                        "AUTH_JWT_PREVIOUS_SECRETS is set: whoever knows a secret in it can \
+                         sign a token for any user. Remove each one access-token lifetime after \
+                         AUTH_JWT_SECRET replaced it"
+                    );
+                }
                 IdentityUseCases::new(
                     &IdentityPorts {
                         credentials: adapters.credentials,
@@ -756,6 +884,7 @@ impl Modules {
                         changes: adapters.identity_changes,
                         grants,
                         revoked_tokens: adapters.revoked_tokens,
+                        jobs: queue,
                         attempts: Arc::new(CountedAttempts::new(adapters.attempts)),
                         clock,
                     },
@@ -801,8 +930,9 @@ impl Modules {
 
         // A deleted user's data is erased by every module that holds some,
         // in this order: identity first, so that their tokens stop before
-        // the rest is erased (ADR 0042). Adding a module that keeps data
-        // about users: add its user_eraser() here.
+        // the rest is erased, even where the deletion could not stop them
+        // (ADR 0042, ADR 0074). Adding a module that keeps data about
+        // users: add its user_eraser() here.
         let erasers: UserErasers = vec![
             ("identity", identity_eraser),
             ("access", access_grants),
@@ -822,7 +952,9 @@ impl Modules {
         let longest_run = settings.request_timeout.max(jobs.catalog.longest_timeout());
         let mut job_handlers = Handlers::default();
         job_handlers.add(files.job_handlers())?;
+        job_handlers.add(identity_jobs)?;
         job_handlers.add(users.job_handlers(account, erasers, longest_run))?;
+        job_handlers.add_at_most(settings.emails_at_once, notifications.job_handlers())?;
         job_handlers.check(&jobs.catalog)?;
 
         // The admins' one list of every module's records of changes
@@ -854,6 +986,7 @@ impl Modules {
             jobs,
             audit,
             job_handlers,
+            queue: traced_jobs,
             user_directory,
         })
     }
@@ -862,16 +995,23 @@ impl Modules {
 /// The list of revoked access tokens (ADR 0026): on the identity module's
 /// cache server, which every instance shares, or in this process's memory
 /// when there is none, which begins as the process starts. Whether that
-/// server may evict the list's entries, [`check_eviction_policy`] asks.
-fn revoked_tokens(cache_server: Option<RedisCache>, clock: &dyn Clock) -> Arc<dyn RevokedTokens> {
-    let Some(server) = cache_server else {
+/// server may evict the list's entries, [`check_eviction_policy`] asks, and
+/// whether it runs the list's script, [`check_revocation_script`], and what
+/// reads the list, [`check_revocation_reads`]. `cache_server` is that server
+/// over two connections: the module's own, and one apart for what anyone who
+/// tries to sign in has the server ask the list.
+fn revoked_tokens(
+    cache_server: Option<(RedisCache, RedisCache)>,
+    clock: &dyn Clock,
+) -> Arc<dyn RevokedTokens> {
+    let Some((server, apart)) = cache_server else {
         tracing::info!(
             "revoked access tokens are kept in this process: with more than one instance, \
              set CACHE_URL or IDENTITY_CACHE_URL so that every instance refuses them"
         );
         return Arc::new(InMemoryRevokedTokens::starting_at(clock.now()));
     };
-    Arc::new(RedisRevokedTokens::new(server))
+    Arc::new(RedisRevokedTokens::new(server).with_begin_apart(apart))
 }
 
 /// Warns when the identity module's cache server may evict an entry of the
@@ -904,6 +1044,81 @@ pub async fn check_eviction_policy(cache_server: Option<&RedisCache>) {
              it where the server is configured, such as its parameter group, or give the \
              module a server of its own (IDENTITY_CACHE_URL)"
         ),
+    }
+}
+
+/// Runs the script of the list of revoked access tokens on the identity
+/// module's cache server, through [`RedisRevokedTokens::check`], on one key
+/// of each kind that the list writes, `identity:revoked:session:<id>` and
+/// `identity:revoked:principal:<id>`, each for a fresh id that no token
+/// carries and for a second (ADR 0074). A server that refuses it on either,
+/// as one whose ACL does not allow `EVAL`, or `PTTL` and `SET` on that kind
+/// of key, does, would fail each sign-out, password reset, reuse of a
+/// refresh token, revocation of a client secret, deletion of a user or of a
+/// service account, and erasure until it is changed, and the tokens they
+/// revoke would keep working until it is, and a job or a new try lists
+/// them (ADR 0093): `serve` and `work`, which use the list, call
+/// it once as they start, and stop on the error it returns, which names the
+/// variable that set the server's URL, never the URL, and what the server
+/// answered. It checks nothing else: what reads the list,
+/// [`check_revocation_reads`] runs. A server that does not answer is no
+/// refusal: it warns, and the command starts. Without a cache server, the
+/// list is in this process's memory, and nothing is run.
+pub async fn check_revocation_script(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
+    let Some(server) = cache_server else {
+        return Ok(());
+    };
+    match RedisRevokedTokens::new(server.clone()).check().await {
+        Err(Unchecked::NoAnswer { cache, error }) => {
+            tracing::warn!(
+                cache = %cache,
+                error,
+                "the identity module's cache server did not answer as this process started, so \
+                 whether it runs the script that lists revoked access tokens was not checked: \
+                 each sign-out and deletion of a user fails while it does not answer"
+            );
+            Ok(())
+        }
+        outcome => outcome,
+    }
+}
+
+/// Reads the list of revoked access tokens on the identity module's cache
+/// server as the check of a token does, through
+/// [`RedisRevokedTokens::check_reads`]: which run of the server answers,
+/// `INFO` says, and when the list began and on which run, `MGET` reads, with
+/// the entries of a session and a principal that no token carries. Then it
+/// runs the script that begins the list on the run that answers, which
+/// changes nothing where it began there already (ADR 0099). A server that
+/// refuses to be read, as one whose ACL does not allow `INFO`, one of the
+/// `@dangerous` commands, or one in cluster mode, does, or whose `INFO`
+/// names no `run_id`, would fail every request with an access token. One
+/// that refuses the script would leave each instance to begin the list for
+/// itself, so each start of one would refuse every token issued before.
+/// `serve` and `work` call it once as they start, after
+/// [`check_revocation_script`], and stop on the error it returns, as they do
+/// on that one's. `work` reads no token, but shares the server, and its
+/// user, with `serve`. They call it only where this server keeps the
+/// accounts: behind an identity provider, which revokes its own tokens,
+/// nothing reads the list. A server that does not answer, or is a replica,
+/// is no refusal: it warns, and the command starts. Without a cache server,
+/// the list is in this process's memory, and nothing is run.
+pub async fn check_revocation_reads(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
+    let Some(server) = cache_server else {
+        return Ok(());
+    };
+    match RedisRevokedTokens::new(server.clone()).check_reads().await {
+        Err(Unchecked::NoAnswer { cache, error }) => {
+            tracing::warn!(
+                cache = %cache,
+                error,
+                "the identity module's cache server did not answer as this process started, so \
+                 whether the list of revoked access tokens can be read there was not checked: \
+                 each request with an access token fails while it does not answer"
+            );
+            Ok(())
+        }
+        outcome => outcome,
     }
 }
 
@@ -1008,6 +1223,203 @@ mod tests {
 
         assert_eq!(err.kind(), kernel::ErrorKind::Internal);
         assert_eq!(modules.erased().len(), 1, "the modules erase all the same");
+    }
+
+    /// The settings that `Settings::from_config` makes of an environment
+    /// that holds `vars` and a database URL.
+    fn settings_of(vars: &[(&str, &str)]) -> anyhow::Result<Settings> {
+        let config = Config::from_lookup(&module_names(), |name| {
+            let set = vars.iter().find(|(var, _)| *var == name);
+            set.map(|(_, value)| (*value).to_owned())
+                .or_else(|| (name == "DATABASE_URL").then(|| "postgres://localhost/bento".into()))
+        })?;
+        Settings::from_config(&config)
+    }
+
+    /// The limits on attempts of an environment that holds `vars`.
+    fn attempts_of(vars: &[(&str, &str)]) -> AttemptLimits {
+        match settings_of(vars).unwrap().authentication {
+            Authentication::Builtin { attempts, .. } => attempts,
+            Authentication::Provider { .. } => panic!("this server keeps the accounts"),
+        }
+    }
+
+    /// Whether `after` refuses an attempt at signing in as Ada once
+    /// `before` has counted as many as one email may make.
+    async fn counts_carry_over(before: &AttemptLimits, after: &AttemptLimits) -> bool {
+        use identity_domain::{Attempt, AttemptFlow, AttemptLimit};
+        let limiter = InMemoryAttemptLimiter::default();
+        let at_ada = |limits: &AttemptLimits| {
+            let limit = limits.sign_in.per_account.expect("a limit per email");
+            let key = limits.keys.email(AttemptFlow::SignIn, "ada@example.com");
+            [AttemptLimit { key, limit }]
+        };
+        let (counted, tried) = (at_ada(before), at_ada(after));
+        for _ in 0..before.sign_in.per_account.expect("a limit").max.get() {
+            let attempt = limiter.attempt(AttemptFlow::SignIn, &counted).await;
+            assert_eq!(attempt.unwrap(), Attempt::Allowed);
+        }
+        let attempt = limiter.attempt(AttemptFlow::SignIn, &tried).await;
+        matches!(attempt.unwrap(), Attempt::Refused { .. })
+    }
+
+    /// ADR 0085: a new `AUTH_JWT_SECRET` keeps the counts kept by
+    /// `AUTH_ATTEMPTS_KEY`. Without it, they are kept by the JWT secret,
+    /// as before, and a new one starts them again, unless the key is set
+    /// to the secret that kept them.
+    #[tokio::test]
+    async fn the_attempts_key_keeps_the_counts_through_a_new_jwt_secret() {
+        let (old, new, key) = ("secret".repeat(6), "hunter2".repeat(5), "token".repeat(7));
+        let rotated = [
+            ("AUTH_JWT_SECRET", new.as_str()),
+            ("AUTH_JWT_PREVIOUS_SECRETS", old.as_str()),
+        ];
+        let with_key = |vars: &[(&'static str, &str)]| {
+            let mut vars = vars.to_vec();
+            vars.push(("AUTH_ATTEMPTS_KEY", key.as_str()));
+            attempts_of(&vars)
+        };
+
+        let before = with_key(&[("AUTH_JWT_SECRET", old.as_str())]);
+        let after = with_key(&rotated);
+        assert!(counts_carry_over(&before, &after).await);
+
+        let unset_before = attempts_of(&[("AUTH_JWT_SECRET", old.as_str())]);
+        let unset_after = attempts_of(&rotated);
+        assert!(
+            !counts_carry_over(&unset_before, &unset_after).await,
+            "without AUTH_ATTEMPTS_KEY, as before"
+        );
+        let mut switched = rotated.to_vec();
+        switched.push(("AUTH_ATTEMPTS_KEY", old.as_str()));
+        assert!(counts_carry_over(&unset_before, &attempts_of(&switched)).await);
+    }
+
+    #[test]
+    fn an_attempts_key_too_short_or_published_stops_the_server_unshown() {
+        let secret = "secret".repeat(6);
+
+        for (key, why) in [
+            ("hunter2", "AUTH_ATTEMPTS_KEY must be at least 32 bytes"),
+            (
+                "local-development-only-change-me-0123456789",
+                "AUTH_ATTEMPTS_KEY is the example once published",
+            ),
+        ] {
+            let err = settings_of(&[
+                ("AUTH_JWT_SECRET", secret.as_str()),
+                ("AUTH_ATTEMPTS_KEY", key),
+            ])
+            .err()
+            .map(|err| format!("{err:#}"))
+            .unwrap_or_default();
+
+            assert!(err.contains(why), "{err}");
+            assert!(!err.contains(key), "{err}");
+        }
+    }
+
+    /// The modules, in memory, of an environment that holds `vars`.
+    async fn modules_of(vars: &[(&str, &str)]) -> anyhow::Result<Modules> {
+        Modules::in_memory_with(
+            &settings_of(vars)?,
+            Arc::new(notifications_infrastructure::LogEmailSender),
+            Arc::new(InMemoryBlobStore::default()),
+            Arc::new(kernel::SystemClock),
+        )
+        .await
+    }
+
+    /// ADR 0085, from the environment to the identity module: the access
+    /// tokens of a secret that `AUTH_JWT_PREVIOUS_SECRETS` lists are read,
+    /// and refused once it is not listed; a list that holds the current
+    /// secret stops the modules, and names the setting and the secret's
+    /// place, never its value.
+    #[tokio::test]
+    async fn auth_jwt_previous_secrets_reaches_the_identity_module() {
+        use identity_domain::{AccessClaims, AccessTokens as _, Subject};
+        let (old, new, other) = ("secret".repeat(6), "hunter2".repeat(5), "token".repeat(7));
+        let now = kernel::Timestamp::now();
+        let token = JwtAccessTokens::new(old.as_bytes(), "bento")
+            .unwrap()
+            .sign(&AccessClaims {
+                subject: Subject::User(uuid::Uuid::now_v7()),
+                session: None,
+                issued_at: now,
+                expires_at: now + TimeDelta::minutes(15),
+            })
+            .unwrap();
+        let (listed, again) = (format!("{other}, {old}"), format!("{other},{new}"));
+
+        let rotated = modules_of(&[
+            ("AUTH_JWT_SECRET", new.as_str()),
+            ("AUTH_JWT_PREVIOUS_SECRETS", listed.as_str()),
+        ])
+        .await
+        .unwrap();
+        let replaced = modules_of(&[("AUTH_JWT_SECRET", new.as_str())])
+            .await
+            .unwrap();
+        let refused = modules_of(&[
+            ("AUTH_JWT_SECRET", new.as_str()),
+            ("AUTH_JWT_PREVIOUS_SECRETS", again.as_str()),
+        ])
+        .await;
+
+        let read = rotated.identity.authenticate.execute(&token).await;
+        assert!(read.is_ok(), "{read:?}");
+        let read = replaced.identity.authenticate.execute(&token).await;
+        assert!(read.is_err(), "{read:?}");
+        let err = refused
+            .err()
+            .map(|err| format!("{err:#}"))
+            .unwrap_or_default();
+        assert_eq!(
+            err,
+            "invalid AUTH_JWT_PREVIOUS_SECRETS: previous JWT secret number 2 is the current \
+             secret: list only the secrets that it replaced"
+        );
+    }
+
+    #[test]
+    fn the_listing_of_revoked_tokens_is_tried_past_the_time_its_entries_last() {
+        // A revocation is kept for a token's longest life and a minute.
+        let entries_last = MAX_ACCESS_TOKEN_TTL + TimeDelta::minutes(1);
+        let kind = identity_domain::jobs::LIST_REVOKED_TOKENS;
+        for _ in 0..1_000 {
+            let id = jobs_domain::JobId::generate();
+            // The waits after each try but the last, each as short as the
+            // job's id makes it.
+            let waited = (1..kind.max_attempts())
+                .map(|attempt| jobs_domain::retry_delay(id, attempt))
+                .fold(TimeDelta::zero(), |sum, wait| sum + wait);
+            assert!(
+                waited >= entries_last + TimeDelta::hours(1),
+                "its last try comes {waited} after its first: an hour past its \
+                 entries' time at least, for a worker whose clock is up to an hour behind"
+            );
+        }
+    }
+
+    #[test]
+    fn emails_get_a_quarter_of_the_connections_and_of_the_workers_slots_and_one_at_least() {
+        let some = |count| NonZeroU32::new(count).unwrap();
+        for (connections, jobs, emails) in [
+            // The defaults.
+            (10, 8, 2),
+            (1, 8, 1),
+            (7, 8, 1),
+            (10, 3, 1),
+            (100, 8, 2),
+            (100, 64, 16),
+            (40, 64, 10),
+        ] {
+            assert_eq!(
+                emails_at_once(some(connections), some(jobs)),
+                some(emails),
+                "{connections} connections, {jobs} jobs"
+            );
+        }
     }
 
     #[test]

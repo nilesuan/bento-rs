@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use kernel::{Actor, AppError, Author, Authorizer, Change, Clock, Jobs, NewJob};
 use users_domain::{
-    UserError, UserId, UserRepository,
+    UserError, UserId, UserRepository, UserSessions,
     authorization::{self, DELETE_USER, GET_USER},
     jobs::ERASE_USER_DATA,
 };
@@ -20,13 +20,17 @@ use crate::erase_user_data::{DeletedBy, UserToErase};
 /// does not exist (404).
 ///
 /// The account goes at once: the user can no longer sign in, and is no
-/// longer found. The rest of their data, in every module, is erased by a
+/// longer found. Their sessions end just before it ([`UserSessions`]):
+/// every access token they hold is refused from then on, though a request
+/// that one let in before may still run, for as long as a request may
+/// (ADR 0074). The rest of their data, in every module, is erased by a
 /// `users:EraseUserData` job ([`EraseUserData`](crate::EraseUserData)),
 /// which is queued first, so that a failure leaves either nothing done or
-/// a job that finishes the work. The job erases at once, and again once
-/// what was running when the account went has ended; it is tried again
-/// while a module does not answer, and waits for an admin if it dies
-/// (ADR 0042).
+/// a job that finishes the work: should the sessions not end, or the
+/// account not go, the request fails, and the job does both. The job
+/// erases at once, and again once what was running when the account went
+/// has ended; it is tried again while a module does not answer, and waits
+/// for an admin if it dies (ADR 0042).
 ///
 /// The deletion is recorded with the account's, in one transaction: who
 /// deleted the user, and when (ADR 0049). A request that finds the account
@@ -38,6 +42,7 @@ use crate::erase_user_data::{DeletedBy, UserToErase};
 pub struct DeleteUser {
     authorizer: Arc<dyn Authorizer>,
     users: Arc<dyn UserRepository>,
+    sessions: Arc<dyn UserSessions>,
     jobs: Arc<dyn Jobs>,
     clock: Arc<dyn Clock>,
 }
@@ -46,12 +51,14 @@ impl DeleteUser {
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         users: Arc<dyn UserRepository>,
+        sessions: Arc<dyn UserSessions>,
         jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
             authorizer,
             users,
+            sessions,
             jobs,
             clock,
         }
@@ -78,9 +85,11 @@ impl DeleteUser {
             .await?
             .ok_or(UserError::NotFound)?;
 
-        // The job first: if queuing it fails, nothing has changed, and the
-        // admin can try again. Once it is queued, it finishes the erasure
-        // even if deleting the account here fails.
+        // The job first: if queuing it fails, this has changed nothing, and
+        // the admin can try again. The queue may have taken the job all the
+        // same, and then the job erases the user, as they asked. Once it is
+        // queued, it finishes the erasure even if ending the sessions or
+        // deleting the account here fails.
         let erase = UserToErase {
             user_id: id,
             email: user.email().as_str().to_owned(),
@@ -91,6 +100,11 @@ impl DeleteUser {
         self.jobs
             .enqueue(NewJob::new(ERASE_USER_DATA, &erase)?)
             .await?;
+        // Then the sessions, before the account: a refresh that finds the
+        // account still there meanwhile issues a token that is refused too.
+        // If they cannot be ended, the request fails here, and the job
+        // deletes the account and ends them (ADR 0074).
+        self.sessions.end_all(user.id()).await?;
         let change = Change::new(actor, DELETE_USER, resource, deleted_at).principal(id);
         if self.users.delete(user.id(), &change).await? {
             change.trace();
@@ -118,7 +132,7 @@ mod tests {
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
-    use crate::{EraseAccount, EraseUserData, RegisterUser, RegisterUserInput};
+    use crate::{EraseAccount, EraseUserData, RegisterUser, RegisterUserInput, testing::Sessions};
 
     /// A clock that the test moves on.
     struct MovingClock(Mutex<Timestamp>);
@@ -226,6 +240,7 @@ mod tests {
 
     struct Setup {
         users: Arc<InMemoryUserRepository>,
+        sessions: Arc<Sessions>,
         jobs: Arc<FakeJobs>,
         authorizer: Arc<FakeAuthorizer>,
         ada: Uuid,
@@ -245,6 +260,7 @@ mod tests {
                 .id;
             Self {
                 users,
+                sessions: Arc::new(Sessions::default()),
                 jobs: Arc::new(jobs),
                 authorizer: Arc::new(authorizer),
                 ada,
@@ -255,6 +271,7 @@ mod tests {
             DeleteUser::new(
                 self.authorizer.clone(),
                 self.users.clone(),
+                self.sessions.clone(),
                 self.jobs.clone(),
                 Arc::new(FixedClock("2026-01-01T00:00:00Z".parse().unwrap())),
             )
@@ -293,6 +310,7 @@ mod tests {
             .unwrap();
 
         assert!(!setup.exists(setup.ada).await);
+        assert_eq!(setup.sessions.ended(), [setup.ada], "her sessions ended");
         let [record] = setup.records().await.try_into().expect("one record");
         assert_eq!(
             (
@@ -336,6 +354,7 @@ mod tests {
         let err = DeleteUser::new(
             setup.authorizer.clone(),
             Arc::new(CannotDelete(setup.users.clone())),
+            setup.sessions.clone(),
             setup.jobs.clone(),
             Arc::new(FixedClock("2026-01-01T00:00:00Z".parse().unwrap())),
         )
@@ -344,6 +363,11 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Internal);
         assert!(setup.exists(setup.ada).await, "the request failed");
+        assert_eq!(
+            setup.sessions.ended(),
+            [setup.ada],
+            "her sessions ended first"
+        );
         assert!(setup.records().await.is_empty());
 
         let queued = setup.jobs.enqueued();
@@ -386,10 +410,16 @@ mod tests {
         });
 
         let admin = Uuid::now_v7();
-        DeleteUser::new(setup.authorizer.clone(), users, setup.jobs.clone(), clock)
-            .execute(&Actor::user(admin), setup.ada)
-            .await
-            .unwrap();
+        DeleteUser::new(
+            setup.authorizer.clone(),
+            users,
+            setup.sessions.clone(),
+            setup.jobs.clone(),
+            clock,
+        )
+        .execute(&Actor::user(admin), setup.ada)
+        .await
+        .unwrap();
 
         assert_eq!(
             setup.jobs.enqueued()[0].payload(),
@@ -435,6 +465,7 @@ mod tests {
         assert_eq!(herself.code(), "authorization.denied");
         assert_eq!(herself.kind(), ErrorKind::Forbidden);
         assert!(setup.exists(setup.ada).await);
+        assert!(setup.sessions.ended().is_empty());
         assert!(setup.jobs.enqueued().is_empty());
     }
 
@@ -463,6 +494,8 @@ mod tests {
         assert_eq!(anonymous.code(), "authentication.required");
         assert_eq!(missing.code(), "users.not_found");
         assert!(denied.exists(denied.ada).await);
+        assert!(denied.sessions.ended().is_empty());
+        assert!(allowed.sessions.ended().is_empty());
         assert!(denied.jobs.enqueued().is_empty());
         assert!(allowed.jobs.enqueued().is_empty());
         assert!(denied.records().await.is_empty());
@@ -484,7 +517,34 @@ mod tests {
             setup.exists(setup.ada).await,
             "the account stays, so that deleting it again erases everything"
         );
+        assert!(setup.sessions.ended().is_empty(), "her tokens still work");
         assert!(setup.records().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_job_finishes_the_deletion_when_the_sessions_cannot_end() {
+        let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::new()).await;
+
+        let err = DeleteUser::new(
+            setup.authorizer.clone(),
+            setup.users.clone(),
+            Arc::new(Sessions::down()),
+            setup.jobs.clone(),
+            Arc::new(SystemClock),
+        )
+        .execute(&Actor::user(Uuid::now_v7()), setup.ada)
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert!(
+            setup.exists(setup.ada).await,
+            "the account stays, for the job to delete once it has ended her sessions"
+        );
+        assert!(setup.records().await.is_empty());
+        let queued = setup.jobs.enqueued();
+        assert_eq!(queued.len(), 1, "the job that finishes the deletion");
+        assert_eq!(queued[0].kind(), ERASE_USER_DATA);
     }
 
     #[tokio::test]
@@ -495,6 +555,7 @@ mod tests {
         DeleteUser::new(
             setup.authorizer.clone(),
             Arc::new(DeletedMeanwhile(setup.users.clone())),
+            setup.sessions.clone(),
             setup.jobs.clone(),
             Arc::new(SystemClock),
         )

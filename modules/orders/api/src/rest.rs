@@ -1,12 +1,9 @@
-use axum::{
-    Router,
-    extract::State,
-    http::StatusCode,
-    routing::{get, post},
-};
+use axum::{extract::State, http::StatusCode};
 use kernel::PageRequest;
 use orders_application::OrdersUseCases;
 use serde::Deserialize;
+use utoipa::IntoParams;
+use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 use web::{ApiResult, CurrentActor, Json, PageDto, Path, Query};
 
@@ -24,15 +21,27 @@ use crate::dto::{OrderDto, PlaceOrderRequest};
 /// - `POST /api/v1/orders/{id}/reorder` places the same order again for you
 ///   (`orders:GetOrder`, then `orders:PlaceOrder`; 201), once the
 ///   `orders:Reorder` feature is on for you
-pub fn router(use_cases: OrdersUseCases) -> Router {
-    Router::new()
-        .route("/api/v1/orders", get(list_orders).post(place_order))
-        .route("/api/v1/orders/{id}", get(get_order))
-        .route("/api/v1/orders/{id}/cancel", post(cancel_order))
-        .route("/api/v1/orders/{id}/reorder", post(reorder))
+///
+/// Each route is registered with its entry in the OpenAPI document
+/// (`routes!`), from its `#[utoipa::path]` (ADR 0078).
+pub fn router(use_cases: OrdersUseCases) -> OpenApiRouter {
+    OpenApiRouter::default()
+        .routes(routes!(list_orders, place_order))
+        .routes(routes!(get_order))
+        .routes(routes!(cancel_order))
+        .routes(routes!(reorder))
         .with_state(use_cases)
 }
 
+/// Places an order.
+///
+/// For the signed-in user (`orders:PlaceOrder`).
+#[utoipa::path(
+    post,
+    path = "/api/v1/orders",
+    tag = "orders",
+    responses((status = CREATED, description = "The order placed.", body = OrderDto))
+)]
 async fn place_order(
     State(use_cases): State<OrdersUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -45,6 +54,16 @@ async fn place_order(
     Ok((StatusCode::CREATED, Json(order.into())))
 }
 
+/// One order.
+///
+/// `orders:GetOrder`.
+#[utoipa::path(
+    get,
+    path = "/api/v1/orders/{id}",
+    tag = "orders",
+    params(("id" = Uuid, Path, description = "The order's id.")),
+    responses((status = OK, description = "The order.", body = OrderDto))
+)]
 async fn get_order(
     State(use_cases): State<OrdersUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -56,16 +75,33 @@ async fn get_order(
 
 /// Unknown parameters are refused, so that a misspelt filter such as
 /// `customer_id` fails instead of listing the caller's own orders.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, IntoParams)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ListOrdersParams {
+    /// The customer whose orders to list: the caller by default.
     customer_id: Option<Uuid>,
-    /// As sent, so that any value out of range is `page.invalid_limit`.
+    /// How many orders a page holds.
+    // As sent, so that any value out of range is `page.invalid_limit`.
+    #[param(value_type = u32, required = false, minimum = 1, maximum = 100, default = 20)]
     limit: Option<String>,
+    /// The `nextCursor` of the page before the one wanted.
     after: Option<String>,
+    /// The `previousCursor` of the page after the one wanted.
     before: Option<String>,
 }
 
+/// A page of a customer's orders.
+///
+/// Yours by default, the newest first (`orders:ListOrders`, then
+/// `orders:ListOrders` and `orders:GetOrder` for each order on the page:
+/// one refused refuses the page).
+#[utoipa::path(
+    get,
+    path = "/api/v1/orders",
+    tag = "orders",
+    params(ListOrdersParams),
+    responses((status = OK, description = "A page of orders.", body = PageDto<OrderDto>))
+)]
 async fn list_orders(
     State(use_cases): State<OrdersUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -83,6 +119,16 @@ async fn list_orders(
     Ok(Json(PageDto::new(orders)))
 }
 
+/// Cancels an order.
+///
+/// `orders:CancelOrder`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/orders/{id}/cancel",
+    tag = "orders",
+    params(("id" = Uuid, Path, description = "The order's id.")),
+    responses((status = OK, description = "The order, cancelled.", body = OrderDto))
+)]
 async fn cancel_order(
     State(use_cases): State<OrdersUseCases>,
     CurrentActor(actor): CurrentActor,
@@ -92,6 +138,18 @@ async fn cancel_order(
     Ok(Json(order.into()))
 }
 
+/// Places the same order again.
+///
+/// For you (`orders:GetOrder`, then `orders:PlaceOrder`), once the
+/// `orders:Reorder` feature is on for you: until then, 404
+/// `feature.unavailable`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/orders/{id}/reorder",
+    tag = "orders",
+    params(("id" = Uuid, Path, description = "The id of the order to place again.")),
+    responses((status = CREATED, description = "The new order.", body = OrderDto))
+)]
 async fn reorder(
     State(use_cases): State<OrdersUseCases>,
     CurrentActor(actor): CurrentActor,

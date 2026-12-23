@@ -16,7 +16,8 @@ use identity_infrastructure::{
     PgRefreshTokenRepository, PgServiceAccountStore,
 };
 use kernel::{
-    Action, Actor, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeDelta, Timestamp,
+    Action, Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
+    TimeAndId, TimeDelta, Timestamp,
 };
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
@@ -234,6 +235,98 @@ async fn one_time_tokens_work_once(store: &dyn OneTimeTokenRepository) {
         .expect("find")
         .expect("stored");
     assert!(other_purpose.is_usable_for(TokenPurpose::VerifyEmail, now));
+}
+
+async fn claiming_a_reset_link_spends_it(store: &dyn OneTimeTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let issue =
+        |purpose| OneTimeToken::issue(SecretToken::generate().hash(), user_id, purpose, now);
+    let reset = issue(TokenPurpose::ResetPassword);
+    let verify = issue(TokenPurpose::VerifyEmail);
+    let expired = issue(TokenPurpose::ResetPassword);
+    for token in [&reset, &verify, &expired] {
+        store.insert(token).await.expect("insert");
+    }
+
+    // The first claim spends a usable reset link and returns its user.
+    assert_eq!(
+        store
+            .claim_for_reset(reset.hash(), now)
+            .await
+            .expect("claim"),
+        Some(user_id)
+    );
+    // A spent link cannot be claimed again, so one link starts one hash.
+    assert_eq!(
+        store
+            .claim_for_reset(reset.hash(), now)
+            .await
+            .expect("claim again"),
+        None
+    );
+
+    // A link of another purpose, an expired link, and an unknown link are
+    // not reset links to claim, and none is spent.
+    assert_eq!(
+        store
+            .claim_for_reset(verify.hash(), now)
+            .await
+            .expect("verify link"),
+        None
+    );
+    assert_eq!(
+        store
+            .claim_for_reset(expired.hash(), expired.expires_at())
+            .await
+            .expect("expired link"),
+        None
+    );
+    let unknown = SecretToken::generate().hash();
+    assert_eq!(
+        store
+            .claim_for_reset(&unknown, now)
+            .await
+            .expect("unknown link"),
+        None
+    );
+}
+
+async fn completing_a_reset_spends_the_users_reset_links(store: &dyn OneTimeTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let issue =
+        |purpose| OneTimeToken::issue(SecretToken::generate().hash(), user_id, purpose, now);
+    let claimed = issue(TokenPurpose::ResetPassword);
+    let other = issue(TokenPurpose::ResetPassword);
+    for token in [&claimed, &other] {
+        store.insert(token).await.expect("insert");
+    }
+
+    assert_eq!(
+        store
+            .claim_for_reset(claimed.hash(), now)
+            .await
+            .expect("claim"),
+        Some(user_id)
+    );
+    store
+        .complete_reset(user_id, PasswordHash::from_phc("$argon2id$done"), now)
+        .await
+        .expect("complete");
+
+    // Completing a reset spends the user's reset links — the claimed one and
+    // any other still unused — so none can start another hash.
+    for link in [&claimed, &other] {
+        assert!(
+            !store
+                .find(link.hash())
+                .await
+                .expect("find")
+                .expect("stored")
+                .is_usable_for(TokenPurpose::ResetPassword, now)
+        );
+    }
 }
 
 async fn expired_one_time_tokens_are_deleted_a_batch_at_a_time(store: &dyn OneTimeTokenRepository) {
@@ -515,6 +608,41 @@ async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccount
             .expect("delete again")
     );
     assert_eq!(store.find(middle.id()).await.expect("find"), None);
+}
+
+/// A client can make up a cursor, with a time that Postgres refuses: one
+/// from before 4714 BC. No service account is older than it.
+async fn a_cursor_from_before_4714_bc_is_older_than_every_service_account(
+    store: &dyn ServiceAccountStore,
+) {
+    let now = SystemClock.now();
+    let account = |name: &str, seconds| {
+        ServiceAccount::create(name, "", now + TimeDelta::seconds(seconds))
+            .expect("a valid account")
+    };
+    let (oldest, middle, newest) = (
+        account("etl", 0),
+        account("billing-worker", 1),
+        account("crm_sync", 2),
+    );
+    for created in [&oldest, &middle, &newest] {
+        ServiceAccountRepository::insert(store, created, &change())
+            .await
+            .expect("insert");
+    }
+    let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+    let page = |request: Result<PageRequest, AppError>| async {
+        ServiceAccountRepository::list(store, request.expect("a valid page"))
+            .await
+            .expect("list")
+    };
+
+    let after = page(PageRequest::after(cursor.clone(), 2)).await;
+    assert!(after.items().is_empty() && !after.has_next());
+
+    let before = page(PageRequest::before(cursor, 2)).await;
+    assert_eq!(before.items(), [middle, oldest], "the oldest");
+    assert!(before.has_previous(), "a newer one comes before them");
 }
 
 async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAccountStore) {
@@ -862,6 +990,8 @@ mod one_time_tokens {
     kernel::contract_tests! {
         checks: [
             one_time_tokens_work_once,
+            claiming_a_reset_link_spends_it,
+            completing_a_reset_spends_the_users_reset_links,
             deleting_a_users_one_time_tokens_leaves_the_others,
             expired_one_time_tokens_are_deleted_a_batch_at_a_time,
         ];
@@ -896,6 +1026,7 @@ mod service_accounts {
     kernel::contract_tests! {
         checks: [
             service_accounts_are_kept_listed_and_deleted,
+            a_cursor_from_before_4714_bc_is_older_than_every_service_account,
             a_write_and_its_record_are_saved_together,
             client_secrets_work_until_revoked_two_at_a_time,
             client_secrets_that_stopped_working_are_deleted_a_batch_at_a_time,
@@ -925,8 +1056,11 @@ mod revoked_tokens {
             a_revoked_session_is_refused_and_no_other,
             a_revoked_principal_is_refused_in_every_session_and_in_none,
             entries_last_their_time_to_live_and_no_longer,
+            an_entry_listed_again_keeps_the_later_end,
             several_sessions_or_none_can_be_revoked_at_once,
             a_token_issued_before_the_list_began_is_refused,
+            a_client_that_refreshes_at_once_is_refused_once,
+            a_token_issued_once_the_list_has_begun_works_at_once,
         ];
 
         #[tokio::test]
@@ -985,6 +1119,37 @@ mod revoked_tokens {
         }
     }
 
+    /// A client takes a second 401, with the token it has just been given,
+    /// for the end of its session: that token must work, though the list
+    /// began in the second before it was issued, and `iat` has no more than
+    /// the second.
+    async fn a_client_that_refreshes_at_once_is_refused_once(list: &dyn RevokedTokens) {
+        let (user, session) = (Uuid::now_v7(), SessionId::new());
+        let before = Timestamp::now() - MINUTE;
+        let old = list.is_revoked(user, Some(session), before).await;
+
+        let refreshed = Timestamp::now();
+        let new = list.is_revoked(user, Some(session), refreshed).await;
+
+        assert!(old.expect("ask"));
+        assert!(!new.expect("ask"), "its new token is refused too");
+    }
+
+    /// Each flow that issues a token has the list begin first: the token
+    /// must work, though the list may have begun in the second before it was
+    /// issued, and nobody asked about another token since.
+    async fn a_token_issued_once_the_list_has_begun_works_at_once(list: &dyn RevokedTokens) {
+        let (user, session) = (Uuid::now_v7(), SessionId::new());
+        list.begin().await.expect("begin");
+        let issued_at = Timestamp::now();
+
+        let refused = list.is_revoked(user, Some(session), issued_at).await;
+        let before = list.is_revoked(user, Some(session), issued_at - MINUTE);
+
+        assert!(!refused.expect("ask"), "refused, though it was just issued");
+        assert!(before.await.expect("ask"), "it may have been revoked");
+    }
+
     async fn a_revoked_session_is_refused_and_no_other(list: &dyn RevokedTokens) {
         let (user, session, other) = (Uuid::now_v7(), SessionId::new(), SessionId::new());
         assert!(!revoked(list, user, Some(session)).await);
@@ -1025,6 +1190,52 @@ mod revoked_tokens {
         assert!(!revoked(list, principal, None).await);
     }
 
+    /// Instances whose request timeouts differ list a deleted user for
+    /// different times: the last to write must not cut the other short.
+    async fn an_entry_listed_again_keeps_the_later_end(list: &dyn RevokedTokens) {
+        let (shortened, lengthened) = (Uuid::now_v7(), Uuid::now_v7());
+        let (session, other) = (SessionId::new(), SessionId::new());
+        let short = TimeDelta::milliseconds(300);
+
+        // Long, then short: the long one stays.
+        list.revoke_principal(shortened, MINUTE)
+            .await
+            .expect("revoke");
+        list.revoke_principal(shortened, short)
+            .await
+            .expect("revoke again");
+        list.revoke_sessions(&[session], MINUTE)
+            .await
+            .expect("revoke");
+        list.revoke_sessions(&[session], short)
+            .await
+            .expect("revoke again");
+        // Short, then long: the long one wins.
+        list.revoke_principal(lengthened, short)
+            .await
+            .expect("revoke");
+        list.revoke_principal(lengthened, MINUTE)
+            .await
+            .expect("revoke again");
+        list.revoke_sessions(&[other], short).await.expect("revoke");
+        list.revoke_sessions(&[other], MINUTE)
+            .await
+            .expect("revoke again");
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        assert!(
+            revoked(list, shortened, None).await,
+            "a shorter revocation cut a longer one short"
+        );
+        assert!(
+            revoked(list, Uuid::now_v7(), Some(session)).await,
+            "a shorter revocation cut a session's longer one short"
+        );
+        assert!(revoked(list, lengthened, None).await);
+        assert!(revoked(list, Uuid::now_v7(), Some(other)).await);
+    }
+
     async fn several_sessions_or_none_can_be_revoked_at_once(list: &dyn RevokedTokens) {
         list.revoke_sessions(&[], MINUTE)
             .await
@@ -1047,7 +1258,9 @@ mod attempts {
     use identity_domain::{
         Attempt, AttemptFlow, AttemptKey, AttemptKeys, AttemptLimit, AttemptLimiter, Limit,
     };
-    use identity_infrastructure::{InMemoryAttemptLimiter, RedisAttemptLimiter};
+    use identity_infrastructure::{
+        InMemoryAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter,
+    };
     use kernel::TimeDelta;
     use platform::cache::{RedisCache, redis_connection};
     use uuid::Uuid;
@@ -1067,13 +1280,24 @@ mod attempts {
         in_memory() => InMemoryAttemptLimiter::default();
 
         #[tokio::test]
+        in_memory_with_a_most() => InMemoryAttemptLimiter::holding_at_most(1_000);
+
+        #[tokio::test]
+        remembering() => RememberingAttemptLimiter::new(InMemoryAttemptLimiter::default(), 1_000);
+
+        #[tokio::test]
         #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
-        redis() => redis();
+        redis() => redis(&prefix());
+    }
+
+    /// What the keys of one check's own start with.
+    fn prefix() -> String {
+        format!("test:attempts:{}", Uuid::now_v7())
     }
 
     /// The Valkey of `docker-compose.yml`, on the writer alone, as
-    /// `server` gives it, with keys of the check's own.
-    fn redis() -> RedisAttemptLimiter {
+    /// `server` gives it, with keys that start with `prefix`.
+    fn redis(prefix: &str) -> RedisAttemptLimiter {
         let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
         RedisAttemptLimiter::with_prefix(
             RedisCache::new(
@@ -1081,7 +1305,7 @@ mod attempts {
                 connection.clone(),
                 connection,
             ),
-            format!("test:attempts:{}", Uuid::now_v7()),
+            prefix,
         )
     }
 
@@ -1208,6 +1432,61 @@ mod attempts {
             assert_eq!(attempt(limiter, &[]).await, Attempt::Allowed);
         }
     }
+
+    /// Two instances of the server, each with a limiter of its own on one
+    /// store: a clone of the one in memory, as the tasks of one process
+    /// share it, or another client of the same Redis, as instances share a
+    /// cache server. The server's limits on requests count so (ADR 0084).
+    mod shared {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [two_instances_share_one_count];
+
+            #[tokio::test]
+            in_memory() => {
+                let limiter = InMemoryAttemptLimiter::default();
+                (limiter.clone(), limiter)
+            };
+
+            #[tokio::test]
+            #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+            redis() => {
+                let prefix = prefix();
+                let instance = || RememberingAttemptLimiter::new(redis(&prefix), 1_000);
+                (instance(), instance())
+            };
+        }
+
+        async fn two_instances_share_one_count<L: AttemptLimiter>((one, other): &(L, L)) {
+            let keys = AttemptKeys::derived_from(Uuid::now_v7().as_bytes());
+            let address = "203.0.113.7".parse().expect("an address");
+            let three = [limit(keys.requests_from("default", address), 3, MINUTE)];
+
+            assert_eq!(request(one, &three).await, Attempt::Allowed);
+            assert_eq!(request(other, &three).await, Attempt::Allowed);
+            assert_eq!(request(one, &three).await, Attempt::Allowed);
+
+            assert!(
+                matches!(
+                    request(other, &three).await,
+                    Attempt::Refused { retry_after } if retry_after <= MINUTE
+                ),
+                "the fourth request is refused, wherever it is counted"
+            );
+            assert!(matches!(
+                request(one, &three).await,
+                Attempt::Refused { .. }
+            ));
+        }
+
+        async fn request(limiter: &dyn AttemptLimiter, limits: &[AttemptLimit]) -> Attempt {
+            limiter
+                .attempt(AttemptFlow::Request, limits)
+                .await
+                .expect("count")
+        }
+    }
 }
 
 // The tests are in a module named after the integration whose service
@@ -1217,7 +1496,7 @@ mod postgres {
 
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    async fn reset_link_survives_a_failed_credential_write(pool: PgPool) {
+    async fn a_claimed_reset_link_is_spent_even_if_the_write_fails(pool: PgPool) {
         let links = PgOneTimeTokenRepository::new(pool.clone());
         let credentials = PgCredentialRepository::new(pool.clone());
         let now = SystemClock.now();
@@ -1229,28 +1508,72 @@ mod postgres {
             now,
         );
         links.insert(&link).await.expect("insert reset link");
+
+        // Claiming spends the link, before any password is hashed.
+        assert_eq!(
+            links
+                .claim_for_reset(link.hash(), now)
+                .await
+                .expect("claim"),
+            Some(user)
+        );
+        assert_eq!(
+            links
+                .claim_for_reset(link.hash(), now)
+                .await
+                .expect("claim again"),
+            None,
+            "the link is spent, so a dropped or retried request starts no second hash"
+        );
+
+        // A write that fails after the claim rolls back with no credential,
+        // but the link stays spent: a reset that fails needs a fresh link.
         sqlx::query("ALTER TABLE identity.credentials ADD CHECK (password_hash <> 'rejected')")
             .execute(&pool)
             .await
             .expect("install failure fixture");
         assert!(
             links
-                .reset_password(user, link.hash(), PasswordHash::from_phc("rejected"), now)
+                .complete_reset(user, PasswordHash::from_phc("rejected"), now)
                 .await
                 .is_err()
+        );
+        assert_eq!(
+            credentials.find(user).await.expect("read credential"),
+            None,
+            "the failed write left no credential"
         );
         assert!(
             links
                 .find(link.hash())
                 .await
-                .expect("read link after rollback")
-                .expect("link still exists")
-                .is_usable_for(TokenPurpose::ResetPassword, now)
+                .expect("read link")
+                .expect("link exists")
+                .used_at()
+                .is_some(),
+            "the link is still spent after the failed write"
+        );
+
+        // A fresh claim and a write that succeeds complete a reset, with the
+        // email verified.
+        let fresh = OneTimeToken::issue(
+            SecretToken::generate().hash(),
+            user,
+            TokenPurpose::ResetPassword,
+            now,
+        );
+        links.insert(&fresh).await.expect("insert fresh link");
+        assert_eq!(
+            links
+                .claim_for_reset(fresh.hash(), now)
+                .await
+                .expect("claim"),
+            Some(user)
         );
         links
-            .reset_password(user, link.hash(), PasswordHash::from_phc("accepted"), now)
+            .complete_reset(user, PasswordHash::from_phc("accepted"), now)
             .await
-            .expect("retry reset");
+            .expect("apply reset");
         assert!(
             credentials
                 .find(user)
@@ -1259,13 +1582,1438 @@ mod postgres {
                 .expect("credential exists")
                 .is_email_verified()
         );
+    }
+}
+
+/// A cache server that does not answer may run the list's script, and what
+/// reads the list, once it does: each check says so, and refuses nothing.
+#[tokio::test]
+async fn the_revocation_scripts_check_tells_no_answer_from_a_refusal() {
+    // Nothing listens on port 1.
+    let connection = platform::cache::redis_connection("redis://127.0.0.1:1").expect("a valid URL");
+    let list = identity_infrastructure::RedisRevokedTokens::new(platform::cache::RedisCache::new(
+        "IDENTITY_CACHE_URL",
+        connection.clone(),
+        connection,
+    ));
+
+    for answer in [list.check().await, list.check_reads().await] {
         assert!(
-            !links
-                .find(link.hash())
+            matches!(answer, Err(platform::cache::Unchecked::NoAnswer { .. })),
+            "{answer:?}"
+        );
+    }
+}
+
+/// The same for the script that counts attempts.
+#[tokio::test]
+async fn the_attempt_scripts_check_tells_no_answer_from_a_refusal() {
+    // Nothing listens on port 1.
+    let connection = platform::cache::redis_connection("redis://127.0.0.1:1").expect("a valid URL");
+    let limits = identity_infrastructure::RedisAttemptLimiter::new(
+        platform::cache::RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection),
+    );
+
+    let answer = limits.check().await;
+
+    assert!(
+        matches!(answer, Err(platform::cache::Unchecked::NoAnswer { .. })),
+        "{answer:?}"
+    );
+}
+
+/// A list whose URL names a proxy, which may move a connection from a server
+/// that is gone to the one that took over between two commands: here a
+/// server of this process that answers each command as it is told.
+mod behind_a_proxy {
+    use std::{
+        collections::HashMap,
+        io::{BufRead, BufReader, Read, Write},
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        num::NonZeroU32,
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use identity_domain::{
+        Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter as _, Limit, RevokedTokens,
+        SessionId, jobs::SESSIONS_PER_LISTING,
+    };
+    use identity_infrastructure::{
+        RedisAttemptLimiter, RedisRevokedTokens, RememberingAttemptLimiter,
+    };
+    use kernel::{TimeDelta, Timestamp, testing::TracedErrors};
+    use platform::cache::{RedisCache, redis_connection};
+    use tokio::task::JoinSet;
+    use uuid::Uuid;
+
+    /// The run of the server that is gone, on which the list began.
+    const GONE: &str = "aaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbb";
+
+    /// The run of the one that took over.
+    const NEW: &str = "ccccccccccccccccccccdddddddddddddddddddd";
+
+    /// A server that answers each command as `answer` says, by its name in
+    /// capitals and how many of that name came before.
+    fn server(answer: impl Fn(&str, usize) -> String + Send + 'static) -> RedisCache {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+        let address = listener.local_addr().expect("a bound address");
+        std::thread::spawn(move || {
+            let (client, _) = listener.accept().expect("the list connects");
+            let mut replies = client.try_clone().expect("a second handle");
+            let mut commands = BufReader::new(client);
+            let mut sent: HashMap<String, usize> = HashMap::new();
+            while let Some(name) = next_command(&mut commands) {
+                let nth = sent.entry(name.clone()).or_default();
+                let reply = answer(&name, *nth);
+                *nth += 1;
+                if replies.write_all(reply.as_bytes()).is_err() {
+                    return;
+                }
+            }
+        });
+        let connection = redis_connection(&format!("redis://{address}")).expect("a valid URL");
+        RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
+    }
+
+    /// A list on such a server.
+    fn list(answer: impl Fn(&str, usize) -> String + Send + 'static) -> RedisRevokedTokens {
+        RedisRevokedTokens::new(server(answer))
+    }
+
+    /// The name of the next command on `client`, in capitals; `None` once it
+    /// has gone. A command is a line that counts its arguments, then a line
+    /// with the length of each, and the argument, which may have lines of its
+    /// own, as a script does.
+    fn next_command(client: &mut BufReader<TcpStream>) -> Option<String> {
+        let mut name = None;
+        for _ in 0..number_after('*', client)? {
+            let mut argument = vec![0; number_after('$', client)? + "\r\n".len()];
+            client.read_exact(&mut argument).ok()?;
+            name.get_or_insert(argument);
+        }
+        let name = String::from_utf8(name?).ok()?;
+        Some(name.trim_end().to_ascii_uppercase())
+    }
+
+    /// The number after `mark` on the next line of `client`.
+    fn number_after(mark: char, client: &mut BufReader<TcpStream>) -> Option<usize> {
+        let mut line = String::new();
+        client.read_line(&mut line).ok()?;
+        line.strip_prefix(mark)?.trim_end().parse().ok()
+    }
+
+    /// `text`, as a bulk string.
+    fn bulk(text: &str) -> String {
+        format!("${}\r\n{text}\r\n", text.len())
+    }
+
+    /// What a list that began in the second `began` on `run_id` answers a
+    /// token's `MGET` with: its session is `listed`, or not.
+    fn values(began: &str, run_id: &str, listed: bool) -> String {
+        let session = if listed {
+            bulk("1")
+        } else {
+            "$-1\r\n".to_owned()
+        };
+        format!("*4\r\n{}{}$-1\r\n{session}", bulk(began), bulk(run_id))
+    }
+
+    /// What the server that took over answers `INFO` with.
+    fn info() -> String {
+        info_of(NEW)
+    }
+
+    /// What a primary of the run `run_id` answers `INFO` with.
+    fn info_of(run_id: &str) -> String {
+        bulk(&format!("role:master\r\nrun_id:{run_id}\r\n"))
+    }
+
+    /// Whether `list` refuses a token issued long after any list of these
+    /// began.
+    async fn refuses(list: &RedisRevokedTokens) -> Result<bool, kernel::AppError> {
+        refuses_one_of(list, Timestamp::now() + TimeDelta::hours(1)).await
+    }
+
+    /// Whether `list` refuses a token issued at `issued_at`.
+    async fn refuses_one_of(
+        list: &RedisRevokedTokens,
+        issued_at: Timestamp,
+    ) -> Result<bool, kernel::AppError> {
+        list.is_revoked(Uuid::now_v7(), Some(SessionId::new()), issued_at)
+            .await
+    }
+
+    /// A list on a server that takes 200 microseconds for each command, and
+    /// a crowd that has another answered after each: whatever the list asks
+    /// waits behind them for more than half a second, and less than the 2
+    /// seconds after which it would give up.
+    async fn behind_a_crowd(
+        answer: impl Fn(&str) -> String + Send + 'static,
+    ) -> (RedisRevokedTokens, JoinSet<()>) {
+        let slow = server(move |name, _| {
+            std::thread::sleep(Duration::from_micros(200));
+            answer(name)
+        });
+        let mut crowd = JoinSet::new();
+        for _ in 0..CROWD {
+            let slow = slow.clone();
+            crowd.spawn(
+                async move { while slow.command::<()>(::redis::cmd("PING")).await.is_ok() {} },
+            );
+        }
+        tokio::task::yield_now().await;
+        (RedisRevokedTokens::new(slow), crowd)
+    }
+
+    /// How many ask at once in such a crowd.
+    const CROWD: usize = 3_000;
+
+    /// Behind more commands than go to the server at once, each session
+    /// waits its turn, for longer than the server takes to list it. A flow
+    /// counts on ten of them taking 5 seconds at most (ADR 0093): it queues
+    /// a job for those left before its request times out.
+    #[tokio::test]
+    async fn sessions_are_listed_behind_a_crowd_in_the_time_that_a_flow_counts_on() {
+        let (list, crowd) = behind_a_crowd(|_| "+OK\r\n".to_owned()).await;
+        let sessions: Vec<_> = (0..SESSIONS_PER_LISTING)
+            .map(|_| SessionId::new())
+            .collect();
+
+        let started = Instant::now();
+        let listed = list.revoke_sessions(&sessions, TimeDelta::minutes(1)).await;
+        let took = started.elapsed();
+
+        let error = format!("{:?}", listed.expect_err("it takes longer than a flow has"));
+        assert!(error.contains("10 sessions within 5s"), "{error}");
+        assert!(took < Duration::from_secs(7), "it took {took:?}");
+        assert_eq!(crowd.len(), CROWD, "the server answers them all the while");
+    }
+
+    /// A sign-in issues its token whatever the list says, so it does not
+    /// wait for it behind a crowd as long as a request whose token is
+    /// checked does: here, for four commands, one after the other.
+    #[tokio::test]
+    async fn a_sign_in_waits_two_seconds_at_most_for_a_list_behind_a_crowd() {
+        let (list, crowd) = behind_a_crowd(|name| match name {
+            "MGET" => values("1", GONE, false),
+            "INFO" => info(),
+            "EVAL" => ":1\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        })
+        .await;
+
+        let started = Instant::now();
+        let begun = list.begin().await;
+        let took = started.elapsed();
+
+        let error = format!("{:?}", begun.expect_err("it takes longer than that"));
+        assert!(error.contains("within 2s"), "{error}");
+        assert!(took < Duration::from_secs(3), "it took {took:?}");
+        assert_eq!(crowd.len(), CROWD, "the server answers them all the while");
+    }
+
+    /// A caller past its limit that hangs up before each answer is
+    /// remembered all the same: the server that counts is not asked about it
+    /// for as long as it goes on.
+    #[tokio::test]
+    async fn a_refused_caller_is_remembered_though_it_leaves_before_the_answer() {
+        /// The server answers the count once the test has come to this too.
+        static LEFT: Barrier = Barrier::new(2);
+        let counts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&counts);
+        let server = server(move |name, _| {
+            if name != "EVAL" {
+                return "+OK\r\n".to_owned();
+            }
+            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                LEFT.wait();
+            }
+            ":60000\r\n".to_owned()
+        });
+        let limiter =
+            RememberingAttemptLimiter::new(RedisAttemptLimiter::new(server.clone()), 1_000);
+        let limits = [AttemptLimit {
+            key: AttemptKeys::random().requests_by("default", Uuid::now_v7()),
+            limit: Limit {
+                max: NonZeroU32::MIN,
+                window: TimeDelta::minutes(1),
+            },
+        }];
+        let request = || limiter.attempt(AttemptFlow::Request, &limits);
+        let under_way = async {
+            while counts.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        tokio::select! {
+            biased;
+            () = under_way => {}
+            answer = request() => panic!("before the server's answer: {answer:?}"),
+        }
+        LEFT.wait();
+        // On the same connection, so answered after it.
+        let after = server.command::<()>(::redis::cmd("PING")).await;
+        let again = request().await;
+
+        assert!(after.is_ok(), "{after:?}");
+        assert!(matches!(again, Ok(Attempt::Refused { .. })), "{again:?}");
+        assert_eq!(counts.load(Ordering::SeqCst), 1, "it is counted no more");
+    }
+
+    /// The caller whose token has this instance begin the list, on a server
+    /// that refuses to write it, hangs up before that is known. The instance
+    /// keeps where it began it, and says so in the log, all the same: the
+    /// next token finds a list that has begun, and works.
+    #[tokio::test]
+    async fn a_list_begins_here_though_the_caller_whose_token_asks_leaves() {
+        /// The server refuses once the test has come to this too.
+        static LEFT: Barrier = Barrier::new(2);
+        let asked = Arc::new(AtomicBool::new(false));
+        let asks = Arc::clone(&asked);
+        let list = list(move |name, nth| match (name, nth) {
+            ("MGET", _) => values("1", GONE, false),
+            ("INFO", _) => info(),
+            ("EVAL", nth) => {
+                if nth == 0 {
+                    asks.store(true, Ordering::SeqCst);
+                    LEFT.wait();
+                }
+                "-NOREPLICAS Not enough good replicas to write.\r\n".to_owned()
+            }
+            _ => "+OK\r\n".to_owned(),
+        });
+        let under_way = async {
+            while !asked.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        tokio::select! {
+            biased;
+            () = under_way => {}
+            answer = refuses(&list) => panic!("before the server's answer: {answer:?}"),
+        }
+        LEFT.wait();
+        // The second in which the list began here is over by then.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let refused = refuses_one_of(&list, Timestamp::now()).await;
+
+        assert!(!refused.expect("ask"), "refused, as if it began only now");
+    }
+
+    /// The first command goes to the server that is gone, and the rest to
+    /// the one that took over, where another instance has begun the list,
+    /// and listed the token since: the first does not have it.
+    #[tokio::test]
+    async fn a_token_that_only_the_server_which_took_over_lists_is_refused() {
+        let list = list(|name, nth| match (name, nth) {
+            ("MGET", 0) => values("1", GONE, false),
+            ("MGET", _) => values("5", NEW, true),
+            ("INFO", _) => info(),
+            ("EVAL", _) => ":0\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        });
+
+        let refused = refuses(&list).await;
+
+        assert!(refused.expect("ask"), "a revoked token is let in");
+    }
+
+    /// The same on a server that refuses to begin the list, where the
+    /// instance counts it from a second of its own: what is listed there may
+    /// have been written before it refused.
+    #[tokio::test]
+    async fn a_token_that_only_a_server_which_writes_no_more_lists_is_refused() {
+        let list = list(|name, nth| match (name, nth) {
+            // The first check has the instance begin the list; the second
+            // starts on the server that is gone.
+            ("MGET", 0..=2) => values("1", GONE, false),
+            ("MGET", _) => values("1", GONE, true),
+            ("INFO", _) => info(),
+            ("EVAL", _) => "-NOREPLICAS Not enough good replicas to write.\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        });
+
+        let unlisted = refuses(&list).await;
+        let listed = refuses(&list).await;
+
+        assert!(!unlisted.expect("ask"), "refused, though never revoked");
+        assert!(listed.expect("ask"), "a revoked token is let in");
+    }
+
+    /// The clock of the instance that began the list is ten minutes ahead of
+    /// this one's: every token issued here meanwhile is refused, so the list
+    /// says that it cannot promise otherwise, and logs why, once.
+    #[tokio::test]
+    async fn a_list_that_began_far_ahead_of_this_clock_fails_and_says_so_once() {
+        let errors = TracedErrors::start();
+        let began = (Timestamp::now() + TimeDelta::minutes(10)).timestamp();
+        let list = list(move |name, _| match name {
+            "MGET" => format!("*2\r\n{}{}", bulk(&began.to_string()), bulk(NEW)),
+            "INFO" => info(),
+            _ => "+OK\r\n".to_owned(),
+        });
+
+        let first = list.begin().await;
+        let second = list.begin().await;
+
+        assert!(first.is_err() && second.is_err(), "it promised too much");
+        let [event] = &errors.events()[..] else {
+            panic!("logged once: {:?}", errors.events());
+        };
+        assert!(event.message.contains("clock"), "{event:?}");
+    }
+
+    /// Nothing that such a proxy answers says that the list has begun on the
+    /// server that answers: no token is let in.
+    #[tokio::test]
+    async fn a_list_that_is_never_read_where_it_begins_fails() {
+        let list = list(|name, _| match name {
+            "MGET" => values("1", GONE, false),
+            "INFO" => info(),
+            "EVAL" => ":1\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        });
+
+        let answer = refuses(&list).await;
+
+        assert!(answer.is_err(), "a token is let in");
+    }
+
+    /// A server that has taken over, on which the list has yet to begin.
+    fn taken_over() -> RedisCache {
+        server(|name, nth| match (name, nth) {
+            ("MGET", 0) => values("1", GONE, false),
+            ("MGET", _) => values("5", NEW, false),
+            ("INFO", _) => info(),
+            ("EVAL", _) => ":1\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        })
+    }
+
+    /// A server that has taken over, and refuses to write that the list
+    /// begins, as while it has too few replicas.
+    fn refusing_to_write() -> RedisCache {
+        server(|name, _| match name {
+            "MGET" => values("1", GONE, false),
+            "INFO" => info(),
+            "EVAL" => "-NOREPLICAS Not enough good replicas to write.\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        })
+    }
+
+    /// A server that takes each command, and never answers.
+    fn silent() -> RedisCache {
+        server(|_, _| String::new())
+    }
+
+    /// After a failover, the connection that sign-ins use may still lead to
+    /// the server that was the primary, where the list goes on, while the one
+    /// that checks tokens has moved to the new one, which refuses to write.
+    /// What a sign-in finds there must not have the list begin once more for
+    /// the tokens that are checked here: each would be refused, however often
+    /// its client refreshed.
+    #[tokio::test]
+    async fn a_sign_in_on_the_server_that_is_gone_refuses_no_token_on_the_new_one() {
+        let gone = server(|name, _| match name {
+            "MGET" => values("1", GONE, false),
+            "INFO" => info_of(GONE),
+            _ => "+OK\r\n".to_owned(),
+        });
+        let list = RedisRevokedTokens::new(refusing_to_write()).with_begin_apart(gone);
+        // Here the instance counts the list from this second, which is over
+        // once it has refused the token.
+        let before = refuses_one_of(&list, Timestamp::now()).await;
+
+        let begun = list.begin().await;
+        let since = refuses_one_of(&list, Timestamp::now()).await;
+
+        assert!(before.expect("ask"), "a token from before is let in");
+        assert!(begun.is_ok(), "{begun:?}");
+        assert!(!since.expect("ask"), "refused, though never revoked");
+    }
+
+    /// The other way around: a sign-in already leads to the new server, while
+    /// tokens are still checked on the one that was the primary, and signed
+    /// out there. The list that then begins on the new one must refuse them,
+    /// so it does not begin there for a sign-in.
+    #[tokio::test]
+    async fn a_token_signed_out_on_the_server_that_is_gone_is_refused_on_the_new_one() {
+        /// The new server, where the list has not begun while `began` is 0.
+        fn new(began: Arc<AtomicI64>) -> impl Fn(&str) -> String + Send + 'static {
+            move |name| match (name, began.load(Ordering::SeqCst)) {
+                ("MGET", 0) => values("1", GONE, false),
+                ("MGET", began) => values(&began.to_string(), NEW, false),
+                ("INFO", _) => info(),
+                ("EVAL", _) => {
+                    began.store(Timestamp::now().timestamp(), Ordering::SeqCst);
+                    ":1\r\n".to_owned()
+                }
+                _ => "+OK\r\n".to_owned(),
+            }
+        }
+        let began = Arc::new(AtomicI64::new(0));
+        let on_the_new_one = new(Arc::clone(&began));
+        let sign_ins = server(move |name, _| on_the_new_one(name));
+        let on_the_new_one = new(began);
+        let moved = Arc::new(AtomicBool::new(false));
+        let has_moved = Arc::clone(&moved);
+        let checks = server(move |name, _| match name {
+            _ if has_moved.load(Ordering::SeqCst) => on_the_new_one(name),
+            "MGET" => values("1", GONE, false),
+            "INFO" => info_of(GONE),
+            // It lists the token that is signed out.
+            "EVAL" => ":1\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        });
+        let list = RedisRevokedTokens::new(checks).with_begin_apart(sign_ins);
+
+        list.begin().await.expect("a sign-in");
+        let (session, issued_at) = (SessionId::new(), Timestamp::now());
+        list.revoke_sessions(&[session], TimeDelta::minutes(15))
+            .await
+            .expect("signed out");
+        moved.store(true, Ordering::SeqCst);
+        let refused = list
+            .is_revoked(Uuid::now_v7(), Some(session), issued_at)
+            .await;
+
+        assert!(refused.expect("ask"), "a revoked token is let in");
+    }
+
+    /// Where the server refuses to write that the list begins, a sign-in
+    /// waits for what the instance keeps for the checks: its token works at
+    /// once.
+    #[tokio::test]
+    async fn a_token_works_at_once_where_the_server_refuses_to_begin_the_list() {
+        let list = RedisRevokedTokens::new(refusing_to_write());
+        let list = list.with_begin_apart(refusing_to_write());
+
+        let begun = list.begin().await;
+        let refused = refuses_one_of(&list, Timestamp::now()).await;
+
+        assert!(begun.is_ok(), "{begun:?}");
+        assert!(!refused.expect("ask"), "refused, though never revoked");
+    }
+
+    /// Anyone can try to sign in, as often as they like, and each try has
+    /// the list begin first. A flood of tries that gets no answer pauses only
+    /// the connection that they use: a token is still checked, and the list
+    /// begins for it where it must.
+    #[tokio::test]
+    async fn a_token_is_checked_while_the_connection_that_sign_ins_use_gets_no_answer() {
+        let list = RedisRevokedTokens::new(taken_over()).with_begin_apart(silent());
+
+        let begun = list.begin().await;
+        let refused = refuses(&list).await;
+
+        assert!(begun.is_err(), "it asked over the connection of the checks");
+        assert!(!refused.expect("ask"), "refused, though never revoked");
+    }
+
+    /// Nor does a try that gets one hold up the check of a token: once the
+    /// list has begun, it asks nothing over that connection.
+    #[tokio::test]
+    async fn a_sign_in_asks_only_the_connection_apart_once_the_list_has_begun() {
+        let begun = server(|name, _| match name {
+            "MGET" => values("1", NEW, false),
+            "INFO" => info(),
+            _ => "+OK\r\n".to_owned(),
+        });
+        let list = RedisRevokedTokens::new(silent()).with_begin_apart(begun);
+
+        let begun = list.begin().await;
+
+        assert!(begun.is_ok(), "{begun:?}");
+    }
+}
+
+// The tests are in a module named after the integration whose service
+// they need, which CI selects them by (xtask/src/integrations.rs).
+mod redis {
+    use identity_domain::{RevokedTokens, SessionId};
+    use identity_infrastructure::{RedisAttemptLimiter, RedisRevokedTokens};
+    use kernel::{TimeDelta, Timestamp};
+    use platform::cache::{RedisCache, Unchecked, redis_connection};
+    use uuid::Uuid;
+
+    /// The Valkey of `docker-compose.yml`, on the writer alone, as its
+    /// default user, who may run every command.
+    fn admin() -> RedisCache {
+        server("redis://localhost:6379")
+    }
+
+    fn server(url: &str) -> RedisCache {
+        let connection = redis_connection(url).expect("a valid URL");
+        RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
+    }
+
+    /// Adds a user of that Valkey, with the password `secret`, whom
+    /// `rules` limit, as an ACL may, and returns its name.
+    async fn limited_user(rules: &[&str]) -> String {
+        let name = format!("check-{}", Uuid::now_v7());
+        set_user(&name, &[&["on", ">secret"], rules].concat()).await;
+        name
+    }
+
+    /// Changes what a user may do, on the connections it has too.
+    async fn set_user(name: &str, rules: &[&str]) {
+        let mut command = ::redis::cmd("ACL");
+        command.arg("SETUSER").arg(name).arg(rules);
+        let () = admin().command(command).await.expect("set the user");
+    }
+
+    async fn remove_user(name: &str) {
+        let mut command = ::redis::cmd("ACL");
+        command.arg("DELUSER").arg(name);
+        let _: i64 = admin().command(command).await.expect("remove the user");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_scripts_check_passes_where_the_server_runs_it() {
+        let list =
+            RedisRevokedTokens::with_prefix(admin(), format!("test:revoked:{}", Uuid::now_v7()));
+
+        list.check().await.expect("the script runs");
+    }
+
+    /// An ACL that refuses scripts, or the list's keys while it gives the
+    /// limits on attempts theirs: the check finds either out, as a refusal.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_scripts_check_finds_out_a_server_that_refuses_it() {
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        let without_scripts = limited_user(&["~*", "+@all", "-@scripting"]).await;
+        let other_keys = limited_user(&["~test:attempts:*", "+@all"]).await;
+        let mut answers = Vec::new();
+        for user in [&without_scripts, &other_keys] {
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let list = RedisRevokedTokens::with_prefix(server, prefix.clone());
+            answers.push((user.clone(), list.check().await));
+        }
+        remove_user(&without_scripts).await;
+        remove_user(&other_keys).await;
+
+        for (user, answer) in answers {
+            match answer {
+                Err(Unchecked::Refused { cache, error }) => {
+                    assert_eq!(&*cache, "IDENTITY_CACHE_URL");
+                    assert!(!error.contains("secret"), "{error}");
+                }
+                other => panic!("{user}: {other:?}"),
+            }
+        }
+    }
+
+    /// An ACL that lets the script write some kinds of the list's keys but
+    /// not the other: the check runs it on a key of each kind that the list
+    /// writes, a session's and a principal's, so it finds out either, and
+    /// passes where the ACL allows those two kinds and nothing else.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_scripts_check_runs_it_on_each_kind_of_key_that_the_list_writes() {
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        // `[^p]*`: every key of the list but principals'; `[^s]*`, but
+        // sessions'.
+        let but_principals = limited_user(&[&format!("~{prefix}:[^p]*"), "+@all"]).await;
+        let but_sessions = limited_user(&[&format!("~{prefix}:[^s]*"), "+@all"]).await;
+        let the_lists_keys = limited_user(&[
+            &format!("~{prefix}:session:*"),
+            &format!("~{prefix}:principal:*"),
+            "+@all",
+        ])
+        .await;
+        let mut answers = Vec::new();
+        for user in [&but_principals, &but_sessions, &the_lists_keys] {
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let list = RedisRevokedTokens::with_prefix(server, prefix.clone());
+            answers.push(list.check().await);
+        }
+        for user in [&but_principals, &but_sessions, &the_lists_keys] {
+            remove_user(user).await;
+        }
+
+        let [principals, sessions, both] = &answers[..] else {
+            panic!("three answers: {answers:?}");
+        };
+        assert!(
+            matches!(principals, Err(Unchecked::Refused { .. })),
+            "a server that refuses principals' keys passed: {principals:?}"
+        );
+        assert!(
+            matches!(sessions, Err(Unchecked::Refused { .. })),
+            "a server that refuses sessions' keys passed: {sessions:?}"
+        );
+        assert_eq!(both, &Ok(()), "the list's own keys are enough");
+    }
+
+    /// The `run_id` of a server that is gone: no server draws it.
+    const ANOTHER_RUN: &str = "0000000000000000000000000000000000000000";
+
+    /// The `run_id` of the Valkey of `docker-compose.yml`.
+    async fn this_run() -> String {
+        let (_, run_id) = admin()
+            .command_with_run_id::<String>(::redis::cmd("PING"))
+            .await
+            .expect("it answers, and names its run");
+        run_id
+    }
+
+    /// When a token was issued that a list which began an hour ago, as
+    /// those of the tests below did, does not refuse for its age.
+    fn half_an_hour_ago() -> Timestamp {
+        Timestamp::now() - TimeDelta::minutes(30)
+    }
+
+    /// When a token is issued that no list of the tests below refuses for
+    /// its age, even one that begins again.
+    fn later() -> Timestamp {
+        Timestamp::now() + TimeDelta::hours(2)
+    }
+
+    /// A list with keys of its own, as a server has it that has loaded a
+    /// snapshot: the snapshot says when the list began, and on which run of
+    /// the server, and has the entry of one session. The entry of another,
+    /// which was signed out after the snapshot, is lost.
+    struct Restored {
+        list: RedisRevokedTokens,
+        prefix: String,
+        began: i64,
+        user: Uuid,
+        listed: SessionId,
+        lost: SessionId,
+    }
+
+    impl Restored {
+        /// One that began at `began` on `run_id`, or on no run, as one that
+        /// an earlier release kept.
+        async fn new(began: Timestamp, run_id: Option<&str>) -> Self {
+            let prefix = format!("test:revoked:{}", Uuid::now_v7());
+            let began = began.timestamp();
+            let mut snapshot = ::redis::cmd("MSET");
+            snapshot.arg(format!("{prefix}:began")).arg(began);
+            if let Some(run_id) = run_id {
+                snapshot.arg(format!("{prefix}:run_id")).arg(run_id);
+            }
+            let () = admin().command(snapshot).await.expect("load it");
+            let list = RedisRevokedTokens::with_prefix(admin(), prefix.clone());
+            let listed = SessionId::new();
+            list.revoke_sessions(&[listed], TimeDelta::minutes(1))
                 .await
-                .expect("read consumed link")
-                .expect("link exists")
-                .is_usable_for(TokenPurpose::ResetPassword, now)
+                .expect("list a session");
+            Self {
+                list,
+                prefix,
+                began,
+                user: Uuid::now_v7(),
+                listed,
+                lost: SessionId::new(),
+            }
+        }
+
+        /// One that began an hour ago.
+        async fn an_hour_old(run_id: Option<&str>) -> Self {
+            Self::new(Timestamp::now() - TimeDelta::hours(1), run_id).await
+        }
+
+        /// Whether it refuses a token of `session`.
+        async fn refuses(
+            &self,
+            session: SessionId,
+            issued_at: Timestamp,
+        ) -> Result<bool, kernel::AppError> {
+            self.list
+                .is_revoked(self.user, Some(session), issued_at)
+                .await
+        }
+
+        /// The second it began, and on which run of the server.
+        async fn start(&self) -> (Option<i64>, Option<String>) {
+            let mut command = ::redis::cmd("MGET");
+            command
+                .arg(format!("{}:began", self.prefix))
+                .arg(format!("{}:run_id", self.prefix));
+            admin().command(command).await.expect("ask")
+        }
+
+        /// Deletes when it began, and on which run: its entries expire
+        /// within the minute.
+        async fn forget_its_start(&self) {
+            let mut command = ::redis::cmd("DEL");
+            command
+                .arg(format!("{}:began", self.prefix))
+                .arg(format!("{}:run_id", self.prefix));
+            let _: i64 = admin().command(command).await.expect("clean up");
+        }
+    }
+
+    /// GHSA-5jj8-683x-9c37: a server that restarts loads its last snapshot,
+    /// which says when the list began, but lacks what was listed since. Its
+    /// `run_id` is another, so the list begins again: it refuses the token
+    /// that it lost, as every other from before, and keeps the entries that
+    /// it has. So does a list that an earlier release kept, which names no
+    /// run, and may have lost entries before the upgrade.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_that_began_on_another_run_of_the_server_begins_again() {
+        let this_run = this_run().await;
+        for run_id in [Some(ANOTHER_RUN), None] {
+            let restored = Restored::an_hour_old(run_id).await;
+            let from = Timestamp::now().timestamp();
+
+            let lost = restored.refuses(restored.lost, half_an_hour_ago()).await;
+            let start = restored.start().await;
+            let to = Timestamp::now().timestamp();
+            let new = restored.refuses(restored.lost, later()).await;
+            let listed = restored.refuses(restored.listed, later()).await;
+            let start_after = restored.start().await;
+            restored.forget_its_start().await;
+
+            assert!(
+                lost.expect("ask"),
+                "{run_id:?}: a token whose entry was lost works again"
+            );
+            assert!(
+                start.0.is_some_and(|began| (from..=to).contains(&began)),
+                "{run_id:?}: it began at {start:?}, not from {from} to {to}"
+            );
+            assert_eq!(start.1.as_deref(), Some(&*this_run), "{run_id:?}");
+            assert!(!new.expect("ask"), "{run_id:?}: a new token is refused");
+            assert!(
+                listed.expect("ask"),
+                "{run_id:?}: an entry that it had is lost"
+            );
+            assert_eq!(start_after, start, "{run_id:?}: it began twice");
+        }
+    }
+
+    /// While its server runs, a list has all that it was sent, and refuses
+    /// no token for its age, nor does an instance that starts begin it
+    /// again.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_that_began_on_this_run_of_the_server_goes_on() {
+        let this_run = this_run().await;
+        let restored = Restored::an_hour_old(Some(&this_run)).await;
+
+        let checked = restored.list.check_reads().await;
+        let unlisted = restored.refuses(restored.lost, half_an_hour_ago()).await;
+        let listed = restored.refuses(restored.listed, half_an_hour_ago()).await;
+        let start = restored.start().await;
+        restored.forget_its_start().await;
+
+        assert_eq!(checked, Ok(()));
+        assert!(!unlisted.expect("ask"), "refused, though never revoked");
+        assert!(listed.expect("ask"));
+        assert_eq!(start, (Some(restored.began), Some(this_run)));
+    }
+
+    /// What the runbook (RB-07) has an operator do who fears that entries
+    /// were lost while the server ran.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_whose_start_was_deleted_begins_again() {
+        let this_run = this_run().await;
+        let restored = Restored::an_hour_old(Some(&this_run)).await;
+        let mut command = ::redis::cmd("DEL");
+        command.arg(format!("{}:began", restored.prefix));
+        let deleted: i64 = admin().command(command).await.expect("delete it");
+
+        let lost = restored.refuses(restored.lost, half_an_hour_ago()).await;
+        let new = restored.refuses(restored.lost, later()).await;
+        let (began, run_id) = restored.start().await;
+        restored.forget_its_start().await;
+
+        assert_eq!(deleted, 1);
+        assert!(lost.expect("ask"));
+        assert!(!new.expect("ask"));
+        assert!(began.is_some_and(|began| began > restored.began));
+        assert_eq!(run_id, Some(this_run));
+    }
+
+    /// An instance whose clock is behind may be the one that begins the
+    /// list again, on its server or for itself: it must not let in a token
+    /// that the list refused.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_that_begins_again_never_begins_earlier() {
+        let in_an_hour = Timestamp::now() + TimeDelta::hours(1);
+        let before = in_an_hour - TimeDelta::minutes(30);
+        for writes in ["+set", "-set"] {
+            let restored = Restored::new(in_an_hour, Some(ANOTHER_RUN)).await;
+            let user = limited_user(&["~*", "+@all", writes]).await;
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let list = RedisRevokedTokens::with_prefix(server, restored.prefix.clone());
+            let (owner, session) = (restored.user, Some(restored.lost));
+
+            let refused = list.is_revoked(owner, session, before).await;
+            let new = list.is_revoked(owner, session, later()).await;
+            let (began, _) = restored.start().await;
+            remove_user(&user).await;
+            restored.forget_its_start().await;
+
+            assert!(refused.expect("ask"), "{writes}: it was refused before");
+            assert!(!new.expect("ask"), "{writes}");
+            assert_eq!(began, Some(in_an_hour.timestamp()), "{writes}");
+        }
+    }
+
+    /// A list whose server refuses to write, as one that has just taken over
+    /// does while it has too few replicas, or no memory left: here an ACL
+    /// makes it. It begins again on another run, but nothing can say so
+    /// there.
+    async fn on_a_server_that_refuses_to_write() -> (Restored, RedisRevokedTokens, String) {
+        let restored = Restored::an_hour_old(Some(ANOTHER_RUN)).await;
+        let user = limited_user(&["~*", "+@all", "-set"]).await;
+        let server = server(&format!("redis://{user}:secret@localhost:6379"));
+        let list = RedisRevokedTokens::with_prefix(server, restored.prefix.clone());
+        (restored, list, user)
+    }
+
+    /// The tokens issued since keep working, though every token of before is
+    /// refused, the one whose entry was lost among them, and an entry that
+    /// the server has still counts. Once the server writes, the list begins
+    /// there in the second that this instance counted it from, so nobody
+    /// refreshes again.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_that_its_server_refuses_to_begin_begins_in_the_instance() {
+        let (restored, list, user) = on_a_server_that_refuses_to_write().await;
+        let ask = async |session, issued_at| {
+            list.is_revoked(restored.user, Some(session), issued_at)
+                .await
+        };
+
+        let lost = ask(restored.lost, half_an_hour_ago()).await;
+        let refreshed = Timestamp::now();
+        let new = ask(restored.lost, refreshed).await;
+        let listed = ask(restored.listed, refreshed).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        let new_later = ask(restored.lost, refreshed).await;
+        let unwritten = restored.start().await;
+        set_user(&user, &["+set"]).await;
+        let new_once_written = ask(restored.lost, refreshed).await;
+        let (began, run_id) = restored.start().await;
+        remove_user(&user).await;
+        restored.forget_its_start().await;
+
+        assert!(
+            lost.expect("ask"),
+            "a token whose entry was lost works again"
+        );
+        assert!(!new.expect("ask"), "a new token is refused");
+        assert!(listed.expect("ask"), "an entry that it has is passed over");
+        assert!(
+            !new_later.expect("ask"),
+            "the list began again at the next check"
+        );
+        assert_eq!(unwritten, (Some(restored.began), Some(ANOTHER_RUN.into())));
+        assert!(!new_once_written.expect("ask"), "it refreshes again");
+        assert_eq!(run_id, Some(this_run().await));
+        assert!(
+            began.is_some_and(|began| restored.began < began && began < refreshed.timestamp()),
+            "it began at {began:?}"
+        );
+    }
+
+    /// Before each token is issued: the list begins again where its server
+    /// is another run, and in the instance where that refuses to write, so
+    /// that the token works at once, and none of before does.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_of_another_run_begins_again_before_a_token_is_issued() {
+        for writes in ["+set", "-set"] {
+            let (restored, list, user) = on_a_server_that_refuses_to_write().await;
+            set_user(&user, &[writes]).await;
+            let ask = async |issued_at| {
+                list.is_revoked(restored.user, Some(restored.lost), issued_at)
+                    .await
+            };
+
+            let begun = list.begin().await;
+            let issued_at = Timestamp::now();
+            let (began, _) = restored.start().await;
+            let new = ask(issued_at).await;
+            let lost = ask(half_an_hour_ago()).await;
+            remove_user(&user).await;
+            restored.forget_its_start().await;
+
+            begun.expect(writes);
+            assert!(!new.expect("ask"), "{writes}: refused, though just issued");
+            assert!(lost.expect("ask"), "{writes}: a token of before works");
+            assert_eq!(began == Some(restored.began), writes == "-set", "{writes}");
+        }
+    }
+
+    /// A server that says of no start, since it is new, was flushed, or an
+    /// operator deleted `began` (RB-07), says the same whenever that is so
+    /// again. An instance that counted the list from its own start there
+    /// would let in what was revoked before the last of them. So while such
+    /// a server refuses to write, no token is let in.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_without_a_start_begins_in_no_instance() {
+        for keys in [&[":began", ":run_id"][..], &[":began"]] {
+            let (restored, list, user) = on_a_server_that_refuses_to_write().await;
+            let mut command = ::redis::cmd("DEL");
+            for key in keys {
+                command.arg(format!("{}{key}", restored.prefix));
+            }
+            let _: i64 = admin().command(command).await.expect("delete them");
+            let ask = async |issued_at| {
+                list.is_revoked(restored.user, Some(restored.lost), issued_at)
+                    .await
+            };
+
+            let begun = list.begin().await;
+            let refused = [ask(half_an_hour_ago()).await, ask(later()).await];
+            set_user(&user, &["+set"]).await;
+            let begun_once_written = list.begin().await;
+            let old = ask(half_an_hour_ago()).await;
+            let new = ask(Timestamp::now()).await;
+            remove_user(&user).await;
+            restored.forget_its_start().await;
+
+            assert!(begun.is_err(), "{keys:?}: it began");
+            for answer in refused {
+                assert!(answer.is_err(), "{keys:?}: {answer:?}");
+            }
+            begun_once_written.expect("the server writes");
+            assert!(old.expect("ask"), "{keys:?}");
+            assert!(!new.expect("ask"), "{keys:?}");
+        }
+    }
+
+    /// Once the list has begun on its server, through this instance or
+    /// another, an instance no longer counts it from the second that it
+    /// kept: when the server is made to load the data it took over with
+    /// again, and so says what it did then, the list begins anew.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_that_began_on_its_server_forgets_where_the_instance_began_it() {
+        for through_another_instance in [false, true] {
+            let (restored, list, user) = on_a_server_that_refuses_to_write().await;
+            let ask = async |issued_at| {
+                list.is_revoked(restored.user, Some(restored.lost), issued_at)
+                    .await
+                    .expect("ask")
+            };
+            let alone = ask(half_an_hour_ago()).await;
+            let refreshed = Timestamp::now();
+            if through_another_instance {
+                let other = restored.refuses(restored.lost, half_an_hour_ago()).await;
+                assert!(other.expect("ask"));
+            } else {
+                set_user(&user, &["+set"]).await;
+            }
+            // Reads a list that has begun, or begins it.
+            let begun = ask(later()).await;
+
+            let mut loaded = ::redis::cmd("MSET");
+            loaded
+                .arg(format!("{}:began", restored.prefix))
+                .arg(restored.began)
+                .arg(format!("{}:run_id", restored.prefix))
+                .arg(ANOTHER_RUN);
+            let () = admin().command(loaded).await.expect("load it again");
+            let lost = ask(refreshed).await;
+            remove_user(&user).await;
+            restored.forget_its_start().await;
+
+            assert!(alone && !begun);
+            assert!(
+                lost,
+                "through another instance: {through_another_instance}: a token issued before \
+                 the server lost its data still works"
+            );
+        }
+    }
+
+    /// A server that refused to write may become the replica of another, on
+    /// which the list begins, and then take over again, all in the same run:
+    /// it may lack what was listed there last. An instance that began the
+    /// list for itself on it, before all that, must not count it from then:
+    /// a token that was issued on the other and signed out there would work
+    /// again, whether the server writes by now or still refuses to.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_that_began_elsewhere_since_is_not_counted_from_before() {
+        for writes in ["+set", "-set"] {
+            let (restored, list, user) = on_a_server_that_refuses_to_write().await;
+            let ask = async |issued_at| {
+                list.is_revoked(restored.user, Some(restored.lost), issued_at)
+                    .await
+                    .expect("ask")
+            };
+            let alone = ask(half_an_hour_ago()).await;
+            let kept = !ask(Timestamp::now()).await;
+
+            // What it copied from the other, on which the list began in the
+            // second after.
+            let mut copied = ::redis::cmd("MSET");
+            copied
+                .arg(format!("{}:began", restored.prefix))
+                .arg(Timestamp::now().timestamp())
+                .arg(format!("{}:run_id", restored.prefix))
+                .arg("1".repeat(20) + &"2".repeat(20));
+            let () = admin().command(copied).await.expect("copy it");
+            tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+            let issued_there = Timestamp::now();
+            set_user(&user, &[writes]).await;
+            let lost = ask(issued_there).await;
+            remove_user(&user).await;
+            restored.forget_its_start().await;
+
+            assert!(alone && kept, "{writes}");
+            assert!(
+                lost,
+                "{writes}: a token issued on the other server, whose entry was lost, works again"
+            );
+        }
+    }
+
+    /// `serve` and `work` make this check as they start: a list that began
+    /// on another run begins again there, rather than at the next token.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_reads_check_begins_a_list_of_another_run_again() {
+        let restored = Restored::an_hour_old(Some(ANOTHER_RUN)).await;
+
+        let checked = restored.list.check_reads().await;
+        let (began, run_id) = restored.start().await;
+        restored.forget_its_start().await;
+
+        assert_eq!(checked, Ok(()));
+        assert!(began.is_some_and(|began| began > restored.began));
+        assert_eq!(run_id, Some(this_run().await));
+    }
+
+    /// An ACL that refuses one of the commands that read the list or begin
+    /// it, or one kind of its keys: the check finds each out, as a refusal,
+    /// even while the list need not begin, and changes nothing. A token
+    /// whose own check needs what is refused fails, and is not let in.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_reads_check_finds_out_a_server_that_refuses_one() {
+        let restored = Restored::an_hour_old(Some(&this_run().await)).await;
+        let start = restored.start().await;
+        // Every key of the list but those whose kind starts with a letter.
+        let keys_but = |letter: char| format!("~{}:[^{letter}]*", restored.prefix);
+        let (but_began, but_run_id) = (keys_but('b'), keys_but('r'));
+        let (but_principals, but_sessions) = (keys_but('p'), keys_but('s'));
+        // Each ACL, and whether it refuses what a token's check needs while
+        // the list need not begin.
+        let acls: [(&[&str], bool); 9] = [
+            (&["~*", "+@all", "-info"], true),
+            (&["~*", "+@all", "-mget"], true),
+            (&["~*", "+@all", "-@scripting"], false),
+            (&["~*", "+@all", "-get"], false),
+            (&["~*", "+@all", "-set"], false),
+            (&[&but_began, "+@all"], true),
+            (&[&but_run_id, "+@all"], true),
+            (&[&but_principals, "+@all"], true),
+            (&[&but_sessions, "+@all"], true),
+        ];
+        let mut answers = Vec::new();
+        for (rules, needed) in acls {
+            let user = limited_user(rules).await;
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let list = RedisRevokedTokens::with_prefix(server, restored.prefix.clone());
+            let checked = list.check_reads().await;
+            let token = list
+                .is_revoked(restored.user, Some(restored.lost), later())
+                .await;
+            remove_user(&user).await;
+            answers.push((rules, checked, needed, token));
+        }
+        let start_after = restored.start().await;
+        restored.forget_its_start().await;
+
+        for (rules, checked, needed, token) in answers {
+            match checked {
+                Err(Unchecked::Refused { cache, error }) => {
+                    assert_eq!(&*cache, "IDENTITY_CACHE_URL");
+                    assert!(!error.contains("secret"), "{error}");
+                }
+                other => panic!("{rules:?}: {other:?}"),
+            }
+            assert_eq!(token.is_err(), needed, "{rules:?}: {token:?}");
+        }
+        assert_eq!(start_after, start, "a refused check changed the list");
+    }
+
+    /// What docs/guides/run-the-image.md says to allow the list is enough
+    /// for it to begin, list, read and pass both checks.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_list_needs_no_more_than_the_guide_says_to_allow() {
+        let restored = Restored::an_hour_old(Some(ANOTHER_RUN)).await;
+        let user = limited_user(&[
+            &format!("~{}:*", restored.prefix),
+            "+info",
+            "+eval",
+            "+mget",
+            "+get",
+            "+set",
+            "+pttl",
+        ])
+        .await;
+        let server = server(&format!("redis://{user}:secret@localhost:6379"));
+        let list = RedisRevokedTokens::with_prefix(server, restored.prefix.clone());
+        let (owner, session) = (restored.user, restored.lost);
+
+        let begun = list
+            .is_revoked(owner, Some(session), half_an_hour_ago())
+            .await;
+        let written = list
+            .revoke_sessions(&[session], TimeDelta::minutes(1))
+            .await;
+        let read = list.is_revoked(owner, Some(session), later()).await;
+        let checks = [list.check().await, list.check_reads().await];
+        remove_user(&user).await;
+        restored.forget_its_start().await;
+
+        assert!(begun.expect("the list begins again"));
+        written.expect("list a session");
+        assert!(read.expect("read the list"));
+        assert_eq!(checks, [Ok(()), Ok(())]);
+    }
+
+    /// The keys under `prefix`, with how long each has left, in
+    /// milliseconds: -1 for none.
+    async fn keys_under(prefix: &str) -> Vec<(String, i64)> {
+        let mut command = ::redis::cmd("KEYS");
+        command.arg(format!("{prefix}:*"));
+        let keys: Vec<String> = admin().command(command).await.expect("list the keys");
+        let mut left = Vec::new();
+        for key in keys {
+            let mut pttl = ::redis::cmd("PTTL");
+            pttl.arg(&key);
+            let millis: i64 = admin().command(pttl).await.expect("ask");
+            left.push((key, millis));
+        }
+        left
+    }
+
+    /// The check counts once, by a key of the counts' kind, a prefix and 64
+    /// hex digits, which lasts a second at most.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_attempt_scripts_check_passes_where_the_server_runs_it_and_counts_for_a_second() {
+        let prefix = format!("test:attempts:{}", Uuid::now_v7());
+        let limits = RedisAttemptLimiter::with_prefix(admin(), prefix.clone());
+
+        limits.check().await.expect("the script runs");
+
+        let keys = keys_under(&prefix).await;
+        let [(key, left)] = &keys[..] else {
+            panic!("one count: {keys:?}");
+        };
+        let hex = key.strip_prefix(&format!("{prefix}:")).unwrap_or_default();
+        assert!(
+            hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()),
+            "{key}"
+        );
+        assert!((1..=1_000).contains(left), "{key} lasts {left} ms");
+    }
+
+    /// An ACL that refuses scripts, one of the commands that the script
+    /// runs, or the counts' keys while it gives the list of revoked tokens
+    /// its own: the check finds each out, as a refusal, and leaves no
+    /// count behind, though a script that the server stops after its
+    /// `INCR` keeps it.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_attempt_scripts_check_finds_out_a_server_that_refuses_it() {
+        let prefix = format!("test:attempts:{}", Uuid::now_v7());
+        let mut users = vec![
+            limited_user(&["~*", "+@all", "-@scripting"]).await,
+            limited_user(&["~test:revoked:*", "+@all"]).await,
+        ];
+        for command in ["-get", "-incr", "-pttl", "-pexpire"] {
+            users.push(limited_user(&["~*", "+@all", command]).await);
+        }
+        let mut answers = Vec::new();
+        for user in &users {
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let limits = RedisAttemptLimiter::with_prefix(server, prefix.clone());
+            answers.push((user.clone(), limits.check().await));
+        }
+        for user in &users {
+            remove_user(user).await;
+        }
+
+        for (user, answer) in answers {
+            match answer {
+                Err(Unchecked::Refused { cache, error }) => {
+                    assert_eq!(&*cache, "IDENTITY_CACHE_URL");
+                    assert!(!error.contains("secret"), "{error}");
+                }
+                other => panic!("{user}: {other:?}"),
+            }
+        }
+        let left = keys_under(&prefix).await;
+        assert!(left.is_empty(), "counts left behind: {left:?}");
+    }
+
+    /// Changes the rules of a user that [`limited_user`] added, as an
+    /// admin who changes an ACL under running instances does.
+    async fn change_user(name: &str, rules: &[&str]) -> Result<(), kernel::AppError> {
+        let mut command = ::redis::cmd("ACL");
+        command.arg("SETUSER").arg(name);
+        for rule in rules {
+            command.arg(*rule);
+        }
+        admin().command(command).await
+    }
+
+    /// The time to live of `key` in database 12, in milliseconds.
+    async fn pttl(key: &str) -> Result<i64, kernel::AppError> {
+        let mut command = ::redis::cmd("PTTL");
+        command.arg(key);
+        server("redis://localhost:6379/12").command(command).await
+    }
+
+    /// Deletes `keys` from database 12.
+    async fn delete(keys: &[String]) {
+        let mut command = ::redis::cmd("DEL");
+        for key in keys {
+            command.arg(key);
+        }
+        let _: i64 = server("redis://localhost:6379/12")
+            .command(command)
+            .await
+            .expect("delete the keys");
+    }
+
+    /// A list that runs while its user's ACL stops allowing scripts: each
+    /// write fails, as an error that says the server refused it, which the
+    /// flows queue a job for, and fails alone (ADR 0096): the list reads at
+    /// once after it, and the session that it could not list still works.
+    /// Once the ACL allows scripts again, the same list writes again at
+    /// once, for as long as it is asked, as the job's late listing does
+    /// (ADR 0093). No step waits. In a database of its own, with a user of
+    /// its own, whom it removes, with its keys, whatever happens.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_running_list_whose_acl_stops_allowing_its_script_refuses_writes_reads_and_writes_again()
+     {
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        let user = limited_user(&["~*", "&*", "+@all"]).await;
+        let list = RedisRevokedTokens::with_prefix(
+            server(&format!("redis://{user}:secret@localhost:6379/12")),
+            prefix.clone(),
+        );
+        let (before, during) = (SessionId::new(), SessionId::new());
+        let owner = Uuid::now_v7();
+        // Tokens issued after the list began, which it refuses for their
+        // age otherwise. The first check begins the list on the server's
+        // run while the ACL allows its script, and, for such a token, waits
+        // for no second to end (ADR 0099).
+        let issued_at = Timestamp::now() + TimeDelta::seconds(2);
+        let began = list.is_revoked(owner, None, issued_at).await;
+        let refused = |session| list.is_revoked(owner, Some(session), issued_at);
+
+        // Each step's answer, kept until the user is gone.
+        let listed_before = list.revoke_sessions(&[before], TimeDelta::minutes(1)).await;
+        let read_before = refused(before).await;
+        let acl_changed = change_user(&user, &["-@scripting"]).await;
+        let listed_during = list.revoke_sessions(&[during], TimeDelta::minutes(1)).await;
+        let read_during = (refused(before).await, refused(during).await);
+        // The same write again at once, as a client that tries again sends.
+        let listed_again = list.revoke_sessions(&[during], TimeDelta::minutes(1)).await;
+        let read_again = refused(before).await;
+        let acl_restored = change_user(&user, &["+@scripting"]).await;
+        let listed_late = list
+            .revoke_sessions(&[during], TimeDelta::seconds(30))
+            .await;
+        let read_after = refused(during).await;
+        let left = pttl(&format!("{prefix}:session:{}", during.as_uuid())).await;
+        remove_user(&user).await;
+        delete(&[
+            format!("{prefix}:began"),
+            format!("{prefix}:run_id"),
+            format!("{prefix}:session:{}", before.as_uuid()),
+            format!("{prefix}:session:{}", during.as_uuid()),
+        ])
+        .await;
+
+        began.expect("the list began");
+        listed_before.expect("listed while the ACL allows the script");
+        assert_eq!(read_before.ok(), Some(true));
+        acl_changed.expect("the ACL changed");
+        assert_eq!(
+            read_during.0.as_ref().ok(),
+            Some(&true),
+            "reads answer at once after a refused write: {read_during:?}"
+        );
+        assert_eq!(
+            read_during.1.as_ref().ok(),
+            Some(&false),
+            "the session it could not list works: {read_during:?}"
+        );
+        for listed in [listed_during, listed_again] {
+            let err = listed.expect_err("a write that the ACL refuses fails");
+            assert_eq!(err.kind(), kernel::ErrorKind::Internal);
+            let details = format!("{err:?}");
+            // Sent, and refused: not skipped by a pause after the first.
+            assert!(details.contains("refused the command"), "{details}");
+            assert!(!details.contains("secret"), "{details}");
+        }
+        assert_eq!(
+            read_again.as_ref().ok(),
+            Some(&true),
+            "reads answer after each refusal: {read_again:?}"
+        );
+        acl_restored.expect("the ACL changed back");
+        listed_late.expect("the same list writes again at once");
+        assert_eq!(read_after.ok(), Some(true));
+        let left = left.expect("ask");
+        assert!(
+            (1..=30_000).contains(&left),
+            "listed for what it was asked, no longer: {left} ms"
+        );
+    }
+
+    /// A key on the list of revoked tokens that has no end, which only
+    /// someone writing to the server by hand can make, keeps it: listing it
+    /// for a while would let it lapse.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revoked_tokens_script_never_gives_an_end_to_an_entry_that_has_none() {
+        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+        let server = RedisCache::new(
+            "the Valkey of docker-compose.yml",
+            connection.clone(),
+            connection,
+        );
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        let list = RedisRevokedTokens::with_prefix(server.clone(), prefix.clone());
+        let user = Uuid::now_v7();
+        let key = format!("{prefix}:principal:{user}");
+        // `::redis`, the crate: inside this module, `redis` is the module.
+        let mut set = ::redis::cmd("SET");
+        set.arg(&key).arg(1);
+        let () = server.command(set).await.expect("list the user for good");
+
+        let listed = list.revoke_principal(user, TimeDelta::minutes(1)).await;
+        let mut pttl = ::redis::cmd("PTTL");
+        pttl.arg(&key);
+        let left: i64 = server.command(pttl).await.expect("ask");
+        let mut del = ::redis::cmd("DEL");
+        del.arg(&key);
+        let _: i64 = server.command(del).await.expect("clean up");
+
+        listed.expect("list the user for a minute");
+        assert_eq!(
+            left, -1,
+            "listing the user for a minute gave the entry an end"
         );
     }
 }

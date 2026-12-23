@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-06
 - Amends [0006](0006-one-error-model.md)
+- Amended by [0102](0102-keep-emails-while-the-provider-refuses-the-sender.md): a third kind, `DeliveryError::sender_refused`, says that the provider refuses the sender, whatever the email
 
 ## Context
 

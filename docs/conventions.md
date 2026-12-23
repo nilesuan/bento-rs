@@ -37,7 +37,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 - Time comes from the injected `Clock`; never call `Timestamp::now()` in domain or application code. A time is a `kernel::Timestamp`, and a span of time a `kernel::TimeDelta`. At the edges, a DTO's time is a `web::DateTime`, and a `timestamptz` is bound and read as a `platform::database::PgTimestamp` ([ADR 0058](adr/0058-hold-times-in-the-kernels-own-types.md)).
 - Money is an integer number of cents (`i64`).
 - State changes are methods that enforce their rules and return a domain error when they don't hold (`Order::cancel`).
-- A change decided on what was read is saved only if the row still holds what was read, so that it never overwrites a change made since. The port's write takes what was read, and fails with `<module>.changed_concurrently` when it no longer holds; the use case then decides once more, from a new read. `CancelOrder` passes `OrderRepository::update` the status it read, so of two cancels at once, the second answers `orders.already_cancelled`.
+- A change decided on what was read is saved only if the row still holds what was read, so that it never overwrites a change made since. The port's write takes what was read, and fails with `<module>.changed_concurrently` when it no longer holds; the use case then decides once more, from a new read. `CancelOrder` passes `OrderRepository::update` the status it read, so of two cancels at once, the second answers `orders.already_cancelled`. A start that installs the built-in roles and policies decides up to five times, since several servers may start at once ([ADR 0122](adr/0122-read-a-built-in-again-when-another-server-wrote-it-first.md)). When the client read what the change was decided on, as an admin who edits a rollout did, the change carries what the client read, as an opaque `expectedVersion` that an answer gave, and the use case does not decide again: it answers 409 `<module>.changed_concurrently`, and the client reads again and decides again ([ADR 0083](adr/0083-refuse-a-rollout-change-made-from-a-stale-read.md)).
 
 ## Authorization
 
@@ -77,7 +77,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
   - **In memory:** `page.read(items, crate::postgres::sort_key)`.
   - **Index:** the filter's columns, then the time, then the id: `(owner_id, created_at, id)`.
 - REST returns `Json(PageDto::new(page))`, with `limit`, `after` and `before` in its query. GraphQL returns `Connection<String, Dto>`, from `web::connection(page)`, with `first`, `after`, `last` and `before`.
-- A list in another order needs a key of its own: a type that implements `CursorKey` (the trait's documentation has an example), unique for each item (end it with the id), with a kind that no other key uses. `push_page` writes the condition for `TimeAndId` only, so the adapter writes its key's, in the same shape.
+- A list in another order needs a key of its own: a type that implements `CursorKey` (the trait's documentation has an example), unique for each item (end it with the id), with a kind that no other key uses. `push_page` writes the condition for `TimeAndId` only, so the adapter writes its key's, in the same shape. If the key holds a time, ask `PgTimestamp::holds` before you bind it, as `push_page` does: a client can make up a cursor whose time Postgres refuses, and the list must answer it as in memory, not with a 500.
 - A list made of other lists, such as the audit module's of every module's records of changes, reads a page from each with the same `PageRequest`, and joins them with `page.merge(pages, sort_key)` ([ADR 0047](adr/0047-one-list-of-every-modules-changes.md)). Every list must be in the order of that key, with keys unique across all of them. The merged page's cursor is then a cursor of each list.
 
 ## Jobs
@@ -85,7 +85,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 - Work that can wait, or that must outlast a failure of what it calls, is a job ([ADR 0019](adr/0019-background-jobs.md), [guide](guides/run-work-in-the-background.md)). Never `tokio::spawn` it from a use case or a handler: nothing would retry it, and a restart would lose it.
 - A kind of job is a `kernel::JobKind` in `domain/src/jobs.rs`, named `<module>:<Job>` (`files:DeleteContent`), listed in the module's `JOBS`. Its handler implements `kernel::JobHandler` in the application layer, next to the use cases, and the module's `<Module>UseCases::job_handlers()` lists it.
 - A payload is a small `Serialize` struct of ids and values, never a whole record and never a secret: the job reads what is current when it runs, and admins read the payloads of the jobs that die.
-- Queue a job once the change it follows is saved. A handler is idempotent, acts as `Actor::system()`, and returns `Internal` for what may pass (it is tried again) and any other kind for what never will (it dies at once).
+- Queue a job once the change it follows is saved. A handler is idempotent, acts as `Actor::system()`, and returns `Internal` for what may pass (it is tried again), `AppError::too_many_requests` to run later with no try counted, and any other kind for what never will (it dies at once).
 - A dead job is deleted `JOBS_DEAD_RETENTION_DAYS` (90) after it died, unless an admin retried or deleted it first ([Retention](#retention)). Declare a kind `.never_swept()` only when its dead job is all that is left to finish what must be finished, as an erasure's is: it then waits for an admin however long that takes.
 
 ## Retention
@@ -106,16 +106,17 @@ Rows that pile up with use and stop being needed, such as tokens, sent messages 
 
 ## Logging
 
-- Use `tracing` with structured fields: `tracing::info!(order_id = %id, "order placed")`. What it records goes to stdout, OpenTelemetry and Sentry, as the configuration says ([guide](guides/observability.md)). Never name a backend in code.
-- Time work worth seeing in a trace with a span: `#[tracing::instrument(skip_all, fields(order_id = %id))]`. Name it after what it does, and put ids in fields.
-- Internal errors are logged once, at the edge, by `shared/web`. Don't log and rethrow. Work outside a request, such as a worker's, logs its own at `ERROR`, with the error as a value, so that error trackers keep its type and causes: `tracing::error!(error = &err as &dyn std::error::Error, "…")`.
+- Use `tracing` with structured fields: `tracing::info!(order.id = %id, "order placed")`. What it records goes to stdout, OpenTelemetry and Sentry, as the configuration says ([guide](guides/observability.md)). Never name a backend in code.
+- Time work worth seeing in a trace with a span: `#[tracing::instrument(name = "orders.charge", skip_all, fields(order.id = %id))]`. Name it after what it does, and put ids in fields.
+- Internal errors are logged once, at the edge, by `shared/web`. Don't log and rethrow. Work outside a request, such as a worker's, logs its own at `ERROR`, with an internal error's cause, or the error itself, as the error value, so that error trackers keep its type, and the whole error in `details`, whose `Debug` holds each cause's message and never a cause's `Debug` (#206): `tracing::error!(error = err.source().unwrap_or(&err), details = ?err, "…")`.
 - Metrics use OpenTelemetry's API, in adapters and `server` only. Their attributes take few values, such as an outcome or a route: never an id, an email address or a path.
-- Never log secrets or personal data. Types that hold one write their own `Debug` that redacts it: `Endpoint` (each database and cache URL in `DatabaseConfig`), `BuiltinAuthConfig`, `SentryConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings`, `Password`, `SecretToken`, `SignInInput`. So do the types that hold an email, whose body may carry a link that verifies an address or resets a password: `EmailMessage`, `QueueEmailInput`, `Email` and `OutgoingEmail` leave the body out. Wire types that carry a password or token do not derive `Debug` at all.
+- Name a span, a metric or an attribute as OpenTelemetry's [semantic conventions](https://opentelemetry.io/docs/specs/semconv/) do, where one covers it. Otherwise start with what it belongs to, in lowercase, with dots: `jobs.try.duration`. The name is a promise from then on: it goes on [the list](product/observability-plan.md#stable-names), and changes only as [ADR 0110](adr/0110-promise-the-names-of-spans-metrics-and-attributes.md) says.
+- Never log secrets or personal data. Types that hold one write their own `Debug` that redacts it: `Endpoint` (each database and cache URL in `DatabaseConfig`), `BuiltinAuthConfig`, `SentryConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings`, `Password`, `SecretToken`, `SignInInput`. So do the types that hold an email, whose body may carry a link that verifies an address or resets a password: `EmailMessage`, `QueueEmailInput`, `Email` and `OutgoingEmail` leave the body out. Wire types that carry a password or token do not derive `Debug` at all. `AppError`'s `Debug` holds each cause's message, never a cause's own `Debug`, which for a database error quotes the row's values: log the `AppError`, `?err`, never `?` of its cause ([KI-18](product/known-issues.md)).
 
 ## Dependencies
 
 - Every external crate is declared once, in `[workspace.dependencies]` of the root `Cargo.toml`, with a full version. Members write `name.workspace = true`.
-- Check the layer rules before adding one; frameworks stay out of the inner layers.
+- Check the layer rules before adding one; frameworks stay out of the inner layers, which use only the crates on `INNER_CRATES` ([the dependency rule](architecture.md#the-dependency-rule)).
 - Prefer few, well-maintained crates.
 
 ## Comments and documentation

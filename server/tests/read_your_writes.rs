@@ -36,7 +36,9 @@ mod postgres {
         resources::Resources,
     };
     use serde_json::{Value, json};
-    use server::{App, ClientIp, Health, Modules, Settings, migrations, module_names};
+    use server::{
+        App, ClientIp, Health, Modules, RequestLimits, Settings, migrations, module_names,
+    };
     use tower::ServiceExt as _;
     use uuid::Uuid;
 
@@ -124,6 +126,8 @@ mod postgres {
                 cors_allowed_origins: Vec::new(),
                 graphiql: false,
                 introspection: false,
+                openapi: false,
+                request_limits: RequestLimits::off(),
                 read_your_writes: resources.read_your_writes(),
             }
             .router();

@@ -1,6 +1,6 @@
 [package]
 name = "notifications-infrastructure"
-description = "Adapters for the notifications domain's ports: Postgres and in-memory outboxes; email senders for SMTP, Amazon SES's API, the HTTP APIs of Mailgun, Mailchimp Transactional, SendGrid, Postmark and Resend, the log and memory; and the module's migrations."
+description = "Adapters for the notifications domain's ports: Postgres and in-memory outboxes; email senders for SMTP, Amazon SES's API, the HTTP APIs of Mailgun, Mailchimp Transactional, SendGrid, Postmark and Resend, the log and memory, and one that refuses every email, for a process that sends none; and the module's migrations."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -28,7 +28,7 @@ tokio.workspace = true
 [dev-dependencies]
 kernel = { workspace = true, features = ["testing"] }
 platform = { workspace = true, features = ["testing"] }
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 
 [lints]
 workspace = true

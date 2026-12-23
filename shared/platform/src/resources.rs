@@ -8,11 +8,14 @@ use std::{
     time::Duration,
 };
 
-use redis::aio::ConnectionManager;
+use redis::RedisError;
 use sqlx::PgPool;
 
 use crate::{
-    cache::{self, Cache, MemoryCache, Namespaced, RedisCache},
+    cache::{
+        Cache, MemoryCache, Namespaced, RedisCache, RedisConnection, ping_redis, redis_connection,
+        redis_connection_apart,
+    },
     config::{Config, Endpoint},
     database::{self, Database, ReadYourWrites},
 };
@@ -34,13 +37,18 @@ pub struct ModuleResources {
 /// Every module's database and cache, as [`Config::modules`] says. There
 /// is one pool for each distinct database URL and one connection for each
 /// distinct cache URL, however many modules use it, so by default every
-/// module shares one pool of the central database.
+/// module shares one pool of the central database. What must not share the
+/// cache's connection asks for one apart:
+/// [`cache_server_apart`](Self::cache_server_apart).
 pub struct Resources {
     modules: BTreeMap<String, ModuleResources>,
+    /// The writer of each module's cache server, for the modules that have
+    /// one.
+    cache_servers: BTreeMap<String, Endpoint>,
     /// Each distinct pool, with the variable that first named its URL.
     pools: Vec<(String, PgPool)>,
     /// Each distinct cache connection, likewise.
-    caches: Vec<(String, ConnectionManager)>,
+    caches: Vec<(String, RedisConnection)>,
     /// Where callers' windows of read-your-writes are kept: see
     /// [`read_your_writes`](Self::read_your_writes).
     read_your_writes: Option<ReadYourWrites>,
@@ -84,6 +92,7 @@ impl Resources {
             caches: HashMap::new(),
             resources: Self {
                 modules: BTreeMap::new(),
+                cache_servers: BTreeMap::new(),
                 pools: Vec::new(),
                 caches: Vec::new(),
                 read_your_writes: None,
@@ -105,6 +114,10 @@ impl Resources {
                     );
                     let server =
                         RedisCache::new(&endpoints.writer.variable, writer.clone(), writer);
+                    connections
+                        .resources
+                        .cache_servers
+                        .insert(name.clone(), endpoints.writer.clone());
                     (
                         Arc::new(Namespaced::new(Arc::new(redis), name)),
                         Some(server),
@@ -155,6 +168,34 @@ impl Resources {
             .ok_or_else(|| ResourceError::UnknownModule(name.to_owned()))
     }
 
+    /// The cache server of the module called `name`, on its writer alone,
+    /// as [`ModuleResources::cache_server`] is, but over a connection of its
+    /// own, made on first use, and with a [`RedisCache::PAUSE`] of its own.
+    /// Each call makes another. `None` without a cache server.
+    ///
+    /// For what may send the server far more commands than the modules do,
+    /// such as the counts of requests: on the connection they share, a
+    /// module's commands would wait behind all of those, and one of those
+    /// that got no answer in time would fail the module's commands too, for
+    /// a pause. It lives on a thread of its own too, which no flood of
+    /// requests keeps busy ([`redis_connection_apart`]).
+    pub fn cache_server_apart(&self, name: &str) -> Result<Option<RedisCache>, ResourceError> {
+        if !self.modules.contains_key(name) {
+            return Err(ResourceError::UnknownModule(name.to_owned()));
+        }
+        self.cache_servers
+            .get(name)
+            .map(|writer| {
+                let connection = cache_connection(writer, redis_connection_apart)?;
+                Ok(RedisCache::new(
+                    &writer.variable,
+                    connection.clone(),
+                    connection,
+                ))
+            })
+            .transpose()
+    }
+
     /// Checks that every database answers, writers and readers, each
     /// once. The server cannot work without them. The error names the
     /// variable of the first that does not answer.
@@ -172,7 +213,7 @@ impl Resources {
     /// adapters that use it fall back to their source, but fails nothing.
     pub async fn check_caches(&self) -> Result<(), ResourceError> {
         for (variable, connection) in &self.caches {
-            cache::ping_redis(connection)
+            ping_redis(connection)
                 .await
                 .map_err(|err| unavailable(variable, err))?;
         }
@@ -184,7 +225,7 @@ impl Resources {
 struct Connections {
     max_connections: NonZeroU32,
     pools: HashMap<String, PgPool>,
-    caches: HashMap<String, ConnectionManager>,
+    caches: HashMap<String, RedisConnection>,
     resources: Resources,
 }
 
@@ -206,15 +247,11 @@ impl Connections {
         Ok(pool)
     }
 
-    fn cache(&mut self, endpoint: &Endpoint) -> Result<ConnectionManager, ResourceError> {
+    fn cache(&mut self, endpoint: &Endpoint) -> Result<RedisConnection, ResourceError> {
         if let Some(connection) = self.caches.get(&endpoint.url) {
             return Ok(connection.clone());
         }
-        let connection =
-            cache::redis_connection(&endpoint.url).map_err(|err| ResourceError::InvalidUrl {
-                variable: endpoint.variable.clone(),
-                cause: err.into(),
-            })?;
+        let connection = cache_connection(endpoint, redis_connection)?;
         self.caches.insert(endpoint.url.clone(), connection.clone());
         self.resources
             .caches
@@ -242,6 +279,18 @@ impl Connections {
         };
         Ok(ReadYourWrites::new(cache, window))
     }
+}
+
+/// A new connection to the cache server at `endpoint`, made on first use:
+/// `open` says where it lives.
+fn cache_connection(
+    endpoint: &Endpoint,
+    open: fn(&str) -> Result<RedisConnection, RedisError>,
+) -> Result<RedisConnection, ResourceError> {
+    open(&endpoint.url).map_err(|err| ResourceError::InvalidUrl {
+        variable: endpoint.variable.clone(),
+        cause: err.into(),
+    })
 }
 
 fn unavailable(variable: &str, err: impl StdError + Send + Sync + 'static) -> ResourceError {
@@ -374,6 +423,100 @@ mod tests {
             ["CACHE_URL", "FILES_CACHE_URL", "ORDERS_CACHE_URL"],
             "the central server's writer, never its replica"
         );
+    }
+
+    #[tokio::test]
+    async fn a_cache_server_apart_has_a_pause_of_its_own() {
+        // Nothing listens on port 1.
+        let resources = resources(&[
+            ("DATABASE_URL", "postgres://central/app"),
+            ("CACHE_URL", "redis://127.0.0.1:1"),
+        ])
+        .unwrap();
+        let ping = async |server: &RedisCache| {
+            let failure = server
+                // `::redis`, the crate: here, `redis` is the module below.
+                .command::<String>(::redis::cmd("PING"))
+                .await
+                .expect_err("nothing answers");
+            let cause = failure.source().expect("an internal error has a cause");
+            cause.to_string()
+        };
+        let apart = || resources.cache_server_apart("orders").unwrap().unwrap();
+        let (one, other) = (apart(), apart());
+
+        // What fails apart pauses only itself.
+        assert!(ping(&one).await.contains("CACHE_URL failed"));
+        assert!(ping(&one).await.contains("is paused after a failure"));
+        let shared = resources.module("orders").unwrap().cache_server.unwrap();
+        assert!(ping(&shared).await.contains("CACHE_URL failed"));
+        assert!(ping(&other).await.contains("CACHE_URL failed"));
+
+        assert_eq!(variables(&resources.caches), ["CACHE_URL"], "not kept here");
+        assert!(matches!(
+            resources.cache_server_apart("billing"),
+            Err(ResourceError::UnknownModule(_))
+        ));
+    }
+
+    // In a module named after the service it needs, which CI selects it by
+    // (xtask/src/integrations.rs).
+    mod redis {
+        use super::*;
+
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        async fn a_cache_server_apart_has_a_connection_of_its_own() {
+            let resources = resources(&[
+                ("DATABASE_URL", "postgres://central/app"),
+                ("CACHE_URL", "redis://localhost:6379"),
+            ])
+            .unwrap();
+            // The server numbers the connections that it accepts.
+            let connection = async |server: &RedisCache| {
+                let mut id = ::redis::cmd("CLIENT");
+                id.arg("ID");
+                server.command::<i64>(id).await.unwrap()
+            };
+            let shared = |module| resources.module(module).unwrap().cache_server.unwrap();
+            let apart = || resources.cache_server_apart("orders").unwrap().unwrap();
+            let (one, other) = (apart(), apart());
+
+            let modules = connection(&shared("orders")).await;
+            assert_eq!(connection(&shared("files")).await, modules);
+            let first = connection(&one).await;
+            assert_eq!(connection(&one).await, first, "kept between commands");
+            let second = connection(&other).await;
+
+            assert_ne!(first, modules);
+            assert_ne!(second, modules);
+            assert_ne!(first, second);
+        }
+
+        /// It lives on a thread of its own, so what keeps the runtime that
+        /// asks it busy holds it up no more than the counts of a flood.
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        async fn a_busy_runtime_holds_up_no_cache_server_apart() {
+            let resources = resources(&[
+                ("DATABASE_URL", "postgres://central/app"),
+                ("CACHE_URL", "redis://localhost:6379"),
+            ])
+            .unwrap();
+            let apart = resources.cache_server_apart("orders").unwrap().unwrap();
+
+            let busy = async { std::thread::sleep(RedisCache::TIMEOUT * 2) };
+            let (answer, ()) = tokio::join!(apart.command::<String>(::redis::cmd("PING")), busy);
+
+            assert_eq!(answer.unwrap(), "PONG");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_cache_server_there_is_none_apart() {
+        let resources = resources(&[("DATABASE_URL", "postgres://central/app")]).unwrap();
+
+        assert!(resources.cache_server_apart("orders").unwrap().is_none());
     }
 
     #[tokio::test]

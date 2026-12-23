@@ -1,7 +1,7 @@
 use std::{
     num::NonZeroU32,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use access_application::Principal;
@@ -13,15 +13,19 @@ use axum::{
 use files_infrastructure::InMemoryBlobStore;
 use http_body_util::BodyExt;
 use identity_application::{AttemptLimits, ProviderSettings};
-use identity_infrastructure::testing::FakeProvider;
+use identity_domain::{AttemptKeys, RevokedTokens};
+use identity_infrastructure::{InMemoryRevokedTokens, testing::FakeProvider};
 use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
-use notifications_domain::Email;
+use notifications_domain::{DeliveryError, Email, EmailSender, jobs::SEND_EMAIL};
 use notifications_infrastructure::InMemoryMailbox;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
 use orders_infrastructure::InMemoryOrderRepository;
-use platform::database::ReadYourWrites;
+use platform::{config::RequestLimitsConfig, database::ReadYourWrites};
 use serde_json::{Value, json};
-use server::{App, ClientIp, Health, Modules, Settings, Sweeper, Swept, Worker};
+use server::{
+    App, Authentication, ClientIp, Health, Modules, RequestCounters, RequestLimits, RouteLimit,
+    Settings, Sweeper, Swept, Worker,
+};
 use tokio::sync::watch;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -39,15 +43,35 @@ pub const CLIENT_IP_HEADER: &str = "x-forwarded-for";
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
 
 /// The settings of the router that `Settings` does not hold. By default,
-/// those of a deployment that sets none of them: no CORS, no GraphiQL and
-/// no introspection; and of one without a replica, which keeps no window
-/// of read-your-writes.
-#[derive(Debug, Default)]
+/// those of a deployment that sets none of them: no CORS, no GraphiQL, no
+/// introspection, no OpenAPI document and no limit on requests; and of one
+/// without a replica, which keeps no window of read-your-writes.
+#[derive(Default)]
 struct Http {
     cors_allowed_origins: Vec<HeaderValue>,
     graphiql: bool,
     introspection: bool,
     read_your_writes: Option<ReadYourWrites>,
+    openapi: bool,
+    request_limits: Option<RequestLimits>,
+}
+
+/// The test settings, with `secret` as `AUTH_JWT_SECRET` and `previous` as
+/// `AUTH_JWT_PREVIOUS_SECRETS`. The limits on attempts keep the keys of the
+/// test settings, as with `AUTH_ATTEMPTS_KEY` set.
+pub fn jwt_settings(secret: &str, previous: &[&str]) -> Settings {
+    let mut settings = Settings::for_tests();
+    let Authentication::Builtin {
+        jwt_secret,
+        jwt_previous_secrets,
+        ..
+    } = &mut settings.authentication
+    else {
+        panic!("the test settings keep the accounts");
+    };
+    secret.clone_into(jwt_secret);
+    *jwt_previous_secrets = previous.iter().map(|&secret| secret.to_owned()).collect();
+    settings
 }
 
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
@@ -56,12 +80,37 @@ pub struct TestApp {
     modules: Modules,
     /// What the probes answer, as the process keeps it.
     health: Health,
-    mailbox: InMemoryMailbox,
+    mail_server: Arc<MailServer>,
     orders: Arc<InMemoryOrderRepository>,
     /// Every email delivered so far, oldest first.
     sent: Mutex<Vec<Email>>,
     clock: Arc<TestClock>,
     blobs: InMemoryBlobStore,
+}
+
+/// Where the app's emails go: a mailbox, but while a test has the mail
+/// server refuse them ([`TestApp::refuse_emails`]).
+#[derive(Default)]
+struct MailServer {
+    mailbox: InMemoryMailbox,
+    refusal: Mutex<Option<Refusal>>,
+}
+
+/// Makes a [`DeliveryError`] of a mail server's reply:
+/// `DeliveryError::temporary`, `DeliveryError::permanent`, or a function
+/// that makes a `DeliveryError::sender_refused`.
+type Refusal = fn(String) -> DeliveryError;
+
+#[async_trait::async_trait]
+impl EmailSender for MailServer {
+    async fn send(&self, email: &Email, deadline: Instant) -> Result<(), DeliveryError> {
+        let refusal = *self.refusal.lock().unwrap_or_else(PoisonError::into_inner);
+        match refusal {
+            // As a mail server's reply does, it repeats the address.
+            Some(refusal) => Err(refusal(format!("no mail for {} now", email.to().as_str()))),
+            None => self.mailbox.send(email, deadline).await,
+        }
+    }
 }
 
 /// The app's clock: the real time, moved forward as far as a test asks
@@ -112,6 +161,19 @@ impl RawResponse {
             body,
         }
     }
+}
+
+/// The callers of a list whose items have a read action of their own
+/// ([`TestApp::list_callers`]): such a list answers only a caller who may
+/// also read what it returns (ADR 0071, ADR 0077), so only `reading` gets a
+/// page that holds an item.
+pub struct ListCallers {
+    /// Allowed the list action alone.
+    pub listing: TestUser,
+    /// Allowed the list and read actions, and denied the read action.
+    pub denied_reading: TestUser,
+    /// Allowed the list and read actions.
+    pub reading: TestUser,
 }
 
 /// A signed-in user and their tokens.
@@ -174,6 +236,12 @@ impl TestApp {
         .await
     }
 
+    /// The app, signing access tokens with `secret`, and reading those that
+    /// `secret` or one of `previous` signed: see [`jwt_settings`].
+    pub async fn with_jwt_secrets(secret: &str, previous: &[&str]) -> Self {
+        Self::with_settings(&jwt_settings(secret, previous)).await
+    }
+
     /// The app, with the default limits on attempts changed by `limits`.
     pub async fn with_attempt_limits(limits: impl FnOnce(&mut AttemptLimits)) -> Self {
         Self::with_settings(&Settings::for_tests().with_attempt_limits(limits)).await
@@ -191,6 +259,65 @@ impl TestApp {
         let http = Http {
             graphiql,
             introspection,
+            ..Http::default()
+        };
+        Self::build(&Settings::for_tests(), http).await
+    }
+
+    /// The app, with the limits on requests that `limits` sets
+    /// (`APP_RATE_LIMIT_*`), counted in memory, besides the routes' own
+    /// that `server::route_limits` declares, and `routes`.
+    pub async fn with_request_limits(limits: RequestLimitsConfig, routes: Vec<RouteLimit>) -> Self {
+        Self::with_request_limits_counted_by(limits, routes, RequestCounters::in_memory()).await
+    }
+
+    /// The app, with `provider` keeping the accounts, and the limits on
+    /// requests that `limits` sets, counted as `serve` counts them there:
+    /// in memory, under keys of this app's own.
+    pub async fn with_provider_and_request_limits(
+        provider: &FakeProvider,
+        limits: RequestLimitsConfig,
+    ) -> Self {
+        let request_limits =
+            RequestLimits::new(&limits, AttemptKeys::random(), RequestCounters::in_memory())
+                .expect("valid limits");
+        let http = Http {
+            request_limits: Some(request_limits),
+            ..Http::default()
+        };
+        let settings = Settings::for_tests().with_provider(provider.settings());
+        Self::build(&settings, http).await
+    }
+
+    /// The same as [`Self::with_request_limits`], counted by `counters`,
+    /// which another app may share, as instances share a cache server.
+    pub async fn with_request_limits_counted_by(
+        limits: RequestLimitsConfig,
+        routes: Vec<RouteLimit>,
+        counters: RequestCounters,
+    ) -> Self {
+        let settings = Settings::for_tests();
+        let keys = settings
+            .attempt_keys()
+            .expect("the test settings keep the accounts")
+            .clone();
+        let request_limits = RequestLimits::new(&limits, keys, counters)
+            .and_then(|limits| limits.with_routes(server::route_limits()))
+            .and_then(|limits| limits.with_routes(routes))
+            .expect("valid limits");
+        let http = Http {
+            request_limits: Some(request_limits),
+            ..Http::default()
+        };
+        Self::build(&settings, http).await
+    }
+
+    /// The app, serving the REST API's OpenAPI document (`APP_OPENAPI`).
+    /// Every other test app has it off, as a deployment that does not set
+    /// it.
+    pub async fn with_openapi() -> Self {
+        let http = Http {
+            openapi: true,
             ..Http::default()
         };
         Self::build(&Settings::for_tests(), http).await
@@ -228,6 +355,12 @@ impl TestApp {
         Self::build(&settings, http).await
     }
 
+    /// The app, with `revoked` as its list of revoked access tokens, which
+    /// a test may make fail.
+    pub async fn with_revoked_tokens(revoked: Arc<dyn RevokedTokens>) -> Self {
+        Self::build_with(&Settings::for_tests(), Http::default(), revoked).await
+    }
+
     async fn with_settings(settings: &Settings) -> Self {
         Self::build(settings, Http::default()).await
     }
@@ -235,16 +368,21 @@ impl TestApp {
     /// The app, whose requests time out after `settings.request_timeout`,
     /// as the erasure of a deleted user's data expects.
     async fn build(settings: &Settings, http: Http) -> Self {
-        let mailbox = InMemoryMailbox::default();
+        Self::build_with(settings, http, Arc::new(InMemoryRevokedTokens::default())).await
+    }
+
+    async fn build_with(settings: &Settings, http: Http, revoked: Arc<dyn RevokedTokens>) -> Self {
+        let mail_server = Arc::new(MailServer::default());
         let clock = Arc::new(TestClock::default());
         let blobs = InMemoryBlobStore::default();
         let orders = Arc::new(InMemoryOrderRepository::default());
-        let modules = Modules::in_memory_with_orders(
+        let modules = Modules::in_memory_with_revoked_tokens(
             settings,
-            Arc::new(mailbox.clone()),
+            mail_server.clone(),
             Arc::new(blobs.clone()),
             clock.clone(),
             orders.clone(),
+            revoked,
         )
         .await
         .expect("the modules start");
@@ -258,6 +396,8 @@ impl TestApp {
             cors_allowed_origins: http.cors_allowed_origins,
             graphiql: http.graphiql,
             introspection: http.introspection,
+            openapi: http.openapi,
+            request_limits: http.request_limits.unwrap_or_else(RequestLimits::off),
             read_your_writes: http.read_your_writes,
         }
         .router();
@@ -265,7 +405,7 @@ impl TestApp {
             router,
             modules,
             health,
-            mailbox,
+            mail_server,
             orders,
             sent: Mutex::default(),
             clock,
@@ -314,9 +454,9 @@ impl TestApp {
         self.clock.now()
     }
 
-    /// Whether no file's content is stored.
-    pub fn no_file_content(&self) -> bool {
-        self.blobs.is_empty()
+    /// How many files' contents are stored.
+    pub fn file_contents(&self) -> usize {
+        self.blobs.len()
     }
 
     /// Deletes what is kept past its retention period, as the server's
@@ -324,6 +464,14 @@ impl TestApp {
     pub async fn sweep(&self) -> Swept {
         let (_running, shutdown) = watch::channel(false);
         Sweeper::new(&self.modules).sweep(&shutdown).await
+    }
+
+    /// Queues a job for each email that no job has sent though it was due a
+    /// while ago, as the server's sweeper does every minute, and returns how
+    /// many there were.
+    pub async fn requeue_emails(&self) -> u32 {
+        let (_running, shutdown) = watch::channel(false);
+        Sweeper::new(&self.modules).requeue_emails(&shutdown).await
     }
 
     pub async fn get(&self, uri: &str) -> TestResponse {
@@ -537,6 +685,51 @@ impl TestApp {
         assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
     }
 
+    /// Signs up the [`ListCallers`] of a list whose items have a read action
+    /// of their own: `list` and `read` are its actions, such as
+    /// `users:ListUsers` and `users:GetUser`, which policies that `admin`
+    /// writes allow, or deny, on every resource. They apply from the
+    /// callers' next request.
+    pub async fn list_callers(&self, admin: &TestUser, list: &str, read: &str) -> ListCallers {
+        let allow =
+            |actions: Value| json!({ "Effect": "Allow", "Action": actions, "Resource": "*" });
+        let deny_read = json!({ "Effect": "Deny", "Action": read, "Resource": "*" });
+        ListCallers {
+            listing: self
+                .user_allowed(admin, "listing", json!([allow(json!(list))]))
+                .await,
+            denied_reading: self
+                .user_allowed(
+                    admin,
+                    "denied_reading",
+                    json!([allow(json!([list, read])), deny_read]),
+                )
+                .await,
+            reading: self
+                .user_allowed(admin, "reading", json!([allow(json!([list, read]))]))
+                .await,
+        }
+    }
+
+    /// Signs a user up as `<role>@example.com`, and gives them `role`, a
+    /// role of their own, with one policy of the same name that holds
+    /// `statements`.
+    async fn user_allowed(&self, admin: &TestUser, role: &str, statements: Value) -> TestUser {
+        self.grant(admin, role, role, json!({ "Statement": statements }))
+            .await;
+        self.user_with_role(&format!("{role}@example.com"), role)
+            .await
+    }
+
+    /// A list as `user` reads it: over REST at `uri`, and over GraphQL with
+    /// `query`.
+    pub async fn list_as(&self, user: &TestUser, uri: &str, query: &str) -> (TestResponse, Value) {
+        (
+            self.get_as(user, uri).await,
+            self.graphql_as(user, query, json!({})).await,
+        )
+    }
+
     /// Queues `job` as a module would, and returns its id.
     pub async fn enqueue(&self, job: NewJob) -> Uuid {
         self.modules
@@ -548,7 +741,8 @@ impl TestApp {
     }
 
     /// Runs the jobs that are due, and any that they queue, as the server's
-    /// worker does. Returns how many tries ran.
+    /// worker does. Returns how many tries ran, leaving out those of emails:
+    /// every user who signs up is sent one.
     pub async fn run_jobs(&self) -> usize {
         let worker = Worker::new(
             &self.modules.jobs,
@@ -557,25 +751,44 @@ impl TestApp {
         );
         let mut ran = 0;
         loop {
-            match worker.run_due().await {
-                0 => return ran,
-                tries => ran += tries,
+            // The jobs of emails, which no request waits for.
+            self.modules.queue.settled().await;
+            let tries = worker.run_due().await;
+            if tries.is_empty() {
+                return ran;
             }
+            ran += tries.iter().filter(|kind| **kind != SEND_EMAIL).count();
         }
     }
 
-    /// Delivers the queued emails, as the server's worker does, and returns
+    /// Runs the jobs that are due, which send the queued emails, and returns
     /// every email delivered so far.
     pub async fn emails(&self) -> Vec<Email> {
-        self.modules
-            .notifications
-            .deliver_due
-            .execute()
-            .await
-            .expect("delivering emails");
+        self.run_jobs().await;
         let mut sent = self.sent.lock().expect("not poisoned");
-        sent.extend(self.mailbox.take());
+        sent.extend(self.mail_server.mailbox.take());
         sent.clone()
+    }
+
+    /// Has the mail server refuse every email from now on, for good
+    /// (`DeliveryError::permanent`), for now (`DeliveryError::temporary`) or
+    /// because of who sends it (`DeliveryError::sender_refused`), with a
+    /// reply that repeats the address.
+    pub fn refuse_emails(&self, refusal: Refusal) {
+        self.set_refusal(Some(refusal));
+    }
+
+    /// Has the mail server take every email again.
+    pub fn accept_emails(&self) {
+        self.set_refusal(None);
+    }
+
+    fn set_refusal(&self, refusal: Option<Refusal>) {
+        *self
+            .mail_server
+            .refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = refusal;
     }
 
     /// The token in the last `page` link (`verify-email`, `reset-password`)

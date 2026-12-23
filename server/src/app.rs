@@ -1,8 +1,9 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use async_graphql_axum::GraphQLResponse;
 use axum::{
     Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Request, State},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -26,6 +27,8 @@ use crate::{
     build_schema, graphiql,
     graphql::{holds_mutation, read_operations},
     observability::{self, HttpMetrics},
+    openapi::{self, OPENAPI_PATH, openapi_json},
+    rate_limits::{self, RequestLimits, RouteLimit},
     read_your_writes::{self, GRAPHQL_PATH, Wrote},
 };
 
@@ -37,6 +40,32 @@ use crate::{
 /// inputs, a feature's rollout to 1,000 users, is about 40 KB. Raise it when
 /// one of yours needs more.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+
+/// The routes whose requests count apart, against limits of their own, in
+/// place of the default that `APP_RATE_LIMIT_PER_PRINCIPAL` and
+/// `APP_RATE_LIMIT_PER_ADDRESS` set for every route (ADR 0084). A route
+/// with neither limit is never counted. None by default: declare one here,
+/// beside the routes [`App::router`] mounts, by its method and its route as
+/// the router declares it, such as uploads, which cost the most:
+///
+/// ```text
+/// RouteLimit {
+///     method: Method::POST,
+///     route: "/api/v1/files",
+///     per_principal: 10,
+///     per_address: 10,
+///     window: Duration::from_secs(60),
+/// },
+/// ```
+///
+/// It replaces both of the default's limits on its route, so one left at
+/// `0` lifts the default's there: nothing counts those callers' requests to
+/// the route. It applies whatever the settings say: declaring it turns it
+/// on. One whose method or route is no route's would apply to no request,
+/// so `tests/api/rate_limits.rs` fails on it.
+pub fn route_limits() -> Vec<RouteLimit> {
+    Vec::new()
+}
 
 /// Everything the HTTP layer needs.
 pub struct App {
@@ -60,6 +89,14 @@ pub struct App {
     /// Whether GraphQL answers introspection and suggests names in its
     /// errors (`APP_GRAPHQL_INTROSPECTION`): see [`build_schema`].
     pub introspection: bool,
+    /// Whether `GET /api/openapi.json` serves the REST API's OpenAPI
+    /// document (`APP_OPENAPI`). Off, it answers 404
+    /// `request.unknown_route`, as a path no route has.
+    pub openapi: bool,
+    /// How many requests each caller may make to each route
+    /// (`APP_RATE_LIMIT_*` and [`route_limits`]), and where they are
+    /// counted. [`RequestLimits::off`] limits none.
+    pub request_limits: RequestLimits,
     /// Where callers' windows of read-your-writes are kept
     /// (`DATABASE_READ_YOUR_WRITES_SECS`), from
     /// `platform::resources::Resources::read_your_writes`: for a window
@@ -72,15 +109,20 @@ impl App {
     /// The whole HTTP surface:
     ///
     /// - every module's REST routes under `/api/v1/...`
+    /// - `GET /api/openapi.json`, their OpenAPI document ([`openapi`]), to
+    ///   anyone, only with `openapi` on
     /// - `POST /graphql` (queries and mutations), and `GET /graphql`
     ///   (GraphiQL, [`graphiql::page`]) only with `graphiql` on
     /// - `GET /health/live` and `GET /health/ready` (probes)
     ///
     /// Every request is traced and measured (`observability.rs`), then goes
     /// through [`auth::resolve_actor`], which turns its access token and
-    /// address into the caller that use cases check, then through
-    /// [`read_your_writes::follow_writes`], which sends a signed-in caller's
-    /// reads to the writers just after they write. With origins to allow,
+    /// address into the caller that use cases check. A request to a route,
+    /// but the probes, is then counted against the caller's limits on
+    /// requests ([`rate_limits::limit_requests`]), and refused with 429
+    /// past them, then goes through [`read_your_writes::follow_writes`],
+    /// which sends a signed-in caller's reads to the writers just after
+    /// they write. With origins to allow,
     /// [`cors`] answers browsers' preflight requests before that, so they
     /// need no token. The body limit is [`MAX_BODY_BYTES`], or
     /// `max_upload_bytes` on the upload route. The extractor rejects a
@@ -105,19 +147,34 @@ impl App {
             post(graphql)
         };
 
-        Router::new()
-            .merge(identity_api::router(self.modules.identity.clone()))
-            .merge(users_api::router(self.modules.users.clone()))
-            .merge(access_api::router(self.modules.access.clone()))
-            .merge(audit_api::router(self.modules.audit.clone()))
-            .merge(orders_api::router(self.modules.orders.clone()))
-            .merge(files_api::router(
-                self.modules.files.clone(),
-                self.max_upload_bytes,
+        // The REST routes and their document, from the same routers.
+        let (mut rest, document) =
+            openapi::rest(&self.modules, self.max_upload_bytes).split_for_parts();
+        // Off, the path is one that no route has.
+        if self.openapi {
+            let document = Bytes::from(openapi_json(&openapi::finish(document)));
+            rest = rest.route(
+                OPENAPI_PATH,
+                get(move || async move { openapi::serve(document) }),
+            );
+        }
+
+        rest.route(GRAPHQL_PATH, graphql_route.with_state(schema))
+            // Inside the limits on requests, so that a request past one
+            // asks no cache about its caller's window, and opens none.
+            .route_layer(middleware::from_fn_with_state(
+                self.read_your_writes,
+                read_your_writes::follow_writes,
             ))
-            .merge(features_api::router(self.modules.features.clone()))
-            .merge(jobs_api::router(self.modules.jobs.clone()))
-            .route(GRAPHQL_PATH, graphql_route.with_state(schema))
+            // Inside the limits on requests, which so count these too.
+            .route_layer(middleware::from_fn(auth::refuse_without_account))
+            // Every route above, once its caller is known, and only those:
+            // the probes, merged below, an unknown path and a method that a
+            // route does not take are never counted.
+            .route_layer(middleware::from_fn_with_state(
+                Arc::new(self.request_limits),
+                rate_limits::limit_requests,
+            ))
             .merge(self.health.router())
             .fallback(unknown_route)
             // After every route: it applies to the routes there are.
@@ -125,11 +182,6 @@ impl App {
             // Every route, but the upload route, which sets its own limit
             // closer to its handler, where it applies instead.
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-            // Inside the caller's resolution, whose actor it reads.
-            .layer(middleware::from_fn_with_state(
-                self.read_your_writes,
-                read_your_writes::follow_writes,
-            ))
             .layer(middleware::from_fn_with_state(
                 Auth {
                     authenticate: self.modules.identity.authenticate.clone(),
@@ -211,12 +263,15 @@ const CORS_REQUEST_HEADERS: [HeaderName; 6] = [
 /// The headers of a response that a web app may read, besides those that
 /// browsers show everywhere (`Content-Type`, `Cache-Control` and a few
 /// others): why a token was refused, the request's ID, and a download's
-/// file name, and how long to wait after a rate limit refusal.
-const CORS_RESPONSE_HEADERS: [HeaderName; 4] = [
+/// file name, and how long to wait after a rate limit refusal, and which
+/// limit refused it.
+const CORS_RESPONSE_HEADERS: [HeaderName; 6] = [
     header::WWW_AUTHENTICATE,
     HeaderName::from_static("x-request-id"),
     header::CONTENT_DISPOSITION,
     header::RETRY_AFTER,
+    HeaderName::from_static("ratelimit-policy"),
+    HeaderName::from_static("ratelimit"),
 ];
 
 /// CORS for web apps on `origins`, or `None` when there are none.

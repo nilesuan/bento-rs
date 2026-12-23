@@ -2,7 +2,9 @@
 //! body of an SQS or a RabbitMQ message, in JSON. A message cannot change
 //! once sent, so giving a job back sends a new one.
 
-use jobs_domain::{JobId, QueuedJob};
+use std::fmt::Write as _;
+
+use jobs_domain::{JobId, QueuedJob, UniqueKey};
 use kernel::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -27,6 +29,11 @@ pub(crate) struct Body {
     /// and ignored by one: serde skips a field it does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     passed_over_at: Option<Timestamp>,
+    /// The hash of the key the job is unique by, in hex: never the key.
+    /// Absent for a job unique by nothing, and from the messages of a
+    /// release that keeps no keys, which ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unique_key: Option<String>,
 }
 
 impl Body {
@@ -42,6 +49,7 @@ impl Body {
             last_error: last_error.map(str::to_owned),
             trace: job.trace().map(str::to_owned),
             passed_over_at: job.passed_over_at(),
+            unique_key: job.unique_key().map(|key| hex(key.as_bytes())),
         }
     }
 
@@ -55,13 +63,16 @@ impl Body {
         }
     }
 
-    /// `job`, which a worker that does not know its kind has claimed and
-    /// passes over, due again at `run_at`: without the try the claim
-    /// counted, and passed over since `since`.
-    pub(crate) fn passed_over(job: &QueuedJob, run_at: Timestamp, since: Timestamp) -> Self {
+    /// `job`, given back untried, due again at `run_at`: without the try the
+    /// claim counted, and passed over since `since`, if at all.
+    pub(crate) fn passed_over(
+        job: &QueuedJob,
+        run_at: Timestamp,
+        since: Option<Timestamp>,
+    ) -> Self {
         Self {
             tries: job.attempts().saturating_sub(1),
-            passed_over_at: Some(since),
+            passed_over_at: since,
             ..Self::of(job, run_at, job.last_error())
         }
     }
@@ -80,8 +91,14 @@ impl Body {
 
     /// The job, claimed until `lease_until`, after the tries its message
     /// holds and the `tries_since` that the broker counted, this one
-    /// included.
+    /// included. A key that is not a hash in hex, which no release writes,
+    /// is left out: the key then frees itself when it expires.
     pub(crate) fn into_job(self, lease_until: Timestamp, tries_since: u32) -> QueuedJob {
+        let unique_key = self
+            .unique_key
+            .as_deref()
+            .and_then(unhex)
+            .and_then(|bytes| UniqueKey::from_slice(&bytes));
         QueuedJob::restore(
             JobId::from_uuid(self.id),
             self.kind,
@@ -93,7 +110,29 @@ impl Body {
             self.trace,
             self.passed_over_at,
         )
+        .with_unique_key(unique_key)
     }
+}
+
+/// `bytes` in lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        // Writing to a String cannot fail.
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
+}
+
+/// The bytes that `text` holds in hex, if it does.
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    // Checked first: from_str_radix takes a sign, as in "+f".
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -156,9 +195,12 @@ mod tests {
             None,
         );
 
-        let text =
-            serde_json::to_string(&Body::passed_over(&job, at(123_456_789), at(123_456_000)))
-                .unwrap();
+        let text = serde_json::to_string(&Body::passed_over(
+            &job,
+            at(123_456_789),
+            Some(at(123_456_000)),
+        ))
+        .unwrap();
 
         assert_eq!(
             text,
@@ -223,7 +265,7 @@ mod tests {
             None,
         );
 
-        let text = serde_json::to_string(&Body::passed_over(&claimed, at, since)).unwrap();
+        let text = serde_json::to_string(&Body::passed_over(&claimed, at, Some(since))).unwrap();
         let passed: Body = serde_json::from_str(&text).unwrap();
         let next = passed.into_job(at, 1);
 
@@ -241,14 +283,42 @@ mod tests {
     }
 
     #[test]
+    fn a_message_carries_the_hash_of_the_key_a_job_is_unique_by_and_never_the_key() {
+        let at = Timestamp::UNIX_EPOCH;
+        let key = UniqueKey::of("ada@example.com");
+        let job = QueuedJob::new(
+            JobId::from_uuid(Uuid::nil()),
+            "users:Resync",
+            "{}",
+            at,
+            at,
+            None,
+        )
+        .with_unique_key(Some(key));
+
+        let text = serde_json::to_string(&Body::retried(&job, at, "down")).unwrap();
+
+        assert!(!text.contains("ada@"), "{text}");
+        assert!(text.contains(&format!(r#""uniqueKey":"{}""#, hex(key.as_bytes()))));
+        let read: Body = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.into_job(at, 1).unique_key(), Some(key));
+        let garbled = text.replace(&hex(key.as_bytes()), "zz");
+        let read: Body = serde_json::from_str(&garbled).unwrap();
+        assert_eq!(read.into_job(at, 1).unique_key(), None, "left out");
+        assert_eq!(unhex("0aFf"), Some(vec![10, 255]));
+        assert_eq!(unhex("0a0"), None);
+        assert_eq!(unhex("+f"), None);
+        assert_eq!(unhex("é0"), None);
+    }
+
+    #[test]
     fn a_message_of_a_release_that_passes_nothing_over_reads_as_never_passed_over() {
         let text = r#"{"id":"00000000-0000-0000-0000-000000000000","kind":"files:DeleteContent","payload":"{}","runAt":"1970-01-01T00:00:00Z","tries":0,"enqueuedAt":"1970-01-01T00:00:00Z"}"#;
 
         let read: Body = serde_json::from_str(text).unwrap();
+        let job = read.into_job(Timestamp::UNIX_EPOCH, 1);
 
-        assert_eq!(
-            read.into_job(Timestamp::UNIX_EPOCH, 1).passed_over_at(),
-            None
-        );
+        assert_eq!(job.passed_over_at(), None);
+        assert_eq!(job.unique_key(), None, "nor unique by a key");
     }
 }

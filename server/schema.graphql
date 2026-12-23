@@ -200,6 +200,15 @@ type Feature {
 	or if the system did.
 	"""
 	updatedBy: UUID
+	"""
+	The version of its rollout. Send it back unchanged, as
+	`expectedVersion`, with a change decided on this answer, so that the
+	change is refused if the rollout changed since. Opaque: never read
+	or build one. Null if its rollout was never set: a change decided on
+	this answer then has none to send, and replaces whatever is set by
+	the time it is saved.
+	"""
+	version: String
 }
 
 """
@@ -428,7 +437,10 @@ type Mutation {
 	"""
 	Sets who a feature is on for, replacing what it was: an empty
 	rollout turns it off. Needs `features:UpdateFeature`. Applies from
-	the next request.
+	the next request. Given the `expectedVersion` that an answer gave,
+	it sets the rollout only if it is still at that version; otherwise
+	it fails with `features.changed_concurrently` (`CONFLICT`), and
+	changes nothing.
 	"""
 	updateFeature(name: String!, rollout: RolloutInput!): Feature!
 	"""
@@ -741,7 +753,10 @@ type Query {
 	"""
 	Every user, newest first, a page at a time: the `first` users
 	(20, at most 100), older than the user `after` names, or the `last`
-	ones, newer than the user `before` names. Needs `users:ListUsers`.
+	ones, newer than the user `before` names. Needs `users:ListUsers`. A
+	page also needs `users:ListUsers` and `users:GetUser` for each user
+	on it, as reading the user does: a caller who may not read users is
+	refused every page that holds one, with `FORBIDDEN`.
 	"""
 	users(first: Int, after: String, last: Int, before: String): UserConnection!
 	"""
@@ -788,7 +803,11 @@ type Query {
 	"""
 	enabledFeatures: [String!]!
 	"""
-	Every policy, by name. Needs `access:ListPolicies`.
+	Every policy, by name, with its document. Needs
+	`access:ListPolicies`, then `access:ListPolicies` and
+	`access:GetPolicy` for each policy, as reading the policy does: a
+	caller who may not read policies is refused the list, with
+	`FORBIDDEN`.
 	"""
 	policies: [Policy!]!
 	"""
@@ -855,7 +874,11 @@ type Query {
 	The service accounts, the newest first, a page at a time: the
 	`first` ones (20, at most 100), created before the one `after`
 	names, or the `last` ones, created after the one `before` names.
-	Needs `identity:ListServiceAccounts`.
+	Needs `identity:ListServiceAccounts`. A page also needs
+	`identity:ListServiceAccounts` and `identity:GetServiceAccount` for
+	each account on it, as reading the account does: a caller who may
+	not read service accounts is refused every page that holds one, with
+	`FORBIDDEN`.
 	"""
 	serviceAccounts(first: Int, after: String, last: Int, before: String): ServiceAccountConnection!
 	"""
@@ -966,6 +989,10 @@ out are empty, so `{}` turns the feature off.
 
 Unknown fields are refused: since this replaces the whole rollout, a
 misspelt `everyone` would otherwise turn the feature off.
+
+With `expectedVersion`, the change is saved only while the rollout is
+still at that version, so that it undoes no change made since
+(ADR 0083).
 """
 input RolloutInput {
 	"""
@@ -980,6 +1007,16 @@ input RolloutInput {
 	These signed-in users, at most 1000.
 	"""
 	users: [UUID!]! = []
+	"""
+	The `version` of the feature that this change was decided on, as an
+	answer gave it. The change is then saved only while the rollout is
+	still at that version. Once anyone has changed it since, an admin or
+	the erasure of a deleted user, it is refused with
+	`features.changed_concurrently` (409; `CONFLICT` over GraphQL), and
+	nothing changes: read the feature again, and decide again. Left
+	out or null, the change replaces the rollout, whatever it is now.
+	"""
+	expectedVersion: String
 }
 
 """

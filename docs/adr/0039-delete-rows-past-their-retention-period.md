@@ -4,6 +4,7 @@
 - Date: 2026-12-06
 - Amends [0008](0008-identity-module.md), [0010](0010-notifications-module.md), [0019](0019-background-jobs.md) and [0025](0025-service-accounts.md)
 - Amended by [0042](0042-erase-a-user-in-every-module.md): the sweep passes over a dead `users:EraseUserData` or `files:EraseOwnerFiles` job, which is all that is left to finish an erasure: it waits for an admin however long that takes
+- Amended by [0103](0103-send-email-through-jobs.md): beside its hourly sweep, the sweeper has a job queued, every minute, for each email that is overdue
 
 ## Context
 
