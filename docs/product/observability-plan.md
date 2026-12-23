@@ -99,6 +99,8 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `the cache refused a command; …`, when the server answers a command with an error, such as an ACL's `NOPERM`, or `OOM` or `MISCONF` for a write, once every 5 s at most for each module's cache and for the identity module's cache server; the cache is not skipped | `cache` (its variable), `error` (what the server answered) | [cache.rs] |
 | WARN | `the identity module's cache server may evict keys when it runs out of memory, …`, once as `serve` and `work` start, when the server names a `maxmemory-policy` other than `noeviction` | `policy` | [modules.rs] |
 | WARN | `the eviction policy of the identity module's cache server could not be read: …`, once as `serve` and `work` start, when the server refuses `CONFIG`, as ElastiCache and MemoryDB do, or does not answer | none | [modules.rs] |
+| WARN | `the identity module's cache server did not answer as this process started, so whether the list of revoked access tokens can be read there was not checked: …`, once as `serve` and `work` start, where this server keeps the accounts | `cache` (its variable), `error` | [modules.rs] |
+| WARN | `the list of revoked access tokens begins again: …`, once for each restart, failover, restore or loss of data of the identity module's cache server, and on a new one; every client then refreshes once, after one 401 | none | [revoked_tokens.rs] |
 | WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that counts attempts was not checked: …`, once as `serve` and `work` start, where this server keeps the accounts and a limit on attempts is on | `cache` (its variable), `error` | [attempts.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
 | INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
@@ -250,6 +252,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [error.rs]: ../../shared/web/src/error.rs
 [provider.rs]: ../../modules/identity/application/src/provider.rs
 [oidc.rs]: ../../modules/identity/infrastructure/src/oidc.rs
+[revoked_tokens.rs]: ../../modules/identity/infrastructure/src/revoked_tokens.rs
 [senders.rs]: ../../modules/notifications/infrastructure/src/senders.rs
 [deliver_due.rs]: ../../modules/notifications/application/src/deliver_due.rs
 [outbox.rs]: ../../modules/notifications/infrastructure/src/postgres.rs
