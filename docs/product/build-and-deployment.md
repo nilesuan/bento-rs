@@ -137,7 +137,7 @@ ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO bento_app;
 ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO bento_app;
 ```
 
-`\password` sends each password hashed, so that it reaches neither the server's log nor psql's history. The defaults give `bento_app` what it needs on each schema and table that `bento_migrate` creates from then on, a new module's included; set `IN SCHEMA`, they would miss a new schema.
+`\password` sends each password hashed, so that it reaches neither the server's log nor psql's history. The defaults give `bento_app` what it needs on each schema and table that `bento_migrate` creates from then on, a new module's included; set `IN SCHEMA`, they would miss a new schema. The template makes no sequence, which a table's grants do not cover, nor the check below: a project that makes one, such as with a `serial` column, also runs `ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO bento_app;`, before the migration that makes it.
 
 **Where the migrations already ran,** the login that ran them owns the schemas, so it stays the migration role: put its name in place of `bento_migrate`, here and in the check below, and create only `bento_app`. Connected as that login to each database, run the two defaults above, then grant what exists, naming the modules' schemas in that database, which `\dn` lists:
 
