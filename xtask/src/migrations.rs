@@ -158,6 +158,7 @@ pub fn lint(module: &str, modules: &[String], sql: &str) -> Vec<Finding> {
         // sqlx's own test, to the byte.
         no_transaction: sql.starts_with("-- no-transaction"),
         created: BTreeSet::new(),
+        views: BTreeSet::new(),
         constraints: BTreeSet::new(),
         lock_timeout: false,
         asked_for_lock_timeout: false,
@@ -188,8 +189,12 @@ struct File<'a> {
     module: &'a str,
     others: Vec<&'a str>,
     no_transaction: bool,
-    /// Tables and views this migration creates: changing them blocks no one.
+    /// Tables and materialized views this migration creates: changing them
+    /// blocks no one.
     created: BTreeSet<String>,
+    /// Views this migration creates: locking them blocks no one, but a
+    /// change made through one changes the table that it reads.
+    views: BTreeSet<String>,
     /// Constraints this migration adds, by name.
     constraints: BTreeSet<String>,
     lock_timeout: bool,
@@ -359,6 +364,7 @@ impl File<'_> {
             }
         } else if KINDS.iter().any(|kind| words.is(at, kind)) {
             let view = words.is(at, "VIEW");
+            let materialized = words.is(at - 1, "MATERIALIZED");
             at += 1;
             // With either, the view may be an old one, as a table may.
             let conditional = words.is(at, "IF") || words.is(1, "OR");
@@ -367,8 +373,10 @@ impl File<'_> {
             }
             if let Some(name) = words.get(at) {
                 self.created_in_own_schema(statement.line, name);
-                if view && !conditional {
+                if materialized && !conditional {
                     self.created.insert(name.to_owned());
+                } else if view && !conditional {
+                    self.views.insert(name.to_owned());
                 }
             }
         }
@@ -953,7 +961,9 @@ impl File<'_> {
     }
 
     fn needs_lock_timeout(&mut self, line: usize, table: &str) {
-        self.ask_for_lock_timeout(line, &format!("this locks `{table}`, which exists already"));
+        if !self.views.contains(table) {
+            self.ask_for_lock_timeout(line, &format!("this locks `{table}`, which exists already"));
+        }
     }
 
     /// Reports, once, that `lock` needs a lock timeout before it.
@@ -1857,9 +1867,19 @@ mod tests {
         // So is a view that the migration creates, but not one that it may
         // only replace.
         let rule = "CREATE RULE recent_add AS ON INSERT TO users.recent DO INSTEAD NOTHING;";
-        passes(&format!(
-            "CREATE VIEW users.recent AS SELECT id FROM users.users;\n{rule}"
-        ));
+        let view = "CREATE VIEW users.recent AS SELECT id FROM users.users;";
+        passes(&format!("{view}\n{rule}"));
+        // A change made through it changes the table that it reads.
+        for change in [
+            "UPDATE users.recent SET id = NULL;",
+            "DELETE FROM users.recent;",
+            "WITH gone AS (DELETE FROM users.recent RETURNING id) SELECT count(*) FROM gone;",
+        ] {
+            fails(
+                &format!("{view}\n{change}"),
+                "of `users.recent`, a table that exists already, locks every row",
+            );
+        }
         fails(
             &format!("CREATE OR REPLACE VIEW users.recent AS SELECT id FROM users.users;\n{rule}"),
             "2: this locks `users.recent`, which exists already",
