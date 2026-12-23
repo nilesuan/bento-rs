@@ -27,6 +27,7 @@ mod openapi;
 mod rate_limits;
 mod read_your_writes;
 mod retention;
+mod routes;
 mod serve;
 
 pub use app::{App, route_limits};
@@ -46,4 +47,5 @@ pub use rate_limits::{
     check_request_script,
 };
 pub use retention::{REQUEUE_INTERVAL, SWEEP_INTERVAL, Sweeper, Swept};
+pub use routes::routes;
 pub use serve::{ConnectionLimits, serve};

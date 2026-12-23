@@ -60,7 +60,7 @@ The volume goes where the files are kept, `FILES_LOCAL_DIR`, which is `/data/fil
 
 Without a volume, `/data/files` is part of the read-only root, so `serve` and `work` stop when they start: each writes a file there first, and names `FILES_LOCAL_DIR` when it cannot ([KI-21](../product/known-issues.md)).
 
-One-off commands run with the same settings, and need no volume: `docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --env-file prod.env "$IMAGE@sha256:<digest>" migrate`. Where `migrate` connects as a role of its own ([two database roles](../product/build-and-deployment.md#two-database-roles)), give it an env file of its own instead, with that role's database URLs, which are all it needs; the other one-off commands keep the instances' settings, `DATABASE_RUN_MIGRATIONS=false` among them.
+One-off commands run with the same settings, and need no volume: `docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --env-file prod.env "$IMAGE@sha256:<digest>" migrate`. Where `migrate` connects as a role of its own ([two database roles](../product/build-and-deployment.md#two-database-roles)), give it, and `migrations`, which reads what it wrote, an env file of its own instead, with that role's database URLs, which are all the two need; the other one-off commands keep the instances' settings, `DATABASE_RUN_MIGRATIONS=false` among them.
 
 Checked on 2026-12-05 with Docker's defaults:
 

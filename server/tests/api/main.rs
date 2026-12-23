@@ -27,6 +27,7 @@ mod read_your_writes;
 mod refusals;
 mod rest;
 mod retention;
+mod routes;
 mod schema;
 mod service_accounts;
 mod support;

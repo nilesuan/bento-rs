@@ -203,6 +203,8 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo run -p server` | Run the API and the background workers: jobs and email |
 | `cargo run -p server -- work` | Run only the background workers, to scale them apart from the API (`APP_RUN_WORKERS=false` there) |
 | `cargo run -p server -- migrate` | Apply migrations and exit |
+| `cargo run -p server -- migrations` | List each module's migrations, and which have run. It runs none, and exits 1 where `migrate` would refuse what it finds |
+| `cargo run -p server -- routes` | List the REST routes and the GraphQL fields. It needs no database and no `.env` |
 | `cargo run -p server -- grant-role <user-id> <role>` | Give a user a role, such as the first `admin`, by the id they read with their own token at `GET /api/v1/users/me` |
 | `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
 | `cargo test --workspace` | Every test that needs no service, as CI runs them on each push |

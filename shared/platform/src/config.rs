@@ -480,9 +480,9 @@ pub struct BuiltinAuthConfig {
     /// Signs access tokens: at least 32 bytes, secret, and the same on
     /// every instance. Changing it signs everyone out of their current
     /// access token (refresh tokens keep working), unless the secret it
-    /// replaces is in `jwt_previous_secrets`. Every command but `migrate`
-    /// needs it, and checks it when it wires the modules, so that a
-    /// migration job needs only the database.
+    /// replaces is in `jwt_previous_secrets`. Every command that wires the
+    /// modules needs it, and checks it then: the others, such as `migrate`,
+    /// run without it, so that a migration job needs only the database.
     pub jwt_secret: Option<String>,
     /// Secrets that `jwt_secret` replaced, whose access tokens still work
     /// until they expire, though they sign no more

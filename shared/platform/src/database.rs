@@ -1,6 +1,8 @@
 //! Postgres: a module's database, pools, and the migration runner.
 
 use std::{
+    collections::BTreeMap,
+    fmt,
     future::Future,
     mem,
     num::NonZeroU32,
@@ -15,7 +17,7 @@ use sqlx::{
     Decode, Encode, PgConnection, PgPool, Postgres, QueryBuilder, Type,
     encode::IsNull,
     error::BoxDynError,
-    migrate::{MigrateError, Migrator},
+    migrate::{Migrate as _, MigrateError, Migrator},
     postgres::{PgArgumentBuffer, PgPoolOptions, PgTypeInfo, PgValueFormat, PgValueRef},
     types::Uuid,
 };
@@ -222,8 +224,8 @@ impl Failing {
 }
 
 /// Written by hand: a cache has nothing worth logging.
-impl std::fmt::Debug for ReadYourWrites {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ReadYourWrites {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ReadYourWrites")
             .field("window", &self.window)
             .finish_non_exhaustive()
@@ -464,6 +466,118 @@ async fn migration_lock_holders(connection: &mut PgConnection) -> String {
         [holder] => format!("{holder} holds the migrations' lock"),
         holders => format!("{} hold the migrations' lock", holders.join(" and ")),
     }
+}
+
+/// One of a module's migrations, as [`migration_status`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationStatus {
+    pub version: i64,
+    /// What it does, from its file's name. `None` where this build lacks it.
+    pub description: Option<String>,
+    pub state: MigrationState,
+}
+
+/// Where a migration stands, between this build and a module's history. It
+/// displays as `bento migrations` prints it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationState {
+    /// The history holds it, as this build has it.
+    Applied,
+    /// The history lacks it: [`migrate`] would apply it.
+    Pending,
+    /// The history holds it with another checksum: it was edited after it
+    /// ran.
+    Changed,
+    /// The history holds it and this build lacks it, as the build before an
+    /// upgrade does.
+    NotInThisBuild,
+    /// The history marks it as failed. sqlx looks for the lowest version so
+    /// marked, and so does this: another shows once that one is repaired.
+    /// sqlx never marks one itself, so someone, or something else, did.
+    Failed,
+}
+
+impl MigrationState {
+    /// Whether [`migrate`] fails on it, rather than bring the module's
+    /// tables to this build's.
+    pub fn stops_migrate(self) -> bool {
+        match self {
+            Self::Applied | Self::Pending => false,
+            Self::Changed | Self::NotInThisBuild | Self::Failed => true,
+        }
+    }
+}
+
+impl fmt::Display for MigrationState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Applied => "applied",
+            Self::Pending => "pending",
+            Self::Changed => "changed",
+            Self::NotInThisBuild => "not in this build",
+            Self::Failed => "failed",
+        })
+    }
+}
+
+/// Each migration that `migrator` has or that the module's history holds,
+/// oldest first, and where it stands. `table` is the history's name in the
+/// database, `<module>._sqlx_migrations`, from code and never from input:
+/// sqlx writes it into its queries. Where that table, or its schema, does
+/// not exist, every migration is pending.
+///
+/// It only reads, and takes no lock: while another process migrates, it
+/// shows what that one has committed so far. So it never calls what
+/// `Migrator::run` starts with, which creates the schema and the table.
+pub async fn migration_status(
+    pool: &PgPool,
+    migrator: &Migrator,
+    table: &str,
+) -> Result<Vec<MigrationStatus>, MigrateError> {
+    let mut connection = pool.acquire().await?;
+    let recorded = sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
+        .bind(table)
+        .fetch_one(&mut *connection)
+        .await?;
+    let (failed, history) = if recorded {
+        (
+            connection.dirty_version(table).await?,
+            connection.list_applied_migrations(table).await?,
+        )
+    } else {
+        (None, Vec::new())
+    };
+
+    let mut history: BTreeMap<_, _> = history
+        .into_iter()
+        .map(|migration| (migration.version, migration.checksum))
+        .collect();
+    let mut statuses: Vec<MigrationStatus> = migrator
+        .iter()
+        // The half of a reversible migration that `migrate` never runs.
+        .filter(|migration| !migration.migration_type.is_down_migration())
+        .map(|migration| MigrationStatus {
+            version: migration.version,
+            description: Some(migration.description.to_string()),
+            state: match history.remove(&migration.version) {
+                None => MigrationState::Pending,
+                Some(checksum) if checksum == migration.checksum => MigrationState::Applied,
+                Some(_) => MigrationState::Changed,
+            },
+        })
+        .collect();
+    statuses.extend(history.into_keys().map(|version| MigrationStatus {
+        version,
+        description: None,
+        state: MigrationState::NotInThisBuild,
+    }));
+    statuses.sort_by_key(|migration| migration.version);
+    for migration in &mut statuses {
+        if Some(migration.version) == failed {
+            migration.state = MigrationState::Failed;
+        }
+    }
+    Ok(statuses)
 }
 
 /// A cheap round trip, used by the readiness probe.
@@ -852,7 +966,7 @@ mod tests {
     struct Fields(String);
 
     impl tracing::field::Visit for Fields {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
             self.0 += &format!(" {field}={value:?}");
         }
     }
