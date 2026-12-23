@@ -36,6 +36,7 @@ use std::{
 };
 
 use serde::Deserialize;
+use syn::ext::IdentExt;
 
 use crate::affected::{self, Owner, Package};
 
@@ -864,7 +865,9 @@ fn collect(
                 let Some(attrs) = attributes_in(&module.attrs, build) else {
                     continue;
                 };
-                let name = module.ident.to_string();
+                // rustc reads `mod r#match;` from match.rs: `r#match` is
+                // `match`.
+                let name = module.ident.unraw().to_string();
                 let named = paths(&attrs);
                 // rustc reads the first `#[path]` it is given. In any build,
                 // each that a `cfg_attr` gives may be it, and so may the
@@ -2819,6 +2822,42 @@ cargo() {{
             found.modules.get(Path::new("src/first.rs")),
             Some(&vec![vec!["first".to_owned()], vec!["second".to_owned()]]),
         );
+    }
+
+    #[test]
+    fn a_module_named_by_a_raw_identifier_is_read_from_the_file_of_its_name() {
+        // rustc 1.97.0 read `mod r#match;` from match.rs, and the `mod inner;`
+        // of `mod r#type { … }` from type/inner.rs: `r#match` is `match`.
+        let files: BTreeMap<PathBuf, String> = [
+            (
+                "src/lib.rs",
+                "mod r#match;\nmod r#type {\n    mod inner;\n}\n",
+            ),
+            ("src/match.rs", "pub fn found() {}\n"),
+            ("src/type/inner.rs", "pub fn found() {}\n"),
+        ]
+        .into_iter()
+        .map(|(path, contents)| (PathBuf::from(path), contents.to_owned()))
+        .collect();
+        for build in [Build::Any, Build::OutsideTests] {
+            let found = declared(Path::new("src/lib.rs"), build, |path: &Path| {
+                files.get(path).cloned()
+            });
+            assert_eq!(
+                found.files,
+                [
+                    PathBuf::from("src/lib.rs"),
+                    PathBuf::from("src/match.rs"),
+                    PathBuf::from("src/type/inner.rs")
+                ],
+                "{build:?}"
+            );
+            assert_eq!(
+                found.modules.get(Path::new("src/type/inner.rs")),
+                Some(&vec![vec!["type".to_owned(), "inner".to_owned()]]),
+                "{build:?}"
+            );
+        }
     }
 
     #[test]

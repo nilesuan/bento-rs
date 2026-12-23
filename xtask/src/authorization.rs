@@ -99,7 +99,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use syn::visit::Visit;
+use syn::{ext::IdentExt, visit::Visit};
 
 use crate::{
     architecture::{entries, file_name},
@@ -590,7 +590,7 @@ impl Code {
                             seen: Vec::new(),
                             kind: Kind::Provided,
                         };
-                        let owner = Some(Of::Path(vec![definition.ident.to_string()]));
+                        let owner = Some(Of::Path(vec![name_of(&definition.ident)]));
                         self.add(source, owner, public, &head, block);
                     }
                 }
@@ -602,7 +602,7 @@ impl Code {
                         &structure.attrs,
                     );
                     let mut owner = source.module.clone();
-                    owner.push(structure.ident.to_string());
+                    owner.push(name_of(&structure.ident));
                     let around = Condition::of(&structure.attrs);
                     for field in &structure.fields {
                         if let Some(name) = &field.ident
@@ -615,7 +615,7 @@ impl Code {
                                     path,
                                 });
                             self.fields
-                                .entry((owner.clone(), name.to_string()))
+                                .entry((owner.clone(), name_of(name)))
                                 .or_default()
                                 .push(Field {
                                     written,
@@ -660,7 +660,7 @@ impl Code {
                 }
                 syn::Item::Mod(module) if integrations::compiled(&module.attrs, build) => {
                     let mut inner = source.module.clone();
-                    inner.push(module.ident.to_string());
+                    inner.push(name_of(&module.ident));
                     self.declarations
                         .entry(inner.clone())
                         .or_default()
@@ -691,7 +691,7 @@ impl Code {
             .entry(source.module.clone())
             .or_default()
             .push(Type {
-                name: name.to_string(),
+                name: name_of(name),
                 declared,
                 condition: Condition::of(attrs),
             });
@@ -718,7 +718,7 @@ impl Code {
             module: source.module.clone(),
             line: line(head.sig.fn_token.span),
             owner,
-            name: head.sig.ident.to_string(),
+            name: name_of(&head.sig.ident),
             kind: head.kind,
             receiver: receiver(head.sig),
             entry: public && head.sig.asyncness.is_some() && takes_actor,
@@ -1231,7 +1231,7 @@ fn seen(vis: &syn::Visibility, module: &[String]) -> Vec<String> {
         .path
         .segments
         .iter()
-        .map(|segment| segment.ident.to_string());
+        .map(|segment| name_of(&segment.ident));
     let mut within = match names.next().as_deref() {
         Some("crate") => Vec::new(),
         Some("self") => module.to_vec(),
@@ -1265,7 +1265,7 @@ fn generic(generics: &syn::Generics, path: &[String]) -> bool {
     path.first().is_some_and(|first| {
         generics
             .type_params()
-            .any(|parameter| parameter.ident == first)
+            .any(|parameter| name_of(&parameter.ident) == *first)
     })
 }
 
@@ -1320,7 +1320,7 @@ fn label(ty: &syn::Type) -> String {
             .path
             .segments
             .last()
-            .map_or_else(|| "_".to_owned(), |segment| segment.ident.to_string()),
+            .map_or_else(|| "_".to_owned(), |segment| name_of(&segment.ident)),
         _ => "_".to_owned(),
     }
 }
@@ -1330,7 +1330,7 @@ fn label(ty: &syn::Type) -> String {
 fn brought_in(tree: &syn::UseTree, prefix: &mut Vec<String>, uses: &mut Vec<Use>) {
     match tree {
         syn::UseTree::Path(path) => {
-            prefix.push(path.ident.to_string());
+            prefix.push(name_of(&path.ident));
             brought_in(&path.tree, prefix, uses);
             prefix.pop();
         }
@@ -1354,12 +1354,12 @@ fn brought_in(tree: &syn::UseTree, prefix: &mut Vec<String>, uses: &mut Vec<Use>
 fn used(prefix: &[String], item: &syn::Ident, name: &syn::Ident) -> Use {
     let mut path = prefix.to_vec();
     if item != "self" {
-        path.push(item.to_string());
+        path.push(name_of(item));
     }
     let name = if name == "self" {
         prefix.last().cloned().unwrap_or_default()
     } else {
-        name.to_string()
+        name_of(name)
     };
     Use {
         name,
@@ -1571,13 +1571,13 @@ fn type_name(ty: &syn::Type) -> Option<String> {
         syn::Type::Group(inner) => type_name(&inner.elem),
         syn::Type::Path(path) => {
             let last = path.path.segments.last()?;
-            if ["Arc", "Box", "Rc"].contains(&last.ident.to_string().as_str())
+            if ["Arc", "Box", "Rc"].contains(&name_of(&last.ident).as_str())
                 && let syn::PathArguments::AngleBracketed(arguments) = &last.arguments
                 && let Some(syn::GenericArgument::Type(inner)) = arguments.args.first()
             {
                 return type_name(inner);
             }
-            Some(last.ident.to_string())
+            Some(name_of(&last.ident))
         }
         _ => None,
     }
@@ -1594,7 +1594,7 @@ fn type_path(ty: &syn::Type) -> Option<Vec<String>> {
         syn::Type::Group(inner) => type_path(&inner.elem),
         syn::Type::Path(path) if path.qself.is_none() => {
             let last = path.path.segments.last()?;
-            if ["Arc", "Box", "Rc"].contains(&last.ident.to_string().as_str())
+            if ["Arc", "Box", "Rc"].contains(&name_of(&last.ident).as_str())
                 && let syn::PathArguments::AngleBracketed(arguments) = &last.arguments
                 && let Some(syn::GenericArgument::Type(inner)) = arguments.args.first()
             {
@@ -1609,7 +1609,7 @@ fn type_path(ty: &syn::Type) -> Option<Vec<String>> {
                         path.path
                             .segments
                             .iter()
-                            .map(|segment| segment.ident.to_string()),
+                            .map(|segment| name_of(&segment.ident)),
                     )
                     .collect(),
             )
@@ -1628,7 +1628,7 @@ fn pointer(ty: &syn::Type) -> bool {
         syn::Type::Group(inner) => pointer(&inner.elem),
         syn::Type::Path(path) if path.qself.is_none() => {
             path.path.segments.last().is_some_and(|last| {
-                ["Arc", "Box", "Rc"].contains(&last.ident.to_string().as_str())
+                ["Arc", "Box", "Rc"].contains(&name_of(&last.ident).as_str())
                     && matches!(
                         &last.arguments,
                         syn::PathArguments::AngleBracketed(arguments)
@@ -1650,7 +1650,7 @@ fn passed(ty: &syn::Type) -> &'static [Receiver] {
     // A path to a type, not to a pointer around one.
     let named = |ty: &syn::Type| {
         matches!(ty, syn::Type::Path(path) if !path.path.segments.last().is_some_and(|last| {
-            ["Arc", "Box", "Rc"].contains(&last.ident.to_string().as_str())
+            ["Arc", "Box", "Rc"].contains(&name_of(&last.ident).as_str())
         }))
     };
     match ty {
@@ -1699,7 +1699,7 @@ impl Calls {
         let mut scope = Scope::default();
         for generics in head.around.into_iter().chain([&head.sig.generics]) {
             for parameter in generics.type_params() {
-                scope.types.insert(parameter.ident.to_string());
+                scope.types.insert(name_of(&parameter.ident));
             }
         }
         for input in &head.sig.inputs {
@@ -1750,7 +1750,7 @@ fn bindings(pattern: &syn::Pat, names: &mut BTreeSet<String>) {
     struct Names<'a>(&'a mut BTreeSet<String>);
     impl<'ast> Visit<'ast> for Names<'_> {
         fn visit_pat_ident(&mut self, ident: &'ast syn::PatIdent) {
-            self.0.insert(ident.ident.to_string());
+            self.0.insert(name_of(&ident.ident));
             syn::visit::visit_pat_ident(self, ident);
         }
     }
@@ -1808,12 +1808,8 @@ fn declares(item: &syn::Item, scope: &mut Scope) {
         }
         _ => (vec![], vec![]),
     };
-    scope
-        .values
-        .extend(values.into_iter().map(ToString::to_string));
-    scope
-        .types
-        .extend(types.into_iter().map(ToString::to_string));
+    scope.values.extend(values.into_iter().map(name_of));
+    scope.types.extend(types.into_iter().map(name_of));
 }
 
 /// The attributes of `expr`, inner ones included; `None` for an
@@ -1986,7 +1982,7 @@ impl<'ast> Visit<'ast> for Calls {
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        let name = call.method.to_string();
+        let name = name_of(&call.method);
         if ASKS.contains(&name.as_str()) {
             self.asks = true;
         } else if is_self(&call.receiver) {
@@ -1996,7 +1992,7 @@ impl<'ast> Visit<'ast> for Calls {
             && let syn::Member::Named(member) = &field.member
         {
             self.calls.push(Call::OnField {
-                field: member.to_string(),
+                field: name_of(member),
                 name,
             });
         }
@@ -2009,7 +2005,7 @@ impl<'ast> Visit<'ast> for Calls {
                 .path
                 .segments
                 .iter()
-                .map(|segment| segment.ident.to_string())
+                .map(|segment| name_of(&segment.ident))
                 .collect();
             // A path whose first name a binding or an item of the body may
             // take leads there, not to the module's.
@@ -2089,6 +2085,12 @@ fn receiver(sig: &syn::Signature) -> Receiver {
         ty if is_self(ty) => Receiver::Value,
         _ => Receiver::Other,
     }
+}
+
+/// The name that `ident` writes, as Rust compares names: `check` for
+/// `r#check` too, which takes the same name.
+fn name_of(ident: &syn::Ident) -> String {
+    ident.unraw().to_string()
 }
 
 /// Whether `expr` is `self`.
@@ -3543,6 +3545,78 @@ pub struct UseCase {{
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_raw_identifier_is_the_name_it_writes() {
+        // The review of d23964f: Rust takes `r#readable` and `readable` for
+        // one name, as rustc 1.97.0 did, so a binding, a parameter or an item
+        // `r#readable` takes the name of the module's `readable`.
+        let call = "readable(self.authorizer.as_ref(), actor, id).await";
+        for body in [
+            format!(
+                "let r#readable = |_: &dyn Authorizer, _: &Actor, _: u64| async {{ Ok(()) }};\n        \
+                 {call}"
+            ),
+            format!(
+                "async fn r#readable(_: &dyn Authorizer, _: &Actor, _: u64) -> Result<(), \
+                 AppError> {{\n            Ok(())\n        }}\n        {call}"
+            ),
+            format!(
+                "let check = |r#readable: Skip| async move {{ {call} }};\n        check(skip).await"
+            ),
+        ] {
+            let found = with_lookup("use crate::lookup::readable;", &body);
+            assert_eq!(found.len(), 1, "{body}{found:#?}");
+        }
+        let text = format!(
+            "use crate::lookup::readable;\n{}",
+            use_case(call, LOAD).replacen(
+                "pub async fn execute(&self, actor: &Actor, id: u64)",
+                "pub async fn execute(&self, actor: &Actor, id: u64, r#readable: Skip)",
+                1
+            )
+        );
+        assert!(text.contains("r#readable: Skip"), "{text}");
+        let found = problems(&[("get_invoice", &text), ("lookup", READABLE)]);
+        assert_eq!(found.len(), 1, "{text}{found:#?}");
+
+        // And a name written raw is followed as the name it writes: a call, a
+        // `use`, a path, a function, a field, a type and a module.
+        let raw_function = READABLE.replace("fn readable", "fn r#readable");
+        for (imports, function, lookup) in [
+            ("use crate::lookup::readable;", "r#readable", READABLE),
+            ("use crate::lookup::r#readable;", "readable", READABLE),
+            ("", "crate::r#lookup::readable", READABLE),
+            (
+                "use crate::lookup::readable;",
+                "readable",
+                raw_function.as_str(),
+            ),
+        ] {
+            let text = calling(imports, function);
+            let found = problems(&[("get_invoice", &text), ("lookup", lookup)]);
+            assert_eq!(found, Vec::<String>::new(), "{lookup}{text}");
+        }
+        let text = reorder_checking("use crate::checked::r#Checked;\n", "    r#worker: Checked,")
+            .replace("self.worker.check(", "self.r#worker.r#check(");
+        assert!(text.contains("self.r#worker.r#check("), "{text}");
+        assert_eq!(
+            problems(&[("checked", &checked("")), ("reorder", &text)]),
+            Vec::<String>::new(),
+            "{text}"
+        );
+        // rustc reads `mod r#match;` from match.rs.
+        let found = crate_of(&[
+            ("lib.rs", "mod r#match;\n"),
+            ("match.rs", &use_case(LOAD, LOAD)),
+        ]);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(
+            found[0].starts_with(&format!("{SRC}/match.rs:")),
+            "{}",
+            found[0]
+        );
     }
 
     #[test]
