@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-04
 - Amended by [0042](0042-erase-a-user-in-every-module.md): users can be deleted, so the cache of customers that exist, the example below, can keep a deleted user as a customer until the entry expires, within ten minutes
+- Amended by [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md): only a command that gets no answer pauses a cache server; one that the server refuses, such as an ACL's `NOPERM`, fails alone, and is logged at WARN once every 5 seconds at most
 
 ## Context
 

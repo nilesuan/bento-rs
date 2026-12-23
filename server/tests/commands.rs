@@ -14,9 +14,12 @@
 //! when the server may evict keys, or does not say whether it does, as
 //! ElastiCache and MemoryDB, which refuse `CONFIG`, do not, and stop when
 //! it refuses the list's script, as a server whose ACL does not let its
-//! user run scripts does, naming the variable and never its password; the
-//! other commands neither ask it nor run the script, and still run where
-//! it refuses both. GraphiQL without introspection stops `serve`,
+//! user run scripts does, or the script that counts attempts, as one whose
+//! ACL does not let its user reach the counts' keys does, naming the
+//! variable and never its password. Behind an identity provider, which
+//! keeps the accounts, or with every `AUTH_LIMIT_*` count at 0, nothing
+//! counts attempts, and they do not run that script; the other commands neither ask it nor run either script, and
+//! still run where it refuses both. GraphiQL without introspection stops `serve`,
 //! the one command that serves GraphQL, before it reaches anything, while
 //! `migrate` still runs. Processes that migrate a database at once take turns: three
 //! `migrate` started together all succeed and leave no index invalid, and
@@ -589,9 +592,10 @@ mod binary {
     /// (`IDENTITY_CACHE_URL`). It answers `PING`, and `AUTH` whatever the
     /// password; `CONFIG` with its `maxmemory-policy`, or, without one, with
     /// an error, as ElastiCache and MemoryDB do; `EVAL` as a script that
-    /// returns 1 does, or with the error it is given; and anything else with
-    /// an error, which the client ignores as it connects. It keeps the name of
-    /// each command it is sent.
+    /// returns 1 does, or with the error it is given, for every script or
+    /// for those whose first key starts as it is told; and anything else
+    /// with an error, which the client ignores as it connects. It keeps the
+    /// name of each command it is sent.
     struct FakeCache {
         url: String,
         names: Arc<Mutex<Vec<String>>>,
@@ -605,6 +609,16 @@ mod binary {
 
         /// One that answers `EVAL` with `refusal`, an error.
         fn answering(policy: Option<&'static str>, refusal: Option<&'static str>) -> Self {
+            Self::refusing(policy, refusal, "")
+        }
+
+        /// One that answers `EVAL` with `refusal`, an error, where the
+        /// script's first key starts with `keys`, and runs the others.
+        fn refusing(
+            policy: Option<&'static str>,
+            refusal: Option<&'static str>,
+            keys: &'static str,
+        ) -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
             let address = listener.local_addr().expect("a bound address");
             let url = format!("redis://{address}");
@@ -613,7 +627,7 @@ mod binary {
             thread::spawn(move || {
                 for client in listener.incoming().map_while(Result::ok) {
                     let kept = Arc::clone(&kept);
-                    thread::spawn(move || answer(client, policy, refusal, &kept));
+                    thread::spawn(move || answer(client, policy, refusal, keys, &kept));
                 }
             });
             Self { url, names }
@@ -630,6 +644,7 @@ mod binary {
         client: TcpStream,
         policy: Option<&str>,
         refusal: Option<&str>,
+        keys: &str,
         names: &Mutex<Vec<String>>,
     ) {
         let _ = client.set_nodelay(true);
@@ -637,7 +652,14 @@ mod binary {
             return;
         };
         let mut commands = BufReader::new(client);
-        while let Some(name) = next_command(&mut commands) {
+        while let Some((name, arguments)) = next_command(&mut commands) {
+            // `EVAL <script> <number of keys> <first key> …`.
+            let refusal = refusal.filter(|_| {
+                keys.is_empty()
+                    || arguments
+                        .get(2)
+                        .is_some_and(|first_key| first_key.starts_with(keys))
+            });
             let reply = match (name.as_str(), policy, refusal) {
                 ("PING", _, _) => "+PONG\r\n".to_owned(),
                 ("AUTH", _, _) => "+OK\r\n".to_owned(),
@@ -655,14 +677,16 @@ mod binary {
         }
     }
 
-    /// The name of the next command on `client`, an array of bulk strings,
-    /// in capitals; `None` once the client has gone.
-    fn next_command(client: &mut BufReader<TcpStream>) -> Option<String> {
+    /// The next command on `client`, an array of bulk strings: its name, in
+    /// capitals, and its arguments; `None` once the client has gone.
+    fn next_command(client: &mut BufReader<TcpStream>) -> Option<(String, Vec<String>)> {
         let count: usize = next_line(client)?.strip_prefix('*')?.parse().ok()?;
-        let arguments = (0..count)
+        let mut arguments = (0..count)
             .map(|_| next_bulk(client))
-            .collect::<Option<Vec<_>>>()?;
-        arguments.first().map(|name| name.to_ascii_uppercase())
+            .collect::<Option<Vec<_>>>()?
+            .into_iter();
+        let name = arguments.next()?.to_ascii_uppercase();
+        Some((name, arguments.collect()))
     }
 
     /// The next line on `client`, without its end; `None` once it has gone.
@@ -700,6 +724,11 @@ mod binary {
     /// What a server whose ACL does not let its user run scripts answers
     /// `EVAL` with.
     const NOPERM: &str = "NOPERM User bento has no permissions to run the 'eval' command";
+
+    /// What it answers `EVAL` with where its ACL does not let its user
+    /// reach the script's keys.
+    const NOPERM_KEYS: &str =
+        "NOPERM this user has no permissions to access one of the keys used as arguments";
 
     /// How many of `lines`, logged as JSON, are WARNs that hold `message`.
     fn warnings(lines: &[String], message: &str) -> usize {
@@ -814,6 +843,156 @@ mod binary {
         assert_eq!(
             names.iter().filter(|name| *name == "EVAL").count(),
             2,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_and_work_stop_where_the_identity_cache_server_refuses_the_attempt_script() {
+        let database = Database::create(
+            "attempt_script",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // It runs the list's script, and refuses the attempts' keys, as an
+        // ACL that gives them fewer commands than the list's keys does.
+        let cache =
+            FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "identity:attempts:");
+        // With a password, which neither may print.
+        let url = cache.url.replace("redis://", "redis://bento:hunter2@");
+        let port = free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_PORT", port.as_str()),
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", url.as_str()),
+        ];
+        for args in ["serve", "work"] {
+            let log = dir.path().join(format!("{args}.log"));
+            let (started, stderr) = ended(
+                command(&[args], &database.url, dir.path(), &files, &env)
+                    .stdout(fs::File::create(&log).expect("a log file"))
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("the binary runs"),
+            );
+            let logged = fs::read_to_string(&log).expect("its log");
+            assert!(!started, "{args} started: {logged}");
+            // The variable, the script, and what the server said.
+            assert!(
+                stderr.contains("IDENTITY_CACHE_URL")
+                    && stderr.contains("the script that counts attempts")
+                    && stderr.contains("no permissions to access one of the keys"),
+                "{args}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("hunter2") && !logged.contains("hunter2"),
+                "{args}: {stderr} {logged}"
+            );
+        }
+        // Each ran the list's script on its two kinds of key, then the
+        // attempts' once.
+        let names = cache.names();
+        assert_eq!(
+            names.iter().filter(|name| *name == "EVAL").count(),
+            6,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn with_every_attempt_limit_off_serve_and_work_do_not_run_the_attempt_script() {
+        let database = Database::create(
+            "attempt_script_limits_off",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // It runs the list's script, and refuses the attempts' keys, which
+        // nothing counts while every limit is off.
+        let cache =
+            FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "identity:attempts:");
+        let port = free_port();
+        let mut env = vec![
+            JWT_SECRET,
+            ("APP_PORT", port.as_str()),
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", cache.url.as_str()),
+        ];
+        // `0` turns a limit off.
+        env.extend(
+            [
+                "AUTH_LIMIT_SIGN_IN_PER_ADDRESS",
+                "AUTH_LIMIT_SIGN_IN_PER_EMAIL",
+                "AUTH_LIMIT_SIGN_UP_PER_ADDRESS",
+                "AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS",
+                "AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL",
+                "AUTH_LIMIT_VERIFICATION_PER_ADDRESS",
+                "AUTH_LIMIT_VERIFICATION_PER_USER",
+                "AUTH_LIMIT_TOKEN_PER_ADDRESS",
+            ]
+            .map(|name| (name, "0")),
+        );
+
+        runs_until_told_to_stop(
+            command(&["serve"], &database.url, dir.path(), &files, &env),
+            "listening",
+        );
+        runs_until_told_to_stop(
+            command(&["work"], &database.url, dir.path(), &files, &env),
+            "running background jobs",
+        );
+        // Each ran the list's script on its two kinds of key, and no other.
+        let names = cache.names();
+        assert_eq!(
+            names.iter().filter(|name| *name == "EVAL").count(),
+            4,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn behind_an_identity_provider_serve_and_work_do_not_run_the_attempt_script() {
+        let database = Database::create(
+            "attempt_script_provider",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // It runs the list's script, and refuses the attempts' keys, which
+        // nothing counts where a provider keeps the accounts.
+        let cache =
+            FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "identity:attempts:");
+        let down = Down::new();
+        let port = free_port();
+        let mut env = vec![
+            ("LOG_FORMAT", "json"),
+            ("APP_PORT", port.as_str()),
+            ("IDENTITY_CACHE_URL", cache.url.as_str()),
+        ];
+        env.extend(down.provider());
+
+        // Past the cache server's checks, to the provider, which is down.
+        let (started, stderr) =
+            run_to_the_end(command(&["serve"], &database.url, dir.path(), &files, &env));
+        assert!(!started, "serve started");
+        assert!(
+            stderr.contains("setting up the identity provider"),
+            "{stderr}"
+        );
+        runs_until_told_to_stop(
+            command(&["work"], &database.url, dir.path(), &files, &env),
+            "running background jobs",
+        );
+        // Each ran the list's script on its two kinds of key, and no other.
+        let names = cache.names();
+        assert_eq!(
+            names.iter().filter(|name| *name == "EVAL").count(),
+            4,
             "{names:?}"
         );
     }
