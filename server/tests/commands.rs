@@ -419,8 +419,8 @@ mod binary {
                 ("APP_PORT", port.as_str()),
                 ("APP_RATE_LIMIT_PER_ADDRESS", "100"),
                 ("APP_RATE_LIMIT_WINDOW_SECS", window),
-                // The workers log as they start, on stdout: little else.
-                ("RUST_LOG", "warn,bento=info"),
+                // The workers log as they start, on stdout.
+                ("RUST_LOG", "info"),
             ];
             let output = output_once_ended(
                 command(&["serve"], &database.url, dir.path(), &files, &env)
