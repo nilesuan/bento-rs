@@ -437,7 +437,7 @@ impl JobQueue for RabbitJobQueue {
         &self,
         job: &ClaimedJob,
         run_at: Timestamp,
-        since: Timestamp,
+        since: Option<Timestamp>,
     ) -> Result<(), AppError> {
         // A new message, which RabbitMQ counts from nothing, without the try
         // this claim counted.

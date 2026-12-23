@@ -83,7 +83,8 @@ impl AppError {
     }
 
     /// The caller has tried too often, and may try again `retry_after`
-    /// from now.
+    /// from now. A job whose handler returns this is put off until then
+    /// ([`JobHandler::handle`](crate::JobHandler::handle)).
     pub fn too_many_requests(
         code: &'static str,
         message: impl Into<String>,

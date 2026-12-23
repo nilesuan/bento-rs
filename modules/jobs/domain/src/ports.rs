@@ -11,7 +11,8 @@ use crate::{ClaimedJob, DeadJob, JobId, QueuedJob, UniqueKey};
 /// A worker claims due jobs, which leases each to it for one try, then
 /// completes the job or gives it back for another try. A job whose lease
 /// runs out first, because its worker stopped, is due again. A job of a
-/// kind that the worker does not know is passed over: given back untried.
+/// kind that the worker does not know is passed over, and so is one whose
+/// handler cannot run it yet: given back untried.
 ///
 /// Delivery is at least once. A job can run more than once: when it is
 /// pushed twice, when its worker is too slow and finishes after another
@@ -71,18 +72,20 @@ pub trait JobQueue: Send + Sync {
     async fn retry(&self, job: &ClaimedJob, run_at: Timestamp, error: &str)
     -> Result<(), AppError>;
 
-    /// Gives the job back untried, due again at `run_at`: a worker that does
-    /// not know its kind, such as an older release's during a rollout,
-    /// leaves it for one that does. The claim does not count as a try, the
-    /// job keeps the error of its last try, and it records `since`, when a
-    /// worker first passed it over, which the next claim reads back. As
-    /// with `retry`, a worker whose lease has run out changes nothing, or at
-    /// most has the job run once more.
+    /// Gives the job back untried, due again at `run_at`: the claim does not
+    /// count as a try, and the job keeps the error of its last try. A worker
+    /// that does not know its kind, such as an older release's during a
+    /// rollout, leaves it so for one that does, and says in `since` when one
+    /// first passed it over, which the next claim reads back. One whose
+    /// handler cannot run it yet puts it off so, without a `since`: it knows
+    /// the kind, so the job forgets, as after a `retry`, when it was passed
+    /// over. As with `retry`, a worker whose lease has run out changes
+    /// nothing, or at most has the job run once more.
     async fn pass_over(
         &self,
         job: &ClaimedJob,
         run_at: Timestamp,
-        since: Timestamp,
+        since: Option<Timestamp>,
     ) -> Result<(), AppError>;
 }
 

@@ -15,6 +15,7 @@ use files_application::UploadFileInput;
 use identity_infrastructure::testing::FakeProvider;
 use kernel::{Actor, AppError, ErasedUser, NewJob, TimeDelta, UserEraser};
 use notifications_application::QueueEmailInput;
+use notifications_domain::DeliveryError;
 use orders_application::PlaceOrderInput;
 use serde_json::{Value, json};
 use server::{Handlers, Settings, Worker};
@@ -257,9 +258,10 @@ async fn a_deleted_user_leaves_nothing_behind_in_any_module() {
     let admin = app.admin("admin@example.com").await;
     let bob = app.sign_up("bob@example.com").await;
     // Identity: a session, an email link to verify the address, and one to
-    // reset the password still in the outbox.
+    // reset the password still in the outbox, since the mail server is down.
     let ada = app.sign_up("ada@example.com").await;
     let verify = app.emailed_token("ada@example.com", "verify-email").await;
+    app.refuse_emails(DeliveryError::temporary);
     let reset = app
         .post(
             "/api/v1/auth/request-password-reset",
@@ -371,7 +373,10 @@ async fn a_deleted_user_leaves_nothing_behind_in_any_module() {
         verified.body["code"], "identity.invalid_link",
         "{verified:?}"
     );
-    // Notifications: the reset email was never sent.
+    // Notifications: the reset email is never sent, even once the mail
+    // server is back, and its job runs again.
+    app.accept_emails();
+    app.advance(TimeDelta::minutes(1));
     let emails = app.emails().await;
     assert!(
         emails
@@ -519,7 +524,10 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
         "her token is refused from now on"
     );
 
-    // Requests her token let in before, still running.
+    // Requests her token let in before, still running. The mail server is
+    // down, so that the emails they queue are still in the outbox when the
+    // last pass comes.
+    app.refuse_emails(DeliveryError::temporary);
     let as_her = Actor::user(ada.uuid());
     let modules = app.modules();
     let order = modules
@@ -586,12 +594,14 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
         assert_eq!(found.status, StatusCode::NOT_FOUND, "{uri}: {found:?}");
     }
     assert_eq!(app.file_contents(), 0);
+    app.accept_emails();
+    app.advance(TimeDelta::minutes(1));
     assert!(
         app.emails()
             .await
             .iter()
-            .all(|email| email.to().as_str() != "ada@example.com"),
-        "neither email is sent"
+            .all(|email| email.subject().as_str() != "Your request"),
+        "neither email is sent once the mail server is back, and its job runs again"
     );
     let features = app.get_as(&admin, "/api/v1/features").await;
     let reorder = features
@@ -646,6 +656,8 @@ async fn while_identitys_step_keeps_failing_one_last_pass_waits_with_the_job_for
         .post_as(&ada, "/api/v1/orders", json!({ "totalCents": 4200 }))
         .await;
     assert_eq!(order.status, StatusCode::CREATED, "{order:?}");
+    // Both sign-ups' emails, which this test's worker has no handler for.
+    app.emails().await;
     let modules = app.modules();
     let identity = Arc::new(RefusingTheScript::default());
     let erasers: UserErasers = vec![
@@ -685,10 +697,10 @@ async fn while_identitys_step_keeps_failing_one_last_pass_waits_with_the_job_for
     )
     .await;
 
-    let mut tries = worker.run_due().await;
+    let mut tries = worker.run_due().await.len();
     for _ in 0..60 {
         app.advance(TimeDelta::hours(1));
-        tries += worker.run_due().await;
+        tries += worker.run_due().await.len();
     }
 
     assert_eq!(
@@ -742,14 +754,14 @@ async fn while_identitys_step_keeps_failing_one_last_pass_waits_with_the_job_for
             .await;
         assert_eq!(retried.status, StatusCode::ACCEPTED, "{retried:?}");
     }
-    assert_eq!(worker.run_due().await, 2, "both succeed");
+    assert_eq!(worker.run_due().await.len(), 2, "both succeed");
     app.advance(until_the_last_pass());
     assert_eq!(
-        worker.run_due().await,
+        worker.run_due().await.len(),
         1,
         "the last pass that the first queued as it succeeded"
     );
     assert_eq!(dead_jobs(&app, &admin).await, json!([]), "nothing failed");
     app.advance(TimeDelta::hours(1));
-    assert_eq!(worker.run_due().await, 0, "the erasure has ended");
+    assert_eq!(worker.run_due().await, [], "the erasure has ended");
 }

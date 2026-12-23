@@ -227,7 +227,7 @@ impl JobQueue for PgJobQueue {
         &self,
         job: &ClaimedJob,
         run_at: Timestamp,
-        since: Timestamp,
+        since: Option<Timestamp>,
     ) -> Result<(), AppError> {
         // The claim counted a try, which this takes back.
         sqlx::query(
@@ -238,7 +238,7 @@ impl JobQueue for PgJobQueue {
         .bind(job.job().id().as_uuid())
         .bind(lease(job)?)
         .bind(PgTimestamp::from(run_at))
-        .bind(PgTimestamp::from(since))
+        .bind(since.map(PgTimestamp::from))
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
