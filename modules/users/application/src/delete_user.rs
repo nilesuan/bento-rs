@@ -25,14 +25,18 @@ use crate::erase_user_data::{DeletedBy, UserToErase};
 /// that one let in before may still run, for as long as a request may
 /// (ADR 0074). The rest of their data, in every module, is erased by a
 /// `users:EraseUserData` job ([`EraseUserData`](crate::EraseUserData)),
-/// which is queued first, so that a failure leaves either nothing done or
-/// a job that finishes the work: should the sessions not end, or the
-/// account not go, the request fails, and the job does both. The job
-/// erases at once, and again once what was running when the account went
-/// has ended; it is tried again while a module does not answer, and waits
-/// for an admin if it dies (ADR 0042). Just before the account goes, the
-/// erasure is noted in [`Erasures`]: until its latest last pass has
-/// succeeded, no account is made under the user's id (ADR 0094).
+/// which is queued before the sessions end and the account goes, so that
+/// a failure leaves either the account as it was or a job that finishes
+/// the work: should the sessions not end, or the account not go, the
+/// request fails, and the job does both. The job erases at once, and again
+/// once what was running when the account went has ended; it is tried
+/// again while a module does not answer, and waits for an admin if it dies
+/// (ADR 0042). Before the job is queued, the erasure is noted in
+/// [`Erasures`], and the job carries its id: until its latest last pass has
+/// succeeded, no account is made under the user's id, and once it has, no
+/// pass of it erases (ADR 0094). A note left by a request that failed
+/// before the job was queued changes nothing for the account, which keeps
+/// its id, and a deletion tried again takes it up.
 ///
 /// The deletion is recorded with the account's, in one transaction: who
 /// deleted the user, and when (ADR 0049). A request that finds the account
@@ -90,7 +94,19 @@ impl DeleteUser {
             .await?
             .ok_or(UserError::NotFound)?;
 
-        // The job first: if queuing it fails, nothing has changed, and the
+        // The erasure is noted first, and the job carries its id: from the
+        // moment the account is gone until the erasure has finished, no
+        // account is made under its id, which a pass of the erasure would
+        // delete, and a pass of an erasure that has finished erases nothing
+        // (ADR 0094). A deletion tried again shares the erasure. Should the
+        // request fail from here on, the account stays until it is tried
+        // again, and the record changes nothing for it: only an id that no
+        // account has is refused.
+        let erasure = self
+            .erasures
+            .begin_erasure(user.id(), Uuid::now_v7())
+            .await?;
+        // Then the job: if queuing it fails, the account stays, and the
         // admin can try again. Once it is queued, it finishes the erasure
         // even if ending the sessions or deleting the account here fails.
         let erase = UserToErase {
@@ -99,6 +115,7 @@ impl DeleteUser {
             deleted_at,
             deleted_by: Some(DeletedBy::of(Author::of(actor))),
             last_pass_at: None,
+            erasure: Some(erasure),
             pass: None,
         };
         self.jobs
@@ -109,12 +126,6 @@ impl DeleteUser {
         // If they cannot be ended, the request fails here, and the job
         // deletes the account and ends them (ADR 0074).
         self.sessions.end_all(user.id()).await?;
-        // The erasure, before the account: from the moment the account is
-        // gone, until the erasure has finished, none is made under its id,
-        // which a pass of the erasure would delete (ADR 0094). If it cannot
-        // be noted, the request fails here, and the job notes it as it
-        // deletes the account.
-        self.erasures.begin_erasure(user.id()).await?;
         let change = Change::new(actor, DELETE_USER, resource, deleted_at).principal(id);
         if self.users.delete(user.id(), &change).await? {
             change.trace();
@@ -288,6 +299,14 @@ mod tests {
             )
         }
 
+        /// Ada's erasure, if it has begun and not ended.
+        async fn erasure(&self) -> Option<Erasure> {
+            self.users
+                .erasure(UserId::from_uuid(self.ada))
+                .await
+                .unwrap()
+        }
+
         async fn records(&self) -> Vec<Change> {
             ChangeLog::list(
                 &*self.users,
@@ -321,18 +340,15 @@ mod tests {
             .unwrap();
 
         assert!(!setup.exists(setup.ada).await);
+        let erasure = setup
+            .erasure()
+            .await
+            .expect("her erasure has begun: no account is made under her id until it ends");
         assert_eq!(
-            setup
-                .users
-                .erasure(UserId::from_uuid(setup.ada))
-                .await
-                .unwrap(),
-            Some(Erasure {
-                first_pass_done: false,
-                latest_pass: None,
-            }),
-            "her erasure has begun: no account is made under her id until it ends"
+            (erasure.first_pass_done, erasure.latest_pass),
+            (false, None)
         );
+        assert_eq!(erasure.id.get_version_num(), 7, "a UUIDv7");
         assert_eq!(setup.sessions.ended(), [setup.ada], "her sessions ended");
         let [record] = setup.records().await.try_into().expect("one record");
         assert_eq!(
@@ -361,11 +377,12 @@ mod tests {
         assert_eq!(
             queued[0].payload(),
             format!(
-                r#"{{"userId":"{}","email":"ada@example.com","deletedAt":"2026-01-01T00:00:00Z","deletedBy":{{"kind":"user","id":"{admin}"}}}}"#,
-                setup.ada
+                r#"{{"userId":"{}","email":"ada@example.com","deletedAt":"2026-01-01T00:00:00Z","deletedBy":{{"kind":"user","id":"{admin}"}},"erasure":"{}"}}"#,
+                setup.ada, erasure.id
             ),
             "the address as the account kept it, and when it went, which the outbox finds emails \
-             by, and who deleted it, for the job to record if it deletes the account"
+             by, who deleted it, for the job to record if it deletes the account, and the \
+             erasure it begins"
         );
     }
 
@@ -404,11 +421,7 @@ mod tests {
         );
         let clock = Arc::new(FixedClock("2026-01-01T00:00:05Z".parse().unwrap()));
         EraseUserData::new(
-            Arc::new(EraseAccount::new(
-                setup.users.clone(),
-                setup.users.clone(),
-                clock.clone(),
-            )),
+            Arc::new(EraseAccount::new(setup.users.clone(), clock.clone())),
             setup.users.clone(),
             setup.jobs.clone(),
             clock,
@@ -451,10 +464,11 @@ mod tests {
         .await
         .unwrap();
 
+        let erasure = setup.erasure().await.expect("her erasure").id;
         assert_eq!(
             setup.jobs.enqueued()[0].payload(),
             format!(
-                r#"{{"userId":"{}","email":"ada@example.com","deletedAt":"2026-01-01T00:00:00Z","deletedBy":{{"kind":"user","id":"{admin}"}}}}"#,
+                r#"{{"userId":"{}","email":"ada@example.com","deletedAt":"2026-01-01T00:00:00Z","deletedBy":{{"kind":"user","id":"{admin}"}},"erasure":"{erasure}"}}"#,
                 setup.ada
             ),
             "no later than the account went, whichever request deleted it: \
@@ -541,13 +555,18 @@ mod tests {
         );
     }
 
+    /// The erasure is noted before its job is queued. When the job cannot
+    /// be queued, the request fails, and the account stays as it was: the
+    /// note changes nothing for it, since only an id that no account has is
+    /// refused, and a deletion tried again takes the erasure up (ADR 0094).
     #[tokio::test]
-    async fn nothing_changes_when_the_erasure_cannot_be_queued() {
+    async fn the_account_stays_as_it_was_when_the_erasure_cannot_be_queued() {
         let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::down()).await;
+        let admin = Actor::user(Uuid::now_v7());
 
         let err = setup
             .delete_user()
-            .execute(&Actor::user(Uuid::now_v7()), setup.ada)
+            .execute(&admin, setup.ada)
             .await
             .unwrap_err();
 
@@ -558,6 +577,55 @@ mod tests {
         );
         assert!(setup.sessions.ended().is_empty(), "her tokens still work");
         assert!(setup.records().await.is_empty());
+        let noted = setup
+            .erasure()
+            .await
+            .expect("the erasure is noted before its job is queued");
+        let registered = RegisterUser::new(
+            setup.users.clone(),
+            setup.users.clone(),
+            Arc::new(SystemClock),
+        )
+        .execute(RegisterUserInput {
+            id: Some(setup.ada),
+            email: "ada@example.com".to_owned(),
+            name: "Ada".to_owned(),
+        })
+        .await
+        .expect("her account, which the note does not hide");
+        assert_eq!(registered.id, setup.ada);
+
+        // Tried again, once the queue answers.
+        let jobs = Arc::new(FakeJobs::new());
+        DeleteUser::new(
+            setup.authorizer.clone(),
+            setup.users.clone(),
+            setup.users.clone(),
+            setup.sessions.clone(),
+            jobs.clone(),
+            Arc::new(SystemClock),
+        )
+        .execute(&admin, setup.ada)
+        .await
+        .unwrap();
+
+        assert!(!setup.exists(setup.ada).await);
+        let [first] = jobs.enqueued().try_into().expect("the first pass");
+        let erase: UserToErase = Job::new(
+            Uuid::now_v7(),
+            ERASE_USER_DATA,
+            first.payload(),
+            1,
+            Timestamp::UNIX_EPOCH,
+        )
+        .payload()
+        .unwrap();
+        assert_eq!(
+            erase.erasure,
+            Some(noted.id),
+            "the erasure noted before, which a deletion tried again shares"
+        );
+        assert_eq!(setup.erasure().await, Some(noted));
     }
 
     #[tokio::test]

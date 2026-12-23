@@ -139,28 +139,36 @@ impl ChangeLog for PgUserRepository {
 
 #[async_trait]
 impl Erasures for PgUserRepository {
-    async fn begin_erasure(&self, id: UserId) -> Result<(), AppError> {
-        sqlx::query(
-            "INSERT INTO users.erasures (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING",
+    async fn begin_erasure(&self, id: UserId, erasure: Uuid) -> Result<Uuid, AppError> {
+        // On a conflict, the update that changes nothing locks the row and
+        // returns it, though a deletion that began at once committed it
+        // after this statement began, where DO NOTHING would return none.
+        let (begun,): (Uuid,) = sqlx::query_as(
+            "INSERT INTO users.erasures (user_id, erasure_id) VALUES ($1, $2) \
+             ON CONFLICT (user_id) DO UPDATE SET erasure_id = users.erasures.erasure_id \
+             RETURNING erasure_id",
         )
         .bind(id.as_uuid())
-        .execute(self.db.writer())
+        .bind(erasure)
+        .fetch_one(self.db.writer())
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        Ok(begun)
     }
 
     // From the writer: a pass that read a lagging copy could erase after
     // the erasure has ended.
     async fn erasure(&self, id: UserId) -> Result<Option<Erasure>, AppError> {
-        let row: Option<(bool, Option<Uuid>)> = sqlx::query_as(
-            "SELECT first_pass_done, latest_pass FROM users.erasures WHERE user_id = $1",
+        let row: Option<(Uuid, bool, Option<Uuid>)> = sqlx::query_as(
+            "SELECT erasure_id, first_pass_done, latest_pass FROM users.erasures \
+             WHERE user_id = $1",
         )
         .bind(id.as_uuid())
         .fetch_optional(self.db.writer())
         .await
         .map_err(AppError::internal)?;
-        Ok(row.map(|(first_pass_done, latest_pass)| Erasure {
+        Ok(row.map(|(id, first_pass_done, latest_pass)| Erasure {
+            id,
             first_pass_done,
             latest_pass,
         }))
@@ -169,23 +177,23 @@ impl Erasures for PgUserRepository {
     async fn set_latest_pass(
         &self,
         id: UserId,
+        erasure: Uuid,
         pass: Uuid,
         first_pass_done: bool,
-    ) -> Result<(), AppError> {
-        sqlx::query(
-            "INSERT INTO users.erasures (user_id, first_pass_done, latest_pass) \
-             VALUES ($1, $2, $3) \
-             ON CONFLICT (user_id) DO UPDATE SET \
-                 latest_pass = EXCLUDED.latest_pass, \
-                 first_pass_done = users.erasures.first_pass_done OR EXCLUDED.first_pass_done",
+    ) -> Result<bool, AppError> {
+        let set = sqlx::query(
+            "UPDATE users.erasures \
+             SET latest_pass = $3, first_pass_done = first_pass_done OR $4 \
+             WHERE user_id = $1 AND erasure_id = $2",
         )
         .bind(id.as_uuid())
-        .bind(first_pass_done)
+        .bind(erasure)
         .bind(pass)
+        .bind(first_pass_done)
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
-        Ok(())
+        Ok(set.rows_affected() > 0)
     }
 
     async fn end_erasure(&self, id: UserId, pass: Option<Uuid>) -> Result<bool, AppError> {

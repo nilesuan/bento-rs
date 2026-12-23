@@ -109,13 +109,14 @@ impl ChangeLog for InMemoryUserRepository {
 
 #[async_trait]
 impl Erasures for InMemoryUserRepository {
-    async fn begin_erasure(&self, id: UserId) -> Result<(), AppError> {
+    async fn begin_erasure(&self, id: UserId, erasure: Uuid) -> Result<Uuid, AppError> {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        state.erasures.entry(id).or_insert(Erasure {
+        let begun = state.erasures.entry(id).or_insert(Erasure {
+            id: erasure,
             first_pass_done: false,
             latest_pass: None,
         });
-        Ok(())
+        Ok(begun.id)
     }
 
     async fn erasure(&self, id: UserId) -> Result<Option<Erasure>, AppError> {
@@ -126,17 +127,21 @@ impl Erasures for InMemoryUserRepository {
     async fn set_latest_pass(
         &self,
         id: UserId,
+        erasure: Uuid,
         pass: Uuid,
         first_pass_done: bool,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
-        let erasure = state.erasures.entry(id).or_insert(Erasure {
-            first_pass_done: false,
-            latest_pass: None,
-        });
-        erasure.first_pass_done |= first_pass_done;
-        erasure.latest_pass = Some(pass);
-        Ok(())
+        let Some(begun) = state
+            .erasures
+            .get_mut(&id)
+            .filter(|begun| begun.id == erasure)
+        else {
+            return Ok(false);
+        };
+        begun.first_pass_done |= first_pass_done;
+        begun.latest_pass = Some(pass);
+        Ok(true)
     }
 
     async fn end_erasure(&self, id: UserId, pass: Option<Uuid>) -> Result<bool, AppError> {

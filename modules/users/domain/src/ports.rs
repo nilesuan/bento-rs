@@ -32,6 +32,10 @@ pub trait UserRepository: Send + Sync {
 /// (ADR 0094).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Erasure {
+    /// The erasure's id, which its first pass carries: a pass of another
+    /// erasure of the same user, or of one that has finished, erases
+    /// nothing.
+    pub id: Uuid,
     /// Whether the erasure's first pass has succeeded.
     pub first_pass_done: bool,
     /// The last pass queued the latest, the only one that erases: none
@@ -41,26 +45,33 @@ pub struct Erasure {
 
 /// The erasures of deleted users that have not finished (ADR 0094). While
 /// one has not, no account is made under the user's id, since a pass of it
-/// erases by that id; and only its latest last pass erases, so that one
-/// that a later one superseded, run late, changes nothing.
+/// erases by that id; and only its passes erase, its first pass and its
+/// latest last pass, so that a pass that a later one superseded, or one of
+/// an erasure that has finished, run late, changes nothing.
 #[async_trait]
 pub trait Erasures: Send + Sync {
-    /// Notes that the erasure of the user `id` has begun, unless it has
-    /// begun already, which it leaves as it is.
-    async fn begin_erasure(&self, id: UserId) -> Result<(), AppError>;
+    /// Notes that an erasure of the user `id` has begun, as `erasure`, a
+    /// new id, unless one has begun and not ended, which it leaves as it
+    /// is. Returns the id of the erasure that has begun: `erasure`, or that
+    /// of the one that had, so that a deletion tried again, or two at once,
+    /// share it.
+    async fn begin_erasure(&self, id: UserId, erasure: Uuid) -> Result<Uuid, AppError>;
 
     /// The erasure of the user `id`, if it has begun and not ended.
     async fn erasure(&self, id: UserId) -> Result<Option<Erasure>, AppError>;
 
-    /// Makes `pass` the latest last pass of the erasure of `id`, which it
-    /// begins if it has not, and, if `first_pass_done`, notes that its
-    /// first pass has succeeded. A first pass that has succeeded stays so.
+    /// Makes `pass` the latest last pass of the erasure `erasure` of the
+    /// user `id`, and, if `first_pass_done`, notes that its first pass has
+    /// succeeded; a first pass that has succeeded stays so. Returns whether
+    /// it did: not once that erasure has ended, or for another, which it
+    /// leaves as they are, and it never begins one.
     async fn set_latest_pass(
         &self,
         id: UserId,
+        erasure: Uuid,
         pass: Uuid,
         first_pass_done: bool,
-    ) -> Result<(), AppError>;
+    ) -> Result<bool, AppError>;
 
     /// Ends the erasure of `id` once a last pass has succeeded: `Some(pass)`
     /// if `pass` is its latest last pass and its first pass has succeeded;

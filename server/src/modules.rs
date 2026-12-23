@@ -1033,10 +1033,8 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_eraser_releases_the_job_to_run_the_next_module() {
         let next = Arc::new(kernel::testing::FakeUserEraser::new());
-        let users = Arc::new(InMemoryUserRepository::default());
         let account = users_application::EraseAccount::new(
-            users.clone(),
-            users,
+            Arc::new(InMemoryUserRepository::default()),
             Arc::new(kernel::SystemClock),
         );
 

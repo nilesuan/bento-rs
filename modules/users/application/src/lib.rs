@@ -92,11 +92,7 @@ impl UsersUseCases {
     /// `server` bounds it as it bounds the modules' erasers, and gives it
     /// back to [`job_handlers`](Self::job_handlers).
     pub fn account_eraser(&self) -> Arc<dyn UserEraser> {
-        Arc::new(EraseAccount::new(
-            self.users.clone(),
-            self.erasures.clone(),
-            self.clock.clone(),
-        ))
+        Arc::new(EraseAccount::new(self.users.clone(), self.clock.clone()))
     }
 
     /// The handler of each kind of job the module runs, as

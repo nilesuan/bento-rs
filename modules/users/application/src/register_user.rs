@@ -282,8 +282,8 @@ mod tests {
         let users = Arc::new(InMemoryUserRepository::default());
         let register = RegisterUser::new(users.clone(), users.clone(), Arc::new(SystemClock));
         let (erased, other) = (Uuid::now_v7(), Uuid::now_v7());
-        users
-            .begin_erasure(UserId::from_uuid(erased))
+        let erasure = users
+            .begin_erasure(UserId::from_uuid(erased), Uuid::now_v7())
             .await
             .unwrap();
 
@@ -312,10 +312,12 @@ mod tests {
             .expect("another id is free");
         assert_eq!(new.id, other);
         let pass = Uuid::now_v7();
-        users
-            .set_latest_pass(UserId::from_uuid(erased), pass, true)
-            .await
-            .unwrap();
+        assert!(
+            users
+                .set_latest_pass(UserId::from_uuid(erased), erasure, pass, true)
+                .await
+                .unwrap()
+        );
         assert!(
             users
                 .end_erasure(UserId::from_uuid(erased), Some(pass))

@@ -593,6 +593,76 @@ async fn behind_a_provider_an_identity_enrols_again_only_once_its_erasure_has_fi
     );
 }
 
+/// Behind a provider, a first pass of the erasure that runs again once the
+/// erasure has finished, as a queue that delivers at least once may deliver
+/// it, changes nothing of the account that the same identity made since,
+/// under the same id: not the account, not its link to the provider, not
+/// the role it was given, not its files (#279).
+#[tokio::test]
+async fn behind_a_provider_a_first_pass_run_again_after_the_erasure_has_finished_changes_nothing() {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider(&provider).await;
+    let ada = TestUser::with_token("ada@example.com", provider.token("ada"));
+    let me = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(me.status, StatusCode::OK, "{me:?}");
+    let id = me.body["id"].as_str().expect("an id").to_owned();
+    let admin = provider_admin(&app, &provider).await;
+    let deleted = app.delete_as(&admin, &format!("/api/v1/users/{id}")).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    // A worker takes the first pass and stops before it has run it: the
+    // pass runs once its lease has run out, and queues the last.
+    let claims = app
+        .modules()
+        .jobs
+        .claim_jobs
+        .execute(16)
+        .await
+        .expect("a claim");
+    let [claim] = claims.as_slice() else {
+        panic!("the first pass alone");
+    };
+    let first: Value = claim.job().payload().expect("a payload");
+    app.advance(until_the_last_pass() + TimeDelta::minutes(5));
+    assert_eq!(app.run_jobs().await, 1, "the first pass");
+    assert_eq!(run_the_last_pass(&app).await, 1, "its last pass");
+
+    let back = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(back.status, StatusCode::OK, "{back:?}");
+    assert_eq!(back.body["id"], id.as_str(), "the same id");
+    app.give_role(id.parse().expect("a UUID"), "admin").await;
+    let upload = app
+        .upload_as(
+            &ada,
+            "/api/v1/files?name=notes.txt",
+            Some("text/plain"),
+            b"hello",
+        )
+        .await;
+    assert_eq!(upload.status, StatusCode::CREATED, "{upload:?}");
+
+    // The queue delivers the first pass again.
+    app.enqueue(NewJob::new(ERASE_USER_DATA, &first).expect("a payload"))
+        .await;
+    let ran = app.run_jobs().await;
+
+    let still = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(still.status, StatusCode::OK, "{still:?}");
+    assert_eq!(still.body["id"], id.as_str());
+    let files = app.get_as(&ada, "/api/v1/files").await;
+    assert_eq!(
+        files.body["items"].as_array().map(Vec::len),
+        Some(1),
+        "{files:?}"
+    );
+    assert_eq!(
+        app.get_as(&ada, ADMIN_CHECK).await.status,
+        StatusCode::OK,
+        "and the role it was given"
+    );
+    assert_eq!(ran, 1, "the first pass, again, and nothing it queued");
+    assert_eq!(run_the_last_pass(&app).await, 0, "no last pass after it");
+}
+
 /// A request that was running when a user was deleted may still write for
 /// them after the erasure's first pass: an order past its check of the
 /// customer, an upload storing its content, an email on its way to the
