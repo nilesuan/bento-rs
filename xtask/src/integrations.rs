@@ -578,14 +578,16 @@ impl syn::parse::Parse for Predicate {
         if input.peek(syn::LitBool) {
             return Ok(Self::Literal(input.parse::<syn::LitBool>()?.value));
         }
-        let name: syn::Ident = input.parse()?;
+        // rustc reads `r#test` as `test`, and `r#all(…)` as `all(…)`.
+        let ident: syn::Ident = input.parse()?;
+        let name = ident.unraw().to_string();
         if input.peek(syn::Token![=]) {
             input.parse::<syn::Token![=]>()?;
             let value: syn::LitStr = input.parse()?;
-            return Ok(Self::Option(name.to_string(), Some(value.value())));
+            return Ok(Self::Option(name, Some(value.value())));
         }
         if !input.peek(syn::token::Paren) {
-            return Ok(Self::Option(name.to_string(), None));
+            return Ok(Self::Option(name, None));
         }
         let operands;
         syn::parenthesized!(operands in input);
@@ -593,12 +595,12 @@ impl syn::parse::Parse for Predicate {
             syn::punctuated::Punctuated::<Self, syn::Token![,]>::parse_terminated(&operands)?
                 .into_iter()
                 .collect();
-        match name.to_string().as_str() {
+        match name.as_str() {
             "all" => Ok(Self::All(operands)),
             "any" => Ok(Self::Any(operands)),
             "not" if operands.len() == 1 => Ok(Self::Not(Box::new(operands.remove(0)))),
             _ => Err(syn::Error::new(
-                name.span(),
+                ident.span(),
                 "expected `all`, `any` or `not` of one",
             )),
         }
@@ -3077,6 +3079,15 @@ cargo() {{
             "#[r#ignore = \"needs DATABASE_URL\"]",
             "#[r#cfg_attr(unix, r#ignore = \"needs DATABASE_URL\")]",
             "#[r#cfg_attr(windows, r#path = \"windows.rs\")]\n#[r#path = \"unix.rs\"]",
+            // And a `cfg`'s options: `r#test` is `test`, `r#all(…)` is
+            // `all(…)`.
+            "#[cfg(r#test)]",
+            "#[cfg(not(r#test))]",
+            "#[cfg(r#not(test))]",
+            "#[cfg(r#all(r#unix, r#not(r#windows)))]",
+            "#[cfg(r#any(r#windows, r#feature = \"live\"))]",
+            "#[cfg(r#target_os = \"linux\")]",
+            "#[cfg_attr(r#unix, r#ignore)]",
         ] {
             let written = attributes(raw);
             let plain = attributes(&raw.replace("r#", ""));

@@ -26,11 +26,12 @@
 //! `readable_file(…)` or `get_file::readable_file(…)` to the function of the
 //! module that the path names, through `crate`, `self`, `super` and the names
 //! that the caller's module brings in with `use`. Names are compared as Rust
-//! compares them, an attribute's too: `r#check` is `check`, and
-//! `#[r#cfg(test)]` is `#[cfg(test)]`. A type is known by its module as well
-//! as its name, wherever its `impl` is and however a path or a `use` names it.
-//! A field or an `impl` typed by std's `Arc`, `Box` or `Rc` is taken for the
-//! type that it points to only where its path names std's: from the root,
+//! compares them, an attribute's and a `cfg` option's too: `r#check` is
+//! `check`, `#[r#cfg(test)]` is `#[cfg(test)]`, and `#[cfg(not(r#test))]` is
+//! `#[cfg(not(test))]`. A type is known by its module as well as its name,
+//! wherever its `impl` is and however a path or a `use` names it. A field or
+//! an `impl` typed by std's `Arc`, `Box` or `Rc` is taken for the type that it
+//! points to only where its path names std's: from the root,
 //! `::std::sync::Arc<GetOrder>`, or by a name that a `use` of its module
 //! brings in from `std::sync::Arc`, `std::rc::Rc` or `std::boxed::Box`, or
 //! `alloc`'s, in every build without `test` that compiles the module, and
@@ -4998,6 +4999,32 @@ impl Other {
         let found = problems(&[("get_invoice", &local("use std::boxed::Box;"))]);
         if !found.is_empty() {
             wrong.push(format!("impl Queries for std's Box<GetInvoice>: {found:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_cfg_names_its_options_as_rustc_does() {
+        // The review of f686766: rustc reads `#[cfg(not(r#test))]` as
+        // `#[cfg(not(test))]`, and `r#all()` as `all()`, so the ask is in
+        // every build without `test`.
+        let mut wrong = Vec::new();
+        for (attribute, refused) in [
+            ("#[cfg(not(r#test))]", false),
+            ("#[cfg(r#not(test))]", false),
+            ("#[cfg(r#all())]", false),
+            ("#[cfg(any(r#test, not(r#test)))]", false),
+            // `r#test` is `test`, which no build without it has.
+            ("#[cfg(r#test)]", true),
+        ] {
+            let text = use_case(
+                &format!("{attribute}\n        {ASK}?;\n        {LOAD}"),
+                LOAD,
+            );
+            let found = problems(&[("get_invoice", &text)]);
+            if found.len() != usize::from(refused) {
+                wrong.push(format!("{attribute}: {}", found.len()));
+            }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
