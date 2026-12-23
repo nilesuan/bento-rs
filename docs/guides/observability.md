@@ -54,7 +54,7 @@ OpenTelemetry's settings are [its standard variables](https://opentelemetry.io/d
 | `SENTRY_DSN` | unset: Sentry is off | The Sentry project to report to. Keep it in your secret store, as it lets anyone send events to the project; it never reaches the logs. It must be `https://`, unless Sentry runs on this machine |
 | `SENTRY_ENVIRONMENT` | `production` (`development` in debug builds) | Such as `production` or `staging` |
 | `SENTRY_RELEASE` | `bento@<version>`, and `bento@<version>+<commit>` when the build named its commit | The release that issues are attributed to |
-| `RUST_LOG` | `info,sqlx::postgres::notice=warn` | What is logged, and so what stdout, OpenTelemetry and Sentry get. The AWS SDK's crates log nothing past `DEBUG`, whatever it says: at `TRACE` they would log each request whole, and through SES a request holds an email and its link ([ADR 0050](../adr/0050-hold-the-aws-sdk-at-debug.md)) |
+| `RUST_LOG` | `info,sqlx::postgres::notice=warn` | What is logged, and so what stdout, OpenTelemetry and Sentry get. The AWS SDK's crates log nothing past `DEBUG`, whatever it says: at `TRACE` they would log each request whole, and through SES a request holds an email and its link ([ADR 0050](../adr/0050-hold-the-aws-sdk-at-debug.md)). Nor is a caller's `baggage` header that cannot be read logged: OpenTelemetry's SDK would log it whole, up to 64 times |
 
 ## Name the commit
 

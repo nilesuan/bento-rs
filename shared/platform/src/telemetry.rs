@@ -15,9 +15,10 @@
 //!
 //! `RUST_LOG` filters what each of them gets, but the AWS SDK's crates
 //! record nothing past `DEBUG`, whatever it says: at `TRACE`, they would log
-//! each request whole (ADR 0050). Every request is traced by the server's
-//! middleware, which also calls [`continue_trace`], [`trace_id`] and
-//! [`report_errors`].
+//! each request whole (ADR 0050). Nor does OpenTelemetry's SDK record a
+//! caller's `baggage` header that it cannot read, which it would log whole,
+//! up to 64 times. Every request is traced by the server's middleware, which
+//! also calls [`continue_trace`], [`trace_id`] and [`report_errors`].
 
 use std::{future::Future, marker::PhantomData, sync::Arc, time::Duration};
 
