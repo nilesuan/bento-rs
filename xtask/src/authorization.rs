@@ -177,12 +177,19 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              builds leave out or move, a function or a method that some builds lack, a method \
              that the caller cannot name, that only a trait gives, or whose `self` the call \
              does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
-             method, or a type that the check cannot name. Instead, call the function by its \
-             path from `crate`, where it is defined, or a method that its type's own `impl` \
-             gives in every build, which takes `self` as the caller does, or ask in the use \
-             case itself. If it is one of the exceptions of ADR 0033, an identity flow that proves who the caller is or a use case that only the \
-             system or a bridge calls, say which in a comment on a line of its own above it: \
-             `{EXCEPTION} <reason>`.",
+             method, or a type that the check cannot name. Nor does a method of an `impl` that \
+             names its type with type arguments, as `impl<R: OrderRepository> GetOrder<R>` \
+             does, even the use case's own, called as `self.check(…)` or `Self::check(…)`: the \
+             check does not compare the type arguments of `impl`s, and a method of `impl \
+             GetOrder<u8>` is not every value's. Instead, call the function by its path from \
+             `crate`, where it is defined, or a method that its type's own `impl` gives in every \
+             build, one that names the type without type arguments and takes `self` as the \
+             caller does, or ask in the use case itself. A generic use case asks in itself, or \
+             calls a function of its module that takes the authorizer, by its path from \
+             `crate`: `crate::get_order::check(self.authorizer.as_ref(), actor).await?`. If it \
+             is one of the exceptions of ADR 0033, an identity flow that proves who the caller \
+             is or a use case that only the system or a bridge calls, say which in a comment on \
+             a line of its own above it: `{EXCEPTION} <reason>`.",
             file = function.file.display(),
             line = function.line,
             name = function.name(),
@@ -2826,6 +2833,68 @@ pub trait Queries {
             );
             let found = problems(&[("reorder", &text), ("wrapper", &wrapper)]);
             assert_eq!(found.len(), usize::from(refused), "{field}{found:#?}");
+        }
+    }
+
+    #[test]
+    fn a_generic_use_case_that_asks_through_its_own_impl_is_refused_with_how_to_fix_it() {
+        // The review of 2d34212: `main` passed a generic use case whose
+        // `execute` asks through a method of its own `impl`. The check does
+        // not compare the type arguments of `impl`s, so it refuses that
+        // call, as it does `impl Wrapper<u8>`'s, and its message says so.
+        let generic = |body: &str, check: &str| {
+            let text = use_case(body, check)
+                .replace(
+                    "pub struct GetInvoice {",
+                    "pub struct GetInvoice<R: InvoiceRepository> {",
+                )
+                .replace("invoices: Arc<dyn InvoiceRepository>,", "invoices: R,")
+                .replace(
+                    "impl GetInvoice {",
+                    "impl<R: InvoiceRepository> GetInvoice<R> {",
+                );
+            assert!(text.contains("invoices: R,"), "{text}");
+            text
+        };
+        for body in [
+            "self.check(actor, id).await",
+            "Self::check(self, actor, id).await",
+        ] {
+            let text = generic(body, ASK);
+            let found = problems(&[("get_invoice", &text)]);
+            assert_eq!(found.len(), 1, "{text}{found:#?}");
+            for advice in [
+                "a method of an `impl` that names its type with type arguments, as \
+                 `impl<R: OrderRepository> GetOrder<R>` does",
+                "even the use case's own, called as `self.check(…)` or `Self::check(…)`",
+                "A generic use case asks in itself, or calls a function of its module that takes \
+                 the authorizer, by its path from `crate`: \
+                 `crate::get_order::check(self.authorizer.as_ref(), actor).await?`",
+            ] {
+                assert!(found[0].contains(advice), "{advice}: {}", found[0]);
+            }
+        }
+        // What the message says to write passes: the ask in the use case
+        // itself, or a function of its module that takes the authorizer,
+        // called by its path from `crate`.
+        let function = "\nasync fn check(authorizer: &dyn Authorizer, actor: &Actor, id: u64) -> \
+                        Result<(), AppError> {\n    \
+                        authorizer.authorize(actor, &GET_INVOICE.on(invoice(id))).await\n}\n";
+        for text in [
+            generic(ASK, LOAD),
+            format!(
+                "{}{function}",
+                generic(
+                    "crate::get_invoice::check(self.authorizer.as_ref(), actor, id).await",
+                    LOAD
+                )
+            ),
+        ] {
+            assert_eq!(
+                problems(&[("get_invoice", &text)]),
+                Vec::<String>::new(),
+                "{text}"
+            );
         }
     }
 
