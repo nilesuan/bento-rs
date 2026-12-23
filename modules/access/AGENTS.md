@@ -17,7 +17,7 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
   - A variable's value, such as `${principal:Id}`, always matches literally. `principal:Role` and `principal:Group` hold lists, so neither can be a variable.
 - **Built-in roles and policies come from the code.** `InstallBuiltIns` runs at startup:
   - it creates what is missing, with its attachments in one transaction, and updates what changed;
-  - servers may start at once: a write that another server's came before fails with `access.changed_concurrently`, and the start reads that role or policy again ([ADR 0122](../../docs/adr/0122-read-a-built-in-again-when-another-server-wrote-it-first.md));
+  - servers may start at once, so a start writes with `install`, `sync` and `retire`, never `save`: each is refused, or does nothing, once what was read has changed, and the start reads it again ([ADR 0122](../../docs/adr/0122-read-a-built-in-again-when-another-server-wrote-it-first.md));
   - it retires only what the code names, never to be reused ([ADR 0032](../../docs/adr/0032-retire-built-ins-by-name.md)): a policy in `RETIRED_BUILT_IN_POLICIES` (`server/src/modules.rs`) is detached everywhere and deleted, a role in `RETIRED_ROLES` kept as an ordinary one. What it neither ships nor retires, or later revisions wrote, stays;
   - it attaches a built-in policy to its `attach_to` roles only when it creates one of them, so what an admin detached stays detached;
   - admins cannot write a policy under a built-in name (`access.built_in_policy`).
