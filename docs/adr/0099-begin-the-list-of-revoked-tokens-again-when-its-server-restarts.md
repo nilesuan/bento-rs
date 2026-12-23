@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amends [0026](0026-revoke-access-tokens.md) and [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md)
-- Amended by [0084](0084-limit-requests-to-every-route.md): before an access token is issued, the list begins over a connection of its own, so that a flood of tries to sign in holds up the check of no token
+- Amended by [0084](0084-limit-requests-to-every-route.md): before an access token is issued, the list begins over a connection of its own, so that a flood of tries to sign in holds up the check of no token; where the server there refuses to write, over the one that checks tokens too
 
 ## Context
 

@@ -1700,13 +1700,25 @@ mod behind_a_proxy {
 
     /// What the server that took over answers `INFO` with.
     fn info() -> String {
-        bulk(&format!("role:master\r\nrun_id:{NEW}\r\n"))
+        info_of(NEW)
+    }
+
+    /// What a primary of the run `run_id` answers `INFO` with.
+    fn info_of(run_id: &str) -> String {
+        bulk(&format!("role:master\r\nrun_id:{run_id}\r\n"))
     }
 
     /// Whether `list` refuses a token issued long after any list of these
     /// began.
     async fn refuses(list: &RedisRevokedTokens) -> Result<bool, kernel::AppError> {
-        let issued_at = Timestamp::now() + TimeDelta::hours(1);
+        refuses_one_of(list, Timestamp::now() + TimeDelta::hours(1)).await
+    }
+
+    /// Whether `list` refuses a token issued at `issued_at`.
+    async fn refuses_one_of(
+        list: &RedisRevokedTokens,
+        issued_at: Timestamp,
+    ) -> Result<bool, kernel::AppError> {
         list.is_revoked(Uuid::now_v7(), Some(SessionId::new()), issued_at)
             .await
     }
@@ -1801,9 +1813,61 @@ mod behind_a_proxy {
         })
     }
 
+    /// A server that has taken over, and refuses to write that the list
+    /// begins, as while it has too few replicas.
+    fn refusing_to_write() -> RedisCache {
+        server(|name, _| match name {
+            "MGET" => values("1", GONE, false),
+            "INFO" => info(),
+            "EVAL" => "-NOREPLICAS Not enough good replicas to write.\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        })
+    }
+
     /// A server that takes each command, and never answers.
     fn silent() -> RedisCache {
         server(|_, _| String::new())
+    }
+
+    /// After a failover, the connection that sign-ins use may still lead to
+    /// the server that was the primary, where the list goes on, while the one
+    /// that checks tokens has moved to the new one, which refuses to write.
+    /// What a sign-in finds there must not have the list begin once more for
+    /// the tokens that are checked here: each would be refused, however often
+    /// its client refreshed.
+    #[tokio::test]
+    async fn a_sign_in_on_the_server_that_is_gone_refuses_no_token_on_the_new_one() {
+        let gone = server(|name, _| match name {
+            "MGET" => values("1", GONE, false),
+            "INFO" => info_of(GONE),
+            _ => "+OK\r\n".to_owned(),
+        });
+        let list = RedisRevokedTokens::new(refusing_to_write()).with_begin_apart(gone);
+        // Here the instance counts the list from this second, which is over
+        // once it has refused the token.
+        let before = refuses_one_of(&list, Timestamp::now()).await;
+
+        let begun = list.begin().await;
+        let since = refuses_one_of(&list, Timestamp::now()).await;
+
+        assert!(before.expect("ask"), "a token from before is let in");
+        assert!(begun.is_ok(), "{begun:?}");
+        assert!(!since.expect("ask"), "refused, though never revoked");
+    }
+
+    /// Where neither connection may write that the list begins, what the
+    /// instance keeps for the checks is what a sign-in waits for: its token
+    /// works at once.
+    #[tokio::test]
+    async fn a_token_works_at_once_where_neither_connection_may_begin_the_list() {
+        let list = RedisRevokedTokens::new(refusing_to_write());
+        let list = list.with_begin_apart(refusing_to_write());
+
+        let begun = list.begin().await;
+        let refused = refuses_one_of(&list, Timestamp::now()).await;
+
+        assert!(begun.is_ok(), "{begun:?}");
+        assert!(!refused.expect("ask"), "refused, though never revoked");
     }
 
     /// Anyone can try to sign in, as often as they like, and each try has
