@@ -259,10 +259,9 @@ jobs:
       # path into a certificate in Sigstore's public logs. That suits a
       # public repository. A private one signs with a key instead, kept in
       # the release environment's secrets COSIGN_PRIVATE_KEY and
-      # COSIGN_PASSWORD, or publishes nothing: make the pair with
-      # `cosign generate-key-pair`, set each with `gh secret set <name>
-      # --env release`, then delete cosign.key and publish cosign.pub.
-      # Decided before anything is pushed.
+      # COSIGN_PASSWORD, or publishes nothing: docs/guides/new-project.md
+      # says in section 7 how to make the pair and set them. Decided before
+      # anything is pushed.
       - name: Choose how to sign
         id: signing
         env:
@@ -272,7 +271,7 @@ jobs:
           if [ -n "$KEY" ]; then
             echo "with=key" >> "$GITHUB_OUTPUT"
           elif [ "$PRIVATE" = true ]; then
-            echo "::error::A private repository signs with a key, so that its name stays out of Sigstore's public logs. Make one with cosign generate-key-pair, set COSIGN_PRIVATE_KEY and COSIGN_PASSWORD in the release environment (gh secret set COSIGN_PRIVATE_KEY --env release < cosign.key), then delete cosign.key and publish cosign.pub"
+            echo "::error::A private repository signs with a key, so that its name stays out of Sigstore's public logs. Make a key pair, and set COSIGN_PRIVATE_KEY and COSIGN_PASSWORD in the release environment, as docs/guides/new-project.md says in section 7"
             exit 1
           else
             echo "with=identity" >> "$GITHUB_OUTPUT"
