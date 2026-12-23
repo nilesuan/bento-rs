@@ -49,7 +49,7 @@ mod tests {
 
     use kernel::{AppError, Clock, FixedClock, SystemClock, TimeDelta, Timestamp};
     use notifications_domain::{
-        DeliveryError, Email, EmailAddress, Message, Notification, NotificationRepository,
+        Claim, DeliveryError, Email, EmailAddress, Message, Notification, NotificationRepository,
         NotificationStatus, Subject,
     };
     use notifications_infrastructure::InMemoryNotificationRepository;
@@ -74,13 +74,15 @@ mod tests {
     /// clock, so `now` is the real time.
     async fn outbox(now: Timestamp) -> InMemoryNotificationRepository {
         let outbox = InMemoryNotificationRepository::default();
-        for to in ["sent@example.com", "failed@example.com", "busy@example.com"] {
-            outbox.insert(&email(to, now)).await.unwrap();
-        }
         let lease = now + LEASE;
-        for mut claimed in outbox.claim_due(now, lease, 10).await.unwrap() {
-            let Message::Email(email) = claimed.message().clone();
-            match email.to().as_str() {
+        for to in ["sent@example.com", "failed@example.com", "busy@example.com"] {
+            let queued = email(to, now);
+            outbox.insert(&queued).await.unwrap();
+            let Claim::Due(mut claimed) = outbox.claim(queued.id(), now, lease).await.unwrap()
+            else {
+                panic!("due")
+            };
+            match to {
                 "sent@example.com" => claimed.record_delivery(now),
                 "failed@example.com" => {
                     claimed.record_failure(&DeliveryError::permanent("no such mailbox"), now);

@@ -52,6 +52,7 @@ mod queue {
             a_job_given_back_late_is_not_lost,
             a_job_passed_over_is_due_again_at_its_time_untried,
             a_job_given_back_forgets_that_it_was_passed_over,
+            a_job_put_off_forgets_that_it_was_passed_over,
             a_job_passed_over_late_is_not_lost,
             pushing_a_job_again_does_not_fail,
             push_says_whether_a_job_pushed_while_claimed_runs_again,
@@ -438,7 +439,7 @@ mod queue {
 
         queue
             .queue
-            .pass_over(&second, queue.now() + WAIT, since)
+            .pass_over(&second, queue.now() + WAIT, Some(since))
             .await
             .expect("pass over");
 
@@ -466,7 +467,7 @@ mod queue {
         let passed = queue.claim_one().await;
         queue
             .queue
-            .pass_over(&passed, queue.now(), passed_over_at(queue))
+            .pass_over(&passed, queue.now(), Some(passed_over_at(queue)))
             .await
             .expect("pass over");
         let tried = queue.claim_one_given_back(&passed).await;
@@ -485,6 +486,34 @@ mod queue {
         );
     }
 
+    /// A worker that knows the job's kind has seen it, though its handler
+    /// could not run it yet.
+    async fn a_job_put_off_forgets_that_it_was_passed_over(queue: &Queue) {
+        queue.push(&job_at(queue.now())).await;
+        let passed = queue.claim_one().await;
+        let since = passed_over_at(queue);
+        queue
+            .queue
+            .pass_over(&passed, queue.now(), Some(since))
+            .await
+            .expect("pass over");
+        let seen = queue.claim_one_given_back(&passed).await;
+        assert_eq!(seen.job().passed_over_at(), Some(since));
+
+        queue
+            .queue
+            .pass_over(&seen, queue.now(), None)
+            .await
+            .expect("put off");
+
+        let again = queue.claim_one_given_back(&seen).await;
+        assert_eq!(
+            (again.job().attempts(), again.job().passed_over_at()),
+            (1, None),
+            "neither claim was a try"
+        );
+    }
+
     async fn a_job_passed_over_late_is_not_lost(queue: &Queue) {
         let job = job_at(queue.now());
         queue.push(&job).await;
@@ -497,12 +526,12 @@ mod queue {
         let since = passed_over_at(queue);
         queue
             .queue
-            .pass_over(&late, queue.now(), since)
+            .pass_over(&late, queue.now(), Some(since))
             .await
             .expect("late pass over");
         queue
             .queue
-            .pass_over(&current, queue.now(), since)
+            .pass_over(&current, queue.now(), Some(since))
             .await
             .expect("pass over");
 
@@ -1003,6 +1032,7 @@ mod unique {
             a_key_is_free_again_once_its_job_fails_for_good,
             a_key_is_free_again_once_its_job_dies_out_of_tries,
             a_job_given_back_keeps_its_key,
+            a_job_put_off_keeps_its_key,
             an_expired_key_is_free,
             dispatches_made_at_once_queue_one_job,
         ];
@@ -1231,6 +1261,21 @@ mod unique {
             second, first,
             "the id of the job that waits to be tried again"
         );
+        jobs.nothing_else_due().await;
+    }
+
+    async fn a_job_put_off_keeps_its_key(jobs: &Unique) {
+        let first = jobs.dispatch(SWEEP, "reports/1").await;
+        let running = jobs.claim_one().await;
+        let wait = std::time::Duration::from_secs(60);
+        let busy = AppError::too_many_requests("reports.busy", "the store asks to wait", wait);
+        let Outcome::PutOff { .. } = jobs.finish(&running, Err(busy)).await else {
+            panic!("put off")
+        };
+
+        let second = jobs.dispatch(SWEEP, "reports/1").await;
+
+        assert_eq!(second, first, "the id of the job that was put off");
         jobs.nothing_else_due().await;
     }
 

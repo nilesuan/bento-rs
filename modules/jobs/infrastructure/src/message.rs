@@ -63,13 +63,16 @@ impl Body {
         }
     }
 
-    /// `job`, which a worker that does not know its kind has claimed and
-    /// passes over, due again at `run_at`: without the try the claim
-    /// counted, and passed over since `since`.
-    pub(crate) fn passed_over(job: &QueuedJob, run_at: Timestamp, since: Timestamp) -> Self {
+    /// `job`, given back untried, due again at `run_at`: without the try the
+    /// claim counted, and passed over since `since`, if at all.
+    pub(crate) fn passed_over(
+        job: &QueuedJob,
+        run_at: Timestamp,
+        since: Option<Timestamp>,
+    ) -> Self {
         Self {
             tries: job.attempts().saturating_sub(1),
-            passed_over_at: Some(since),
+            passed_over_at: since,
             ..Self::of(job, run_at, job.last_error())
         }
     }
@@ -192,9 +195,12 @@ mod tests {
             None,
         );
 
-        let text =
-            serde_json::to_string(&Body::passed_over(&job, at(123_456_789), at(123_456_000)))
-                .unwrap();
+        let text = serde_json::to_string(&Body::passed_over(
+            &job,
+            at(123_456_789),
+            Some(at(123_456_000)),
+        ))
+        .unwrap();
 
         assert_eq!(
             text,
@@ -259,7 +265,7 @@ mod tests {
             None,
         );
 
-        let text = serde_json::to_string(&Body::passed_over(&claimed, at, since)).unwrap();
+        let text = serde_json::to_string(&Body::passed_over(&claimed, at, Some(since))).unwrap();
         let passed: Body = serde_json::from_str(&text).unwrap();
         let next = passed.into_job(at, 1);
 

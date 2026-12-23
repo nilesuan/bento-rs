@@ -85,9 +85,11 @@ impl DeleteUser {
             .await?
             .ok_or(UserError::NotFound)?;
 
-        // The job first: if queuing it fails, nothing has changed, and the
-        // admin can try again. Once it is queued, it finishes the erasure
-        // even if ending the sessions or deleting the account here fails.
+        // The job first: if queuing it fails, this has changed nothing, and
+        // the admin can try again. The queue may have taken the job all the
+        // same, and then the job erases the user, as they asked. Once it is
+        // queued, it finishes the erasure even if ending the sessions or
+        // deleting the account here fails.
         let erase = UserToErase {
             user_id: id,
             email: user.email().as_str().to_owned(),
