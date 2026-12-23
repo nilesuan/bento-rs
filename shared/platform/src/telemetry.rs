@@ -205,16 +205,16 @@ pub fn continue_trace<'h>(span: &Span, header: impl Fn(&str) -> Option<&'h str>)
     let _ = span.set_parent(parent);
 }
 
-/// What it takes to link to `span` later: the headers that
-/// `OTEL_PROPAGATORS` names, as a request to another service would carry
-/// them. Empty while traces are not exported. A queued job keeps them, so
-/// that each of its tries can link to the trace that queued it.
+/// What it takes to link to `span` later: the headers of W3C Trace Context,
+/// `traceparent` and `tracestate`, whatever `OTEL_PROPAGATORS` says. Empty
+/// while traces are not exported. A queued job keeps them, so that each of
+/// its tries can link to the trace that queued it.
+///
+/// Never `baggage`, in which a caller may send anything: a link has no use
+/// for it (ADR 0124).
 pub fn trace_headers(span: &Span) -> Vec<(String, String)> {
-    let context = span.context();
     let mut headers = Injected::default();
-    global::get_text_map_propagator(|propagator| {
-        propagator.inject_context(&context, &mut headers);
-    });
+    TraceContextPropagator::new().inject_context(&span.context(), &mut headers);
     headers.0
 }
 
@@ -226,7 +226,7 @@ pub fn trace_headers(span: &Span) -> Vec<(String, String)> {
 /// entered.
 pub fn link_trace<'h>(span: &Span, header: impl Fn(&str) -> Option<&'h str>) {
     let headers = Headers(header, PhantomData);
-    let context = global::get_text_map_propagator(|propagator| propagator.extract(&headers));
+    let context = TraceContextPropagator::new().extract(&headers);
     let linked = context.span().span_context().clone();
     if linked.is_valid() {
         span.add_link(linked);
@@ -615,12 +615,11 @@ mod tests {
     use std::{collections::BTreeSet, error::Error as _};
 
     use opentelemetry::{
+        baggage::BaggageExt as _,
         logs::{AnyValue, Severity},
         trace::{SpanKind, Status},
     };
-    use opentelemetry_sdk::{
-        logs::InMemoryLogExporter, propagation::TraceContextPropagator, trace::InMemorySpanExporter,
-    };
+    use opentelemetry_sdk::{logs::InMemoryLogExporter, trace::InMemorySpanExporter};
     use sentry::protocol::{Breadcrumb, Event};
 
     use super::*;
@@ -762,10 +761,19 @@ mod tests {
         assert_eq!(event.name, "found");
     }
 
+    /// Sets the propagators that `OTEL_PROPAGATORS` names by default. They
+    /// are the whole process's, so every test that needs some sets these.
+    fn propagate_by_default() {
+        global::set_text_map_propagator(propagator(Propagators {
+            trace_context: true,
+            baggage: true,
+        }));
+    }
+
     #[test]
     fn a_request_continues_its_callers_trace() {
         let (providers, spans, _) = in_memory();
-        global::set_text_map_propagator(TraceContextPropagator::new());
+        propagate_by_default();
 
         let mut id = None;
         with_layers(&providers, false, || {
@@ -789,14 +797,18 @@ mod tests {
     #[test]
     fn a_trace_written_down_can_be_linked_to_later() {
         let (providers, spans, _) = in_memory();
-        global::set_text_map_propagator(TraceContextPropagator::new());
+        propagate_by_default();
 
         let mut written = Vec::new();
         with_layers(&providers, false, || {
             let request = tracing::info_span!("request");
-            continue_trace(&request, |name| {
-                (name == "traceparent").then_some(TRACEPARENT)
+            continue_trace(&request, |name| match name {
+                "traceparent" => Some(TRACEPARENT),
+                "baggage" => Some("k=v"),
+                _ => None,
             });
+            let context = request.context();
+            assert!(context.baggage().get("k").is_some(), "the request has it");
             written = trace_headers(&request);
         });
         with_layers(&providers, false, || {
@@ -1137,7 +1149,7 @@ mod tests {
     #[test]
     fn a_requests_errors_carry_its_name_tags_and_trace() {
         let (providers, _, _) = in_memory();
-        global::set_text_map_propagator(TraceContextPropagator::new());
+        propagate_by_default();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
