@@ -73,7 +73,7 @@ async fn create(app: &TestApp, admin: &TestUser, name: &str) -> Account {
 }
 
 /// The service account `id`, with an access token bought with `secret`.
-async fn signed_in(app: &TestApp, id: &str, secret: &str) -> TestUser {
+pub async fn signed_in(app: &TestApp, id: &str, secret: &str) -> TestUser {
     let response = token(
         app,
         "grant_type=client_credentials",

@@ -73,7 +73,7 @@ tests/support/         what the tests that run the binary share: a database of t
   - `advance(by)` moves the app's clock on, `now()` reads it, and `sweep()` deletes what is past its retention period, as the `Sweeper` does;
   - GraphiQL and introspection are off, as in a deployment that sets neither: `TestApp::with_graphql(graphiql, introspection)` turns them on.
 
-  A new route or GraphQL field gets a test there, for REST and for GraphQL.
+  A new route or GraphQL field gets a test there, for REST and for GraphQL, and a row in `tests/api/refusals.rs` for each action that it asks for, which checks that a caller whom no policy allows it is refused ([testing](../docs/testing.md#writing-tests)).
 - **GraphiQL's page loads only the files it names by exact version and `integrity` hash**, which `POLICY`, in `src/graphiql.rs`, names too, with the hash of the page's own script. A change to the page, a version or a hash changes both, as [ADR 0076](../docs/adr/0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) says; `tests/api/graphiql.rs` checks that they agree.
 - **GraphiQL reads the schema with the page's own query**: graphql-js's, with its fragment `TypeRef` cut to 4 `ofType`, 10 fields deep, since GraphiQL's own is 15 deep and every operation is held to 10. `tests/api/graphiql.rs` sends it, and fails when a type in the schema is wrapped in more than 4 lists and non-nulls, such as `[[String!]!]!`, as GraphiQL would then build no schema from what the query reads.
 - **`schema.graphql`** is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` when the GraphQL schema changes. Never edit it by hand.

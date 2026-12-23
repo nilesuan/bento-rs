@@ -10,7 +10,7 @@ use users_domain::jobs::ERASE_USER_DATA;
 use crate::support::{TestApp, TestUser};
 
 /// Queues a job that can never succeed: its payload names no content.
-async fn doomed(app: &TestApp) -> String {
+pub async fn doomed(app: &TestApp) -> String {
     let job = NewJob::new(DELETE_CONTENT, &json!({ "key": "../etc" })).expect("a payload");
     app.enqueue(job).await.to_string()
 }

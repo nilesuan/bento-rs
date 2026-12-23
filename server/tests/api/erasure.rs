@@ -441,7 +441,7 @@ async fn a_deleted_user_leaves_nothing_behind_in_any_module() {
             .status,
         StatusCode::NOT_FOUND
     );
-    assert!(app.no_file_content(), "its content is gone too");
+    assert_eq!(app.file_contents(), 0, "its content is gone too");
     // Bob kept his.
     assert_eq!(
         app.get_as(&bob, "/api/v1/users/me").await.status,
@@ -585,7 +585,7 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
         let found = app.get_as(&admin, &uri).await;
         assert_eq!(found.status, StatusCode::NOT_FOUND, "{uri}: {found:?}");
     }
-    assert!(app.no_file_content());
+    assert_eq!(app.file_contents(), 0);
     assert!(
         app.emails()
             .await
