@@ -171,7 +171,14 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        for finding in xtask::migrations::lint(&migration.module, &modules, &sql) {
+        // With `--all`, a merged migration may break a newer rule: it cannot
+        // change to follow it.
+        let findings = if all {
+            xtask::migrations::lint_merged(migration, &modules, &sql)
+        } else {
+            xtask::migrations::lint(&migration.module, &modules, &sql)
+        };
+        for finding in findings {
             problems += 1;
             eprintln!(
                 "- {}:{}: {}\n",
