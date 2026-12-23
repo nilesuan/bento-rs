@@ -1280,9 +1280,9 @@ mod tests {
                 .map(|attempt| jobs_domain::retry_delay(id, attempt))
                 .fold(TimeDelta::zero(), |sum, wait| sum + wait);
             assert!(
-                waited >= entries_last + TimeDelta::minutes(30),
-                "its last try comes {waited} after its first: half an hour past its \
-                 entries' time at least, for a worker whose clock is behind"
+                waited >= entries_last + TimeDelta::hours(1),
+                "its last try comes {waited} after its first: an hour past its \
+                 entries' time at least, for a worker whose clock is up to an hour behind"
             );
         }
     }
