@@ -445,6 +445,15 @@ impl JobHandler for EraseUserData {
                     user.id = %user.id,
                     "a deleted user's data is erased in every module; the erasure has finished"
                 );
+            } else if let Ok(None) = self.erasures.erasure(id).await {
+                // A last pass that an earlier release queued, for a deletion
+                // that it served, its first pass included, which noted
+                // nothing; or one run again once the sweep has deleted the
+                // record of its erasure: none goes on.
+                tracing::info!(
+                    user.id = %user.id,
+                    "a deleted user's data is erased in every module; no erasure of the user is noted, so none goes on"
+                );
             } else {
                 tracing::info!(
                     user.id = %user.id,
@@ -510,12 +519,16 @@ fn finished_meanwhile(id: Uuid, erasure: Uuid) {
 
 #[cfg(test)]
 mod tests {
-    use std::{pin::Pin, sync::Mutex};
+    use std::{
+        pin::Pin,
+        sync::{LazyLock, Mutex},
+    };
 
     use kernel::{
         Author, ChangeFilter, ErrorKind, FixedClock, Page, PageRequest, SystemClock, Timestamp,
         testing::{FakeAuthorizer, FakeJobs, FakeUserEraser},
     };
+    use tracing::instrument::WithSubscriber as _;
     use users_domain::{ChangeLog, Email, Erasure, User, jobs::ERASE_USER_DATA};
     use users_infrastructure::InMemoryUserRepository;
 
@@ -935,6 +948,120 @@ mod tests {
                     .map(|erasure| erasure.latest_pass),
                 latest.map(Some),
                 "only the latest last pass ends the erasure: {noted}, {latest:?}"
+            );
+        }
+    }
+
+    /// The messages of the events logged in a future that has its
+    /// [`subscriber`](Self::subscriber).
+    #[derive(Clone, Default)]
+    struct Logged(Arc<Mutex<Vec<String>>>);
+
+    /// Two subscribers that listen to everything, and keep nothing.
+    /// `tracing` asks who listens to a call site once, as it is first
+    /// reached, and keeps the answer. While the process has one subscriber,
+    /// it asks only the thread that gets there, which may be another test's,
+    /// without any: the event would then be lost to the test that looks for
+    /// it. With these it asks them all.
+    static LISTENERS: LazyLock<[tracing::Dispatch; 2]> =
+        LazyLock::new(|| [(); 2].map(|()| tracing::Dispatch::new(Logged::default())));
+
+    impl Logged {
+        fn subscriber(&self) -> tracing::Dispatch {
+            LazyLock::force(&LISTENERS);
+            tracing::Dispatch::new(self.clone())
+        }
+
+        fn messages(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    impl tracing::Subscriber for Logged {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(Option<String>);
+
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = Some(format!("{value:?}"));
+                    }
+                }
+            }
+
+            let mut message = Message(None);
+            event.record(&mut message);
+            self.0.lock().unwrap().extend(message.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A last pass says whether the erasure has finished, goes on, or was
+    /// never noted: as for a last pass that the earlier release queued for
+    /// a deletion that it served, its first pass included, which noted
+    /// nothing, and after which nothing goes on.
+    #[tokio::test]
+    async fn a_last_pass_says_when_no_erasure_of_the_user_is_noted() {
+        let due = "2026-01-01T00:02:05Z";
+        for (noted, latest, said) in [
+            (
+                false,
+                None,
+                "no erasure of the user is noted, so none goes on",
+            ),
+            (true, None, "the erasure has finished"),
+            (
+                true,
+                Some(Uuid::now_v7()),
+                "the erasure goes on until its first pass and its latest last pass have succeeded, unless another run of this pass has ended it",
+            ),
+        ] {
+            let users = Arc::new(InMemoryUserRepository::default());
+            let ada = registered(&users).await;
+            if noted {
+                let erasure = begun(&users, ada).await;
+                if let Some(pass) = latest {
+                    assert!(
+                        users
+                            .set_latest_pass(UserId::from_uuid(ada), erasure, pass, true)
+                            .await
+                            .unwrap()
+                    );
+                }
+            }
+            let jobs = Arc::new(FakeJobs::new());
+            let logged = Logged::default();
+
+            handler(users.clone(), &jobs, Vec::new())
+                .handle(&job(&last_pass(ada, due)))
+                .with_subscriber(logged.subscriber())
+                .await
+                .unwrap();
+
+            let erased = "a deleted user's data is erased in every module";
+            assert_eq!(
+                logged
+                    .messages()
+                    .into_iter()
+                    .filter(|message| message.starts_with(erased))
+                    .collect::<Vec<_>>(),
+                [format!("{erased}; {said}")],
+                "{noted}, {latest:?}"
             );
         }
     }
