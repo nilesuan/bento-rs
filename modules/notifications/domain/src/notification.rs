@@ -116,8 +116,9 @@ pub struct SenderRefusal {
 }
 
 impl SenderRefusal {
-    /// How long a process sends no email once the provider has refused its
-    /// sender: it would refuse each, and a mail server may lock out whoever
+    /// How long, once the provider has refused its sender, a process tries
+    /// no email that [may wait](Notification::may_wait_for_sender): the
+    /// provider would refuse each, and a mail server may lock out whoever
     /// fails to sign in again and again.
     pub const PAUSE: TimeDelta = TimeDelta::minutes(1);
 }
@@ -150,10 +151,10 @@ impl Notification {
     /// How long it waits after its first try fails: see [`Self::wait_after`].
     const FIRST_WAIT: TimeDelta = TimeDelta::milliseconds(7_500);
 
-    /// How long after it was made a notification may still wait for a
+    /// How long a notification may wait, from when it was made, for a
     /// provider that refuses the sender. Long enough for someone to notice
-    /// and fix the setting, while its contents, which may hold a working
-    /// link, are kept no longer than that.
+    /// and fix the setting, but no longer, since its contents may hold a
+    /// working link.
     pub const LONGEST_WAIT_FOR_SENDER: TimeDelta = TimeDelta::hours(24);
 
     /// How soon, and how late, it is due again once the provider has refused
@@ -232,8 +233,8 @@ impl Notification {
     ///
     /// Once the provider has refused the sender, whose fault that is, the
     /// try does not count. It is due again after as long as it has waited
-    /// since it was made, from 1 minute to 15, and one that has waited
-    /// [`Self::LONGEST_WAIT_FOR_SENDER`] is given up on.
+    /// since it was made, from 1 minute to 15, or given up on if it [may
+    /// wait no longer](Self::may_wait_for_sender).
     pub fn record_failure(&mut self, error: &DeliveryError, now: Timestamp) {
         let due_at = match error.kind {
             DeliveryErrorKind::Permanent => None,
@@ -243,7 +244,7 @@ impl Notification {
             DeliveryErrorKind::SenderRefused(_) => {
                 self.attempts = self.attempts.saturating_sub(1);
                 let waited = now - self.created_at;
-                (waited < Self::LONGEST_WAIT_FOR_SENDER)
+                self.may_wait_for_sender(now)
                     .then(|| now + waited.clamp(Self::SOONEST_FOR_SENDER, Self::LATEST_FOR_SENDER))
             }
         };
@@ -254,6 +255,14 @@ impl Notification {
             }
             None => self.give_up(&error.reason),
         }
+    }
+
+    /// Whether it may still wait at `now` for a provider that refuses the
+    /// sender. One that has waited [`Self::LONGEST_WAIT_FOR_SENDER`] may
+    /// not: it is tried once more, whatever the provider last said, and
+    /// given up on if that is a refusal of the sender again.
+    pub fn may_wait_for_sender(&self, now: Timestamp) -> bool {
+        now - self.created_at < Self::LONGEST_WAIT_FOR_SENDER
     }
 
     /// How long a notification waits once `tries` tries have failed: the
@@ -636,9 +645,11 @@ mod tests {
             let (kept, at, _) = refused_after(waited);
             assert_eq!(kept.status(), NotificationStatus::Pending, "{waited}");
             assert_eq!((kept.next_attempt_at() - at).num_seconds(), wait);
+            assert!(kept.may_wait_for_sender(at), "{waited}");
         }
 
-        let (given_up, _, lease) = refused_after(day);
+        let (given_up, at, lease) = refused_after(day);
+        assert!(!given_up.may_wait_for_sender(at));
         assert_eq!(given_up.status(), NotificationStatus::Failed);
         assert_eq!(body(&given_up), "", "given up on, it keeps no body");
         assert_eq!(given_up.attempts(), 0, "no try of its own failed");

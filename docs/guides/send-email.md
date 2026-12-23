@@ -204,9 +204,9 @@ Delivery is at least once. An email can go out twice if the server stops between
 A provider that does not accept your key, password, account or address refuses every email until you put that right. So the server keeps the emails, and sends them once it does ([ADR 0102](../adr/0102-keep-emails-while-the-provider-refuses-the-sender.md)):
 
 - **The log says so**, in an error with the `provider` and the `status`: `the email provider refuses the sender: emails wait in the outbox until its key, its password or what it may do is put right`. The provider's own words are in `last_error`, with the email that it refused: the query above shows them.
-- **After a refusal, a process sends nothing for a minute**, then tries again with the first email that is due. Each email waits for as long as it has waited already, from 1 minute to 15, and no attempt counts.
+- **After a refusal, a process holds every email for a minute**, then tries again with the first that is due. Each email waits for as long as it has waited already, from 1 minute to 15, and no attempt counts.
 - **Put the cause right.** For a new key or password, change the setting and restart the processes that run the workers. A permission, a domain or a plan is put right at the provider, and needs no restart. The emails then go within about 15 minutes.
-- **An email waits for 24 hours at most**, then fails as a refused one does. A password reset's link works for an hour, so after a longer wait it has expired when it arrives, and the user asks for another.
+- **An email waits for 24 hours at most.** Then it is tried once more, whatever the provider said of others, and fails as a refused one does if the provider still refuses the sender. A password reset's link works for an hour, so after a longer wait it has expired when it arrives, and the user asks for another.
 
 Some providers refuse the sender with a status that says only that the email was refused. Each email then fails at once: with SES's API, from an identity that it has not verified; with its relay, also while a policy forbids the send; with Postmark, while your account is not approved; and with Mailchimp, until your domain is verified.
 

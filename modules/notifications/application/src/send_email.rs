@@ -55,12 +55,13 @@ pub(crate) fn job_for(id: NotificationId) -> Result<NewJob, AppError> {
 ///
 /// A provider that refuses the sender, as when its key was revoked, would
 /// refuse every other email too (ADR 0102). So an ERROR says so, and for
-/// [`SenderRefusal::PAUSE`] this process sends none: an email whose job
+/// [`SenderRefusal::PAUSE`] this process tries none: an email whose job
 /// comes meanwhile waits as the refused one does, unsent. Neither the
 /// emails nor their jobs lose a try, and the first job to come after the
-/// pause tries again. So the emails go once someone has fixed the setting,
-/// unless one has waited for [`Notification::LONGEST_WAIT_FOR_SENDER`] by
-/// then: it is given up on.
+/// pause tries again. So the emails go once someone has fixed the setting.
+/// One that has waited for [`Notification::LONGEST_WAIT_FOR_SENDER`] is
+/// tried once more, even in a pause, which another's refusal began, and
+/// given up on if the provider refuses the sender then too.
 ///
 /// The tries are those at sending the email: one that the outbox fails
 /// before the send counts for neither the email nor its job, which is put
@@ -135,17 +136,23 @@ impl SendEmail {
 
         // One claimed again after its last try, which never ended, is given
         // up on instead, unsent.
-        let mut sender_refused = false;
+        let mut waits_for_sender = false;
         if notification.start_try() {
-            let outcome = match self.pause.at(self.clock.now()) {
+            let now = self.clock.now();
+            let refusal = self.pause.at(now);
+            let (outcome, now) = match refusal.filter(|_| notification.may_wait_for_sender(now)) {
                 // The provider would refuse this one too. Its try, never
                 // saved, is taken back as if it had.
                 Some(refusal) => {
                     let reason = format!("not sent: {refusal}");
-                    Err(DeliveryError::sender_refused(refusal, reason))
+                    let refused = DeliveryError::sender_refused(refusal, reason);
+                    (Err(refused), now)
                 }
                 None => match self.start(&notification, lease, ends).await {
-                    Ok(Some(held)) => self.hand_over(&notification, deadline, held).await,
+                    Ok(Some(held)) => {
+                        let outcome = self.hand_over(&notification, deadline, held).await;
+                        (outcome, self.clock.now())
+                    }
                     Ok(None) => {
                         self.take_back(notification, lease).await;
                         return Err(not_held(id));
@@ -156,12 +163,12 @@ impl SendEmail {
                     }
                 },
             };
-            let now = self.clock.now();
             match outcome {
                 Ok(()) => notification.record_delivery(now),
                 Err(err) => {
-                    sender_refused = matches!(err.kind, DeliveryErrorKind::SenderRefused(_));
                     notification.record_failure(&err, now);
+                    waits_for_sender = matches!(err.kind, DeliveryErrorKind::SenderRefused(_))
+                        && notification.status() == NotificationStatus::Pending;
                 }
             }
         }
@@ -175,8 +182,10 @@ impl SendEmail {
             );
         }
         let saved = match saved {
-            // Nothing was sent, so its job loses no try for it either.
-            Err(err) if sender_refused => return Err(self.outbox_failed(id, job, err)),
+            // Nothing was sent, so its job loses no try for it either. The
+            // job of an email given up on does: if only the answer was lost,
+            // the job dies at its next try, and would end well at its first.
+            Err(err) if waits_for_sender => return Err(self.outbox_failed(id, job, err)),
             saved => saved?,
         };
         if !saved {
@@ -188,7 +197,7 @@ impl SendEmail {
         match notification.status() {
             NotificationStatus::Sent => Ok(()),
             NotificationStatus::Failed => Err(NotificationError::GivenUp(id).into()),
-            NotificationStatus::Pending if sender_refused => {
+            NotificationStatus::Pending if waits_for_sender => {
                 let wait = notification.next_attempt_at() - now;
                 let retry_after = wait.to_std().unwrap_or_default();
                 Err(NotificationError::SenderRefused { retry_after }.into())
@@ -222,8 +231,7 @@ impl SendEmail {
     }
 
     /// Hands `notification`, `held` through its send, to the provider. If
-    /// that refuses the sender, this process sends no other email for a
-    /// while.
+    /// that refuses the sender, the [`Pause`] begins, unless one is on.
     async fn hand_over(
         &self,
         notification: &Notification,
@@ -294,14 +302,14 @@ impl SendEmail {
     }
 }
 
-/// The last refusal of the sender, and when it came: for
-/// [`SenderRefusal::PAUSE`] from then on, the process sends no email. All
-/// its jobs share this.
+/// The last refusal of the sender that began a pause, and when it came: for
+/// [`SenderRefusal::PAUSE`] from then on, the process holds the emails that
+/// may wait. All its jobs share this.
 #[derive(Debug, Clone, Default)]
 struct Pause(Arc<Mutex<Option<(SenderRefusal, Timestamp)>>>);
 
 impl Pause {
-    /// The refusal that has the process send nothing at `now`, if any.
+    /// The refusal for which the process holds emails at `now`, if any.
     fn at(&self, now: Timestamp) -> Option<SenderRefusal> {
         Self::in_force(*self.lock(), now)
     }
@@ -855,6 +863,8 @@ mod tests {
         NotHeld,
         /// The count of its try is saved, and nothing after that.
         DownOnceCounted,
+        /// What became of its try is saved, but the outbox's answer is lost.
+        LastAnswerLost,
         /// The outbox saves nothing more.
         Down,
     }
@@ -929,6 +939,9 @@ mod tests {
             match self.mishap {
                 Mishap::Erased if first => assert_eq!(erase(&self.outbox, ADA).await, 1),
                 Mishap::AnswerLost if first => {
+                    return Err(AppError::internal("the connection broke"));
+                }
+                Mishap::LastAnswerLost if !first => {
                     return Err(AppError::internal("the connection broke"));
                 }
                 _ => {}
@@ -1222,6 +1235,7 @@ mod tests {
         let send = sending_by(&clock, Arc::new(outbox.clone()), &provider);
         let ids = [queue(&outbox, ADA).await, queue(&outbox, ADA).await];
         clock.advance(minutes(24 * 60));
+        let traced = TracedErrors::start();
 
         for id in ids {
             let err = send.handle(&job(id, 1)).await.unwrap_err();
@@ -1229,11 +1243,61 @@ mod tests {
             assert_eq!(err.retry_after(), None, "its job dies");
         }
 
-        assert_eq!(provider.asked(), 1, "the other is given up on untried");
+        assert_eq!(provider.asked(), 2, "each has a last try");
+        assert_eq!(traced.events().len(), 1);
         for stored in outbox.all() {
             assert_eq!(stored.status(), NotificationStatus::Failed);
             assert_eq!(body(&stored), "", "given up on, it keeps no body");
+            let reason = stored.last_error().expect("the provider's words");
+            assert!(reason.starts_with("SendGrid answered 401"), "{reason}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_email_that_waited_a_day_is_not_given_up_on_for_what_another_was_told() {
+        let outbox = InMemoryNotificationRepository::default();
+        let clock = Arc::new(MovingClock::default());
+        let provider = Arc::new(Provider::default());
+        let send = sending_by(&clock, Arc::new(outbox.clone()), &provider);
+        let old = queue(&outbox, ADA).await;
+        clock.advance(minutes(24 * 60));
+        let refused = queue_by(clock.clone(), &outbox, ADA).await;
+        let new = queue_by(clock.clone(), &outbox, ADA).await;
+        send.handle(&job(refused, 1)).await.unwrap_err();
+        // As when only that one's recipient was refused.
+        provider.accepts.store(true, Ordering::SeqCst);
+
+        send.handle(&job(old, 1)).await.unwrap();
+
+        assert_eq!(provider.mailbox.take().len(), 1);
+        let err = send.handle(&job(new, 1)).await.unwrap_err();
+        assert_eq!(err.code(), "notifications.sender_refused", "it may wait");
+        assert_eq!(provider.asked(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_job_of_an_email_given_up_on_after_a_day_dies_though_the_outbox_lost_its_answer() {
+        let outbox = InMemoryNotificationRepository::default();
+        let clock = Arc::new(MovingClock::default());
+        let provider = Arc::new(Provider::default());
+        let losing = With::mishap(&outbox, Mishap::LastAnswerLost);
+        let id = queue(&outbox, ADA).await;
+        clock.advance(minutes(24 * 60));
+
+        let err = sending_by(&clock, losing, &provider)
+            .handle(&job(id, 1))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(err.retry_after(), None, "a try of the job, so that it dies");
+        assert_eq!(outbox.all()[0].status(), NotificationStatus::Failed);
+        let err = sending_by(&clock, Arc::new(outbox), &provider)
+            .handle(&job(id, 2))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "notifications.given_up");
+        assert_eq!(err.retry_after(), None);
     }
 
     #[tokio::test]

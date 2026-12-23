@@ -207,7 +207,8 @@ mod tests {
             let provider = "smtp";
             let refusal = SenderRefusal { provider, status };
             assert_eq!(err.kind, SenderRefused(refusal), "{err:?}");
-            assert!(err.reason.contains(&reply[4..]), "{}", err.reason);
+            let (_, words) = reply.split_once(' ').unwrap();
+            assert!(err.reason.contains(words), "{}", err.reason);
         }
         server.answer("AUTH", "454 4.7.0 Temporary authentication failure");
         let err = sender.send(&email(), later()).await.unwrap_err();

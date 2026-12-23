@@ -69,7 +69,7 @@ return Err(AppError::too_many_requests(
 ));
 ```
 
-The job is due again then, a second to a day later, and this one did not count as a try: `job.attempt()` is the same the next time. Nothing else bounds how often a job is put off, so decide in the handler when to give up, such as by the age of what it works on, and return another error then. `SendEmail`, in the notifications module, puts its job off until its email is due, when another job is sending it or has just tried it, and when the outbox fails before the send, for as long as the job has waited since it was queued, from 15 seconds to 5 minutes ([ADR 0103](../adr/0103-send-email-through-jobs.md)). It does so too while the email's provider refuses the sender, and gives up once the email is a day old ([ADR 0102](../adr/0102-keep-emails-while-the-provider-refuses-the-sender.md)).
+The job is due again then, a second to a day later, and this one did not count as a try: `job.attempt()` is the same the next time. Nothing else bounds how often a job is put off, so decide in the handler when to give up, such as by the age of what it works on, and return another error then. `SendEmail`, in the notifications module, puts its job off until its email is due, when another job is sending it or has just tried it, and when the outbox fails before the send, for as long as the job has waited since it was queued, from 15 seconds to 5 minutes ([ADR 0103](../adr/0103-send-email-through-jobs.md)). It does so too while the email's provider refuses the sender, and gives up if the provider still does once the email is a day old ([ADR 0102](../adr/0102-keep-emails-while-the-provider-refuses-the-sender.md)).
 
 ### List the handler
 
