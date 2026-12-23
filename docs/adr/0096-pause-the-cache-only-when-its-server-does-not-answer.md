@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amends [0012](0012-module-resources.md), [0038](0038-limit-attempts.md) and [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md)
+- Amended by [0084](0084-limit-requests-to-every-route.md): a command whose connection was lost, as when the server restarted or closed an idle one, is sent again, once, on a new one, before it counts as no answer; a command's 500 ms start when it is sent, once it has one of its connection's 256 places, for which it waits 2 seconds at most, or 50 ms for a cached value; it then runs to its end, even when the request that asked for it has gone; and a connection lost without a word is given up after 5 seconds in use, on Linux, or about a minute idle
 
 ## Context
 

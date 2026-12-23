@@ -38,8 +38,9 @@ kernel = { workspace = true, features = ["testing"] }
 # In-memory exporters, and a Sentry client that keeps its events.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 sentry = { workspace = true, features = ["test"] }
-# `io-util`: tests that answer as Postgres does.
-tokio = { workspace = true, features = ["io-util"] }
+# `io-util`: tests that answer as Postgres does. `test-util`: tests that stop
+# the clock, so that a wait takes no time.
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 
 [lints]
 workspace = true
