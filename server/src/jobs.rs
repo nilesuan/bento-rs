@@ -12,7 +12,7 @@ use std::{
     collections::BTreeMap,
     error::Error as _,
     num::NonZeroU32,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -26,7 +26,12 @@ use opentelemetry::{
     metrics::{Histogram, Meter},
 };
 use platform::telemetry;
-use tokio::{sync::watch, task::JoinSet, time::MissedTickBehavior};
+use tokio::{
+    sync::{Semaphore, watch},
+    task::{JoinHandle, JoinSet},
+    time::MissedTickBehavior,
+};
+use tokio_util::task::TaskTracker;
 use tracing::{Instrument, Span, field::Empty};
 use uuid::Uuid;
 
@@ -46,26 +51,90 @@ pub const JOB_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// as keeping a job that died.
 pub const JOB_STALL: Duration = Duration::from_secs(60);
 
+/// The longest that whoever queues a job waits for the queue to take it. A
+/// broker that is short of memory, or that takes a connection and says no
+/// more, would hold them for as long as it likes: a request until it times
+/// out, though its caller could do without the job, and what runs on a timer
+/// for ever. A little longer than the 5 seconds that a job queued in Postgres
+/// waits for a database connection, whose own error then says what is wrong.
+pub const ENQUEUE_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// The least that a job which gets no turn is put off for.
+const SHORTEST_PUT_OFF: Duration = Duration::from_secs(1);
+
+/// How many of the jobs that got no turn come back each second, for each
+/// that may run at once. Those that need turns take longer than a fiftieth
+/// of a second, as sending an email does, so while many wait, a turn that
+/// ends finds its next job at once.
+const BACK_A_SECOND: u32 = 50;
+
+/// How long a job that was put off, or whose try failed, keeps its slot
+/// while the queue takes it back. RabbitMQ takes it back as a new message,
+/// and holds whoever publishes while it is short of memory or disk.
+const TAKE_BACK_PATIENCE: Duration = Duration::from_secs(1);
+
 /// The `kernel::Jobs` that `server` gives every module: queues each job
-/// with the trace that queues it, so that each of its tries links to it.
+/// with the trace that queues it, so that each of its tries links to it,
+/// and fails if the queue has not taken it within [`ENQUEUE_TIMEOUT`].
 ///
-/// Once started, queuing a job unique by a key goes on to its end, even
-/// after its caller is dropped, as a request is when its client goes away
-/// or it runs out of time.
+/// Queuing goes on, for up to [`QUEUING_HOLD`], though its caller was told
+/// that it took too long, or was dropped, as a request is when its client
+/// goes away. A job that the queue takes in the end runs.
 #[derive(Clone)]
 pub struct TracedJobs {
     enqueue: EnqueueJob,
+    /// How long a caller waits.
+    patience: Duration,
+    /// The jobs being queued, each in a task of its own.
+    queuing: TaskTracker,
 }
 
 impl TracedJobs {
-    pub fn new(enqueue: EnqueueJob) -> Self {
-        Self { enqueue }
+    /// `request_timeout` is how long a request may take. A caller waits for
+    /// half of it at most, so that a queue that does not answer makes no
+    /// request time out which could do without its job, as deleting a file
+    /// can.
+    pub fn new(enqueue: EnqueueJob, request_timeout: Duration) -> Self {
+        Self {
+            enqueue,
+            patience: ENQUEUE_TIMEOUT.min(request_timeout / 2),
+            queuing: TaskTracker::new(),
+        }
     }
-}
 
-#[async_trait]
-impl Jobs for TracedJobs {
-    async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError> {
+    /// Waits until each job being queued is queued or has failed, for as
+    /// long as a caller would at most. Call it as the process ends, once
+    /// nothing queues jobs any more: what it does not wait for is lost.
+    pub async fn settled(&self) {
+        self.queuing.close();
+        let settled = tokio::time::timeout(self.patience, self.queuing.wait()).await;
+        if settled.is_err() {
+            tracing::warn!(
+                jobs = self.queuing.len(),
+                "stopping before the job queue has taken every job; it may never get those that \
+                 are left"
+            );
+        }
+    }
+
+    /// Runs `queuing` in a task of its own, which nothing stops but the end
+    /// of the process, and in the span and the error reports of whoever
+    /// queues the job.
+    fn spawn<T>(&self, queuing: impl Future<Output = T> + Send + 'static) -> JoinHandle<T>
+    where
+        T: Send + 'static,
+    {
+        self.queuing
+            .spawn(telemetry::in_current_reports(queuing).in_current_span())
+    }
+
+    /// Queues `job` with the current trace, within [`QUEUING_HOLD`]. Cut
+    /// short, this would leave a unique job's key held with no job queued,
+    /// or its job queued with a key that soon expires, so it ends before the
+    /// key it took does, and runs in a [task](Self::spawn) that its caller
+    /// does not stop. And a connection to the broker that takes longer to
+    /// open than a caller waits would never open.
+    async fn queue(enqueue: EnqueueJob, job: NewJob) -> Result<Uuid, AppError> {
         let headers: BTreeMap<String, String> = telemetry::trace_headers(&Span::current())
             .into_iter()
             .collect();
@@ -74,21 +143,35 @@ impl Jobs for TracedJobs {
         } else {
             Some(serde_json::to_string(&headers).map_err(AppError::internal)?)
         };
-        if job.unique_key().is_none() {
-            return self.enqueue.execute(job, trace).await;
-        }
-        // Dropped half way, this would leave its key held with no job
-        // queued, or its job queued with a key that soon expires. So it runs
-        // in a task of its own, which ends before the key it took expires.
-        // The caller waits for it, and is told how it ended.
         let limit = QUEUING_HOLD.to_std().map_err(AppError::internal)?;
-        let enqueue = self.enqueue.clone();
-        let queuing = async move { enqueue.execute(job, trace).await };
-        let queuing = tokio::time::timeout(limit, telemetry::in_current_reports(queuing));
-        tokio::spawn(queuing.in_current_span())
+        tokio::time::timeout(limit, enqueue.execute(job, trace))
             .await
+            .map_err(|_| no_answer(limit))?
+    }
+}
+
+/// The error of a job that the queue has not taken within `waited`.
+fn no_answer(waited: Duration) -> AppError {
+    AppError::internal(format!("the job queue did not answer within {waited:?}"))
+}
+
+#[async_trait]
+impl Jobs for TracedJobs {
+    async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError> {
+        let queuing = self.spawn(Self::queue(self.enqueue.clone(), job));
+        tokio::time::timeout(self.patience, queuing)
+            .await
+            .map_err(|_| no_answer(self.patience))?
             .map_err(|err| AppError::internal(format!("queuing the job failed: {err}")))?
-            .map_err(|_| AppError::internal(format!("the job was not queued within {limit:?}")))?
+    }
+
+    fn enqueue_without_waiting(&self, job: NewJob, failed: Box<dyn FnOnce(AppError) + Send>) {
+        let queuing = Self::queue(self.enqueue.clone(), job);
+        self.spawn(async move {
+            if let Err(err) = queuing.await {
+                failed(err);
+            }
+        });
     }
 }
 
@@ -120,6 +203,34 @@ impl Handlers {
         Ok(())
     }
 
+    /// As [`add`](Self::add), for handlers that hold something scarce for
+    /// as long as they run, such as a database connection: at most `at_once`
+    /// of their jobs run at a time in this process, and take as many of the
+    /// worker's slots, however many are due and however long each runs. Any
+    /// other is put off at once, with no try counted.
+    ///
+    /// The jobs put off come back one after another, [`BACK_A_SECOND`] for
+    /// each of `at_once`, and none within [`SHORTEST_PUT_OFF`]. So those of
+    /// a burst run within seconds. And once each job of a backlog has come
+    /// up, the backlog costs the worker no more than that many claims a
+    /// second, however long it is, and leaves it time for other jobs.
+    pub fn add_at_most(
+        &mut self,
+        at_once: NonZeroU32,
+        handlers: impl IntoIterator<Item = (JobKind, Arc<dyn JobHandler>)>,
+    ) -> anyhow::Result<()> {
+        let turns = Arc::new(Semaphore::new(usize::try_from(at_once.get())?));
+        let line = Arc::new(Line::new(at_once));
+        self.add(handlers.into_iter().map(|(kind, handler)| {
+            let handler = TakesTurns {
+                turns: turns.clone(),
+                line: line.clone(),
+                handler,
+            };
+            (kind, Arc::new(handler) as Arc<dyn JobHandler>)
+        }))
+    }
+
     /// Fails unless every kind of job in `catalog` has a handler, and every
     /// handler runs a kind in it: a job nothing runs would only ever die.
     pub fn check(&self, catalog: &JobCatalog) -> anyhow::Result<()> {
@@ -140,6 +251,57 @@ impl Handlers {
     }
 }
 
+/// A handler whose jobs take turns: see [`Handlers::add_at_most`].
+struct TakesTurns {
+    /// What a job holds while it runs.
+    turns: Arc<Semaphore>,
+    /// Where one that finds no turn free waits, in the queue.
+    line: Arc<Line>,
+    handler: Arc<dyn JobHandler>,
+}
+
+#[async_trait]
+impl JobHandler for TakesTurns {
+    async fn handle(&self, job: &Job) -> Result<(), AppError> {
+        let Ok(_turn) = self.turns.try_acquire() else {
+            return Err(AppError::too_many_requests(
+                "job.no_turn",
+                "as many of these jobs as may run at once are running",
+                self.line.join(),
+            ));
+        };
+        self.handler.handle(job).await
+    }
+}
+
+/// When the jobs that got no turn come back: one after another, however
+/// many there are.
+struct Line {
+    /// The time from one to the next.
+    spacing: Duration,
+    /// When the next one to join may come back.
+    end: Mutex<tokio::time::Instant>,
+}
+
+impl Line {
+    /// The line for jobs of which `at_once` may run at a time.
+    fn new(at_once: NonZeroU32) -> Self {
+        Self {
+            spacing: Duration::from_secs(1) / BACK_A_SECOND / at_once.get(),
+            end: Mutex::new(tokio::time::Instant::now()),
+        }
+    }
+
+    /// Takes the next place, and returns how long it is until then.
+    fn join(&self) -> Duration {
+        let now = tokio::time::Instant::now();
+        let mut end = self.end.lock().unwrap_or_else(PoisonError::into_inner);
+        let place = (*end).max(now + SHORTEST_PUT_OFF);
+        *end = place + self.spacing;
+        place - now
+    }
+}
+
 /// Runs the jobs that are due, up to its concurrency at once, each in a
 /// task of its own. Every instance may run one: the queue's leases keep
 /// two workers from running the same try.
@@ -149,6 +311,9 @@ pub struct Worker {
     finish: FinishJob,
     handlers: Arc<Handlers>,
     concurrency: u32,
+    /// The endings of tries that did not succeed, each in a task of its own
+    /// until the queue has taken the job back, or it is kept as a dead job.
+    endings: TaskTracker,
     metrics: JobMetrics,
     heartbeat: Heartbeat,
 }
@@ -162,6 +327,7 @@ impl Worker {
             finish: jobs.finish_job.clone(),
             handlers: Arc::new(handlers),
             concurrency: concurrency.get(),
+            endings: TaskTracker::new(),
             metrics: JobMetrics::new(&global::meter(env!("CARGO_PKG_NAME"))),
             heartbeat: Heartbeat::reaching("the job worker", JOB_STALL),
         }
@@ -176,8 +342,10 @@ impl Worker {
     }
 
     /// Runs jobs until `shutdown` turns true, then waits for the tries in
-    /// hand to end: each ends by its kind's timeout. A try that the process
-    /// stops before it ends runs again once its lease runs out.
+    /// hand to end, each by its kind's timeout, and for the queue to take
+    /// back the jobs that go back to it. A job that the process leaves
+    /// before that, as when it is killed, runs again once its lease runs
+    /// out.
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         let _running = self.heartbeat.running();
         let mut tries = JoinSet::new();
@@ -220,15 +388,23 @@ impl Worker {
                 changed = shutdown.changed() => if changed.is_err() { break },
             }
         }
-        while tries.join_next().await.is_some() {}
+        self.all_ended(tries).await;
         tracing::info!("job worker stopped");
     }
 
+    /// Waits for each of `tries` to end, and for what is left of the endings
+    /// of those that did not succeed.
+    async fn all_ended(&self, mut tries: JoinSet<()>) {
+        while tries.join_next().await.is_some() {}
+        self.endings.close();
+        self.endings.wait().await;
+    }
+
     /// Claims as many due jobs as the worker runs at once, runs them, and
-    /// waits for every try to end. Returns how many it ran. For tests, which
-    /// run the jobs a request queued: [`run`](Self::run) claims more as
-    /// tries end.
-    pub async fn run_due(&self) -> usize {
+    /// waits until each is done, back in the queue or dead. Returns the kind
+    /// of each it ran. For tests, which run the jobs a request queued:
+    /// [`run`](Self::run) claims more as tries end.
+    pub async fn run_due(&self) -> Vec<JobKind> {
         let claims = match self.claim.execute(self.concurrency).await {
             Ok(claims) => claims,
             Err(err) => {
@@ -237,21 +413,22 @@ impl Worker {
                     details = ?err,
                     "claiming jobs failed"
                 );
-                return 0;
+                return Vec::new();
             }
         };
-        let ran = claims.len();
+        let ran = claims.iter().map(Claim::kind).collect();
         let mut tries = JoinSet::new();
         for claim in claims {
             tries.spawn(self.clone().run_one(claim));
         }
-        while tries.join_next().await.is_some() {}
+        self.all_ended(tries).await;
         ran
     }
 
     /// One try of `claim`'s job, in a span of its own: a trace that links
     /// to the one that queued the job. Errors logged during it reach Sentry
-    /// as `job <kind>`.
+    /// as `job <kind>`. It waits up to [`TAKE_BACK_PATIENCE`] for the queue
+    /// to take the job back, which goes on after that.
     async fn run_one(self, claim: Claim) {
         let kind = claim.kind();
         let job = claim.job();
@@ -279,27 +456,51 @@ impl Worker {
         let attempt = async {
             let started = Instant::now();
             let result = self.try_job(kind, job).await;
-            let failure = result.as_ref().err().map(AppError::code);
-            match self.finish.execute(&claim, result).await {
-                Ok(outcome) => {
-                    let span = Span::current();
-                    span.record("job.outcome", outcome.as_str());
-                    if let Some(code) = failure {
-                        span.record("otel.status_code", "ERROR");
-                        span.record("error.type", code);
-                    }
-                    self.metrics.record(kind, outcome, started.elapsed());
-                }
-                Err(err) => tracing::error!(
-                    error = err.source().unwrap_or(&err),
-                    details = ?err,
-                    "ending the try failed; the job runs again once its lease runs out"
-                ),
+            let done = result.is_ok();
+            let ending = self.clone().end(claim, result, started);
+            if done {
+                ending.await;
+            } else {
+                let ending = telemetry::in_current_reports(ending).in_current_span();
+                let ending = self.endings.spawn(ending);
+                let _ = tokio::time::timeout(TAKE_BACK_PATIENCE, ending).await;
             }
         };
         telemetry::report_errors(&name, &tags, &span, attempt)
             .instrument(span.clone())
             .await;
+    }
+
+    /// Ends the try of `claim`'s job, which `started` then and ended with
+    /// `result`, and records how it ended in the job's span and metrics.
+    async fn end(self, claim: Claim, result: Result<(), AppError>, started: Instant) {
+        // A job put off did not fail: it has yet to be tried.
+        let put_off = matches!(&result, Err(err) if err.retry_after().is_some());
+        let failure = result.as_ref().err().map(AppError::code);
+        match self.finish.execute(&claim, result).await {
+            Ok(outcome) => {
+                let span = Span::current();
+                span.record("job.outcome", outcome.as_str());
+                if let Some(code) = failure.filter(|_| !put_off) {
+                    span.record("otel.status_code", "ERROR");
+                    span.record("error.type", code);
+                }
+                self.metrics
+                    .record(claim.kind(), outcome, started.elapsed());
+            }
+            // Of each job that waits, while the queue takes none back: too
+            // many to report as errors.
+            Err(err) if put_off => tracing::warn!(
+                error = err.source().unwrap_or(&err),
+                details = ?err,
+                "could not put the job off; it runs again once its lease runs out"
+            ),
+            Err(err) => tracing::error!(
+                error = err.source().unwrap_or(&err),
+                details = ?err,
+                "ending the try failed; the job runs again once its lease runs out"
+            ),
+        }
     }
 
     /// Runs `job` with the handler of `kind`, in a task of its own, so that
@@ -341,7 +542,8 @@ const DURATION_BUCKETS: [f64; 15] = [
 
 /// The `jobs.try.duration` metric: how long each try of a job took, by
 /// `job.kind` and by `outcome`: `done`, `retried` (failed, and will be
-/// tried again) or `dead`. Its count is the number of tries.
+/// tried again), `dead`, or `put_off` (could not run yet, and will be
+/// tried later). The count of the first three is the number of tries.
 #[derive(Clone)]
 struct JobMetrics {
     duration: Histogram<f64>,
@@ -355,7 +557,7 @@ impl JobMetrics {
                 .with_unit("s")
                 .with_description(
                     "Duration of each try of a background job, by kind and outcome: done, \
-                     retried or dead.",
+                     retried, dead or put_off.",
                 )
                 .with_boundaries(DURATION_BUCKETS.to_vec())
                 .build(),
@@ -377,15 +579,18 @@ impl JobMetrics {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use jobs_domain::{ClaimedJob, JobQueue, QueuedJob};
+    use jobs_domain::{ClaimedJob, JobId, JobQueue, QueuedJob, retry_delay};
     use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
     use kernel::{
         Actor, Clock, ErrorKind, FixedClock, PageRequest, SystemClock, TimeDelta, Timestamp,
         testing::{ErrorEvent, FakeAuthorizer, TracedErrors},
     };
+    use notifications_domain::{
+        DeliveryError, Email, EmailAddress, Message, Notification, Subject, jobs::SEND_EMAIL,
+    };
     use opentelemetry::{
         metrics::MeterProvider as _,
-        trace::{SpanKind, TracerProvider as _},
+        trace::{SpanKind, Status, TracerProvider as _},
     };
     use opentelemetry_sdk::{
         metrics::{
@@ -395,7 +600,7 @@ mod tests {
         propagation::TraceContextPropagator,
         trace::{InMemorySpanExporter, SdkTracerProvider},
     };
-    use tokio::sync::Semaphore;
+    use tokio::sync::{Notify, Semaphore};
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
@@ -408,6 +613,10 @@ mod tests {
         .with_timeout(Duration::from_millis(20))
         .with_max_attempts(1);
     const PANICS: JobKind = JobKind::new("tests:Panics").with_max_attempts(1);
+    const OTHER: JobKind = JobKind::new("tests:Other");
+
+    /// `APP_REQUEST_TIMEOUT_SECS`, by default.
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// Takes a moment, and counts its tries and how many ran at once.
     #[derive(Default)]
@@ -439,6 +648,45 @@ mod tests {
         }
     }
 
+    /// Fails each of its jobs' tries.
+    struct Fails;
+
+    #[async_trait]
+    impl JobHandler for Fails {
+        async fn handle(&self, _: &Job) -> Result<(), AppError> {
+            Err(AppError::internal("tests: it did not work"))
+        }
+    }
+
+    /// Asks for each of its jobs to be run in a minute.
+    struct NotYet;
+
+    #[async_trait]
+    impl JobHandler for NotYet {
+        async fn handle(&self, _: &Job) -> Result<(), AppError> {
+            let wait = Duration::from_secs(60);
+            Err(AppError::too_many_requests("tests.busy", "not yet", wait))
+        }
+    }
+
+    /// Says that it runs, then waits to be let go.
+    #[derive(Default)]
+    struct WaitsToEnd {
+        started: Notify,
+        go: Notify,
+        ended: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl JobHandler for WaitsToEnd {
+        async fn handle(&self, _: &Job) -> Result<(), AppError> {
+            self.started.notify_one();
+            self.go.notified().await;
+            self.ended.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
     struct Panics;
 
     #[async_trait]
@@ -466,6 +714,16 @@ mod tests {
         (spans, tracing::subscriber::set_default(subscriber))
     }
 
+    /// How each try that has ended did, by its span.
+    fn outcomes(spans: &InMemorySpanExporter) -> Vec<String> {
+        let spans = spans.get_finished_spans().unwrap();
+        let attributes = spans.iter().flat_map(|span| &span.attributes);
+        attributes
+            .filter(|attribute| attribute.key.as_str() == "job.outcome")
+            .map(|attribute| attribute.value.to_string())
+            .collect()
+    }
+
     /// The jobs module in memory, with a handler for each kind.
     struct Setup {
         jobs: JobsUseCases,
@@ -486,7 +744,7 @@ mod tests {
             dead.clone(),
             dead,
             Arc::new(InMemoryUniqueKeys::default()),
-            JobCatalog::new([WORKS, SLOW, PANICS]).unwrap(),
+            JobCatalog::new([WORKS, SLOW, PANICS, OTHER]).unwrap(),
             Arc::new(SystemClock),
             TimeDelta::days(90),
         );
@@ -497,6 +755,7 @@ mod tests {
                 (WORKS, counted.clone() as Arc<dyn JobHandler>),
                 (SLOW, Arc::new(Sleeps)),
                 (PANICS, Arc::new(Panics)),
+                (OTHER, counted.clone()),
             ])
             .unwrap();
         handlers.check(&jobs.catalog).unwrap();
@@ -518,7 +777,7 @@ mod tests {
 
         /// What a module queues its jobs through.
         fn port(&self) -> TracedJobs {
-            TracedJobs::new(self.jobs.enqueue_job.clone())
+            TracedJobs::new(self.jobs.enqueue_job.clone(), REQUEST_TIMEOUT)
         }
 
         async fn enqueue(&self, kind: JobKind) {
@@ -566,6 +825,192 @@ mod tests {
         );
     }
 
+    /// The first try of a job of `kind`.
+    fn first_try(kind: JobKind) -> Job {
+        Job::new(Uuid::now_v7(), kind, "null", 1, Timestamp::UNIX_EPOCH)
+    }
+
+    /// `handler`, for `WORKS` and `SLOW` jobs that take turns, `at_once` at
+    /// a time.
+    fn taking_turns(at_once: u32, handler: &Arc<impl JobHandler + 'static>) -> Handlers {
+        let at_once = NonZeroU32::new(at_once).unwrap();
+        let kinds = [WORKS, SLOW].map(|kind| (kind, handler.clone() as Arc<dyn JobHandler>));
+        let mut handlers = Handlers::default();
+        handlers.add_at_most(at_once, kinds).unwrap();
+        handlers
+    }
+
+    // Here and below, a paused clock moves only while every task waits.
+    #[tokio::test(start_paused = true)]
+    async fn jobs_that_take_turns_run_as_many_at_once_as_they_may() {
+        let counted = Arc::new(Counted::default());
+        let handlers = taking_turns(2, &counted);
+
+        for ran_before in [0, 2] {
+            assert_eq!(counted.done.load(Ordering::SeqCst), ran_before);
+            let mut tries = JoinSet::new();
+            for kind in [WORKS, SLOW, WORKS, SLOW, WORKS] {
+                let handler = handlers.get(kind).unwrap();
+                tries.spawn(async move { handler.handle(&first_try(kind)).await });
+            }
+            let ended = tries.join_all().await;
+            let put_off: Vec<_> = ended
+                .iter()
+                .filter_map(|ended| ended.as_ref().err())
+                .collect();
+            assert_eq!(put_off.len(), 3, "{ended:?}");
+            assert!(put_off.iter().all(|err| err.code() == "job.no_turn"));
+        }
+
+        assert_eq!(counted.done.load(Ordering::SeqCst), 4, "two each time");
+        assert_eq!(counted.most.load(Ordering::SeqCst), 2, "of both kinds");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn jobs_that_get_no_turn_come_back_one_after_another_however_many_there_are() {
+        let handlers = taking_turns(2, &Arc::new(Sleeps));
+        let handler = handlers.get(SLOW).unwrap();
+        let mut running = JoinSet::new();
+        for _ in 0..2 {
+            let handler = handler.clone();
+            running.spawn(async move { handler.handle(&first_try(SLOW)).await });
+        }
+        tokio::task::yield_now().await;
+        let put_off = async || {
+            let refused = handler.handle(&first_try(SLOW)).await.unwrap_err();
+            assert_eq!(refused.code(), "job.no_turn");
+            refused.retry_after().expect("later")
+        };
+
+        let mut waits = Vec::new();
+        for _ in 0..1_000 {
+            waits.push(put_off().await.as_millis());
+        }
+        let a_hundred_a_second: Vec<_> = (0..1_000).map(|place| 1_000 + 10 * place).collect();
+        assert_eq!(waits, a_hundred_a_second);
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let behind_them = put_off().await;
+        assert_eq!(behind_them, Duration::from_secs(6));
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let once_all_are_back = put_off().await;
+        assert_eq!(once_all_are_back, SHORTEST_PUT_OFF);
+    }
+
+    /// However many of the jobs that take turns are due, and however long
+    /// each runs, as emails do while the mail server is slow, other jobs
+    /// have slots left.
+    #[tokio::test(start_paused = true)]
+    async fn a_backlog_of_jobs_that_take_turns_does_not_hold_up_other_jobs() {
+        let _traced = traced();
+        let mut setup = setup();
+        let other = Arc::new(Counted::default());
+        setup.handlers = Handlers::default();
+        setup
+            .handlers
+            .add_at_most(
+                NonZeroU32::MIN,
+                [(WORKS, Arc::new(Sleeps) as Arc<dyn JobHandler>)],
+            )
+            .unwrap();
+        setup
+            .handlers
+            .add([(OTHER, other.clone() as Arc<dyn JobHandler>)])
+            .unwrap();
+        for _ in 0..100 {
+            setup.enqueue(WORKS).await;
+        }
+        setup.enqueue(OTHER).await;
+        let (stop, stopped) = watch::channel(false);
+        let started = tokio::time::Instant::now();
+        let running = tokio::spawn(setup.worker(4).run(stopped));
+
+        while other.done.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let took = started.elapsed();
+        assert!(took < SHORTEST_PUT_OFF, "it waited {took:?} behind them");
+        stop.send_replace(true);
+        running.await.unwrap();
+    }
+
+    /// Nor do jobs that go back to the queue while it takes none, as
+    /// RabbitMQ does not while it is short of memory or disk.
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_slow_to_take_jobs_back_does_not_hold_up_other_jobs() {
+        const BACKLOG: usize = 5;
+        let ways: [(Arc<dyn JobHandler>, &str); 2] =
+            [(Arc::new(NotYet), "put_off"), (Arc::new(Fails), "retried")];
+        for (goes_back, outcome) in ways {
+            let (spans, _traced) = traced();
+            // How many are back in the queue.
+            let back = || {
+                let ended = outcomes(&spans);
+                ended.iter().filter(|ended| *ended == outcome).count()
+            };
+            let queue = Failing::holding_pushes();
+            let mut setup = setup_with(queue.clone());
+            let other = Arc::new(Counted::default());
+            setup.handlers = Handlers::default();
+            setup
+                .handlers
+                .add([
+                    (WORKS, goes_back),
+                    (OTHER, other.clone() as Arc<dyn JobHandler>),
+                ])
+                .unwrap();
+            // The queue takes these jobs, and then nothing more.
+            queue.pushes.add_permits(BACKLOG + 1);
+            for _ in 0..BACKLOG {
+                setup.enqueue(WORKS).await;
+            }
+            setup.enqueue(OTHER).await;
+            let (stop, stopped) = watch::channel(false);
+            let running = tokio::spawn(setup.worker(1).run(stopped));
+
+            tokio::time::sleep(Duration::from_secs(10)).await;
+
+            assert_eq!(other.done.load(Ordering::SeqCst), 1, "{outcome}: held up");
+            assert_eq!(back(), 0, "the queue took none back yet");
+            queue.pushes.add_permits(BACKLOG);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(back(), BACKLOG, "each goes back in the end");
+            stop.send_replace(true);
+            running.await.unwrap();
+        }
+    }
+
+    /// An email waits in the outbox too after a try that failed, whichever
+    /// of its jobs comes (ADR 0103): never longer than the job that tried it
+    /// waits, or that job would be put off once more after each try.
+    #[test]
+    fn an_email_is_due_again_by_when_its_job_comes_back() {
+        let now = SystemClock.now();
+        let mut email = Notification::new(
+            Message::Email(Email::new(
+                EmailAddress::parse("ada@example.com").unwrap(),
+                Subject::parse("Hello").unwrap(),
+                "Hi",
+            )),
+            now,
+        );
+
+        for tries in 1..SEND_EMAIL.max_attempts() {
+            assert!(email.start_try());
+            email.record_failure(&DeliveryError::temporary("busy"), now);
+
+            let email_waits = email.next_attempt_at() - now;
+            for _ in 0..100 {
+                let job_waits = retry_delay(JobId::generate(), tries);
+                assert!(
+                    email_waits <= job_waits && job_waits <= email_waits * 2,
+                    "after {tries} tries, {email_waits} and {job_waits}"
+                );
+            }
+        }
+    }
+
     /// During a rollout, the workers of two releases share the queue. The
     /// older one leaves a job of a kind that only the newer one declares,
     /// and the newer one runs it.
@@ -598,15 +1043,15 @@ mod tests {
         let (older_ran, newer_ran) = (Arc::new(Counted::default()), Arc::new(Counted::default()));
         let (_, older) = release(&[WORKS], older_ran.clone(), now);
         let (newer, _) = release(&[WORKS, NEW], newer_ran.clone(), now);
-        TracedJobs::new(newer.enqueue_job.clone())
+        TracedJobs::new(newer.enqueue_job.clone(), REQUEST_TIMEOUT)
             .enqueue(NewJob::new(NEW, &()).unwrap())
             .await
             .unwrap();
 
-        assert_eq!(older.run_due().await, 0, "left for a newer worker");
+        assert_eq!(older.run_due().await, [], "left for a newer worker");
         let later = now + TimeDelta::seconds(15);
         let (newer, newer_worker) = release(&[WORKS, NEW], newer_ran.clone(), later);
-        assert_eq!(newer_worker.run_due().await, 1);
+        assert_eq!(newer_worker.run_due().await, [NEW]);
 
         assert_eq!(older_ran.done.load(Ordering::SeqCst), 0);
         assert_eq!(newer_ran.done.load(Ordering::SeqCst), 1);
@@ -625,7 +1070,7 @@ mod tests {
         setup.enqueue(SLOW).await;
         setup.enqueue(PANICS).await;
 
-        assert_eq!(setup.worker(4).run_due().await, 2);
+        assert_eq!(setup.worker(4).run_due().await.len(), 2);
 
         let dead = setup.dead().await;
         assert_eq!(dead[0].0, "tests:Panics");
@@ -672,6 +1117,100 @@ mod tests {
         assert!(setup.dead().await.is_empty());
     }
 
+    /// A job sends each email, so this is also what becomes of the email
+    /// whose send is under way.
+    #[tokio::test]
+    async fn told_to_stop_it_ends_the_job_in_hand_and_claims_no_other() {
+        let _traced = traced();
+        let setup = setup();
+        setup.enqueue(WORKS).await;
+        setup.enqueue(WORKS).await;
+        let handler = Arc::new(WaitsToEnd::default());
+        let mut handlers = Handlers::default();
+        handlers
+            .add([(WORKS, handler.clone() as Arc<dyn JobHandler>)])
+            .unwrap();
+        let worker = Worker::new(&setup.jobs, handlers, NonZeroU32::MIN);
+        let (stop, stopped) = watch::channel(false);
+        let mut running = tokio::spawn(worker.run(stopped));
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, handler.started.notified())
+            .await
+            .expect("the first job runs");
+
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_millis(50), &mut running)
+            .await
+            .expect_err("it waits for the job in hand");
+        handler.go.notify_one();
+        tokio::time::timeout(limit, running)
+            .await
+            .expect("the worker stopped")
+            .unwrap();
+
+        assert_eq!(handler.ended.load(Ordering::SeqCst), 1);
+        let left = setup.worker(4).run_due().await;
+        assert_eq!(left, [WORKS], "the job it never claimed, and no other");
+    }
+
+    /// Else how the try ended would be lost, though the queue only takes
+    /// longer than the job's slot waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn told_to_stop_it_waits_until_the_queue_has_taken_each_job_back() {
+        let (spans, _traced) = traced();
+        let queue = Failing::holding_pushes();
+        let mut setup = setup_with(queue.clone());
+        setup.handlers = Handlers::default();
+        setup
+            .handlers
+            .add([(WORKS, Arc::new(Fails) as Arc<dyn JobHandler>)])
+            .unwrap();
+        // The queue takes the job, and then not back.
+        queue.pushes.add_permits(1);
+        setup.enqueue(WORKS).await;
+        let (stop, stopped) = watch::channel(false);
+        let mut running = tokio::spawn(setup.worker(1).run(stopped));
+        let limit = Duration::from_secs(10);
+        tokio::time::sleep(limit).await;
+
+        stop.send_replace(true);
+        tokio::time::timeout(limit, &mut running)
+            .await
+            .expect_err("it waits for the queue");
+        assert_eq!(outcomes(&spans), [""; 0]);
+        queue.pushes.add_permits(1);
+        tokio::time::timeout(limit, running)
+            .await
+            .expect("the worker stopped")
+            .unwrap();
+
+        assert_eq!(outcomes(&spans), ["retried"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn running_what_is_due_ends_once_each_job_is_back_in_the_queue() {
+        let (spans, _traced) = traced();
+        let queue = Failing::holding_pushes();
+        let mut setup = setup_with(queue.clone());
+        setup.handlers = Handlers::default();
+        setup
+            .handlers
+            .add([(WORKS, Arc::new(NotYet) as Arc<dyn JobHandler>)])
+            .unwrap();
+        queue.pushes.add_permits(1);
+        setup.enqueue(WORKS).await;
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            queue.pushes.add_permits(1);
+        };
+
+        let worker = setup.worker(1);
+        let (ran, ()) = tokio::join!(worker.run_due(), slow);
+
+        assert_eq!(ran, [WORKS]);
+        assert_eq!(outcomes(&spans), ["put_off"]);
+    }
+
     #[tokio::test]
     async fn the_worker_has_not_reached_the_queue_until_its_first_claim() {
         let _traced = traced();
@@ -713,7 +1252,8 @@ mod tests {
     }
 
     /// The in-memory queue, but for `fails`, which fails as a queue that
-    /// does not answer does, and for a push, which waits for a permit.
+    /// does not answer does, and for taking a job, new or back from a
+    /// worker, which waits for a permit.
     struct Failing {
         queue: InMemoryJobQueue,
         fails: &'static str,
@@ -729,7 +1269,9 @@ mod tests {
             })
         }
 
-        /// Fails nothing, and holds each push until the test gives a permit.
+        /// Fails nothing, and takes no job, new or back from a worker, until
+        /// the test gives a permit, as a broker that blocks those who publish
+        /// does.
         fn holding_pushes() -> Arc<Self> {
             Arc::new(Self {
                 queue: InMemoryJobQueue::default(),
@@ -779,6 +1321,7 @@ mod tests {
             error: &str,
         ) -> Result<(), AppError> {
             self.check("retry")?;
+            self.pushes.acquire().await.unwrap().forget();
             self.queue.retry(job, run_at, error).await
         }
 
@@ -786,9 +1329,10 @@ mod tests {
             &self,
             job: &ClaimedJob,
             run_at: Timestamp,
-            since: Timestamp,
+            since: Option<Timestamp>,
         ) -> Result<(), AppError> {
             self.check("pass_over")?;
+            self.pushes.acquire().await.unwrap().forget();
             self.queue.pass_over(job, run_at, since).await
         }
     }
@@ -814,14 +1358,22 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn queuing_a_unique_job_ends_before_its_key_expires() {
-        let setup = setup_with(Failing::holding_pushes());
+        let queue = Failing::holding_pushes();
+        let setup = setup_with(queue.clone());
+        let jobs = setup.port();
         let unique = NewJob::new(WORKS, &()).unwrap().unique_by("reports/1");
+        // One more while a task of its own queues the job.
+        let idle = Arc::strong_count(&queue);
         let started = tokio::time::Instant::now();
 
-        let err = setup.port().enqueue(unique).await.unwrap_err();
+        let err = jobs.enqueue(unique).await.unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::Internal);
-        assert_eq!(started.elapsed().as_secs(), 60);
+        assert_eq!(started.elapsed(), ENQUEUE_TIMEOUT, "as for any job");
+        tokio::time::sleep_until(started + Duration::from_secs(59)).await;
+        assert_eq!(Arc::strong_count(&queue), idle + 1, "it goes on");
+        tokio::time::sleep_until(started + Duration::from_secs(61)).await;
+        assert_eq!(Arc::strong_count(&queue), idle, "as long as it may");
     }
 
     /// Checks that `event` says `message`, with the queue's failure as its
@@ -841,12 +1393,117 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_waits_only_so_long_for_the_queue_which_may_take_the_job_after_that() {
+        let half_of_its_request = Duration::from_millis(2_500);
+        for (request_timeout, waits) in [
+            (REQUEST_TIMEOUT, ENQUEUE_TIMEOUT),
+            (Duration::from_secs(5), half_of_its_request),
+        ] {
+            let queue = Failing::holding_pushes();
+            let setup = setup_with(queue.clone());
+            let jobs = TracedJobs::new(setup.jobs.enqueue_job.clone(), request_timeout);
+            let started = tokio::time::Instant::now();
+
+            let failed = jobs
+                .enqueue(NewJob::new(WORKS, &()).unwrap())
+                .await
+                .unwrap_err();
+
+            assert_eq!(started.elapsed(), waits);
+            assert_eq!(failed.kind(), ErrorKind::Internal);
+            assert_eq!(
+                failed.source().unwrap().to_string(),
+                format!("the job queue did not answer within {waits:?}")
+            );
+            // As once the connection to the broker is open at last.
+            queue.pushes.add_permits(1);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(setup.worker(1).run_due().await, [WORKS]);
+        }
+    }
+
+    /// Queues a job without waiting. Returns the errors that this gives,
+    /// as they come.
+    fn queue_without_waiting(jobs: &TracedJobs) -> Arc<Mutex<Vec<String>>> {
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let failed = {
+            let errors = errors.clone();
+            move |err: AppError| {
+                let source = err.source().unwrap().to_string();
+                errors.lock().unwrap().push(source);
+            }
+        };
+        jobs.enqueue_without_waiting(NewJob::new(WORKS, &()).unwrap(), Box::new(failed));
+        errors
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_job_that_nobody_waits_for_is_queued_once_the_queue_takes_it() {
+        let _traced = traced();
+        let queue = Failing::holding_pushes();
+        let setup = setup_with(queue.clone());
+
+        let errors = queue_without_waiting(&setup.port());
+
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        assert_eq!(setup.worker(1).run_due().await, [], "not yet");
+        queue.pushes.add_permits(1);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(setup.worker(1).run_due().await, [WORKS]);
+        assert_eq!(*errors.lock().unwrap(), [""; 0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_queues_a_job_without_waiting_learns_that_it_failed() {
+        for (queue, after, error) in [
+            (Failing::on("push"), 0, "the queue did not answer"),
+            (
+                Failing::holding_pushes(),
+                60,
+                "the job queue did not answer within 60s",
+            ),
+        ] {
+            let errors = queue_without_waiting(&setup_with(queue).port());
+            assert_eq!(*errors.lock().unwrap(), [""; 0], "it did not wait");
+
+            tokio::time::sleep(Duration::from_secs(after)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+
+            assert_eq!(*errors.lock().unwrap(), [error]);
+        }
+    }
+
+    /// As `serve` and `work` do before they end.
+    #[tokio::test(start_paused = true)]
+    async fn stopping_waits_for_the_jobs_being_queued_but_no_longer_than_a_caller() {
+        let _traced = traced();
+        let queue = Failing::holding_pushes();
+        let setup = setup_with(queue.clone());
+        let jobs = setup.port();
+        queue_without_waiting(&jobs);
+
+        let started = tokio::time::Instant::now();
+        jobs.settled().await;
+        assert_eq!(started.elapsed(), ENQUEUE_TIMEOUT, "it takes none");
+
+        let a_second = Duration::from_secs(1);
+        let started = tokio::time::Instant::now();
+        let answers = async {
+            tokio::time::sleep(a_second).await;
+            queue.pushes.add_permits(1);
+        };
+        tokio::join!(jobs.settled(), answers);
+        assert_eq!(started.elapsed(), a_second, "it took the job");
+        assert_eq!(setup.worker(1).run_due().await, [WORKS]);
+    }
+
     #[tokio::test]
     async fn a_claim_that_fails_is_logged_with_its_cause_as_the_error() {
         let traced = TracedErrors::start();
         let setup = setup_with(Failing::on("claim"));
 
-        assert_eq!(setup.worker(2).run_due().await, 0);
+        assert_eq!(setup.worker(2).run_due().await, []);
         let (stop, stopped) = watch::channel(false);
         let running = tokio::spawn(setup.worker(2).run(stopped));
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -875,7 +1532,7 @@ mod tests {
         let setup = setup_with(Failing::on("complete"));
         setup.enqueue(WORKS).await;
 
-        assert_eq!(setup.worker(2).run_due().await, 1);
+        assert_eq!(setup.worker(2).run_due().await, [WORKS]);
 
         let events = traced.events();
         let [event] = events.as_slice() else {
@@ -888,38 +1545,94 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_try_is_a_trace_of_its_own_that_links_to_the_one_that_queued_it() {
-        let (spans, _traced) = traced();
-        let setup = setup();
+    async fn a_job_that_cannot_be_put_off_is_not_reported_as_an_error() {
+        let traced = TracedErrors::start();
+        let mut setup = setup_with(Failing::on("pass_over"));
+        setup.handlers = Handlers::default();
+        setup
+            .handlers
+            .add([(WORKS, Arc::new(NotYet) as Arc<dyn JobHandler>)])
+            .unwrap();
+        setup.enqueue(WORKS).await;
 
-        let request = tracing::info_span!("request");
-        telemetry::continue_trace(&request, |name| {
-            (name == "traceparent").then_some(TRACEPARENT)
-        });
-        setup.enqueue(WORKS).instrument(request).await;
-        setup.worker(1).run_due().await;
+        assert_eq!(setup.worker(1).run_due().await, [WORKS]);
+
+        let events = traced.events();
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn each_try_is_a_trace_of_its_own_that_links_to_the_one_that_queued_it() {
+        for waits in [true, false] {
+            let (spans, _traced) = traced();
+            let setup = setup();
+
+            let request = tracing::info_span!("request");
+            telemetry::continue_trace(&request, |name| {
+                (name == "traceparent").then_some(TRACEPARENT)
+            });
+            if waits {
+                setup.enqueue(WORKS).instrument(request).await;
+            } else {
+                // The request has ended by the time the job is queued.
+                let jobs = setup.port();
+                request.in_scope(|| queue_without_waiting(&jobs));
+                drop(request);
+                jobs.settled().await;
+            }
+            setup.worker(1).run_due().await;
+
+            let spans = spans.get_finished_spans().unwrap();
+            let job = spans
+                .iter()
+                .find(|span| span.name == "job tests:Works")
+                .expect("the try's span");
+            let caller = "0af7651916cd43dd8448eb211c80319c";
+            assert_eq!(job.span_kind, SpanKind::Consumer);
+            assert_ne!(job.span_context.trace_id().to_string(), caller);
+            let [link] = job.links.links.as_slice() else {
+                panic!("expected one link, got {:?}", job.links);
+            };
+            assert_eq!(link.span_context.trace_id().to_string(), caller);
+            let attribute = |key: &str| {
+                job.attributes
+                    .iter()
+                    .find(|attribute| attribute.key.as_str() == key)
+                    .map(|attribute| attribute.value.to_string())
+            };
+            assert_eq!(attribute("job.kind").as_deref(), Some("tests:Works"));
+            assert_eq!(attribute("job.attempt").as_deref(), Some("1"));
+            assert_eq!(attribute("job.outcome").as_deref(), Some("done"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_put_off_is_no_failure_in_its_trace() {
+        let (spans, _traced) = traced();
+        let mut setup = setup();
+        setup.handlers = Handlers::default();
+        setup
+            .handlers
+            .add([(WORKS, Arc::new(NotYet) as Arc<dyn JobHandler>)])
+            .unwrap();
+        setup.enqueue(WORKS).await;
+
+        assert_eq!(setup.worker(1).run_due().await, [WORKS]);
 
         let spans = spans.get_finished_spans().unwrap();
         let job = spans
             .iter()
             .find(|span| span.name == "job tests:Works")
             .expect("the try's span");
-        let caller = "0af7651916cd43dd8448eb211c80319c";
-        assert_eq!(job.span_kind, SpanKind::Consumer);
-        assert_ne!(job.span_context.trace_id().to_string(), caller);
-        let [link] = job.links.links.as_slice() else {
-            panic!("expected one link, got {:?}", job.links);
-        };
-        assert_eq!(link.span_context.trace_id().to_string(), caller);
-        let attribute = |key: &str| {
-            job.attributes
-                .iter()
-                .find(|attribute| attribute.key.as_str() == key)
-                .map(|attribute| attribute.value.to_string())
-        };
-        assert_eq!(attribute("job.kind").as_deref(), Some("tests:Works"));
-        assert_eq!(attribute("job.attempt").as_deref(), Some("1"));
-        assert_eq!(attribute("job.outcome").as_deref(), Some("done"));
+        assert_eq!(job.status, Status::Unset);
+        let recorded: Vec<_> = job
+            .attributes
+            .iter()
+            .filter(|attribute| ["job.outcome", "error.type"].contains(&attribute.key.as_str()))
+            .map(|attribute| attribute.value.to_string())
+            .collect();
+        assert_eq!(recorded, ["put_off"], "and no error's code");
+        assert!(setup.dead().await.is_empty());
     }
 
     #[test]

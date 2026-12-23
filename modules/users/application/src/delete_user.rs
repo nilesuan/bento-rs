@@ -107,8 +107,10 @@ impl DeleteUser {
             .begin_erasure(user.id(), Uuid::now_v7(), self.clock.now())
             .await?;
         // Then the job: if queuing it fails, the account stays, and the
-        // admin can try again. Once it is queued, it finishes the erasure
-        // even if ending the sessions or deleting the account here fails.
+        // admin can try again. The queue may have taken the job all the
+        // same, and then the job erases the user, as they asked. Once it is
+        // queued, it finishes the erasure even if ending the sessions or
+        // deleting the account here fails.
         let erase = UserToErase {
             user_id: id,
             email: user.email().as_str().to_owned(),

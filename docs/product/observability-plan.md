@@ -18,7 +18,7 @@ This plan lists what the template's code records at 0.1.0, where it can send it,
 
 1. **Are API requests answered in time?** The request span and `http.server.request.duration`, by route; `the request failed`; `internal error`.
 2. **Can people sign in?** The same, for the sign-in and refresh routes; with an identity provider, its key warnings.
-3. **Do emails leave?** `notifications.deliveries`, and a WARN or ERROR for each email that failed, naming it; the reason is in its `last_error`, since a mail server's reply can repeat the address.
+3. **Do emails leave?** `jobs.try.duration` with the `job.kind` `notifications:SendEmail`, since a job sends each email (#56), and the job events, whose error names the email that a try did not send; the reason is in its `last_error`, since a mail server's reply can repeat the address. Two more events tell of emails without a job: `could not queue the job that sends an email; …` and `emails that no job had sent …`.
 4. **Do background jobs finish?** The `job <kind>` span, `jobs.try.duration` and the job events.
 5. **Do uploads and downloads work?** The request signals for the files routes.
 6. **Do the dependencies answer?** Only indirectly: readiness, cache, flag and broker warnings, slow SQL.
@@ -35,7 +35,7 @@ The maintainer owns every signal below; in a project made from the template, the
 | Span, as exported | Kind | Attributes | Source |
 |---|---|---|---|
 | `{method} {route}`; the method alone if no route matched; `HTTP {route}` for a non-standard method | server | `http.request.method` (`_OTHER` if non-standard), `http.route`, `http.response.status_code`, `url.path` (no query), `url.scheme`, `request_id`, `trace_id`; `error.type` and status `ERROR` on a 5xx | [observability.rs] |
-| `job <kind>`, one per try | consumer | `job.id`, `job.kind`, `job.attempt`, `job.outcome` (`done`, `retried`, `dead`), `trace_id`; `error.type` (the error's code) and status `ERROR` when the try failed | [jobs.rs] |
+| `job <kind>`, one per try | consumer | `job.id`, `job.kind`, `job.attempt`, `job.outcome` (`done`, `retried`, `dead`, or `put_off` when the job could not run yet, which is no failure and counts no try), `trace_id`; `error.type` (the error's code) and status `ERROR` when the try failed | [jobs.rs] |
 
 On stdout the spans are `request` and `job`; `trace_id` is set only while traces are exported. No module uses `#[instrument]`; with `JOBS_QUEUE=rabbitmq`, lapin adds an `INFO` root span, `io_loop`, per connection.
 
@@ -44,8 +44,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | Metric | Instrument, unit | Attributes | Recorded | Source |
 |---|---|---|---|---|
 | `http.server.request.duration` | histogram, `s`, buckets 0.005 to 10 | `http.request.method`, `url.scheme`, `http.response.status_code`, `http.route`, `error.type` | each request that returns, the timeout's 503s included; not one whose handler panics | [observability.rs] |
-| `jobs.try.duration` | histogram, `s`, buckets 0.005 to 300 | `job.kind`, `outcome` | each try whose end is recorded; not a job that dies when claimed | [jobs.rs] |
-| `notifications.deliveries` | counter, `{notification}` | `outcome` (`sent`, `retrying`, `failed`) | after each batch, for each outcome it had | [worker.rs] |
+| `jobs.try.duration` | histogram, `s`, buckets 0.005 to 300 | `job.kind`, `outcome` (`done`, `retried`, `dead`, `put_off`) | each try whose end is recorded; not a job that dies when claimed | [jobs.rs] |
 | `identity.attempts.refused` | counter, `{attempt}` | `flow` (`sign_in`, `sign_up`, `password_reset`, `email_verification`, `client_credentials`) | each attempt refused past a limit; not one that failed because the counts could not be had, which is a 500 | [attempts.rs] |
 
 ### Log events
@@ -55,7 +54,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | ERROR | `internal error` | `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message, never a cause's `Debug`) | [error.rs] |
 | WARN | `the request failed` (a 5xx) | `status`, `latency_ms` | [observability.rs] |
 | WARN | `readiness check failed` | `error`: a database, or a worker that has not reached its queue yet or could not the last time it tried | [health.rs] |
-| WARN | `liveness check failed` (`bento work`) | `problem`: the worker that has stopped or is stuck | [health.rs] |
+| WARN | `liveness check failed` (`bento work`) | `problem`: what has stopped or is stuck, the job worker or the search for overdue emails | [health.rs] |
 | DEBUG | `access token refused; caller is anonymous` | `reason` | [auth.rs] |
 | INFO | `no account for a good access token; …` | `reason` | [auth.rs] |
 | INFO | `an account was made for a new user of …` | `user_id`, `issuer` | [provider.rs] |
@@ -64,15 +63,18 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | INFO | `change recorded`: a copy of each record of a change to who may do what, once it is saved | `change.id`, `actor.kind`, `actor.id`, `action`, `resource`, `related`, `principal.id` | [audit.rs] |
 | WARN | `could not fetch the identity provider's keys; …` | `url`, `reason` | [oidc.rs] |
 | WARN | `the identity provider published no keys; …` | `url` | [oidc.rs] |
-| INFO | `notification delivery run` | `sent`, `retrying`, `failed` | [worker.rs] |
-| WARN | `a delivery failed and will be tried again; its reason is in last_error` | `notification`, `attempts`, `next_attempt_at` | [deliver_due.rs] |
-| ERROR | `a notification was given up on; its reason is in last_error` | `notification`, `attempts` | [deliver_due.rs] |
-| INFO | `told to stop: the rest of the batch is given back, due at once` | `given_back` | [deliver_due.rs] |
 | ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
-| ERROR | `delivering notifications failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [worker.rs] |
+| ERROR | `could not queue the job that sends an email; the email waits in the outbox, and gets its job within 11 minutes, or once the queue answers again` | `notification`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [queue_email.rs] |
+| WARN | `the outbox failed before an email could be sent; its job is put off` | `notification`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [send_email.rs] |
+| WARN | `could not take back an email's try that ended before its send; it may count` | `notification`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [send_email.rs] |
+| WARN | `an email was sent, but the outbox did not save that; unless it was erased meanwhile, it may be sent again` | `notification` | [send_email.rs] |
+| WARN | `emails that no job had sent long after they were due got a new job`, when a run found any | `emails` (how many), `overdue_secs` | [retention.rs] |
+| ERROR | `queuing jobs for overdue emails failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [retention.rs] |
+| WARN | `could not give back the overdue emails that no job could be queued for; they are looked for again after twice as long` | `emails` (how many), `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [requeue_overdue.rs] |
 | INFO | `email (not sent: MAIL_TRANSPORT=log)` | `to`, `subject`; never exported | [senders.rs] |
 | WARN | `no email is sent (MAIL_TRANSPORT=log): …`, once at each start of `work`, and of `serve` while it runs the workers | none | [main.rs] |
 | WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
+| DEBUG | `the job cannot run yet; it is put off` | `reason`, `retry_at` | [finish_job.rs] |
 | ERROR | `the job died; an admin can retry it` | after a try, `error` (an internal error's cause, else the error) and `details` (the text admins read, with its code and causes); at claim time, `error` (the reason), `job.id` and `job.kind` | [finish_job.rs], [claim_jobs.rs] |
 | ERROR | `could not keep a dead job; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message), `job.id` | [claim_jobs.rs] |
 | WARN | `this release does not know the job's kind, and leaves it for one that does. …`, the first time a worker passes the job over | `job.id`, `job.kind`, `due_at` | [claim_jobs.rs] |
@@ -82,6 +84,8 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `could not release a job's unique key; …` | `error`, `job.id`, `job.kind` | [enqueue_job.rs] |
 | ERROR | `claiming jobs failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
 | ERROR | `ending the try failed; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
+| WARN | `could not put the job off; …`, of each job put off while the queue takes none back | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
+| WARN | `stopping before the job queue has taken every job; …`, once, as a process ends while the queue does not answer | `jobs`, how many it leaves | [jobs.rs] |
 | ERROR | `a message on the job queue holds no job; …` | `message.id` | [sqs.rs], [rabbitmq.rs] |
 | WARN | `the channel to RabbitMQ closed; opening another` | `queue` | [rabbitmq.rs] |
 | WARN | `RabbitMQ handed out a job before its time: …` | `early_ms` | [rabbitmq.rs] |
@@ -93,6 +97,10 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `could not delete the account of a user being erased; …` | `user.id`, `error` | [erase_user_data.rs] |
 | WARN | `could not erase a deleted user's data in a module; …` | `user.id`, `module`, `error` | [erase_user_data.rs] |
 | WARN | `could not erase part of what identity kept about a deleted user; …`, for each step of identity's that failed, such as `listing their tokens as revoked` while the list refuses its script | `user.id`, `step`, `error` | [identity erase_user.rs] |
+| WARN | `a revocation could not be listed; its access tokens work until a job lists it`, when a sign-out, a password reset, a reuse of a refresh token or a revocation of a client secret could not write the list of revoked access tokens, as while its server does not answer, refuses the list's script or, having just taken over, refuses to write, or a password reset could not write it all within the 5 seconds that a request lists for, 10 sessions at a time, as on a slow server, and queued an `identity:ListRevokedTokens` job to write the rest ([ADR 0093](../adr/0093-list-revoked-tokens-later-when-the-list-cannot.md)); the request answers 500. A sign-out, a reused refresh token or a revocation of a secret that finds the session ended, or the secret revoked, already, as a client that tries again does, answers 500 too, but queues no job, and logs neither this nor the `ERROR` below; a password reset with a new link logs it again, with a job of its own. A request dropped before it queues its job, as when its client disconnects, it times out or its instance stops, logs neither this nor the `ERROR` below, and no job lists its tokens, which work until they expire unless it is done again | `flow` (`sign_out`, `password_reset`, `refresh_token_reuse` or `client_secret_revocation`), `principal` (the user's or service account's id), `sessions` (a count), `job.id`, `until` (when the entries would have ended: an hour and a minute from the failed write, or from when the time ran out) | [revocations.rs] |
+| ERROR | `a revocation could not be listed, nor a job queued to list it: …`: its access tokens work until they expire, unless it is done again once the list answers: [RB-07](runbook.md#rb-07-a-dependency-is-down) says how, for each `flow` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message), `flow`, `principal`, `sessions` | [revocations.rs] |
+| INFO | `a revocation that could not be listed is listed: its access tokens are refused`, when an `identity:ListRevokedTokens` job wrote it | `job.id`, `flow`, `principal`, `sessions` | [list_revoked_tokens.rs] |
+| WARN | `a revocation could not be listed before its access tokens expired; nothing is left to list`, when an `identity:ListRevokedTokens` job ran past `until` and ended without writing | `job.id`, `flow`, `principal` | [list_revoked_tokens.rs] |
 | INFO | `a deleted user's data is erased in every module`: after the first pass, `…; a last pass erases what is still being written`; after a last pass, `…; the erasure has finished`, or, while its first pass has not succeeded, when a later last pass is queued, or when another run of the same pass has ended it, `…; the erasure goes on until …, unless another run of this pass has ended it` | `user.id`; after the first pass, `last_pass_at` | [erase_user_data.rs] |
 | INFO | `a last pass of a deleted user's erasure that a later one superseded, or that has ended, erases nothing`, for a last pass that the erasure's record does not name, or names once the erasure has ended ([ADR 0094](../adr/0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md)) | `user.id` | [erase_user_data.rs] |
 | INFO | `a first pass of a deleted user's erasure that has finished, or that another has replaced, erases nothing`, for a first pass whose erasure the record does not name, or names once it has ended | `user.id`, `erasure.id` | [erase_user_data.rs] |
@@ -124,7 +132,7 @@ Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: amon
 - **Successful requests** leave no log line at the default `RUST_LOG`: tower-http logs them at `DEBUG`.
 - **GraphQL:** one span and data point per request, without the operation; a failed operation answers 200 and counts as a success.
 - **Dependencies:** no span or metric for calls to databases, caches, the blob store, brokers, mail or the identity provider; no cache hits or pool metrics.
-- **The outbox:** no backlog, age, delivery time or event for a failed email.
+- **The outbox:** no backlog, age or delivery time. A failed email shows as its dead job.
 - **The job queue:** no depth, wait, lag or dead-job count. A job that dies when claimed has no `jobs.try.duration` point; one that runs twice counts twice.
 - **Panics:** no data point for the request; Sentry, when on, gets the panic.
 - **Resources and instances:** no process, runtime, in-flight or size metrics, no profiling ([not included yet](../architecture.md#not-included-yet)), and the resource does not name the instance.
@@ -168,7 +176,7 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 
 ## Dashboards and alerting
 
-None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`outcome` `dead`, or new `jobs.dead_jobs` rows, which include deaths at claim time); retries; `claiming jobs failed`; failed or retrying emails; 5xx and timeouts by route; readiness failures; a cache that stays out; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports.
+None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`outcome` `dead`, or new `jobs.dead_jobs` rows, which include deaths at claim time); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, and `queuing jobs for overdue emails failed`; 5xx and timeouts by route; readiness failures; a cache that stays out; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports.
 
 ## Monitoring the telemetry system
 
@@ -181,7 +189,7 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 | Scenario | Expected signal and action | Safe exercise method | Environment | Actual result | Evidence |
 |---|---|---|---|---|---|
 | Request span and metric | named after the route, continuing the caller's trace, without the query; a 5xx is an error; series by route | unit tests ([observability.rs], [telemetry.rs]) | CI | PASS | CI run |
-| Jobs and deliveries | each try a trace linked to the one that queued it; tries and deliveries counted by outcome | unit tests ([jobs.rs], [enqueue_job.rs], [worker.rs]) | CI | PASS | CI run |
+| Jobs, those that send emails included | each try a trace linked to the one that queued it; tries counted by outcome | unit tests ([jobs.rs], [enqueue_job.rs]) | CI | PASS | CI run |
 | Logs and Sentry | log records in their trace; the exporters' crates on stdout only; `ERROR` events as issues | unit tests ([telemetry.rs]) | CI | PASS | CI run |
 | The AWS SDK's logs | nothing of its crates' past `DEBUG`, whatever `RUST_LOG` says | `the_aws_sdk_records_nothing_past_debug_whatever_rust_log_says` ([telemetry.rs]) | local; CI | Local PASS reported in #78; CI PASS | Local: `1740422`, 2026-12-07. CI run [47944756415](https://github.com/nilesuan/bento-rs/actions/runs/47944756415/job/147067800600) on `0c1c029` (#78), 2026-12-07 |
 | Settings and redaction | bad OTLP settings stop the server; secrets stay out of `Debug` | unit tests ([config.rs], redaction tests) | CI | PASS | CI run |
@@ -249,7 +257,6 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [guide]: ../guides/observability.md
 [observability.rs]: ../../server/src/observability.rs
 [jobs.rs]: ../../server/src/jobs.rs
-[worker.rs]: ../../server/src/worker.rs
 [health.rs]: ../../server/src/health.rs
 [attempts.rs]: ../../server/src/attempts.rs
 [app.rs]: ../../server/src/app.rs
@@ -264,7 +271,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [oidc.rs]: ../../modules/identity/infrastructure/src/oidc.rs
 [revoked_tokens.rs]: ../../modules/identity/infrastructure/src/revoked_tokens.rs
 [senders.rs]: ../../modules/notifications/infrastructure/src/senders.rs
-[deliver_due.rs]: ../../modules/notifications/application/src/deliver_due.rs
+[queue_email.rs]: ../../modules/notifications/application/src/queue_email.rs
 [outbox.rs]: ../../modules/notifications/infrastructure/src/postgres.rs
 [enqueue_job.rs]: ../../modules/jobs/application/src/enqueue_job.rs
 [finish_job.rs]: ../../modules/jobs/application/src/finish_job.rs
@@ -278,7 +285,11 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [update_feature.rs]: ../../modules/features/application/src/update_feature.rs
 [audit.rs]: ../../shared/kernel/src/audit.rs
 [identity attempts]: ../../modules/identity/application/src/attempts.rs
+[requeue_overdue.rs]: ../../modules/notifications/application/src/requeue_overdue.rs
+[send_email.rs]: ../../modules/notifications/application/src/send_email.rs
 [retention.rs]: ../../server/src/retention.rs
 [delete_user.rs]: ../../modules/users/application/src/delete_user.rs
 [erase_user_data.rs]: ../../modules/users/application/src/erase_user_data.rs
 [identity erase_user.rs]: ../../modules/identity/application/src/erase_user.rs
+[revocations.rs]: ../../modules/identity/application/src/revocations.rs
+[list_revoked_tokens.rs]: ../../modules/identity/application/src/list_revoked_tokens.rs

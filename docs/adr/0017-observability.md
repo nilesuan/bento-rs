@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-04
+- Amended by [0103](0103-send-email-through-jobs.md): `jobs.try.duration`, by `job.kind`, replaces `notifications.deliveries`, and no worker of the notifications module counts deliveries any more
 
 ## Context
 
