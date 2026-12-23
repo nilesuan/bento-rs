@@ -15,7 +15,7 @@ use std::{
 use async_trait::async_trait;
 use kernel::AppError;
 use redis::{
-    Cmd, ErrorKind, FromRedisValue, RedisError, ServerErrorKind,
+    Cmd, ErrorKind, FromRedisValue, Pipeline, RedisError, ServerErrorKind,
     aio::{ConnectionManager, ConnectionManagerConfig},
 };
 
@@ -212,6 +212,34 @@ impl RedisCache {
         self.run(&self.writer, command).await
     }
 
+    /// Runs `command` as [`command`](Self::command) does, and says which run
+    /// of the server answered it: its `run_id`, which Redis and Valkey draw
+    /// at random as their process starts, and keep until it ends. For an
+    /// adapter that must know that the server still has all that it was
+    /// sent: a server that restarted may have loaded an older snapshot of
+    /// its data, and a replica that took over may have missed the last
+    /// writes, but each answers with a `run_id` of its own.
+    ///
+    /// `INFO server` follows the command, in one round trip on one
+    /// connection, which cannot outlive the server's process, so one run
+    /// answers both. Behind a proxy that moves to another server between
+    /// the two, the run named is the later one: never one from before the
+    /// run that answered the command. A server that names no run is an
+    /// error.
+    pub async fn command_with_run_id<T: FromRedisValue>(
+        &self,
+        command: Cmd,
+    ) -> Result<(T, String), AppError> {
+        let (value, info): (T, String) = self.run(&self.writer, with_info(command)).await?;
+        match run_id(&info) {
+            Some(run_id) => Ok((value, run_id)),
+            None => Err(AppError::internal(format!(
+                "the cache at {} did not say which run of it answers: {NO_RUN_ID}",
+                self.name
+            ))),
+        }
+    }
+
     /// The server's `maxmemory-policy`, such as `noeviction` or
     /// `allkeys-lru`, if it says. Managed services may refuse `CONFIG`,
     /// so this is asked outside the pause after failures: a refusal is no
@@ -236,11 +264,31 @@ impl RedisCache {
     /// which tells a server that refuses the command from one that does not
     /// answer, and pauses nothing.
     pub async fn check<T: FromRedisValue>(&self, command: Cmd) -> Result<T, Unchecked> {
-        let outcome = tokio::time::timeout(
-            Self::TIMEOUT,
-            command.query_async::<T>(&mut self.writer.clone()),
-        )
-        .await;
+        self.ask(command).await
+    }
+
+    /// The same for a command that runs through
+    /// [`command_with_run_id`](Self::command_with_run_id). A server that
+    /// does not let its user run `INFO`, or whose `INFO` names no run,
+    /// refuses it.
+    pub async fn check_with_run_id<T: FromRedisValue>(
+        &self,
+        command: Cmd,
+    ) -> Result<(T, String), Unchecked> {
+        let (value, info): (T, String) = self.ask(with_info(command)).await?;
+        match run_id(&info) {
+            Some(run_id) => Ok((value, run_id)),
+            None => Err(Unchecked::Refused {
+                cache: self.name.clone(),
+                error: NO_RUN_ID.to_owned(),
+            }),
+        }
+    }
+
+    /// Sends `request` to the writer, for a check.
+    async fn ask<T: FromRedisValue>(&self, request: impl Into<Request>) -> Result<T, Unchecked> {
+        let request = request.into();
+        let outcome = tokio::time::timeout(Self::TIMEOUT, request.send::<T>(&self.writer)).await;
         let cache = self.name.clone();
         match Reply::of(outcome.ok()) {
             Reply::Value(value) => Ok(value),
@@ -249,15 +297,16 @@ impl RedisCache {
         }
     }
 
-    /// Runs `command` on `connection`, unless the cache is paused. A command
-    /// that gets no answer starts a pause; one that the server refuses fails
+    /// Runs `request` on `connection`, unless the cache is paused. One that
+    /// gets no answer starts a pause; one that the server refuses fails
     /// alone, and ends the outage when it is the probe, as a value does. A
     /// refusal is logged once a [`PAUSE`](Self::PAUSE) at most.
     async fn run<T: FromRedisValue>(
         &self,
         connection: &ConnectionManager,
-        command: Cmd,
+        request: impl Into<Request>,
     ) -> Result<T, AppError> {
+        let request = request.into();
         let probe = match self.breaker.admit(self.now()) {
             Admission::Run => None,
             Admission::Probe(outage) => Some(outage),
@@ -269,14 +318,14 @@ impl RedisCache {
             }
         };
         let outcome = tokio::time::timeout(Self::TIMEOUT, async {
-            match command.query_async::<T>(&mut connection.clone()).await {
+            match request.send::<T>(connection).await {
                 // The client connects again after a failure, but it reports
                 // a reconnection that failed while the server was down to
                 // the next command. So a probe gets a second try, unless the
                 // server refused it: that is an answer, and a script that
                 // failed part way would run its first part again.
                 Err(err) if probe.is_some() && !refused(&err) => {
-                    command.query_async::<T>(&mut connection.clone()).await
+                    request.send::<T>(connection).await
                 }
                 result => result,
             }
@@ -321,6 +370,59 @@ impl RedisCache {
     }
 }
 
+/// What the server is sent in one round trip, on one connection: a
+/// command, or a pipeline of several, which fails when one of them does.
+enum Request {
+    Command(Cmd),
+    Pipeline(Pipeline),
+}
+
+impl From<Cmd> for Request {
+    fn from(command: Cmd) -> Self {
+        Self::Command(command)
+    }
+}
+
+impl From<Pipeline> for Request {
+    fn from(commands: Pipeline) -> Self {
+        Self::Pipeline(commands)
+    }
+}
+
+impl Request {
+    async fn send<T: FromRedisValue>(
+        &self,
+        connection: &ConnectionManager,
+    ) -> Result<T, RedisError> {
+        let mut connection = connection.clone();
+        match self {
+            Self::Command(command) => command.query_async(&mut connection).await,
+            Self::Pipeline(commands) => commands.query_async(&mut connection).await,
+        }
+    }
+}
+
+/// `command`, then the question that [`run_id`] reads the answer to: last,
+/// so that a run that took over between the two is not taken for the one
+/// that answered the command ([`RedisCache::command_with_run_id`]).
+fn with_info(command: Cmd) -> Pipeline {
+    let mut commands = redis::pipe();
+    commands.add_command(command).cmd("INFO").arg("server");
+    commands
+}
+
+/// The `run_id` in what `INFO server` answered, a line for each field.
+fn run_id(info: &str) -> Option<String> {
+    info.lines()
+        .find_map(|line| line.strip_prefix("run_id:"))
+        .map(str::trim)
+        .filter(|run_id| !run_id.is_empty())
+        .map(str::to_owned)
+}
+
+/// Why a server whose `INFO` names no run is not used.
+const NO_RUN_ID: &str = "its INFO has no run_id";
+
 /// What became of a command: the server answered it, with a value or with
 /// a refusal, or it did not. [`RedisCache::run`] pauses the cache only for
 /// the last, and [`RedisCache::check`] tells the last two apart.
@@ -360,8 +462,10 @@ impl<T> Reply<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unchecked {
     /// The server answered the command with an error, such as an ACL's
-    /// `NOPERM`, `ERR unknown command`, or a script's error: it refuses the
-    /// command, and will refuse it again until it is configured otherwise.
+    /// `NOPERM`, `ERR unknown command`, or a script's error, or without the
+    /// `run_id` that [`RedisCache::check_with_run_id`] asks for: it refuses
+    /// the command, and will refuse it again until it is configured
+    /// otherwise.
     Refused { cache: Arc<str>, error: String },
     /// The server did not answer within [`RedisCache::TIMEOUT`], could not
     /// be reached or signed in to, or answered that it cannot yet, as while
@@ -399,8 +503,12 @@ impl std::error::Error for Unchecked {}
 fn refused(err: &RedisError) -> bool {
     match err.kind() {
         // The redis crate knows no kind for `BUSY`, the answer to every
-        // other command while a script runs past its time limit.
-        ErrorKind::Extension => err.code() != Some("BUSY"),
+        // other command while a script runs past its time limit. Its
+        // `code()` is `None` for a pipeline: each command has its own.
+        ErrorKind::Extension => !err
+            .clone()
+            .into_server_errors()
+            .is_some_and(|errors| errors.iter().any(|(_, error)| error.code() == "BUSY")),
         ErrorKind::Server(kind) => !matches!(
             kind,
             ServerErrorKind::BusyLoading
@@ -943,38 +1051,44 @@ mod tests {
         assert!(message.contains("TEST_CACHE_URL is paused"), "{message}");
     }
 
-    /// The password of [`Refusing`]'s URL, which no log may show.
+    /// The password of a [`FakeServer`]'s URL, which no log may show.
     const PASSWORD: &str = "hunter2";
 
     /// A key, which no log may show either.
     const KEY: &str = "test:refused:customer-exists";
 
-    /// A server that speaks Redis's protocol and refuses every command, as
-    /// one whose ACL lets its user run none does: it answers `AUTH` with
-    /// `OK`, whatever the password, and anything else with `NOPERM`, which
-    /// the client ignores for the `CLIENT SETINFO` that it sends as it
-    /// connects. It counts the other commands that it refuses.
-    struct Refusing {
+    /// A server that speaks Redis's protocol and answers each command as it
+    /// is told, by the command's name in capitals: but `AUTH` with `OK`,
+    /// whatever the password, and the `CLIENT SETINFO` that the client
+    /// sends as it connects with an error, which the client ignores. It
+    /// counts the other commands.
+    struct FakeServer {
         /// Its URL, with a user and [`PASSWORD`].
         url: String,
-        refused: Arc<AtomicUsize>,
+        sent: Arc<AtomicUsize>,
     }
 
-    impl Refusing {
-        fn start() -> Self {
+    impl FakeServer {
+        /// One that refuses every command, as one whose ACL lets its user
+        /// run none does.
+        fn refusing() -> Self {
+            Self::answering(no_permissions)
+        }
+
+        fn answering(answer: fn(&str) -> String) -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
             let port = listener.local_addr().expect("a bound address").port();
-            let refused = Arc::new(AtomicUsize::new(0));
-            let counted = Arc::clone(&refused);
+            let sent = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&sent);
             std::thread::spawn(move || {
                 for client in listener.incoming().map_while(Result::ok) {
                     let counted = Arc::clone(&counted);
-                    std::thread::spawn(move || refuse(client, &counted));
+                    std::thread::spawn(move || serve(client, answer, &counted));
                 }
             });
             Self {
                 url: format!("redis://bento:{PASSWORD}@127.0.0.1:{port}"),
-                refused,
+                sent,
             }
         }
 
@@ -984,29 +1098,35 @@ mod tests {
             RedisCache::new("TEST_CACHE_URL", connection.clone(), connection)
         }
 
-        /// How many of the cache's commands it has refused.
-        fn refused(&self) -> usize {
-            self.refused.load(Ordering::SeqCst)
+        /// How many of the cache's commands it was sent.
+        fn sent(&self) -> usize {
+            self.sent.load(Ordering::SeqCst)
         }
     }
 
-    /// Answers `client`, for [`Refusing`], until it goes.
-    fn refuse(client: TcpStream, refused: &AtomicUsize) {
+    /// What a server answers a command that its ACL does not let its user
+    /// run.
+    fn no_permissions(name: &str) -> String {
+        format!(
+            "-NOPERM User bento has no permissions to run the '{}' command\r\n",
+            name.to_ascii_lowercase()
+        )
+    }
+
+    /// Answers `client`, for a [`FakeServer`], until it goes.
+    fn serve(client: TcpStream, answer: fn(&str) -> String, sent: &AtomicUsize) {
         let Ok(mut replies) = client.try_clone() else {
             return;
         };
         let mut commands = BufReader::new(client);
         while let Some(name) = next_command(&mut commands) {
-            let reply = if name == "AUTH" {
-                "+OK\r\n".to_owned()
-            } else {
-                if name != "CLIENT" {
-                    refused.fetch_add(1, Ordering::SeqCst);
+            let reply = match name.as_str() {
+                "AUTH" => "+OK\r\n".to_owned(),
+                "CLIENT" => no_permissions(&name),
+                _ => {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                    answer(&name)
                 }
-                format!(
-                    "-NOPERM User bento has no permissions to run the '{}' command\r\n",
-                    name.to_ascii_lowercase()
-                )
             };
             if replies.write_all(reply.as_bytes()).is_err() {
                 return;
@@ -1109,7 +1229,7 @@ mod tests {
     /// Checks that `fields` are those of the WARN of a command that the
     /// server refused: they name the variable and what the server answered,
     /// and show neither the URL, its password nor the key.
-    fn assert_a_refusal(fields: &Fields, server: &Refusing) {
+    fn assert_a_refusal(fields: &Fields, server: &FakeServer) {
         assert!(
             field(fields, "message").is_some_and(|message| message.contains("refused")),
             "{fields:?}"
@@ -1133,7 +1253,7 @@ mod tests {
     /// it: nothing pauses.
     #[tokio::test]
     async fn a_refused_command_is_logged_once_a_pause_by_its_variable_and_pauses_nothing() {
-        let server = Refusing::start();
+        let server = FakeServer::refusing();
         let cache = server.cache();
         let later = a_pause_later(&cache);
         let warnings = Warnings::default();
@@ -1149,7 +1269,7 @@ mod tests {
         .with_subscriber(warnings.subscriber())
         .await;
 
-        assert_eq!(server.refused(), 3, "each command was sent: none skipped");
+        assert_eq!(server.sent(), 3, "each command was sent: none skipped");
         for fields in warnings.logged() {
             assert_a_refusal(&fields, &server);
         }
@@ -1160,7 +1280,7 @@ mod tests {
     /// neither.
     #[tokio::test]
     async fn a_refused_probe_is_sent_once_ends_the_outage_and_is_logged() {
-        let server = Refusing::start();
+        let server = FakeServer::refusing();
         let cache = server.cache();
         let later = a_pause_later(&cache);
         assert!(cache.breaker.failed(cache.now()), "an outage starts");
@@ -1173,7 +1293,7 @@ mod tests {
         .with_subscriber(warnings.subscriber())
         .await;
 
-        assert_eq!(server.refused(), 1, "only the probe was sent, once");
+        assert_eq!(server.sent(), 1, "only the probe was sent, once");
         assert_eq!(
             later.breaker.admit(later.now()),
             Admission::Run,
@@ -1184,6 +1304,121 @@ mod tests {
             panic!("expected one WARN, got {logged:?}");
         };
         assert_a_refusal(refusal, &server);
+    }
+
+    #[test]
+    fn the_run_id_is_read_from_what_info_answers() {
+        let run = "76d28e55bcf34d0f8a2b1c6e9d7f40a1b2c3d4e5";
+        let info = format!(
+            "# Server\r\nredis_version:7.0.15\r\nprocess_id:1\r\nrun_id:{run}\r\ntcp_port:6379\r\n"
+        );
+        assert_eq!(run_id(&info).as_deref(), Some(run));
+
+        for without in [
+            "",
+            "# Server\r\nredis_version:7.0.15\r\n",
+            "# Server\r\nrun_id:\r\n",
+            "# Replication\r\nold_run_id:76d28e55\r\n",
+        ] {
+            assert_eq!(run_id(without), None, "{without:?}");
+        }
+    }
+
+    /// The command that the tests of a run's id send with it.
+    fn get(key: &str) -> Cmd {
+        let mut command = ::redis::cmd("GET");
+        command.arg(key);
+        command
+    }
+
+    /// `text`, as a bulk string.
+    fn bulk(text: &str) -> String {
+        format!("${}\r\n{text}\r\n", text.len())
+    }
+
+    /// A server that does not say which run of it answers cannot be told
+    /// from one that restarted: nothing that it answered is returned, and a
+    /// check calls it a refusal. It answered, so nothing pauses.
+    #[tokio::test]
+    async fn a_server_that_names_no_run_is_an_error_and_to_a_check_a_refusal() {
+        let server = FakeServer::answering(|name| match name {
+            "INFO" => bulk("# Server\r\nredis_version:7.0.15\r\n"),
+            _ => bulk("value"),
+        });
+        let cache = server.cache();
+
+        for _ in 0..2 {
+            let answer = cache.command_with_run_id::<String>(get(KEY)).await;
+            let error = format!("{:?}", answer.expect_err("no run is named"));
+            assert!(
+                error.contains("TEST_CACHE_URL") && error.contains("its INFO has no run_id"),
+                "{error}"
+            );
+        }
+        let checked = cache.check_with_run_id::<String>(get(KEY)).await;
+
+        assert_eq!(server.sent(), 6, "each pair was sent: none skipped");
+        assert_eq!(
+            checked,
+            Err(Unchecked::Refused {
+                cache: "TEST_CACHE_URL".into(),
+                error: "its INFO has no run_id".into(),
+            })
+        );
+    }
+
+    /// An ACL may refuse `INFO` alone, which is one of the `@dangerous`
+    /// commands: the two then fail together, as one refused command does.
+    #[tokio::test]
+    async fn a_server_that_refuses_info_refuses_the_command_with_it() {
+        let server = FakeServer::answering(|name| match name {
+            "INFO" => no_permissions(name),
+            _ => bulk("value"),
+        });
+        let cache = server.cache();
+
+        for _ in 0..2 {
+            let answer = cache.command_with_run_id::<String>(get(KEY)).await;
+            let error = format!("{:?}", answer.expect_err("INFO is refused"));
+            assert!(
+                error.contains("refused the command") && error.contains("'info'"),
+                "{error}"
+            );
+        }
+        let checked = cache.check_with_run_id::<String>(get(KEY)).await;
+
+        assert_eq!(server.sent(), 6, "each pair was sent: none skipped");
+        assert!(
+            matches!(&checked, Err(Unchecked::Refused { error, .. }) if error.contains("'info'")),
+            "{checked:?}"
+        );
+    }
+
+    /// `BUSY` says to try again to a pipeline as to one command, though the
+    /// redis crate gives a pipeline's error no code.
+    #[tokio::test]
+    async fn a_busy_server_does_not_answer_a_command_with_its_run_and_pauses() {
+        let server = FakeServer::answering(|_| {
+            "-BUSY Redis is busy running a script. You can only call SCRIPT KILL.\r\n".to_owned()
+        });
+        let cache = server.cache();
+
+        let checked = cache.check_with_run_id::<String>(get(KEY)).await;
+        let first = cache.command_with_run_id::<String>(get(KEY)).await;
+        let second = cache.command_with_run_id::<String>(get(KEY)).await;
+
+        assert!(
+            matches!(&checked, Err(Unchecked::NoAnswer { error, .. }) if error.contains("BUSY")),
+            "{checked:?}"
+        );
+        assert_eq!(server.sent(), 4, "the last pair was not sent");
+        let first = format!("{:?}", first.expect_err("busy"));
+        assert!(
+            first.contains("failed") && first.contains("BUSY"),
+            "{first}"
+        );
+        let second = format!("{:?}", second.expect_err("paused"));
+        assert!(second.contains("is paused"), "{second}");
     }
 
     // The tests are in a module named after the integration whose service
@@ -1198,6 +1433,37 @@ mod tests {
         fn valkey() -> RedisCache {
             let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
             RedisCache::new("TEST_CACHE_URL", connection.clone(), connection)
+        }
+
+        /// The run that answers a command is the one that `INFO` names, the
+        /// same for as long as the server runs, over either version of the
+        /// protocol: the third answers `INFO` with a string of its own kind.
+        #[tokio::test]
+        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+        async fn a_command_is_answered_with_the_run_id_of_the_server() {
+            let key = format!("test:run:{}", Uuid::now_v7());
+            // `::redis`, the crate: inside this module, `redis` is the module.
+            let mut info = ::redis::cmd("INFO");
+            info.arg("server");
+            let info: String = valkey().command(info).await.expect("ask");
+            let run = run_id(&info).expect("it names its run");
+            assert_eq!(run.len(), 40, "{run}");
+            valkey().set(&key, b"value", MINUTE).await.expect("set");
+
+            for url in [
+                "redis://localhost:6379",
+                "redis://localhost:6379?protocol=resp3",
+            ] {
+                let connection = redis_connection(url).expect("a valid URL");
+                let cache = RedisCache::new("TEST_CACHE_URL", connection.clone(), connection);
+                let expected = ("value".to_owned(), run.clone());
+
+                let answered = cache.command_with_run_id::<String>(get(&key)).await;
+                let checked = cache.check_with_run_id::<String>(get(&key)).await;
+
+                assert_eq!(answered.expect("answered"), expected, "{url}");
+                assert_eq!(checked, Ok(expected), "{url}");
+            }
         }
 
         /// A command that the server refuses, as it refuses one that an ACL

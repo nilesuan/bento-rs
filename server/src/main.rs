@@ -42,8 +42,8 @@ use platform::{
 };
 use server::{
     App, ClientIp, Health, Heartbeat, Modules, Settings, Sweeper, Worker, check_attempt_script,
-    check_eviction_policy, check_revocation_script, deliver_notifications, migrations,
-    module_names, notification_heartbeat,
+    check_eviction_policy, check_revocation_reads, check_revocation_script, deliver_notifications,
+    migrations, module_names, notification_heartbeat,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
@@ -105,10 +105,10 @@ impl Command {
     /// of a deleted user puts the user on it. They ask the identity
     /// module's cache server, as they start, whether it may evict the
     /// list's entries, and run the list's script once, and, where this
-    /// server keeps the accounts and a limit on attempts is on
-    /// (`AttemptLimitsConfig::counts_attempts`), the script that counts
-    /// attempts once, to stop where the server refuses either; the others
-    /// send it no `CONFIG` and no `EVAL`.
+    /// server keeps the accounts, what reads the list, and, where a limit on
+    /// attempts is on too (`AttemptLimitsConfig::counts_attempts`), the
+    /// script that counts attempts once, to stop where the server refuses
+    /// one of them; the others send it no `CONFIG`, `EVAL` or `INFO`.
     fn uses_revoked_tokens(&self) -> bool {
         matches!(self, Self::Serve | Self::Work)
     }
@@ -211,19 +211,28 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
                  access tokens: allow EVAL, and PTTL and SET on identity:revoked:*, to the user \
                  that its URL signs in as (docs/guides/run-the-image.md)",
             )?;
-        // Behind an identity provider, nothing counts attempts, nor where
-        // every limit is off.
-        if let AuthConfig::Builtin(auth) = &config.auth
-            && auth.limits.counts_attempts()
-        {
-            check_attempt_script(identity.cache_server.as_ref())
+        // Behind an identity provider, nothing reads the list, and nothing
+        // counts attempts, nor where every limit is off.
+        if let AuthConfig::Builtin(auth) = &config.auth {
+            check_revocation_reads(identity.cache_server.as_ref())
                 .await
                 .context(
-                    "the identity module's cache server must run the script that counts \
-                     attempts: allow EVAL, and GET, INCR, PTTL and PEXPIRE on \
-                     identity:attempts:*, to the user that its URL signs in as \
+                    "the identity module's cache server must run what reads the list of revoked \
+                     access tokens, and say which run of the server answers: use one without \
+                     cluster mode, whose INFO has a run_id, and allow INFO, and EVAL, MGET, GET \
+                     and SET on identity:revoked:*, to the user that its URL signs in as \
                      (docs/guides/run-the-image.md)",
                 )?;
+            if auth.limits.counts_attempts() {
+                check_attempt_script(identity.cache_server.as_ref())
+                    .await
+                    .context(
+                        "the identity module's cache server must run the script that counts \
+                         attempts: allow EVAL, and GET, INCR, PTTL and PEXPIRE on \
+                         identity:attempts:*, to the user that its URL signs in as \
+                         (docs/guides/run-the-image.md)",
+                    )?;
+            }
         }
     }
 

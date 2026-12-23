@@ -59,6 +59,24 @@ const LIST_UNTIL_LATER: &str = "local remaining = redis.call('PTTL', KEYS[1]) \
      end \
      return 1";
 
+/// Begins the list on the run `ARGV[1]` of its server, in the second
+/// `ARGV[2]`, unless it began on that run already, and returns 1 if it did
+/// or 0: in one script, so that one of the instances that find at once that
+/// the list must begin again begins it. `KEYS[1]` holds the second, which
+/// never goes back, so that an instance whose clock is behind lets in no
+/// token that the list refused; `KEYS[2]` holds the run. It writes both keys
+/// even when it changes neither, so that
+/// [`RedisRevokedTokens::check_reads`] runs each of its commands.
+const BEGIN_ON_RUN: &str = "local began = redis.call('GET', KEYS[1]) \
+     local run = redis.call('GET', KEYS[2]) \
+     local kept = tonumber(began) and run == ARGV[1] \
+     if not kept and (tonumber(began) or 0) < tonumber(ARGV[2]) then \
+     began = ARGV[2] \
+     end \
+     redis.call('SET', KEYS[1], began) \
+     redis.call('SET', KEYS[2], ARGV[1]) \
+     return kept and 0 or 1";
+
 /// How long each key that [`RedisRevokedTokens::check`] lists lasts: a
 /// second, in milliseconds. Its script writes them, as it writes an entry.
 const CHECK_MILLIS: u64 = 1_000;
@@ -154,21 +172,30 @@ impl RevokedTokens for InMemoryRevokedTokens {
 /// `identity:revoked:session:<id>` or `identity:revoked:principal:<id>`,
 /// which expires with it. A key listed again keeps the later of its two
 /// ends: a short Lua script, `LIST_UNTIL_LATER`, compares them on the
-/// server, so the server must allow `EVAL`, and the `PTTL` and `SET` that
-/// the script runs, on both kinds of key. As `serve` and `work` start,
-/// `server` runs the script once on a key of each kind, and stops them
-/// when the server refuses it on either ([`RedisRevokedTokens::check`]).
-/// That check covers only the script on those two kinds of key: not the
-/// `MGET` that reads the list, nor the `GET` and `SET` of `began`, below,
-/// which the list ran before it had a script.
+/// server.
 ///
-/// `identity:revoked:began`, which never expires, holds the second the list
-/// began. When it is missing, the server is new or lost its data, and its
-/// entries with it: a restart without persistence, a failover to a replica
-/// that lagged, a restore from a backup, a flush. The next check writes it
-/// again, and every token issued before is refused once, rather than a
-/// revoked one let back in. An operator who fears that entries were lost
-/// deletes the key (runbook, RB-07).
+/// The list is complete only since it began, and only on the run of the
+/// server that it began on (ADR 0099). Two keys that never expire say so:
+/// `identity:revoked:began`, the second it began, and
+/// `identity:revoked:run_id`, the `run_id` that the server drew as its
+/// process started. One round trip reads them with a token's entries, and
+/// asks the server which run of it answers. Where they do not name that
+/// run, entries may be missing: a server that restarted has loaded a
+/// snapshot from before its last writes, or nothing, and a replica that
+/// took over, or a server restored from a backup, may lack them too. The
+/// list then begins again, on the run that answers, and every token issued
+/// before is refused once, rather than a revoked one let back in. Entries
+/// lost while the server runs, as when it evicts keys, or is made to load
+/// older data without a restart, do not show: an operator who fears that
+/// deletes `began`, and the list begins again (runbook, RB-07).
+///
+/// The server must allow what this runs. To list an entry: `EVAL`, and
+/// `PTTL` and `SET` on both kinds of key. To read the list, which nothing
+/// does behind an identity provider: `INFO`, which must name a `run_id`,
+/// `MGET` on every key, and `EVAL`, `GET` and `SET` on the two above, to
+/// begin it. As `serve` and `work` start, `server` tries them, and stops
+/// where one is refused ([`RedisRevokedTokens::check`] and
+/// [`RedisRevokedTokens::check_reads`]).
 ///
 /// It runs its commands through a [`RedisCache`] built on the server's
 /// writer, never a replica, which could miss a revocation made a moment
@@ -213,7 +240,7 @@ impl RedisRevokedTokens {
     /// fails each sign-out, revocation and deletion later. It stops at the
     /// first refusal. A server that does not answer is no refusal. It
     /// writes no other key, and runs none of the commands that read the
-    /// list.
+    /// list, which [`check_reads`](Self::check_reads) runs.
     pub async fn check(&self) -> Result<(), Unchecked> {
         for entry in [
             Entry::Session(Uuid::now_v7()),
@@ -226,8 +253,38 @@ impl RedisRevokedTokens {
         Ok(())
     }
 
+    /// Reads the list as for a token, with fresh ids that no token carries,
+    /// then runs the script that begins it, on the list's own two keys and
+    /// for the run that answered: all outside the pause after failures. So
+    /// a list that began on another run begins again here, rather than at
+    /// the next token. `serve` and `work` call it as they start, unless an
+    /// identity provider keeps the accounts, so that a server that refuses
+    /// `INFO`, `MGET`, `EVAL`, a command that the script runs or one of the
+    /// keys, as an ACL or cluster mode may, or whose `INFO` names no
+    /// `run_id`, stops them there, rather than fails each request with a
+    /// token, at once or when the list next begins. A server that does not
+    /// answer is no refusal.
+    pub async fn check_reads(&self) -> Result<(), Unchecked> {
+        let entries = [
+            Entry::Principal(Uuid::now_v7()),
+            Entry::Session(Uuid::now_v7()),
+        ];
+        let (_, run_id) = self
+            .server
+            .check_with_run_id::<Vec<Option<String>>>(self.read(&entries))
+            .await?;
+        if self.server.check(self.begin_on_run(&run_id)).await? {
+            warn_that_it_begins();
+        }
+        Ok(())
+    }
+
     fn began_key(&self) -> String {
         format!("{}:began", self.prefix)
+    }
+
+    fn run_id_key(&self) -> String {
+        format!("{}:run_id", self.prefix)
     }
 
     /// The command that lists `entry` for `millis` milliseconds, unless it
@@ -248,25 +305,70 @@ impl RedisRevokedTokens {
             .await
     }
 
-    /// Begins the list now, unless another instance just did, and returns
-    /// the second it began.
-    async fn begin(&self) -> Result<i64, AppError> {
-        let mut set = redis::cmd("SET");
-        set.arg(self.began_key())
-            .arg(Timestamp::now().timestamp())
-            .arg("NX");
-        let written: Option<String> = self.server.command(set).await?;
-        if written.is_some() {
-            tracing::warn!(
-                "the list of revoked access tokens is new, or its server lost its data: \
-                 every access token issued before now is refused, and its client must refresh"
-            );
-        }
-        let mut get = redis::cmd("GET");
-        get.arg(self.began_key());
-        let began: Option<i64> = self.server.command(get).await?;
-        began.ok_or_else(|| AppError::internal("the list of revoked tokens lost its start"))
+    /// The command that begins the list now on the run `run_id` of its
+    /// server, unless it began there already, and says whether it did: the
+    /// same for a token and for the check.
+    fn begin_on_run(&self, run_id: &str) -> redis::Cmd {
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(BEGIN_ON_RUN)
+            .arg(2)
+            .arg(self.began_key())
+            .arg(self.run_id_key())
+            .arg(run_id)
+            .arg(Timestamp::now().timestamp());
+        command
     }
+
+    /// The command that reads when the list began, on which run of its
+    /// server, and `entries`, in that order: the same for a token and for
+    /// the check.
+    fn read(&self, entries: &[Entry]) -> redis::Cmd {
+        let mut command = redis::cmd("MGET");
+        command.arg(self.began_key()).arg(self.run_id_key());
+        for entry in entries {
+            command.arg(entry.key(&self.prefix));
+        }
+        command
+    }
+
+    /// Reads the list, and which run of its server answers, in one round
+    /// trip.
+    async fn reading(&self, entries: &[Entry]) -> Result<Reading, AppError> {
+        let (values, run_id): (Vec<Option<String>>, _) =
+            self.server.command_with_run_id(self.read(entries)).await?;
+        let [began, began_on, listed @ ..] = values.as_slice() else {
+            return Err(AppError::internal("MGET answered too few values"));
+        };
+        let began = match (began, began_on) {
+            (Some(began), Some(began_on)) if *began_on == run_id => began.parse().ok(),
+            _ => None,
+        };
+        Ok(Reading {
+            began,
+            listed: listed.iter().any(Option::is_some),
+            run_id,
+        })
+    }
+}
+
+/// What one round trip reads of the list in Redis.
+struct Reading {
+    /// The second the list began on the run that answered; `None` when it
+    /// did not begin there, and may miss entries.
+    began: Option<i64>,
+    /// Whether one of the entries asked for is on the list.
+    listed: bool,
+    /// The run of the server that answered.
+    run_id: String,
+}
+
+fn warn_that_it_begins() {
+    tracing::warn!(
+        "the list of revoked access tokens begins again: it is new, or its server restarted, \
+         was replaced or lost its data; every access token issued before now is refused, and \
+         its client must refresh"
+    );
 }
 
 #[async_trait]
@@ -294,22 +396,25 @@ impl RevokedTokens for RedisRevokedTokens {
         session: Option<SessionId>,
         issued_at: Timestamp,
     ) -> Result<bool, AppError> {
-        // One command: when the list began, and the token's entries.
-        let mut command = redis::cmd("MGET");
-        command
-            .arg(self.began_key())
-            .arg(Entry::Principal(principal).key(&self.prefix));
-        if let Some(session) = session {
-            command.arg(Entry::session(session).key(&self.prefix));
+        let entries: Vec<Entry> = [Entry::Principal(principal)]
+            .into_iter()
+            .chain(session.map(Entry::session))
+            .collect();
+        let mut list = self.reading(&entries).await?;
+        if list.began.is_none() {
+            let begun = self.server.command(self.begin_on_run(&list.run_id));
+            if begun.await? {
+                warn_that_it_begins();
+            }
+            // Read again, rather than trusted: only a reading says that the
+            // list began on the run that answers.
+            list = self.reading(&entries).await?;
         }
-        let values: Vec<Option<i64>> = self.server.command(command).await?;
-        let Some((began, entries)) = values.split_first() else {
-            return Err(AppError::internal("MGET answered no value"));
+        let Some(began) = list.began else {
+            return Err(AppError::internal(
+                "the list of revoked tokens did not begin on the server that answers",
+            ));
         };
-        let began = match began {
-            Some(began) => *began,
-            None => self.begin().await?,
-        };
-        Ok(predates(issued_at, began) || entries.iter().any(Option::is_some))
+        Ok(predates(issued_at, began) || list.listed)
     }
 }

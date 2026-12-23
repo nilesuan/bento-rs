@@ -195,8 +195,9 @@ pub trait AccessTokens: Send + Sync {
 ///
 /// A list knows when it began, and refuses every token issued before then,
 /// since it cannot tell which of them were revoked: a list in memory begins
-/// when its process starts, and a list in Redis when it finds that the
-/// server lost its data. The client gets a 401, and refreshes.
+/// when its process starts, and a list in Redis when it finds that its
+/// server is new, restarted, was replaced or lost its data, any of which may
+/// have lost entries (ADR 0099). The client gets a 401, and refreshes.
 #[async_trait]
 pub trait RevokedTokens: Send + Sync {
     /// Refuses the access tokens of each of `sessions` for `ttl`, or for

@@ -1447,8 +1447,8 @@ mod postgres {
     }
 }
 
-/// A cache server that does not answer may run the list's script once it
-/// does: its check says so, and refuses nothing.
+/// A cache server that does not answer may run the list's script, and what
+/// reads the list, once it does: each check says so, and refuses nothing.
 #[tokio::test]
 async fn the_revocation_scripts_check_tells_no_answer_from_a_refusal() {
     // Nothing listens on port 1.
@@ -1459,12 +1459,12 @@ async fn the_revocation_scripts_check_tells_no_answer_from_a_refusal() {
         connection,
     ));
 
-    let answer = list.check().await;
-
-    assert!(
-        matches!(answer, Err(platform::cache::Unchecked::NoAnswer { .. })),
-        "{answer:?}"
-    );
+    for answer in [list.check().await, list.check_reads().await] {
+        assert!(
+            matches!(answer, Err(platform::cache::Unchecked::NoAnswer { .. })),
+            "{answer:?}"
+        );
+    }
 }
 
 /// The same for the script that counts attempts.
@@ -1487,9 +1487,9 @@ async fn the_attempt_scripts_check_tells_no_answer_from_a_refusal() {
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
 mod redis {
-    use identity_domain::RevokedTokens;
+    use identity_domain::{RevokedTokens, SessionId};
     use identity_infrastructure::{RedisAttemptLimiter, RedisRevokedTokens};
-    use kernel::TimeDelta;
+    use kernel::{TimeDelta, Timestamp};
     use platform::cache::{RedisCache, Unchecked, redis_connection};
     use uuid::Uuid;
 
@@ -1600,6 +1600,316 @@ mod redis {
             "a server that refuses sessions' keys passed: {sessions:?}"
         );
         assert_eq!(both, &Ok(()), "the list's own keys are enough");
+    }
+
+    /// The `run_id` of a server that is gone: no server draws it.
+    const ANOTHER_RUN: &str = "0000000000000000000000000000000000000000";
+
+    /// The `run_id` of the Valkey of `docker-compose.yml`.
+    async fn this_run() -> String {
+        let (_, run_id) = admin()
+            .command_with_run_id::<String>(::redis::cmd("PING"))
+            .await
+            .expect("it answers, and names its run");
+        run_id
+    }
+
+    /// When a token was issued that a list which began an hour ago, as
+    /// those of the tests below did, does not refuse for its age.
+    fn half_an_hour_ago() -> Timestamp {
+        Timestamp::now() - TimeDelta::minutes(30)
+    }
+
+    /// When a token is issued that no list of the tests below refuses for
+    /// its age, even one that begins again.
+    fn later() -> Timestamp {
+        Timestamp::now() + TimeDelta::hours(2)
+    }
+
+    /// A list with keys of its own, as a server has it that has loaded a
+    /// snapshot: the snapshot says when the list began, and on which run of
+    /// the server, and has the entry of one session. The entry of another,
+    /// which was signed out after the snapshot, is lost.
+    struct Restored {
+        list: RedisRevokedTokens,
+        prefix: String,
+        began: i64,
+        user: Uuid,
+        listed: SessionId,
+        lost: SessionId,
+    }
+
+    impl Restored {
+        /// One that began at `began` on `run_id`, or on no run, as one that
+        /// an earlier release kept.
+        async fn new(began: Timestamp, run_id: Option<&str>) -> Self {
+            let prefix = format!("test:revoked:{}", Uuid::now_v7());
+            let began = began.timestamp();
+            let mut snapshot = ::redis::cmd("MSET");
+            snapshot.arg(format!("{prefix}:began")).arg(began);
+            if let Some(run_id) = run_id {
+                snapshot.arg(format!("{prefix}:run_id")).arg(run_id);
+            }
+            let () = admin().command(snapshot).await.expect("load it");
+            let list = RedisRevokedTokens::with_prefix(admin(), prefix.clone());
+            let listed = SessionId::new();
+            list.revoke_sessions(&[listed], TimeDelta::minutes(1))
+                .await
+                .expect("list a session");
+            Self {
+                list,
+                prefix,
+                began,
+                user: Uuid::now_v7(),
+                listed,
+                lost: SessionId::new(),
+            }
+        }
+
+        /// One that began an hour ago.
+        async fn an_hour_old(run_id: Option<&str>) -> Self {
+            Self::new(Timestamp::now() - TimeDelta::hours(1), run_id).await
+        }
+
+        /// Whether it refuses a token of `session`.
+        async fn refuses(
+            &self,
+            session: SessionId,
+            issued_at: Timestamp,
+        ) -> Result<bool, kernel::AppError> {
+            self.list
+                .is_revoked(self.user, Some(session), issued_at)
+                .await
+        }
+
+        /// The second it began, and on which run of the server.
+        async fn start(&self) -> (Option<i64>, Option<String>) {
+            let mut command = ::redis::cmd("MGET");
+            command
+                .arg(format!("{}:began", self.prefix))
+                .arg(format!("{}:run_id", self.prefix));
+            admin().command(command).await.expect("ask")
+        }
+
+        /// Deletes when it began, and on which run: its entries expire
+        /// within the minute.
+        async fn forget_its_start(&self) {
+            let mut command = ::redis::cmd("DEL");
+            command
+                .arg(format!("{}:began", self.prefix))
+                .arg(format!("{}:run_id", self.prefix));
+            let _: i64 = admin().command(command).await.expect("clean up");
+        }
+    }
+
+    /// GHSA-5jj8-683x-9c37: a server that restarts loads its last snapshot,
+    /// which says when the list began, but lacks what was listed since. Its
+    /// `run_id` is another, so the list begins again: it refuses the token
+    /// that it lost, as every other from before, and keeps the entries that
+    /// it has. So does a list that an earlier release kept, which names no
+    /// run, and may have lost entries before the upgrade.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_that_began_on_another_run_of_the_server_begins_again() {
+        let this_run = this_run().await;
+        for run_id in [Some(ANOTHER_RUN), None] {
+            let restored = Restored::an_hour_old(run_id).await;
+            let from = Timestamp::now().timestamp();
+
+            let lost = restored.refuses(restored.lost, half_an_hour_ago()).await;
+            let start = restored.start().await;
+            let to = Timestamp::now().timestamp();
+            let new = restored.refuses(restored.lost, later()).await;
+            let listed = restored.refuses(restored.listed, later()).await;
+            let start_after = restored.start().await;
+            restored.forget_its_start().await;
+
+            assert!(
+                lost.expect("ask"),
+                "{run_id:?}: a token whose entry was lost works again"
+            );
+            assert!(
+                start.0.is_some_and(|began| (from..=to).contains(&began)),
+                "{run_id:?}: it began at {start:?}, not from {from} to {to}"
+            );
+            assert_eq!(start.1.as_deref(), Some(&*this_run), "{run_id:?}");
+            assert!(!new.expect("ask"), "{run_id:?}: a new token is refused");
+            assert!(
+                listed.expect("ask"),
+                "{run_id:?}: an entry that it had is lost"
+            );
+            assert_eq!(start_after, start, "{run_id:?}: it began twice");
+        }
+    }
+
+    /// While its server runs, a list has all that it was sent, and refuses
+    /// no token for its age, nor does an instance that starts begin it
+    /// again.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_that_began_on_this_run_of_the_server_goes_on() {
+        let this_run = this_run().await;
+        let restored = Restored::an_hour_old(Some(&this_run)).await;
+
+        let checked = restored.list.check_reads().await;
+        let unlisted = restored.refuses(restored.lost, half_an_hour_ago()).await;
+        let listed = restored.refuses(restored.listed, half_an_hour_ago()).await;
+        let start = restored.start().await;
+        restored.forget_its_start().await;
+
+        assert_eq!(checked, Ok(()));
+        assert!(!unlisted.expect("ask"), "refused, though never revoked");
+        assert!(listed.expect("ask"));
+        assert_eq!(start, (Some(restored.began), Some(this_run)));
+    }
+
+    /// What the runbook (RB-07) has an operator do who fears that entries
+    /// were lost while the server ran.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_whose_start_was_deleted_begins_again() {
+        let this_run = this_run().await;
+        let restored = Restored::an_hour_old(Some(&this_run)).await;
+        let mut command = ::redis::cmd("DEL");
+        command.arg(format!("{}:began", restored.prefix));
+        let deleted: i64 = admin().command(command).await.expect("delete it");
+
+        let lost = restored.refuses(restored.lost, half_an_hour_ago()).await;
+        let new = restored.refuses(restored.lost, later()).await;
+        let (began, run_id) = restored.start().await;
+        restored.forget_its_start().await;
+
+        assert_eq!(deleted, 1);
+        assert!(lost.expect("ask"));
+        assert!(!new.expect("ask"));
+        assert!(began.is_some_and(|began| began > restored.began));
+        assert_eq!(run_id, Some(this_run));
+    }
+
+    /// An instance whose clock is behind may be the one that begins the
+    /// list again: it must not let in a token that the list refused.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_that_begins_again_never_begins_earlier() {
+        let in_an_hour = Timestamp::now() + TimeDelta::hours(1);
+        let restored = Restored::new(in_an_hour, Some(ANOTHER_RUN)).await;
+
+        let before = in_an_hour - TimeDelta::minutes(30);
+        let refused = restored.refuses(restored.lost, before).await;
+        let new = restored.refuses(restored.lost, later()).await;
+        let (began, _) = restored.start().await;
+        restored.forget_its_start().await;
+
+        assert!(refused.expect("ask"), "it was refused before");
+        assert!(!new.expect("ask"));
+        assert_eq!(began, Some(in_an_hour.timestamp()));
+    }
+
+    /// `serve` and `work` make this check as they start: a list that began
+    /// on another run begins again there, rather than at the next token.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_reads_check_begins_a_list_of_another_run_again() {
+        let restored = Restored::an_hour_old(Some(ANOTHER_RUN)).await;
+
+        let checked = restored.list.check_reads().await;
+        let (began, run_id) = restored.start().await;
+        restored.forget_its_start().await;
+
+        assert_eq!(checked, Ok(()));
+        assert!(began.is_some_and(|began| began > restored.began));
+        assert_eq!(run_id, Some(this_run().await));
+    }
+
+    /// An ACL that refuses one of the commands that read the list or begin
+    /// it, or one kind of its keys: the check finds each out, as a refusal,
+    /// even while the list need not begin, and changes nothing. A token
+    /// whose own check needs what is refused fails, and is not let in.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_reads_check_finds_out_a_server_that_refuses_one() {
+        let restored = Restored::an_hour_old(Some(&this_run().await)).await;
+        let start = restored.start().await;
+        // Every key of the list but those whose kind starts with a letter.
+        let keys_but = |letter: char| format!("~{}:[^{letter}]*", restored.prefix);
+        let (but_began, but_run_id) = (keys_but('b'), keys_but('r'));
+        let (but_principals, but_sessions) = (keys_but('p'), keys_but('s'));
+        // Each ACL, and whether it refuses what a token's check needs while
+        // the list need not begin.
+        let acls: [(&[&str], bool); 9] = [
+            (&["~*", "+@all", "-info"], true),
+            (&["~*", "+@all", "-mget"], true),
+            (&["~*", "+@all", "-@scripting"], false),
+            (&["~*", "+@all", "-get"], false),
+            (&["~*", "+@all", "-set"], false),
+            (&[&but_began, "+@all"], true),
+            (&[&but_run_id, "+@all"], true),
+            (&[&but_principals, "+@all"], true),
+            (&[&but_sessions, "+@all"], true),
+        ];
+        let mut answers = Vec::new();
+        for (rules, needed) in acls {
+            let user = limited_user(rules).await;
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let list = RedisRevokedTokens::with_prefix(server, restored.prefix.clone());
+            let checked = list.check_reads().await;
+            let token = list
+                .is_revoked(restored.user, Some(restored.lost), later())
+                .await;
+            remove_user(&user).await;
+            answers.push((rules, checked, needed, token));
+        }
+        let start_after = restored.start().await;
+        restored.forget_its_start().await;
+
+        for (rules, checked, needed, token) in answers {
+            match checked {
+                Err(Unchecked::Refused { cache, error }) => {
+                    assert_eq!(&*cache, "IDENTITY_CACHE_URL");
+                    assert!(!error.contains("secret"), "{error}");
+                }
+                other => panic!("{rules:?}: {other:?}"),
+            }
+            assert_eq!(token.is_err(), needed, "{rules:?}: {token:?}");
+        }
+        assert_eq!(start_after, start, "a refused check changed the list");
+    }
+
+    /// What docs/guides/run-the-image.md says to allow the list is enough
+    /// for it to begin, list, read and pass both checks.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_list_needs_no_more_than_the_guide_says_to_allow() {
+        let restored = Restored::an_hour_old(Some(ANOTHER_RUN)).await;
+        let user = limited_user(&[
+            &format!("~{}:*", restored.prefix),
+            "+info",
+            "+eval",
+            "+mget",
+            "+get",
+            "+set",
+            "+pttl",
+        ])
+        .await;
+        let server = server(&format!("redis://{user}:secret@localhost:6379"));
+        let list = RedisRevokedTokens::with_prefix(server, restored.prefix.clone());
+        let (owner, session) = (restored.user, restored.lost);
+
+        let begun = list
+            .is_revoked(owner, Some(session), half_an_hour_ago())
+            .await;
+        let written = list
+            .revoke_sessions(&[session], TimeDelta::minutes(1))
+            .await;
+        let read = list.is_revoked(owner, Some(session), later()).await;
+        let checks = [list.check().await, list.check_reads().await];
+        remove_user(&user).await;
+        restored.forget_its_start().await;
+
+        assert!(begun.expect("the list begins again"));
+        written.expect("list a session");
+        assert!(read.expect("read the list"));
+        assert_eq!(checks, [Ok(()), Ok(())]);
     }
 
     /// The keys under `prefix`, with how long each has left, in
