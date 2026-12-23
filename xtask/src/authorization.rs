@@ -1036,7 +1036,9 @@ impl Code {
     /// after `depth` `use`s too many, where its first name may be brought in
     /// more than one way, or only by some builds, and where it goes through
     /// a module that some build may leave out or read from another file,
-    /// where another crate's or a macro's may take its place.
+    /// where another crate's or a macro's may take its place: but for
+    /// `module` and the modules around it, which every build that compiles
+    /// `module` has.
     fn absolute(&self, module: &[String], path: &[String], depth: usize) -> Option<Vec<String>> {
         let (first, rest) = path.split_first()?;
         let mut absolute = match first.as_str() {
@@ -1069,7 +1071,12 @@ impl Code {
                 return None;
             }
             let next: Vec<String> = absolute.iter().chain([name]).cloned().collect();
-            if self.modules.contains(&next) && !self.holds(&absolute, name) {
+            // Every build that compiles `module` compiles it and the modules
+            // around it, whatever `cfg` gates them.
+            if self.modules.contains(&next)
+                && !module.starts_with(&next)
+                && !self.holds(&absolute, name)
+            {
                 return None;
             }
             absolute = next;
@@ -3749,6 +3756,93 @@ impl<T: ?Sized> Check for T {{}}
             "{}",
             found[0]
         );
+    }
+
+    #[test]
+    fn a_path_through_the_callers_own_module_holds_whatever_cfg_gates_it() {
+        // The review of d23964f: every build that compiles a use case has its
+        // module and those around it, so a path through them is certain,
+        // though a `cfg` gates one. `main` passed, and d23964f refused, what
+        // the refusal advises a generic use case to write, inside
+        // `#[cfg(feature = "billing")] pub mod billing;`:
+        // `crate::billing::get_invoice::check(…)`.
+        let generic = |call: &str| {
+            format!(
+                "\
+use std::sync::Arc;
+
+use kernel::{{Actor, AppError, Authorizer}};
+
+pub struct GetInvoice<R: InvoiceRepository> {{
+    authorizer: Arc<dyn Authorizer>,
+    invoices: R,
+}}
+
+impl<R: InvoiceRepository> GetInvoice<R> {{
+    /// The invoice.
+    pub async fn execute(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        {call}(self.authorizer.as_ref(), actor, id).await
+    }}
+}}
+
+pub(crate) async fn check(authorizer: &dyn Authorizer, actor: &Actor, id: u64) -> Result<(), AppError> {{
+    authorizer.authorize(actor, &GET_INVOICE.on(invoice(id))).await
+}}
+"
+            )
+        };
+        for (billing, call, refused) in [
+            (
+                "pub mod get_invoice;\n",
+                "crate::billing::get_invoice::check",
+                false,
+            ),
+            (
+                "pub mod get_invoice;\npub(crate) mod lookup;\n",
+                "crate::billing::lookup::readable",
+                false,
+            ),
+            (
+                "pub mod get_invoice;\npub(crate) mod lookup;\n",
+                "super::lookup::readable",
+                false,
+            ),
+            // A module below it that a `cfg` gates is not certain.
+            (
+                "pub mod get_invoice;\n#[cfg(unix)]\npub(crate) mod lookup;\n",
+                "crate::billing::lookup::readable",
+                true,
+            ),
+        ] {
+            for gate in ["#[cfg(feature = \"billing\")]\n", ""] {
+                let lib = format!("{gate}pub mod billing;\n");
+                let found = crate_of(&[
+                    ("lib.rs", &lib),
+                    ("billing.rs", billing),
+                    ("billing/get_invoice.rs", &generic(call)),
+                    ("billing/lookup.rs", READABLE),
+                ]);
+                assert_eq!(
+                    found.len(),
+                    usize::from(refused),
+                    "{lib}{billing}{call}{found:#?}"
+                );
+            }
+        }
+        // From outside it, a path through it is not.
+        let found = crate_of(&[
+            (
+                "lib.rs",
+                "#[cfg(feature = \"billing\")]\npub mod billing;\nmod get_invoice;\n",
+            ),
+            ("billing.rs", "pub(crate) mod lookup;\n"),
+            ("billing/lookup.rs", READABLE),
+            (
+                "get_invoice.rs",
+                &calling("", "crate::billing::lookup::readable"),
+            ),
+        ]);
+        assert_eq!(found.len(), 1, "{found:#?}");
     }
 
     #[test]
