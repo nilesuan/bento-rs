@@ -56,20 +56,27 @@ See [Configuration](../architecture.md#configuration) for every variable.
 
 Replace the secret on a schedule, when someone who knew it leaves, or when it may have leaked ([ADR 0085](../adr/0085-rotate-the-jwt-secret-without-signing-anyone-out.md)). The server reads its settings only as it starts, so each step that changes one ends with a restart of every instance, `serve` and `work` alike.
 
-**First, once:** set `AUTH_ATTEMPTS_KEY`, which the limits on attempts keep their counts by. Unset, they keep them by `AUTH_JWT_SECRET`, and every new secret starts each count again, which an attacker who sees the rotation can use. Give it the value that `AUTH_JWT_SECRET` has now, and the counts go on as they were; or a new value of its own, from `openssl rand -base64 48`, and every count starts again, this once. Either way, at least 32 bytes, kept in the secret store, and the same on every instance.
+**Which way to take.** Whoever knows a secret that the server accepts can sign a token for any user, admins included, and a routine rotation accepts the old secret until its last step. So take it only on a schedule, while everyone who knows the old secret may still have it. When one of them leaves, or the secret may have leaked, make an emergency replacement, which costs each client one refresh.
 
-**A routine rotation** signs nobody out:
+**A routine rotation** signs nobody out, where the identity module has a cache server:
 
-1. Make the new secret: `openssl rand -base64 48`.
-2. Set `AUTH_JWT_SECRET` to the new secret, and `AUTH_JWT_PREVIOUS_SECRETS` to the old one, then restart every instance. Each signs with the new secret, and reads what either signed.
-3. Once the last instance has restarted, wait one access-token lifetime, `AUTH_ACCESS_TOKEN_TTL_SECS`, 15 minutes by default: by then, every token that the old secret signed has expired.
-4. Remove the old secret from `AUTH_JWT_PREVIOUS_SECRETS`, and restart every instance again. No token that it signed works from then on.
+1. Once, before the first rotation, set `AUTH_ATTEMPTS_KEY`, which the limits on attempts keep their counts by. Unset, they keep them by `AUTH_JWT_SECRET`, and every new secret starts each count again, which an attacker who sees the rotation can use. Give it the value that `AUTH_JWT_SECRET` has now, and the counts go on as they were; or a new value of its own, from `openssl rand -base64 48`, and every count starts again, this once. Either way, at least 32 bytes, kept in the secret store, and the same on every instance.
+2. Make the new secret: `openssl rand -base64 48`.
+3. Set `AUTH_JWT_SECRET` to the new secret, and `AUTH_JWT_PREVIOUS_SECRETS` to the old one, then restart every instance. Each signs with the new secret, and reads what either signed.
+4. Once the last instance has restarted, wait one access-token lifetime, `AUTH_ACCESS_TOKEN_TTL_SECS`, 15 minutes by default: by then, every token that the old secret signed has expired.
+5. Remove the old secret from `AUTH_JWT_PREVIOUS_SECRETS`, and restart every instance again. No token that it signed works from then on. Until you do, each start logs a WARN that the setting holds a secret.
 
-While step 2's restart rolls through, an instance still on the old settings refuses the tokens that the restarted ones sign, and its clients refresh, again each time such a token reaches it, until it restarts: refresh tokens owe nothing to the secret, so no session ends. To spare them even that, first add the new secret to `AUTH_JWT_PREVIOUS_SECRETS` alone, and restart every instance; then do step 2.
+While step 3's restart rolls through, an instance still on the old settings refuses the tokens that the restarted ones sign, and its clients refresh, again each time such a token reaches it, until it restarts: refresh tokens owe nothing to the secret, so no session ends. To spare them even that, first add the new secret to `AUTH_JWT_PREVIOUS_SECRETS` alone, and restart every instance; then do step 3.
 
-To go back before step 4, swap the two settings' values, and restart every instance: restoring the old `AUTH_JWT_SECRET` alone leaves it in both, and the server does not start.
+To go back before step 5, swap the two settings' values, and restart every instance: restoring the old `AUTH_JWT_SECRET` alone leaves it in both, and the server does not start.
 
-**An emergency replacement**, after a leak: set `AUTH_JWT_SECRET` to a new secret, leave the leaked one out of `AUTH_JWT_PREVIOUS_SECRETS`, and restart every instance at once. Every token that the leaked secret signed is refused from then on, and its clients refresh, unless their session was ended meanwhile. The counts of attempts go on, as they are kept by `AUTH_ATTEMPTS_KEY`; if that key leaked too, or holds the leaked value, replace it as well, and they start again. Then follow the runbook's [RB-08](../product/runbook.md#rb-08-rotate-a-secret).
+**An emergency replacement**, after a departure or a leak:
+
+1. Set `AUTH_JWT_SECRET` to a new secret, and leave the old one out of `AUTH_JWT_PREVIOUS_SECRETS`. If `AUTH_ATTEMPTS_KEY` is unset, holds the old secret or was exposed with it, give it a new value in the same step, and the counts start again; otherwise they go on.
+2. Restart every instance at once. Every token that the old secret signed is refused from then on, and its clients refresh, unless their session was ended meanwhile.
+3. After a leak, follow the runbook's [RB-08](../product/runbook.md#rb-08-rotate-a-secret).
+
+**Without a cache server** for the identity module, neither `IDENTITY_CACHE_URL` nor `CACHE_URL`, the list of revoked tokens and the counts of attempts are in the server's memory, and begin again as it starts. Any restart, a rotation's included, then refuses the access tokens issued before it, whose clients refresh once, and starts every count again ([ADR 0026](../adr/0026-revoke-access-tokens.md), [ADR 0038](../adr/0038-limit-attempts.md)). With more than one instance, you need the cache server anyway.
 
 The server does not start with a previous secret that is shorter than 32 bytes, is the current secret, or is the example `.env.example` once held: the message names `AUTH_JWT_PREVIOUS_SECRETS` and which of its secrets it is, never the secret. Nor does it start with an `AUTH_ATTEMPTS_KEY` shorter than 32 bytes. The list is split at its commas, and the spaces around each secret are dropped, so it cannot hold a secret with a comma in it, or with a space or a line break at either end: replacing one of those refuses the tokens that it signed, and their clients refresh. `openssl rand -base64 48` makes none.
 
