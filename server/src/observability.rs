@@ -152,7 +152,9 @@ pub async fn observe(State(metrics): State<HttpMetrics>, request: Request, next:
         let response = next.run(request).await;
         let status = response.status();
         let took = started.elapsed();
-        span.record("http.response.status_code", status.as_u16());
+        // Signed, since `tracing-opentelemetry` exports an unsigned number
+        // as text.
+        span.record("http.response.status_code", i64::from(status.as_u16()));
         if status.is_server_error() {
             span.record("otel.status_code", "ERROR");
             span.record("error.type", status.as_str());

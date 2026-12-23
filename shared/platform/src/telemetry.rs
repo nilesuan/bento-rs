@@ -48,6 +48,7 @@ use tracing_subscriber::{
     layer::{Layered, SubscriberExt},
     util::{SubscriberInitExt, TryInitError},
 };
+use uuid::Uuid;
 
 use crate::config::{LogConfig, LogFormat, OtelConfig, Propagators, SentryConfig, TelemetryConfig};
 
@@ -111,6 +112,10 @@ impl Service {
 /// The OpenTelemetry semantic convention for the revision that a program
 /// was built from: in Git, the commit's full hash.
 const VCS_REVISION: &str = "vcs.ref.head.revision";
+
+/// The OpenTelemetry semantic convention for which of a service's running
+/// processes sent a signal.
+const INSTANCE_ID: &str = "service.instance.id";
 
 /// How long stopping waits for each exporter to send what it holds.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -295,7 +300,11 @@ impl Providers {
     /// variables; they batch on threads of their own, so they need no
     /// async runtime.
     fn otlp(otel: &OtelConfig, service: Service) -> Result<Self, TelemetryError> {
-        let resource = resource(otel.service_name.as_deref(), service);
+        let resource = resource(
+            otel.service_name.as_deref(),
+            service,
+            Box::new(EnvResourceDetector::new()),
+        );
         let failed = |signal| move |source| TelemetryError::Exporter { signal, source };
         let mut providers = Self::default();
         if otel.traces {
@@ -398,16 +407,29 @@ impl sentry::TransportFactory for NoRedirects {
 }
 
 /// What every signal says it comes from: `service.name`,
-/// `service.version` and, when the build named it, the commit
-/// ([`VCS_REVISION`]); the SDK's own attributes; and those of
-/// `OTEL_RESOURCE_ATTRIBUTES`, such as `deployment.environment.name`, which
-/// win over the code's. `OTEL_SERVICE_NAME` names the service over all of
-/// them, as the specification says.
-fn resource(service_name: Option<&str>, service: Service) -> Resource {
-    let detectors: [Box<dyn ResourceDetector>; 2] = [
-        Box::new(TelemetryResourceDetector),
-        Box::new(EnvResourceDetector::new()),
-    ];
+/// `service.version`, the process ([`INSTANCE_ID`]) and, when the build
+/// named it, the commit ([`VCS_REVISION`]); the SDK's own attributes; and
+/// those of `environment`, which reads `OTEL_RESOURCE_ATTRIBUTES`, such as
+/// `deployment.environment.name`, and which win over the code's.
+/// `OTEL_SERVICE_NAME` names the service over all of them, as the
+/// specification says.
+///
+/// The process is named by a new UUID, unless the environment names it. A
+/// blank name there is none, as a blank setting is: it is what
+/// `service.instance.id=$POD_NAME` says where `POD_NAME` is not set, and
+/// instances that share it would be one again. So a process calls this once,
+/// and gives every signal what it returns.
+fn resource(
+    service_name: Option<&str>,
+    service: Service,
+    environment: Box<dyn ResourceDetector>,
+) -> Resource {
+    let process_is_named = environment
+        .detect()
+        .get(&INSTANCE_ID.into())
+        .is_some_and(|id| !id.as_str().trim().is_empty());
+    let detectors: [Box<dyn ResourceDetector>; 2] =
+        [Box::new(TelemetryResourceDetector), environment];
     let mut attributes = vec![
         KeyValue::new("service.name", service.name),
         KeyValue::new("service.version", service.version),
@@ -415,14 +437,16 @@ fn resource(service_name: Option<&str>, service: Service) -> Resource {
     if let Some(commit) = service.commit {
         attributes.push(KeyValue::new(VCS_REVISION, commit));
     }
-    let resource = Resource::builder_empty()
+    let mut resource = Resource::builder_empty()
         .with_attributes(attributes)
         .with_detectors(&detectors);
-    match service_name {
-        Some(name) => resource.with_service_name(name.to_owned()),
-        None => resource,
+    if !process_is_named {
+        resource = resource.with_attribute(KeyValue::new(INSTANCE_ID, Uuid::new_v4().to_string()));
     }
-    .build()
+    if let Some(name) = service_name {
+        resource = resource.with_service_name(name.to_owned());
+    }
+    resource.build()
 }
 
 fn propagator(propagators: Propagators) -> TextMapCompositePropagator {
@@ -588,7 +612,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error as _;
+    use std::{collections::BTreeSet, error::Error as _};
 
     use opentelemetry::{
         logs::{AnyValue, Severity},
@@ -658,6 +682,47 @@ mod tests {
             .iter()
             .find(|attribute| attribute.key.as_str() == key)
             .map(|attribute| attribute.value.to_string())
+    }
+
+    /// What a deployment sets in `OTEL_RESOURCE_ATTRIBUTES`, which a test
+    /// cannot set without setting it for every test of the process.
+    struct Environment(&'static [(&'static str, &'static str)]);
+
+    impl ResourceDetector for Environment {
+        fn detect(&self) -> Resource {
+            Resource::builder_empty()
+                .with_attributes(
+                    self.0
+                        .iter()
+                        .map(|(key, value)| KeyValue::new(*key, *value)),
+                )
+                .build()
+        }
+    }
+
+    /// What `service` says it comes from, where the environment says nothing.
+    fn resource_of(service_name: Option<&str>, service: Service) -> Resource {
+        resource(service_name, service, Box::new(Environment(&[])))
+    }
+
+    /// Without the id, the series of two instances are one to a backend.
+    #[test]
+    fn a_process_names_itself_with_a_new_uuid_unless_the_environment_names_it() {
+        let instance = |environment| {
+            resource(None, SERVICE, Box::new(Environment(environment)))
+                .get(&INSTANCE_ID.into())
+                .expect("every process has an id")
+                .to_string()
+        };
+
+        let first = instance(&[]);
+        assert!(Uuid::parse_str(&first).is_ok(), "{first} is not a UUID");
+        assert_ne!(first, instance(&[]), "two processes, two ids");
+        assert_eq!(instance(&[(INSTANCE_ID, "web-1")]), "web-1");
+        for blank in [&[(INSTANCE_ID, "")], &[(INSTANCE_ID, " ")]] {
+            let id = instance(blank);
+            assert!(Uuid::parse_str(&id).is_ok(), "{blank:?} gave {id:?}");
+        }
     }
 
     #[test]
@@ -1122,7 +1187,7 @@ mod tests {
 
     #[test]
     fn the_resource_names_the_service_unless_the_environment_does() {
-        let resource = resource(None, SERVICE);
+        let resource = resource_of(None, SERVICE);
         assert_eq!(
             resource
                 .get(&"service.name".into())
@@ -1136,7 +1201,7 @@ mod tests {
             Some("1.2.3".to_owned())
         );
 
-        let resource = self::resource(Some("orders-eu"), SERVICE);
+        let resource = resource_of(Some("orders-eu"), SERVICE);
         assert_eq!(
             resource
                 .get(&"service.name".into())
@@ -1157,16 +1222,56 @@ mod tests {
             commit: Some(COMMIT),
             ..SERVICE
         };
-        assert_eq!(read(&resource(None, built)).as_deref(), Some(COMMIT));
+        assert_eq!(read(&resource_of(None, built)).as_deref(), Some(COMMIT));
         assert_eq!(
-            resource(None, built)
+            resource_of(None, built)
                 .get(&"service.version".into())
                 .map(|value| value.to_string())
                 .as_deref(),
             Some("1.2.3"),
             "the version stays the version"
         );
-        assert_eq!(read(&resource(None, SERVICE)), None);
+        assert_eq!(read(&resource_of(None, SERVICE)), None);
+    }
+
+    /// The names of what every export says it comes from are a promise (ADR
+    /// 0110), which the plan makes; `server/tests/telemetry_names.rs` holds
+    /// the server to those of its spans and metrics.
+    #[test]
+    fn the_resource_has_the_attributes_that_are_promised_and_no_other() {
+        let plan = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/product/observability-plan.md"
+        ))
+        .expect("the plan can be read");
+        let (_, section) = plan
+            .split_once("\n#### Resource attributes\n")
+            .expect("the plan lists them");
+        let promised: BTreeSet<&str> = section
+            .lines()
+            .skip_while(|line| !line.starts_with('|'))
+            .map_while(|line| line.strip_prefix('|'))
+            .filter_map(|row| row.trim_start().strip_prefix('`')?.split('`').next())
+            .collect();
+
+        let resource = resource_of(
+            None,
+            Service {
+                commit: Some(COMMIT),
+                ..SERVICE
+            },
+        );
+        let has: BTreeSet<&str> = resource
+            .iter()
+            .map(|(key, _)| key.as_str())
+            // The SDK's own, which are its to name.
+            .filter(|key| !key.starts_with("telemetry.sdk."))
+            .collect();
+        assert_eq!(
+            has, promised,
+            "the resource, and docs/product/observability-plan.md, \"Resource attributes\". A \
+             promised name changes only as ADR 0110 says. A new one gets a row there"
+        );
     }
 
     #[test]
