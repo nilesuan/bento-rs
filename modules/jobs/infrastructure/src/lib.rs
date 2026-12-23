@@ -1,9 +1,11 @@
 //! Adapters for the jobs domain's ports: [`PgJobQueue`], [`SqsJobQueue`],
 //! [`RabbitJobQueue`] and [`InMemoryJobQueue`] for
-//! [`JobQueue`](jobs_domain::JobQueue), and
+//! [`JobQueue`](jobs_domain::JobQueue),
 //! [`PgDeadJobRepository`] and [`InMemoryDeadJobRepository`] for
-//! [`DeadJobRepository`](jobs_domain::DeadJobRepository). Dead jobs stay in
-//! Postgres whatever the queue.
+//! [`DeadJobRepository`](jobs_domain::DeadJobRepository), and
+//! [`PgUniqueKeys`] and [`InMemoryUniqueKeys`] for
+//! [`UniqueKeys`](jobs_domain::UniqueKeys). Dead jobs and unique keys stay
+//! in Postgres whatever the queue.
 //!
 //! `tests/contract.rs` runs the same checks against each: passing them is
 //! what lets one replace another.
@@ -13,9 +15,10 @@ mod message;
 mod postgres;
 mod rabbitmq;
 mod sqs;
+mod wait;
 
-pub use memory::{InMemoryDeadJobRepository, InMemoryJobQueue};
-pub use postgres::{PgDeadJobRepository, PgJobQueue};
+pub use memory::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
+pub use postgres::{PgDeadJobRepository, PgJobQueue, PgUniqueKeys};
 pub use rabbitmq::RabbitJobQueue;
 pub use sqs::SqsJobQueue;
 
