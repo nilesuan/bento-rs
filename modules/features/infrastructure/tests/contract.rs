@@ -13,7 +13,9 @@ use features_domain::{
     authorization::{UPDATE_FEATURE, feature},
 };
 use features_infrastructure::{InMemoryFeatureStore, PgFeatureStore};
-use kernel::{Actor, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeDelta};
+use kernel::{
+    Actor, AppError, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeDelta, Timestamp,
+};
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -26,6 +28,11 @@ kernel::contract_tests! {
         lists_every_state_by_name,
         a_deleted_user_leaves_every_rollout_that_named_them,
         records_who_set_each_rollout,
+        a_save_decided_on_the_stored_rollout_is_kept,
+        a_save_decided_on_an_older_rollout_changes_nothing,
+        a_save_decided_on_a_time_before_any_stored_changes_nothing,
+        a_save_decided_before_a_user_was_forgotten_changes_nothing,
+        saves_decided_on_one_read_at_once_keep_one,
     ];
 
     #[tokio::test]
@@ -51,11 +58,23 @@ fn set_by(state: &FeatureState) -> Change {
     )
 }
 
-/// Saves `state`, with the record of setting it.
+/// Saves `state`, with the record of setting it, whatever is stored.
 async fn save(store: &dyn Store, state: &FeatureState) -> Change {
     let change = set_by(state);
-    store.save(state, &change).await.expect("save");
+    store.save(state, None, &change).await.expect("save");
     change
+}
+
+/// Saves `state`, decided on the rollout that was set at `read`, with the
+/// record of setting it: returns the record, and what the save answered.
+async fn save_read(
+    store: &dyn Store,
+    state: &FeatureState,
+    read: Timestamp,
+) -> (Change, Result<(), AppError>) {
+    let change = set_by(state);
+    let saved = store.save(state, Some(read), &change).await;
+    (change, saved)
 }
 
 /// Every change that `filter` lists, the newest first.
@@ -251,4 +270,201 @@ async fn records_who_set_each_rollout(store: &dyn Store) {
     .expect("a page");
     assert_eq!(first.items(), &records[..3]);
     assert_eq!(rest.items(), &records[3..]);
+}
+
+/// An admin reads a rollout and changes it: decided on the rollout that is
+/// stored, the change is kept, with its record.
+async fn a_save_decided_on_the_stored_rollout_is_kept(store: &dyn Store) {
+    let ada = Uuid::now_v7();
+    let read = state(
+        "orders:Reorder",
+        Rollout::new(false, 10, [ada]).expect("valid"),
+    );
+    let first = save(store, &read).await;
+    let change = FeatureState {
+        updated_at: read.updated_at + TimeDelta::minutes(1),
+        ..state(
+            "orders:Reorder",
+            Rollout::new(true, 0, [ada]).expect("valid"),
+        )
+    };
+
+    let (record, saved) = save_read(store, &change, read.updated_at).await;
+
+    saved.expect("the stored rollout is the one that was read");
+    assert_eq!(
+        store.find("orders:Reorder").await.expect("find"),
+        Some(change)
+    );
+    assert_eq!(
+        recorded(store, &ChangeFilter::default()).await,
+        [record, first]
+    );
+}
+
+/// Two admins read one rollout and change it: the first change is kept,
+/// and the second, decided on a rollout set again since, changes and
+/// records nothing. Nor does a change decided on a rollout that is not
+/// stored.
+async fn a_save_decided_on_an_older_rollout_changes_nothing(store: &dyn Store) {
+    let read = state(
+        "orders:Reorder",
+        Rollout::new(false, 10, []).expect("valid"),
+    );
+    let mut records = vec![save(store, &read).await];
+    let first = FeatureState {
+        updated_at: read.updated_at + TimeDelta::minutes(1),
+        ..state(
+            "orders:Reorder",
+            Rollout::new(false, 20, []).expect("valid"),
+        )
+    };
+    let second = FeatureState {
+        updated_at: read.updated_at + TimeDelta::minutes(2),
+        ..state("orders:Reorder", Rollout::off())
+    };
+    let (record, saved) = save_read(store, &first, read.updated_at).await;
+    saved.expect("the first change");
+    records.insert(0, record);
+
+    let (_, stale) = save_read(store, &second, read.updated_at).await;
+    let never_set = state(
+        "files:Thumbnails",
+        Rollout::new(true, 0, []).expect("valid"),
+    );
+    let (_, missing) = save_read(store, &never_set, read.updated_at).await;
+
+    for (what, saved) in [("stale", stale), ("missing", missing)] {
+        let err = saved.expect_err(what);
+        assert_eq!(err.code(), "features.changed_concurrently", "{what}");
+    }
+    assert_eq!(
+        store.find("orders:Reorder").await.expect("find"),
+        Some(first),
+        "the first change stays"
+    );
+    assert_eq!(store.find("files:Thumbnails").await.expect("find"), None);
+    assert_eq!(
+        recorded(store, &ChangeFilter::default()).await,
+        records,
+        "only the changes that were saved are recorded"
+    );
+}
+
+/// A change decided on a version that no answer gave, from long before
+/// any time a store keeps, such as the earliest that a version can name,
+/// changes and records nothing, as any other version that no rollout was
+/// set at: Postgres holds no time before 4714 BC.
+async fn a_save_decided_on_a_time_before_any_stored_changes_nothing(store: &dyn Store) {
+    let stored = state(
+        "orders:Reorder",
+        Rollout::new(false, 10, []).expect("valid"),
+    );
+    let records = vec![save(store, &stored).await];
+    let change = FeatureState {
+        updated_at: stored.updated_at + TimeDelta::minutes(1),
+        ..state("orders:Reorder", Rollout::off())
+    };
+
+    for read in [Timestamp::MIN, Timestamp::MIN + TimeDelta::days(1_000_000)] {
+        let (_, saved) = save_read(store, &change, read).await;
+
+        let err = saved.expect_err("no rollout was set at that time");
+        assert_eq!(err.code(), "features.changed_concurrently", "{read}");
+    }
+    assert_eq!(
+        store.find("orders:Reorder").await.expect("find"),
+        Some(stored),
+        "the stored rollout stays"
+    );
+    assert_eq!(recorded(store, &ChangeFilter::default()).await, records);
+}
+
+/// An admin reads a rollout that names Ada, and Ada is deleted: a change
+/// decided on that read would name her again, so it changes nothing.
+async fn a_save_decided_before_a_user_was_forgotten_changes_nothing(store: &dyn Store) {
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    let read = state(
+        "orders:Reorder",
+        Rollout::new(false, 0, [ada, bob]).expect("valid"),
+    );
+    let records = vec![save(store, &read).await];
+    let at = read.updated_at + TimeDelta::minutes(1);
+    store.forget_user(ada, at).await.expect("forget");
+    let forgotten = FeatureState {
+        rollout: Rollout::new(false, 0, [bob]).expect("valid"),
+        updated_at: at,
+        updated_by: None,
+        ..read.clone()
+    };
+    let again = FeatureState {
+        updated_at: at + TimeDelta::minutes(1),
+        ..state(
+            "orders:Reorder",
+            Rollout::new(true, 0, [ada, bob]).expect("valid"),
+        )
+    };
+
+    let (_, saved) = save_read(store, &again, read.updated_at).await;
+
+    let err = saved.expect_err("decided before she was forgotten");
+    assert_eq!(err.code(), "features.changed_concurrently");
+    assert_eq!(
+        store.find("orders:Reorder").await.expect("find"),
+        Some(forgotten),
+        "she stays out"
+    );
+    assert_eq!(recorded(store, &ChangeFilter::default()).await, records);
+}
+
+/// Eight admins read one rollout and save a change of it at once, each set
+/// at a time of its own: one is kept, whichever comes first, with its
+/// record, and the others change nothing. In Postgres, up to five of them,
+/// as many as a test's pool connects, wait on one another for the row.
+async fn saves_decided_on_one_read_at_once_keep_one(store: &dyn Store) {
+    let read = state("orders:Reorder", Rollout::off());
+    let first = save(store, &read).await;
+    let changes: Vec<FeatureState> = (1..=8_u8)
+        .map(|n| FeatureState {
+            updated_at: read.updated_at + TimeDelta::minutes(i64::from(n)),
+            ..state("orders:Reorder", Rollout::new(false, n, []).expect("valid"))
+        })
+        .collect();
+    let records: Vec<Change> = changes.iter().map(set_by).collect();
+    let write = |n: usize| store.save(&changes[n], Some(read.updated_at), &records[n]);
+
+    let written = tokio::join!(
+        write(0),
+        write(1),
+        write(2),
+        write(3),
+        write(4),
+        write(5),
+        write(6),
+        write(7)
+    );
+
+    let written = [
+        written.0, written.1, written.2, written.3, written.4, written.5, written.6, written.7,
+    ];
+    let mut kept = Vec::new();
+    for ((change, record), result) in changes.iter().zip(&records).zip(&written) {
+        match result {
+            Ok(()) => kept.push((change.clone(), record.clone())),
+            Err(err) => assert_eq!(err.code(), "features.changed_concurrently", "{err:?}"),
+        }
+    }
+    let [(change, record)]: [(FeatureState, Change); 1] = kept
+        .try_into()
+        .unwrap_or_else(|kept: Vec<_>| panic!("one change is kept, not {}", kept.len()));
+    assert_eq!(
+        store.find("orders:Reorder").await.expect("find"),
+        Some(change),
+        "the kept change stays"
+    );
+    assert_eq!(
+        recorded(store, &ChangeFilter::default()).await,
+        [record, first],
+        "with its record, alone"
+    );
 }
