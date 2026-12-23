@@ -1469,7 +1469,14 @@ pub fn declared(
         open: Vec::new(),
     };
     // A crate's root file is a `mod.rs`: its modules are beside it.
-    walk.file(root, Vec::new(), Vec::new(), None, &Condition::everywhere());
+    walk.file(
+        root,
+        Vec::new(),
+        Vec::new(),
+        None,
+        &Condition::everywhere(),
+        1,
+    );
     walk.found
 }
 
@@ -1491,7 +1498,10 @@ impl Walk<'_> {
     /// it, as rustc reads `queue.rs` for `mod queue;`, and `None` for a file
     /// that rustc reads as a `mod.rs`, such as one that a `#[path]` names.
     /// The modules it declares, `mod x;`, are `x.rs` or `x/mod.rs` beside it,
-    /// or in the directory named `own` beside it, where it has one.
+    /// or in the directory named `own` beside it, where it has one. `count`
+    /// is how many places the `mod`s on its way from the root, and the
+    /// inline modules around them, may give it, each the product of those
+    /// that the one before gives and its own ([`Self::places`]).
     fn file(
         &mut self,
         file: &Path,
@@ -1499,6 +1509,7 @@ impl Walk<'_> {
         listed: Vec<String>,
         own: Option<String>,
         condition: &Condition,
+        count: usize,
     ) -> bool {
         if self.open.iter().any(|open| open == file) {
             return true;
@@ -1538,7 +1549,7 @@ impl Walk<'_> {
                 .chain([module.written.clone()])
                 .collect::<Vec<_>>()
                 .join("::");
-            let Some(each) = self.places(file, own.as_deref(), &condition, &module) else {
+            let Some(each) = self.places(file, own.as_deref(), &condition, &module, count) else {
                 // Past `PLACES`, the walk tries none, where a build may
                 // compile the module, as each build in `Build::Any` may.
                 let kept = module
@@ -1577,6 +1588,9 @@ impl Walk<'_> {
                 }
             }
             let mut there = BTreeSet::new();
+            // `each` holds a place for each of `count`'s, times those that
+            // the module may have from the file, which `places` bounds.
+            let count = count.saturating_mul(each.len());
             for ((found, own), conditions) in reads {
                 let condition = Condition::any(conditions);
                 // Without `test`, a file that no such build reads the module
@@ -1585,7 +1599,8 @@ impl Walk<'_> {
                 if matches!(self.build, Build::OutsideTests) && !condition.possible() {
                     continue;
                 }
-                if self.file(&found, path.clone(), written_path.clone(), own, &condition) {
+                let (path, written_path) = (path.clone(), written_path.clone());
+                if self.file(&found, path, written_path, own, &condition, count) {
                     there.insert(found);
                 }
             }
@@ -1618,21 +1633,24 @@ impl Walk<'_> {
     /// Where rustc may read `module`, which `file` declares, from: each file,
     /// in the order the walk reads them, in the builds where `condition`
     /// holds. `own` is the name of `file`'s module, for a file named after
-    /// it ([`Self::file`]). `None` past [`PLACES`] places, of which it tries
-    /// none: each inline module around the `mod` multiplies them.
+    /// it, and `count` the places that it may be read from ([`Self::file`]).
+    /// `None` past [`PLACES`] places, of which it tries none: each place of
+    /// `file`, and each inline module around the `mod`, multiplies them.
     fn places(
         &self,
         file: &Path,
         own: Option<&str>,
         condition: &Condition,
         module: &Declaration,
+        count: usize,
     ) -> Option<Vec<Looked>> {
         let count = module
             .within
             .iter()
             .try_fold(module.places.len(), |count, inline| {
                 count.checked_mul(inline.directories.len())
-            });
+            })
+            .and_then(|places| places.checked_mul(count));
         if count.is_none_or(|count| count > PLACES) {
             return None;
         }
@@ -1802,11 +1820,13 @@ fn built_from_roots(
         let declarations = declared(root, Build::Any, &read);
         if let Some(many) = declarations.missing.iter().find(|missing| missing.many) {
             return Err(format!(
-                "{file}:{line}: the `cfg_attr`s of the module `{module}` and of the inline \
-                 modules around it may give it more than {PLACES} places to be read from, of \
-                 which xtask tries none, so it cannot tell which files the tests of {root} are \
-                 built from, nor which integrations a change calls for. Give them fewer \
-                 `#[cfg_attr(…, path = …)]`s, or declare the module outside the inline modules.",
+                "{file}:{line}: the `cfg_attr`s of the module `{module}`, of the inline modules \
+                 around it and of the `mod`s on its way from the root may give it more than \
+                 {PLACES} places to be read from, as each of them multiplies the places of the \
+                 modules inside it, of which xtask tries none, so it cannot tell which files the \
+                 tests of {root} are built from, nor which integrations a change calls for. Give \
+                 them fewer `#[cfg_attr(…, path = …)]`s, or declare the module outside the inline \
+                 modules.",
                 file = affected::printable(&many.file),
                 line = many.line,
                 module = many.module,
@@ -4078,6 +4098,66 @@ cargo() {{
             "a change to the file that rustc reads calls for the binary's tests"
         );
         assert_eq!(built.get(Path::new("tests/a/x/inner.rs")), None);
+    }
+
+    #[test]
+    fn the_places_of_each_mod_on_the_way_to_a_module_multiply_its_own() {
+        // The review of e69ae70: the walk read each file of a chain, whose
+        // files each choose the next with `cfg_attr`s, once for each way to
+        // it, 2^depth times: `affected` took 9.8 s at depth 14. Each `mod
+        // next;` here may be read from three places, the usual one too.
+        let chain = |depth: usize| -> BTreeMap<PathBuf, String> {
+            let next = |level: usize| {
+                format!(
+                    "#[cfg_attr(feature = \"f{level}\", path = \"l{level}a.rs\")]\n\
+                     #[cfg_attr(not(feature = \"f{level}\"), path = \"l{level}b.rs\")]\nmod \
+                     next;\n"
+                )
+            };
+            let mut files = BTreeMap::from([(PathBuf::from("tests/root.rs"), next(1))]);
+            for level in 1..=depth {
+                let text = if level == depth {
+                    format!(
+                        "mod postgres {{\n    #[test]\n    {}\n    fn stores() {{}}\n}}\n",
+                        ignored("needs DATABASE_URL")
+                    )
+                } else {
+                    next(level + 1)
+                };
+                files.insert(PathBuf::from(format!("tests/l{level}a.rs")), text.clone());
+                files.insert(PathBuf::from(format!("tests/l{level}b.rs")), text);
+            }
+            files
+        };
+        let root = PathBuf::from("tests/root.rs");
+        let files = chain(16);
+        let started = std::time::Instant::now();
+        let built = built_from_roots(std::slice::from_ref(&root), |path| files.get(path).cloned());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        let error = built.expect_err("3^7 places are past the bound");
+        assert!(
+            error.starts_with("tests/l6a.rs:3: the `cfg_attr`s of the module `next`")
+                && error.contains(&format!("more than {PLACES} places"))
+                && error.contains("and of the `mod`s on its way from the root"),
+            "{error}"
+        );
+        // Within the bound, each file that a build may read.
+        let files = chain(6);
+        let built = built_from_roots(std::slice::from_ref(&root), |path| files.get(path).cloned())
+            .expect("3^6 places are within the bound");
+        assert_eq!(
+            built.keys().collect::<Vec<_>>(),
+            files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            built
+                .values()
+                .all(|held| held == &BTreeSet::from(["postgres"]))
+        );
     }
 
     #[test]

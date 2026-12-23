@@ -254,10 +254,11 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
             format!(
                 "{file}:{line}: the check that use cases ask their Authorizer cannot tell which \
                  file rustc reads the module `{module}` from, so it cannot read the use cases in \
-                 it: the `cfg_attr`s of the module and of the inline modules around it may give \
-                 it more than {places} places, of which the check tries none, as each inline \
-                 module multiplies the places of those inside it. Give them fewer \
-                 `#[cfg_attr(…, path = …)]`s, or declare the module outside the inline modules.",
+                 it: the `cfg_attr`s of the module, of the inline modules around it and of the \
+                 `mod`s on its way from the crate's root may give it more than {places} places, \
+                 of which the check tries none, as each of them multiplies the places of the \
+                 modules inside it. Give them fewer `#[cfg_attr(…, path = …)]`s, or declare the \
+                 module outside the inline modules.",
                 places = integrations::PLACES,
             )
         } else if missing.looked.is_empty() {
@@ -6446,6 +6447,82 @@ impl crate::invoices::GetInvoice {
                 && found[1].starts_with(&format!("{SRC}/get_invoice.rs:")),
             "{found:#?}"
         );
+    }
+
+    /// A crate whose `lib.rs` reads `mod next;` from l1a.rs or l1b.rs, as
+    /// the feature `f1` chooses, each of which its own from l2a.rs or l2b.rs,
+    /// as `f2` does, and so on to l`depth`a.rs and l`depth`b.rs, which hold
+    /// `last`: each `mod next;` may be read from three places, the usual one
+    /// too, which no build reads it from.
+    fn chain(depth: usize, last: &str) -> Vec<(String, String)> {
+        let next = |level: usize| {
+            format!(
+                "#[cfg_attr(feature = \"f{level}\", path = \"l{level}a.rs\")]\n\
+                 #[cfg_attr(not(feature = \"f{level}\"), path = \"l{level}b.rs\")]\nmod next;\n"
+            )
+        };
+        let mut files = vec![("lib.rs".to_owned(), next(1))];
+        for level in 1..=depth {
+            let text = if level == depth {
+                last.to_owned()
+            } else {
+                next(level + 1)
+            };
+            files.push((format!("l{level}a.rs"), text.clone()));
+            files.push((format!("l{level}b.rs"), text));
+        }
+        files
+    }
+
+    #[test]
+    fn a_module_that_the_files_on_its_way_give_too_many_places_is_refused_at_once() {
+        // The review of e69ae70: the check read each file of a chain once for
+        // each way to it, 2^depth times, which took 90 s at depth 16, though
+        // rustc reads it at once, and from depth 12 refused `next` as not in
+        // next.rs, which no build reads it from. Each `mod` on the way to a
+        // module multiplies its places, as an inline module around it does.
+        let of = |files: &[(String, String)]| {
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            crate_of(&files)
+        };
+        let started = std::time::Instant::now();
+        let found = of(&chain(16, &use_case(LOAD, LOAD)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        // 3^7 places are past the bound, 3^6 are not.
+        assert_eq!(found.len(), 2, "{found:#?}");
+        for (problem, file) in found.iter().zip(["l6a.rs", "l6b.rs"]) {
+            for told in [
+                format!(
+                    "{SRC}/{file}:3: the check that use cases ask their Authorizer cannot tell \
+                     which file rustc reads the module `next` from"
+                ),
+                format!(
+                    "may give it more than {} places, of which the check tries none",
+                    integrations::PLACES
+                ),
+                "and of the `mod`s on its way from the crate's root".to_owned(),
+            ] {
+                assert!(problem.contains(&told), "{told}: {problem}");
+            }
+        }
+        // Within the bound, it reads each file, as some build does.
+        let found = of(&chain(6, &use_case(LOAD, LOAD)));
+        assert_eq!(found.len(), 2, "{found:#?}");
+        for (problem, file) in found.iter().zip(["l6a.rs", "l6b.rs"]) {
+            assert!(
+                problem.starts_with(&format!("{SRC}/{file}:"))
+                    && problem.contains("`GetInvoice::execute` takes"),
+                "{problem}"
+            );
+        }
+        assert_eq!(of(&chain(6, &use_case(ASK, LOAD))), Vec::<String>::new());
     }
 
     /// A `lib.rs` whose `mod leaf;` is in `depth` inline modules, each of
