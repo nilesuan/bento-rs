@@ -468,9 +468,9 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
              EXCLUDED.email_verified_at)",
         )
             .bind(user_id).bind(password.as_str()).bind(PgTimestamp::from(at)).execute(&mut *tx).await.map_err(AppError::internal)?;
-        // Her other reset links go, claimed by a reset still in flight or
-        // not: that reset then finds no link and writes nothing, so the
-        // first reset to complete is the one that sets the password.
+        // The user's other reset links go, claimed by a reset still in
+        // flight or not: that reset then finds no link and writes nothing,
+        // so the first reset to complete is the one that sets the password.
         sqlx::query(
             "DELETE FROM identity.one_time_tokens \
              WHERE user_id = $1 AND purpose = 'reset_password' AND token_hash <> $2",

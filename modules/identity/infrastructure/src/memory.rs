@@ -265,9 +265,9 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
             Entry::Vacant(entry) => entry.insert(Credential::new(user_id, password, at)),
         };
         credential.verify_email(at);
-        // Her other reset links go, claimed by a reset still in flight or
-        // not: that reset then finds no link and writes nothing, so the
-        // first reset to complete is the one that sets the password.
+        // The user's other reset links go, claimed by a reset still in
+        // flight or not: that reset then finds no link and writes nothing,
+        // so the first reset to complete is the one that sets the password.
         links.retain(|key, link| {
             key == hash
                 || link.user_id() != user_id
