@@ -31,7 +31,7 @@ git worktree add ../my-change -b feat/my-change origin/main
 cargo xtask copy-dependencies ../my-change
 ```
 
-It then compiles only the workspace's own crates: its first `cargo build` takes 50 seconds with the copy, instead of 173 on 4 cores. A second project made from the template can take them the same way.
+Run it in the checkout that is built: it copies from the one that you are in to the one that you name. That one then compiles only the workspace's own crates: its first `cargo build` takes 50 seconds with the copy, instead of 173 on 4 cores. A second project made from the template can take them the same way, and a checkout that was filled can fill the next.
 
 Copy before you build anything there, `cargo xtask` included, and from a checkout whose tests are built too, which need more dependencies. The command refuses a checkout where something is compiled, since the two builds may not fit together: run `cargo clean` in it first. If a dependency misses a file there, `cargo clean -p <crate>` has Cargo compile it again.
 

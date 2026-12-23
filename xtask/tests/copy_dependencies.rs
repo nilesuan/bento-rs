@@ -19,8 +19,9 @@ use tempfile::TempDir;
 const COPIED: [&str; 4] = ["fetched", "replaced", "uses-fetched", "uses-patched"];
 
 /// A folder of a test's own: `crates-io/`, whose crates stand for those of
-/// crates.io, and checkouts of one project beside it. No folder above it is
-/// the developer's own, where Cargo would find their settings.
+/// crates.io, and checkouts of one project beside it. It is with the system's
+/// temporary files, and not here, since Cargo reads the settings of each folder
+/// above, and the developer's own are in their home.
 struct Checkouts {
     folder: PathBuf,
     _gone_when_dropped: TempDir,
@@ -230,13 +231,17 @@ impl Checkouts {
             .expect("date the file");
     }
 
-    /// `program`, to run in `checkout`, without what Cargo and CI set for this
-    /// test, such as a folder to build in, nor the developer's own settings.
+    /// `program`, to run in `checkout`, without what Cargo, Git and CI set for
+    /// this test, such as a folder to build in, nor the developer's own
+    /// settings.
     fn command(&self, checkout: &str, program: &str, args: &[&str]) -> Command {
         let mut command = Command::new(program);
         command.args(args).current_dir(self.folder.join(checkout));
         for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("CARGO_") {
+            let set_for_this_test = ["CARGO_", "GIT_"];
+            if set_for_this_test.map(|start| name.to_string_lossy().starts_with(start))
+                != [false; 2]
+            {
                 command.env_remove(name);
             }
         }
@@ -337,7 +342,7 @@ fn cargo_is_1_100_or_later() -> bool {
 
 #[test]
 fn another_checkout_compiles_only_its_own_code() {
-    let checkouts = Checkouts::new(&["first", "second", "third"]);
+    let checkouts = Checkouts::new(&["first", "second", "third", "fourth"]);
     // As an editor builds that was opened by a path with a link.
     checkouts.link("first", "link");
     let run = ["run", "--manifest-path", "../link/Cargo.toml"];
@@ -365,6 +370,22 @@ fn another_checkout_compiles_only_its_own_code() {
         let copied = printed(checkouts.copy("first", to)).expect("a copy");
         assert!(copied.starts_with("dependencies: 4 copied to "), "{copied}");
         assert_eq!(checkouts.compiled(to), expected);
+        // What rustc and the build scripts noted is as if they ran there.
+        let build = checkouts.folder.join(to).join("target/debug/build");
+        let mut notes = String::new();
+        for (package, files) in &expected {
+            for file in files.keys() {
+                let is_of_rustc = file.extension() == Some("d".as_ref());
+                if is_of_rustc || file.ends_with("run/stdout") || file.ends_with("run/root-output")
+                {
+                    notes += &fs::read_to_string(build.join(package).join(file)).expect("a note");
+                }
+            }
+        }
+        assert!(!notes.contains("/link/"), "{notes}");
+        assert!(!notes.contains("/first/"), "{notes}");
+        let fetched = build.join("fetched").display().to_string();
+        assert!(notes.contains(&format!("native={fetched}/")), "{notes}");
     }
     let tag = fs::read_to_string(checkouts.folder.join("third/target/CACHEDIR.TAG"));
     let tag = tag.expect("the tag that Cargo gives a build folder");
@@ -376,6 +397,22 @@ fn another_checkout_compiles_only_its_own_code() {
         checkouts.cargo("second", &["run"]),
         (
             "second second registry\n".to_owned(),
+            set([
+                "app",
+                "keeps-its-path",
+                "patched",
+                "reads-its-user",
+                "uses-patched"
+            ])
+        )
+    );
+    // And it is as good as the first to copy from.
+    let copied = printed(checkouts.copy("second", "fourth")).expect("a copy");
+    assert!(copied.starts_with("dependencies: 4 copied to "), "{copied}");
+    assert_eq!(
+        checkouts.cargo("fourth", &["run"]),
+        (
+            "fourth fourth registry\n".to_owned(),
             set([
                 "app",
                 "keeps-its-path",
@@ -443,6 +480,8 @@ fn copies_only_where_nothing_is_compiled() {
     let compiled_already = [
         "something is compiled in ",
         "/second/target/debug/build already",
+        "from the checkout that you are in, ",
+        "/first, to ",
         "run `cargo clean` in ",
     ];
     assert_refused(checkouts.copy("first", "second"), &compiled_already);
@@ -460,31 +499,48 @@ fn copies_only_where_nothing_is_compiled() {
 /// The texts are as rustc and the build scripts of real packages write them.
 #[test]
 fn leaves_out_what_leads_back_to_the_checkout() {
-    let checkouts = Checkouts::new(&["first", "second"]);
+    let checkouts = Checkouts::new(&["repository/first", "repository/second"]);
     // It builds outside, where the path of what it compiled is not its own,
     // and each of the two has a link.
-    checkouts.build_in("first", "../link-to-build");
+    checkouts.build_in("repository/first", "../../link-to-build");
     checkouts.link("build", "link-to-build");
-    checkouts.link("first", "link-to-first");
-    let [first, first_link, build, build_link] =
-        ["first", "link-to-first", "build", "link-to-build"].map(|path| checkouts.full(path));
+    checkouts.link("repository/first", "link-to-first");
+    // Git's folder is outside too, as a worktree's is.
+    let git = ["init", "-q", "--separate-git-dir", "../git"];
+    printed(checkouts.command("repository", "git", &git)).expect("a repository");
+    checkouts.write("repository/notes.txt", "");
+    // A link in the checkout may lead elsewhere in each.
+    checkouts.link("../../crates-io", "repository/first/vendor");
+    let [first, first_link, build, build_link, git, notes, shared] = [
+        "repository/first",
+        "link-to-first",
+        "build",
+        "link-to-build",
+        "git",
+        "repository/notes.txt",
+        "crates-io/fetched/src/lib.rs",
+    ]
+    .map(|path| checkouts.full(path));
     let way = "debug/build/fetched/4567";
     let out = format!("{build}/{way}/out");
-    let up_to_first = format!("{out}/../../../../../../first");
+    let up_to_first = format!("{out}/../../../../../../repository/first");
     checkouts.write(&format!("build/{way}/out/text.rs"), "");
+    checkouts.write("build/debug/text.rs", "");
+    // What a C compiler noted is not rustc's.
+    checkouts.write(&format!("build/{way}/out/text.d"), "text.h:\n");
 
+    let copy = || printed(checkouts.copy("repository/first", "second"));
     let copies = |text: &str| {
-        let copied = printed(checkouts.copy("first", "second")).expect(text);
+        let copied = copy().expect(text);
         assert!(copied.starts_with("dependencies: 1 copied to "), "{copied}");
-        fs::remove_dir_all(checkouts.folder.join("second/target")).expect("the copy");
+        fs::remove_dir_all(checkouts.folder.join("repository/second/target")).expect("the copy");
     };
-    let refuses = |text: &str| {
-        let error = printed(checkouts.copy("first", "second")).expect_err(text);
-        let expected = "nothing that another checkout can use is compiled in ";
+    let refuses = |text: &str, expected: &str| {
+        let error = copy().expect_err(text);
         assert!(error.contains(expected), "{error}");
     };
+    let leaves_out = "nothing that another checkout can use is compiled in ";
     let source = |path: &str| format!("{}:\n", path.replace(' ', "\\ "));
-    let shared = checkouts.full("crates-io/fetched/src/lib.rs");
     let read = "build/debug/build/fetched/0123/out/fetched.d".to_owned();
     let given = format!("build/{way}/run/root-output");
     let told = format!("build/{way}/run/stdout");
@@ -494,8 +550,10 @@ fn leaves_out_what_leads_back_to_the_checkout() {
     checkouts.write(&told, "");
     copies("nothing that leads back");
     for (file, leads_back, does_not) in [
-        // The files that rustc read, and the variables.
+        // The files that rustc read, and the variables. A path from the
+        // workspace's root is of a package that Cargo knows by it.
         (&read, source("patched/src/lib.rs"), source(&shared)),
+        (&read, source("vendor/fetched/src/lib.rs"), source(&shared)),
         (
             &read,
             source(&format!("{first}/name.txt")),
@@ -503,7 +561,17 @@ fn leaves_out_what_leads_back_to_the_checkout() {
         ),
         (
             &read,
+            source(&format!("{first_link}/vendor/fetched/src/lib.rs")),
+            source(&shared),
+        ),
+        (
+            &read,
             source(&format!("{up_to_first}/name.txt")),
+            source(&shared),
+        ),
+        (
+            &read,
+            source(&format!("{build}/debug/text.rs")),
             source(&shared),
         ),
         (&read, source(&checkouts.full("gone.rs")), source(&shared)),
@@ -520,47 +588,63 @@ fn leaves_out_what_leads_back_to_the_checkout() {
         ),
         (
             &told,
-            format!("cargo::rustc-flags=-L {first} -l static=name\n"),
+            format!("cargo::rustc-flags=-L {git} -l static=name\n"),
             format!("cargo::rustc-flags=-L {out} -l static=name\n"),
         ),
         (
             &told,
-            format!("cargo::rustc-link-arg=-Wl,-rpath,{up_to_first},-z,now\n"),
+            format!("cargo::rustc-link-arg=-Wl,-rpath,{build_link},-z,now\n"),
             format!("cargo::rustc-link-arg=-Wl,-rpath,{out}/../out,-z,now\n"),
         ),
-        // What it wrote, by the path that Cargo gave it or by the real one.
+        (
+            &told,
+            format!("cargo::rerun-if-changed={notes}\n"),
+            format!("cargo::rerun-if-changed={shared}\n"),
+        ),
+        // What it wrote, by the real path or by the one that Cargo gave it.
         (&wrote, format!("{first}/lib"), "lib".to_owned()),
-        (
-            &given,
-            checkouts.full(&format!("moved/{way}/out")),
-            format!("{build_link}/{way}/out"),
-        ),
-        (&wrote, format!("{build_link}/lib"), shared.clone()),
         (&wrote, format!("{build}/lib"), shared.clone()),
-        (
-            &given,
-            format!("{build}/debug/build/fetched/89ab/out"),
-            format!("{first_link}/../build/{way}/out"),
-        ),
-        (&wrote, format!("{first_link}/lib"), shared.clone()),
     ] {
         checkouts.write(file, &leads_back);
-        refuses(&leads_back);
+        refuses(&leads_back, leaves_out);
         checkouts.write(file, &does_not);
         copies(&does_not);
     }
+    for (link, build) in [
+        (&build_link, &build_link),
+        (&first_link, &format!("{first_link}/../../build")),
+    ] {
+        checkouts.write(&given, &format!("{build}/{way}/out"));
+        checkouts.write(&wrote, &format!("{link}/lib"));
+        refuses(link, leaves_out);
+        checkouts.write(&wrote, "");
+        copies(link);
+    }
     checkouts.link("cmake", &format!("build/{way}/out/link"));
-    refuses("a link");
-    fs::remove_file(out + "/link").expect("remove the link");
+    refuses("a link", leaves_out);
+    fs::remove_file(checkouts.folder.join(format!("build/{way}/out/link"))).expect("the link");
 
-    // Neither a script that a build stopped before, nor what another program
-    // left, is in the way.
-    for folder in ["89ab/run", "89ab/out"] {
+    // Neither what a build that stopped left, nor what another program did, is
+    // in the way.
+    for folder in ["89ab/run", "89ab/out", "cdef/fingerprint"] {
         let folder = format!("build/debug/build/fetched/{folder}");
         fs::create_dir_all(checkouts.folder.join(folder)).expect("a folder");
     }
     checkouts.write("build/debug/build/.DS_Store", "");
-    copies("a script that did not run");
+    copies("what is not a build");
+
+    // The checkout or its build folder has moved, or is a copy of another's.
+    for elsewhere in [
+        "moved/debug/build/fetched/4567",
+        "build/debug/build/fetched/89ab",
+    ] {
+        let elsewhere = checkouts.full(elsewhere) + "/out";
+        checkouts.write(&given, &elsewhere);
+        refuses(
+            &elsewhere,
+            "was compiled elsewhere: a build script ran for ",
+        );
+    }
 }
 
 #[test]

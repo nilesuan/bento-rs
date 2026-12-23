@@ -29,7 +29,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Prove the contracts in `verus!` blocks | `cargo xtask prove` (`-p <crate>` for one) |
 | Check new migrations against the rules | `cargo xtask migrations` (`--base` as above) |
 | Update the GraphQL and OpenAPI snapshots | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` |
-| Fill a new worktree's own `target/` | `cargo xtask copy-dependencies <dir>` |
+| Fill a new checkout from a built one | `cargo xtask copy-dependencies <new>` |
 | Make `.env`, once | `cp .env.example .env && echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env` |
 | Run the server | `docker compose up -d && cargo run -p server` |
 | Apply migrations and exit | `cargo run -p server -- migrate` |
