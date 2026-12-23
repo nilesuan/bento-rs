@@ -43,11 +43,6 @@ use crate::{
 /// The password every test user signs up with.
 pub const PASSWORD: &str = "correct horse battery staple";
 
-/// What a flow logs when the list of revoked tokens cannot list what it
-/// revoked, and a job will.
-pub const UNLISTED: &str =
-    "a revocation could not be listed; its access tokens work until a job lists it";
-
 /// Where a test's caller calls from.
 pub const ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
 
@@ -360,6 +355,11 @@ impl RevokedTokens for UnreachableRevokedTokens {
         Err(unreachable())
     }
 }
+
+/// What a flow logs when the list of revoked tokens cannot list what it
+/// revoked, and a job will.
+pub const UNLISTED: &str =
+    "a revocation could not be listed; its access tokens work until a job lists it";
 
 /// A list of revoked tokens that refuses to write, as a Redis server whose
 /// ACL stopped allowing the list's script under running instances, and
