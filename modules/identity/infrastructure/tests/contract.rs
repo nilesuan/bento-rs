@@ -1634,12 +1634,14 @@ mod behind_a_proxy {
             Arc,
             atomic::{AtomicBool, AtomicI64, Ordering},
         },
+        time::{Duration, Instant},
     };
 
-    use identity_domain::{RevokedTokens, SessionId};
+    use identity_domain::{RevokedTokens, SessionId, jobs::SESSIONS_PER_LISTING};
     use identity_infrastructure::RedisRevokedTokens;
     use kernel::{TimeDelta, Timestamp, testing::TracedErrors};
     use platform::cache::{RedisCache, redis_connection};
+    use tokio::task::JoinSet;
     use uuid::Uuid;
 
     /// The run of the server that is gone, on which the list began.
@@ -1725,6 +1727,39 @@ mod behind_a_proxy {
     ) -> Result<bool, kernel::AppError> {
         list.is_revoked(Uuid::now_v7(), Some(SessionId::new()), issued_at)
             .await
+    }
+
+    /// Behind more commands than go to the server at once, each session
+    /// waits its turn, for longer than the server takes to list it. A flow
+    /// counts on ten of them taking 5 seconds at most (ADR 0093): it queues
+    /// a job for those left before its request times out.
+    #[tokio::test]
+    async fn sessions_are_listed_behind_a_crowd_in_the_time_that_a_flow_counts_on() {
+        let slow = server(|_, _| {
+            std::thread::sleep(Duration::from_micros(200));
+            "+OK\r\n".to_owned()
+        });
+        let list = RedisRevokedTokens::new(slow.clone());
+        let mut crowd = JoinSet::new();
+        for _ in 0..6_000 {
+            let slow = slow.clone();
+            crowd.spawn(
+                async move { while slow.command::<()>(::redis::cmd("PING")).await.is_ok() {} },
+            );
+        }
+        tokio::task::yield_now().await;
+        let sessions: Vec<_> = (0..SESSIONS_PER_LISTING)
+            .map(|_| SessionId::new())
+            .collect();
+
+        let started = Instant::now();
+        let listed = list.revoke_sessions(&sessions, TimeDelta::minutes(1)).await;
+        let took = started.elapsed();
+
+        let error = format!("{:?}", listed.expect_err("it takes longer than a flow has"));
+        assert!(error.contains("10 sessions within 5s"), "{error}");
+        assert!(took < Duration::from_secs(7), "it took {took:?}");
+        assert_eq!(crowd.len(), 6_000, "the server answers them all the while");
     }
 
     /// The first command goes to the server that is gone, and the rest to

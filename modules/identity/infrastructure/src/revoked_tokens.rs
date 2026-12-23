@@ -605,6 +605,20 @@ impl Reading {
     }
 }
 
+/// The longest that listing `sessions` of them takes: the cache's timeout for
+/// each, and a pause at least, in which one gives up its wait too. A command
+/// may wait behind others before it is sent, and its timeout starts only
+/// then: without this limit, ten could wait so for a minute. A flow counts
+/// on it to queue a job for the sessions it could not list before its
+/// request times out, and a try of that job to end before its own time does
+/// (ADR 0093).
+fn longest_listing(sessions: usize) -> Duration {
+    let sessions = u32::try_from(sessions).unwrap_or(u32::MAX);
+    RedisCache::TIMEOUT
+        .saturating_mul(sessions)
+        .max(RedisCache::PAUSE)
+}
+
 fn warn_that_it_begins() {
     tracing::warn!(
         "the list of revoked access tokens begins again: it is new, or its server restarted, \
@@ -640,10 +654,21 @@ impl RevokedTokens for RedisRevokedTokens {
     ) -> Result<(), AppError> {
         // One at a time: a user has a handful of sessions, and a command
         // that fails stops the rest, so the caller can try them all again.
-        for session in sessions {
-            self.add(Entry::session(*session), ttl).await?;
-        }
-        Ok(())
+        let listing = async {
+            for session in sessions {
+                self.add(Entry::session(*session), ttl).await?;
+            }
+            Ok(())
+        };
+        let longest = longest_listing(sessions.len());
+        tokio::time::timeout(longest, listing)
+            .await
+            .unwrap_or_else(|_| {
+                Err(AppError::internal(format!(
+                    "the list of revoked tokens did not list {} sessions within {longest:?}",
+                    sessions.len()
+                )))
+            })
     }
 
     async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError> {
@@ -748,14 +773,23 @@ mod tests {
     }
 
     #[test]
+    fn one_session_has_as_long_to_wait_as_ten() {
+        // A sign-out lists one. Behind a flood it waits its turn, rather
+        // than fail once the cache's timeout has passed.
+        for sessions in 1..=10 {
+            assert_eq!(longest_listing(sessions), RedisCache::PAUSE);
+        }
+        assert_eq!(longest_listing(11), RedisCache::TIMEOUT * 11);
+    }
+
+    #[test]
     fn the_sessions_a_flow_lists_at_a_time_fit_in_its_budget_even_at_the_commands_timeout() {
         // One command for each session, each of which may take the cache's
         // timeout on a server that is slow but answers. A flow lists this
         // many at a time, and starts no more once its budget is spent: so
-        // it lists the first ones whatever the pace, and passes its budget
-        // by this much at most.
-        let sessions = u32::try_from(SESSIONS_PER_LISTING).expect("a few at most");
-        let slowest = RedisCache::TIMEOUT * sessions;
+        // it lists the first ones whatever the server's pace, and passes
+        // its budget by this much at most.
+        let slowest = longest_listing(SESSIONS_PER_LISTING);
         let budget = LISTING_BUDGET
             .to_std()
             .expect("a budget that is not negative");
@@ -772,8 +806,7 @@ mod tests {
         // One command for each session, each of which may take the cache's
         // timeout on a server that is slow but answers. A try cut off at
         // its timeout is tried again from the first session.
-        let sessions = u32::try_from(SESSIONS_PER_JOB).expect("a few hundred at most");
-        let slowest = RedisCache::TIMEOUT * sessions;
+        let slowest = longest_listing(SESSIONS_PER_JOB);
         let spare = Duration::from_secs(10);
 
         assert!(

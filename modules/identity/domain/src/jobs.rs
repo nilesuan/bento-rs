@@ -69,7 +69,9 @@ pub const LISTING_BUDGET: TimeDelta = TimeDelta::seconds(5);
 /// 10. The list in Redis writes one session a command, each within the
 /// cache's timeout, half a second, so the 10 take 5 seconds at most, and
 /// fit in the budget, as a test of `RedisRevokedTokens` checks: a flow
-/// always lists the first 10, and passes its budget by 5 seconds at most.
+/// lists the first 10 however slow the server's answers, and passes its
+/// budget by 5 seconds at most. Where they wait behind other commands for
+/// longer than that, the list fails, and a job lists them.
 pub const SESSIONS_PER_LISTING: usize = 10;
 
 /// Every kind of job the module runs, for `server` to collect.
