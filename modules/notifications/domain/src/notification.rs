@@ -122,6 +122,14 @@ impl SenderRefusal {
     /// again and again.
     pub const PAUSE: TimeDelta = TimeDelta::minutes(1);
 
+    /// How long an email that the provider took outweighs a refusal that is
+    /// not [of the login](Self::is_of_the_login): since the provider accepts
+    /// the sender, such a refusal is about its email's recipient alone, and
+    /// holds no other. Every email that waits comes due once meanwhile, with
+    /// a minute to spare for its job to start.
+    pub const OUTWEIGHED_FOR: TimeDelta =
+        TimeDelta::minutes(Notification::LATEST_FOR_SENDER.num_minutes() + 1);
+
     /// Whether the login itself was refused, before anyone looked at the
     /// email: an HTTP 401, or an SMTP reply that only a login gets (RFC 4954,
     /// section 6). Any other refusal may be about the email's recipient alone

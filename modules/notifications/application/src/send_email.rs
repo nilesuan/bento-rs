@@ -63,7 +63,8 @@ pub(crate) fn job_for(id: NotificationId) -> Result<NewJob, AppError> {
 /// has waited for [`Notification::LONGEST_WAIT_FOR_SENDER`], which is given
 /// up on if the provider refuses the sender then too, and one that has not
 /// waited for the sender before, if the refusal may have been about the
-/// other's recipient alone.
+/// other's recipient alone. Such a refusal holds none at all while an email
+/// that the provider took [outweighs](SenderRefusal::OUTWEIGHED_FOR) it.
 ///
 /// The tries are those at sending the email: one that the outbox fails
 /// before the send counts for neither the email nor its job, which is put
@@ -252,21 +253,23 @@ impl SendEmail {
         };
         // Before the outcome is saved, which takes the same lock.
         drop(held);
-        if let Err(err) = &outcome
-            && let DeliveryErrorKind::SenderRefused(refusal) = err.kind
-            && self.pause.start(refusal, self.clock.now())
-        {
+        let now = self.clock.now();
+        match outcome.as_ref().map_err(|err| err.kind) {
+            Ok(()) => self.pause.sender_accepted(now),
             // Once for each pause, however many sends were under way, and
             // without the provider's words, which may repeat the address:
             // the outbox keeps them.
-            tracing::error!(
-                error = &refusal as &dyn std::error::Error,
-                provider = refusal.provider,
-                status = refusal.status,
-                notification = %notification.id(),
-                "the email provider refuses the sender: emails wait in the outbox until its \
-                 key, its password or what it may do is put right"
-            );
+            Err(DeliveryErrorKind::SenderRefused(refusal)) if self.pause.start(refusal, now) => {
+                tracing::error!(
+                    error = &refusal as &dyn std::error::Error,
+                    provider = refusal.provider,
+                    status = refusal.status,
+                    notification = %notification.id(),
+                    "the email provider refuses the sender: emails wait in the outbox until its \
+                     key, its password or what it may do is put right"
+                );
+            }
+            Err(_) => {}
         }
         outcome
     }
@@ -311,16 +314,35 @@ impl SendEmail {
     }
 }
 
-/// The last refusal of the sender that began a pause, and when it came: for
-/// [`SenderRefusal::PAUSE`] from then on, the process holds other emails. All
-/// its jobs share this.
+/// For [`SenderRefusal::PAUSE`] after the provider has refused the sender,
+/// the process holds other emails. All its jobs share this.
 #[derive(Debug, Clone, Default)]
-struct Pause(Arc<Mutex<Option<(SenderRefusal, Timestamp)>>>);
+struct Pause(Arc<Mutex<LastHeard>>);
+
+/// What a process last heard of the sender from the provider.
+#[derive(Debug, Default)]
+struct LastHeard {
+    /// The refusal that began the last pause, and when it came.
+    refused: Option<(SenderRefusal, Timestamp)>,
+    /// When the provider last took an email.
+    accepted: Option<Timestamp>,
+}
 
 impl Pause {
-    /// The refusal for which the process holds emails at `now`, if any.
+    /// The refusal for which the process holds emails at `now`, if any: the
+    /// one of the pause in force, unless an email that the provider took
+    /// [outweighs](SenderRefusal::OUTWEIGHED_FOR) it.
     fn at(&self, now: Timestamp) -> Option<SenderRefusal> {
-        Self::in_force(*self.lock(), now)
+        let last = self.lock();
+        let accepts = last
+            .accepted
+            .is_some_and(|at| is_within(SenderRefusal::OUTWEIGHED_FOR, at, now));
+        Self::in_force(&last, now).filter(|refusal| refusal.is_of_the_login() || !accepts)
+    }
+
+    /// The provider took an email at `now`, so it accepts the sender.
+    fn sender_accepted(&self, now: Timestamp) {
+        self.lock().accepted = Some(now);
     }
 
     /// Starts a pause at `now`, for `refusal`, unless one is in force. A
@@ -328,24 +350,29 @@ impl Pause {
     /// any other. Returns whether it did.
     fn start(&self, refusal: SenderRefusal, now: Timestamp) -> bool {
         let mut last = self.lock();
-        let starts = Self::in_force(*last, now)
+        let starts = Self::in_force(&last, now)
             .is_none_or(|on| refusal.is_of_the_login() && !on.is_of_the_login());
         if starts {
-            *last = Some((refusal, now));
+            last.refused = Some((refusal, now));
         }
         starts
     }
 
-    /// One that began after `now` is over too: the clock was set back since,
-    /// by who knows how far.
-    fn in_force(last: Option<(SenderRefusal, Timestamp)>, now: Timestamp) -> Option<SenderRefusal> {
-        let (refusal, began) = last?;
-        (began <= now && now < began + SenderRefusal::PAUSE).then_some(refusal)
+    /// The refusal of the pause that is in force at `now`, if any.
+    fn in_force(last: &LastHeard, now: Timestamp) -> Option<SenderRefusal> {
+        let (refusal, began) = last.refused?;
+        is_within(SenderRefusal::PAUSE, began, now).then_some(refusal)
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<(SenderRefusal, Timestamp)>> {
+    fn lock(&self) -> MutexGuard<'_, LastHeard> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Whether what came at `since` came less than `limit` ago at `now`. Not if
+/// it is yet to come: the clock was set back since, by who knows how far.
+fn is_within(limit: TimeDelta, since: Timestamp, now: Timestamp) -> bool {
+    since <= now && now < since + limit
 }
 
 /// The email is due in `retry_after`, when its job is to come back.
@@ -1301,6 +1328,10 @@ mod tests {
         send.handle(&job(another, 1)).await.unwrap_err();
         assert_eq!(provider.asked(), 2);
 
+        let err = send.handle(&job(forbidden, 1)).await.unwrap_err();
+        assert_eq!(err.code(), "notifications.sender_refused");
+        assert_eq!(provider.asked(), 0, "one refused before waits");
+
         // It takes Ada's, in the pause that the last refusal began: a new
         // one, and the one that its outage had failed.
         provider.accepts.store(true, Ordering::SeqCst);
@@ -1310,10 +1341,37 @@ mod tests {
 
         assert_eq!(provider.mailbox.take().len(), 2);
         assert_eq!(provider.asked(), 2);
-        let err = send.handle(&job(forbidden, 1)).await.unwrap_err();
-        assert_eq!(err.code(), "notifications.sender_refused");
-        assert_eq!(provider.asked(), 0, "one refused before waits");
         assert_eq!(traced.events().len(), 2, "one for each pause");
+    }
+
+    #[tokio::test]
+    async fn once_the_provider_takes_an_email_no_forbidden_address_holds_up_those_that_waited() {
+        let outbox = InMemoryNotificationRepository::default();
+        let clock = Arc::new(MovingClock::default());
+        let provider = Arc::new(Provider::default());
+        let send = sending_by(&clock, Arc::new(outbox.clone()), &provider);
+        let waited = queue_by(clock.clone(), &outbox, ADA).await;
+        send.handle(&job(waited, 1)).await.unwrap_err();
+        // The key is right again, but for a stranger's address, and that one
+        // is refused each time just before Ada's is due.
+        clock.advance(minutes(15));
+        provider.forbids.store(true, Ordering::SeqCst);
+        let forbidden = queue_by(clock.clone(), &outbox, "stranger@example.com").await;
+        send.handle(&job(forbidden, 1)).await.unwrap_err();
+        send.handle(&job(waited, 1)).await.unwrap_err();
+        assert_eq!(provider.asked(), 2, "Ada's was held");
+
+        provider.accepts.store(true, Ordering::SeqCst);
+        let new = queue_by(clock.clone(), &outbox, ADA).await;
+        send.handle(&job(new, 1)).await.unwrap();
+        clock.advance(minutes(15));
+        provider.accepts.store(false, Ordering::SeqCst);
+        send.handle(&job(forbidden, 1)).await.unwrap_err();
+        provider.accepts.store(true, Ordering::SeqCst);
+
+        send.handle(&job(waited, 1)).await.unwrap();
+
+        assert_eq!(provider.mailbox.take().len(), 2);
     }
 
     #[tokio::test]
@@ -1523,5 +1581,26 @@ mod tests {
         assert!(!pause.start(FORBIDDEN, after(31)));
         assert_eq!(pause.at(after(89)), Some(REVOKED), "a minute from then");
         assert_eq!(pause.at(after(90)), None);
+    }
+
+    #[test]
+    fn an_email_that_the_provider_took_outweighs_every_refusal_but_of_the_login() {
+        let pause = Pause::default();
+        let took = SystemClock.now();
+        let after = |minutes| took + TimeDelta::minutes(minutes);
+        pause.sender_accepted(took);
+
+        assert!(pause.start(FORBIDDEN, took), "the log says so all the same");
+        assert_eq!(pause.at(took), None);
+        assert!(pause.start(FORBIDDEN, after(15)));
+        assert_eq!(pause.at(after(15)), None, "as the last that waited is due");
+        assert_eq!(pause.at(after(-1)), None);
+        assert!(pause.start(FORBIDDEN, after(16)));
+        assert_eq!(pause.at(after(16)), Some(FORBIDDEN), "but no longer");
+
+        pause.sender_accepted(after(16));
+        assert_eq!(pause.at(after(16)), None, "also one that has begun");
+        assert!(pause.start(REVOKED, after(16)));
+        assert_eq!(pause.at(after(16)), Some(REVOKED));
     }
 }
