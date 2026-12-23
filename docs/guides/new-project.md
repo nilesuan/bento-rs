@@ -67,9 +67,11 @@ Replace the secret on a schedule, when someone who knew it leaves, or when it ma
 
 While step 2's restart rolls through, an instance still on the old settings refuses the tokens that the restarted ones sign, and its clients refresh, again each time such a token reaches it, until it restarts: refresh tokens owe nothing to the secret, so no session ends. To spare them even that, first add the new secret to `AUTH_JWT_PREVIOUS_SECRETS` alone, and restart every instance; then do step 2.
 
+To go back before step 4, swap the two settings' values, and restart every instance: restoring the old `AUTH_JWT_SECRET` alone leaves it in both, and the server does not start.
+
 **An emergency replacement**, after a leak: set `AUTH_JWT_SECRET` to a new secret, leave the leaked one out of `AUTH_JWT_PREVIOUS_SECRETS`, and restart every instance at once. Every token that the leaked secret signed is refused from then on, and its clients refresh, unless their session was ended meanwhile. The counts of attempts go on, as they are kept by `AUTH_ATTEMPTS_KEY`; if that key leaked too, or holds the leaked value, replace it as well, and they start again. Then follow the runbook's [RB-08](../product/runbook.md#rb-08-rotate-a-secret).
 
-The server does not start with a previous secret that is shorter than 32 bytes, is the current secret, or is the example `.env.example` once held: the message names `AUTH_JWT_PREVIOUS_SECRETS` and which of its secrets it is, never the secret. Nor does it start with an `AUTH_ATTEMPTS_KEY` shorter than 32 bytes.
+The server does not start with a previous secret that is shorter than 32 bytes, is the current secret, or is the example `.env.example` once held: the message names `AUTH_JWT_PREVIOUS_SECRETS` and which of its secrets it is, never the secret. Nor does it start with an `AUTH_ATTEMPTS_KEY` shorter than 32 bytes. The list is split at its commas, and the spaces around each secret are dropped, so it cannot hold a secret with a comma in it, or with a space or a line break at either end: replacing one of those refuses the tokens that it signed, and their clients refresh. `openssl rand -base64 48` makes none.
 
 ## 5. Make it yours
 

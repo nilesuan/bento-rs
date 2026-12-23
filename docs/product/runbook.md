@@ -164,9 +164,9 @@ The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens, email-link
 5. Revoke the old credential.
 6. Check that it is refused, and that RB-03 passes. A failure now means step 1 missed a consumer.
 
-For `AUTH_JWT_SECRET`, follow the [guide](../guides/new-project.md#rotate-auth_jwt_secret), and first set `AUTH_ATTEMPTS_KEY`, if it is unset, or the new secret starts every count of the attempt limits again. On a schedule or a departure, set the new secret, and list the old one in `AUTH_JWT_PREVIOUS_SECRETS`, so that the restarted instances still read the tokens that it signed; step 5 removes it, one access-token lifetime (`AUTH_ACCESS_TOKEN_TTL_SECS`) after the last restart. Until the last restart, an instance not yet restarted refuses the tokens that the new secret signs, and their clients refresh, unless every instance listed the new secret first, as the guide says. After a leak, list nothing, or remove the leaked secret if it is listed, and restart the instances in quick succession: every token that it signed is refused, and clients refresh (`POST /api/v1/auth/refresh`), since refresh tokens keep working, and no session ends.
+For `AUTH_JWT_SECRET`, follow the [guide](../guides/new-project.md#rotate-auth_jwt_secret), and first set `AUTH_ATTEMPTS_KEY`, if it is unset, or the new secret starts every count of the attempt limits again. On a schedule or a departure, set the new secret, and list the old one in `AUTH_JWT_PREVIOUS_SECRETS`, so that the restarted instances still read the tokens that it signed; step 5 removes it, one access-token lifetime (`AUTH_ACCESS_TOKEN_TTL_SECS`) after the last restart. Until the last restart, an instance not yet restarted refuses the tokens that the new secret signs, and their clients refresh, unless every instance listed the new secret first, as the guide says. After a leak, list nothing, or remove the leaked secret if it is listed, and restart the instances in quick succession: every token that it signed is refused, and clients refresh (`POST /api/v1/auth/refresh`), since refresh tokens keep working, and no session ends. Where step 3, or a rollback before step 5, gives the old secret back, swap the two settings' values: the server does not start with a secret that is in both, and once swapped, the tokens that either signed still work.
 
-**Verify:** step 6. Before step 5, roll back by restoring the old value. Never restore a leaked one.
+**Verify:** step 6. Before step 5, roll back by restoring the old value, or, for `AUTH_JWT_SECRET`, by swapping the two. Never restore a leaked one.
 
 ### RB-09 Change the job queue or the blob store
 
@@ -207,7 +207,7 @@ RB-03 on every instance is the check: the probes, sign-in and the one list of ch
 - The template has no incident process: a project links its own. Record each change with its time, and after each use update the exercise record and any step that differed.
 - **Findings, open for the Maintainer:**
   - a failed email is never sent again ([`notification.rs`](../../modules/notifications/domain/src/notification.rs#L127-L137), [DEBT-01](tech-debt.md));
-  - nothing ends every session at once: a new `AUTH_JWT_SECRET` leaves refresh tokens working ([`config.rs`](../../shared/platform/src/config.rs#L415-L418)).
+  - nothing ends every session at once: a new `AUTH_JWT_SECRET` leaves refresh tokens working ([`config.rs`](../../shared/platform/src/config.rs#L422-L424)).
 
 ## Exercise record
 
