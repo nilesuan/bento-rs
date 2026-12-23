@@ -94,8 +94,13 @@ pub struct RevocationToList {
     /// A revocation's time, an hour and a minute, from when the flow's
     /// write to the list failed, or its [`LISTING_BUDGET`] ran out: when
     /// the entries it did not write would have expired, had they been
-    /// written then. The job lists nothing past it, and nothing at all once
-    /// it has come.
+    /// written then. A try reads what is left of it once, as it begins, and
+    /// lists each session for that, and nothing once it has come. Each
+    /// entry's time runs from its own write, so on a slow server an entry
+    /// that a try writes late outlasts it by as long as the try took to
+    /// reach it: about 50 seconds at most, for [`SESSIONS_PER_JOB`]
+    /// sessions at the cache's timeout, half a second a command. That
+    /// refuses no more tokens: the sessions have ended, and issue none.
     ///
     /// It is set on the flow's clock, and what is left of it is read on
     /// the worker's, so a late entry ends sooner by as much as the

@@ -12,15 +12,20 @@ use crate::sessions::REVOCATION_TTL;
 /// the sessions it ended (ADR 0093).
 ///
 /// Lists them for what is left of a revocation's time from when the flow
-/// failed to list them, never longer, and never for more than a revocation
-/// is kept, whatever the payload says. Like every listing, it keeps the
-/// later end of an entry that is listed already (ADR 0074), so running it
-/// twice, or after the flow was done again, does no harm. While the list
-/// still fails, the try fails, and the job is tried again. Once that time
-/// has passed, every token that the entries would refuse has expired: the
-/// next try, up to an hour later, since the tries are then up to an hour
-/// apart, succeeds without writing, so the job ends and leaves no dead
-/// job.
+/// failed to list them, as a try reads it once it begins, and never for
+/// more than a revocation is kept, whatever the payload says. Each entry's
+/// time runs from its own write, so on a slow server an entry that a try
+/// writes late outlasts that time by as long as the try took to reach it:
+/// about 50 seconds at most, for the 100 sessions that a job carries at
+/// most, at the cache's timeout, half a second a command. That refuses no
+/// more tokens: the sessions have ended, and issue none. Like every
+/// listing, it keeps the later end of an entry that is listed already
+/// (ADR 0074), so running it twice, or after the flow was done again, does
+/// no harm. While the list still fails, the try fails, and the job is tried
+/// again. Once that time has passed, every token that the entries would
+/// refuse has expired: the next try, up to an hour later, since the tries
+/// are then up to an hour apart, succeeds without writing, so the job ends
+/// and leaves no dead job.
 ///
 /// Only the system runs it, for a revocation that its flow made, so it asks
 /// no authorizer (ADR 0033).
