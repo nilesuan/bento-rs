@@ -148,7 +148,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA <schemas> TO app_in
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA <schemas> TO app_instance;
 ```
 
-The instances' settings have held that login's password until now. Once every database URL of every instance names `app_instance`, and no rollback would go back to the settings from before, change it with `\password`, and give the new one to `migrate` alone. Use that login for nothing else there: the defaults give `app_instance` rights to whatever it creates.
+The instances' settings have held that login's password until now. Once every database URL of every instance names `app_instance`, and no rollback would go back to the settings from before, change it with `\password`, end the sessions it opened, as [RB-08](runbook.md#rb-08-rotate-a-secret) does, and give the new one to `migrate` alone. Use that login for nothing else there: the defaults give `app_instance` rights to whatever it creates.
 
 **Optionally,** `app_migrate` takes back what the instances never use: `UPDATE` and `DELETE` on the records of changes, as [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md) suggests, and everything on the migration histories. Run each line in its module's database:
 
