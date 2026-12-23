@@ -48,8 +48,11 @@ impl SessionRevocations {
     /// then work until they expire, unless the flow is done again once the
     /// list answers.
     ///
-    /// Only for sessions that the flow's own change ended. A flow that
-    /// finds them ended already, as when a client tries again, calls
+    /// Only for sessions that the flow's own change ended, but for a
+    /// password reset, which passes every session that issued a token in
+    /// the last hour and a minute, ended before or not, as it cannot tell
+    /// which it ended, and whose link works once. Any other flow that finds
+    /// them ended already, as when a client tries again, calls
     /// [`list_again`](Self::list_again) instead, so that a client that
     /// tries again, and again, while the list refuses queues no job each
     /// time.
