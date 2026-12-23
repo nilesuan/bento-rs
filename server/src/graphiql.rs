@@ -12,6 +12,14 @@
 //! GraphiQL 4, and 18.3.1 the last React 18, and later ones publish no
 //! build for a page to load as a script.
 //!
+//! GraphiQL reads the schema by introspection, with graphql-js's query,
+//! which nests 15 fields deep: deeper than the 10 that `build_schema` lets
+//! any operation go. So the page's own script gives GraphiQL a fetcher that
+//! sends, in place of that query, a copy of it whose fragment `TypeRef`
+//! reads `ofType` 4 times rather than 9: 10 fields deep, and enough to read
+//! every type reference of the schema whole, as `tests/api/graphiql.rs`
+//! checks. The depth limit stays as it is, for every operation.
+//!
 //! [`POLICY`] lets the page run those three scripts and its own, by its
 //! hash, and send requests only to this origin. GraphiQL adds `<style>`
 //! elements as it runs, for its dialogs and menus, so styles are allowed
@@ -39,7 +47,7 @@ pub(crate) const POLICY: &str = concat!(
     "script-src https://unpkg.com/react@18.3.1/umd/react.production.min.js ",
     "https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js ",
     "https://unpkg.com/graphiql@4.1.2/graphiql.min.js ",
-    "'sha256-J3X8YRtlyuOXm7tJxX4nq/QsEkGk0IRYxr/nFaWcQLg='; ",
+    "'sha256-4qODyhJxO7czmFDzCPSjowF0SrNL+5aE96viuQEJs3U='; ",
     "style-src https://unpkg.com/graphiql@4.1.2/graphiql.min.css 'unsafe-inline'; ",
     "connect-src 'self'; ",
     "img-src data:; ",
