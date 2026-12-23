@@ -99,6 +99,12 @@ impl FeatureStore for PgFeatureStore {
         read: Option<Timestamp>,
         change: &Change,
     ) -> Result<(), AppError> {
+        // No rollout was set at a time that Postgres holds no row of, and
+        // it would refuse to compare with one: only a client could make up
+        // such a version, before 4714 BC.
+        if read.is_some_and(|read| !PgTimestamp::holds(read)) {
+            return Err(FeatureError::ChangedConcurrently.into());
+        }
         let users: Vec<Uuid> = state.rollout.users().iter().copied().collect();
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         match read {

@@ -30,6 +30,7 @@ kernel::contract_tests! {
         records_who_set_each_rollout,
         a_save_decided_on_the_stored_rollout_is_kept,
         a_save_decided_on_an_older_rollout_changes_nothing,
+        a_save_decided_on_a_time_before_any_stored_changes_nothing,
         a_save_decided_before_a_user_was_forgotten_changes_nothing,
         saves_decided_on_one_read_at_once_keep_one,
     ];
@@ -348,6 +349,35 @@ async fn a_save_decided_on_an_older_rollout_changes_nothing(store: &dyn Store) {
         records,
         "only the changes that were saved are recorded"
     );
+}
+
+/// A change decided on a version that no answer gave, from long before
+/// any time a store keeps, such as the earliest that a version can name,
+/// changes and records nothing, as any other version that no rollout was
+/// set at: Postgres holds no time before 4714 BC.
+async fn a_save_decided_on_a_time_before_any_stored_changes_nothing(store: &dyn Store) {
+    let stored = state(
+        "orders:Reorder",
+        Rollout::new(false, 10, []).expect("valid"),
+    );
+    let records = vec![save(store, &stored).await];
+    let change = FeatureState {
+        updated_at: stored.updated_at + TimeDelta::minutes(1),
+        ..state("orders:Reorder", Rollout::off())
+    };
+
+    for read in [Timestamp::MIN, Timestamp::MIN + TimeDelta::days(1_000_000)] {
+        let (_, saved) = save_read(store, &change, read).await;
+
+        let err = saved.expect_err("no rollout was set at that time");
+        assert_eq!(err.code(), "features.changed_concurrently", "{read}");
+    }
+    assert_eq!(
+        store.find("orders:Reorder").await.expect("find"),
+        Some(stored),
+        "the stored rollout stays"
+    );
+    assert_eq!(recorded(store, &ChangeFilter::default()).await, records);
 }
 
 /// An admin reads a rollout that names Ada, and Ada is deleted: a change

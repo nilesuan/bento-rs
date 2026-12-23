@@ -1,5 +1,6 @@
 //! What only Postgres can show. About `PgTimestamp` (ADR 0058): a time reads
-//! back as it was bound, and a stored time reads as chrono read it, in the
+//! back as it was bound, Postgres takes a bound time where `holds` says it
+//! holds it, and a stored time reads as chrono read it, in the
 //! binary form of a prepared query and in the text form of the simple query
 //! protocol, in any session time zone. About `migrate`: a process that waits
 //! for its turn to migrate lets the process that migrates build an index
@@ -87,6 +88,29 @@ mod postgres {
             assert_eq!(times.at, read, "{bound:?}");
             assert_eq!(times.never, None);
         }
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn postgres_takes_a_bound_time_where_holds_says_it_holds_it(pool: PgPool) {
+        // 4714-11-24T00:00:00Z BC, the earliest that Postgres holds, and
+        // the microsecond before it.
+        let earliest = at(-210_866_803_200, 0);
+        let before = at(-210_866_803_201, 999_999_000);
+
+        for bound in [earliest, before, Timestamp::MIN, Timestamp::MAX] {
+            let read = sqlx::query_scalar::<_, PgTimestamp>("SELECT $1::timestamptz")
+                .bind(PgTimestamp::from(bound))
+                .fetch_one(&pool)
+                .await;
+
+            assert_eq!(
+                read.is_ok(),
+                PgTimestamp::holds(bound),
+                "{bound:?}: {read:?}"
+            );
+        }
+        assert!(PgTimestamp::holds(earliest) && !PgTimestamp::holds(before));
     }
 
     #[sqlx::test]
