@@ -18,7 +18,7 @@ The name is a verb and what it acts on, here an invoice of a [`billing` module](
 | `DeleteInvoice` | `DELETE /api/v1/invoices/{id}` | `deleteInvoice(id)` | The deletion is for you to write |
 | `CancelInvoice`, or any other verb | `POST /api/v1/invoices/{id}/cancel` | `cancelInvoice(id)` | The change is for you to write |
 
-Each finds the invoice by its id, and asks for an action of its own, such as `billing:CancelInvoice`, with the invoice's facts. A caller whom no policy allows it gets the invoice's 404, or a 403 if they may read it. It comes with its unit tests and its row in the table of refusals, and is registered wherever a use case is. Then the command formats, updates the API's snapshots and checks the architecture.
+Each finds the invoice by its id, and asks for an action of its own, such as `billing:CancelInvoice`, with the invoice's facts. A caller whom no policy allows it gets the invoice's 404, or a 403 if they may read it. It comes with its unit tests and its row in the table of refusals, and is registered wherever a use case is. Where the module's resolvers answer with a `NullableIntObject`, as orders' do for a total that may not fit GraphQL's `Int`, so does this one. Then the command formats, updates the API's snapshots and checks the architecture.
 
 **What is left to you**, for a use case that changes something:
 

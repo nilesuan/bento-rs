@@ -298,13 +298,30 @@ pub fn write(root: &Path, module: &str, use_case: &str) -> Result<Made, String> 
 
     let action = names.fill("warehouse:BuffUpTinyWidget");
     let new_action = !read(&names.fill(AUTHORIZATION)).contains(&format!("\"{action}\""));
-    let mut plan = Plan::new(root, names);
     let files: BTreeMap<String, String> = files.into_iter().collect();
     let template = |name: &str| {
         files
             .get(name)
             .ok_or_else(|| format!("xtask/templates/{} has no {name}.tmpl", kind.folder))
     };
+    let mut resolver = template("graphql.rs")?.trim_end().to_owned();
+    let mut imports = kind.imports.to_vec();
+    let mut number = None;
+    if resolver.contains("<TinyWidgetDto>") {
+        number = wide_number(&read(&names.fill(GRAPHQL)), &names)?;
+    }
+    if number.is_some() {
+        resolver = resolver
+            .replace("<TinyWidgetDto>", "<NullableIntObject<TinyWidgetDto>>")
+            .replace(
+                "tiny_widget.into()",
+                r#"NullableIntObject(tiny_widget.into(), "<number>")"#,
+            );
+        imports.push((GRAPHQL, "web", "NullableIntObject"));
+    }
+    let names = names.with_text("<number>", &number.unwrap_or_default());
+
+    let mut plan = Plan::new(root, names);
     plan.create(USE_CASE, template("use_case.rs")?)?;
     if new_action {
         for (path, at, addition) in ACTION {
@@ -315,12 +332,8 @@ pub fn write(root: &Path, module: &str, use_case: &str) -> Result<Made, String> 
         plan.add(path, *at, addition)?;
     }
     plan.add(REST, At::EndOfFile, template("rest.rs")?.trim_end())?;
-    plan.add(
-        GRAPHQL,
-        kind.field_at,
-        &format!("\n{}", template("graphql.rs")?.trim_end()),
-    )?;
-    for (path, from, name) in kind.imports {
+    plan.add(GRAPHQL, kind.field_at, &format!("\n{resolver}"))?;
+    for (path, from, name) in imports {
         plan.import(path, from, name).map_err(|why| {
             format!("{why}: write this one by hand, as docs/guides/add-a-use-case.md says.")
         })?;
@@ -396,6 +409,32 @@ fn entities(root: &Path, module: &str) -> Vec<Name> {
         .filter_map(|rest| rest.split_once("Repository"))
         .filter_map(|(entity, _)| Name::pascal(entity))
         .collect()
+}
+
+/// The number of what the module keeps that may not fit GraphQL's `Int`, as
+/// the resolvers in `graphql` name it where they answer with one, such as
+/// orders' `totalCents`. `None` where they answer without a wrapper for it.
+fn wide_number(graphql: &str, names: &Names) -> Result<Option<String>, String> {
+    let graphql = unbroken(graphql);
+    let wrapped = ["Object", "Connection"]
+        .map(|of| names.fill(&format!("NullableInt{of}<TinyWidgetDto>")))
+        .into_iter()
+        .find(|wrapped| graphql.contains(wrapped));
+    let Some(wrapped) = wrapped else {
+        return Ok(None);
+    };
+    let answer = names.fill("NullableIntObject(tiny_widget.into(),\"");
+    let number = graphql
+        .split_once(&answer)
+        .and_then(|(_, after)| after.split_once('"'));
+    match number {
+        Some((number, _)) => Ok(Some(number.to_owned())),
+        None => Err(format!(
+            "{} answers with `{wrapped}`, and the command does not see for which number: write \
+             this one by hand, as docs/guides/add-a-use-case.md says.",
+            names.fill(GRAPHQL)
+        )),
+    }
 }
 
 /// The first of what the templates need that the module does not have.
@@ -546,6 +585,47 @@ mod tests {
                 table.contains(&format!("        \"{row}\",\n")),
                 "{module}: {row}"
             );
+        }
+    }
+
+    /// What has a number that may not fit GraphQL's `Int` is wrapped where
+    /// the module's resolvers answer with it (docs/conventions.md).
+    #[test]
+    fn a_resolver_answers_as_the_modules_others_do() {
+        let copy = with_a_menagerie();
+        let graphql = "modules/menagerie/api/src/graphql.rs";
+        let plain = copy.read(graphql);
+        let with = |answer: &str| {
+            let other = format!(
+                "\nfn other(arctic_fox: ArcticFoxView) -> NullableIntConnection<ArcticFoxDto> {{\n    \
+                 {answer}\n}}\n"
+            );
+            copy.write(graphql, &format!("{plain}{other}"));
+        };
+
+        with("NullableIntObject(ArcticFoxDto::from(arctic_fox), \"grams\")");
+        let refused = write(&copy.0, "menagerie", "GetArcticFox").expect_err("which number?");
+        assert!(
+            refused.contains("graphql.rs answers with `NullableIntConnection<ArcticFoxDto>`"),
+            "{refused}"
+        );
+
+        // As `cargo fmt` breaks a long line, and with a name that holds one
+        // of the templates'.
+        with("NullableIntObject(\n        arctic_fox.into(),\n        \"warehouseGrams\",\n    )");
+        for use_case in ["GetArcticFox", "FeedArcticFox", "DeleteArcticFox"] {
+            write(&copy.0, "menagerie", use_case).expect("a use case");
+        }
+        let written = copy.read(graphql);
+        for code in [
+            "use web::{NullableIntObject, ",
+            "id: Uuid) -> Result<Option<NullableIntObject<ArcticFoxDto>>> {",
+            "Ok(Some(NullableIntObject(arctic_fox.into(), \"warehouseGrams\")))",
+            "id: Uuid) -> Result<NullableIntObject<ArcticFoxDto>> {",
+            "        Ok(NullableIntObject(arctic_fox.into(), \"warehouseGrams\"))\n",
+            "id: Uuid) -> Result<bool> {",
+        ] {
+            assert!(written.contains(code), "no `{code}` in {written}");
         }
     }
 
