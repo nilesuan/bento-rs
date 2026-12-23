@@ -1357,8 +1357,6 @@ async fn the_attempt_scripts_check_tells_no_answer_from_a_refusal() {
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
 mod redis {
-    use std::time::Duration;
-
     use identity_domain::{RevokedTokens, SessionId};
     use identity_infrastructure::{RedisAttemptLimiter, RedisRevokedTokens};
     use kernel::{TimeDelta, Timestamp};
@@ -1569,12 +1567,26 @@ mod redis {
         server("redis://localhost:6379/12").command(command).await
     }
 
-    /// A list that runs while its user's ACL stops allowing scripts: its
-    /// writes fail, as errors, which the flows queue a job for, while it
-    /// still reads; once the ACL allows them again, and the pause after the
-    /// failure has passed, the same list writes again, for as long as it is
-    /// asked, as the job's late listing does (ADR 0093). In a database of
-    /// its own, with a user of its own, whom it removes whatever happens.
+    /// Deletes `keys` from database 12.
+    async fn delete(keys: &[String]) {
+        let mut command = ::redis::cmd("DEL");
+        for key in keys {
+            command.arg(key);
+        }
+        let _: i64 = server("redis://localhost:6379/12")
+            .command(command)
+            .await
+            .expect("delete the keys");
+    }
+
+    /// A list that runs while its user's ACL stops allowing scripts: each
+    /// write fails, as an error that says the server refused it, which the
+    /// flows queue a job for, and fails alone (ADR 0096): the list reads at
+    /// once after it, and the session that it could not list still works.
+    /// Once the ACL allows scripts again, the same list writes again at
+    /// once, for as long as it is asked, as the job's late listing does
+    /// (ADR 0093). No step waits. In a database of its own, with a user of
+    /// its own, whom it removes, with its keys, whatever happens.
     #[tokio::test]
     #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
     async fn a_running_list_whose_acl_stops_allowing_its_script_refuses_writes_reads_and_writes_again()
@@ -1595,11 +1607,13 @@ mod redis {
 
         // Each step's answer, kept until the user is gone.
         let listed_before = list.revoke_sessions(&[before], TimeDelta::minutes(1)).await;
+        let read_before = refused(before).await;
         let acl_changed = change_user(&user, &["-@scripting"]).await;
         let listed_during = list.revoke_sessions(&[during], TimeDelta::minutes(1)).await;
-        // The pause after the failure, which skips every command.
-        tokio::time::sleep(RedisCache::PAUSE + Duration::from_millis(200)).await;
         let read_during = (refused(before).await, refused(during).await);
+        // The same write again at once, as a client that tries again sends.
+        let listed_again = list.revoke_sessions(&[during], TimeDelta::minutes(1)).await;
+        let read_again = refused(before).await;
         let acl_restored = change_user(&user, &["+@scripting"]).await;
         let listed_late = list
             .revoke_sessions(&[during], TimeDelta::seconds(30))
@@ -1607,25 +1621,42 @@ mod redis {
         let read_after = refused(during).await;
         let left = pttl(&format!("{prefix}:session:{}", during.as_uuid())).await;
         remove_user(&user).await;
+        delete(&[
+            format!("{prefix}:began"),
+            format!("{prefix}:session:{}", before.as_uuid()),
+            format!("{prefix}:session:{}", during.as_uuid()),
+        ])
+        .await;
 
         began.expect("the list began");
         listed_before.expect("listed while the ACL allows the script");
+        assert_eq!(read_before.ok(), Some(true));
         acl_changed.expect("the ACL changed");
-        let err = listed_during.expect_err("a write that the ACL refuses fails");
-        assert_eq!(err.kind(), kernel::ErrorKind::Internal);
-        assert!(!format!("{err:?}").contains("secret"), "{err:?}");
         assert_eq!(
             read_during.0.as_ref().ok(),
             Some(&true),
-            "reads still answer: {read_during:?}"
+            "reads answer at once after a refused write: {read_during:?}"
         );
         assert_eq!(
             read_during.1.as_ref().ok(),
             Some(&false),
             "the session it could not list works: {read_during:?}"
         );
+        for listed in [listed_during, listed_again] {
+            let err = listed.expect_err("a write that the ACL refuses fails");
+            assert_eq!(err.kind(), kernel::ErrorKind::Internal);
+            let details = format!("{err:?}");
+            // Sent, and refused: not skipped by a pause after the first.
+            assert!(details.contains("refused the command"), "{details}");
+            assert!(!details.contains("secret"), "{details}");
+        }
+        assert_eq!(
+            read_again.as_ref().ok(),
+            Some(&true),
+            "reads answer after each refusal: {read_again:?}"
+        );
         acl_restored.expect("the ACL changed back");
-        listed_late.expect("the same list writes again");
+        listed_late.expect("the same list writes again at once");
         assert_eq!(read_after.ok(), Some(true));
         let left = left.expect("ask");
         assert!(
