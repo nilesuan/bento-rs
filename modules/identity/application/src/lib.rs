@@ -25,6 +25,10 @@
 //! the users module deletes the account, and [`EraseUserIdentity`] stops
 //! them again and erases what the module keeps about them, whoever keeps
 //! the accounts.
+//!
+//! A flow that ends sessions, and cannot list their access tokens as
+//! revoked, queues a job that lists them once the list answers:
+//! [`ListRevokedTokens`] runs it ([`job_handlers`], ADR 0093).
 
 mod attempts;
 mod authenticate;
@@ -39,10 +43,12 @@ mod issue_service_token;
 mod links;
 mod list_changes;
 mod list_client_secrets;
+mod list_revoked_tokens;
 mod list_service_accounts;
 mod password_reset;
 mod provider;
 mod refresh_session;
+mod revocations;
 mod revoke_client_secret;
 mod service_account_view;
 mod sessions;
@@ -58,9 +64,9 @@ use identity_domain::{
     AccessTokens, AttemptLimiter, ChangeLog, ClientSecretRepository, CredentialRepository,
     ExternalIdentityRepository, ExternalTokens, IdentityError, IdentityMailer,
     OneTimeTokenRepository, PasswordHasher, PrincipalGrants, RefreshTokenRepository, RevokedTokens,
-    ServiceAccountRepository, UserAccounts,
+    ServiceAccountRepository, UserAccounts, jobs::LIST_REVOKED_TOKENS,
 };
-use kernel::{AppError, Authorizer, ChangeRecords, Clock};
+use kernel::{AppError, Authorizer, ChangeRecords, Clock, JobHandler, JobKind, Jobs};
 
 pub use attempts::{AttemptLimits, FlowLimits};
 pub use authenticate::Authenticate;
@@ -74,6 +80,7 @@ pub use get_service_account::GetServiceAccount;
 pub use issue_service_token::IssueServiceToken;
 pub use list_changes::ListChanges;
 pub use list_client_secrets::ListClientSecrets;
+pub use list_revoked_tokens::ListRevokedTokens;
 pub use list_service_accounts::ListServiceAccounts;
 pub use password_reset::{RequestPasswordReset, ResetPassword, ResetPasswordInput};
 pub use provider::ProviderSettings;
@@ -112,6 +119,9 @@ pub struct IdentityPorts {
     /// The access tokens refused before they expire. Every instance of the
     /// server must share it (ADR 0026).
     pub revoked_tokens: Arc<dyn RevokedTokens>,
+    /// Queues the jobs that list revoked access tokens once the list
+    /// answers, when a flow could not list them (ADR 0093).
+    pub jobs: Arc<dyn Jobs>,
     /// Counts the attempts that [`AttemptLimits`] hold the flows to. Every
     /// instance should share it (ADR 0038).
     pub attempts: Arc<dyn AttemptLimiter>,
@@ -262,6 +272,20 @@ impl AccountUseCases {
             reset_password: ResetPassword::new(ports),
         }
     }
+}
+
+/// The handlers of the module's jobs, `identity_domain::jobs::JOBS`, for
+/// `server` to give its worker: the same whoever keeps the accounts, so
+/// that the jobs queued before a project moved to an identity provider
+/// still run.
+pub fn job_handlers(
+    revoked_tokens: Arc<dyn RevokedTokens>,
+    clock: Arc<dyn Clock>,
+) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
+    vec![(
+        LIST_REVOKED_TOKENS,
+        Arc::new(ListRevokedTokens::new(revoked_tokens, clock)),
+    )]
 }
 
 /// Test doubles and a harness shared by the use-case tests.
