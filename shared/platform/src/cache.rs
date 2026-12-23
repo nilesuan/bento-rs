@@ -375,14 +375,17 @@ impl std::error::Error for Unchecked {}
 /// the server sent back, such as an ACL's `NOPERM`, `ERR unknown command`,
 /// `NOSCRIPT`, a script's error, or `OOM` for a write while it is out of
 /// memory, but not one that says to try again, as while it loads its data,
-/// fails over or has just become a replica. Any other error, such as a
+/// runs a script past its time limit (`BUSY`), fails over or has just
+/// become a replica. Any other error, such as a
 /// connection that fails or a reply that the client cannot read, is no
 /// answer too. The one place that decides what [`RedisCache::check`] calls
 /// a refusal, and what pauses the cache: a refusal pauses nothing
 /// ([`Reply`]).
 fn refused(err: &RedisError) -> bool {
     match err.kind() {
-        ErrorKind::Extension => true,
+        // The redis crate knows no kind for `BUSY`, the answer to every
+        // other command while a script runs past its time limit.
+        ErrorKind::Extension => err.code() != Some("BUSY"),
         ErrorKind::Server(kind) => !matches!(
             kind,
             ServerErrorKind::BusyLoading
@@ -755,6 +758,11 @@ mod tests {
         .into_iter()
         .map(|kind| Reply::of(Some(Err(RedisError::from((kind, "no answer"))))))
         .collect();
+        // The redis crate knows no kind for `BUSY`, so it is an extension.
+        replies.push(Reply::of(Some(Err(::redis::make_extension_error(
+            "BUSY".to_owned(),
+            Some("Redis is busy running a script.".to_owned()),
+        )))));
         replies.push(Reply::of(None));
         replies
     }
