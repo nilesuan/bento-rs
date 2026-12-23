@@ -3855,7 +3855,7 @@ pub(crate) async fn check(authorizer: &dyn Authorizer, actor: &Actor, id: u64) -
 "
             )
         };
-        for (billing, call, refused) in [
+        for (module_text, call, refused) in [
             (
                 "pub mod get_invoice;\n",
                 "crate::billing::get_invoice::check",
@@ -3882,14 +3882,14 @@ pub(crate) async fn check(authorizer: &dyn Authorizer, actor: &Actor, id: u64) -
                 let lib = format!("{gate}pub mod billing;\n");
                 let found = crate_of(&[
                     ("lib.rs", &lib),
-                    ("billing.rs", billing),
+                    ("billing.rs", module_text),
                     ("billing/get_invoice.rs", &generic(call)),
                     ("billing/lookup.rs", READABLE),
                 ]);
                 assert_eq!(
                     found.len(),
                     usize::from(refused),
-                    "{lib}{billing}{call}{found:#?}"
+                    "{lib}{module_text}{call}{found:#?}"
                 );
             }
         }
