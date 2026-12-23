@@ -57,7 +57,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0034](0034-delivery-errors.md) | Let email senders report a failure as permanent or temporary, outside the one error type | accepted |
 | [0035](0035-image-without-openssl.md) | Run the image on distroless without OpenSSL, with libgcc from the build stage | accepted |
 | [0036](0036-version-numbers-say-what-porting-costs.md) | Number the template's releases by what taking them costs a project | accepted |
-| [0037](0037-what-the-api-promises-its-clients.md) | What the API promises its clients across releases: breaking changes, deprecation, the changelog | accepted; amended by 0078 |
+| [0037](0037-what-the-api-promises-its-clients.md) | What the API promises its clients across releases: breaking changes, deprecation, the changelog | accepted; amended by 0078 and 0090 |
 | [0038](0038-limit-attempts.md) | Limit how often the account flows and the token endpoint are tried, per address and per account, in the identity module | accepted |
 | [0039](0039-delete-rows-past-their-retention-period.md) | Delete what the modules keep once its retention period has passed, a batch at a time, from each module's own use case | accepted; amended by 0042 |
 | [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) | Leave what a newer release queued or wrote: pass jobs over, and record which revision wrote each built-in | accepted |
@@ -102,3 +102,5 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0079](0079-minimum-rust-1-95-0.md) | Raise the minimum Rust version to 1.95.0, for object_store 0.14.3 | accepted |
 | [0080](0080-check-that-use-cases-authorize.md) | Check that each use case asks its authorizer, or names its exception | accepted |
 | [0083](0083-refuse-a-rollout-change-made-from-a-stale-read.md) | Refuse a rollout change made from a stale read, with the version its client read | accepted |
+| [0090](0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md) | Fail a change that breaks a REST client, by oasdiff's level ERR, unless `server/openapi-breaking.md` declares it: the REST compatibility job of pull requests and of pushes to `main` | accepted |
+| [0091](0091-prove-what-tests-cannot-cover-with-verus.md) | Prove what tests cannot cover, with Verus | accepted |
