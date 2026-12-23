@@ -18,6 +18,8 @@ use kernel::{AppError, TimeDelta, Timestamp};
 use platform::cache::{RedisCache, Unchecked};
 use uuid::Uuid;
 
+use crate::to_its_end;
+
 /// What an entry refuses: the tokens of a session, or every token of a
 /// principal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -513,7 +515,10 @@ impl RedisRevokedTokens {
         if let Some(began) = self.began(&list) {
             return Ok((list.listed, began));
         }
-        self.begin_again(&list).await?;
+        // To its end: once it has begun, no other check says so in the log,
+        // nor keeps where this instance began it.
+        let this = self.clone();
+        to_its_end(async move { this.begin_again(&list).await }).await?;
         let list = self.reading(&self.server, entries).await?;
         self.began(&list)
             .or_else(|| Unwritten::of(self.unwritten().as_ref(), &list))
@@ -605,6 +610,12 @@ impl Reading {
     }
 }
 
+/// The longest that a flow waits to hear that the list has begun: the
+/// cache's timeout for each of the four commands that this takes at most.
+/// Each may wait behind others before it is sent, and its timeout starts
+/// only then, but the flow issues its token whatever it hears.
+const LONGEST_BEGINNING: Duration = RedisCache::TIMEOUT.saturating_mul(4);
+
 /// The longest that listing `sessions` of them takes: the cache's timeout for
 /// each, and a pause at least, in which one gives up its wait too. A command
 /// may wait behind others before it is sent, and its timeout starts only
@@ -639,11 +650,20 @@ fn warn_that_it_begins_here() {
 #[async_trait]
 impl RevokedTokens for RedisRevokedTokens {
     async fn begin(&self) -> Result<(), AppError> {
-        let list = self.reading(&self.begin_apart, &[]).await?;
-        let began = match list.began() {
-            Some(began) => began,
-            None => self.begun(&[]).await?.1,
+        let asking = async {
+            let list = self.reading(&self.begin_apart, &[]).await?;
+            match list.began() {
+                Some(began) => Ok(began),
+                None => Ok(self.begun(&[]).await?.1),
+            }
         };
+        let began = tokio::time::timeout(LONGEST_BEGINNING, asking)
+            .await
+            .unwrap_or_else(|_| {
+                Err(AppError::internal(format!(
+                    "the list of revoked tokens did not say within {LONGEST_BEGINNING:?} that it has begun"
+                )))
+            })?;
         until_a_token_holds(began, &self.logged_ahead).await
     }
 

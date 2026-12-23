@@ -1631,7 +1631,7 @@ mod behind_a_proxy {
         io::{BufRead, BufReader, Write},
         net::{Ipv4Addr, TcpListener, TcpStream},
         sync::{
-            Arc,
+            Arc, Barrier,
             atomic::{AtomicBool, AtomicI64, Ordering},
         },
         time::{Duration, Instant},
@@ -1729,25 +1729,38 @@ mod behind_a_proxy {
             .await
     }
 
-    /// Behind more commands than go to the server at once, each session
-    /// waits its turn, for longer than the server takes to list it. A flow
-    /// counts on ten of them taking 5 seconds at most (ADR 0093): it queues
-    /// a job for those left before its request times out.
-    #[tokio::test]
-    async fn sessions_are_listed_behind_a_crowd_in_the_time_that_a_flow_counts_on() {
-        let slow = server(|_, _| {
+    /// A list on a server that takes 200 microseconds for each command, and
+    /// a crowd that has another answered after each: whatever the list asks
+    /// waits behind them for more than half a second, and less than the 2
+    /// seconds after which it would give up.
+    async fn behind_a_crowd(
+        answer: impl Fn(&str) -> String + Send + 'static,
+    ) -> (RedisRevokedTokens, JoinSet<()>) {
+        let slow = server(move |name, _| {
             std::thread::sleep(Duration::from_micros(200));
-            "+OK\r\n".to_owned()
+            answer(name)
         });
-        let list = RedisRevokedTokens::new(slow.clone());
         let mut crowd = JoinSet::new();
-        for _ in 0..6_000 {
+        for _ in 0..CROWD {
             let slow = slow.clone();
             crowd.spawn(
                 async move { while slow.command::<()>(::redis::cmd("PING")).await.is_ok() {} },
             );
         }
         tokio::task::yield_now().await;
+        (RedisRevokedTokens::new(slow), crowd)
+    }
+
+    /// How many ask at once in such a crowd.
+    const CROWD: usize = 3_000;
+
+    /// Behind more commands than go to the server at once, each session
+    /// waits its turn, for longer than the server takes to list it. A flow
+    /// counts on ten of them taking 5 seconds at most (ADR 0093): it queues
+    /// a job for those left before its request times out.
+    #[tokio::test]
+    async fn sessions_are_listed_behind_a_crowd_in_the_time_that_a_flow_counts_on() {
+        let (list, crowd) = behind_a_crowd(|_| "+OK\r\n".to_owned()).await;
         let sessions: Vec<_> = (0..SESSIONS_PER_LISTING)
             .map(|_| SessionId::new())
             .collect();
@@ -1759,7 +1772,71 @@ mod behind_a_proxy {
         let error = format!("{:?}", listed.expect_err("it takes longer than a flow has"));
         assert!(error.contains("10 sessions within 5s"), "{error}");
         assert!(took < Duration::from_secs(7), "it took {took:?}");
-        assert_eq!(crowd.len(), 6_000, "the server answers them all the while");
+        assert_eq!(crowd.len(), CROWD, "the server answers them all the while");
+    }
+
+    /// A sign-in issues its token whatever the list says, so it does not
+    /// wait for it behind a crowd as long as a request whose token is
+    /// checked does: here, for four commands, one after the other.
+    #[tokio::test]
+    async fn a_sign_in_waits_two_seconds_at_most_for_a_list_behind_a_crowd() {
+        let (list, crowd) = behind_a_crowd(|name| match name {
+            "MGET" => values("1", GONE, false),
+            "INFO" => info(),
+            "EVAL" => ":1\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        })
+        .await;
+
+        let started = Instant::now();
+        let begun = list.begin().await;
+        let took = started.elapsed();
+
+        let error = format!("{:?}", begun.expect_err("it takes longer than that"));
+        assert!(error.contains("within 2s"), "{error}");
+        assert!(took < Duration::from_secs(3), "it took {took:?}");
+        assert_eq!(crowd.len(), CROWD, "the server answers them all the while");
+    }
+
+    /// The caller whose token has this instance begin the list, on a server
+    /// that refuses to write it, hangs up before that is known. The instance
+    /// keeps where it began it, and says so in the log, all the same: the
+    /// next token finds a list that has begun, and works.
+    #[tokio::test]
+    async fn a_list_begins_here_though_the_caller_whose_token_asks_leaves() {
+        /// The server refuses once the test has come to this too.
+        static LEFT: Barrier = Barrier::new(2);
+        let asked = Arc::new(AtomicBool::new(false));
+        let asks = Arc::clone(&asked);
+        let list = list(move |name, nth| match (name, nth) {
+            ("MGET", _) => values("1", GONE, false),
+            ("INFO", _) => info(),
+            ("EVAL", nth) => {
+                if nth == 0 {
+                    asks.store(true, Ordering::SeqCst);
+                    LEFT.wait();
+                }
+                "-NOREPLICAS Not enough good replicas to write.\r\n".to_owned()
+            }
+            _ => "+OK\r\n".to_owned(),
+        });
+        let under_way = async {
+            while !asked.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        };
+
+        tokio::select! {
+            biased;
+            () = under_way => {}
+            answer = refuses(&list) => panic!("before the server's answer: {answer:?}"),
+        }
+        LEFT.wait();
+        // The second in which the list began here is over by then.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let refused = refuses_one_of(&list, Timestamp::now()).await;
+
+        assert!(!refused.expect("ask"), "refused, as if it began only now");
     }
 
     /// The first command goes to the server that is gone, and the rest to

@@ -61,8 +61,9 @@ pub const SESSIONS_PER_JOB: usize = 100;
 /// seconds at most ([`SESSIONS_PER_LISTING`]), so a flow lists for 10
 /// seconds at most: a third of that default, which leaves the rest for
 /// the flow's own work, such as a reset's hash and its three writes, each
-/// of which may wait up to 5 seconds for a database connection, and for
-/// queueing the jobs.
+/// of which may wait up to 5 seconds for a database connection, for what
+/// the server asks its cache server before the flow, such as the request's
+/// count, up to 2.5 seconds each (ADR 0084), and for queueing the jobs.
 pub const LISTING_BUDGET: TimeDelta = TimeDelta::seconds(5);
 
 /// How many sessions a flow lists at a time, within [`LISTING_BUDGET`]:
