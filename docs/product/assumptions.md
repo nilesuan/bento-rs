@@ -27,7 +27,7 @@ These are the beliefs that the template's shape depends on. They were chosen by 
 | ASM-05 | Swapping an adapter needs no change in the modules | Ports with one contract suite per port | Changing a store or broker means changing modules | Contract suites pass for every adapter: blob stores, job queues, the cache ([testing](../testing.md)) | High | Maintainer | Supported within stated limits |
 | ASM-06 | Projects need both REST and GraphQL | Both are served over the same use cases | The cost of two surfaces with no need for one | The maintainer's request; no other user asked | Medium | Maintainer | Unverified |
 | ASM-07 | Each project adds what the template leaves out, such as limits on the rest of the API, and sets what it must, such as `APP_CLIENT_IP_HEADER` behind its proxy and its web apps' origins for CORS, before it faces the internet | Limits on the rest of the API are listed as not included ([architecture](../architecture.md#not-included-yet)). Since #42 the template limits the account flows and the token endpoint ([ADR 0038](../adr/0038-limit-attempts.md)), and since #41 CORS is a setting, off by default | The rest of the API takes as many requests as reach it; behind a proxy without `APP_CLIENT_IP_HEADER`, every caller shares the proxy's attempt limits; browsers on other origins are refused | Documented; nothing enforces it | Low | The project | Unverified |
-| ASM-08 | A project rarely needs changes from the template after it was created | A template, copied once, rather than a library or framework to upgrade | Fixes, security fixes included, do not reach the projects made earlier; there is no update path | None | Low | Maintainer | Unverified |
+| ASM-08 | A project rarely needs changes from the template after it was created | A template, copied once, rather than a library or framework to upgrade | Fixes, security fixes included, do not reach the projects made earlier; there is no update path | Against it: `main` took 24 fixes in the 12 days after 0.1.0, security fixes among them ([ADR 0117](../adr/0117-ship-bento-as-packages.md#what-was-measured)). No real project has been measured | Low | Maintainer | Contradicted within stated limits |
 | ASM-09 | RabbitMQ 4.4 or later is available where a project wants RabbitMQ | The RabbitMQ adapter needs 4.4 or later ([ADR 0021](../adr/0021-jobs-on-rabbitmq.md)) | The adapter cannot be used on that broker; jobs wait in Postgres or SQS instead | 4.4 was released in October 2026; managed brokers may lag | Medium | The project | Unverified |
 
 ## Validation plan
@@ -43,15 +43,15 @@ These are the beliefs that the template's shape depends on. They were chosen by 
 
 ## Prioritization
 
-ASM-08 and ASM-07 come first. If either is false, a security problem can reach a running service: an unpatched project, or one exposed with the rest of its API unlimited, or its attempt limits shared by every caller. Neither has any evidence. ASM-01 and ASM-02 come next, because a wrong architecture is expensive to change once projects build on it, but they can only be tested by a real project. ASM-05 is the best supported, since the contract suites test it on every change.
+ASM-08 and ASM-07 come first. If either is false, a security problem can reach a running service: an unpatched project, or one exposed with the rest of its API unlimited, or its attempt limits shared by every caller. ASM-07 has no evidence, and ASM-08's is against it. ASM-01 and ASM-02 come next, because a wrong architecture is expensive to change once projects build on it, but they can only be tested by a real project. ASM-05 is the best supported, since the contract suites test it on every change.
 
 ## Decisions and follow-up
 
-No assumption has been tested since the log was opened. Record each finding here, with the decision it changed or kept.
+Only ASM-08 has been tested since the log was opened. Record each finding here, with the decision it changed or kept.
 
 | Assumption ID | Finding | Decision changed | Follow-up owner | Next review |
 |---|---|---|---|---|
-| None yet | | | | |
+| ASM-08 | A copy does need later changes. In a trial on 2026-12-23, a project made from 0.1.0 for the purpose took 0.2.0 by a merge: 342 changed files to review, with conflicts in at least 5. What it costs a real project: NOT RUN | The template becomes packages that a project upgrades ([ADR 0117](../adr/0117-ship-bento-as-packages.md)) | Maintainer | When a first project takes a release |
 
 ## Completion check
 

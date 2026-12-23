@@ -348,9 +348,9 @@ impl TestApp {
         self.clock.now()
     }
 
-    /// Whether no file's content is stored.
-    pub fn no_file_content(&self) -> bool {
-        self.blobs.is_empty()
+    /// How many files' contents are stored.
+    pub fn file_contents(&self) -> usize {
+        self.blobs.len()
     }
 
     /// Deletes what is kept past its retention period, as the server's
