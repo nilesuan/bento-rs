@@ -176,6 +176,22 @@ async fn an_account_needs_a_confirmed_email_address() {
 }
 
 #[tokio::test]
+async fn an_address_that_only_looks_like_someones_gets_no_account() {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider(&provider).await;
+    // The provider has confirmed it, and it is shown the same as Ada's: it
+    // holds a zero-width space.
+    let mut claims = provider.claims("eve");
+    claims["email"] = json!("ada\u{200b}@example.com");
+    let eve = TestUser::with_token("eve@example.com", provider.sign(&claims));
+
+    let me = app.get_as(&eve, "/api/v1/users/me").await;
+
+    assert_eq!(me.status, StatusCode::UNPROCESSABLE_ENTITY, "{me:?}");
+    assert_eq!(me.body["code"], "users.invalid_email");
+}
+
+#[tokio::test]
 async fn a_provider_said_to_confirm_every_address_is_trusted_when_its_token_does_not_say() {
     let provider = FakeProvider::start().await;
     let app = TestApp::with_provider_trusted(

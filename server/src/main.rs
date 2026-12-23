@@ -668,8 +668,8 @@ async fn grant_role(modules: &Modules, id: Uuid, role: &RoleName) -> anyhow::Res
 }
 
 /// `address`, with each character that is not plain ASCII by its number, as
-/// `\u{200b}`. Anyone may have signed up with it: a character that is
-/// invisible, or looks like another, would make it pass for someone else's.
+/// `\u{430}`. Anyone may have signed up with it: a letter that looks like
+/// another, as that Cyrillic one does, would make it pass for someone else's.
 fn spelled_out(address: &str) -> String {
     address
         .chars()
@@ -774,9 +774,10 @@ mod tests {
     fn an_address_that_only_looks_like_anothers_is_spelled_out() {
         for (address, printed) in [
             ("o'brien+ops@example.com", "o'brien+ops@example.com"),
-            // A zero-width space, and a Cyrillic letter that looks like an a.
-            ("ada\u{200b}@example.com", r"ada\u{200b}@example.com"),
+            // A Cyrillic letter that looks like an a, and an invisible
+            // character that an earlier release stored, as it is read.
             ("\u{430}da@example.com", r"\u{430}da@example.com"),
+            ("ada\u{fffd}@example.com", r"ada\u{fffd}@example.com"),
         ] {
             assert_eq!(spelled_out(address), printed);
         }

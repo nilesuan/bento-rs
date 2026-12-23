@@ -56,7 +56,7 @@ The migrations hold every type, null rule, check and index: users ([1](../../mod
 
 | Entity and field | Rule or meaning beyond the SQL |
 |---|---|
-| `users.users.email` | Trimmed and lower-cased before the unique check; at most 254 bytes |
+| `users.users.email` | Trimmed and lower-cased before the unique check; at most 254 bytes. No invisible character, such as a zero-width space, since [ADR 0127](../adr/0127-refuse-invisible-characters-in-email-addresses.md); one that an earlier release stored is read as U+FFFD |
 | `users.users.name` | Trimmed; 1 to 100 characters |
 | `identity.credentials.password_hash` | Argon2id, in PHC format |
 | `identity.credentials.email_verified_at` | Set once: by the first verification, or by a password reset |

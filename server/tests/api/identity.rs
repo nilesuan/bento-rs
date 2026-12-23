@@ -52,6 +52,29 @@ async fn weak_passwords_are_refused() {
 }
 
 #[tokio::test]
+async fn nobody_signs_up_with_an_address_that_only_looks_like_someones() {
+    let app = TestApp::in_memory().await;
+    app.sign_up("ada@example.com").await;
+    // Shown the same as Ada's: it holds a zero-width space.
+    let look_alike =
+        json!({ "email": "ada\u{200b}@example.com", "name": "Ada", "password": PASSWORD });
+
+    let rest = app.post("/api/v1/auth/sign-up", look_alike.clone()).await;
+    let graphql = app
+        .graphql(
+            "mutation($input: SignUpInput!) { signUp(input: $input) { userId } }",
+            json!({ "input": look_alike }),
+        )
+        .await;
+
+    assert_eq!(rest.status, StatusCode::UNPROCESSABLE_ENTITY, "{rest:?}");
+    assert_eq!(rest.body["code"], "users.invalid_email");
+    let error = &graphql["errors"][0]["extensions"];
+    assert_eq!(error["code"], "BAD_USER_INPUT", "{graphql}");
+    assert_eq!(error["reason"], "users.invalid_email");
+}
+
+#[tokio::test]
 async fn signing_in_needs_the_right_password() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;

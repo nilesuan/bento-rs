@@ -4,7 +4,7 @@
 //! row broke logs no value of the row. Ignored by default, like the
 //! contract's Postgres run.
 
-use kernel::AppError;
+use kernel::{AppError, PageRequest};
 use sqlx::PgPool;
 use users_domain::{UserId, UserRepository};
 use users_infrastructure::PgUserRepository;
@@ -43,6 +43,37 @@ mod postgres {
             .expect("the user is found");
 
         assert_eq!(user.name().as_str(), "Ada Lovelace");
+    }
+
+    #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_address_that_an_earlier_release_stored_still_loads(pool: PgPool) {
+        // Earlier releases accepted invisible characters inside an address,
+        // such as this zero-width space.
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO users.users (id, email, name, created_at) \
+             VALUES ($1, $2, 'Ada', now())",
+        )
+        .bind(id)
+        .bind("ada\u{200b}@example.com")
+        .execute(&pool)
+        .await
+        .expect("insert a row as an earlier release could");
+        let users = PgUserRepository::new(pool);
+
+        let user = users
+            .find_by_id(UserId::from_uuid(id))
+            .await
+            .expect("the row loads")
+            .expect("the user is found");
+        let page = users
+            .list(PageRequest::first(10).expect("a page"))
+            .await
+            .expect("the page that holds the row loads");
+
+        assert_eq!(user.email().as_str(), "ada\u{fffd}@example.com");
+        assert_eq!(page.items(), [user]);
     }
 
     /// Postgres's detail quotes the row that broke a unique constraint, and

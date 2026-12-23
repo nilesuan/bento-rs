@@ -6043,6 +6043,7 @@ dependencies = [
  "async-trait",
  "kernel",
  "proptest",
+ "regex-syntax",
  "thiserror",
  "uuid",
 ]

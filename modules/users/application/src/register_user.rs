@@ -261,12 +261,12 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_an_invalid_email() {
-        let err = register_user()
-            .execute(input("not-an-email"))
-            .await
-            .unwrap_err();
+        // The second has a zero-width space, and looks like Ada's.
+        for email in ["not-an-email", "ada\u{200b}@example.com"] {
+            let err = register_user().execute(input(email)).await.unwrap_err();
 
-        assert_eq!(err.kind(), ErrorKind::Validation);
-        assert_eq!(err.code(), "users.invalid_email");
+            assert_eq!(err.kind(), ErrorKind::Validation, "{email:?}");
+            assert_eq!(err.code(), "users.invalid_email", "{email:?}");
+        }
     }
 }

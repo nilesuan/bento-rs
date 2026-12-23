@@ -31,9 +31,9 @@ struct UserRow {
 }
 
 impl UserRow {
-    /// Rows are validated on the way in, and a name is read as any release
-    /// may have stored it, so a row that does not parse is corrupt: an
-    /// internal error, not the caller's fault.
+    /// Rows are validated on the way in, and an address and a name are read
+    /// as any release may have stored them, so a row that does not parse is
+    /// corrupt: an internal error, not the caller's fault.
     fn into_user(self) -> Result<User, AppError> {
         let corrupt = |field: &str| {
             AppError::internal(format!(
@@ -41,7 +41,7 @@ impl UserRow {
                 self.id
             ))
         };
-        let email = Email::parse(&self.email).map_err(|_| corrupt("email"))?;
+        let email = Email::from_stored(&self.email).map_err(|_| corrupt("email"))?;
         let name = UserName::from_stored(&self.name).map_err(|_| corrupt("name"))?;
         Ok(User::restore(
             UserId::from_uuid(self.id),

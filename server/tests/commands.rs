@@ -1403,7 +1403,7 @@ mod binary {
             "INSERT INTO users.users (id, email, name, created_at) VALUES
                 ('01a23e7c-0000-7000-8000-000000000001', 'ada@example.com', 'Ada', now()),
                 ('01a23e7c-0000-7000-8000-000000000002', 'grace@example.com', 'Grace', now()),
-                ('01a23e7c-0000-7000-8000-000000000003', U&'ada\\200B@example.com', 'Ada', now())",
+                ('01a23e7c-0000-7000-8000-000000000003', U&'\\0430da@example.com', 'Ada', now())",
         );
 
         // A user has the address, and may not be its owner. The refusal does
@@ -1436,13 +1436,13 @@ mod binary {
         );
 
         // So does the id of someone whose address only looks like the
-        // person's: this one holds a zero-width space.
+        // person's: this one starts with a Cyrillic letter.
         let look_alike = run(&["grant-role", LOOK_ALIKE, "admin"]);
         let stderr = String::from_utf8_lossy(&look_alike.stderr);
         assert!(look_alike.status.success(), "{stderr}");
         let stdout = String::from_utf8_lossy(&look_alike.stdout);
         assert!(
-            stdout.contains(r"ada\u{200b}@example.com has the admin role"),
+            stdout.contains(r"\u{430}da@example.com has the admin role"),
             "{stdout}"
         );
     }
