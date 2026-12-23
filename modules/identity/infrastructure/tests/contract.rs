@@ -1718,7 +1718,128 @@ mod attempts {
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
 mod postgres {
+    use std::time::Duration;
+
     use super::*;
+
+    /// Takes the user's lock in `tx`, by the key that the adapters' own
+    /// `lock_user` takes it by, until `tx` ends.
+    async fn lock_user(tx: &mut sqlx::PgTransaction<'_>, user_id: Uuid) {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .expect("take the user's lock");
+    }
+
+    /// Returns once a session of the test's database waits for an advisory
+    /// lock, which only the user's lock is here.
+    async fn a_session_waits_for_the_users_lock(pool: &PgPool) {
+        for _ in 0..1_000 {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                 AND NOT granted AND database = \
+                 (SELECT oid FROM pg_database WHERE datname = current_database()))",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("read the locks");
+            if waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("nothing waited for the user's lock within 10 seconds");
+    }
+
+    /// `complete_reset` reads the link only once it holds the user's lock,
+    /// which an erasure's `CredentialRepository::delete` takes once the
+    /// erasure has deleted the links: links deleted while it waits for the
+    /// lock are gone when it reads them, and it writes nothing.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_reset_reads_its_link_once_it_holds_the_users_lock(pool: PgPool) {
+        let stores = ResetStores::postgres(pool.clone());
+        let now = SystemClock.now();
+        let user = Uuid::now_v7();
+        let session = refresh_token(user, SessionId::new(), now);
+        stores.sessions.insert(&session).await.expect("insert");
+        let link = stores.claimed_link(user, now).await;
+        let mut holder = pool.begin().await.expect("begin");
+        lock_user(&mut holder, user).await;
+
+        let reset = {
+            let links = PgOneTimeTokenRepository::new(with_read_only_reader(pool.clone()));
+            let hash = *link.hash();
+            tokio::spawn(async move {
+                links
+                    .complete_reset(
+                        &hash,
+                        user,
+                        PasswordHash::from_phc("$argon2id$new"),
+                        now,
+                        now,
+                    )
+                    .await
+            })
+        };
+        // While it waits for the lock, her links are deleted, as her
+        // erasure deletes them; then the lock is released.
+        a_session_waits_for_the_users_lock(&pool).await;
+        stores
+            .links
+            .delete_all(user)
+            .await
+            .expect("delete her links");
+        holder.commit().await.expect("release the lock");
+
+        assert_eq!(
+            reset.await.expect("the reset ran").expect("complete"),
+            None,
+            "its link is gone"
+        );
+        assert_eq!(
+            stores.credentials.find(user).await.expect("find"),
+            None,
+            "no password is written"
+        );
+        assert_eq!(
+            stores.state(&session, now).await,
+            RefreshTokenState::Active,
+            "no session ends"
+        );
+    }
+
+    /// `CredentialRepository::delete` waits for the user's lock, which a
+    /// reset holds from before its check of the link until it commits, so
+    /// that a password it writes just before is deleted too.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn deleting_a_password_waits_for_the_users_lock(pool: PgPool) {
+        let credentials = PgCredentialRepository::new(with_read_only_reader(pool.clone()));
+        let now = SystemClock.now();
+        let user = Uuid::now_v7();
+        let mut holder = pool.begin().await.expect("begin");
+        lock_user(&mut holder, user).await;
+
+        let delete = {
+            let credentials = credentials.clone();
+            tokio::spawn(async move { credentials.delete(user).await })
+        };
+        // While it waits for the lock, a password is written, as a reset
+        // that holds the lock writes one; then the lock is released.
+        a_session_waits_for_the_users_lock(&pool).await;
+        let password = Credential::new(user, PasswordHash::from_phc("$argon2id$new"), now);
+        assert!(credentials.insert(&password).await.expect("insert"));
+        holder.commit().await.expect("release the lock");
+
+        delete.await.expect("the delete ran").expect("delete");
+        assert_eq!(
+            credentials.find(user).await.expect("find"),
+            None,
+            "the password written while it waited is deleted"
+        );
+    }
 
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
