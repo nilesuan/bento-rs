@@ -1105,8 +1105,6 @@ fn statements(sql: &str) -> Vec<Statement> {
     let mut literals: Vec<String> = Vec::new();
     let mut word = String::new();
     let mut body = Body::default();
-    // The parentheses open where the splitter reads.
-    let mut depth = 0usize;
     let mut safe = None;
     let mut first_line = None;
     let mut line = 1;
@@ -1127,7 +1125,7 @@ fn statements(sql: &str) -> Vec<Statement> {
             end_word(&mut word, &mut tokens, &mut body);
             let end = chars[at..]
                 .iter()
-                .position(|&c| c == '\n')
+                .position(|c| matches!(c, '\n' | '\r'))
                 .map_or(chars.len(), |offset| at + offset);
             let comment: String = chars[at + 2..end].iter().collect();
             if let Some(reason) = comment.trim().strip_prefix("safe:") {
@@ -1155,7 +1153,7 @@ fn statements(sql: &str) -> Vec<Statement> {
                 }
             }
         } else if c == '\'' {
-            let escapes = word.eq_ignore_ascii_case("E");
+            let escapes = !body.quoted && word.eq_ignore_ascii_case("E");
             if escapes {
                 word.clear();
             }
@@ -1164,30 +1162,42 @@ fn statements(sql: &str) -> Vec<Statement> {
             at += 1;
             let mut literal = String::new();
             while at < chars.len() {
-                match chars[at] {
+                let rest = &chars[at + 1..];
+                let read = match chars[at] {
                     '\\' if escapes => {
-                        literal.extend(chars.get(at + 1));
-                        at += 2;
+                        let (c, length) = escaped(rest);
+                        literal.extend(c);
+                        1 + length
                     }
-                    '\'' if chars.get(at + 1) == Some(&'\'') => {
+                    '\'' if rest.first() == Some(&'\'') => {
                         literal.push('\'');
-                        at += 2;
+                        2
                     }
-                    '\'' => break,
+                    '\'' => match goes_on(rest) {
+                        Some(length) => 1 + length,
+                        None => break,
+                    },
                     c => {
-                        if c == '\n' {
-                            line += 1;
-                        }
                         literal.push(c);
-                        at += 1;
+                        1
                     }
-                }
+                };
+                line += chars[at..]
+                    .iter()
+                    .take(read)
+                    .filter(|&&c| c == '\n')
+                    .count();
+                at += read;
             }
             at += 1;
             tokens.push("'".to_owned());
             literals.push(literal);
         } else if c == '"' {
-            // A quoted name joins the word it is part of, without its quotes.
+            // A quoted name is a word of its own, without its quotes, but
+            // for the names that a dot joins to it.
+            if !word.ends_with('.') {
+                end_word(&mut word, &mut tokens, &mut body);
+            }
             body.quoted = true;
             first_line.get_or_insert(line);
             at += 1;
@@ -1199,9 +1209,15 @@ fn statements(sql: &str) -> Vec<Statement> {
                     at += 1;
                     break;
                 } else {
+                    if chars[at] == '\n' {
+                        line += 1;
+                    }
                     word.push(chars[at]);
                     at += 1;
                 }
+            }
+            if chars.get(at) != Some(&'.') {
+                end_word(&mut word, &mut tokens, &mut body);
             }
         } else if c == '$' && word.is_empty() && dollar_tag(&chars[at..]).is_some() {
             let tag = dollar_tag(&chars[at..]).unwrap_or_default();
@@ -1221,7 +1237,7 @@ fn statements(sql: &str) -> Vec<Statement> {
             literals.push(literal);
         } else if c == ';' {
             end_word(&mut word, &mut tokens, &mut body);
-            if body.open || depth > 0 {
+            if body.open || body.depth > 0 {
                 // It ends one of the body's statements, or one of a rule's
                 // actions.
                 tokens.push(";".to_owned());
@@ -1256,8 +1272,8 @@ fn statements(sql: &str) -> Vec<Statement> {
             end_word(&mut word, &mut tokens, &mut body);
             first_line.get_or_insert(line);
             match c {
-                '(' => depth += 1,
-                ')' => depth = depth.saturating_sub(1),
+                '(' => body.depth += 1,
+                ')' => body.depth = body.depth.saturating_sub(1),
                 _ => {}
             }
             tokens.push(c.to_string());
@@ -1282,6 +1298,8 @@ fn statements(sql: &str) -> Vec<Statement> {
 /// statements that each end with `;`, and `END`.
 #[derive(Default)]
 struct Body {
+    /// The parentheses open where `statements` reads.
+    depth: usize,
     /// Whether the word being read is, or holds, a quoted name, such as
     /// `"end"`: a name, never a keyword.
     quoted: bool,
@@ -1309,6 +1327,11 @@ impl Body {
         if !keyword {
             return;
         }
+        // Punctuation or a string between the two, as in `begin + atomic`,
+        // or parentheses around them, as a parameter `begin` of a type
+        // `atomic` has, make them names.
+        let after_begin =
+            after_begin && self.depth == 0 && tokens.last().is_some_and(|last| last == "begin");
         match word {
             // Postgres refuses to create a function or a procedure in such a
             // body, so a `begin atomic` in it is a column, `begin`, with its
@@ -1420,6 +1443,58 @@ fn bounded_timeout(statement: &Statement, words: &Words) -> bool {
     let unit = value[number.len()..].trim().to_ascii_lowercase();
     number.parse::<f64>().is_ok_and(|number| number > 0.0)
         && ["", "us", "ms", "s", "min", "h", "d"].contains(&unit.as_str())
+}
+
+/// The character that an escape in an `E'…'` string stands for, and how many
+/// characters it takes, from the one after its backslash.
+fn escaped(chars: &[char]) -> (Option<char>, usize) {
+    let number = |start: usize, most: usize, radix: u32| {
+        let digits: String = chars
+            .iter()
+            .skip(start)
+            .take(most)
+            .take_while(|c| c.is_digit(radix))
+            .collect();
+        let number = u32::from_str_radix(&digits, radix).ok()?;
+        Some((char::from_u32(number), start + digits.len()))
+    };
+    let read = match chars.first() {
+        Some('b') => Some((Some('\u{8}'), 1)),
+        Some('f') => Some((Some('\u{c}'), 1)),
+        Some('n') => Some((Some('\n'), 1)),
+        Some('r') => Some((Some('\r'), 1)),
+        Some('t') => Some((Some('\t'), 1)),
+        Some('0'..='7') => number(0, 3, 8),
+        Some('x') => number(1, 2, 16),
+        Some('u') => number(1, 4, 16),
+        Some('U') => number(1, 8, 16),
+        _ => None,
+    };
+    // Any other character stands for itself.
+    read.unwrap_or((chars.first().copied(), 1))
+}
+
+/// How many characters separate a quoted string that ends before `chars`
+/// from the quote where it goes on, that quote included, if it does.
+/// Postgres joins two strings into one when a line break is all that
+/// separates them, with other white space and `--` comments or without.
+fn goes_on(chars: &[char]) -> Option<usize> {
+    let mut at = 0;
+    let mut line_break = false;
+    loop {
+        match chars.get(at)? {
+            '\'' => return line_break.then_some(at + 1),
+            '\n' | '\r' => {
+                line_break = true;
+                at += 1;
+            }
+            '-' if chars.get(at + 1) == Some(&'-') => {
+                at += chars[at..].iter().position(|c| matches!(c, '\n' | '\r'))?;
+            }
+            c if c.is_whitespace() => at += 1,
+            _ => return None,
+        }
+    }
 }
 
 /// The `$tag$` that opens a dollar-quoted string here, if one does.
@@ -2209,6 +2284,84 @@ mod tests {
         }
     }
 
+    /// A body is what Postgres makes of its string. An escape in `E'…'`
+    /// stands for a character, such as a line break, which ends a comment.
+    /// A string goes on in the next one when a line break separates them.
+    #[test]
+    fn a_body_is_what_postgres_makes_of_its_string() {
+        for body in [
+            r"E'SELECT count(*) FROM\norders.orders'",
+            r"E'-- How many orders.\nSELECT count(*) FROM orders.orders'",
+            r"E'SELECT \'\', count(*) FROM\torders.orders'",
+            r"e'SELECT count(*) FROM \157rders.\x6frders'",
+            r"E'SELECT count(*) FROM \u006frders.\U0000006Frders'",
+            "'SELECT count(*) '\n'FROM orders.orders'",
+            "'SELECT count(*) FROM ord'  -- in two\n  -- parts\n  'ers.orders'",
+            "E'SELECT count(*)'\r\n'\\nFROM orders.orders'",
+        ] {
+            for sql in [
+                format!(
+                    "CREATE FUNCTION users.order_count() RETURNS BIGINT LANGUAGE sql\nAS {body};"
+                ),
+                format!("DO {body};"),
+            ] {
+                fails(&sql, "`orders` is the orders module's schema");
+            }
+        }
+        // A line break in a string, escaped or not, or between two parts of
+        // it, counts: the statement after it is on its own line.
+        for sql in [
+            "COMMENT ON TABLE users.users IS 'In\ntwo'\n'parts';\nDROP TABLE users.legacy;",
+            "COMMENT ON TABLE users.users IS E'In\\\n'\r\n -- two\n'parts';\
+             DROP TABLE users.legacy;",
+        ] {
+            let lines: Vec<usize> = lint("users", &modules(), sql)
+                .iter()
+                .map(|finding| finding.line)
+                .collect();
+            assert_eq!(lines, [4, 4], "{sql}");
+        }
+        // Elsewhere, a backslash is a character of the string.
+        passes(
+            r"CREATE FUNCTION users.home() RETURNS TEXT LANGUAGE sql AS 'SELECT ''C:\orders''';",
+        );
+    }
+
+    /// As in Postgres, a quoted name ends at its closing quote, but for the
+    /// names that a dot joins to it, and either line break ends a comment.
+    #[test]
+    fn a_quoted_name_ends_at_its_quote() {
+        for (sql, expected) in [
+            (
+                "ALTER TABLE users.\"users\"DROP COLUMN name;",
+                "dropping a column on `users.users`",
+            ),
+            (
+                "ALTER TABLE\"users\".\"users\"RENAME\"name\"TO\"label\";",
+                "renaming `users.users` or one of its columns",
+            ),
+            (
+                "TRUNCATE\"users\".users;",
+                "`TRUNCATE` of `users.users` removes data",
+            ),
+            (
+                "UPDATE\"users\" . \"users\"SET name = '';",
+                "`UPDATE` of `users.users`",
+            ),
+            (
+                "DO LANGUAGE \"plpgsql\"$$ BEGIN DELETE FROM orders.orders; END $$;",
+                "`orders` is the orders module's schema",
+            ),
+            (
+                "-- Nobody reads it.\rDELETE FROM users.users;",
+                "`DELETE` of `users.users`",
+            ),
+        ] {
+            assert_eq!(statements(sql).len(), 1, "{sql}");
+            fails(&format!("SET LOCAL lock_timeout = '5s';\n{sql}"), expected);
+        }
+    }
+
     /// A function whose body is in SQL's own form, `BEGIN ATOMIC … END`,
     /// with two statements in it. Postgres 16 accepts it, sent as one
     /// message, as sqlx sends a migration.
@@ -2238,11 +2391,17 @@ mod tests {
             "{found:#?}"
         );
         // Elsewhere, `begin` and `atomic` may be names, which open no body: a
-        // column `begin` with its alias, or a parameter.
+        // column `begin` with its alias, or parameters, one of a type
+        // `atomic` too.
         for sql in [
             "SELECT begin atomic FROM users.ranges;",
             "CREATE FUNCTION users.twice(atomic INT) RETURNS INT LANGUAGE sql \
              RETURN atomic * 2;",
+            "CREATE FUNCTION users.sum(begin INT, atomic INT) RETURNS INT LANGUAGE sql \
+             RETURN begin + atomic;",
+            "CREATE FUNCTION users.first(begin INT, atomic INT) RETURNS INT LANGUAGE sql \
+             RETURN coalesce(begin, atomic);",
+            "CREATE FUNCTION users.keep(begin atomic) RETURNS INT LANGUAGE sql RETURN 1;",
         ] {
             assert_eq!(statements(&format!("{sql}\nSELECT 1;")).len(), 2, "{sql}");
         }
