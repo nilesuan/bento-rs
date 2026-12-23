@@ -5,7 +5,7 @@ target
 rust-toolchain.toml
 # Configuration for the development services of docker-compose.yml.
 docker
-# A private signing key, which cosign writes where it runs, as cosign.key or
-# import-cosign.key: never sent to a build. One with another name needs a line
-# of its own, as in .gitignore.
+# A private signing key, which cosign writes where it runs, as cosign.key,
+# import-cosign.key or new-cosign.key: never sent to a build. Any other name
+# needs a line of its own, as in .gitignore.
 **/*cosign.key
