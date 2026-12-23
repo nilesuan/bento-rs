@@ -24,7 +24,7 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 - **The docs say how to get single sign-on, and what it lacks** (#84): with `AUTH_PROVIDER=oidc`, single sign-on is set up at the identity provider, but no doc used the term. The provider guide has a section, [Single sign-on (SSO)](docs/guides/use-an-identity-provider.md#single-sign-on-sso): how one company's people sign in, or several companies'; what each of the six providers needs to bring in a company's own over SAML or OpenID Connect, and which addresses then arrive confirmed, without which its people are refused; whom you trust when you take a company's word for its addresses; and how to shut out someone who leaves, whom the company's disabling them may not stop: find each user they have here, deny it everything at once, then block and delete. "Not included", there and in [architecture](docs/architecture.md#not-included-yet), names what is missing.
 
-  Nothing in the binary changes. A project made from an earlier commit that uses an identity provider copies the section into its guide.
+  Nothing in the binary changes. A project made from an earlier commit that uses an identity provider copies the section into its guide, with what "Users and their identities" now says of linking two identities at the provider, and "Delete a user" of someone whom a company's own provider would still sign in.
 
 ### Changed
 

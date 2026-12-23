@@ -167,7 +167,7 @@ Each of the six can sign people in through another provider, over SAML or OpenID
 | Keycloak | An identity provider in the realm: [identity brokering](https://www.keycloak.org/docs/latest/server_admin/index.html#identity_broker) | None, by default. With the realm's **Verify email** on, Keycloak asks each person to confirm theirs, once, by email. With the identity provider's **Trust Email** on, it counts them without asking: over SAML all of them, and over OpenID Connect all but those that the company's provider says are not confirmed. So where that provider does not say, as Entra ID does not, all of them count |
 
 - **To take a company's word for its addresses is to trust its administrators**, who can give an account any address, someone else's included. Trust Email does that, and so do a mapped claim, a blocking function and a connection's setting. Someone who gets a user here with an address that is not theirs keeps its owner out, with `users.email_taken` ([ADR 0043](../adr/0043-only-confirmed-provider-addresses.md)). So do it only for a company whose administrators give each account the address of the person who uses it, and no other. Otherwise, have your provider ask each person to confirm theirs, as Keycloak can. `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true` cannot be set for one company: it takes the word of all of them, and of every other way to sign in at your provider.
-- **One person who comes in two ways**, such as with Google and through their company, may have two identities at the provider, as at Auth0. If both have the same address, the second is refused here, with `users.email_taken`, until the two are linked, at the provider or here ([Users and their identities](#users-and-their-identities)). If not, it is a second user. A provider that links them because their addresses match trusts each company further still: whoever sends someone's address signs in as them.
+- **One person who comes in two ways**, such as with Google and through their company, may have two identities at the provider, as at Auth0. If both have the same address, the second is refused here, with `users.email_taken`, until the two are linked, here or at the provider, as [Users and their identities](#users-and-their-identities) says. If not, it is a second user. A provider that links them because their addresses match trusts each company further still: whoever sends someone's address signs in as them.
 - **What a company's people may do here** is decided by this API's policies. It reads neither their groups and roles at the company nor which company they come from, and keeps no company's data apart from another's ([Not included](#not-included)).
 
 ### When someone leaves a company
@@ -179,9 +179,16 @@ The API does not hear of it. To shut them out:
    Find those users in the identity module's database, by the person's identities at the provider. Do not go by address: someone who comes in two ways may be two users, and an address here may be an old one.
 
    ```sql
-   SELECT user_id FROM identity.external_identities
-   WHERE issuer = '<AUTH_OIDC_ISSUER>' AND subject IN ('<each of their subjects at the provider>');
+   SELECT user_id, issuer, subject FROM identity.external_identities
+   WHERE user_id IN (
+     SELECT user_id FROM identity.external_identities
+     WHERE issuer = '<AUTH_OIDC_ISSUER>' AND subject IN ('<each of their subjects at the provider>')
+   );
    ```
+
+   - A subject is their ID at the provider, as the claim that `AUTH_OIDC_SUBJECT_CLAIM` names gives it: with the settings above, `oid` for Entra ID, `uid` for Okta, and `sub` for the others. With any other ID of theirs, the query finds nobody, though they have a user here.
+   - It lists every identity that leads to those users, so perhaps one that you did not know of: block that one too, in step 2. One of another issuer, such as a former provider's, lets nobody in any more.
+   - Where people may also come as themselves, not for their company, leave out an account that is theirs to keep: these steps end it, and what it owns with it.
 
    ```sh
    # Once, with an admin's token: the policy.
@@ -193,19 +200,21 @@ The API does not hear of it. To shut them out:
    curl -X PUT "localhost:8080/api/v1/users/$LEAVER_ID/policies/DenyEverything" -H "authorization: Bearer $TOKEN"
    ```
 
-   An identity that the query does not find has no user here yet, but a token it already has can still make one. So run the query again once step 2 is done and that token has expired.
+   Their calls are then refused, with 403 `authorization.denied`, or 404 `users.not_found` for their own profile. For the wrong person, or for one who comes back, `DELETE /api/v1/users/{id}/policies/DenyEverything` undoes it.
 
-2. **Block each of their identities at the provider in `AUTH_OIDC_ISSUER`**: the one that comes through their company, and any other, such as one with Google. Where blocking does not end its sessions and refresh tokens there, end those too. Where that provider is not the company's own, do so even if the company has removed them: the company's provider no longer signs them in, but yours may go on renewing the tokens of a sign-in it already has. While the company's provider would still sign them in, block them rather than delete them, or yours gives them a new identity.
+   An identity that the query does not find has no user here yet, but a token it already has can still make one, which may do what every signed-in user may. So run the query again as soon as step 2 is done, and again until that token has expired, and give each user it finds the policy.
+
+2. **Block each of their identities at the provider in `AUTH_OIDC_ISSUER`**: the one that comes through their company, and any other, such as one with Google, or one that the query listed. Where blocking does not end its sessions and refresh tokens there, end those too. Where that provider is not the company's own, do so even if the company has removed them: the company's provider no longer signs them in, but yours may go on renewing the tokens of a sign-in it already has. While the company's provider would still sign them in, block them rather than delete them, or yours gives them a new identity.
 
    Where yours takes changes from a company's directory, over SCIM, the company can do this itself for the identity that comes through it, but not for the others: when it deactivates someone, Auth0's [inbound SCIM](https://auth0.com/docs/authenticate/protocols/scim/configure-inbound-scim) blocks that identity, ends its sessions and revokes its refresh tokens.
 
 3. **Delete their users here**, if what they own should go too, once the last token they were given has expired ([Delete a user](#delete-a-user)). That takes away the policy of step 1 as well. So while the company's provider would still sign them in, leave their identities blocked at the provider, rather than delete them there first. As long as a user is here, its address stays taken: the next person to whom the company gives it is refused here, with `users.email_taken`.
 
-What this section says of Keycloak was tried on 2026-12-23, with Keycloak 26.8.4 and a second realm in the company's place, and so were the three steps above, for someone with two users here. Once the company had disabled them, Keycloak went on renewing their token, and this server took it, until they had the policy of step 1: then the same token was refused. What this section says of the other providers comes from their own pages, and was not tried.
+What this section says of Keycloak was tried on 2026-12-23, with Keycloak 26.8.4 and a second realm in the company's place, and so were the three steps above, for someone with two users here, and a third identity that only the query named. Once the company had disabled them, Keycloak went on renewing their token, and this server took it, until they had the policy of step 1: then the same token was refused. What this section says of the other providers comes from their own pages, and was not tried.
 
 ## Users and their identities
 
-- **A user is their identity at the provider**: the issuer and the subject, never the email address. Linking by address would let anyone who controls that address somewhere else take the account. So a second identity with an address that is already taken, such as the same person signing in through another connection, is refused with `users.email_taken` (409). Link the identities in the provider, as most allow, or here (see [Bring existing users along](#bring-existing-users-along)). An account that another identity made is the person's only if they can call the API with that identity too, which keeps its way in once theirs is linked. When the account is someone else's, an admin deletes that user, which frees the address ([Delete a user](#delete-a-user)).
+- **A user is their identity at the provider**: the issuer and the subject, never the email address. Linking by address would let anyone who controls that address somewhere else take the account. So a second identity with an address that is already taken, such as the same person signing in through another connection, is refused with `users.email_taken` (409). Link the identities here (see [Bring existing users along](#bring-existing-users-along)), or in the provider, as most allow. There, keep the subject of the identity that has its user here: Auth0, for one, keeps that of the [primary identity](https://auth0.com/docs/manage-users/user-accounts/user-account-linking). With the other subject, neither way in finds the user. An account that another identity made is the person's only if they can call the API with that identity too, which keeps its way in once theirs is linked. When the account is someone else's, an admin deletes that user, which frees the address ([Delete a user](#delete-a-user)).
 - **A new user needs a confirmed email address**, or the call is refused: with `identity.email_required` (403) when the token has no address, and with `identity.email_unverified` (403) unless the token says that the provider has confirmed it. A token without the claim counts as unconfirmed, as does one whose claim is `null`, and so does a claim that is neither a boolean nor the string `true` or `false`: an address that nobody confirmed could be anyone's, and whoever has it here keeps its owner out, with `users.email_taken` ([ADR 0043](../adr/0043-only-confirmed-provider-addresses.md)). The server logs a WARN, with the issuer, each time it refuses a token for want of the claim. For a provider that leaves the claim out, but confirms every address it sends, set `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`: a token without the claim, or whose claim is `null`, then counts as confirmed, and one that says `false`, or anything else but `true`, is still refused. Set it only when the provider's documentation says so, since it lets in whatever address the token carries. The check runs once, when the user is made: a user who exists keeps working.
 - **The address and the name are copied once**, when the user is created. Changes at the provider do not reach the users module, and users deleted there stay here until an admin deletes them here too ([Delete a user](#delete-a-user)).
 - **The user's ID comes from their identity**: a UUID made from the issuer and the subject. A new user's first calls, even simultaneous ones, make one user.
@@ -244,7 +253,7 @@ The API checks a provider's token by itself, so the token keeps working until it
 
 ## Delete a user
 
-Delete them at the provider first, then here, with `DELETE /api/v1/users/{id}` or the `deleteUser` mutation, once the last token the provider gave them has expired ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)).
+Delete them at the provider first, then here, with `DELETE /api/v1/users/{id}` or the `deleteUser` mutation, once the last token the provider gave them has expired ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Where a company's own provider would still sign them in, through yours, block them at yours instead of deleting them there. Deleted, they would come back with a new identity, which makes a new user here, and nothing below prevents that ([When someone leaves a company](#when-someone-leaves-a-company)).
 
 The order matters because this server cannot stop the provider's tokens. Deleting a user here deletes their account, and a job then erases what every module holds about them, their link to the provider included: at once, and again once the requests that were running have ended, two minutes later with the default timeouts. A token of theirs that is still good after that is a first call again: it makes the account again, with the same ID, since the ID comes from their identity. That account is empty once the erasure has ended; before, it finds what the erasure has not reached yet, such as its roles while the access module's step has not succeeded.
 
@@ -277,7 +286,10 @@ What [Single sign-on](#single-sign-on-sso) says of this server has its tests:
 - there, one issuer and one audience in `tokens_it_did_not_sign_for_this_api_are_refused`, confirmed addresses in `an_account_needs_a_confirmed_email_address`, roles given here in `its_users_are_users_like_any_other`, and no signing up or in here in `the_account_flows_are_the_providers`;
 - in `server/tests/api/access.rs`, a deny that wins at once in `policies_admins_write_apply_at_once_and_a_deny_wins`, and a policy on one user in `a_policy_attached_to_a_user_applies_to_them_alone`;
 - in `server/tests/api/erasure.rs`, a token that is still good after its user was deleted here in `behind_a_provider_a_live_token_brings_a_deleted_user_back_empty`;
+- in `modules/access/application/src/grants.rs`, the policy that goes with its user in `an_erased_user_loses_their_roles_groups_and_policies`;
 - in `modules/identity/application/src/provider.rs`, a second identity with a taken address in `an_email_another_account_has_is_refused_until_resolved`.
+
+The query and the commands of [When someone leaves a company](#when-someone-leaves-a-company) have none: they were run by hand, as that section says.
 
 ## Not included
 
