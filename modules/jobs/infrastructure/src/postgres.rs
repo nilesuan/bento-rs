@@ -251,6 +251,35 @@ impl PgUniqueKeys {
         let (holder, queued) = answer(taken).await?;
         Ok((JobId::from_uuid(holder), queued))
     }
+
+    /// Frees `key`, if `job` holds it.
+    async fn free(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError> {
+        let freed = sqlx::query(
+            "DELETE FROM jobs.unique_keys WHERE kind = $1 AND key_hash = $2 AND job_id = $3",
+        )
+        .bind(kind)
+        .bind(key.as_bytes().as_slice())
+        .bind(job.as_uuid())
+        .execute(self.db.writer());
+        answer(freed).await?;
+        Ok(())
+    }
+
+    /// Frees `key` in the background, if `job` holds it: a second from now,
+    /// then twice as long after each failure, for about four minutes, which
+    /// is longer than a failover takes. An instance that stops meanwhile
+    /// leaves the key to expire.
+    fn free_later(&self, kind: &str, key: UniqueKey, job: JobId) {
+        let (keys, kind) = (self.clone(), kind.to_owned());
+        tokio::spawn(async move {
+            for failures in 0..8 {
+                tokio::time::sleep(Duration::from_secs(1 << failures)).await;
+                if keys.free(&kind, key, job).await.is_ok() {
+                    return;
+                }
+            }
+        });
+    }
 }
 
 /// What `statement` answers, or an error once it has taken
@@ -281,7 +310,14 @@ impl UniqueKeys for PgUniqueKeys {
     ) -> Result<JobId, AppError> {
         let mut wait = Wait::new();
         loop {
-            let (holder, queued) = self.take_if_free(kind, key, job, now, until).await?;
+            let (holder, queued) = match self.take_if_free(kind, key, job, now, until).await {
+                Ok(taken) => taken,
+                Err(err) => {
+                    // The key may be taken all the same, its answer lost.
+                    self.free_later(kind, key, job);
+                    return Err(err);
+                }
+            };
             if holder == job || queued {
                 return Ok(holder);
             }
@@ -318,15 +354,9 @@ impl UniqueKeys for PgUniqueKeys {
     }
 
     async fn release(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError> {
-        let freed = sqlx::query(
-            "DELETE FROM jobs.unique_keys WHERE kind = $1 AND key_hash = $2 AND job_id = $3",
-        )
-        .bind(kind)
-        .bind(key.as_bytes().as_slice())
-        .bind(job.as_uuid())
-        .execute(self.db.writer());
-        answer(freed).await?;
-        Ok(())
+        self.free(kind, key, job)
+            .await
+            .inspect_err(|_| self.free_later(kind, key, job))
     }
 }
 

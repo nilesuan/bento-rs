@@ -97,7 +97,8 @@ pub trait UniqueKeys: Send + Sync {
     /// took it, or another that is queued. While another is still being
     /// queued, which may fail, this waits to see, until that job is queued
     /// ([`refresh`](Self::refresh)) or frees the key. After a few seconds of
-    /// that it fails, rather than name a job that may never run.
+    /// that it fails, rather than name a job that may never run. If it
+    /// fails, `job` does not keep the key.
     async fn take(
         &self,
         kind: &str,
@@ -120,6 +121,9 @@ pub trait UniqueKeys: Send + Sync {
     ) -> Result<(), AppError>;
 
     /// Frees `key` of `kind`, if `job` holds it. Changes nothing otherwise.
+    /// Fails after a few seconds without an answer, and then goes on trying
+    /// for a few minutes: the job has ended, or was never queued, so nothing
+    /// else frees the key before it expires.
     async fn release(&self, kind: &str, key: UniqueKey, job: JobId) -> Result<(), AppError>;
 }
 

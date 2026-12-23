@@ -102,16 +102,16 @@ impl EnqueueJob {
 }
 
 /// Frees the key that `job` holds, `key`, once it has left the queue or
-/// never reached it. A failure is logged: the key frees itself when it
-/// expires.
+/// never reached it. A failure is logged: the store goes on trying for a few
+/// minutes, and the key frees itself when it expires.
 pub(crate) async fn release(keys: &dyn UniqueKeys, job: &QueuedJob, key: UniqueKey) {
     if let Err(err) = keys.release(job.kind(), key, job.id()).await {
         tracing::warn!(
             error = ?err,
             job.id = %job.id(),
             job.kind = job.kind(),
-            "could not release a job's unique key; until it expires, a job with the same key \
-             is not queued"
+            "could not release a job's unique key; it is tried again for a few minutes, and \
+             until it is released or expires, a job with the same key is not queued"
         );
     }
 }
@@ -481,6 +481,25 @@ mod tests {
 
         let held = dispatch(&jobs, hold - TimeDelta::seconds(1), "files/1").await;
         let free = dispatch(&jobs, hold, "files/1").await;
+
+        assert_eq!(held, first, "it still waits for a worker");
+        assert_ne!(free, first);
+    }
+
+    /// It is due from now, as when a scheduler catches up on what it missed.
+    #[tokio::test]
+    async fn a_job_whose_time_has_passed_keeps_its_key_for_an_hour_from_now() {
+        let jobs = Jobs::new();
+        let now = at(86_400);
+        let first = jobs
+            .at(now)
+            .enqueue_job
+            .execute(unique("files/1").at(at(0)), None)
+            .await
+            .unwrap();
+
+        let held = dispatch(&jobs, now + KEY_HOLD - TimeDelta::seconds(1), "files/1").await;
+        let free = dispatch(&jobs, now + KEY_HOLD, "files/1").await;
 
         assert_eq!(held, first, "it still waits for a worker");
         assert_ne!(free, first);
