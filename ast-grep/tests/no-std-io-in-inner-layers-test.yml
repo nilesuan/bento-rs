@@ -35,7 +35,7 @@ valid:
   - |
     use std::path::Path;
     async fn check(&self, key: &Key) -> bool {
-        self.files.exists(key).await && metadata().is_some()
+        self.files.exists(key).await && metadata().is_some() && ObjectPath::exists(key)
     }
   - |
     fn is_new(row: &Row) -> bool {
@@ -49,7 +49,7 @@ valid:
   - |
     /// Never `std::fs::read` here.
     const RULE: &str = "std::fs::read"; // nor println!("…")
-  # In tests.
+  # In tests: what `#[cfg(test)]` marks, whatever its name.
   - |
     #[cfg(test)]
     mod tests {
@@ -60,6 +60,19 @@ valid:
             assert!(Path::new("fixture").exists());
         }
     }
+  - |
+    #[cfg(test)]
+    // What the use cases' tests share.
+    /* In every module. */
+    #[allow(dead_code)]
+    mod testing {
+        pub fn fixture(name: &str) -> String {
+            std::fs::read_to_string(name).unwrap()
+        }
+    }
+  - |
+    #[cfg(all(test, unix))]
+    use std::os::unix::net::UnixStream;
 invalid:
   # Files.
   - let text = std::fs::read_to_string("settings.toml")?;
@@ -136,5 +149,31 @@ invalid:
   - 'fn ask(path: &std::path::Path) { path.read_link(); }'
   - 'fn ask(path: &std::path::Path) { path.symlink_metadata(); }'
   - 'fn ask(path: &std::path::Path) { path.try_exists(); }'
+  - |
+    use std::path::Path;
+    fn is_there(path: &Path) -> bool {
+        Path::exists(path)
+    }
+  - |
+    use std::path::Path;
+    fn are_there(paths: &[&Path]) -> bool {
+        paths.iter().copied().all(Path::exists)
+    }
+  - let path = std::path::Path::canonicalize(path)?;
   # The current directory.
   - let path = std::path::absolute("orders")?;
+  # Beside test code, or not in tests alone.
+  - |
+    #[cfg(test)]
+    use kernel::testing::FixedClock;
+    use std::fs;
+  - |
+    #[cfg(not(test))]
+    use std::fs;
+  - |
+    #[cfg(any(test, feature = "demo"))]
+    use std::fs;
+  - |
+    mod tests {
+        use std::fs;
+    }
