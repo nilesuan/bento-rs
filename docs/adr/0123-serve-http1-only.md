@@ -1,4 +1,4 @@
-# 0118. Serve HTTP/1 only
+# 0123. Serve HTTP/1 only
 
 - Status: accepted
 - Date: 2026-12-23

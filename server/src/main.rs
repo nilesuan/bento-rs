@@ -511,7 +511,7 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
         // listener too has a header-read timeout, an accept-to-first-request
         // deadline and a connection cap, rather than the bare `axum::serve`
         // that left it open to the same slow-connection denial of service
-        // ([GHSA-xqv5-5mvh-x7qw], [ADR 0098], [ADR 0118]).
+        // ([GHSA-xqv5-5mvh-x7qw], [ADR 0098], [ADR 0123]).
         let limits = ConnectionLimits {
             header_read_timeout: config.http.header_read_timeout,
             max_connections: config.http.max_connections,

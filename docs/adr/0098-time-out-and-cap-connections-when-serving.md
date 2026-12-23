@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-23
-- Amended by [0118](0118-serve-http1-only.md): the server serves HTTP/1 only, because once an HTTP/2 connection had sent its first request it was held with no idle timeout and kept its connection-cap slot, so the denial of service was not in fact "closed … for every protocol"
+- Amended by [0123](0123-serve-http1-only.md): the server serves HTTP/1 only, because once an HTTP/2 connection had sent its first request it was held with no idle timeout and kept its connection-cap slot, so the denial of service was not in fact "closed … for every protocol"
 
 ## Context
 

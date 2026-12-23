@@ -5,7 +5,7 @@
 //! that opens a connection and sends its headers slowly, or not at all,
 //! holds a connection for ever, and enough of them hold the process
 //! ([GHSA-xqv5-5mvh-x7qw], [ADR 0098]). This serves each connection through a
-//! `hyper_util` builder restricted to HTTP/1 ([ADR 0118]), with a
+//! `hyper_util` builder restricted to HTTP/1 ([ADR 0123]), with a
 //! [`TokioTimer`] and a header-read timeout, so a connection that has not sent
 //! a complete request within that timeout is closed, and a kept-alive
 //! connection that then sits idle is closed too. An accept-to-first-request
@@ -18,11 +18,11 @@
 //! it was held with no idle timeout, keeping its slot under the cap for ever
 //! — the exhaustion [ADR 0098] meant to prevent. The API is REST and GraphQL
 //! over request/response JSON, with no WebSocket or other upgrade, and sits
-//! behind a TLS-terminating proxy that speaks HTTP/1 to it ([ADR 0118]).
+//! behind a TLS-terminating proxy that speaks HTTP/1 to it ([ADR 0123]).
 //!
 //! [GHSA-xqv5-5mvh-x7qw]: https://github.com/nilesuan/bento-rs/security/advisories/GHSA-xqv5-5mvh-x7qw
 //! [ADR 0098]: ../../docs/adr/0098-time-out-and-cap-connections-when-serving.md
-//! [ADR 0118]: ../../docs/adr/0118-serve-http1-only.md
+//! [ADR 0123]: ../../docs/adr/0123-serve-http1-only.md
 
 use std::{
     net::SocketAddr,
@@ -85,7 +85,7 @@ pub async fn serve(
 
     // Serve HTTP/1 only, so no connection speaks HTTP/2: once an HTTP/2
     // connection has sent its first request it has no idle timeout, and would
-    // keep its slot below for ever ([ADR 0118], [GHSA-xqv5-5mvh-x7qw]).
+    // keep its slot below for ever ([ADR 0123], [GHSA-xqv5-5mvh-x7qw]).
     // `http1_only` takes effect with `serve_connection`, used below, not the
     // `_with_upgrades` form; with the protocol fixed the builder skips its
     // untimed protocol-detection read and arms the header-read timeout at once.
@@ -489,6 +489,55 @@ mod tests {
         assert!(
             status == Some(200),
             "the second connection gets a 200 once a permit frees"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_kept_alive_connection_is_closed_and_frees_its_slot() {
+        let (addr, _stop) = start(ConnectionLimits {
+            header_read_timeout: Some(Duration::from_millis(300)),
+            max_connections: NonZeroUsize::new(1).expect("positive"),
+        })
+        .await;
+
+        // The first connection sends one request and keeps the connection
+        // alive (no `Connection: close`), then goes idle while holding the one
+        // permit. The server must still close it once it sits idle past the
+        // header-read timeout — the same slot-holding attack as over HTTP/2,
+        // which hyper's header-read timeout bounds on HTTP/1.
+        let mut idle = TcpStream::connect(addr).await.expect("connects");
+        idle.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("writes a keep-alive request");
+        let mut answer = [0u8; 256];
+        let answered = timeout(Duration::from_secs(5), idle.read(&mut answer))
+            .await
+            .expect("the first request is answered")
+            .expect("reading the first answer");
+        assert!(
+            answered > 0,
+            "the first request is answered and the connection stays open"
+        );
+
+        // A second connection can be served only once the idle one is closed
+        // and its permit freed.
+        let mut next = TcpStream::connect(addr).await.expect("connects");
+        next.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("writes a request");
+        let mut response = String::new();
+        timeout(Duration::from_secs(5), next.read_to_string(&mut response))
+            .await
+            .expect("the second connection is served once the idle one frees the slot")
+            .expect("reading the response");
+        let status = response
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok());
+        assert!(
+            status == Some(200),
+            "the second connection is served after the idle one is closed"
         );
     }
 }
