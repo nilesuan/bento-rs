@@ -1,6 +1,6 @@
 # Use an identity provider
 
-By default this server keeps the accounts: people sign up and sign in with a password, and it signs their tokens ([ADR 0008](../adr/0008-identity-module.md)). With `AUTH_PROVIDER=oidc`, an identity provider keeps them instead: Firebase Authentication, Auth0, Amazon Cognito, Microsoft Entra ID, Okta, Keycloak, or any other that signs its tokens with a key it publishes, as OpenID Connect providers do. Moving from one provider to another is a change of configuration, not of code ([ADR 0015](../adr/0015-identity-providers.md)).
+By default this server keeps the accounts: people sign up and sign in with a password, and it signs their tokens ([ADR 0008](../adr/0008-identity-module.md)). With `AUTH_PROVIDER=oidc`, an identity provider keeps them instead: Firebase Authentication, Auth0, Amazon Cognito, Microsoft Entra ID, Okta, Keycloak, or any other that signs its tokens with a key it publishes, as OpenID Connect providers do. Moving from one provider to another is a change of configuration, not of code ([ADR 0015](../adr/0015-identity-providers.md)). It is also how to get [single sign-on](#single-sign-on-sso).
 
 ## How it works
 
@@ -80,7 +80,7 @@ AUTH_OIDC_NAME_CLAIM=https://example.com/name
   };
   ```
 
-- Keep the `email_verified` claim: without it, every new user is refused (`identity.email_unverified`). For a database connection, Auth0 sets `email_verified` when the user follows the link in its verification email; for a social or enterprise connection, it takes the value the identity provider returns, and `false` when the provider returns none ([Verified email usage](https://auth0.com/docs/manage-users/user-accounts/user-profiles/verified-email-usage)).
+- Keep the `email_verified` claim: without it, every new user is refused (`identity.email_unverified`). For a database connection, Auth0 sets `email_verified` when the user follows the link in its verification email; for a social or enterprise connection, but for Entra ID and AD FS ([below](#bring-in-a-companys-own-provider)), it takes the value the identity provider returns, and `false` when the provider returns none ([Verified email usage](https://auth0.com/docs/manage-users/user-accounts/user-profiles/verified-email-usage)).
 - Auth0's subject names the connection as well as the user (`auth0|65f0…`, `google-oauth2|1098…`), so one person who signs in with a password and with Google is two identities, unless you link them in Auth0.
 - An access token for an API lasts a day by default. Shorten it in the API's settings: see [Tokens are not revoked](#tokens-are-not-revoked).
 
@@ -144,9 +144,80 @@ Any provider that signs JWTs with a published public key works the same way: set
 
 Whichever the provider, find the claim that says whether it has confirmed the address, and name it with `AUTH_OIDC_EMAIL_VERIFIED_CLAIM`. Set `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true` only for a provider that sends no such claim, and whose own documentation says it confirms every address it sends.
 
+## Single sign-on (SSO)
+
+With `AUTH_PROVIDER=oidc`, single sign-on is set up at the provider, and needs no setting here beyond those above. People sign in there, and each of your apps sends the API the token it gets. The API checks that token. It does not look at how the person signed in: with a password, with Google, or through their company's own provider.
+
+- **For one company**, the provider can be the company's own, such as its Entra ID tenant, its Okta organization or its Keycloak. Its people use the account they already have. A provider that speaks only SAML has to be brought in, as below.
+- **For several companies, or a company beside other people**, it is a provider of yours that sends each company's people to sign in at the company's own. This server accepts the tokens of one issuer, so everyone comes through that provider, and has an identity there.
+
+How long someone stays signed in, and which of your apps share it, is up to the provider. Cognito's sign-in pages remember people for [an hour](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-managed-login.html). Firebase keeps a web app's session [for that app's domain only](https://firebase.google.com/docs/auth/web/auth-state-persistence), so an app on another domain asks again. With the settings above, all of your apps can call the API. With Cognito they share one app client, which is the audience there.
+
+### Bring in a company's own provider
+
+Each of the six can sign people in through another provider, over SAML or OpenID Connect. What that needs differs, and so does whether the company's people arrive with a confirmed address. Without one, each of them is refused at their first call: with `identity.email_unverified`, or with `identity.email_required` when the token has no address at all.
+
+| Provider | What it needs | Which of their addresses arrive confirmed |
+| --- | --- | --- |
+| Firebase | A project upgraded to Firebase Authentication with Identity Platform, for [SAML](https://firebase.google.com/docs/auth/web/saml) and for [OpenID Connect](https://firebase.google.com/docs/auth) | Firebase does not say: look at a token's `email_verified` first. A [blocking function](https://firebase.google.com/docs/auth/extend-with-blocking-functions), which needs the same upgrade, can set it. Over SAML, a token has an address only if the company's provider sends it as the [`NameID`](https://firebase.google.com/docs/auth/web/saml) |
+| Auth0 | An [enterprise connection](https://auth0.com/docs/authenticate/enterprise-connections), which depends on your Auth0 plan | Those that the company's provider says are confirmed, and none when it does not say ([Auth0](#auth0)). For Entra ID and AD FS, all or none, as the connection's [Email Verification](https://auth0.com/docs/authenticate/identity-providers/enterprise-identity-providers/azuread-adfs-email-verification) setting says; in an older tenant, all of them, whatever it says, until the tenant's **Default to Email Verification setting for Azure AD/ADFS connections** is on. With the tenant's **Enable email verification flow during login for Azure AD and ADFS connections** on, Auth0 asks each person whose address arrives unconfirmed to confirm it, once, with a code that it emails them at their first sign-in; not someone for whom Entra ID sends no `email` claim. A connection with **Use Common Endpoint** on takes people from any Entra ID tenant, so Auth0 says to have it always set `email_verified` to `false` |
+| Cognito | An [identity provider](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-identity-federation.html) in the user pool, on [any feature plan](https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-sign-in-feature-plans.html): Lite, Essentials or Plus | None, until you map the attribute of the company's provider that says so ([Amazon Cognito](#amazon-cognito)) |
+| Entra ID | An [external tenant](https://learn.microsoft.com/en-us/entra/external-id/customers/concept-authentication-methods-customers), which takes another Entra ID tenant, or a custom provider over OpenID Connect, SAML or WS-Federation. Its [issuer](https://learn.microsoft.com/en-us/entra/external-id/customers/migrate-from-cognito-to-external-id) is `https://<tenant-id>.ciamlogin.com/<tenant-id>/v2.0`. The same page gives its discovery document under the tenant's name, `https://<tenant-name>.ciamlogin.com/<tenant-id>/v2.0/.well-known/openid-configuration`, while this server looks for one under the issuer. If it finds no keys there, set `AUTH_OIDC_JWKS_URL` to that document's `jwks_uri` | Those that `xms_edov` says are ([Microsoft Entra ID](#microsoft-entra-id)). It never says so of people who come over SAML or WS-Federation, whose accounts "do not have verified domains" ([optional claims](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference)). For other companies' people, look at a token first: the claim is about domains that your own tenant's administrator has verified |
+| Okta | An [identity provider](https://developer.okta.com/docs/concepts/identity-providers/) in your Okta organization, which Okta calls inbound federation | None: its access tokens do not say, so these people are refused, as Okta's own are ([Okta](#okta)). `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true` would let them in, but it vouches for everyone who signs in through Okta: set it only if every company you bring in makes sure, as your own organization has to, that each address is its user's |
+| Keycloak | An identity provider in the realm: [identity brokering](https://www.keycloak.org/docs/latest/server_admin/index.html#identity_broker) | None, by default. With the realm's **Verify email** on, Keycloak asks each person to confirm theirs, once, by email. With the identity provider's **Trust Email** on, it counts them without asking: over SAML all of them, and over OpenID Connect all but those that the company's provider says are not confirmed. So where that provider does not say, as Entra ID does not, all of them count |
+
+- **To take a company's word for its addresses is to trust its administrators**, who can give an account any address, someone else's included. Trust Email does that, and so do a mapped claim, a blocking function and a connection's setting. Someone who gets a user here with an address that is not theirs keeps its owner out, with `users.email_taken` ([ADR 0043](../adr/0043-only-confirmed-provider-addresses.md)). So do it only for a company whose administrators give each account the address of the person who uses it, and no other. Otherwise, have your provider ask each person to confirm theirs, as Keycloak can, and Auth0 for Entra ID and AD FS. `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true` cannot be set for one company: it takes the word of all of them, and of every other way to sign in at your provider.
+- **One person who comes in two ways**, such as with Google and through their company, may have two identities at the provider, as at Auth0. If both have the same address, the second is refused here, with `users.email_taken`, until the two are linked, here or at the provider, as [Users and their identities](#users-and-their-identities) says. If not, it is a second user. A provider that links them because their addresses match trusts each company further still: whoever sends someone's address signs in as them.
+- **What a company's people may do here** is decided by this API's policies. It reads neither their groups and roles at the company nor which company they come from, and keeps no company's data apart from another's ([Not included](#not-included)).
+
+### When someone leaves a company
+
+The API does not hear of it. To shut them out:
+
+1. **Stop them here at once**, with a policy that denies everything, on each user they have here. A deny wins over all that their roles and groups allow, from their next request, whatever token they hold ([What they may do](../architecture.md#what-they-may-do)). Taking away their roles is not enough: they keep what every signed-in user may do.
+
+   Find those users in the identity module's database, by the person's identities at the provider. Do not go by address: someone who comes in two ways may be two users, and an address here may be an old one.
+
+   ```sql
+   SELECT user_id, issuer, subject FROM identity.external_identities
+   WHERE user_id IN (
+     SELECT user_id FROM identity.external_identities
+     WHERE issuer = '<AUTH_OIDC_ISSUER>' AND subject IN ('<one of their subjects>', '<another>')
+   );
+   ```
+
+   - Give it each of their subjects that you know of. A subject is their ID at the provider, as the claim that `AUTH_OIDC_SUBJECT_CLAIM` names gives it: with the settings above, `oid` for Entra ID, `uid` for Okta, and `sub` for the others. With any other ID of theirs, the query finds nobody, though they have a user here.
+   - It lists every identity that leads to those users, so perhaps one that you did not know of: block that one too, in step 2. One of another issuer, such as a former provider's, lets nobody in any more.
+   - Where people may also come as themselves, not for their company, an account is theirs to keep only if nothing of the company's has ever led to it: not its identity, linked here or at the provider, nor its address or phone number, nor a Google or Microsoft account that it gave them. Leave such an account, and its identities, out of these steps. Take away only the roles, groups and policies that it has for the company, and read what it changed, as below.
+   - Any other account of theirs, or one that you are not sure of, goes through the steps: the company could still sign in to it, such as with a password reset. They start again with a new identity at the provider, under another address, and so with a new account here. No call of this API moves what is theirs to it, so do that by hand before step 3.
+
+   ```sh
+   # Once, with an admin's token: the policy.
+   curl -X PUT localhost:8080/api/v1/policies/DenyEverything -H "authorization: Bearer $TOKEN" \
+     -H "content-type: application/json" \
+     -d '{"document": {"Statement": {"Effect": "Deny", "Action": "*", "Resource": "*"}}}'
+   # For each user_id above, and never your own: it stops an admin too.
+   LEAVER_ID=<the user_id>
+   curl -X PUT "localhost:8080/api/v1/users/$LEAVER_ID/policies/DenyEverything" -H "authorization: Bearer $TOKEN"
+   ```
+
+   Their calls are then refused, with 403 `authorization.denied`, or with a 404 where the API hides what a caller may not see, such as `users.not_found` for their own profile and `orders.not_found` for their own order. For the wrong person, or for one who comes back, `DELETE /api/v1/users/{id}/policies/DenyEverything` undoes it; after step 2, unblock their identities at the provider too. An admin who gave it to themselves needs another admin for that: where there is none, `bento grant-role` makes one ([The first admin](#the-first-admin)).
+
+   An identity that the query does not find has no user here yet, but a token it already has can still make one, which may do what every signed-in user may. So run the query again as soon as step 2 is done, and again until that token has expired, which takes as long as your provider lets a token live, a day by default at Auth0, and give each user it finds the policy.
+
+   If they could change who may do what here, as an admin can, read what they changed too: `GET /api/v1/audit/changes?actor=<user_id>&limit=100`, then each next page with `&after=<nextCursor>`. Their changes stay until you undo them, such as a role they gave another account, or a policy they widened. If one of them let someone else change who may do what, read what that account changed, the same way. Where its record names no `principalId`, as for a widened policy, read every change since then instead, without `actor`.
+
+2. **Block each of their identities at the provider in `AUTH_OIDC_ISSUER`**: the one that comes through their company, and any other, such as one with Google, or one that the query listed, but none of an account that they keep. Where blocking does not end its sessions and refresh tokens there, end those too. Where that provider is not the company's own, do so even if the company has removed them: the company's provider no longer signs them in, but yours may go on renewing the tokens of a sign-in it already has. While the company's provider would still sign them in, block them rather than delete them, or yours lets them in again.
+
+   Where yours takes changes from a company's directory, over SCIM, the company can do this itself for the identity that comes through it, but not for the others: when it deactivates someone, Auth0's [inbound SCIM](https://auth0.com/docs/authenticate/protocols/scim/configure-inbound-scim) blocks that identity, ends its sessions and revokes its refresh tokens.
+
+3. **Delete their users here**, if what they own should go too, once the last token they were given has expired ([Delete a user](#delete-a-user)). Nothing undoes this step, and it takes away the policy of step 1 as well. So while the company's provider would still sign them in, leave their identities blocked at the provider, rather than delete them there first. As long as a user is here, its address stays taken: the next person to whom the company gives it is refused here, with `users.email_taken`.
+
+What this section says of Keycloak was tried on 2026-12-23, with Keycloak 26.8.4 and a second realm in the company's place, and so were the three steps above, for someone with two users here, and a third identity that only the query named, and steps 1 and 2 for someone whose own account the company's identity led to as well. Once the company had disabled the first person, Keycloak went on renewing their token, and this server took it, until they had the policy of step 1: then the same token was refused. What this section says of the other providers comes from their own pages, and was not tried.
+
 ## Users and their identities
 
-- **A user is their identity at the provider**: the issuer and the subject, never the email address. Linking by address would let anyone who controls that address somewhere else take the account. So a second identity with an address that is already taken, such as the same person signing in through another connection, is refused with `users.email_taken` (409). Link the identities in the provider, as most allow, or here (see [Bring existing users along](#bring-existing-users-along)). An account that another identity made is the person's only if they can call the API with that identity too, which keeps its way in once theirs is linked. When the account is someone else's, an admin deletes that user, which frees the address ([Delete a user](#delete-a-user)).
+- **A user is their identity at the provider**: the issuer and the subject, never the email address. Linking by address would let anyone who controls that address somewhere else take the account. So a second identity with an address that is already taken, such as the same person signing in through another connection, is refused with `users.email_taken` (409). Link the identities here (see [Bring existing users along](#bring-existing-users-along)), or in the provider, as most allow. There, keep the subject of the identity that has its user here: Auth0, for one, keeps that of the [primary identity](https://auth0.com/docs/manage-users/user-accounts/user-account-linking). With the other subject, neither way in finds the user. An account that another identity made is the person's only if they can call the API with that identity too, which keeps its way in once theirs is linked. When the account is someone else's, an admin deletes that user, which frees the address ([Delete a user](#delete-a-user)).
 - **A new user needs a confirmed email address**, or the call is refused: with `identity.email_required` (403) when the token has no address, and with `identity.email_unverified` (403) unless the token says that the provider has confirmed it. A token without the claim counts as unconfirmed, as does one whose claim is `null`, and so does a claim that is neither a boolean nor the string `true` or `false`: an address that nobody confirmed could be anyone's, and whoever has it here keeps its owner out, with `users.email_taken` ([ADR 0043](../adr/0043-only-confirmed-provider-addresses.md)). The server logs a WARN, with the issuer, each time it refuses a token for want of the claim. For a provider that leaves the claim out, but confirms every address it sends, set `AUTH_OIDC_EMAIL_ALWAYS_VERIFIED=true`: a token without the claim, or whose claim is `null`, then counts as confirmed, and one that says `false`, or anything else but `true`, is still refused. Set it only when the provider's documentation says so, since it lets in whatever address the token carries. The check runs once, when the user is made: a user who exists keeps working.
 - **The address and the name are copied once**, when the user is created. Changes at the provider do not reach the users module, and users deleted there stay here until an admin deletes them here too ([Delete a user](#delete-a-user)).
 - **The user's ID comes from their identity**: a UUID made from the issuer and the subject. A new user's first calls, even simultaneous ones, make one user.
@@ -181,11 +252,11 @@ Going back to `builtin` works the other way round: the users are still here, and
 
 ## Tokens are not revoked
 
-The API checks a provider's token by itself, so the token keeps working until it expires, even after its user has signed out or been blocked at the provider. The tokens this server signs are different: their sessions can be ended, which stops them at once ([ADR 0026](../adr/0026-revoke-access-tokens.md)). Keep tokens short-lived, an hour or less, as Firebase's and Cognito's are by default. Roles and policies, by contrast, apply from the next request.
+The API checks a provider's token by itself, so the token keeps working until it expires, even after its user has signed out or been blocked at the provider. The tokens this server signs are different: their sessions can be ended, which stops them at once ([ADR 0026](../adr/0026-revoke-access-tokens.md)). Keep tokens short-lived, an hour or less, as Firebase's and Cognito's are by default. Roles and policies, by contrast, apply from the next request, so a policy that denies everything stops someone before their token expires ([When someone leaves a company](#when-someone-leaves-a-company)).
 
 ## Delete a user
 
-Delete them at the provider first, then here, with `DELETE /api/v1/users/{id}` or the `deleteUser` mutation, once the last token the provider gave them has expired ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)).
+Delete them at the provider first, then here, with `DELETE /api/v1/users/{id}` or the `deleteUser` mutation, once the last token the provider gave them has expired ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Where a company's own provider would still sign them in, through yours, block them at yours instead of deleting them there. Deleted there, they would come back and make a new user here, and nothing below prevents that ([When someone leaves a company](#when-someone-leaves-a-company)).
 
 The order matters because this server cannot stop the provider's tokens. Deleting a user here deletes their account, and a job then erases what every module holds about them, their link to the provider included: at once, and again once the requests that were running have ended, two minutes later with the default timeouts. A token of theirs that is still good after that is a first call again: it makes the account again, with the same ID, since the ID comes from their identity. That account is empty once the erasure has ended; before, it finds what the erasure has not reached yet, such as its roles while the access module's step has not succeeded.
 
@@ -213,8 +284,22 @@ Deleted at the provider first, they get no new token. A request that checked the
 
 End-to-end tests start the app against `identity_infrastructure::testing::FakeProvider` (the crate's `testing` feature), a provider on 127.0.0.1 that publishes a discovery document and keys and signs tokens: `TestApp::with_provider(&provider)`, then send `provider.token("ada")`. See `server/tests/api/provider.rs`.
 
+What [Single sign-on](#single-sign-on-sso) says of this server has its tests:
+
+- there, one issuer and one audience in `tokens_it_did_not_sign_for_this_api_are_refused`, confirmed addresses in `an_account_needs_a_confirmed_email_address`, roles given here in `its_users_are_users_like_any_other`, and no signing up or in here in `the_account_flows_are_the_providers`;
+- in `server/tests/api/access.rs`, a deny that wins at once in `policies_admins_write_apply_at_once_and_a_deny_wins`, and a policy on one user in `a_policy_attached_to_a_user_applies_to_them_alone`;
+- in `server/tests/api/erasure.rs`, a token that is still good after its user was deleted here in `behind_a_provider_a_live_token_brings_a_deleted_user_back_empty`;
+- in `modules/access/application/src/grants.rs`, the policy that goes with its user in `an_erased_user_loses_their_roles_groups_and_policies`;
+- in `modules/identity/application/src/provider.rs`, a second identity with a taken address in `an_email_another_account_has_is_refused_until_resolved`.
+
+The query and the commands of [When someone leaves a company](#when-someone-leaves-a-company) have none: they were run by hand, as that section says.
+
 ## Not included
 
-- More than one provider at a time, or a provider and passwords together. One provider can bring many: Firebase, Auth0, Cognito and Okta sign people in with Google, Apple, GitHub or SAML themselves.
+- More than one provider or issuer at a time, Entra ID's `common` and `organizations` endpoints among them, or a provider and passwords together. One provider can bring in many: see [Single sign-on](#single-sign-on-sso).
+- Single sign-on without a provider. This server is not an OpenID Connect client or a SAML service provider: it sends nobody to another provider to sign in.
+- Companies as tenants. The API does not read which company someone comes from, and does not keep one company's data apart from another's.
+- A company's directory making and removing users here, over SCIM, and its groups giving them roles here.
+- Signing someone out everywhere at once, such as through OpenID Connect's [Back-Channel Logout](https://openid.net/specs/openid-connect-backchannel-1_0.html), and a limit here on how long a provider's token may last.
 - Tokens that name no user, such as machine-to-machine (client credentials) tokens. They are refused only because they carry no email address: the API cannot tell them from a user's token otherwise. Don't add an email claim to them at the provider (with a mapper, a hook or an action), or each client becomes a user. This server's own service accounts are unavailable behind a provider too, so programs cannot call the API yet ([call the API from another service](call-the-api-from-another-service.md#behind-an-identity-provider)).
 - Copying profile changes from the provider, and removing users whom the provider deleted: an admin deletes them here too.
