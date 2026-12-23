@@ -4,7 +4,7 @@
 //! row broke logs no value of the row. Ignored by default, like the
 //! contract's Postgres run.
 
-use kernel::{AppError, PageRequest};
+use kernel::AppError;
 use sqlx::PgPool;
 use users_domain::{UserId, UserRepository};
 use users_infrastructure::PgUserRepository;
@@ -68,7 +68,7 @@ mod postgres {
             .expect("the row loads")
             .expect("the user is found");
         let page = users
-            .list(PageRequest::first(10).expect("a page"))
+            .list(kernel::PageRequest::first(10).expect("a page"))
             .await
             .expect("the page that holds the row loads");
 

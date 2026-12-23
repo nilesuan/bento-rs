@@ -25,10 +25,13 @@ const INVISIBLE: [char; 11] = [
     '\u{16fe4}',
 ];
 
-/// Whether `address` holds one of them, or a dot above, U+0307, on an `i` or
-/// a `j`, which have one already.
+/// Whether `address` holds one of them, or a dot above, U+0307, on anything
+/// but the letters that Unicode has a character with it for.
 fn hides_a_character(address: &str) -> bool {
-    address.contains(INVISIBLE) || address.contains("i\u{307}") || address.contains("j\u{307}")
+    let chars: Vec<char> = address.chars().collect();
+    let dotted = |at: usize| at > 0 && "abcdefghmnoprstwxyz".contains(chars[at - 1]);
+    (0..chars.len())
+        .any(|at| INVISIBLE.contains(&chars[at]) || (chars[at] == '\u{307}' && !dotted(at)))
 }
 
 fuzz_target!(|data: &[u8]| {

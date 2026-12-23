@@ -47,10 +47,18 @@ const INVISIBLE: [RangeInclusive<char>; 30] = [
     '\u{e0000}'..='\u{e0fff}', // tags, more variation selectors, and set aside
 ];
 
+/// A dot above the letter before it, refused but on the letters from a to z
+/// that Unicode has a character with it for, such as the `z` of `ż`: some
+/// programs write those as two characters. On others it may not show: many
+/// fonts draw an `i` or a `j`, a Cyrillic one too, the same with it as
+/// without, and a dotless `ı` with it as an `i`.
+const DOT_ABOVE: char = '\u{307}';
+
 /// A syntactically valid, lower-cased email address: `local@domain.tld`,
 /// with no whitespace, control character, [`SPECIALS`] or [`INVISIBLE`]
-/// character. It may hold letters of any script, so two addresses can still
-/// look the same: one may have a letter that looks like the other's.
+/// character, or [`DOT_ABOVE`] where it may not show. It may hold letters
+/// of any script, so two addresses can still look the same: one may have a
+/// letter that looks like the other's.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Email(String);
 
@@ -105,14 +113,22 @@ impl Email {
 }
 
 /// `address`, with U+FFFD REPLACEMENT CHARACTER in place of each character
-/// in it that does not show: an [`INVISIBLE`] one, or U+0307, a dot above,
-/// after an `i` or a `j`, which many fonts draw the same with it as without.
-/// After another letter it shows: some programs write a `ż` as a `z` with it.
+/// in it that does not show: an [`INVISIBLE`] one, or a [`DOT_ABOVE`] on
+/// what may hide it.
 fn shown(address: &str) -> String {
+    let mut last = None;
     address
-        .replace("i\u{307}", "i\u{fffd}")
-        .replace("j\u{307}", "j\u{fffd}")
-        .replace(is_invisible, "\u{fffd}")
+        .chars()
+        .map(|c| {
+            let before = last.replace(c);
+            let takes_a_dot = matches!(before, Some('a'..='h' | 'm'..='p' | 'r'..='t' | 'w'..='z'));
+            if is_invisible(c) || (c == DOT_ABOVE && !takes_a_dot) {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn is_invisible(c: char) -> bool {
@@ -178,7 +194,8 @@ mod tests {
             "ada\u{16fe4}@example.com",        // a filler that is drawn as nothing
             "admi\u{307}n@example.com",        // a dot above an i, which has one
             "ADM\u{130}N@example.com",         // its capital, as Turkish has it
-            "J\u{307}ulia@example.com",        // a dot above a j
+            "adm\u{131}\u{307}n@example.com",  // a dot above a dotless i
+            "\u{456}\u{307}van@example.com",   // a dot above a Cyrillic i
             "ada\u{fffd}@example.com",         // what a stored one of these shows
         ] {
             assert_eq!(Email::parse(raw), Err(UserError::InvalidEmail), "{raw:?}");
@@ -196,6 +213,19 @@ mod tests {
             "z\u{307}aneta@example.pl", // its dot, as a mark of its own
         ] {
             assert_eq!(Email::parse(address).unwrap().as_str(), address);
+        }
+    }
+
+    #[test]
+    fn a_dot_above_is_accepted_only_on_the_letters_that_have_one_in_unicode() {
+        let dotted = |before: &str| Email::parse(&format!("{before}\u{307}@example.com")).is_ok();
+
+        // ȧ, ḃ, ċ, ḋ, ė, ḟ, ġ, ḣ, ṁ, ṅ, ȯ, ṗ, ṙ, ṡ, ṫ, ẇ, ẋ, ẏ and ż.
+        let taken: String = ('a'..='z').filter(|c| dotted(&c.to_string())).collect();
+        assert_eq!(taken, "abcdefghmnoprstwxyz");
+        // A mark between hides nothing: the dot of an i with one below it.
+        for before in ["", "0", "-", "\u{12f}", "\u{237}", "\u{458}", "i\u{323}"] {
+            assert!(!dotted(before), "{before:?}");
         }
     }
 
@@ -292,10 +322,12 @@ mod tests {
             ]
         }
 
-        /// Whether `address` holds a character that does not show.
+        /// Whether `address` holds a character that may not show.
         fn hides_a_character(address: &str) -> bool {
-            let dots = ["i\u{307}", "j\u{307}"];
-            address.chars().any(is_invisible) || dots.iter().any(|dot| address.contains(dot))
+            let chars: Vec<char> = address.chars().collect();
+            let dotted = |at: usize| at > 0 && "abcdefghmnoprstwxyz".contains(chars[at - 1]);
+            (0..chars.len())
+                .any(|at| is_invisible(chars[at]) || (chars[at] == DOT_ABOVE && !dotted(at)))
         }
 
         /// `local@domain.tld`: one `@`, something before it, and a domain of
