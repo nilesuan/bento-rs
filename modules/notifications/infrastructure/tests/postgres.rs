@@ -1,28 +1,208 @@
-//! What only the Postgres outbox can show: the columns it stores, and rows
-//! that it did not write itself. Ignored by default, like the contract's
-//! Postgres run.
+//! What only the Postgres outbox can show: the columns it stores, rows that
+//! it did not write itself, and what becomes of a try when the database does
+//! not answer. Ignored by default, like the contract's Postgres run, but for
+//! what needs no database.
 
-use kernel::{TimeDelta, Timestamp};
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::panic)]
+
+use std::time::Duration;
+
+use kernel::{Clock, ErrorKind, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::{
-    DeliveryError, Email, EmailAddress, Message, Notification, NotificationRepository, Subject,
+    Claim, DeliveryError, Email, EmailAddress, Message, Notification, NotificationId,
+    NotificationRepository, Subject,
 };
 use notifications_infrastructure::PgNotificationRepository;
 use platform::database::PgTimestamp;
-use sqlx::PgPool;
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
+
+fn email(to: &str, body: &str) -> Notification {
+    let email = Email::new(
+        EmailAddress::parse(to).expect("valid address"),
+        Subject::parse("Reset your password").expect("valid subject"),
+        body,
+    );
+    Notification::new(Message::Email(email), SystemClock.now())
+}
+
+/// Asks all that a try at sending `email` asks of `outbox`, at once, and
+/// checks that each fails, as its job is to be put off then.
+async fn no_try_gets_an_answer(outbox: &PgNotificationRepository, email: &Notification) {
+    let now = SystemClock.now();
+    let lease = now + TimeDelta::minutes(5);
+    let (claimed, saved, held) = tokio::join!(
+        outbox.claim(email.id(), now, lease),
+        outbox.update(email, lease, now),
+        outbox.hold_claimed(email.id(), lease, now, TimeDelta::zero()),
+    );
+    for failed in [
+        claimed.err(),
+        saved.err(),
+        held.map(|hold| hold.is_some()).err(),
+    ] {
+        let kind = failed.map(|err| err.kind());
+        assert_eq!(kind, Some(ErrorKind::Internal));
+    }
+}
+
+/// As after a failover that leaves the connections open. Here the clock
+/// jumps ahead whenever nothing but the network is waited for.
+#[tokio::test(start_paused = true)]
+async fn a_try_gives_up_on_a_database_that_says_nothing() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = silent.local_addr().expect("address").port();
+    let pool = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(600))
+        .connect_lazy(&format!("postgres://bento@127.0.0.1:{port}/bento"))
+        .expect("a pool");
+    let started = tokio::time::Instant::now();
+
+    no_try_gets_an_answer(
+        &PgNotificationRepository::new(pool),
+        &email("ada@example.com", "Hi"),
+    )
+    .await;
+
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(10), "{waited:?}");
+}
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
 mod postgres {
     use super::*;
 
-    fn email(to: &str, body: &str) -> Notification {
-        let email = Email::new(
-            EmailAddress::parse(to).expect("valid address"),
-            Subject::parse("Reset your password").expect("valid subject"),
-            body,
-        );
-        Notification::new(Message::Email(email), Timestamp::now())
+    /// Else it would hold its connection for as long as the lock lasts, as
+    /// would each later try, until the pool had none left for any module.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_try_that_waits_for_a_lock_is_ended_in_the_database_too(pool: PgPool) {
+        let three = PgPoolOptions::new()
+            .max_connections(3)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_lazy_with((*pool.connect_options()).clone());
+        let outbox = PgNotificationRepository::new(three.clone());
+        let email = email("ada@example.com", "Hi");
+        outbox.insert(&email).await.expect("insert");
+        let mut locking = pool.begin().await.expect("begin");
+        sqlx::query("LOCK TABLE notifications.notifications")
+            .execute(&mut *locking)
+            .await
+            .expect("lock");
+
+        no_try_gets_an_answer(&outbox, &email).await;
+
+        let back = tokio::try_join!(three.acquire(), three.acquire(), three.acquire());
+        drop(back.expect("the pool has all its connections"));
+        locking.rollback().await.expect("rollback");
+        three.close().await;
+    }
+
+    /// A migration that changes the outbox's table waits 5 seconds at most
+    /// for its lock, as while another email is being sent, and whatever asks
+    /// for the table meanwhile waits behind it. An email that went out just
+    /// then would go out again if that were not saved.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn what_became_of_a_send_is_saved_though_a_migration_waits_for_its_lock(pool: PgPool) {
+        let outbox = PgNotificationRepository::new(pool.clone());
+        let now = SystemClock.now();
+        let lease = now + TimeDelta::minutes(5);
+        let mut claimed = Vec::new();
+        for to in ["ada@example.com", "bob@example.com"] {
+            let email = email(to, "Hi");
+            outbox.insert(&email).await.expect("insert");
+            claimed.push(claim(&outbox, email.id(), SystemClock.now(), lease).await);
+        }
+        let [mut sent, being_sent] = <[_; 2]>::try_from(claimed).expect("two");
+        let _held = outbox
+            .hold_claimed(being_sent.id(), lease, now, TimeDelta::zero())
+            .await
+            .expect("hold")
+            .expect("claimed");
+        let mut migration = pool
+            .begin_with("BEGIN; SET LOCAL lock_timeout = '5s'")
+            .await
+            .expect("begin");
+        let migration = tokio::spawn(async move {
+            sqlx::query("ALTER TABLE notifications.notifications ADD COLUMN later text")
+                .execute(&mut *migration)
+                .await
+        });
+        let waits = "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                     WHERE relation = 'notifications.notifications'::regclass \
+                       AND mode = 'AccessExclusiveLock' AND NOT granted)";
+        while !sqlx::query_scalar::<_, bool>(waits)
+            .fetch_one(&pool)
+            .await
+            .expect("the locks")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        sent.record_delivery(now);
+        let saved = outbox.update(&sent, lease, now).await;
+
+        assert!(saved.expect("it waits"), "saved once the migration gave up");
+        let migrated = migration.await.expect("it ends");
+        assert!(migrated.is_err(), "it waited for the other send");
+    }
+
+    /// Else an instance that is gone in the middle of a change, its
+    /// connection left open, would keep the email from being erased.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_database_ends_a_change_that_nothing_follows(pool: PgPool) {
+        // Writes down the limit that is in force as an email changes.
+        for statement in [
+            "CREATE FUNCTION note_the_limit() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               NEW.last_error := current_setting('idle_in_transaction_session_timeout'); \
+               RETURN NEW; \
+             END $$",
+            "CREATE TRIGGER notes_the_limit BEFORE UPDATE ON notifications.notifications \
+             FOR EACH ROW EXECUTE FUNCTION note_the_limit()",
+        ] {
+            sqlx::query(statement)
+                .execute(&pool)
+                .await
+                .expect(statement);
+        }
+        let outbox = PgNotificationRepository::new(pool.clone());
+        let queued = email("ada@example.com", "Hi");
+        outbox.insert(&queued).await.expect("insert");
+        let now = SystemClock.now();
+        let lease = now + TimeDelta::minutes(5);
+
+        let mut claimed = claim(&outbox, queued.id(), now, lease).await;
+        assert_eq!(claimed.last_error(), Some("3s"), "as it is claimed");
+        assert!(claimed.start_try());
+        assert!(outbox.update(&claimed, lease, now).await.expect("update"));
+
+        let as_it_is_saved: String =
+            sqlx::query_scalar("SELECT last_error FROM notifications.notifications")
+                .fetch_one(&pool)
+                .await
+                .expect("the email");
+        assert_eq!(as_it_is_saved, "8s");
+    }
+
+    /// Claims the notification `id`, which must be due at `now`.
+    async fn claim(
+        outbox: &PgNotificationRepository,
+        id: NotificationId,
+        now: Timestamp,
+        lease: Timestamp,
+    ) -> Notification {
+        match outbox.claim(id, now, lease).await.expect("claim") {
+            Claim::Due(notification) => notification,
+            other => panic!("not due: {other:?}"),
+        }
     }
 
     async fn stored_body(pool: &PgPool, notification: &Notification) -> String {
@@ -50,10 +230,11 @@ mod postgres {
         for notification in [&sent, &refused, &retried, &out_of_tries] {
             outbox.insert(notification).await.expect("insert");
         }
-        let now = Timestamp::now();
+        let now = SystemClock.now();
         let lease = now + TimeDelta::minutes(5);
 
-        for mut claimed in outbox.claim_due(now, lease, 10).await.expect("claim") {
+        for queued in [&sent, &refused, &retried, &out_of_tries] {
+            let mut claimed = claim(&outbox, queued.id(), now, lease).await;
             if claimed.id() == sent.id() {
                 claimed.record_delivery(now);
             } else if claimed.id() == refused.id() {
@@ -94,38 +275,41 @@ mod postgres {
 
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    async fn an_unreadable_row_is_set_aside_and_the_rest_are_claimed(pool: PgPool) {
+    async fn an_unreadable_row_is_given_up_on_and_its_job_dies(pool: PgPool) {
         let outbox = PgNotificationRepository::new(pool.clone());
-        let good = email("ada@example.com", "Hi Ada");
-        outbox.insert(&good).await.expect("insert");
         // Due by the test's clock, which the claim uses. The database's own
         // clock may run ahead of it, as Docker Desktop's can by milliseconds:
         // a row due at its now() would not be due yet.
-        let now = Timestamp::now();
+        let now = SystemClock.now();
         // Written by hand, as a later build or an edit could: no address in it.
-        let broken = Uuid::now_v7();
+        let broken = NotificationId::generate();
         sqlx::query(
             "INSERT INTO notifications.notifications \
          (id, channel, recipient, subject, body, status, attempts, created_at, next_attempt_at) \
          VALUES ($1, 'email', 'not an address', 'Hello', 'Hi', 'pending', 0, $2, $2)",
         )
-        .bind(broken)
+        .bind(broken.as_uuid())
         .bind(PgTimestamp::from(now))
         .execute(&pool)
         .await
         .expect("insert a broken row");
+        let lease = now + TimeDelta::minutes(5);
 
-        let claimed = outbox
-            .claim_due(now, now + TimeDelta::minutes(5), 10)
+        let refused = outbox
+            .claim(broken, now, lease)
             .await
-            .expect("the batch is claimed despite the broken row");
+            .expect_err("it cannot be read");
 
-        assert_eq!(claimed.len(), 1);
-        assert_eq!(claimed[0].id(), good.id());
+        assert_eq!(refused.code(), "notifications.given_up");
+        assert_eq!(
+            outbox.claim(broken, lease, lease).await.expect("claim"),
+            Claim::GivenUp,
+            "and it does not come back"
+        );
         let (status, last_error): (String, Option<String>) = sqlx::query_as(
             "SELECT status, last_error FROM notifications.notifications WHERE id = $1",
         )
-        .bind(broken)
+        .bind(broken.as_uuid())
         .fetch_one(&pool)
         .await
         .expect("read the broken row");
@@ -137,29 +321,93 @@ mod postgres {
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_subject_that_an_earlier_release_stored_is_still_sent(pool: PgPool) {
         let outbox = PgNotificationRepository::new(pool.clone());
-        let now = Timestamp::now();
+        let now = SystemClock.now();
         // Earlier releases accepted U+2028 and U+2029 inside a subject.
-        let queued = Uuid::now_v7();
+        let queued = NotificationId::generate();
         sqlx::query(
             "INSERT INTO notifications.notifications \
          (id, channel, recipient, subject, body, status, attempts, created_at, next_attempt_at) \
          VALUES ($1, 'email', 'ada@example.com', $2, 'Hi Ada', 'pending', 0, $3, $3)",
         )
-        .bind(queued)
+        .bind(queued.as_uuid())
         .bind("Welcome\u{2028}to Bento")
         .bind(PgTimestamp::from(now))
         .execute(&pool)
         .await
         .expect("insert a row as an earlier release could");
 
-        let claimed = outbox
-            .claim_due(now, now + TimeDelta::minutes(5), 10)
-            .await
-            .expect("claim");
+        let claimed = claim(&outbox, queued, now, now + TimeDelta::minutes(5)).await;
 
-        assert_eq!(claimed.len(), 1, "claimed, not set aside");
-        assert_eq!(claimed[0].id().as_uuid(), queued);
-        let Message::Email(email) = claimed[0].message();
+        let Message::Email(email) = claimed.message();
         assert_eq!(email.subject().as_str(), "Welcome to Bento");
+    }
+
+    /// The claim of the worker that 0.2.0 sends emails with, which had no
+    /// job for each: the ids of what it takes.
+    async fn claim_as_0_2_0(
+        pool: &PgPool,
+        now: Timestamp,
+        lease: Timestamp,
+    ) -> Vec<NotificationId> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "WITH due AS ( \
+                 SELECT id AS due_id, next_attempt_at AS due_at \
+                 FROM notifications.notifications \
+                 WHERE status = 'pending' AND next_attempt_at <= $1 AND channel = 'email' \
+                 ORDER BY next_attempt_at, id \
+                 LIMIT $3 \
+                 FOR UPDATE SKIP LOCKED \
+             ) \
+             UPDATE notifications.notifications SET next_attempt_at = $2 \
+             FROM due WHERE id = due.due_id \
+             RETURNING id",
+        )
+        .bind(PgTimestamp::from(now))
+        .bind(PgTimestamp::from(lease))
+        .bind(20_i64)
+        .fetch_all(pool)
+        .await
+        .expect("claim as 0.2.0 does");
+        ids.into_iter().map(NotificationId::from_uuid).collect()
+    }
+
+    /// During a rollout from 0.2.0, and after a rollback to it, its worker
+    /// and the jobs share the outbox: what one holds, the other leaves.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_job_and_the_worker_of_0_2_0_never_hold_one_email_at_once(pool: PgPool) {
+        let outbox = PgNotificationRepository::new(pool.clone());
+        let (a_jobs, theirs) = (
+            email("ada@example.com", "Hi"),
+            email("bob@example.com", "Hi"),
+        );
+        let now = SystemClock.now();
+        let lease = now + TimeDelta::minutes(5);
+        outbox.insert(&a_jobs).await.expect("insert");
+        let mut claimed = claim(&outbox, a_jobs.id(), now, lease).await;
+        outbox.insert(&theirs).await.expect("insert");
+
+        assert_eq!(
+            claim_as_0_2_0(&pool, now, lease).await,
+            [theirs.id()],
+            "not the one that a job holds"
+        );
+        assert_eq!(
+            outbox.claim(theirs.id(), now, lease).await.expect("claim"),
+            Claim::NotBefore(lease),
+            "nor does a job take the one that the worker holds"
+        );
+        // A job that failed leaves its email to whichever comes first, once
+        // the email is due again.
+        assert!(claimed.start_try());
+        claimed.record_failure(&DeliveryError::temporary("busy"), now);
+        assert!(outbox.update(&claimed, lease, now).await.expect("update"));
+        assert_eq!(
+            claim_as_0_2_0(&pool, now, lease).await,
+            [],
+            "the worker does not use up its tries at once"
+        );
+        let due_at = claimed.next_attempt_at();
+        assert_eq!(claim_as_0_2_0(&pool, due_at, lease).await, [a_jobs.id()]);
     }
 }

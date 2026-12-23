@@ -8,7 +8,7 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
   - `Authenticate` fails closed: when the list cannot answer, the request fails with 500.
   - In Redis, it counts only on the server's run that it began on: issue a token at `issue_time` (ADR 0099).
   - Where you can, write to the list before you change the database.
-  - List with `SessionRevocations`: `revoke` what you end, `list_again` what you find ended (ADR 0093).
+  - List with `SessionRevocations`.
 - **Flows that check a password or client secret, or send an email, are limited** ([ADR 0038](../../docs/adr/0038-limit-attempts.md)): each calls `self.attempts.count` before all but cheap parsing, and has a test that it is refused before the costly work.
   - Count by keyed hash, never a raw address or email; record only the flow. `AttemptLimiter` is not a cache: it runs on `cache_server`, and flows fail closed when it cannot answer.
   - Where this server keeps the accounts and a limit on attempts is on, `serve` and `work` run `RedisAttemptLimiter::check` as they start, as they run `RedisRevokedTokens::check`, and stop where the server refuses the script ([ADR 0096](../../docs/adr/0096-pause-the-cache-only-when-its-server-does-not-answer.md)). Each check runs its script on a key of the kind that the script writes, and makes it run each of its commands: when you change a script, or what reads the list, keep its check doing so.

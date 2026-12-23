@@ -23,15 +23,17 @@ commands:
   architecture    check crate dependencies and migrations against the rules
                   in docs/architecture.md, that each use case asks its
                   authorizer or names its exception (ADR 0080), the
-                  AGENTS.md files, that each job's and step's `uses:`
-                  names its action, reusable workflow or docker:// image by
-                  commit or digest, or a path in the repository, but not the
-                  images that `container:`, `services:` or a script start,
-                  nor what a step's local action runs (ADR 0075, ADR 0081),
-                  that each step that runs ClusterFuzzLite's images ends
-                  its listing of artifacts at the last page (ADR 0095),
-                  and that nothing hides code that has a contract from Verus
-                  (ADR 0091); also runs as part of `cargo test`
+                  AGENTS.md files, that the Markdown files' relative links
+                  resolve, anchors included (ADR 0089), that each job's and
+                  step's `uses:` names its action, reusable workflow or
+                  docker:// image by commit or digest, or a path in the
+                  repository, but not the images that `container:`,
+                  `services:` or a script start, nor what a step's local
+                  action runs (ADR 0075, ADR 0081), that each step that runs
+                  ClusterFuzzLite's images ends its listing of artifacts at
+                  the last page (ADR 0095), and that nothing hides code that
+                  has a contract from Verus (ADR 0091); also runs as part of
+                  `cargo test`
   integrations    list the integrations: the services that some tests need,
                   and the files whose change calls for their tests
     --check [<cargo test options>]
@@ -107,11 +109,15 @@ fn main() -> ExitCode {
                 for file in &renamed.files {
                     println!("  {}", file.display());
                 }
+                for (from, to) in &renamed.moved {
+                    println!("  {} -> {}", from.display(), to.display());
+                }
                 println!(
-                    "\nrenamed {} -> {name} in {} files. Next: review `git diff`, rewrite \
-                     README.md for your project, then commit.",
+                    "\nrenamed {} -> {name} in {} files, and moved {}. Next: review `git status` \
+                     and `git diff`, rewrite README.md for your project, then commit.",
                     renamed.from,
-                    renamed.files.len()
+                    renamed.files.len(),
+                    renamed.moved.len()
                 );
                 ExitCode::SUCCESS
             }
@@ -481,7 +487,7 @@ fn explain(packages: &[xtask::affected::Package], changed: &[std::path::PathBuf]
             Owner::Image => "the Docker image".to_owned(),
             Owner::Fuzzing => "the fuzz targets".to_owned(),
             Owner::Code(name) => name.to_owned(),
-            Owner::Instructions(name) => format!("{name}, instruction checks only"),
+            Owner::Instructions(name) => format!("{name}, its checks of the Markdown files only"),
             Owner::Tests(name) => format!("{name}, its tests only"),
             Owner::Nothing => "no package".to_owned(),
         };
