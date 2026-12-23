@@ -128,8 +128,8 @@ impl EmailSender for LogEmailSender {
 /// `grant-role`, or `serve` without its workers. It takes no setting, so
 /// such a process starts whatever the mail settings hold (ADR 0101).
 ///
-/// Nothing gives it an email, since only the worker sends any, and a
-/// process that runs the worker has a real sender. One that reached it by
+/// Nothing gives it an email, since only the job worker sends any, and a
+/// process that runs that worker has a real sender. One that reached it by
 /// mistake is refused for now, not for good: a process that sends tries it
 /// again.
 #[derive(Debug, Clone, Copy, Default)]

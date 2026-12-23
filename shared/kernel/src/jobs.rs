@@ -193,6 +193,10 @@ impl NewJob {
 /// apart, so the two cannot share a transaction. If queuing fails, the
 /// change has happened anyway. Return the error, or log it when the job was
 /// only a clean-up.
+///
+/// An error does not prove that the job will not run: the queue may have
+/// taken it and its answer been lost, or may take it once the caller was
+/// told that it waited too long.
 #[async_trait]
 pub trait Jobs: Send + Sync {
     /// Queues `job`, to run once its time has come and a worker is free,
@@ -206,6 +210,17 @@ pub trait Jobs: Send + Sync {
     /// queued. A key is held for up to an hour past its job's time, as
     /// `unique_by` says.
     async fn enqueue(&self, job: NewJob) -> Result<Uuid, AppError>;
+
+    /// Queues `job` as [`enqueue`](Self::enqueue) does, but returns at once,
+    /// and calls `failed` with the error if that fails. For a caller that
+    /// succeeds whether the job is queued or not, and must not take longer
+    /// for it: one that took longer would tell its own caller that it had
+    /// something to queue.
+    ///
+    /// Nothing is queued, and `failed` is not called, if the process is
+    /// killed first. So something must look for work whose job is missing,
+    /// as the notifications module does for emails.
+    fn enqueue_without_waiting(&self, job: NewJob, failed: Box<dyn FnOnce(AppError) + Send>);
 }
 
 /// One try of a job, as its handler gets it.
@@ -277,9 +292,16 @@ impl Job {
 pub trait JobHandler: Send + Sync {
     /// Runs `job`, as the system: a handler that calls use cases passes
     /// them `Actor::system()`, and does no more than the use case that
-    /// queued the job allowed. An error fails this try:
-    /// - an `Internal` one, such as a store that does not answer, is tried
-    ///   again later, with a longer wait after each failure;
+    /// queued the job allowed. The error it returns says what becomes of
+    /// the job:
+    /// - an `Internal` one, such as a store that does not answer, fails the
+    ///   try, and the job is tried again later, with a longer wait after
+    ///   each failure;
+    /// - one that says when to try again
+    ///   ([`AppError::too_many_requests`]) puts the job off until then, a
+    ///   second to a day from now, and the try does not count: as when what
+    ///   the job calls asks its callers to wait. Nothing else limits how
+    ///   often a job is put off, so the handler decides when to give up;
     /// - any other kind, such as `NotFound` or `Validation`, says that the
     ///   job can never succeed, and it is kept as a dead job at once.
     async fn handle(&self, job: &Job) -> Result<(), AppError>;

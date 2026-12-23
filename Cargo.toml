@@ -198,6 +198,8 @@ proc-macro2 = { version = "1.0.107", default-features = false, features = ["span
 # Property tests of the parsers of untrusted text: a dev-dependency only.
 # `std` alone runs each case in the test's process, without forking.
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+# Reads the Markdown whose links xtask checks (ADR 0089).
+pulldown-cmark = { version = "0.13.6", default-features = false }
 # Fetches an identity provider's keys. The same TLS as the S3 client.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 # Redis, Valkey and other servers with the same protocol, over TLS too
@@ -249,11 +251,14 @@ thiserror = "2.0.21"
 # within ±9999.
 time = { version = "0.3.55", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "request-id", "trace"] }
 tracing = "0.1.44"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+# Which characters GitHub keeps in a heading's anchor (ADR 0089).
+unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
 # The OpenAPI document of the REST API, generated from the handlers and the
 # wire types (ADR 0078). Only `web`, the modules' `api` crates and `server`
 # may use them: `cargo xtask architecture` refuses them in an inner layer.

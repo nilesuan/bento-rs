@@ -1,6 +1,6 @@
 # Send email through a provider
 
-The notifications module puts every email in an outbox, and a worker delivers it ([ADR 0010](../adr/0010-notifications-module.md)). One setting, `MAIL_TRANSPORT`, decides how emails leave the server:
+The notifications module puts every email in an outbox ([ADR 0010](../adr/0010-notifications-module.md)), and a [background job](run-work-in-the-background.md) sends it ([ADR 0103](../adr/0103-send-email-through-jobs.md)). One setting, `MAIL_TRANSPORT`, decides how emails leave the server:
 - through any SMTP server, which every provider runs;
 - or through the HTTP API of Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend or Amazon SES.
 
@@ -179,7 +179,7 @@ Every transport sorts failures the same way.
 | What happened | Over HTTP | Over SMTP | Then |
 | --- | --- | --- | --- |
 | The provider took the email | 2xx | 250 | Sent |
-| It could not be reached, or did not answer in time (an API gets 5 seconds to connect, 15 in all) | | | Tried again after 1, 2, 4 and 8 minutes. After the fifth attempt, it is marked failed |
+| It could not be reached, or did not answer in time (an API gets 5 seconds to connect, 15 in all) | | | Tried again after 15 seconds, then twice as long after each failure, each wait cut by up to half. After the eighth attempt, 16 to 32 minutes after the first, it is marked failed |
 | It asked to be asked later | 408, 420 (Mailgun's limit), 425, 429, or SES's `ThrottlingException`, a 400 | 4xx | Tried again |
 | It failed | 5xx | | Tried again |
 | It refused the email | Any other 4xx, or a recipient that Mailchimp rejects | 5xx | Failed at once |
@@ -196,7 +196,7 @@ ORDER BY created_at DESC
 LIMIT 20;
 ```
 
-Delivery is at least once. An email can go out twice if the server stops between sending it and recording that it did. Over HTTP, once the adapter receives a 2xx status, a body cut short, or one that never ends, does not cause a resend. Over SMTP, or if no HTTP status arrives, a cut-short reply can leave the server unsure whether the provider took the email, so a retry can send it twice.
+Delivery is at least once. An email can go out twice if the server stops between sending it and recording that it did, or if the outbox's database fails just then, which the log warns of. Over HTTP, once the adapter receives a 2xx status, a body cut short, or one that never ends, does not cause a resend. Over SMTP, or if no HTTP status arrives, a cut-short reply can leave the server unsure whether the provider took the email, so a retry can send it twice.
 
 ## Try it
 

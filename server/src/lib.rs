@@ -5,11 +5,10 @@
 //! GraphQL schema, the REST API's OpenAPI document ([`openapi()`]) and the
 //! HTTP router ([`App`]), resolves the caller of
 //! each request (`auth.rs`), holds callers to the limits on requests
-//! ([`RequestLimits`]), runs background work (the job [`Worker`],
-//! [`deliver_notifications`] and the retention [`Sweeper`]), and owns
-//! process concerns (configuration,
-//! startup, shutdown, health, and each request's telemetry). Modules never
-//! depend on it.
+//! ([`RequestLimits`]), runs background work (the job [`Worker`] and the
+//! [`Sweeper`]), and owns process concerns (configuration, startup,
+//! shutdown, health, and each request's telemetry). Modules never depend on
+//! it.
 
 mod app;
 mod attempts;
@@ -25,7 +24,6 @@ mod openapi;
 mod rate_limits;
 mod retention;
 mod serve;
-mod worker;
 
 pub use app::{App, route_limits};
 pub use attempts::check_attempt_script;
@@ -42,6 +40,5 @@ pub use rate_limits::{
     DEFAULT_BUCKET, RequestCounters, RequestLimits, RouteLimit, TOO_MANY_REQUESTS,
     check_request_script,
 };
-pub use retention::{SWEEP_INTERVAL, Sweeper, Swept};
+pub use retention::{REQUEUE_INTERVAL, SWEEP_INTERVAL, Sweeper, Swept};
 pub use serve::{ConnectionLimits, serve};
-pub use worker::{POLL_INTERVAL, deliver_notifications, notification_heartbeat};
