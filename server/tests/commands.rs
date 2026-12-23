@@ -18,14 +18,16 @@
 //! ACL does not let its user reach the counts' keys does, naming the
 //! variable and never its password. Behind an identity provider, which
 //! keeps the accounts, or with every `AUTH_LIMIT_*` count at 0, nothing
-//! counts attempts, and they do not run that script; the other commands neither ask it nor run either script, and
-//! still run where it refuses both. GraphiQL without introspection stops `serve`,
+//! counts attempts, and they do not run that script; the other commands
+//! neither ask it nor run either script, and still run where it refuses
+//! both. GraphiQL without introspection stops `serve`,
 //! the one command that serves GraphQL, before it reaches anything, while
 //! `migrate` still runs. With a limit on requests set, `serve`, the one
 //! command that counts them, stops before its workers start when the window
 //! is out of range, and when that cache server refuses the script on the
-//! requests' keys, behind an identity provider too; `work`, and `serve`
-//! without a limit, do not run it there. Processes that migrate a database
+//! requests' keys, with every limit on attempts off too; `work`, `serve`
+//! without a limit, and `serve` behind an identity provider, which counts
+//! requests in its memory, do not run it there. Processes that migrate a database
 //! at once take turns: three `migrate` started together all succeed and
 //! leave no index invalid, and one that waits for its turn says so once.
 
@@ -954,6 +956,18 @@ mod binary {
         );
     }
 
+    /// Every limit on attempts turned off, as `0` does: nothing counts them.
+    const NO_ATTEMPT_LIMITS: [(&str, &str); 8] = [
+        ("AUTH_LIMIT_SIGN_IN_PER_ADDRESS", "0"),
+        ("AUTH_LIMIT_SIGN_IN_PER_EMAIL", "0"),
+        ("AUTH_LIMIT_SIGN_UP_PER_ADDRESS", "0"),
+        ("AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS", "0"),
+        ("AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL", "0"),
+        ("AUTH_LIMIT_VERIFICATION_PER_ADDRESS", "0"),
+        ("AUTH_LIMIT_VERIFICATION_PER_USER", "0"),
+        ("AUTH_LIMIT_TOKEN_PER_ADDRESS", "0"),
+    ];
+
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn with_every_attempt_limit_off_serve_and_work_do_not_run_the_attempt_script() {
@@ -974,20 +988,7 @@ mod binary {
             ("LOG_FORMAT", "json"),
             ("IDENTITY_CACHE_URL", cache.url.as_str()),
         ];
-        // `0` turns a limit off.
-        env.extend(
-            [
-                "AUTH_LIMIT_SIGN_IN_PER_ADDRESS",
-                "AUTH_LIMIT_SIGN_IN_PER_EMAIL",
-                "AUTH_LIMIT_SIGN_UP_PER_ADDRESS",
-                "AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS",
-                "AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL",
-                "AUTH_LIMIT_VERIFICATION_PER_ADDRESS",
-                "AUTH_LIMIT_VERIFICATION_PER_USER",
-                "AUTH_LIMIT_TOKEN_PER_ADDRESS",
-            ]
-            .map(|name| (name, "0")),
-        );
+        env.extend(NO_ATTEMPT_LIMITS);
 
         runs_until_told_to_stop(
             command(&["serve"], &database.url, dir.path(), &files, &env),
@@ -1016,7 +1017,8 @@ mod binary {
         let dir = tempfile::tempdir().expect("a directory");
         let files = dir.path().join("files");
         // It runs the list's script, and refuses the attempts' keys, which
-        // nothing counts where a provider keeps the accounts.
+        // nothing counts where a provider keeps the accounts. `serve` counts
+        // requests there, but in its memory.
         let cache =
             FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "identity:attempts:");
         let down = Down::new();
@@ -1024,6 +1026,7 @@ mod binary {
         let mut env = vec![
             ("LOG_FORMAT", "json"),
             ("APP_PORT", port.as_str()),
+            ("APP_RATE_LIMIT_PER_PRINCIPAL", "100"),
             ("IDENTITY_CACHE_URL", cache.url.as_str()),
         ];
         env.extend(down.provider());
@@ -1132,24 +1135,22 @@ mod binary {
         // An ACL made for a deployment that counts no attempts: it allows
         // the list's keys alone.
         let cache = FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "server:requests:");
-        let down = Down::new();
         let port = free_port();
         let mut env = vec![
+            JWT_SECRET,
             ("LOG_FORMAT", "json"),
             ("APP_PORT", port.as_str()),
             ("APP_RATE_LIMIT_PER_PRINCIPAL", "100"),
             ("IDENTITY_CACHE_URL", cache.url.as_str()),
         ];
-        env.extend(down.provider());
+        env.extend(NO_ATTEMPT_LIMITS);
 
         let (started, stderr) =
             run_to_the_end(command(&["serve"], &database.url, dir.path(), &files, &env));
 
         assert!(!started, "serve started");
-        // Before it reaches for the provider, which is down.
         assert!(
-            stderr.contains("the script that counts requests")
-                && !stderr.contains("setting up the identity provider"),
+            stderr.contains("the script that counts requests"),
             "{stderr}"
         );
         // The list's script on its two kinds of key, and the requests' once.

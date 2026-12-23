@@ -36,7 +36,7 @@ tests/telemetry.rs     the binary exports over OTLP, configured as a deployment 
 tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or find the SES region they send with; the other commands still run;
                        serve and work warn once at start when the identity module's cache server may evict keys or does not say, and stop when it refuses
                        the revocation script, or, unless an identity provider keeps the accounts or every AUTH_LIMIT_* count is 0, the attempts' script; the others neither ask it
-                       nor run either script; serve alone, with a limit on requests on, stops when it refuses that script on the requests' keys;
+                       nor run either script; serve alone, with a limit on requests on, stops when it refuses that script on the requests' keys, unless a provider keeps the accounts;
                        serve stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION,
                        and before its workers start with APP_RATE_LIMIT_WINDOW_SECS out of range;
                        processes that migrate at once take turns

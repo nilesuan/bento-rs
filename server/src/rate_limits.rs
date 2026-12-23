@@ -265,7 +265,7 @@ impl RequestLimits {
 
 /// Where requests are counted: on the identity module's cache server,
 /// beside the attempts, which every instance shares, or in this process's
-/// memory when there is none.
+/// memory without one, as behind an identity provider, whatever that server.
 pub fn request_limiter(cache_server: Option<RedisCache>) -> Arc<dyn AttemptLimiter> {
     match cache_server {
         Some(server) => Arc::new(RedisAttemptLimiter::with_prefix(server, KEY_PREFIX)),
@@ -286,8 +286,8 @@ pub fn request_limiter(cache_server: Option<RedisCache>) -> Arc<dyn AttemptLimit
 /// returns, which names the variable that set the server's URL, never the
 /// URL, and what the server answered. `work` counts no requests, and does
 /// not call it. A server that does not answer is no refusal: it warns, and
-/// `serve` starts. Without a cache server, the counts are in this process's
-/// memory, and nothing is run.
+/// `serve` starts. Where the counts are in this process's memory, `None`,
+/// nothing is run.
 pub async fn check_request_script(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
     let Some(server) = cache_server else {
         return Ok(());

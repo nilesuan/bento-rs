@@ -51,14 +51,16 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024;
 ///     method: Method::POST,
 ///     route: "/api/v1/files",
 ///     per_principal: 10,
-///     per_address: 0,
+///     per_address: 10,
 ///     window: Duration::from_secs(60),
 /// },
 /// ```
 ///
-/// It applies whatever the settings say: declaring it turns it on. One
-/// whose method or route is no route's would apply to no request, so
-/// `tests/api/rate_limits.rs` fails on it.
+/// It replaces both of the default's limits on its route, so one left at
+/// `0` lifts the default's there: nothing counts those callers' requests to
+/// the route. It applies whatever the settings say: declaring it turns it
+/// on. One whose method or route is no route's would apply to no request,
+/// so `tests/api/rate_limits.rs` fails on it.
 pub fn route_limits() -> Vec<RouteLimit> {
     Vec::new()
 }
@@ -148,6 +150,8 @@ impl App {
         }
 
         rest.route("/graphql", graphql_route.with_state(schema))
+            // Inside the limits on requests, which so count these too.
+            .route_layer(middleware::from_fn(auth::refuse_without_account))
             // Every route above, once its caller is known, and only those:
             // the probes, merged below, an unknown path and a method that a
             // route does not take are never counted.

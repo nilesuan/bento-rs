@@ -3,7 +3,7 @@
 //! and the `RateLimit` headers over REST, and the same status with a
 //! `TOO_MANY_REQUESTS` error that carries `retryAfter` over GraphQL. A
 //! signed-in caller counts by its id, an anonymous one, or one whose token
-//! is refused, by its address; a route may count apart, and each limit of
+//! is refused or gives no account, by its address; a route may count apart, and each limit of
 //! a route's own names a route there is; the probes, an unknown path and a
 //! method that a route does not take are never counted; and the limits on
 //! attempts (`attempts.rs`) count as before.
@@ -11,7 +11,7 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::http::{HeaderName, Method, StatusCode, header};
-use identity_infrastructure::InMemoryAttemptLimiter;
+use identity_infrastructure::{InMemoryAttemptLimiter, testing::FakeProvider};
 use platform::config::RequestLimitsConfig;
 use serde_json::{Value, json};
 use server::{OPENAPI_PATH, RouteLimit, TOO_MANY_REQUESTS, route_limits};
@@ -366,6 +366,31 @@ async fn a_request_whose_token_is_refused_counts_against_its_address() {
 
     let anonymous = get_from(&app, "/api/v1/features/enabled", ADDRESS).await;
     assert_rest_refused(&anonymous, "default", 2, 60);
+}
+
+/// Whoever may sign up with the identity provider can have such a token,
+/// and each request with it costs a look at the database.
+#[tokio::test]
+async fn a_caller_whose_good_token_gives_no_account_counts_against_its_address() {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider_and_request_limits(&provider, limits(1, 2)).await;
+    let mut claims = provider.claims("bob");
+    claims["email_verified"] = json!(false);
+    let bob = TestUser::with_token("bob@example.com", provider.sign(&claims));
+    let me_from = async |ip| app.get_as_from(&bob, "/api/v1/users/me", ip).await;
+
+    for _ in 0..2 {
+        let me = me_from(ADDRESS).await;
+        assert_eq!(me.status, StatusCode::FORBIDDEN, "{me:?}");
+        assert_eq!(me.body["code"], "identity.email_unverified");
+    }
+    assert_rest_refused(&me_from(ADDRESS).await, "default", 2, 60);
+
+    // It is the address's count, its anonymous callers' too, and no other's.
+    let anonymous = get_from(&app, "/api/v1/features/enabled", ADDRESS).await;
+    assert_rest_refused(&anonymous, "default", 2, 60);
+    let elsewhere = me_from(ANOTHER_ADDRESS).await;
+    assert_eq!(elsewhere.status, StatusCode::FORBIDDEN, "{elsewhere:?}");
 }
 
 #[tokio::test]

@@ -518,12 +518,18 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
 /// cache server beside the attempts, or in memory without one (ADR 0084).
 /// Their keys are the attempts': derived from `AUTH_JWT_SECRET`, which
 /// every instance shares. Behind an identity provider there is no such
-/// secret, so each instance draws its own, and counts apart. With a limit
-/// on, that server runs the script that counts requests once, and one that
-/// refuses it is an error: every request counted would fail there.
+/// secret, so no two instances could share a count: each draws keys of its
+/// own and counts in its memory, whatever cache server is set, whose outage
+/// would fail every request counted there and which no provider's token
+/// needs. With a limit on, the server that keeps the counts runs the script
+/// that counts requests once, and one that refuses it is an error: every
+/// request counted would fail there.
 async fn request_limits(config: &Config, resources: &Resources) -> anyhow::Result<RequestLimits> {
-    let cache_server = resources.module("identity")?.cache_server;
     let shared_keys = Settings::from_config(config)?.attempt_keys().cloned();
+    let cache_server = match &shared_keys {
+        Some(_) => resources.module("identity")?.cache_server,
+        None => None,
+    };
     let limits = RequestLimits::new(
         &config.http.request_limits,
         shared_keys.clone().unwrap_or_else(AttemptKeys::random),
@@ -542,9 +548,9 @@ async fn request_limits(config: &Config, resources: &Resources) -> anyhow::Resul
     if shared_keys.is_none() {
         // Whether or not they share a cache server.
         tracing::info!(
-            "requests are counted under keys of this process's own, as an identity provider \
-             keeps the accounts and AUTH_JWT_SECRET is not set: with more than one instance, \
-             each counts its own"
+            "requests are counted in this process, as an identity provider keeps the accounts, \
+             and instances share no secret to count under: with more than one instance, each \
+             counts its own"
         );
     } else if cache_server.is_none() {
         tracing::info!(

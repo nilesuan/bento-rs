@@ -2,7 +2,9 @@
 //! stop, answers readiness with 503 while it still serves, for
 //! `APP_SHUTDOWN_DELAY_SECS`, then stops; `work` answers the probes on
 //! `APP_HEALTH_PORT`, and its readiness fails while it cannot reach the job
-//! queue. Past a limit on requests, `serve` still answers the probes.
+//! queue. Past a limit on requests, `serve` still answers the probes; and
+//! behind an identity provider it counts requests in its memory, so that
+//! they need no cache server.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -23,6 +25,7 @@ use std::{
 
 use database::Database;
 use http::{free_port, get};
+use identity_infrastructure::testing::{AUDIENCE, FakeProvider};
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -174,6 +177,43 @@ mod binary {
         for probe in ["/health/live", "/health/ready"] {
             assert_eq!(get(port, probe, deadline), Some(200), "{probe}");
         }
+    }
+
+    /// Instances behind a provider share no secret to count under, so no
+    /// cache server could hold a count for two of them, and one that does
+    /// not answer fails none of their requests (ADR 0084).
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn behind_an_identity_provider_serve_counts_requests_while_the_cache_server_is_down() {
+        let database = Database::create(
+            "request_limits_provider",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let provider = runtime.block_on(FakeProvider::start());
+        let dir = tempfile::tempdir().expect("a directory");
+        let port = free_port();
+        // A cache server where nothing listens.
+        let nowhere = format!("redis://127.0.0.1:{}", free_port());
+        let _serve = Bento::start(
+            "serve",
+            &database.url,
+            dir.path(),
+            &[
+                ("APP_PORT", &port.to_string()),
+                ("APP_RATE_LIMIT_PER_ADDRESS", "2"),
+                ("AUTH_PROVIDER", "oidc"),
+                ("AUTH_OIDC_ISSUER", provider.issuer()),
+                ("AUTH_OIDC_AUDIENCE", AUDIENCE),
+                ("IDENTITY_CACHE_URL", &nowhere),
+            ],
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        wait_for(port, "/health/ready", 200, deadline);
+
+        assert_eq!(get(port, "/api/v1/users/me", deadline), Some(401));
+        assert_eq!(get(port, "/api/v1/users/me", deadline), Some(401));
+        assert_eq!(get(port, "/api/v1/users/me", deadline), Some(429));
     }
 
     #[test]

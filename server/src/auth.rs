@@ -1,4 +1,7 @@
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -7,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use identity_application::Authenticate;
-use kernel::{Actor, ErrorKind};
+use kernel::{Actor, AppError, ErrorKind};
 use web::ApiError;
 
 /// Where the caller's address comes from, for policies that test
@@ -30,6 +33,12 @@ pub struct Auth {
     pub client_ip: ClientIp,
 }
 
+/// Why a good token gave its caller no account, such as an identity
+/// provider's without an email address: [`resolve_actor`] leaves it in the
+/// request, and [`refuse_without_account`] answers with it.
+#[derive(Clone)]
+struct WithoutAccount(Arc<AppError>);
+
 /// Works out who is calling from the `Authorization: Bearer <access token>`
 /// header, and from where, and stores the [`Actor`] in the request, where
 /// `web::CurrentActor` and the GraphQL handler find it.
@@ -47,10 +56,13 @@ pub struct Auth {
 ///
 /// A good token that cannot be given an account, such as an identity
 /// provider's without an email address (`identity.email_required`, 403),
-/// ends the request with that error, as an internal error does.
+/// is refused with that error on every route, by [`refuse_without_account`]:
+/// until then the caller is anonymous, so that the limits on requests count
+/// it by its address. An internal error ends the request here.
 pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next: Next) -> Response {
     let mut token_refused = false;
     let mut other_credentials = false;
+    let mut without_account = None;
     let actor = match request.headers().get(header::AUTHORIZATION) {
         None => Actor::anonymous(),
         Some(value) => match bearer_token(value) {
@@ -68,14 +80,12 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
                     token_refused = true;
                     Actor::anonymous()
                 }
-                Err(err) => {
-                    if err.kind() != ErrorKind::Internal {
-                        tracing::info!(
-                            reason = err.code(),
-                            "no account for a good access token; request refused"
-                        );
-                    }
+                Err(err) if err.kind() == ErrorKind::Internal => {
                     return ApiError(err).into_response();
+                }
+                Err(err) => {
+                    without_account = Some(WithoutAccount(Arc::new(err)));
+                    Actor::anonymous()
                 }
             },
         },
@@ -85,6 +95,9 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
         None => actor,
     };
     request.extensions_mut().insert(actor);
+    if let Some(without_account) = without_account {
+        request.extensions_mut().insert(without_account);
+    }
 
     let mut response = next.run(request).await;
     let asks_for_bearer = response
@@ -100,6 +113,26 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
         );
     }
     response
+}
+
+/// Refuses, before its handler runs, a request whose good token gave its
+/// caller no account, with the error that says why, such as
+/// `identity.email_required` (403).
+///
+/// It runs on the routes alone, inside the limits on requests
+/// (`rate_limits::limit_requests`), which so count these requests against
+/// their address, and refuse those past its limit with 429: whoever may
+/// sign up with an identity provider can get such a token, and each request
+/// with one costs a look at the database.
+pub async fn refuse_without_account(request: Request, next: Next) -> Response {
+    let Some(WithoutAccount(err)) = request.extensions().get::<WithoutAccount>() else {
+        return next.run(request).await;
+    };
+    tracing::info!(
+        reason = err.code(),
+        "no account for a good access token; request refused"
+    );
+    ApiError(AppError::new(err.kind(), err.code(), err.message())).into_response()
 }
 
 /// The caller's address, if it is known.

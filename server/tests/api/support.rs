@@ -13,7 +13,7 @@ use axum::{
 use files_infrastructure::InMemoryBlobStore;
 use http_body_util::BodyExt;
 use identity_application::{AttemptLimits, ProviderSettings};
-use identity_domain::AttemptLimiter;
+use identity_domain::{AttemptKeys, AttemptLimiter};
 use identity_infrastructure::{InMemoryAttemptLimiter, testing::FakeProvider};
 use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::Email;
@@ -224,8 +224,29 @@ impl TestApp {
         .await
     }
 
-    /// The same, counted by `limiter`, which another app may share, as
-    /// instances share a cache server.
+    /// The app, with `provider` keeping the accounts, and the limits on
+    /// requests that `limits` sets, counted as `serve` counts them there:
+    /// in memory, under keys of this app's own.
+    pub async fn with_provider_and_request_limits(
+        provider: &FakeProvider,
+        limits: RequestLimitsConfig,
+    ) -> Self {
+        let request_limits = RequestLimits::new(
+            &limits,
+            AttemptKeys::random(),
+            Arc::new(InMemoryAttemptLimiter::default()),
+        )
+        .expect("valid limits");
+        let http = Http {
+            request_limits: Some(request_limits),
+            ..Http::default()
+        };
+        let settings = Settings::for_tests().with_provider(provider.settings());
+        Self::build(&settings, http).await
+    }
+
+    /// The same as [`Self::with_request_limits`], counted by `limiter`,
+    /// which another app may share, as instances share a cache server.
     pub async fn with_request_limits_counted_by(
         limits: RequestLimitsConfig,
         routes: Vec<RouteLimit>,
