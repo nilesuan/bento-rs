@@ -507,13 +507,23 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
     let probes = listener.map(|(addr, listener)| {
         tracing::info!(%addr, "answering the health probes");
         let mut probes_stop = probes_stop;
-        tokio::spawn(
-            axum::serve(listener, health.router())
-                .with_graceful_shutdown(async move {
-                    let _ = probes_stop.wait_for(|done| *done).await;
-                })
-                .into_future(),
-        )
+        // Serve the probes through the same `serve` as the API, so the probe
+        // listener too has a header-read timeout, an accept-to-first-request
+        // deadline and a connection cap, rather than the bare `axum::serve`
+        // that left it open to the same slow-connection denial of service
+        // ([GHSA-xqv5-5mvh-x7qw], [ADR 0098], [ADR 0123]).
+        let limits = ConnectionLimits {
+            header_read_timeout: config.http.header_read_timeout,
+            max_connections: config.http.max_connections,
+        };
+        tokio::spawn(server::serve(
+            listener,
+            health.router(),
+            limits,
+            async move {
+                let _ = probes_stop.wait_for(|done| *done).await;
+            },
+        ))
     });
 
     shutdown.await;
