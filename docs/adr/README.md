@@ -29,7 +29,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011 and 0038, amended by 0034 |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 |
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026, 0038, 0039 and 0085 |
-| [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032 and 0033 |
+| [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033 and 0100 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039 |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0096 and 0104 |
@@ -112,4 +112,5 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md) | Pause the cache only when its server does not answer, and run the attempts' script as `serve` and `work` start | accepted |
 | [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) | Refuse an upload with no user behind it before its body is read, with a `web::CurrentUser` extractor | accepted |
 | [0098](0098-time-out-and-cap-connections-when-serving.md) | Time out a slow or idle connection and cap how many are served at once, serving through a hyper-util builder with a timer | accepted |
+| [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md) | Give a role by the user's id, which the person reads with their own token, and never by an address | accepted |
 | [0104](0104-run-every-modules-cache-server-without-cluster-mode.md) | Run every module's cache server without cluster mode | accepted |
