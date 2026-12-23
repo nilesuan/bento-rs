@@ -28,7 +28,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use lettre::message::Mailbox;
 use notifications_domain::{DeliveryError, Email, EmailSender};
 use reqwest::{StatusCode, Url};
-use tokio::sync::OnceCell;
 
 use crate::{
     MailSetupError,
@@ -79,12 +78,10 @@ pub struct SesSettings {
 /// `http` endpoint is refused before it leaves.
 #[derive(Clone)]
 pub struct SesEmailSender {
-    /// SES's client: made with the sender, or, for one that
-    /// [`lazy`](Self::lazy) made, at its first email.
-    client: Arc<OnceCell<Client>>,
+    client: Client,
     /// `FromEmailAddress`, as SES takes it.
     from: String,
-    settings: SesSettings,
+    configuration_set: Option<String>,
 }
 
 impl SesEmailSender {
@@ -101,19 +98,6 @@ impl SesEmailSender {
         Self::new(&config, settings, from)
     }
 
-    /// As [`from_env`](Self::from_env), but it reads the AWS settings, and
-    /// so reaches the instance's metadata service, only at its first email,
-    /// and only then checks the region. It is for a command that sends
-    /// none, such as `grant-role`, which must start while that service
-    /// cannot be reached. Only `from` is checked now.
-    pub fn lazy(settings: SesSettings, from: &str) -> Result<Self, MailSetupError> {
-        Ok(Self {
-            client: Arc::new(OnceCell::new()),
-            from: from_address(from)?,
-            settings,
-        })
-    }
-
     /// Sends with `config`'s credentials, region and endpoint, unless
     /// `settings` names another region.
     pub fn new(
@@ -124,22 +108,10 @@ impl SesEmailSender {
         let from = from_address(from)?;
         let client = client(config, settings.region.as_deref())?;
         Ok(Self {
-            client: Arc::new(OnceCell::new_with(Some(client))),
+            client,
             from,
-            settings,
+            configuration_set: settings.configuration_set,
         })
-    }
-
-    /// SES's client, made now for a sender that [`lazy`](Self::lazy) made,
-    /// at its first email. A failure is tried again with the next email.
-    async fn client(&self) -> Result<&Client, DeliveryError> {
-        self.client
-            .get_or_try_init(|| async {
-                let config = load(self.settings.region.as_deref()).await;
-                client(&config, self.settings.region.as_deref())
-                    .map_err(|err| DeliveryError::temporary(err.to_string()))
-            })
-            .await
     }
 }
 
@@ -192,8 +164,7 @@ impl EmailSender for SesEmailSender {
         // never ends, the head still says what SES did with the email.
         let head = Arc::new(OnceLock::new());
         let sent = async {
-            self.client()
-                .await?
+            self.client
                 .send_email()
                 .from_email_address(&self.from)
                 // A bare address, never a mailbox with a display name: what
@@ -204,7 +175,7 @@ impl EmailSender for SesEmailSender {
                         .build(),
                 )
                 .content(EmailContent::builder().simple(message).build())
-                .set_configuration_set_name(self.settings.configuration_set.clone())
+                .set_configuration_set_name(self.configuration_set.clone())
                 .customize()
                 .interceptor(KeepHead(head.clone()))
                 .send()
@@ -893,20 +864,6 @@ mod tests {
                 "Shop <no-reply@bücher.example>"
             ),
             MailSetupError::SesAddress { .. }
-        ));
-    }
-
-    #[test]
-    fn a_lazy_sender_needs_no_region_until_it_sends() {
-        // Nothing of the environment is read: no region is needed yet.
-        assert!(SesEmailSender::lazy(SesSettings::default(), FROM).is_ok());
-        assert!(matches!(
-            SesEmailSender::lazy(SesSettings::default(), "not an address").err(),
-            Some(MailSetupError::From { .. })
-        ));
-        assert!(matches!(
-            SesEmailSender::lazy(SesSettings::default(), "no-reply@bücher.example").err(),
-            Some(MailSetupError::SesAddress { .. })
         ));
     }
 

@@ -4,6 +4,7 @@
 - Date: 2026-12-07
 - Amends [0016](0016-email-providers.md)
 - Amended by [0050](0050-hold-the-aws-sdk-at-debug.md): the server holds the AWS SDK's crates at `DEBUG`, whatever `RUST_LOG` says, so no setting logs its requests whole
+- Amended by [0101](0101-make-the-email-sender-only-where-email-is-sent.md): a process that sends no email makes no SES sender, lazy or not, so `SesEmailSender::lazy` is gone
 
 ## Context
 
