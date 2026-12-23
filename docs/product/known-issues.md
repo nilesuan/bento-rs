@@ -134,7 +134,7 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
 
 - **Consequence and affected scope:**
   - KI-03: before #41, a web app on another origin could not call the API from a browser.
-  - KI-13: before #38, an identity provider that left `email_verified` out could let someone take an address that was not theirs. The risk remains for accounts created under the old rule or if the override is enabled for a provider that does not confirm every address.
+  - KI-13: before #38, an identity provider that left `email_verified` out could let someone take an address that was not theirs. The risk remains for accounts created under the old rule, if the override is enabled for a provider that does not confirm every address, or if the provider takes a company's word for its addresses ([guide](../guides/use-an-identity-provider.md#bring-in-a-companys-own-provider)).
   - KI-14: before #36, a rollback, or two versions running at once, killed newer jobs and put back older built-in permissions for a while. A release from before #36 still does, and since, a rollback no longer withdraws what a newer release's built-ins allow (ADR 0040).
   - KI-15: before #43, changes to who may do what left no record of who made them. Since, each is recorded, but those made by instances of an earlier release, during a rollout or after a rollback, are not ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)).
   - KI-16: before #47, erasing a person's data took SQL in every module's schema.
