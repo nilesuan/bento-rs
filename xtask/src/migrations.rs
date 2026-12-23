@@ -12,6 +12,8 @@
 //! It also holds new tables to the schema's own rule: every primary key is
 //! made of UUIDs (ADR 0028).
 
+mod constraints;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -19,6 +21,8 @@ use std::{
 };
 
 use crate::affected::{changed_files, git};
+
+pub use constraints::{Unvalidated, unvalidated};
 
 /// A rule that a migration breaks, with how to fix it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -546,29 +550,8 @@ impl File<'_> {
             );
             return;
         }
-        if words.is(at, "IF") {
-            at += 2;
-        }
         // `DROP TABLE a, b` and `TRUNCATE a, ONLY b *` lock and empty them all.
-        let mut tables = Vec::new();
-        loop {
-            if words.is(at, "ONLY") {
-                at += 1;
-            }
-            let Some(table) = words.get(at) else {
-                break;
-            };
-            tables.push(table);
-            at += 1;
-            if words.is(at, "*") {
-                at += 1;
-            }
-            if !words.is(at, ",") {
-                break;
-            }
-            at += 1;
-        }
-        for table in tables {
+        for table in words.tables(at) {
             self.qualified(statement.line, table);
             if !self.exists(table) {
                 continue;
@@ -656,14 +639,7 @@ impl File<'_> {
     }
 
     fn alter_table(&mut self, statement: &Statement, words: &Words) {
-        let mut at = 2;
-        if words.is(at, "IF") {
-            at += 2;
-        }
-        if words.is(at, "ONLY") {
-            at += 1;
-        }
-        let Some(table) = words.get(at) else {
+        let Some((table, actions)) = words.altered_table() else {
             return;
         };
         self.qualified(statement.line, table);
@@ -671,7 +647,7 @@ impl File<'_> {
         if existing {
             self.needs_lock_timeout(statement.line, table);
         }
-        for action in words.actions(at + 1) {
+        for action in actions {
             self.alter_action(statement, table, existing, &action);
         }
     }
@@ -810,7 +786,7 @@ impl File<'_> {
     ) {
         let kind = action.get(kind_at).unwrap_or_default().to_uppercase();
         match kind.as_str() {
-            "CHECK" | "FOREIGN" if !action.has_sequence(&["NOT", "VALID"]) => {
+            "CHECK" | "FOREIGN" if !action.not_valid() => {
                 let kind = if kind == "CHECK" {
                     "CHECK"
                 } else {
@@ -1634,6 +1610,13 @@ impl<'a> Words<'a> {
         !self.is(at, "NULL")
     }
 
+    /// Whether the constraint that this action adds is `NOT VALID`, which
+    /// follows its definition. In a check's parentheses, `valid` is a column.
+    fn not_valid(&self) -> bool {
+        let end = self.tokens.iter().rposition(|token| token == ")");
+        Words::new(&self.tokens[end.unwrap_or(0)..]).has_sequence(&["NOT", "VALID"])
+    }
+
     /// The comma-separated items between the `(` at `open` and the `)`
     /// that closes it, such as the columns and constraints of a table.
     fn items(&self, open: usize) -> Vec<Words<'a>> {
@@ -1668,6 +1651,63 @@ impl<'a> Words<'a> {
             .filter_map(|item| item.get(0))
             .map(str::to_lowercase)
             .collect()
+    }
+
+    /// The tables that a `DROP TABLE` or a `TRUNCATE` lists from `at` on.
+    fn tables(&self, mut at: usize) -> Vec<&'a str> {
+        let mut tables = Vec::new();
+        if self.is(at, "IF") {
+            at += 2;
+        }
+        loop {
+            if self.is(at, "ONLY") {
+                at += 1;
+            }
+            let Some(table) = self.get(at) else {
+                break;
+            };
+            tables.push(table);
+            at += 1;
+            if self.is(at, "*") {
+                at += 1;
+            }
+            if !self.is(at, ",") {
+                break;
+            }
+            at += 1;
+        }
+        tables
+    }
+
+    /// The table that a `CREATE TABLE` makes, and where its columns start.
+    fn created_table(&self) -> Option<(&'a str, usize)> {
+        // After `CREATE`, or `CREATE UNLOGGED`.
+        let mut at = self.position("TABLE").filter(|at| (1..3).contains(at))? + 1;
+        if self.is(at, "IF") {
+            at += 3;
+        }
+        self.get(at)
+            .filter(|_| self.is(0, "CREATE"))
+            .map(|table| (table, at + 1))
+    }
+
+    /// The table that an `ALTER TABLE` changes, and its actions.
+    fn altered_table(&self) -> Option<(&'a str, Vec<Words<'a>>)> {
+        if !self.starts_with(&["ALTER", "TABLE"]) {
+            return None;
+        }
+        let mut at = 2;
+        if self.is(at, "IF") {
+            at += 2;
+        }
+        if self.is(at, "ONLY") {
+            at += 1;
+        }
+        let table = self.get(at)?;
+        // `users.users *` is the table with those that inherit from it, as
+        // it is without the `*`.
+        let actions = if self.is(at + 1, "*") { at + 2 } else { at + 1 };
+        Some((table, self.actions(actions)))
     }
 
     /// The comma-separated actions of an `ALTER TABLE`, from `from` on.
@@ -2072,6 +2112,17 @@ mod tests {
         passes(
             "SET LOCAL lock_timeout = '5s';\n\
              ALTER TABLE users.users ADD CONSTRAINT phone_e164 CHECK (phone ~ '^\\+[0-9]+$') NOT VALID;",
+        );
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users * ADD CONSTRAINT phone_set CHECK (phone <> '');",
+            "Add it `NOT VALID`",
+        );
+        // Here `valid` is a column, and every row is checked.
+        fails(
+            "SET LOCAL lock_timeout = '5s';\n\
+             ALTER TABLE users.users ADD CONSTRAINT checked CHECK (NOT valid OR phone <> '');",
+            "Add it `NOT VALID`",
         );
         fails(
             "SET LOCAL lock_timeout = '5s';\n\
