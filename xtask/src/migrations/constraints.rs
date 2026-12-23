@@ -252,7 +252,8 @@ impl Tables {
         }
         added.sort_by_key(|element| new_column(element).is_none());
         for element in &added {
-            let unvalidated = element.not_valid().then(|| statement.clone());
+            let enforced = !element.has_sequence(&["NOT", "ENFORCED"]);
+            let unvalidated = (enforced && element.not_valid()).then(|| statement.clone());
             self.add(table, element, unvalidated);
         }
         for action in actions {
@@ -360,6 +361,12 @@ impl Tables {
                     it.unvalidated = None;
                 }
             }
+            // No row is checked from then on, so there is none to validate.
+            ("alter", "constraint") if action.has_sequence(&["NOT", "ENFORCED"]) => {
+                if let Some(it) = self.called(table, word(2)) {
+                    it.unvalidated = None;
+                }
+            }
             ("rename", "constraint") => {
                 if let Some(it) = self.called(table, word(2)) {
                     word(4).clone_into(&mut it.name);
@@ -414,20 +421,23 @@ impl Tables {
 
     /// The constraint that a migration validates as `name`. If none has that
     /// name, the name of one was worked out wrong: the only one, of those not
-    /// validated, whose table, column and kind it holds.
+    /// validated, that has it if it reads just one of its columns.
     fn validated(&mut self, table: &str, name: &str) -> Option<&mut Constraint> {
         if self.called(table, name).is_some() {
             return self.called(table, name);
         }
-        let first = |name: &str| name.split('_').next().map(str::to_owned);
-        let kind = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        let bare = |name: &str| {
+            let name = name.trim_end_matches(|c: char| c.is_ascii_digit());
+            name.to_owned()
+        };
         let mut fitting = self.constraints.iter_mut().filter(|it| {
+            let named = bare(&it.name);
+            let of = named.strip_suffix(it.kind).unwrap_or_default();
+            let mut columns = it.columns.iter();
             it.table == table
                 && !it.named
                 && it.unvalidated.is_some()
-                && kind.ends_with(it.kind)
-                && first(name) == first(&it.name)
-                && it.columns.iter().any(|column| name.contains(column))
+                && columns.any(|column| bare(name) == format!("{of}{column}_{}", it.kind))
         });
         let only = fitting.next();
         only.filter(|_| fitting.next().is_none())
@@ -918,6 +928,11 @@ mod tests {
             "ALTER TABLE users.users ADD CONSTRAINT phone_set CHECK (phone <> '');",
             "ALTER TABLE users.users ADD COLUMN mobile TEXT CONSTRAINT mobile_set CHECK (mobile <> '');",
             "ALTER TABLE users.users ADD CONSTRAINT checked CHECK (NOT valid OR phone <> '');",
+            // Postgres 18 checks no row of these, old or new.
+            "ALTER TABLE users.users ADD CONSTRAINT phone_set CHECK (phone <> '') NOT VALID NOT ENFORCED;",
+            "ALTER TABLE users.users ADD CONSTRAINT team_known FOREIGN KEY (team) \
+             REFERENCES users.teams (id) NOT VALID;\n\
+             ALTER TABLE users.users ALTER CONSTRAINT team_known NOT ENFORCED;",
             "CREATE TABLE users.old (id UUID PRIMARY KEY, CONSTRAINT id_set CHECK (id <> NULL) NOT VALID);",
         ] {
             assert_eq!(left(&[sql]), [""; 0], "{sql}");
@@ -1022,6 +1037,8 @@ mod tests {
             "VALIDATE CONSTRAINT old_team_check",
             "VALIDATE CONSTRAINT old_phone_fkey",
             "VALIDATE CONSTRAINT old_phone_name_check",
+            "VALIDATE CONSTRAINT old_team_name_check",
+            "VALIDATE CONSTRAINT old_surname_check",
         ] {
             let unknown = format!("ALTER TABLE users.old {unknown};");
             assert_eq!(
