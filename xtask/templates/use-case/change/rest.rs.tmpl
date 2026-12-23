@@ -1,0 +1,18 @@
+/// Buffs up a tiny widget.
+///
+/// `warehouse:BuffUpTinyWidget`.
+#[utoipa::path(
+    post,
+    path = "/api/v1/tiny-widgets/{id}/buff-up",
+    tag = "warehouse",
+    params(("id" = Uuid, Path, description = "The tiny widget's id.")),
+    responses((status = OK, description = "The tiny widget, changed.", body = TinyWidgetDto))
+)]
+async fn buff_up_tiny_widget(
+    State(use_cases): State<WarehouseUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<TinyWidgetDto>> {
+    let tiny_widget = use_cases.buff_up_tiny_widget.execute(&actor, id).await?;
+    Ok(Json(tiny_widget.into()))
+}

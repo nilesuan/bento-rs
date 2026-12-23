@@ -1,0 +1,14 @@
+    /// One tiny widget: one of yours, or any that a policy lets you read
+    /// (`warehouse:GetTinyWidget`). Null if there is none that you may read.
+    async fn tiny_widget(&self, ctx: &Context<'_>, id: Uuid) -> Result<Option<TinyWidgetDto>> {
+        match self
+            .use_cases
+            .get_tiny_widget
+            .execute(graphql_actor(ctx), id)
+            .await
+        {
+            Ok(tiny_widget) => Ok(Some(tiny_widget.into())),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(graphql_error(err)),
+        }
+    }

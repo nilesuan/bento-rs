@@ -1,0 +1,94 @@
+use std::sync::Arc;
+
+use kernel::{Actor, AppError, Authorizer};
+use uuid::Uuid;
+use warehouse_domain::{
+    TinyWidgetError, TinyWidgetId, TinyWidgetRepository,
+    authorization::{self, GET_TINY_WIDGET, on_tiny_widget},
+};
+
+use crate::TinyWidgetView;
+
+/// Fetches one tiny widget. Needs `warehouse:GetTinyWidget` on
+/// `urn:<app>::warehouse:tiny-widget/<id>`, with its facts. One that the
+/// caller may not read is `warehouse.not_found`, like one that does not
+/// exist.
+#[derive(Clone)]
+pub struct GetTinyWidget {
+    authorizer: Arc<dyn Authorizer>,
+    tiny_widgets: Arc<dyn TinyWidgetRepository>,
+}
+
+impl GetTinyWidget {
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        tiny_widgets: Arc<dyn TinyWidgetRepository>,
+    ) -> Self {
+        Self {
+            authorizer,
+            tiny_widgets,
+        }
+    }
+
+    pub async fn execute(&self, actor: &Actor, id: Uuid) -> Result<TinyWidgetView, AppError> {
+        let id = TinyWidgetId::from_uuid(id);
+        // Policies test its facts, so it is loaded first; nothing about it
+        // leaves this function unless the caller may read it.
+        let tiny_widget = self.tiny_widgets.find_by_id(id).await?;
+        let request = match &tiny_widget {
+            Some(tiny_widget) => on_tiny_widget(GET_TINY_WIDGET, tiny_widget),
+            None => GET_TINY_WIDGET.on(authorization::tiny_widget(id)),
+        };
+        self.authorizer
+            .authorize_or_hide(actor, &request, TinyWidgetError::NotFound.into())
+            .await?;
+        let tiny_widget = tiny_widget.ok_or(TinyWidgetError::NotFound)?;
+        Ok(TinyWidgetView::from(&tiny_widget))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kernel::testing::FakeAuthorizer;
+    use warehouse_infrastructure::InMemoryTinyWidgetRepository;
+
+    use super::*;
+    use crate::testing::stored_tiny_widget;
+
+    #[tokio::test]
+    async fn asks_about_the_tiny_widget_with_its_facts() {
+        let tiny_widgets = Arc::new(InMemoryTinyWidgetRepository::default());
+        let ada = Uuid::now_v7();
+        let tiny_widget = stored_tiny_widget(&tiny_widgets, ada).await;
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+
+        let found = GetTinyWidget::new(authorizer.clone(), tiny_widgets)
+            .execute(&Actor::user(ada), tiny_widget.id().as_uuid())
+            .await
+            .unwrap();
+
+        assert_eq!(found.id, tiny_widget.id().as_uuid());
+        assert_eq!(
+            authorizer.asked(),
+            [on_tiny_widget(GET_TINY_WIDGET, &tiny_widget)]
+        );
+    }
+
+    #[tokio::test]
+    async fn one_that_the_caller_may_not_read_does_not_exist() {
+        let tiny_widgets = Arc::new(InMemoryTinyWidgetRepository::default());
+        let tiny_widget = stored_tiny_widget(&tiny_widgets, Uuid::now_v7()).await;
+        let id = tiny_widget.id().as_uuid();
+        let denied = GetTinyWidget::new(Arc::new(FakeAuthorizer::deny_all()), tiny_widgets.clone());
+        let allowed = GetTinyWidget::new(Arc::new(FakeAuthorizer::allow_all()), tiny_widgets);
+        let caller = Actor::user(Uuid::now_v7());
+
+        let refused = denied.execute(&caller, id).await.unwrap_err();
+        let anonymous = denied.execute(&Actor::anonymous(), id).await.unwrap_err();
+        let missing = allowed.execute(&caller, Uuid::now_v7()).await.unwrap_err();
+
+        assert_eq!(refused.code(), "warehouse.not_found");
+        assert_eq!(anonymous.code(), "authentication.required");
+        assert_eq!(missing.code(), "warehouse.not_found");
+    }
+}

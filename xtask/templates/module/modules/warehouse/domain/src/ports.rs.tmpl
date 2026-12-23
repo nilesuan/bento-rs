@@ -1,0 +1,25 @@
+use async_trait::async_trait;
+use kernel::{AppError, Page, PageRequest};
+
+use crate::{OwnerId, TinyWidget, TinyWidgetId};
+
+/// Where tiny widgets are kept. Implemented in `warehouse-infrastructure`,
+/// where every adapter passes the same contract (`tests/contract.rs`).
+#[async_trait]
+pub trait TinyWidgetRepository: Send + Sync {
+    async fn insert(&self, tiny_widget: &TinyWidget) -> Result<(), AppError>;
+
+    async fn find_by_id(&self, id: TinyWidgetId) -> Result<Option<TinyWidget>, AppError>;
+
+    /// A page of an owner's tiny widgets, newest first: by when they were
+    /// created, then by id ([`TimeAndId`](kernel::TimeAndId)).
+    async fn list_by_owner(
+        &self,
+        owner_id: OwnerId,
+        page: PageRequest,
+    ) -> Result<Page<TinyWidget>, AppError>;
+
+    /// Deletes every tiny widget of the owner, a user who was deleted.
+    /// Returns how many there were.
+    async fn delete_by_owner(&self, owner_id: OwnerId) -> Result<u64, AppError>;
+}

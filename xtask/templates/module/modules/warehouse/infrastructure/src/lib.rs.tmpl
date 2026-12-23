@@ -1,0 +1,16 @@
+//! Adapters for the warehouse domain's port,
+//! [`TinyWidgetRepository`](warehouse_domain::TinyWidgetRepository):
+//! [`PgTinyWidgetRepository`], and [`InMemoryTinyWidgetRepository`] for
+//! tests and for a server without a database.
+
+mod memory;
+mod postgres;
+
+pub use memory::InMemoryTinyWidgetRepository;
+pub use postgres::PgTinyWidgetRepository;
+
+use sqlx::migrate::Migrator;
+
+/// The warehouse module's migrations (`migrations/`, embedded at compile
+/// time). Schema and history table come from `sqlx.toml`.
+pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");

@@ -1,0 +1,136 @@
+use std::sync::Arc;
+
+use kernel::{Actor, AppError, Authorizer, Clock};
+use warehouse_domain::{
+    OwnerId, TinyWidget, TinyWidgetRepository,
+    authorization::{ALL_TINY_WIDGETS, CREATE_TINY_WIDGET, OWNER_ID},
+};
+
+use crate::TinyWidgetView;
+
+#[derive(Debug, Clone)]
+pub struct CreateTinyWidgetInput {
+    pub name: String,
+}
+
+/// Creates a tiny widget for the signed-in user, who becomes its owner.
+///
+/// Needs `warehouse:CreateTinyWidget` on
+/// `urn:<app>::warehouse:tiny-widget/*`, with the owner as
+/// `warehouse:OwnerId`.
+#[derive(Clone)]
+pub struct CreateTinyWidget {
+    authorizer: Arc<dyn Authorizer>,
+    tiny_widgets: Arc<dyn TinyWidgetRepository>,
+    clock: Arc<dyn Clock>,
+}
+
+impl CreateTinyWidget {
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        tiny_widgets: Arc<dyn TinyWidgetRepository>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            authorizer,
+            tiny_widgets,
+            clock,
+        }
+    }
+
+    pub async fn execute(
+        &self,
+        actor: &Actor,
+        input: CreateTinyWidgetInput,
+    ) -> Result<TinyWidgetView, AppError> {
+        let mut request = CREATE_TINY_WIDGET.on(ALL_TINY_WIDGETS);
+        if let Some(id) = actor.user_id() {
+            request = request.with(OWNER_ID, id);
+        }
+        self.authorizer.authorize(actor, &request).await?;
+        let owner_id = OwnerId::from_uuid(actor.require_user()?);
+        let tiny_widget = TinyWidget::create(owner_id, &input.name, self.clock.now())?;
+        self.tiny_widgets.insert(&tiny_widget).await?;
+        Ok(TinyWidgetView::from(&tiny_widget))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kernel::testing::FakeAuthorizer;
+    use uuid::Uuid;
+    use warehouse_domain::TinyWidgetId;
+    use warehouse_infrastructure::InMemoryTinyWidgetRepository;
+
+    use super::*;
+    use crate::testing::{clock, user};
+
+    fn use_case(
+        authorizer: &Arc<FakeAuthorizer>,
+        tiny_widgets: &Arc<InMemoryTinyWidgetRepository>,
+    ) -> CreateTinyWidget {
+        CreateTinyWidget::new(authorizer.clone(), tiny_widgets.clone(), Arc::new(clock()))
+    }
+
+    fn named(name: &str) -> CreateTinyWidgetInput {
+        CreateTinyWidgetInput {
+            name: name.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn creates_a_tiny_widget_for_the_signed_in_user() {
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+        let tiny_widgets = Arc::new(InMemoryTinyWidgetRepository::default());
+        let ada = Uuid::now_v7();
+
+        let created = use_case(&authorizer, &tiny_widgets)
+            .execute(&user(ada), named(" First "))
+            .await
+            .unwrap();
+
+        assert_eq!(created.owner_id, ada);
+        assert_eq!(created.name, "First");
+        assert_eq!(created.created_at, clock().0);
+        assert_eq!(
+            authorizer.asked(),
+            [CREATE_TINY_WIDGET.on(ALL_TINY_WIDGETS).with(OWNER_ID, ada)]
+        );
+        let stored = tiny_widgets
+            .find_by_id(TinyWidgetId::from_uuid(created.id))
+            .await
+            .unwrap();
+        assert_eq!(stored.as_ref().map(TinyWidgetView::from), Some(created));
+    }
+
+    #[tokio::test]
+    async fn refuses_callers_no_policy_allows() {
+        let authorizer = Arc::new(FakeAuthorizer::deny_all());
+        let use_case = use_case(&authorizer, &Arc::default());
+
+        let anonymous = use_case
+            .execute(&Actor::anonymous(), named("First"))
+            .await
+            .unwrap_err();
+        let stranger = use_case
+            .execute(&user(Uuid::now_v7()), named("First"))
+            .await
+            .unwrap_err();
+
+        assert_eq!(anonymous.code(), "authentication.required");
+        assert_eq!(stranger.code(), "authorization.denied");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_name_that_breaks_the_rules() {
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+
+        let err = use_case(&authorizer, &Arc::default())
+            .execute(&user(Uuid::now_v7()), named(" "))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), "warehouse.invalid_name");
+        assert_eq!(err.kind(), kernel::ErrorKind::Validation);
+    }
+}

@@ -1,0 +1,11 @@
+//! Warehouse domain: tiny widgets, each of which belongs to the user who
+//! created it.
+
+pub mod authorization;
+mod error;
+mod ports;
+mod tiny_widget;
+
+pub use error::TinyWidgetError;
+pub use ports::TinyWidgetRepository;
+pub use tiny_widget::{MAX_NAME_CHARS, OwnerId, TinyWidget, TinyWidgetId};
