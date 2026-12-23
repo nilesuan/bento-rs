@@ -27,7 +27,7 @@ No foreign key crosses modules: a module holds another's ids and asks about them
 | Entity | Purpose | Identifier | Key relationships | Source of truth | Sensitivity |
 |---|---|---|---|---|---|
 | `users.users` | Users | `id`; `email` unique | Other modules hold its ids | Here; an identity provider's users are copied once, at their first call ([ADR 0015](../adr/0015-identity-providers.md)) | Personal |
-| `users.erasures` | Deleted users' erasures: the erasure's id, whether its first pass has succeeded, its latest last pass, when it ended ([ADR 0094](../adr/0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md)) | `user_id` | The id of a user whose account is gone | Here, from the deletion until the sweep after the erasure has ended | Personal: an id |
+| `users.erasures` | Deleted users' erasures: the erasure's id, whether its first pass has succeeded, its latest last pass, when it began and when it ended ([ADR 0094](../adr/0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md)) | `user_id` | The id of a user whose account is gone | Here, from the deletion until the sweep after the erasure has ended | Personal: an id |
 | `identity.credentials` | Password hash, verified address | `user_id` | One per user | Here | Secret |
 | `identity.refresh_tokens` | Sessions: chains of single-use tokens | `id`; `token_hash` unique | `session_id`, `user_id` | Here | Personal; tokens hashed |
 | `identity.one_time_tokens` | Tokens of email links | `id`; `token_hash` unique | `user_id` | Here | Internal; tokens hashed |
