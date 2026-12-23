@@ -31,6 +31,7 @@ Alternatives:
 - A script that passes an address stops working, and says why. It passes the id instead.
 - Making the first admin takes one more request, by the person.
 - The command cannot tell where an id comes from. An operator who looks it up by address, in the database or in `GET /api/v1/users`, or takes it from someone they cannot identify, can still give the role to the wrong user. So can an admin who gives one through the API that way.
+- The id shows that the person signs in to the account, not that nobody else does. Behind an identity provider, someone else does too where the person's identity was linked to an account that another one had made: the [guide](../guides/use-an-identity-provider.md#users-and-their-identities) says when to link one.
 - Roles given by address before this need a check: the [runbook](../product/runbook.md#cybersecurity-procedure-selection) says how.
 - [ADR 0043](0043-only-confirmed-provider-addresses.md) stands. It gave this command as one reason to refuse a provider's unconfirmed addresses. The other holds: someone who takes an address that is not theirs keeps its owner out, with `users.email_taken`.
 
