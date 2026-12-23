@@ -512,7 +512,20 @@ mod tests {
     }
 
     #[test]
-    fn collecting_skips_build_output_and_other_checkouts() {
+    fn checking_reads_the_files_under_the_root() {
+        let fixture = crate::Fixture::new();
+        fixture.write("AGENTS.md", "root");
+
+        let problem = one(check(&fixture.0));
+
+        assert!(
+            problem.starts_with("AGENTS.md has no CLAUDE.md beside it"),
+            "{problem}"
+        );
+    }
+
+    #[test]
+    fn reading_skips_build_output_and_other_checkouts() {
         let fixture = crate::Fixture::new();
         fixture.write("AGENTS.md", "root");
         fixture.write(".github/AGENTS.md", "workflows");
@@ -521,8 +534,7 @@ mod tests {
         fixture.write(".claude/worktrees/other/AGENTS.md", "another checkout");
         fixture.write("modules/notes.md", "not an instruction file");
 
-        let (mut files, mut unreadable) = (Vec::new(), Vec::new());
-        collect(&fixture.0, Path::new(""), &mut files, &mut unreadable);
+        let (files, unreadable) = read(&fixture.0);
 
         assert_eq!(unreadable, Vec::<String>::new());
         let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();

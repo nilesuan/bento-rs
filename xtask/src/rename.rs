@@ -348,6 +348,7 @@ mod tests {
         validate(&longest).expect("a name that a project may have");
         let (mut files, unreadable) = agents::read(&root);
         assert_eq!(unreadable, Vec::<String>::new());
+        assert!(files.iter().any(|file| file.path == agents::AGENTS));
         for file in &mut files {
             file.text = rename_text(&file.text, TEMPLATE, &longest, None);
         }

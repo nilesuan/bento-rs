@@ -44,7 +44,7 @@ A migration runs while the previous release is still serving, and that release m
 5. **Validate later.** Add a `CHECK` or foreign key to an existing table `NOT VALID`, and `VALIDATE CONSTRAINT` in a later migration. `NOT VALID` still checks new writes, so the running release must already write only rows that pass.
 6. **Change many rows from a job**, in batches, never with an `UPDATE` or `DELETE` in a migration.
 7. **Run `cargo xtask migrations`**, and fix what it reports. Write a `-- safe: <reason>` or a `-- safe to wait: <reason>` comment, which overrides a rule, only with a reason that the person you work for has confirmed, never just to pass the check.
-8. **Deploying.** Deployment configuration that you write migrates in a step of its own, before the rollout ([how](../docs/guides/change-the-database-schema.md#releasing)). Never write a down migration, or undo one by hand: roll back the code, and fix forward.
+8. **Deploying.** In deployment configuration that you write, migrate in a step of its own before the rollout, and run instances with `DATABASE_RUN_MIGRATIONS=false` ([how](../docs/guides/change-the-database-schema.md#releasing)). Never write a down migration, or undo one by hand: roll back the code, and fix forward.
 
 ## Page a list
 
