@@ -758,6 +758,17 @@ impl Modules {
                     .context("invalid AUTH_JWT_SECRET")?
                     .accepting(jwt_previous_secrets)
                     .context("invalid AUTH_JWT_PREVIOUS_SECRETS")?;
+                // Accepted until it is removed, so each start says so, and
+                // how many, never which.
+                let listed = jwt_previous_secrets.len();
+                if listed > 0 {
+                    tracing::warn!(
+                        listed,
+                        "AUTH_JWT_PREVIOUS_SECRETS is set: whoever knows a secret in it can \
+                         sign a token for any user. Remove each one access-token lifetime after \
+                         AUTH_JWT_SECRET replaced it"
+                    );
+                }
                 IdentityUseCases::new(
                     &IdentityPorts {
                         credentials: adapters.credentials,

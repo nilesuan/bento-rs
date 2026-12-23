@@ -9,7 +9,8 @@
 //! which send email, refuse to start, while `serve` without them, and the
 //! other commands, which read none of those settings, still run. A pool of
 //! no connections is refused as every command starts, with an error rather
-//! than a panic. With a cache server for the identity module, `serve` and
+//! than a panic. While `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each start
+//! but `migrate`'s warns so, once. With a cache server for the identity module, `serve` and
 //! `work`, which use its list of revoked tokens, warn once as they start
 //! when the server may evict keys, or does not say whether it does, as
 //! ElastiCache and MemoryDB, which refuse `CONFIG`, do not, and stop when
@@ -244,6 +245,49 @@ mod binary {
         let stderr = String::from_utf8_lossy(&grant.stderr);
         assert!(!grant.status.success(), "{stderr}");
         assert!(stderr.contains("AUTH_JWT_SECRET"), "{stderr}");
+    }
+
+    /// ADR 0085: whoever knows a secret that `AUTH_JWT_PREVIOUS_SECRETS`
+    /// lists can sign a token for anyone, so each start that accepts some
+    /// says how many, once, and never which. `migrate` accepts none, and
+    /// runs whatever the list holds.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn each_start_but_migrate_warns_once_while_previous_jwt_secrets_are_listed() {
+        let database = Database::create(
+            "previous_secrets",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let run = |args: &[&str], previous: &str| {
+            let env = [
+                JWT_SECRET,
+                ("AUTH_JWT_PREVIOUS_SECRETS", previous),
+                ("LOG_FORMAT", "json"),
+            ];
+            bento_with(args, &database.url, dir.path(), &files, &env)
+        };
+        let grant_role = ["grant-role", "nobody@example.com", "admin"];
+        let listed = format!("{},{}", "hunter2".repeat(5), "secret".repeat(6));
+        let says = "AUTH_JWT_PREVIOUS_SECRETS is set";
+
+        let migrate = run(&["migrate"], "hunter2");
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        assert_eq!(warnings(&stdout_lines(&migrate), says), 0);
+
+        // Through startup, with every module wired, to its own error.
+        for (previous, warned) in [(listed.as_str(), 1), ("", 0)] {
+            let grant = run(&grant_role, previous);
+            let stderr = String::from_utf8_lossy(&grant.stderr);
+            assert!(stderr.contains("no user has the email"), "{stderr}");
+            let lines = stdout_lines(&grant);
+            assert_eq!(warnings(&lines, says), warned, "{lines:#?}");
+            assert_eq!(warnings(&lines, r#""listed":2"#), warned, "{lines:#?}");
+            let shown = lines.iter().any(|line| line.contains("hunter2"));
+            assert!(!shown, "never the secret");
+        }
     }
 
     /// Whether `stderr` names both of GraphiQL's settings.

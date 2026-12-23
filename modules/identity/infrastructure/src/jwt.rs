@@ -602,9 +602,9 @@ mod tests {
             let message = err.err().map(|err| err.to_string()).unwrap_or_default();
             assert!(
                 message.starts_with("previous JWT secret number"),
-                "{message}"
+                "it names which one"
             );
-            assert!(!message.contains(secret), "never the secret: {message}");
+            assert!(!message.contains(secret), "and never the secret");
         }
         assert!(current().accepting(Vec::<String>::new()).is_ok());
     }
