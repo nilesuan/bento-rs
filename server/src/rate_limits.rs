@@ -10,6 +10,7 @@
 //! route may declare limits of its own in code (`app::route_limits`).
 
 use std::{
+    error::Error as _,
     fmt::Write as _,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -31,7 +32,9 @@ use platform::{
     cache::{RedisCache, Unchecked},
     config::RequestLimitsConfig,
 };
-use web::{ApiError, graphql_error, log_if_internal, retry_after_secs};
+use web::{ApiError, graphql_error, problem, retry_after_secs};
+
+use crate::observability::Unlogged;
 
 /// The code of a request refused past a limit on requests. Once shipped,
 /// it never changes.
@@ -56,9 +59,10 @@ const KEY_PREFIX: &str = "server:requests";
 const MOST_IN_MEMORY: usize = 200_000;
 
 /// How often a bucket's refusals are logged, at most, and requests that no
-/// limit can count. The caller decides how often there is one, so it must
-/// not decide how much is logged: `http.server.request.duration` counts
-/// every 429.
+/// limit can count, and those that fail because the store cannot count
+/// them. The caller decides how often there is one, so it must not decide
+/// how much is logged: `http.server.request.duration` counts every 429 and
+/// every 500.
 const LOG_EVERY: Duration = Duration::from_secs(5);
 
 /// The draft standard's headers, as its version 12 writes them
@@ -219,12 +223,20 @@ pub struct RequestLimits {
     /// When an anonymous request that a limit could not count, for want of
     /// an address, was last logged.
     without_address: Arc<LastLogged>,
+    /// When a signed-in caller's request that the store failed to count was
+    /// last logged, and an anonymous one's.
+    principals_failed: Arc<LastLogged>,
+    addresses_failed: Arc<LastLogged>,
 }
 
 /// What a request counts against, and who counts it.
 struct Counted<'a> {
     counter: &'a dyn AttemptLimiter,
     against: AttemptLimit,
+    /// Whom the counter counts, for the log.
+    callers: &'static str,
+    /// When a request that the counter failed to count was last logged.
+    failed: &'a LastLogged,
 }
 
 impl RequestLimits {
@@ -250,6 +262,8 @@ impl RequestLimits {
             default,
             routes: Vec::new(),
             without_address: Arc::default(),
+            principals_failed: Arc::default(),
+            addresses_failed: Arc::default(),
         })
     }
 
@@ -321,6 +335,8 @@ impl RequestLimits {
                     key: self.keys.requests_by(&quota.count, id),
                     limit,
                 },
+                callers: "signed-in",
+                failed: &self.principals_failed,
             });
         }
         let limit = quota.per_address?;
@@ -340,6 +356,8 @@ impl RequestLimits {
                 key: self.keys.requests_from(&quota.count, ip),
                 limit,
             },
+            callers: "anonymous",
+            failed: &self.addresses_failed,
         })
     }
 }
@@ -429,15 +447,24 @@ pub async fn limit_requests(
             }
             refusal(quota, counted.against.limit, retry_after, form)
         }
-        Err(err) if form == Form::OAuth => {
-            log_if_internal(&err);
-            oauth_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "server_error",
-                "internal error",
-            )
+        Err(err) => {
+            // A flood can pause its own counts, and each request then fails.
+            let logged = counted.failed.is_due(Instant::now());
+            if logged {
+                tracing::error!(
+                    callers = counted.callers,
+                    error = err.source().unwrap_or(&err),
+                    details = ?err,
+                    "a request could not be counted against its limit, so it failed; such \
+                     requests of these callers in the next {LOG_EVERY:?} are not logged"
+                );
+            }
+            let mut response = uncounted(&err, form);
+            if !logged {
+                response.extensions_mut().insert(Unlogged);
+            }
+            response
         }
-        Err(err) => ApiError(err).into_response(),
     }
 }
 
@@ -471,6 +498,17 @@ fn oauth_error(status: StatusCode, error: &str, description: &str) -> Response {
         Json(body),
     )
         .into_response()
+}
+
+/// The 500 of a request that the store failed to count, in the route's
+/// `form`. `POST /graphql` answers problem details, as it does to whatever
+/// fails before GraphQL sees the request.
+fn uncounted(err: &AppError, form: Form) -> Response {
+    let status = StatusCode::INTERNAL_SERVER_ERROR;
+    match form {
+        Form::Problem | Form::GraphQl => problem(status, err.code(), err.message()),
+        Form::OAuth => oauth_error(status, "server_error", "internal error"),
+    }
 }
 
 /// The 429 of a request past `limit`, which allows one again after
@@ -552,6 +590,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::observability::{HttpMetrics, observe};
 
     /// Records the keys it is asked about, and counts them in memory.
     #[derive(Default)]
@@ -716,8 +755,9 @@ mod tests {
         assert!(LastLogged::default().is_due(first), "another bucket's");
     }
 
-    /// The events of this module, and of the counts it keeps in memory,
-    /// that a subscriber sees, by their fields.
+    /// The events of this module, of the counts it keeps in memory, and of
+    /// what logs a request that failed, that a subscriber sees, by their
+    /// fields.
     #[derive(Clone, Default)]
     struct Events(Arc<Mutex<Vec<String>>>);
 
@@ -737,7 +777,12 @@ mod tests {
                     let _ = write!(self.0, " {field}={value:?}");
                 }
             }
-            let targets = ["server::rate_limits", "identity_infrastructure::attempts"];
+            let targets = [
+                "server::rate_limits",
+                "server::observability",
+                "identity_infrastructure::attempts",
+                "web::error",
+            ];
             if targets.contains(&event.metadata().target()) {
                 let mut fields = Fields(event.metadata().level().to_string());
                 event.record(&mut fields);
@@ -1167,6 +1212,47 @@ mod tests {
             !problem.to_string().contains("the store is down"),
             "{problem}"
         );
+    }
+
+    #[tokio::test]
+    async fn requests_that_cannot_be_counted_are_logged_once_in_a_while_for_each_kind_of_caller() {
+        let flood = async || {
+            let counters = both(Arc::new(Down));
+            let limits = RequestLimits::new(&config(5, 5), keys(), counters).unwrap();
+            // Inside what logs each request that failed, as `App` has it.
+            let metrics = HttpMetrics::new(&opentelemetry::global::meter("test"));
+            let router = router(limits).layer(middleware::from_fn_with_state(metrics, observe));
+            for actor in [
+                Actor::anonymous().with_source_ip(IP),
+                Actor::user(Uuid::now_v7()).with_source_ip(IP),
+            ] {
+                for _ in 0..20 {
+                    let response = send(&router, Method::GET, "/things", actor.clone()).await;
+                    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            }
+        };
+
+        let events = events_of(flood).await;
+
+        let [anonymous, its_request, signed_in, the_others] = events.as_slice() else {
+            panic!("a cause and a request for each kind of caller: {events:#?}");
+        };
+        for (cause, callers) in [(anonymous, "anonymous"), (signed_in, "signed-in")] {
+            assert!(
+                cause.starts_with("ERROR") && cause.contains("could not be counted"),
+                "{cause}"
+            );
+            assert!(cause.contains(&format!("callers={callers:?}")), "{cause}");
+            assert!(cause.contains("error=the store is down"), "{cause}");
+            assert!(!cause.contains("203.0.113.7"), "{cause}");
+        }
+        for request in [its_request, the_others] {
+            assert!(
+                request.starts_with("WARN") && request.contains("the request failed"),
+                "{request}"
+            );
+        }
     }
 
     #[tokio::test]

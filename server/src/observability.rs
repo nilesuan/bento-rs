@@ -125,12 +125,21 @@ impl HttpMetrics {
     }
 }
 
+/// On the response of a request that the server failed, when another that
+/// failed as it did was logged a moment before: [`observe`] leaves it out of
+/// the log, but not out of its span and the metrics. For a failure that
+/// callers can cause as often as they send requests, so that they do not
+/// decide how much is logged. Whatever sets it leaves the cause out too.
+#[derive(Debug, Clone, Copy)]
+pub struct Unlogged;
+
 /// Middleware, inside the span that [`trace`] opens and outside the
 /// timeout, so that it sees the timeout's 503s: runs the request with
 /// error reports of its own, then records how it ended on its span and
 /// in the metrics. A response the server failed, a 5xx, marks the span
-/// as an error and is logged at `WARN`. What caused it, such as an
-/// internal error, is logged at `ERROR` where it happened.
+/// as an error and is logged at `WARN`, unless it is [`Unlogged`]. What
+/// caused it, such as an internal error, is logged at `ERROR` where it
+/// happened.
 pub async fn observe(State(metrics): State<HttpMetrics>, request: Request, next: Next) -> Response {
     let started = Instant::now();
     let method = method(request.method());
@@ -147,11 +156,13 @@ pub async fn observe(State(metrics): State<HttpMetrics>, request: Request, next:
         if status.is_server_error() {
             span.record("otel.status_code", "ERROR");
             span.record("error.type", status.as_str());
-            tracing::warn!(
-                status = status.as_u16(),
-                latency_ms = took.as_secs_f64() * 1000.0,
-                "the request failed"
-            );
+            if response.extensions().get::<Unlogged>().is_none() {
+                tracing::warn!(
+                    status = status.as_u16(),
+                    latency_ms = took.as_secs_f64() * 1000.0,
+                    "the request failed"
+                );
+            }
         }
         metrics.record(method, route.as_deref(), status, took);
         response
@@ -211,7 +222,7 @@ fn request_id(request: &Request) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use axum::{Router, body::Body, middleware, routing::get};
+    use axum::{Extension, Router, body::Body, middleware, routing::get};
     use opentelemetry::{
         global,
         metrics::MeterProvider as _,
@@ -262,6 +273,10 @@ mod tests {
         let router = Router::new()
             .route("/orders/{id}", get(|| async { "an order" }))
             .route("/fail", get(|| async { StatusCode::INTERNAL_SERVER_ERROR }))
+            .route(
+                "/fail-again",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, Extension(Unlogged)) }),
+            )
             .layer(
                 ServiceBuilder::new()
                     .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
@@ -396,33 +411,37 @@ mod tests {
         );
     }
 
+    /// Whether or not it is logged: what is left out of the log is counted
+    /// (`rate_limits.rs` shows what is).
     #[tokio::test]
     async fn a_request_the_server_fails_is_an_error() {
-        let observed = observed();
+        for route in ["/fail", "/fail-again"] {
+            let observed = observed();
 
-        let status = observed.call("GET", "/fail", &[]).await;
+            let status = observed.call("GET", route, &[]).await;
 
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        let span = observed.span();
-        assert!(
-            matches!(span.status, Status::Error { .. }),
-            "{:?}",
-            span.status
-        );
-        assert_eq!(attribute(&span, "error.type").as_deref(), Some("500"));
-        assert_eq!(
-            observed.durations(),
-            [(
-                pairs(&[
-                    ("error.type", "500"),
-                    ("http.request.method", "GET"),
-                    ("http.response.status_code", "500"),
-                    ("http.route", "/fail"),
-                    ("url.scheme", "http"),
-                ]),
-                1
-            )]
-        );
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            let span = observed.span();
+            assert!(
+                matches!(span.status, Status::Error { .. }),
+                "{:?}",
+                span.status
+            );
+            assert_eq!(attribute(&span, "error.type").as_deref(), Some("500"));
+            assert_eq!(
+                observed.durations(),
+                [(
+                    pairs(&[
+                        ("error.type", "500"),
+                        ("http.request.method", "GET"),
+                        ("http.response.status_code", "500"),
+                        ("http.route", route),
+                        ("url.scheme", "http"),
+                    ]),
+                    1
+                )]
+            );
+        }
     }
 
     #[tokio::test]

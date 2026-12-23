@@ -61,17 +61,18 @@ impl Windows {
 
     /// Drops the closed windows once there are twice as many keys as after
     /// the last time, or the most there may be: a scan costs, spread over
-    /// the attempts that grew the map, a constant amount each. So when more
-    /// than half of the most are open, the scan drops them all, or the next
-    /// one would come too soon.
+    /// the attempts that grew the map, a constant amount each. So when
+    /// there are the most there may be, and more than half are open, the
+    /// scan drops them all, or the next one would come too soon.
     fn prune(&mut self, now: Instant) {
         let most = self.most.unwrap_or(usize::MAX);
-        if self.open.len() < self.prune_at.max(Self::MIN_PRUNE).min(most) {
+        let held = self.open.len();
+        if held < self.prune_at.max(Self::MIN_PRUNE).min(most) {
             return;
         }
         self.open.retain(|_, window| window.ends > now);
         let open = self.open.len();
-        if open > most / 2 {
+        if held >= most && open > most / 2 {
             tracing::warn!(
                 open,
                 most,
@@ -491,5 +492,38 @@ end }}
             attempt(n, long).await;
             assert!(held() <= 100);
         }
+    }
+
+    #[tokio::test]
+    async fn a_store_with_a_most_starts_no_count_again_before_it_is_full() {
+        // The scans on the way there, at 1024 and 2048 keys, find them all
+        // open, and at the second, that is more than half of the most.
+        let most = 3 * Windows::MIN_PRUNE;
+        let limiter = InMemoryAttemptLimiter::holding_at_most(most);
+        let keys = AttemptKeys::random();
+        let attempt = async |n: usize| {
+            let limit = AttemptLimit {
+                key: keys.principal(AttemptFlow::SignIn, Uuid::from_u128(n as u128)),
+                limit: Limit {
+                    max: NonZeroU32::MIN,
+                    window: TimeDelta::hours(1),
+                },
+            };
+            limiter
+                .attempt(AttemptFlow::SignIn, &[limit])
+                .await
+                .unwrap()
+        };
+        let held = || limiter.windows.lock().unwrap().open.len();
+
+        for n in 0..most - 1 {
+            assert_eq!(attempt(n).await, Attempt::Allowed);
+        }
+        assert!(matches!(attempt(0).await, Attempt::Refused { .. }));
+        assert_eq!(attempt(most - 1).await, Attempt::Allowed);
+        assert_eq!(held(), most);
+
+        assert_eq!(attempt(0).await, Attempt::Allowed, "full, it starts again");
+        assert_eq!(held(), 1);
     }
 }
