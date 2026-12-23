@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use async_graphql_axum::GraphQLResponse;
 use axum::{
-    Router,
+    Extension, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Request, State},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
@@ -29,7 +29,7 @@ use crate::{
     observability::{self, HttpMetrics},
     openapi::{self, OPENAPI_PATH, openapi_json},
     rate_limits::{self, RequestLimits, RouteLimit},
-    read_your_writes::{self, GRAPHQL_PATH, Wrote},
+    read_your_writes::{self, FollowsWrites, GRAPHQL_PATH, Wrote},
 };
 
 /// The largest body a route reads, in bytes, but uploads, which take up to
@@ -313,19 +313,21 @@ fn cors(origins: Vec<HeaderValue>) -> Option<CorsLayer> {
 /// The operations share one `web::CostlyCalls`, so the request runs one
 /// field that checks a password or sends an email.
 ///
-/// A request that holds a mutation reads from the writers, every operation
-/// of its batch included, and says that it may have written ([`Wrote`]),
-/// so that its caller's next reads go to the writers too: its `POST` alone
-/// does not tell, as a query comes in one as well.
+/// A request that holds a mutation says that it may have written
+/// ([`Wrote`]), so that its caller's next reads go to the writers: its
+/// `POST` alone does not tell, as a query comes in one as well. Where they
+/// do ([`FollowsWrites`]), it reads from the writers itself, every operation
+/// of its batch included.
 async fn graphql(
     State(schema): State<AppSchema>,
     CurrentActor(actor): CurrentActor,
+    follows_writes: Option<Extension<FollowsWrites>>,
     web::Bytes(body): web::Bytes,
 ) -> Result<Response, ApiError> {
     let mut operations = read_operations(&body).await?;
     let mutates = holds_mutation(&mut operations);
     let execution = schema.execute_batch(operations.data(actor).data(CostlyCalls::default()));
-    let response: GraphQLResponse = if mutates {
+    let response: GraphQLResponse = if mutates && follows_writes.is_some() {
         reading_from_writer(execution).await
     } else {
         execution.await

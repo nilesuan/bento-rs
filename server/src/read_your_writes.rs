@@ -16,6 +16,15 @@ use platform::database::{ReadYourWrites, reading_from_writer};
 /// with [`Wrote`].
 pub const GRAPHQL_PATH: &str = "/graphql";
 
+/// Put in a request's extensions by [`follow_writes`] when it follows its
+/// caller's writes. The handler of a request that may write though its
+/// method does not say so, a `POST /graphql` that holds a mutation, then
+/// has it read from the writers, as the middleware does with the others.
+/// Without it, as where no windows are kept, that request reads from the
+/// replicas, as every other does.
+#[derive(Debug, Clone, Copy)]
+pub struct FollowsWrites;
+
 /// Put in a response's extensions by a handler whose request may have
 /// written though its method does not say so: a `POST /graphql` that held
 /// a mutation.
@@ -26,9 +35,9 @@ pub struct Wrote;
 /// open, and opens it after each request of theirs that may have written
 /// ([`may_write`], [`opens_window`]). A request that may write reads from
 /// the writers too, so that what it reads once it has written shows the
-/// write, as a mutation's answer does. The operations batched with a
-/// mutation read from the writers as well, but run beside it, so they may
-/// not see its write.
+/// write, as a mutation's answer does: GraphQL's handler sees to that
+/// ([`FollowsWrites`]). The operations batched with a mutation read from
+/// the writers as well, but run beside it, so they may not see its write.
 ///
 /// It does nothing for an anonymous caller, who has no id to keep a window
 /// under, or without `windows`, which [`Resources::read_your_writes`] leaves
@@ -39,7 +48,7 @@ pub struct Wrote;
 /// [`Resources::read_your_writes`]: platform::resources::Resources::read_your_writes
 pub async fn follow_writes(
     State(windows): State<Option<ReadYourWrites>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let caller = request
@@ -49,6 +58,7 @@ pub async fn follow_writes(
     let (Some(windows), Some(caller)) = (windows, caller) else {
         return next.run(request).await;
     };
+    request.extensions_mut().insert(FollowsWrites);
     let writes = may_write(request.method(), request.uri().path());
     let response = if writes || windows.must_read_writer(caller).await {
         reading_from_writer(next.run(request)).await
@@ -82,7 +92,13 @@ fn opens_window(may_write: bool, response: &Response) -> bool {
 mod tests {
     use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
-    use axum::{Router, body::Body, http::StatusCode, middleware, routing::get};
+    use axum::{
+        Extension, Router,
+        body::Body,
+        http::StatusCode,
+        middleware,
+        routing::{get, post},
+    };
     use http_body_util::BodyExt as _;
     use platform::{
         cache::MemoryCache,
@@ -140,6 +156,38 @@ mod tests {
             assert!(!opens_window(true, &response(status, false)), "{status}");
             assert!(!opens_window(false, &response(status, true)), "{status}");
         }
+    }
+
+    #[tokio::test]
+    async fn graphqls_handler_is_told_that_writes_are_followed_only_where_their_caller_has_windows()
+    {
+        let told = async |windows: Option<ReadYourWrites>, caller: Actor| {
+            let handler = |follows: Option<Extension<FollowsWrites>>| async move {
+                match follows {
+                    Some(_) => StatusCode::OK,
+                    None => StatusCode::NO_CONTENT,
+                }
+            };
+            let app = Router::new()
+                .route(GRAPHQL_PATH, post(handler))
+                .layer(middleware::from_fn_with_state(windows, follow_writes));
+            let mut request = Request::post(GRAPHQL_PATH)
+                .body(Body::empty())
+                .expect("a request");
+            request.extensions_mut().insert(caller);
+            let answer = app.oneshot(request).await.expect("an answer");
+            answer.status() == StatusCode::OK
+        };
+        let windows =
+            ReadYourWrites::new(Arc::new(MemoryCache::default()), Duration::from_secs(60));
+        let ada = Actor::user(Uuid::from_u128(1));
+
+        assert!(told(Some(windows.clone()), ada.clone()).await);
+        assert!(!told(None, ada).await, "no windows are kept");
+        assert!(
+            !told(Some(windows), Actor::anonymous()).await,
+            "an anonymous caller has none"
+        );
     }
 
     #[tokio::test]

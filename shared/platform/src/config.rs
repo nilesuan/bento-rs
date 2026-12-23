@@ -1075,9 +1075,23 @@ impl Config {
         Ok(config)
     }
 
+    /// Whether callers' windows of read-your-writes are kept: where a module
+    /// reads from a replica, unless `DATABASE_READ_YOUR_WRITES_SECS` is 0.
+    /// They are kept on the central cache's writer, if there is one, so the
+    /// server then connects to it even where every module has a cache of its
+    /// own.
+    pub fn keeps_read_your_writes(&self) -> bool {
+        let replica = self
+            .modules
+            .values()
+            .any(|module| module.database.reader.url != module.database.writer.url);
+        replica && !self.database.read_your_writes.is_zero()
+    }
+
     /// The settings that would put a secret on the network in clear, to a
     /// host off this machine, each named once, in the order of their names:
-    /// the URL of each cache server that a module uses, when it is
+    /// the URL of each cache server that a module uses, or that keeps
+    /// callers' windows of read-your-writes, when it is
     /// `redis://` or `valkey://` and holds a password, which then goes with
     /// every entry; and `APP_WEB_URL` when it is `http`, since each link in
     /// an email carries a token there. `unix://`, `redis+unix://` and
@@ -1090,13 +1104,19 @@ impl Config {
     /// credentials over `http` to the OTLP endpoints and `SENTRY_DSN`.
     pub fn sent_in_clear(&self) -> Vec<SentInClear> {
         let mut found = BTreeMap::new();
-        let caches = self
+        let modules = self
             .modules
             .values()
-            .filter_map(|module| module.cache.as_ref());
+            .filter_map(|module| module.cache.as_ref())
+            .flat_map(|cache| [&cache.writer, &cache.reader]);
+        let windows = self
+            .cache
+            .as_ref()
+            .filter(|_| self.keeps_read_your_writes())
+            .map(|central| &central.writer);
         // A module reuses the central cache's endpoints, and a cache
         // without a replica reads from its writer: each is named once.
-        for endpoint in caches.flat_map(|cache| [&cache.writer, &cache.reader]) {
+        for endpoint in modules.chain(windows) {
             let in_clear = reqwest::Url::parse(&endpoint.url).is_ok_and(|url| {
                 matches!(url.scheme(), "redis" | "valkey") && password_off_machine(&url)
             });
@@ -3105,18 +3125,21 @@ mod tests {
         );
     }
 
+    /// The settings that a start warns of with `vars`, by name.
+    fn named_as_sent_in_clear(vars: &[(&str, &str)]) -> Vec<String> {
+        let mut all = vec![DATABASE, SECRET];
+        all.extend_from_slice(vars);
+        config(&all)
+            .expect("accepted, to be warned of")
+            .sent_in_clear()
+            .into_iter()
+            .map(|setting| setting.variable)
+            .collect()
+    }
+
     #[test]
     fn settings_that_would_put_a_secret_on_the_network_in_clear_are_named_once_each() {
-        let named = |vars: &[(&str, &str)]| {
-            let mut all = vec![DATABASE, SECRET];
-            all.extend_from_slice(vars);
-            config(&all)
-                .expect("accepted, to be warned of")
-                .sent_in_clear()
-                .into_iter()
-                .map(|setting| setting.variable)
-                .collect::<Vec<_>>()
-        };
+        let named = named_as_sent_in_clear;
 
         // Both modules, orders and files, write and read there.
         assert_eq!(
@@ -3182,6 +3205,41 @@ mod tests {
         assert!(warning.contains("rediss://"), "{warning}");
         assert!(!warning.contains(":secret@"), "{warning}");
         assert!(!warning.contains("files-cache"), "{warning}");
+    }
+
+    #[test]
+    fn a_central_cache_that_only_keeps_callers_windows_is_named_while_it_keeps_them() {
+        // Each module has a cache of its own, reached over TLS.
+        let own_caches = [
+            ("CACHE_URL", "redis://:secret@cache.example.com:6379"),
+            ("CACHE_READ_URL", "redis://:secret@replica.example.com:6379"),
+            ("ORDERS_CACHE_URL", "rediss://:secret@orders-cache:6380"),
+            ("FILES_CACHE_URL", "rediss://:secret@files-cache:6380"),
+        ];
+        let named =
+            |vars: &[(&str, &str)]| named_as_sent_in_clear(&[&own_caches[..], vars].concat());
+        let replica = ("DATABASE_READ_URL", "postgres://replica/app");
+
+        assert_eq!(
+            named(&[]),
+            Vec::<String>::new(),
+            "nothing connects to the central one"
+        );
+        assert_eq!(
+            named(&[replica]),
+            ["CACHE_URL"],
+            "its writer keeps the windows, never its replica"
+        );
+        assert_eq!(
+            named(&[("FILES_DATABASE_READ_URL", "postgres://files-replica/app")]),
+            ["CACHE_URL"],
+            "for one module's own replica too"
+        );
+        assert_eq!(
+            named(&[replica, ("DATABASE_READ_YOUR_WRITES_SECS", "0")]),
+            Vec::<String>::new(),
+            "no windows are kept"
+        );
     }
 
     #[test]

@@ -227,18 +227,51 @@ mod postgres {
             response["data"].clone()
         }
 
+        /// The ids of the orders of `customer` that `caller` lists in the
+        /// batch in which they place an order of their own. The operations
+        /// of a batch run at once, so whether the list holds that one too is
+        /// up to chance: `customer` is someone else.
+        async fn listed_beside_a_mutation(
+            &self,
+            caller: &Caller,
+            customer: &Caller,
+        ) -> Vec<String> {
+            assert_ne!(caller.id, customer.id);
+            let batch = json!([
+                { "query": "mutation { placeOrder(input: { totalCents: 700 }) { id } }" },
+                {
+                    "query": "query($customer: UUID) { orders(customerId: $customer) { nodes { id } } }",
+                    "variables": { "customer": customer.id },
+                },
+            ]);
+            let (status, answers) = self
+                .send(Method::POST, "/graphql", Some(caller), Some(batch))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{answers}");
+            assert!(
+                answers[0]["errors"].is_null() && answers[1]["errors"].is_null(),
+                "{answers}"
+            );
+            ids(&answers[1]["data"]["orders"]["nodes"])
+        }
+
         /// The ids of the orders of `customer` that `caller` lists.
         async fn listed(&self, caller: &Caller, customer: &Caller) -> Vec<String> {
             let uri = format!("/api/v1/orders?customerId={}", customer.id);
             let (status, page) = self.send(Method::GET, &uri, Some(caller), None).await;
             assert_eq!(status, StatusCode::OK, "{page}");
-            page["items"]
-                .as_array()
-                .expect("a page")
-                .iter()
-                .map(|order| order["id"].as_str().expect("an id").to_owned())
-                .collect()
+            ids(&page["items"])
         }
+    }
+
+    /// The ids of `orders`, a page of them.
+    fn ids(orders: &Value) -> Vec<String> {
+        orders
+            .as_array()
+            .expect("a page")
+            .iter()
+            .map(|order| order["id"].as_str().expect("an id").to_owned())
+            .collect()
     }
 
     fn run(test: impl std::future::Future<Output = ()>) {
@@ -315,28 +348,9 @@ mod postgres {
                 "Grace has written nothing, so her lists read the replica"
             );
 
-            // Grace places an order, and in the same batch lists Ada's,
-            // placed before it. The operations of a batch run at once, so
-            // the list may not see Grace's own order, but it reads the
-            // writer, which holds Ada's.
-            let batch = json!([
-                { "query": "mutation { placeOrder(input: { totalCents: 700 }) { id } }" },
-                {
-                    "query": "query($customer: UUID) { orders(customerId: $customer) { nodes { id } } }",
-                    "variables": { "customer": ada.id },
-                },
-            ]);
-            let (status, answers) = app
-                .send(Method::POST, "/graphql", Some(&grace), Some(batch))
-                .await;
-            assert_eq!(status, StatusCode::OK, "{answers}");
-            assert!(
-                answers[0]["errors"].is_null() && answers[1]["errors"].is_null(),
-                "{answers}"
-            );
             assert_eq!(
-                answers[1]["data"]["orders"]["nodes"],
-                json!([{ "id": order }]),
+                app.listed_beside_a_mutation(&grace, &ada).await,
+                [order],
                 "an operation batched with a mutation reads the writer"
             );
         });
@@ -351,10 +365,16 @@ mod postgres {
         run(async {
             let app = TestApp::start(&writer, Some(&replica), Some("0")).await;
             let ada = app.sign_up("ada@example.com").await;
+            let grace = app.admin("grace@example.com").await;
 
             app.place_order(&ada).await;
 
             assert_eq!(app.listed(&ada, &ada).await, Vec::<String>::new());
+            assert_eq!(
+                app.listed_beside_a_mutation(&grace, &ada).await,
+                Vec::<String>::new(),
+                "nor does an operation batched with a mutation read the writer"
+            );
             assert!(app.windows.is_none(), "no window is kept or asked about");
         });
     }

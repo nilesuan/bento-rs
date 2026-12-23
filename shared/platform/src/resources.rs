@@ -133,15 +133,10 @@ impl Resources {
                 },
             );
         }
-        let window = config.database.read_your_writes;
-        let replica = config
-            .modules
-            .values()
-            .any(|module| module.database.reader.url != module.database.writer.url);
-        if replica && !window.is_zero() {
+        if config.keeps_read_your_writes() {
             connections.resources.read_your_writes = Some(connections.read_your_writes(
                 config.cache.as_ref().map(|endpoints| &endpoints.writer),
-                window,
+                config.database.read_your_writes,
             )?);
         }
         Ok(connections.resources)
