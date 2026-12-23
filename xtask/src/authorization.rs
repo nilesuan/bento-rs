@@ -272,7 +272,10 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              that the caller cannot name, that only a trait gives, or whose `self` the call \
              does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
              method, or for `self.get_order.check(…)` on a field typed `GetOrder`, whatever the \
-             caller takes, or a type that the check cannot name. Nor does a method of an `impl` \
+             caller takes, or a type that the check cannot name. Nor does a call by a name that \
+             is not all ASCII, or through one: rustc compares names after Unicode's \
+             normalization, NFC, which the check does not, so it cannot tell which binding or \
+             item such a name is. Nor does a method of an `impl` \
              that names its type with type arguments, as `impl<R: OrderRepository> GetOrder<R>` \
              does, even the use case's own, called as `self.check(…)` or `Self::check(…)`, nor \
              `impl GetOrder`'s, where `struct GetOrder<R = PgOrders>` makes it `impl \
@@ -5063,11 +5066,14 @@ impl Other {
             (kelvin, "checK", kelvin),
         ] {
             let found = problems(&[("get_invoice", &calling(declared, bound, called))]);
-            if found.len() != 1 {
-                wrong.push(format!(
-                    "{declared:?} {bound:?} {called:?}: {}",
-                    found.len()
-                ));
+            // The refusal says why, where the call's own name is the one
+            // that is not all ASCII.
+            let said = called.replace('\u{212a}', "K").is_ascii()
+                || found
+                    .first()
+                    .is_some_and(|found| found.contains("a call by a name that is not all ASCII"));
+            if found.len() != 1 || !said {
+                wrong.push(format!("{declared:?} {bound:?} {called:?}: {found:?}"));
             }
         }
         // A name that is all ASCII, apart from one that NFC makes it, is
