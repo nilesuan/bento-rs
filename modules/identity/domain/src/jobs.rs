@@ -20,10 +20,12 @@ use uuid::Uuid;
 /// hours after the revocation at most. Under the jobs' waits, 15 seconds
 /// after the first failed try, twice as long after each that follows, up
 /// to an hour, each cut by up to half, the tenth try comes at least 61
-/// minutes and 56 seconds after the first, and the twelfth more than two
-/// hours after it: so a job ends, listed or with nothing left to list,
-/// before it runs out of tries, and never waits dead for an admin, even on
-/// a worker whose clock is behind.
+/// minutes and 56 seconds after the first, and the twelfth at least 2
+/// hours, 1 minute and 59 seconds after it, which is at least an hour and
+/// 59 seconds after the entries would have expired: so a job ends, listed
+/// or with nothing left to list, before it runs out of tries, and never
+/// waits dead for an admin, even on a worker whose clock is up to an hour
+/// behind the flow's.
 pub const LIST_REVOKED_TOKENS: JobKind =
     JobKind::new("identity:ListRevokedTokens").with_max_attempts(12);
 
