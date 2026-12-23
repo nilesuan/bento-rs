@@ -29,7 +29,7 @@ fn snapshot_path() -> std::path::PathBuf {
 /// The document, parsed. The tests read the generated one, which the
 /// snapshot test holds equal to `server/openapi.json`, so that they never
 /// read the file while `UPDATE_SNAPSHOTS` rewrites it.
-pub(crate) async fn document() -> Value {
+pub async fn document() -> Value {
     serde_json::from_str(&generated().await).expect("the document is JSON")
 }
 
@@ -39,7 +39,7 @@ const METHODS: [&str; 8] = [
 ];
 
 /// Each operation of the document: its path, its method and the operation.
-pub(crate) fn operations(document: &Value) -> Vec<(String, String, Value)> {
+pub fn operations(document: &Value) -> Vec<(String, String, Value)> {
     let paths = document["paths"].as_object().expect("paths");
     let mut operations = Vec::new();
     for (path, item) in paths {
