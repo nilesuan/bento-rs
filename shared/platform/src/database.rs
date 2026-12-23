@@ -4,10 +4,7 @@ use std::{
     future::Future,
     mem,
     num::NonZeroU32,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -109,18 +106,16 @@ pub async fn reading_from_writer<F: Future>(future: F) -> F::Output {
 /// caller's next lists may miss what they wrote, once the cache can be
 /// read. The two fail apart: a server out of memory, or whose ACL allows
 /// `GET` alone, answers reads and refuses windows. Each is logged at
-/// `WARN` as it starts and at `INFO` as it ends.
+/// `WARN` as it starts and at `INFO` as it ends ([`Failing`]).
 ///
 /// Cloning is cheap: clones share the cache.
 #[derive(Clone)]
 pub struct ReadYourWrites {
     cache: Arc<dyn Cache>,
     window: Duration,
-    /// Whether the cache failed the last time a window was asked about,
-    /// and the last time one was opened, so that each is logged as it
-    /// starts and as it ends, rather than for each request.
-    unread: Arc<AtomicBool>,
-    unopened: Arc<AtomicBool>,
+    /// Whether windows cannot be read, and whether they cannot be opened.
+    unread: Arc<Failing>,
+    unopened: Arc<Failing>,
 }
 
 impl ReadYourWrites {
@@ -154,11 +149,11 @@ impl ReadYourWrites {
         // An error's `Debug` says what failed, naming the cache's variable,
         // never its URL.
         match opened {
-            Ok(()) if self.unopened.swap(false, Ordering::Relaxed) => tracing::info!(
+            Ok(()) if self.unopened.ends(Instant::now()) => tracing::info!(
                 "callers' windows of read-your-writes are opened again, as they write"
             ),
             Ok(()) => {}
-            Err(err) if !self.unopened.swap(true, Ordering::Relaxed) => tracing::warn!(
+            Err(err) if self.unopened.starts(Instant::now()) => tracing::warn!(
                 error = ?err,
                 "callers' windows of read-your-writes cannot be opened: until the cache keeps \
                  them, a signed-in caller's lists may miss what they just wrote"
@@ -172,12 +167,12 @@ impl ReadYourWrites {
     pub async fn must_read_writer(&self, principal: Uuid) -> bool {
         let window = self.cache.get(&principal.to_string()).await;
         match &window {
-            Ok(_) if self.unread.swap(false, Ordering::Relaxed) => tracing::info!(
+            Ok(_) if self.unread.ends(Instant::now()) => tracing::info!(
                 "callers' windows of read-your-writes can be read again: lists outside them \
                  read from the replicas"
             ),
             Ok(_) => {}
-            Err(err) if !self.unread.swap(true, Ordering::Relaxed) => tracing::warn!(
+            Err(err) if self.unread.starts(Instant::now()) => tracing::warn!(
                 error = ?err,
                 "callers' windows of read-your-writes cannot be read: until the cache answers, \
                  every signed-in caller's lists read from the writers"
@@ -189,6 +184,40 @@ impl ReadYourWrites {
         }
         // Open, unless the cache says that it is not.
         !matches!(window, Ok(None))
+    }
+}
+
+/// Whether something keeps failing, so that it is logged as it starts and
+/// as it ends, not for each request.
+///
+/// It ends with the first success once none has failed for
+/// [`QUIET`](Self::QUIET). A cache server that is asked for more than it
+/// keeps up with fails some requests and answers others, by turns: with the
+/// next success as the end, whoever sends the most requests would decide
+/// how much is logged.
+#[derive(Debug, Default)]
+struct Failing {
+    /// When it last failed, until it has ended.
+    last: Mutex<Option<Instant>>,
+}
+
+impl Failing {
+    const QUIET: Duration = Duration::from_secs(5);
+
+    /// Whether the failure at `now` is the first.
+    fn starts(&self, now: Instant) -> bool {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(now)
+            .is_none()
+    }
+
+    /// Whether the success at `now` is its end.
+    fn ends(&self, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        last.take_if(|last| now.duration_since(*last) >= Self::QUIET)
+            .is_some()
     }
 }
 
@@ -743,7 +772,7 @@ pub async fn list_changes(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
     use kernel::CursorKey as _;
@@ -923,7 +952,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn while_the_cache_fails_every_callers_reads_go_to_the_writer() {
         let cache = Arc::new(Flaky::default());
         let windows = ReadYourWrites::new(cache.clone(), Duration::from_secs(60));
@@ -946,6 +975,7 @@ mod tests {
             );
 
             cache.down.store(false, Ordering::Relaxed);
+            tokio::time::advance(Failing::QUIET).await;
             assert!(!windows.must_read_writer(ADA).await, "her window was lost");
             assert_logged(&logged, &[("INFO", &["can be read again"])]);
             windows.wrote(ADA).await;
@@ -956,7 +986,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_cache_that_refuses_windows_but_answers_reads_is_logged_once() {
         let cache = Arc::new(Flaky::default());
         let windows = ReadYourWrites::new(cache.clone(), Duration::from_secs(60));
@@ -974,9 +1004,55 @@ mod tests {
             );
 
             cache.full.store(false, Ordering::Relaxed);
+            tokio::time::advance(Failing::QUIET).await;
             windows.wrote(ADA).await;
             assert!(windows.must_read_writer(ADA).await);
             assert_logged(&logged, &[("INFO", &["are opened again"])]);
+        }
+        .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+        .await;
+    }
+
+    /// As one that is asked for more than it keeps up with does. Otherwise
+    /// each turn would be logged, as often as requests make one.
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_that_fails_by_turns_is_logged_as_that_starts_and_once_it_is_over() {
+        let cache = Arc::new(Flaky::default());
+        let windows = ReadYourWrites::new(cache.clone(), Duration::from_secs(60));
+        let logged = Logged::default();
+        let ask = async || {
+            windows.wrote(ADA).await;
+            windows.must_read_writer(ADA).await;
+        };
+
+        async {
+            for turn in 0..100 {
+                cache.down.store(turn % 2 == 0, Ordering::Relaxed);
+                ask().await;
+                tokio::time::advance(Duration::from_millis(100)).await;
+            }
+            assert_logged(
+                &logged,
+                &[
+                    ("WARN", &["cannot be opened"]),
+                    ("WARN", &["cannot be read"]),
+                ],
+            );
+
+            // The last failure was 200 ms ago.
+            let almost = Failing::QUIET - Duration::from_millis(201);
+            tokio::time::advance(almost).await;
+            ask().await;
+            assert_logged(&logged, &[]);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            ask().await;
+            assert_logged(
+                &logged,
+                &[
+                    ("INFO", &["are opened again"]),
+                    ("INFO", &["can be read again"]),
+                ],
+            );
         }
         .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
         .await;
