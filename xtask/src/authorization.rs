@@ -203,11 +203,16 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              does, even the use case's own, called as `self.check(…)` or `Self::check(…)`, nor \
              `impl GetOrder`'s, where `struct GetOrder<R = PgOrders>` makes it `impl \
              GetOrder<PgOrders>`: the check does not compare the type arguments of `impl`s, and \
-             a method of `impl GetOrder<u8>` is not every value's. Instead, call the function by \
-             its path from `crate`, where it is defined, or a method that its type's own `impl` \
-             gives in every build, one that names the type without type arguments and takes \
-             `self` as the caller does, where the type is a struct, an enum or a union declared \
-             without type or const parameters, lifetimes aside, or ask in the use case itself. \
+             a method of `impl GetOrder<u8>` is not every value's. Nor does a call through \
+             `self` or `Self` in an `impl` for a reference or a pointer to the type, as `impl \
+             Queries for Arc<GetOrder>`: `Self` is the pointer, and a trait's method that the \
+             pointer has, as `impl<T> Check for T` gives one, comes before the type's own; call \
+             it there by the type's name, `GetOrder::check(self, …)`. Instead, call the \
+             function by its path from `crate`, where it is defined, or a method that its \
+             type's own `impl` gives in every build, one that names the type without type \
+             arguments and takes `self` as the caller does, where the \
+             type is a struct, an enum or a union declared without type or const parameters, \
+             lifetimes aside, or ask in the use case itself. \
              A generic use case, even one whose parameters all have defaults, asks in itself, \
              or calls a function of its module that takes the authorizer, by its path from \
              `crate`: `crate::get_order::check(self.authorizer.as_ref(), actor).await?`. If it \
@@ -339,6 +344,14 @@ enum Of {
     /// By a path, as its module writes it: `["GetOrder"]`, or `["crate",
     /// "orders", "GetOrder"]`.
     Path(Vec<String>),
+    /// By a reference or a pointer to the type that the path names, as
+    /// `impl Queries for Arc<GetOrder>` or `&GetOrder` does. `Self` is the
+    /// pointer, which has no method of the type's, and a trait's method that
+    /// the pointer has, as `impl<T> Check for T` gives it, answers
+    /// `self.check(…)` before the type's own: no call through `self` or
+    /// `Self` there reaches a method of the type. `self.field` is still the
+    /// type's field, through `Deref`.
+    Pointer(Vec<String>),
     /// By no path of the crate, as [`Owner::Unnamed`]; with the name that a
     /// message gives it.
     Unnamed(String),
@@ -431,7 +444,7 @@ impl Function {
     /// Its name, after its type's if it is a method: `GetOrder::execute`.
     fn name(&self) -> String {
         let owner = match &self.owner {
-            Some(Of::Path(path)) => path.last(),
+            Some(Of::Path(path) | Of::Pointer(path)) => path.last(),
             Some(Of::Unnamed(name)) => Some(name),
             None => None,
         };
@@ -479,10 +492,16 @@ impl Code {
                 }
                 syn::Item::Impl(block) if integrations::compiled(&block.attrs, build) => {
                     // An `impl` whose type the check cannot name still has
-                    // entry points, though no call through its type asks.
+                    // entry points, though no call through its type asks;
+                    // nor does one through `self` or `Self` in an `impl` for
+                    // a pointer to the type.
                     let owner = match type_path(&block.self_ty) {
-                        Some(path) if !generic(&block.generics, &path) => Of::Path(path),
-                        _ => Of::Unnamed(label(&block.self_ty)),
+                        Some(path) if generic(&block.generics, &path) => {
+                            Of::Unnamed(label(&block.self_ty))
+                        }
+                        Some(path) if pointer(&block.self_ty) => Of::Pointer(path),
+                        Some(path) => Of::Path(path),
+                        None => Of::Unnamed(label(&block.self_ty)),
                     };
                     let kind = if block.trait_.is_none()
                         && matches!(owner, Of::Path(_))
@@ -765,7 +784,7 @@ impl Code {
     /// follow it, any of its last name, or any at all.
     fn owner(&self, function: &Function) -> Option<Owner> {
         Some(match function.owner.as_ref()? {
-            Of::Path(path) => match self.types_at(&function.module, path, 0) {
+            Of::Path(path) | Of::Pointer(path) => match self.types_at(&function.module, path, 0) {
                 Some(types) => Owner::Known(types),
                 None => Owner::Unknown(path.last().cloned().unwrap_or_default()),
             },
@@ -790,8 +809,13 @@ impl Code {
             // Rust takes the first method, of the type's own then of a trait
             // in scope, that takes `self` as the call passes it, then by
             // reference, then by `&mut`: one of the type's own comes first
-            // only where it takes `self` as the caller does.
+            // only where it takes `self` as the caller does. In an `impl` for
+            // a pointer to the type, a trait's method that the pointer has
+            // comes before any of the type's.
             Call::OnSelf(name) => {
+                if matches!(caller.owner, Some(Of::Pointer(_))) {
+                    return None;
+                }
                 let takes = match caller.receiver {
                     Receiver::Value | Receiver::Shared | Receiver::Unique => {
                         std::slice::from_ref(&caller.receiver)
@@ -857,8 +881,14 @@ impl Code {
         match qualifier {
             [] => self.bare(module, name, 0),
             // A path takes the type's own function first, however it takes
-            // `self`.
-            [only] if only == "Self" => self.methods(owner?, name, module, None, owners),
+            // `self`. In an `impl` for a pointer to the type, `Self` is the
+            // pointer, which has none of the type's.
+            [only] if only == "Self" => {
+                if matches!(caller.owner, Some(Of::Pointer(_))) {
+                    return None;
+                }
+                self.methods(owner?, name, module, None, owners)
+            }
             _ => match self.absolute(module, qualifier, 0) {
                 // A function of a module of the crate, as a call of its name
                 // there finds it, through what the module brings in too.
@@ -1567,6 +1597,28 @@ fn type_path(ty: &syn::Type) -> Option<Vec<String>> {
             )
         }
         _ => None,
+    }
+}
+
+/// Whether `ty` is a reference or a pointer, as `&GetOrder`, `Arc<GetOrder>`,
+/// `Box<GetOrder>` or `Rc<GetOrder>`, around the type that [`type_path`]
+/// gives, rather than that type itself.
+fn pointer(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Reference(_) => true,
+        syn::Type::Paren(inner) => pointer(&inner.elem),
+        syn::Type::Group(inner) => pointer(&inner.elem),
+        syn::Type::Path(path) if path.qself.is_none() => {
+            path.path.segments.last().is_some_and(|last| {
+                ["Arc", "Box", "Rc"].contains(&last.ident.to_string().as_str())
+                    && matches!(
+                        &last.arguments,
+                        syn::PathArguments::AngleBracketed(arguments)
+                            if matches!(arguments.args.first(), Some(syn::GenericArgument::Type(_)))
+                    )
+            })
+        }
+        _ => false,
     }
 }
 
@@ -3181,6 +3233,122 @@ impl<T> Check for T {{
                 found.len(),
                 usize::from(refused),
                 "{checked}{text}{found:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_impl_for_a_pointer_to_a_type_reaches_none_of_its_methods_through_self() {
+        // The review of a92cbab: in `impl Queries for Arc<UseCase>`, `Self`
+        // is an `Arc<UseCase>` and `self` an `&Arc<UseCase>`. A trait in
+        // scope that gives the pointer a `check`, as `impl<T> Check for T`
+        // does, answers `self.check(…)` before `UseCase`'s own, and
+        // `Self::check(…)` reaches only a trait's: with rustc 1.97.0, both ran
+        // the trait's `check`, for `Arc<UseCase>`, `&UseCase`, `Box<UseCase>`
+        // and `Rc<UseCase>`. `UseCase::check(self, …)` ran `UseCase`'s own,
+        // as a path through the type's name takes it first, and
+        // `self.worker` is `UseCase`'s field, through `Deref`.
+        let text = |owner: &str, call: &str| {
+            format!(
+                "\
+use std::{{future::Ready, rc::Rc, sync::Arc}};
+
+use kernel::{{Actor, AppError, Authorizer}};
+
+pub struct UseCase {{
+    authorizer: Arc<dyn Authorizer>,
+}}
+
+impl UseCase {{
+    async fn check(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        {ASK}
+    }}
+}}
+
+{owner} {{
+    async fn execute(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        {call}
+    }}
+}}
+
+/// A `check` that every type has, which asks nothing.
+pub trait Check {{
+    fn check(&self, _: &Actor, _: u64) -> Ready<Result<(), AppError>> {{
+        std::future::ready(Ok(()))
+    }}
+}}
+
+impl<T> Check for T {{}}
+"
+            )
+        };
+        for pointer in ["Arc<UseCase>", "&UseCase", "Box<UseCase>", "Rc<UseCase>"] {
+            let owner = format!("impl Queries for {pointer}");
+            for call in [
+                "self.check(actor, id).await",
+                "Self::check(self, actor, id).await",
+            ] {
+                let text = text(&owner, call);
+                let found = problems(&[("queries", &text)]);
+                assert_eq!(found.len(), 1, "{text}{found:#?}");
+                let line = line_of(&text, "async fn execute");
+                assert!(
+                    found[0].starts_with(&format!(
+                        "{SRC}/queries.rs:{line}: `UseCase::execute` takes"
+                    )),
+                    "{}",
+                    found[0]
+                );
+                for advice in [
+                    "Nor does a call through `self` or `Self` in an `impl` for a reference or a \
+                     pointer to the type, as `impl Queries for Arc<GetOrder>`",
+                    "call it there by the type's name, `GetOrder::check(self, …)`",
+                ] {
+                    assert!(found[0].contains(advice), "{advice}: {}", found[0]);
+                }
+            }
+            // What the message says to write passes, and so does an ask of
+            // its own.
+            for call in ["UseCase::check(self, actor, id).await", ASK] {
+                let text = text(&owner, call);
+                assert_eq!(
+                    problems(&[("queries", &text)]),
+                    Vec::<String>::new(),
+                    "{text}"
+                );
+            }
+            // Through `self`, a field is the type's.
+            let fields = format!(
+                "\
+use crate::checked::Checked;
+
+pub struct UseCase {{
+    worker: Checked,
+}}
+
+{owner} {{
+    async fn execute(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        self.worker.check(actor, id).await
+    }}
+}}
+"
+            );
+            assert_eq!(
+                problems(&[("checked", &checked("")), ("queries", &fields)]),
+                Vec::<String>::new(),
+                "{fields}"
+            );
+        }
+        // In an `impl` for the type itself, its own `check` comes first.
+        for call in [
+            "self.check(actor, id).await",
+            "Self::check(self, actor, id).await",
+        ] {
+            let text = text("impl Queries for UseCase", call);
+            assert_eq!(
+                problems(&[("queries", &text)]),
+                Vec::<String>::new(),
+                "{text}"
             );
         }
     }
