@@ -24,7 +24,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
   - the extractors `Json`, `Path`, `Query` and `Bytes`;
   - problem details, and GraphQL's errors;
   - `graphql_int`, which sends a wider number as GraphQL's 32-bit `Int`, or a field error when it does not fit, and `NullableIntObject` and `NullableIntConnection`, which then make the object that holds it `null`, alone or in a page, with `NullableIntPropagation` on the schema;
-  - `CurrentActor`;
+  - `CurrentActor`, and `CurrentUser`, which rejects a caller who is not a user (401 anonymous, 403 service account) before the handler runs, so a handler that reads a large body refuses an unauthenticated upload before reading it;
   - `DateTime`, the GraphQL scalar of a `Timestamp`, which writes `+00:00` where REST writes `Z`;
   - `PageDto` and GraphQL connections;
   - `ChangeDto` and `ChangeQuery`, a record of a change and the filters of its list;
