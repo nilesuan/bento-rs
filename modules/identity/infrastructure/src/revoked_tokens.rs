@@ -246,19 +246,25 @@ pub struct RedisRevokedTokens {
 /// token issued since can only have been revoked on that run, which has its
 /// entry, or refused it, which failed what revoked it. It is kept while the
 /// server refuses, so that a client refreshes once for each instance rather
-/// than at each request, and forgotten as soon as the list has begun on the
-/// server: a list that an operator then makes begin again begins anew.
+/// than at each request, and forgotten as soon as this instance finds that
+/// the list has begun on the server: one that was new then, and has lost its
+/// data since, would look the same.
 #[derive(Debug)]
 struct Unwritten {
+    /// The run, and the start that the server had, of another.
     run_id: String,
+    over: Start,
     began: i64,
 }
 
 impl Unwritten {
-    /// The second it is, where it is of the run `run_id`.
-    fn on(unwritten: Option<&Self>, run_id: &str) -> Option<i64> {
+    /// The second it is, where it is of the run that `list` was read from,
+    /// and the server still has the start that it had then. One that has
+    /// another was the replica of a server that the list began on meanwhile,
+    /// and may lack what was listed there last.
+    fn of(unwritten: Option<&Self>, list: &Reading) -> Option<i64> {
         unwritten
-            .filter(|unwritten| unwritten.run_id == run_id)
+            .filter(|unwritten| unwritten.run_id == list.run_id && unwritten.over == list.start)
             .map(|unwritten| unwritten.began)
     }
 }
@@ -394,8 +400,10 @@ impl RedisRevokedTokens {
             return Err(AppError::internal("MGET answered too few values"));
         };
         Ok(Reading {
-            began: began.as_deref().and_then(|began| began.parse().ok()),
-            on_this_run: began_on.as_ref() == Some(&run_id),
+            start: Start {
+                began: began.as_deref().and_then(|began| began.parse().ok()),
+                run_id: began_on.clone(),
+            },
             listed: listed.iter().any(Option::is_some),
             run_id,
         })
@@ -404,8 +412,8 @@ impl RedisRevokedTokens {
     /// Begins the list on the run that `list` was read from, and returns the
     /// second it began in: for this instance alone, where the server refuses
     /// to write it.
-    async fn begin(&self, list: &Reading) -> Result<i64, AppError> {
-        let kept = Unwritten::on(self.unwritten().as_ref(), &list.run_id);
+    async fn begin(&self, list: Reading) -> Result<i64, AppError> {
+        let kept = Unwritten::of(self.unwritten().as_ref(), &list);
         let start = kept.unwrap_or_else(|| Timestamp::now().timestamp());
         let written = self
             .server
@@ -421,13 +429,14 @@ impl RedisRevokedTokens {
         }
         // Of the checks that the server refuses at once, the first keeps
         // where the list began.
-        if let Some(began) = Unwritten::on(unwritten.as_ref(), &list.run_id) {
+        if let Some(began) = Unwritten::of(unwritten.as_ref(), &list) {
             return Ok(began);
         }
         // Never earlier than on the run before, as the script has it.
-        let began = start.max(list.began.unwrap_or(start));
+        let began = start.max(list.start.began.unwrap_or(start));
         *unwritten = Some(Unwritten {
-            run_id: list.run_id.clone(),
+            run_id: list.run_id,
+            over: list.start,
             began,
         });
         warn_that_it_begins_here();
@@ -445,15 +454,29 @@ impl RedisRevokedTokens {
 
 /// What one round trip reads of the list in Redis.
 struct Reading {
-    /// The second the list began, on whichever run of its server.
-    began: Option<i64>,
-    /// Whether it began on the run that answered: if not, entries may be
-    /// missing.
-    on_this_run: bool,
+    start: Start,
     /// Whether one of the entries asked for is on the list.
     listed: bool,
     /// The run of the server that answered.
     run_id: String,
+}
+
+/// What the list's own two keys hold: the second it began, and the run of
+/// its server that it began on.
+#[derive(Debug, PartialEq, Eq)]
+struct Start {
+    began: Option<i64>,
+    run_id: Option<String>,
+}
+
+impl Reading {
+    /// The second the list began, if that was on the run that answered: if
+    /// not, entries may be missing.
+    fn began(&self) -> Option<i64> {
+        self.start
+            .began
+            .filter(|_| self.start.run_id.as_ref() == Some(&self.run_id))
+    }
 }
 
 fn warn_that_it_begins() {
@@ -503,16 +526,55 @@ impl RevokedTokens for RedisRevokedTokens {
             .chain(session.map(Entry::session))
             .collect();
         let list = self.reading(&entries).await?;
-        let began = match list.began {
-            Some(began) if list.on_this_run => {
+        let listed = list.listed;
+        let began = match list.began() {
+            Some(began) => {
                 *self.unwritten() = None;
                 began
             }
             // The entries read are those of the run that the list begins
             // on: any that it lacks is of a token issued before, which is
             // refused for its age.
-            _ => self.begin(&list).await?,
+            None => self.begin(list).await?,
         };
-        Ok(list.listed || refuses_for_its_age(issued_at, began).await)
+        Ok(listed || refuses_for_its_age(issued_at, began).await)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that refused to write when it took over from `gone`, where
+    /// the list began at 1, so that this instance counts the list from 5.
+    #[test]
+    fn an_own_start_holds_on_its_run_while_the_servers_keys_stay_as_they_were() {
+        let start = |began, run_id: &str| Start {
+            began,
+            run_id: Some(run_id.to_owned()),
+        };
+        let own = Unwritten {
+            run_id: "first".to_owned(),
+            over: start(Some(1), "gone"),
+            began: 5,
+        };
+        let on = |run_id: &str, start| {
+            let list = Reading {
+                start,
+                listed: false,
+                run_id: run_id.to_owned(),
+            };
+            Unwritten::of(Some(&own), &list)
+        };
+
+        assert_eq!(on("first", start(Some(1), "gone")), Some(5));
+        // Another replica of `gone` takes over from `first`, and may lack
+        // what was listed there.
+        assert_eq!(on("second", start(Some(1), "gone")), None);
+        // The list began on `second`, and `first`, its replica since, takes
+        // over again.
+        assert_eq!(on("first", start(Some(7), "second")), None);
+        // An operator has the list begin again.
+        assert_eq!(on("first", start(None, "gone")), None);
     }
 }

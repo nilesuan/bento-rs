@@ -1892,13 +1892,14 @@ mod redis {
 
     /// Once the list has begun on its server, through this instance or
     /// another, an instance no longer counts it from the second that it
-    /// kept: a list that an operator then has begin again (RB-07) begins
-    /// anew.
+    /// kept: when a server that was new, and is flushed since, says as
+    /// little of a start as it did then, the list begins anew.
     #[tokio::test]
     #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
     async fn a_list_that_began_on_its_server_forgets_where_the_instance_began_it() {
         for through_another_instance in [false, true] {
             let (restored, list, user) = on_a_server_that_refuses_to_write().await;
+            restored.forget_its_start().await;
             let ask = async |issued_at| {
                 list.is_revoked(restored.user, Some(restored.lost), issued_at)
                     .await
@@ -1916,16 +1917,58 @@ mod redis {
             let begun = ask(later()).await;
 
             restored.forget_its_start().await;
-            let deleted = Timestamp::now().timestamp();
-            let after = ask(refreshed).await;
+            let flushed = ask(refreshed).await;
             remove_user(&user).await;
             restored.forget_its_start().await;
 
             assert!(alone && !begun);
             assert!(
-                after || deleted < refreshed.timestamp(),
+                flushed,
                 "through another instance: {through_another_instance}: a token issued before \
-                 the operator had the list begin again still works"
+                 the server was flushed still works"
+            );
+        }
+    }
+
+    /// A server that refused to write may become the replica of another, on
+    /// which the list begins, and then take over again, all in the same run:
+    /// it may lack what was listed there last. An instance that began the
+    /// list for itself on it, before all that, must not count it from then:
+    /// a token that was issued on the other and signed out there would work
+    /// again, whether the server writes by now or still refuses to.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn a_list_that_began_elsewhere_since_is_not_counted_from_before() {
+        for writes in ["+set", "-set"] {
+            let (restored, list, user) = on_a_server_that_refuses_to_write().await;
+            let ask = async |issued_at| {
+                list.is_revoked(restored.user, Some(restored.lost), issued_at)
+                    .await
+                    .expect("ask")
+            };
+            let alone = ask(half_an_hour_ago()).await;
+            let kept = !ask(Timestamp::now()).await;
+
+            // What it copied from the other, on which the list began in the
+            // second after.
+            let mut copied = ::redis::cmd("MSET");
+            copied
+                .arg(format!("{}:began", restored.prefix))
+                .arg(Timestamp::now().timestamp())
+                .arg(format!("{}:run_id", restored.prefix))
+                .arg("1".repeat(20) + &"2".repeat(20));
+            let () = admin().command(copied).await.expect("copy it");
+            tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+            let issued_there = Timestamp::now();
+            set_user(&user, &[writes]).await;
+            let lost = ask(issued_there).await;
+            remove_user(&user).await;
+            restored.forget_its_start().await;
+
+            assert!(alone && kept, "{writes}");
+            assert!(
+                lost,
+                "{writes}: a token issued on the other server, whose entry was lost, works again"
             );
         }
     }

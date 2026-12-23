@@ -557,12 +557,11 @@ impl std::error::Error for Unchecked {}
 /// the server sent back, such as an ACL's `NOPERM`, `ERR unknown command`,
 /// `NOSCRIPT`, a script's error, or `OOM` for a write while it is out of
 /// memory, but not one that says to try again, as while it loads its data,
-/// runs a script past its time limit (`BUSY`), fails over or has just
-/// become a replica. Any other error, such as a
-/// connection that fails or a reply that the client cannot read, is no
-/// answer too. The one place that decides what [`RedisCache::check`] calls
-/// a refusal, and what pauses the cache: a refusal pauses nothing
-/// ([`Reply`]).
+/// runs a script past its time limit (`BUSY`) or fails over, nor a
+/// replica's. Any other error, such as a connection that fails or a reply
+/// that the client cannot read, is no answer too. The one place that
+/// decides what [`RedisCache::check`] calls a refusal, and what pauses the
+/// cache: a refusal pauses nothing ([`Reply`]).
 fn refused(err: &RedisError) -> bool {
     match err.kind() {
         _ if from_a_replica(err) => false,
