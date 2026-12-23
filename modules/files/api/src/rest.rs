@@ -14,7 +14,7 @@ use utoipa_axum::{
     routes,
 };
 use uuid::Uuid;
-use web::{ApiResult, Bytes, CurrentActor, Json, PageDto, Path, Query};
+use web::{ApiResult, Bytes, CurrentActor, CurrentUser, Json, PageDto, Path, Query};
 
 use crate::dto::FileDto;
 
@@ -72,7 +72,10 @@ struct UploadParams {
 )]
 async fn upload_file(
     State(use_cases): State<FilesUseCases>,
-    CurrentActor(actor): CurrentActor,
+    // Refuse a caller who is not a user here, before the body is read, so an
+    // unauthenticated upload cannot tie up a worker reading its body
+    // (GHSA-cwx3-gmf8-v3hc). The use case still authorizes the upload.
+    CurrentUser(actor): CurrentUser,
     Query(params): Query<UploadParams>,
     headers: HeaderMap,
     Bytes(content): Bytes,
