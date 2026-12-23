@@ -232,7 +232,8 @@ fn is_connection_error(error: &std::io::Error) -> bool {
 struct SignalFirstRequest<S> {
     inner: S,
     /// Taken and fired once, on the first request; shared behind a mutex so
-    /// the clones made for concurrent HTTP/2 streams fire it only once.
+    /// that the per-request service clones on a kept-alive HTTP/1 connection
+    /// fire it only once.
     first: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
