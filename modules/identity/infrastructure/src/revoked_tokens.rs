@@ -44,14 +44,22 @@ fn predates(issued_at: Timestamp, began: i64) -> bool {
     issued_at.timestamp() <= began
 }
 
-/// Waits, while the second `began` (since the epoch) lasts, for it to end:
-/// a list that began in it refuses the tokens issued in it, and none issued
-/// from then on. A second that is further off, as where the instance that
-/// began the list has a clock ahead of this one's, is not waited for.
+/// The longest that [`until_over`] waits, in milliseconds: the second that a
+/// list began in, and four more, by which the clocks of two instances may
+/// be apart.
+const LONGEST_WAIT: u64 = 5_000;
+
+/// Waits for the second `began` (since the epoch) to end on this instance's
+/// clock, which dates the tokens that it issues: a list that began in it
+/// refuses the tokens issued until then, and none issued from then on.
+/// Another instance may have begun the list, by a clock a little ahead of
+/// this one's. A second that is more than [`LONGEST_WAIT`] off is not waited
+/// for: one of the two clocks is wrong, and no request should last until
+/// this one catches up.
 async fn until_over(began: i64) {
     let over = began.saturating_add(1).saturating_mul(1_000);
     let left = over.saturating_sub(Timestamp::now().timestamp_millis());
-    if let Ok(left @ 1..=1_000) = u64::try_from(left) {
+    if let Ok(left @ 1..=LONGEST_WAIT) = u64::try_from(left) {
         tokio::time::sleep(Duration::from_millis(left)).await;
     }
 }
@@ -593,6 +601,27 @@ impl RevokedTokens for RedisRevokedTokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The instance that began the list has a clock a little ahead of this
+    /// one's: a token issued here from then on is not refused for its age.
+    #[tokio::test]
+    async fn a_second_a_little_ahead_of_this_clock_is_waited_for() {
+        let began = Timestamp::now().timestamp() + 1;
+
+        until_over(began).await;
+
+        assert!(!predates(Timestamp::now(), began), "issued too early");
+    }
+
+    /// A clock that is far ahead of this one's holds up no request.
+    #[tokio::test]
+    async fn a_second_far_ahead_of_this_clock_is_not_waited_for() {
+        let asked = Instant::now();
+
+        until_over(Timestamp::now().timestamp() + 60).await;
+
+        assert!(asked.elapsed() < Duration::from_secs(1), "waited for it");
+    }
 
     /// A server that refused to write when it took over from `gone`, where
     /// the list began at 1, so that this instance counts the list from 5.

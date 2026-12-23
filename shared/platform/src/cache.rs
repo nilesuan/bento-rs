@@ -257,19 +257,20 @@ impl RedisCache {
     /// its data, and a replica that took over may have missed the last
     /// writes, but each answers with a `run_id` of its own.
     ///
-    /// `INFO replication` and `INFO server` follow the command, in one round
-    /// trip on one connection, which cannot outlive the server's process, so
-    /// one run answers them all. Behind a proxy that moves to another server
-    /// between them, the run named is the last one: never one from before
-    /// the run that answered the command. A replica's answer is not
-    /// returned, since what it holds is another server's, and may be older:
-    /// it counts as no answer, as its refusal of a write does. A server that
-    /// names no run is an error.
+    /// `INFO replication` goes before the command and `INFO server` after
+    /// it, in one round trip on one connection, which cannot outlive the
+    /// server's process, so one run answers them all. Behind a proxy that
+    /// moves to the server that took over between them, the one before it
+    /// has said whether it is a replica, and the run named is the last one:
+    /// never one from before the run that answered the command. A replica's
+    /// answer is not returned, since what it holds is another server's, and
+    /// may be older: it counts as no answer, as its refusal of a write does.
+    /// A server that names no run is an error.
     pub async fn command_with_run_id<T: FromRedisValue>(
         &self,
         command: Cmd,
     ) -> Result<(T, String), AppError> {
-        let (value, _, server): (T, Value, String) =
+        let (_, value, server): (Value, T, String) =
             self.run(&self.writer, Request::on_run(command)).await?;
         match run_id(&server) {
             Some(run_id) => Ok((value, run_id)),
@@ -309,7 +310,7 @@ impl RedisCache {
         &self,
         command: Cmd,
     ) -> Result<(T, String), Unchecked> {
-        let (value, _, server): (T, Value, String) = self.ask(Request::on_run(command)).await?;
+        let (_, value, server): (Value, T, String) = self.ask(Request::on_run(command)).await?;
         match run_id(&server) {
             Some(run_id) => Ok((value, run_id)),
             None => Err(Unchecked::Refused {
@@ -421,8 +422,8 @@ impl RedisCache {
 /// What the server is sent in one round trip, on one connection.
 enum Request {
     Command(Cmd),
-    /// A command, then what the server says of itself: three answers, or an
-    /// error when one of them is one.
+    /// A command between two questions about the server itself: three
+    /// answers, or an error when one of them is one.
     OnRun(Pipeline),
 }
 
@@ -433,17 +434,16 @@ impl From<Cmd> for Request {
 }
 
 impl Request {
-    /// `command`, then the questions that [`says_replica`] and [`run_id`]
-    /// read the answers to: after it, so that a run that took over between
-    /// them is not taken for the one that answered the command
-    /// ([`RedisCache::command_with_run_id`]). Two questions, since Redis
-    /// before 7.0 takes one section at a time.
+    /// The question that [`says_replica`] reads the answer to, `command`,
+    /// then [`run_id`]'s: in that order, so that a server that takes over
+    /// between them vouches for nothing that the one before it answered
+    /// ([`RedisCache::command_with_run_id`]).
     fn on_run(command: Cmd) -> Self {
         let mut commands = redis::pipe();
         commands
-            .add_command(command)
             .cmd("INFO")
             .arg("replication")
+            .add_command(command)
             .cmd("INFO")
             .arg("server");
         Self::OnRun(commands)
@@ -456,7 +456,7 @@ impl Request {
             Self::Command(command) => command.query_async(&mut connection).await,
             Self::OnRun(commands) => {
                 let answers: Vec<Value> = commands.query_async(&mut connection).await?;
-                if answers.get(1).is_some_and(says_replica) {
+                if answers.first().is_some_and(says_replica) {
                     return Err(RedisError::from((
                         ErrorKind::Server(ServerErrorKind::ReadOnly),
                         "its INFO says that it is a replica",
@@ -1239,6 +1239,16 @@ mod tests {
         /// which answers as `replica` says, and each later one goes to the
         /// new one, which answers as `primary` says.
         fn taken_over(replica: fn(&str) -> String, primary: fn(&str) -> String) -> Self {
+            Self::taken_over_after(usize::MAX, replica, primary)
+        }
+
+        /// The same behind a proxy, which moves the first connection on to
+        /// the new one too, once `replica` has answered so many commands.
+        fn taken_over_after(
+            commands: usize,
+            replica: fn(&str) -> String,
+            primary: fn(&str) -> String,
+        ) -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
             let port = listener.local_addr().expect("a bound address").port();
             let sent = Arc::new(AtomicUsize::new(0));
@@ -1248,7 +1258,8 @@ mod tests {
             std::thread::spawn(move || {
                 for client in listener.incoming().map_while(Result::ok) {
                     let first = connected.fetch_add(1, Ordering::SeqCst) == 0;
-                    let answer = if first { replica } else { primary };
+                    let by_replica = if first { commands } else { 0 };
+                    let answer = move |nth| if nth < by_replica { replica } else { primary };
                     let counted = Arc::clone(&counted);
                     std::thread::spawn(move || serve(client, answer, &counted));
                 }
@@ -1286,19 +1297,22 @@ mod tests {
         )
     }
 
-    /// Answers `client`, for a [`FakeServer`], until it goes.
-    fn serve(client: TcpStream, answer: fn(&str) -> String, sent: &AtomicUsize) {
+    /// Answers `client`, for a [`FakeServer`], until it goes: each of its
+    /// commands as `answer` says for how many came before it.
+    fn serve(client: TcpStream, answer: impl Fn(usize) -> fn(&str) -> String, sent: &AtomicUsize) {
         let Ok(mut replies) = client.try_clone() else {
             return;
         };
         let mut commands = BufReader::new(client);
+        let mut nth = 0;
         while let Some(name) = next_command(&mut commands) {
             let reply = match name.as_str() {
                 "AUTH" => "+OK\r\n".to_owned(),
                 "CLIENT" => no_permissions(&name),
                 _ => {
                     sent.fetch_add(1, Ordering::SeqCst);
-                    answer(&name)
+                    nth += 1;
+                    answer(nth - 1)(&name)
                 }
             };
             if replies.write_all(reply.as_bytes()).is_err() {
@@ -1482,6 +1496,9 @@ mod tests {
     /// A run's id, as Redis and Valkey draw one.
     const RUN: &str = "76d28e55bcf34d0f8a2b1c6e9d7f40a1b2c3d4e5";
 
+    /// The run of the primary that the one of [`RUN`] took over from.
+    const RUN_BEFORE: &str = "e55bcf34d0f8a2b1c6e9d7f40a1b2c3d4e576d28";
+
     #[test]
     fn the_run_id_is_read_from_what_info_answers() {
         let info = format!(
@@ -1618,14 +1635,27 @@ mod tests {
         assert!(second.contains("is paused"), "{second}");
     }
 
+    /// What a server answers either `INFO` with: its role and its run.
+    fn info(role: &str, run_id: &str) -> String {
+        bulk(&format!(
+            "# Replication\r\nrole:{role}\r\n# Server\r\nrun_id:{run_id}\r\n"
+        ))
+    }
+
     /// How a primary answers the commands that these tests send.
     fn as_a_primary(name: &str) -> String {
         match name {
-            "INFO" => bulk(&format!(
-                "# Replication\r\nrole:master\r\n# Server\r\nrun_id:{RUN}\r\n"
-            )),
+            "INFO" => info("master", RUN),
             "SET" => "+OK\r\n".to_owned(),
             _ => bulk("value"),
+        }
+    }
+
+    /// How the primary before it did, until that one took over.
+    fn as_the_primary_before(name: &str) -> String {
+        match name {
+            "INFO" => info("master", RUN_BEFORE),
+            _ => as_a_replica(name),
         }
     }
 
@@ -1633,10 +1663,7 @@ mod tests {
     /// but what it holds is old, and refuses to write.
     fn as_a_replica(name: &str) -> String {
         match name {
-            "INFO" => bulk(
-                "# Replication\r\nrole:slave\r\n\
-                 # Server\r\nrun_id:e55bcf34d0f8a2b1c6e9d7f40a1b2c3d4e576d28\r\n",
-            ),
+            "INFO" => info("slave", RUN_BEFORE),
             "SET" => "-READONLY You can't write against a read only replica.\r\n".to_owned(),
             _ => bulk("old value"),
         }
@@ -1707,6 +1734,42 @@ mod tests {
             let checked = server.cache().check_with_run_id(get(KEY)).await;
             assert_eq!(checked, Ok(expected.clone()));
             assert_eq!((server.sent(), server.connections()), (6, 2));
+        }
+    }
+
+    /// Behind a proxy, a connection may move on to the server that took over
+    /// between two commands of one request. What the other holds is not
+    /// returned on the word of the one that took over, either.
+    #[tokio::test]
+    async fn what_a_replica_answered_before_a_proxy_moved_on_is_asked_again() {
+        let expected = ("value".to_owned(), RUN.to_owned());
+        for commands in 1..=3 {
+            let server = FakeServer::taken_over_after(commands, as_a_replica, as_a_primary);
+            let answered = server.cache().command_with_run_id(get(KEY)).await;
+            assert_eq!(answered.expect("the new primary answers"), expected);
+
+            let server = FakeServer::taken_over_after(commands, as_a_replica, as_a_primary);
+            let checked = server.cache().check_with_run_id(get(KEY)).await;
+            assert_eq!(checked, Ok(expected.clone()));
+        }
+    }
+
+    /// Where the other was the primary until then, what it holds may be
+    /// returned, but never with its own run: an adapter that knows which run
+    /// it wrote to can tell that another answers now.
+    #[tokio::test]
+    async fn the_run_named_is_never_one_from_before_a_proxy_moved_on() {
+        for commands in 1..=2 {
+            let server =
+                FakeServer::taken_over_after(commands, as_the_primary_before, as_a_primary);
+
+            let answered = server
+                .cache()
+                .command_with_run_id::<String>(get(KEY))
+                .await
+                .expect("each answers");
+
+            assert_eq!(answered.1, RUN, "after {commands} commands");
         }
     }
 
