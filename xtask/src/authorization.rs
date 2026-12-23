@@ -97,18 +97,22 @@
 //! as to a helper with a version for each target, or to a field whose type a
 //! `cfg` chooses, it asks only if each of them asks, and only where every
 //! build has one of them: in a build with none, the prelude, a glob, a macro's
-//! item or a trait's method may answer it. A call that something else may
-//! answer in some build does not ask: one through a glob, a type alias, a
-//! `use` or a re-export of another crate's, or a module that a build may leave
-//! out or read from another file, but for the module that the path is written
-//! in and those around it, which each build that compiles the path has; a
-//! field or a method that the caller's module cannot name, which Rust passes
-//! over for one that `Deref` or a trait gives; and a method that only a trait
-//! gives, or one of an `impl` that names its type with type arguments, even a
-//! generic use case's own `impl<R: Repository> GetOrder<R>`, though each value
-//! of `Self` has its methods: the check does not compare the type arguments of
-//! `impl`s. Nor does an `impl` that names its type without them, `impl
-//! GetOrder`, give methods that every value of it has, unless the
+//! item or a trait's method may answer it. A function or a type that several
+//! `use`s lead to is one, and the `use`s of a name in a module are followed
+//! once for each number of `use`s that led there, not once for each way: a
+//! chain of modules that each bring a name in by several `use`s, of which
+//! `cfg`s choose one, is read at once, as rustc reads it. A call that
+//! something else may answer in some build does not ask: one through a glob, a
+//! type alias, a `use` or a re-export of another crate's, or a module that a
+//! build may leave out or read from another file, but for the module that the
+//! path is written in and those around it, which each build that compiles the
+//! path has; a field or a method that the caller's module cannot name, which
+//! Rust passes over for one that `Deref` or a trait gives; and a method that
+//! only a trait gives, or one of an `impl` that names its type with type
+//! arguments, even a generic use case's own `impl<R: Repository> GetOrder<R>`,
+//! though each value of `Self` has its methods: the check does not compare the
+//! type arguments of `impl`s. Nor does an `impl` that names its type without
+//! them, `impl GetOrder`, give methods that every value of it has, unless the
 //! check has read the type's declaration, a struct, an enum or a union of the
 //! crate, and it has no type or const parameters, lifetimes aside, and unless
 //! the `impl` has no `where` clause and no bounds: with `struct GetOrder<R =
@@ -166,18 +170,21 @@
 //! check refuses its `mod`, as rustc fails that build (E0583), and so it does
 //! where its name, or that of an inline module whose directory holds it, is
 //! not all ASCII: rustc names the file, or the directory, after the name's
-//! NFC, which the check does not do. Which builds read a module from a place
-//! it tells from the `cfg`s and `cfg_attr`s of the `mod` and of the modules
-//! and files around it, as it tells which versions of a function a build has,
-//! below, and past ten options it takes the place as read. Each inline module
-//! around a `mod` multiplies the places that it may be read from by the
-//! directories that the inline module's `cfg_attr`s may give it, and each
-//! `mod` on its way from the crate's root by the places that its own may give
-//! it: past 1024 places, as many as ten `cfg_attr`s on their own options give,
-//! the check tries none, and refuses the `mod`, as it cannot tell which file a
-//! build reads. A chain of files that each choose the next with two
-//! `cfg_attr`s, and so three places, the usual one too, is refused at its
-//! seventh `mod`, at once.
+//! NFC, which the check does not do, and where a `..` of the path that rustc
+//! reads it from goes up out of a symbolic link, as `#[path =
+//! "link/../real.rs"]` does where link is one: the OS, and so rustc, goes up
+//! from the directory that the link leads to, which the check does not follow.
+//! Which builds read a module from a place it tells from the `cfg`s and
+//! `cfg_attr`s of the `mod` and of the modules and files around it, as it
+//! tells which versions of a function a build has, below, and past ten options
+//! it takes the place as read. Each inline module around a `mod` multiplies
+//! the places that it may be read from by the directories that the inline
+//! module's `cfg_attr`s may give it, and each `mod` on its way from the
+//! crate's root by the places that its own may give it: past 1024 places, as
+//! many as ten `cfg_attr`s on their own options give, the check tries none,
+//! and refuses the `mod`, as it cannot tell which file a build reads. A chain
+//! of files that each choose the next with two `cfg_attr`s, and so three
+//! places, the usual one too, is refused at its seventh `mod`, at once.
 //!
 //! It reads the items of each module that a build without `test` compiles,
 //! at the module's top level and in the modules declared inline there:
