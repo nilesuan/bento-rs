@@ -41,7 +41,7 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentActor {
 /// and the use case still receive the full [`Actor`], and the use case still
 /// authorizes the action.
 ///
-/// [GHSA-cwx3-gmf8-v3hc]: https://github.com/nilesuan/bento-rs/security/advisories
+/// [GHSA-cwx3-gmf8-v3hc]: https://github.com/nilesuan/bento-rs/security/advisories/GHSA-cwx3-gmf8-v3hc
 #[derive(Debug, Clone)]
 pub struct CurrentUser(pub Actor);
 

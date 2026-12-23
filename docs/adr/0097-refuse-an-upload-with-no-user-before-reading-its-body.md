@@ -10,7 +10,7 @@
 
 The use case must still authorize every upload, and still reject a caller who is not a user: `require_user` is defence in depth, and the use case is the one place that decides what a caller may do ([ADR 0033](0033-who-authorizes.md)). What is wanted is to turn away a caller who cannot upload before the body is read, not instead of the use case.
 
-An axum extractor runs before the request body is read, and before the handler. A handler's extractors run in the order they are written, so an extractor placed before the body extractor runs first, and its rejection is returned in `web`'s problem-details format.
+In axum, a handler's body extractor (`web::Bytes`, a `FromRequest`) must come last and is the only one that reads the body; every other extractor is a `FromRequestParts` that runs, and may reject, before the body is touched, whatever order the arguments are written in. So an extractor that refuses a caller who is not a user, as a `FromRequestParts`, always runs before the body is read, and its rejection is returned in `web`'s problem-details format.
 
 ## Decision
 
