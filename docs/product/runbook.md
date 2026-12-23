@@ -165,8 +165,8 @@ The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens, email-link
 
 With two database roles, an administrator rotates each in its own way, on every server that has it:
 - **The instances' role.** In step 2, the new one is a member of `app_instance`, which it gets its grants from: `CREATE ROLE <new> LOGIN IN ROLE app_instance;`, then `\password <new>`. Step 5 is `ALTER ROLE <old> NOLOGIN;`. A member may be dropped after step 6, but never `app_instance`, which holds the grants.
-- **The migration role** gets no second one, which would own what it creates, without the defaults' grants to the instances. While no `migrate` runs, change its password with `\password <role>`; after a leak, do so again once its sessions are ended, since an open one can change it too.
-- **Neither ends the sessions that the role has open.** Before step 6, end them on every server, the replicas included: `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();`, again until it returns no rows.
+- **The migration role** gets no second one, which would own what it creates, without the defaults' grants to the instances. While no `migrate` runs, another administrator runs `ALTER ROLE <role> NOLOGIN;`, ends its sessions as below, and only then sets the new password with `\password <role>` and runs `ALTER ROLE <role> LOGIN;`: a session still open could change the password too.
+- **The sessions that a role has open** go on without its login or its password. Before step 6, end them on every server, the replicas included: `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<role>' AND pid <> pg_backend_pid();`, again until it returns no rows.
 
 For `AUTH_JWT_SECRET`, restart the instances in quick succession. Clients refresh (`POST /api/v1/auth/refresh`), since refresh tokens keep working, and no session ends.
 

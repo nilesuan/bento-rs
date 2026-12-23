@@ -121,7 +121,7 @@ With `bento migrate` as a step of its own ([step 5](#deployment-procedure)), the
 - **`migrate`** connects as the migration role, `app_migrate` in the SQL below, in `DATABASE_URL` and in each `<MODULE>_DATABASE_URL`, which are all the settings it needs: keep them out of the instances' settings, or an instance could act as the owner. It needs `CREATE` on each database on every run, not only the first: each run asks to create each module's schema if it is missing, and Postgres checks the right before it looks.
 - **The instances, and the one-off commands run with their settings** (`grant-role`, `attach-policy` and `detach-policy`), connect as `app_instance` in every database URL, `DATABASE_READ_URL` and each `<MODULE>_DATABASE_READ_URL` included, with `DATABASE_RUN_MIGRATIONS=false`. With `true`, the default, each stops as it starts, with "permission denied for database", even once the schemas exist.
 
-Before the first `migrate`, run this SQL with psql. The roles are made once for each server, and the rest runs in each database: the central one, and each module's own.
+Before the first `migrate`, run this SQL with psql. The roles are made once for each server, and the rest runs in each database: the central one, and each module's own. All of a server's databases share its roles: where another project or environment uses the same server, give these roles other names, here and below. If `CREATE ROLE` says that a role exists, stop: psql would go on, and `\password` would change the password of the role that is there.
 
 ```sql
 -- As an administrator, once for each server; psql asks for each password:
@@ -148,7 +148,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA <schemas> TO app_in
 GRANT USAGE ON ALL SEQUENCES IN SCHEMA <schemas> TO app_instance;
 ```
 
-The instances' settings have held that login's password until now. Once every database URL of every instance names `app_instance`, and no rollback would go back to the settings from before, change it with `\password`, end the sessions it opened, as [RB-08](runbook.md#rb-08-rotate-a-secret) does, and give the new one to `migrate` alone. Use that login for nothing else there: the defaults give `app_instance` rights to whatever it creates.
+The instances' settings have held that login's password until now. Once every database URL of every instance names `app_instance`, and no rollback would go back to the settings from before, change it as [RB-08](runbook.md#rb-08-rotate-a-secret) changes the migration role's, and give the new one to `migrate` alone. Use that login for nothing else there: the defaults give `app_instance` rights to whatever it creates.
 
 **Optionally,** `app_migrate` takes back what the instances never use: `UPDATE` and `DELETE` on the records of changes, as [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md) suggests, and everything on the migration histories. Run each line in its module's database:
 
@@ -159,17 +159,17 @@ REVOKE ALL ON <module>._sqlx_migrations FROM app_instance;    -- every module
 
 The trigger already refuses edits to the records of changes; the first line keeps refusing them to `app_instance` even if the trigger is disabled. Without `DELETE`, though, the instances could not delete old records either, as a retention period for them would, if #89 adds one: a project that sets such a period keeps `DELETE`. Nothing but the second line keeps an instance from editing a history, which could stop the next `migrate`, or have it skip or repeat a migration. A table that a later migration adds, such as a new module's history, gets the defaults, so revoke on it too.
 
-**Check each database**, since `/health/ready` cannot see a missing grant: with a schema missed, an instance reports ready while that module's requests answer 500, logging "permission denied for schema" and its name. This query lists what `app_instance` may not do to each table in the modules' schemas, which are those with a migration history, leaving out what the revokes above take back. After `migrate`, it returns no rows when the tables' grants are whole; it does not look at sequences:
+**Check each database**, since `/health/ready` cannot see a missing grant: with a schema missed, an instance reports ready while that module's requests answer 500, logging "permission denied for schema" and its name. This query, which any role may run, lists what `app_instance` may not do to each table in the modules' schemas, which are those with a migration history, leaving out what the revokes above take back. After `migrate`, it returns no rows when the tables' grants are whole; it does not look at sequences:
 
 ```sql
-SELECT t.schemaname, t.tablename, p.privilege
-FROM pg_tables t
-JOIN pg_tables history ON history.schemaname = t.schemaname AND history.tablename = '_sqlx_migrations'
+SELECT t.relnamespace::regnamespace, t.relname, p.privilege
+FROM pg_class t
+JOIN pg_class history ON history.relnamespace = t.relnamespace AND history.relname = '_sqlx_migrations'
 CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE'), ('DELETE')) AS p(privilege)
-WHERE t.tablename <> '_sqlx_migrations'
-  AND NOT (t.tablename = 'changes' AND p.privilege IN ('UPDATE', 'DELETE'))
-  AND NOT (has_schema_privilege('app_instance', t.schemaname, 'USAGE')
-       AND has_table_privilege('app_instance', format('%I.%I', t.schemaname, t.tablename), p.privilege));
+WHERE t.relkind IN ('r', 'p') AND t.relname <> '_sqlx_migrations'
+  AND NOT (t.relname = 'changes' AND p.privilege IN ('UPDATE', 'DELETE'))
+  AND NOT (has_schema_privilege('app_instance', t.relnamespace, 'USAGE')
+       AND has_table_privilege('app_instance', t.oid, p.privilege));
 ```
 
 **Checked** by hand on 2026-12-23, on PostgreSQL 18.7 from `docker-compose.yml`, with `main` at `5c6bb32`, not in CI. In a central database and the files module's own (`FILES_DATABASE_URL`), with two roles that are not superusers, set up only by the SQL above, `migrate` exited 0, and the check returned no rows. As `app_instance`, with `DATABASE_RUN_MIGRATIONS=false`, `serve` and `work` answered 200 on `/health/ready`, `grant-role`, `attach-policy` and `detach-policy` exited 0, each of the 73 operations in [`openapi.json`](../../server/openapi.json) succeeded, `work` erased a deleted user from every module, and no log said "permission denied". After the revokes, on all seven tables of changes and every history, the check still returned no rows, the 73 operations succeeded again, with the lists read through `DATABASE_READ_URL` and `FILES_DATABASE_READ_URL`, and each of the seven tables gained records. `app_instance` could not disable the trigger ("must be owner of table changes"), drop it or replace its function, truncate the records, set `session_replication_role`, or create a schema, a permanent table, an index or a trigger. With a schema missed, the check listed its tables, while `/health/ready` answered 200 and sign-up 500. Two databases migrated before any grant, one by a login that is no superuser and one by the server's first superuser, passed the check, and served, after the SQL for migrations that already ran. A second login for the instances, made and retired as [RB-08](runbook.md#rb-08-rotate-a-secret) says, served as the first did.
