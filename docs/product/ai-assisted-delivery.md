@@ -23,7 +23,7 @@ This record combines three of the handbook's templates for a one-maintainer repo
   - It pushes and opens pull requests with the machine's GitHub CLI credentials.
   - It has no service identity of its own.
 - **A second route, since #15 merged on 2026-12-05:** Claude Code in GitHub Actions, acting as the Claude GitHub App.
-  - `claude-code-review.yml` reviewed each pull request and commented on it. The maintainer turned it off on 2026-12-05, so no pull request gets that review until the maintainer turns it on again.
+  - `claude-code-review.yml` is to review each pull request that is not a draft, and comment on it. It has reviewed none: the action skipped #15 and #31, since it runs only where the workflow is the one on `main`, and the run on #1 was cancelled. The maintainer turned it off on 2026-12-05, so no pull request gets that review until the maintainer turns it on again.
   - `claude.yml` answers `@claude` in issues and pull requests. #15's description says only people with write access can start it.
   - Both authenticate with the repository secret `CLAUDE_CODE_OAUTH_TOKEN`, and both runs are kept in the Actions history.
 - **Environments:** the developer machine, with local services in Docker, and GitHub. There is no deployment.
@@ -50,7 +50,7 @@ Standing authorization covers the routine work. Anything beyond it needs a new d
 | Dismiss a CodeQL alert in code compiled only for tests | A `#[cfg(test)]` module, a module declared only under `#[cfg(test)]`, or a file under a crate's `tests/`; reason `used in tests`, and a comment that names the test and explains why the value is not a real secret ([.github/AGENTS.md](../../.github/AGENTS.md)). Alerts in shipped code must be fixed and cannot be dismissed. Any other dismissal requires the maintainer's agreement | The GitHub CLI's credentials; instruction only | Standing, since the maintainer decided on 2026-12-09 (#106) | The alert's dismissal, with its reason and comment |
 | Publish outside the repository, or send personal details anywhere | Not allowed unless the maintainer asks | Instruction only | The maintainer, explicitly | None |
 | Deploy | N/A: nothing is deployed | None | None | None |
-| Review a pull request, or act on an `@claude` mention, in GitHub Actions (#15, once merged) | Comments, branches and commits, as the workflow allows | The Claude GitHub App, the workflows' permissions, and `CLAUDE_CODE_OAUTH_TOKEN` | Standing, once the maintainer merges #15 | The Actions history |
+| Review a pull request, or act on a mention of Claude, in GitHub Actions (#15) | Comments, branches and commits, as each workflow allows | The Claude GitHub App, the workflows' permissions, and `CLAUDE_CODE_OAUTH_TOKEN` | Standing, since the maintainer merged #15 on 2026-12-05. Since that day, the review is turned off, and only the maintainer starts Claude by a mention | The Actions history |
 
 Shell commands, scripts and subagents are alternate routes to every action above, and they carry the same credentials. A subagent gets no more than its parent: in #16, subagents drafted documents, and the parent reviewed them before they were committed.
 
