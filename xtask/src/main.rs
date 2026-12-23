@@ -45,7 +45,9 @@ commands:
     --base <ref>    the branch releases are built from: a migration that
                     is on it is merged, and never changes; the others are
                     new (default: origin/main)
-    --all           check every migration against the rules, without git
+    --all           check every migration against the rules, without git,
+                    and list the constraints added NOT VALID that no later
+                    migration validates
   prove           prove the contracts that crates state in `verus!` blocks,
                   with Verus, which the first run fetches
                   (docs/guides/prove-a-function.md)
@@ -179,7 +181,7 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
             );
         }
     }
-    if problems == 0 {
+    let result = if problems == 0 {
         println!("migrations: ok ({} checked)", changes.added.len());
         ExitCode::SUCCESS
     } else {
@@ -188,7 +190,21 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
              docs/guides/change-the-database-schema.md"
         );
         ExitCode::FAILURE
+    };
+    if all {
+        match xtask::migrations::unvalidated(root) {
+            Ok(constraints) => {
+                for constraint in constraints {
+                    println!("note: {constraint}");
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
+    result
 }
 
 fn prove(root: &Path, options: &[&str]) -> ExitCode {
@@ -428,7 +444,7 @@ fn explain(packages: &[xtask::affected::Package], changed: &[std::path::PathBuf]
     eprintln!("{} files differ from {base}:", changed.len());
     for path in changed {
         let owner = match xtask::affected::owner(packages, path) {
-            Owner::Everything => "every package: every build reads it".to_owned(),
+            Owner::Everything => "every package: each one's build or checks use it".to_owned(),
             Owner::Image => "the Docker image".to_owned(),
             Owner::Fuzzing => "the fuzz targets".to_owned(),
             Owner::Code(name) => name.to_owned(),

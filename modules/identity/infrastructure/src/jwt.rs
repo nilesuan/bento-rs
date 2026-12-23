@@ -450,7 +450,7 @@ mod tests {
     }
 
     /// A secret that `SECRET` replaced.
-    const PREVIOUS: &[u8] = b"bento-secret-bento-secret-bento-secret";
+    const PREVIOUS: &[u8] = b"token-secret-token-secret-token-secret";
 
     /// A secret in neither setting.
     const OTHER: &[u8] = b"another secret, at least 32 bytes long";
