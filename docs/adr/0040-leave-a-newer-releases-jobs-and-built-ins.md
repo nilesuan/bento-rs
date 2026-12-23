@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-06
 - Amends [0019](0019-background-jobs.md), [0020](0020-jobs-on-sqs.md) and [0032](0032-retire-built-ins-by-name.md)
+- Amended by [0122](0122-read-a-built-in-again-when-another-server-wrote-it-first.md): an older build whose write of a built-in is refused reads it again and leaves it, rather than stopping, and `install` only creates
 
 ## Context
 

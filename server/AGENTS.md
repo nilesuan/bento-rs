@@ -30,7 +30,7 @@ openapi.json           the REST API's OpenAPI document (generated, committed)
 built-ins.json         the built-in roles and policies, and their revision, BUILT_INS_REVISION (generated, committed)
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
-tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or make the email sender they send with; the other commands still run; a listed previous JWT secret is warned of;
+tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or make the email sender they send with; the other commands still run; a listed previous JWT secret is warned of; servers that start at once on a new database all start;
                        serve and work warn once at start that MAIL_TRANSPORT=log sends no email;
                        serve and work warn once at start when the identity module's cache server may evict keys or does not say, and stop when it refuses
                        the revocation script, or, unless an identity provider keeps the accounts or every AUTH_LIMIT_* count is 0, the attempts' script; the others neither ask it
