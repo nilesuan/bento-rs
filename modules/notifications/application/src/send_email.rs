@@ -239,7 +239,8 @@ impl SendEmail {
     }
 
     /// Hands `notification`, `held` through its send, to the provider. If
-    /// that refuses the sender, the [`Pause`] begins, unless one is on.
+    /// that refuses the sender, a [`Pause`] [starts](Pause::start), unless
+    /// one is on for as good a reason.
     async fn hand_over(
         &self,
         notification: &Notification,
@@ -322,11 +323,13 @@ impl Pause {
         Self::in_force(*self.lock(), now)
     }
 
-    /// Starts a pause at `now`, for `refusal`, unless one is in force.
-    /// Returns whether it did.
+    /// Starts a pause at `now`, for `refusal`, unless one is in force. A
+    /// refusal of the login, for which more emails are held, takes over from
+    /// any other. Returns whether it did.
     fn start(&self, refusal: SenderRefusal, now: Timestamp) -> bool {
         let mut last = self.lock();
-        let starts = Self::in_force(*last, now).is_none();
+        let starts = Self::in_force(*last, now)
+            .is_none_or(|on| refusal.is_of_the_login() && !on.is_of_the_login());
         if starts {
             *last = Some((refusal, now));
         }
@@ -1096,6 +1099,10 @@ mod tests {
         provider: "SendGrid",
         status: 401,
     };
+    const FORBIDDEN: SenderRefusal = SenderRefusal {
+        provider: "SendGrid",
+        status: 403,
+    };
 
     /// A provider that refuses the sender, with a reply that repeats the
     /// address, until it accepts it again.
@@ -1130,10 +1137,8 @@ mod tests {
             if self.accepts.load(Ordering::SeqCst) {
                 return self.mailbox.send(email, deadline).await;
             }
-            let mut refusal = REVOKED;
-            if self.forbids.load(Ordering::SeqCst) {
-                refusal.status = 403;
-            }
+            let forbids = self.forbids.load(Ordering::SeqCst);
+            let refusal = if forbids { FORBIDDEN } else { REVOKED };
             let status = refusal.status;
             let reason = format!("SendGrid answered {status}: no mail for {}", email.to());
             Err(DeliveryError::sender_refused(refusal, reason))
@@ -1249,6 +1254,30 @@ mod tests {
         assert_eq!(second.unwrap_err().code(), "notifications.sender_refused");
         assert_eq!(provider.asked(), 2);
         assert_eq!(traced.events().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_login_refused_just_after_an_address_shows_at_once_and_holds_new_emails() {
+        let outbox = InMemoryNotificationRepository::default();
+        let clock = Arc::new(MovingClock::default());
+        let provider = Arc::new(Provider::default());
+        let send = sending_by(&clock, Arc::new(outbox.clone()), &provider);
+        let traced = TracedErrors::start();
+        provider.forbids.store(true, Ordering::SeqCst);
+        let forbidden = queue(&outbox, "stranger@example.com").await;
+        send.handle(&job(forbidden, 1)).await.unwrap_err();
+
+        provider.forbids.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            let id = queue(&outbox, ADA).await;
+            let err = send.handle(&job(id, 1)).await.unwrap_err();
+            assert_eq!(err.code(), "notifications.sender_refused");
+        }
+
+        assert_eq!(provider.asked(), 2, "the stranger's, and Ada's first");
+        let logged = traced.events();
+        let statuses: Vec<_> = logged.iter().map(|event| &event.fields["status"]).collect();
+        assert_eq!(statuses, ["403", "401"]);
     }
 
     #[tokio::test]
@@ -1479,5 +1508,20 @@ mod tests {
         assert_eq!(pause.at(after(-1)), None);
         assert!(pause.start(REVOKED, after(60)));
         assert_eq!(pause.at(after(119)), Some(REVOKED));
+    }
+
+    #[test]
+    fn a_refusal_of_the_login_takes_over_from_another_and_gives_way_to_none() {
+        let pause = Pause::default();
+        let began = SystemClock.now();
+        let after = |seconds| began + TimeDelta::seconds(seconds);
+        assert!(pause.start(FORBIDDEN, began));
+        assert!(!pause.start(FORBIDDEN, after(30)), "it is on already");
+
+        assert!(pause.start(REVOKED, after(30)));
+
+        assert!(!pause.start(FORBIDDEN, after(31)));
+        assert_eq!(pause.at(after(89)), Some(REVOKED), "a minute from then");
+        assert_eq!(pause.at(after(90)), None);
     }
 }

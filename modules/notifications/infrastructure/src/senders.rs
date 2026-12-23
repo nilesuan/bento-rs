@@ -103,14 +103,15 @@ impl EmailSender for SmtpEmailSender {
 
 /// What a send that failed with `err` says of the email.
 ///
-/// A 530 refuses the sender: sign in, or start TLS, first (RFC 4954,
-/// section 6). So does each 5yz reply that IANA's registry of SMTP codes
-/// gives to a login alone: 523, 524 and 538, not without encryption; 525,
-/// the account is disabled, or, from Brevo, not from this IP address; 534,
-/// not with this mechanism, or, from Gmail, not with this password; and
-/// 535, the user name or the password is wrong. A 530 may answer any
+/// Seven replies refuse the sender. Three answer a login alone (RFC 4954,
+/// section 6): 534, not with this mechanism, or, from Gmail, not with this
+/// password; 535, the user name or the password is wrong; and 538, not
+/// without encryption. A 530, sign in, or start TLS, first, may answer any
 /// command, the one that names the recipient too, and `err` does not say
-/// which it was.
+/// which it was. The others are a login's in IANA's registry of SMTP codes,
+/// which does not say that nothing else gets them: 523, as from Dovecot, and
+/// 524, not without encryption; and 525, the account is disabled, or, from
+/// Brevo, not from this IP address.
 fn failure(err: &lettre::transport::smtp::Error) -> DeliveryError {
     let reason = err.to_string();
     match err.status().map(u16::from) {
