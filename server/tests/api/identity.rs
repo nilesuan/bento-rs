@@ -13,7 +13,7 @@ use kernel::{AppError, TimeDelta, Timestamp};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::support::{PASSWORD, TestApp, TestUser};
+use crate::support::{PASSWORD, TestApp, TestUser, jwt_settings};
 
 #[tokio::test]
 async fn signing_up_returns_a_session_that_is_never_cached() {
@@ -425,4 +425,74 @@ async fn a_bad_access_token_makes_the_caller_anonymous() {
         )
         .await;
     assert!(without.headers.get("www-authenticate").is_none());
+}
+
+/// ADR 0085: a new `AUTH_JWT_SECRET` reads the tokens of the secret that
+/// it replaced while `AUTH_JWT_PREVIOUS_SECRETS` lists it, and signs with
+/// itself alone. Once the old one is not listed, as after a leak, its
+/// tokens are refused.
+#[tokio::test]
+async fn a_new_jwt_secret_reads_the_old_ones_tokens_while_it_is_listed() {
+    let (old, new) = ("secret".repeat(6), "hunter2".repeat(5));
+    let before = TestApp::with_jwt_secrets(&old, &[]).await;
+    let ada = before.sign_up("ada@example.com").await;
+    let orders = before.get_as(&ada, "/api/v1/orders").await;
+    assert_eq!(orders.status, StatusCode::OK, "{orders:?}");
+
+    // The app again, as a restart with the new secret makes it.
+    let rotated = TestApp::with_jwt_secrets(&new, &[&old]).await;
+
+    let orders = rotated.get_as(&ada, "/api/v1/orders").await;
+    assert_eq!(orders.status, StatusCode::OK, "{orders:?}");
+    let bob = rotated.sign_up("bob@example.com").await;
+    let orders = before.get_as(&bob, "/api/v1/orders").await;
+    assert_eq!(
+        orders.status,
+        StatusCode::UNAUTHORIZED,
+        "signed with the new secret, which the old alone does not read: {orders:?}"
+    );
+
+    // Again, without the old one.
+    let replaced = TestApp::with_jwt_secrets(&new, &[]).await;
+
+    let orders = replaced.get_as(&ada, "/api/v1/orders").await;
+    assert_eq!(orders.status, StatusCode::UNAUTHORIZED, "{orders:?}");
+    assert_eq!(
+        orders.headers[header::WWW_AUTHENTICATE],
+        r#"Bearer error="invalid_token""#
+    );
+    let orders = replaced.get_as(&bob, "/api/v1/orders").await;
+    assert_eq!(orders.status, StatusCode::OK, "{orders:?}");
+}
+
+/// The server does not start with a previous secret that is the current
+/// one, shorter than 32 bytes, or the example once published, and says
+/// which setting and which of its secrets, never the secret.
+#[tokio::test]
+async fn a_previous_jwt_secret_that_cannot_be_one_stops_the_server_unshown() {
+    let secret = "secret".repeat(6);
+    let published = "local-development-only-change-me-0123456789";
+    for (previous, why) in [
+        (secret.as_str(), "number 1 is the current secret"),
+        ("hunter2", "number 1 must be at least 32 bytes long"),
+        (published, "number 1 is the example once published"),
+    ] {
+        let err = server::Modules::in_memory_with(
+            &jwt_settings(&secret, &[previous]),
+            std::sync::Arc::new(notifications_infrastructure::LogEmailSender),
+            std::sync::Arc::new(files_infrastructure::InMemoryBlobStore::default()),
+            std::sync::Arc::new(kernel::SystemClock),
+        )
+        .await
+        .err()
+        .map(|err| format!("{err:#}"))
+        .unwrap_or_default();
+
+        assert!(
+            err.starts_with("invalid AUTH_JWT_PREVIOUS_SECRETS: previous JWT secret"),
+            "{err}"
+        );
+        assert!(err.contains(why), "{err}");
+        assert!(!err.contains(previous), "never the secret: {err}");
+    }
 }

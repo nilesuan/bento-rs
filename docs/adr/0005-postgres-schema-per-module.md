@@ -6,6 +6,7 @@
 - Amended by [0027](0027-merged-means-on-the-default-branch.md): a migration is append-only once it is on the default branch
 - Amended by [0028](0028-uuid-primary-keys.md): every table's primary key is made of UUIDs
 - Amended by [0055](0055-a-build-script-watches-the-migrations.md): each module with migrations has a build script that watches them, and the architecture check asks for it
+- Amended by [0088](0088-keep-what-a-migration-creates-in-its-modules-schema.md): what a migration creates besides tables, such as a function, a type or a view, is in the module's schema too, no body that it writes names another module's schema, and `cargo xtask migrations` checks both
 
 ## Context
 

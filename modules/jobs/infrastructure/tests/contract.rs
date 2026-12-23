@@ -132,10 +132,15 @@ mod queue {
 
         /// Claims up to `limit` jobs, leased for [`LEASE`].
         async fn claim(&self, limit: u32) -> Vec<ClaimedJob> {
+            self.claim_leased(limit, LEASE).await
+        }
+
+        /// Claims up to `limit` jobs, leased for `lease`.
+        async fn claim_leased(&self, limit: u32, lease: TimeDelta) -> Vec<ClaimedJob> {
             let now = self.now();
             let claimed = self
                 .queue
-                .claim(now, now + LEASE, limit)
+                .claim(now, now + lease, limit)
                 .await
                 .expect("claim");
             assert!(claimed.len() <= limit as usize, "no more than the limit");
@@ -144,11 +149,21 @@ mod queue {
 
         /// Claims, `limit` jobs at a time, until `wanted` jobs are claimed
         /// or a claim takes none: a queue may hand out fewer jobs at once
-        /// than are due.
+        /// than are due. Each claim leases its jobs for [`LEASE`].
         async fn claim_all(&self, wanted: usize, limit: u32) -> Vec<ClaimedJob> {
+            self.claim_all_leased(wanted, limit, LEASE).await
+        }
+
+        /// [`Self::claim_all`], with jobs leased for `lease`.
+        async fn claim_all_leased(
+            &self,
+            wanted: usize,
+            limit: u32,
+            lease: TimeDelta,
+        ) -> Vec<ClaimedJob> {
             let mut claimed = Vec::new();
             while claimed.len() < wanted {
-                let more = self.claim(limit).await;
+                let more = self.claim_leased(limit, lease).await;
                 if more.is_empty() {
                     break;
                 }
@@ -513,21 +528,40 @@ mod queue {
     /// Postgres and memory never hand one job to two claims. A standard SQS
     /// queue may, now and then, which ElasticMQ never does: a queue that
     /// keeps its own time is held only to taking every job.
+    ///
+    /// Its claims lease their jobs for longer than they can all take, one
+    /// after another, not for [`LEASE`]. On a busy machine, claims can
+    /// outlast a shorter lease, and a queue that keeps its own time then puts
+    /// the job back. A later claim may take it again ahead of the jobs that
+    /// none has taken yet, as RabbitMQ 4.4 does, and `claim_all`, which
+    /// counts every job it takes, then stops short of them.
     async fn claims_made_at_once_take_every_job(queue: &Queue) {
         let exclusive = matches!(queue.time, Time::Told(_));
+        let jobs: i32 = 20;
+        // How long a claim on SQS or RabbitMQ may go on taking jobs: the
+        // adapters' `CLAIM_BUDGET`, in `src/lib.rs`.
+        let claim_time = TimeDelta::seconds(45);
+        // The four claims made at once take a claim's time together; then
+        // `claim_all` makes one claim for each job at most, since each takes
+        // one at least or it stops; and one claim's time is to spare, as a
+        // claim on RabbitMQ asks for its last message before its time runs
+        // out, and can end a little after. With 20 jobs, 16.5 minutes, which
+        // every queue keeps: RabbitMQ's `consumer_timeout` is 30 minutes by
+        // default, and SQS hides a message for up to 12 hours.
+        let lease = claim_time * (jobs + 2);
         let now = queue.now();
         let mut pushed = HashSet::new();
-        for n in 0..20 {
-            let job = job_at(now - TimeDelta::milliseconds(n));
+        for n in 0..jobs {
+            let job = job_at(now - TimeDelta::milliseconds(n.into()));
             queue.push(&job).await;
             pushed.insert(job.id());
         }
 
         let (a, b, c, d) = tokio::join!(
-            queue.claim(6),
-            queue.claim(6),
-            queue.claim(6),
-            queue.claim(6),
+            queue.claim_leased(6, lease),
+            queue.claim_leased(6, lease),
+            queue.claim_leased(6, lease),
+            queue.claim_leased(6, lease),
         );
         let mut seen = HashSet::new();
         for claimed in [a, b, c, d].iter().flatten() {
@@ -536,7 +570,10 @@ mod queue {
                 "claimed twice"
             );
         }
-        for claimed in queue.claim_all(pushed.len() - seen.len(), 10).await {
+        for claimed in queue
+            .claim_all_leased(pushed.len() - seen.len(), 10, lease)
+            .await
+        {
             assert!(
                 seen.insert(claimed.job().id()) || !exclusive,
                 "claimed twice"
@@ -552,7 +589,7 @@ mod dead_jobs {
         ChangeLog,
         authorization::{DELETE_DEAD_JOB, RETRY_DEAD_JOB, dead_job},
     };
-    use kernel::{Action, Actor, Change, ChangeFilter};
+    use kernel::{Action, Actor, Change, ChangeFilter, CursorKey as _};
     use uuid::Uuid;
 
     use super::*;
@@ -566,6 +603,7 @@ mod dead_jobs {
             records_who_retried_and_deleted_dead_jobs,
             lists_dead_jobs_newest_first_all_or_of_one_kind,
             pages_through_dead_jobs_of_a_kind_both_ways,
+            a_cursor_from_before_4714_bc_is_older_than_every_dead_job,
             a_new_dead_job_does_not_move_the_next_page,
             forgets_those_that_died_before_a_time_the_first_first,
             passes_over_the_kinds_it_keeps_however_old,
@@ -982,6 +1020,28 @@ mod dead_jobs {
         assert_eq!(tie.items(), &all[1..2], "back before a tie, by id");
         let last = page(PageRequest::last(2)).await;
         assert_eq!(last.items(), &all[3..]);
+    }
+
+    /// A client can make up a cursor, with a time that Postgres refuses:
+    /// one from before 4714 BC. No job died before it.
+    async fn a_cursor_from_before_4714_bc_is_older_than_every_dead_job(
+        dead_jobs: &dyn DeadJobRepository,
+    ) {
+        let all = five_dead_jobs(dead_jobs).await;
+        let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+        let page = |request: Result<PageRequest, AppError>| async move {
+            dead_jobs
+                .list(Some(DELETE_CONTENT), request.expect("a valid page"))
+                .await
+                .expect("list")
+        };
+
+        let after = page(PageRequest::after(cursor.clone(), 2)).await;
+        assert!(after.items().is_empty() && !after.has_next());
+
+        let before = page(PageRequest::before(cursor, 2)).await;
+        assert_eq!(before.items(), &all[3..], "the oldest");
+        assert!(before.has_previous(), "newer ones come before them");
     }
 
     async fn a_new_dead_job_does_not_move_the_next_page(dead_jobs: &dyn DeadJobRepository) {
