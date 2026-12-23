@@ -19,6 +19,11 @@ pub const LEASE_GRACE: Duration = Duration::from_secs(60);
 /// finds only jobs it sets aside.
 const MOST_CLAIMS: usize = 10;
 
+/// How long after the first of these claims it may make another. Where the
+/// queue or a store answers slowly, each claim takes seconds, and a worker
+/// that has not gone round for a minute counts as stuck.
+const CLAIMS_AGAIN_WITHIN: TimeDelta = TimeDelta::seconds(3);
+
 /// Claims due jobs for a worker, for one try each.
 #[derive(Clone)]
 pub struct ClaimJobs {
@@ -61,7 +66,8 @@ impl ClaimJobs {
     ///   worker stopped during its last try, is kept as a dead job.
     ///
     /// While a claim finds only jobs that it sets aside, this claims again,
-    /// so that jobs it cannot run do not crowd out those it can. Each claim
+    /// so that jobs it cannot run do not crowd out those it can, unless it
+    /// has taken 3 seconds: the worker's next round then goes on. Each claim
     /// leases its jobs from the time it is made, however long setting aside
     /// the jobs of the one before took. The first claim that holds a job to
     /// run is the last: a later one would make that job wait, and could
@@ -73,9 +79,7 @@ impl ClaimJobs {
     /// after its lease ends, and releases it if it is kept as a dead job. If
     /// the store of keys fails, it goes on trying for a few minutes, and a
     /// key that it still could not keep expires when it would have, an hour
-    /// after its job was due. That claim is then the last, whatever it
-    /// holds: the store may take 5 seconds to fail, and a worker whose claims
-    /// take a minute counts as stuck.
+    /// after its job was due.
     pub async fn execute(&self, limit: u32) -> Result<Vec<Claim>, AppError> {
         let lease = TimeDelta::from_std(self.catalog.longest_timeout() + LEASE_GRACE)
             .map_err(AppError::internal)?;
@@ -83,14 +87,15 @@ impl ClaimJobs {
         if limit == 0 {
             return Ok(claims);
         }
+        let started = self.clock.now();
+        let mut now = started;
         for _ in 0..MOST_CLAIMS {
-            let now = self.clock.now();
             let lease_until = now + lease;
             let claimed = self.queue.claim(now, lease_until, limit).await?;
             if claimed.is_empty() {
                 break;
             }
-            let keys_answered = refresh(
+            refresh(
                 &*self.keys,
                 claimed.iter().map(ClaimedJob::job),
                 lease_until,
@@ -111,7 +116,8 @@ impl ClaimJobs {
                 }
             }
             release(&*self.keys, ended.iter().map(ClaimedJob::job)).await;
-            if !claims.is_empty() || !keys_answered {
+            now = self.clock.now();
+            if !claims.is_empty() || now - started >= CLAIMS_AGAIN_WITHIN {
                 break;
             }
         }
@@ -392,7 +398,7 @@ mod tests {
         let ours = enqueue(&jobs, at(-1)).await;
         let lease = 300 + 60; // SEND_RECEIPT's timeout, then the grace
 
-        let claims = slow(&jobs, at(0), at(1_000)).execute(3).await.unwrap();
+        let claims = slow(&jobs, at(0), at(2)).execute(3).await.unwrap();
 
         assert_eq!(claims.len(), 1);
         assert_eq!(
@@ -401,7 +407,7 @@ mod tests {
             "claimed after three passed over"
         );
         let again = jobs
-            .at(at(1_000 + lease - 1))
+            .at(at(2 + lease - 1))
             .claim_jobs
             .execute(10)
             .await
@@ -410,6 +416,24 @@ mod tests {
             again.iter().all(|claim| claim.job().id() != ours),
             "leased until {lease} seconds after it was claimed"
         );
+    }
+
+    /// Else ten claims that each take seconds, as when the queue or a store
+    /// answers slowly, would make the worker look stuck.
+    #[tokio::test]
+    async fn a_round_that_has_taken_seconds_claims_no_more() {
+        let jobs = Jobs::new();
+        for seconds in [-3, -2] {
+            unknown(&jobs, at(seconds)).await;
+        }
+        let ours = enqueue(&jobs, at(-1)).await;
+
+        let round = slow(&jobs, at(0), at(3)).execute(2).await.unwrap();
+
+        assert!(round.is_empty(), "both set aside: {round:?}");
+        let next = jobs.at(at(3)).claim_jobs.execute(2).await.unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].job().id(), ours);
     }
 
     /// The claim that holds a job to run is the last: a later one, once
@@ -497,13 +521,12 @@ mod tests {
         assert_eq!(again, first, "held for longer than before the claim");
     }
 
-    /// Each call to keep keys may wait 5 seconds for an answer, while the
-    /// leases run and the worker's round lasts: a claim makes one for all its
-    /// jobs, and one that fails ends the round. The next round claims the
-    /// rest, and hands their keys to the store too, which goes on trying to
-    /// keep them. The jobs run all the same.
+    /// Each call to keep keys may wait seconds for an answer, while the
+    /// leases run: a claim makes one for all its jobs. A store that fails
+    /// goes on trying to keep what it was asked to, so each claim of a round
+    /// asks, whatever became of the one before. The jobs run all the same.
     #[tokio::test]
-    async fn a_round_asks_a_store_of_keys_that_does_not_answer_only_once() {
+    async fn each_claim_of_a_round_asks_once_for_the_keys_of_its_jobs() {
         let jobs = Jobs::new();
         for key in ["files/1", "files/2"] {
             // Due the longest, and set aside: the first claim's.
@@ -516,20 +539,13 @@ mod tests {
         }
         let (claim, keys) = keys_down(&jobs, at(1));
 
-        let round = claim.execute(2).await.unwrap();
-        assert!(round.is_empty(), "both set aside: {round:?}");
-        assert_eq!(
-            *keys.refreshes.lock().unwrap(),
-            [2],
-            "for the two of the claim, together"
-        );
+        let claims = claim.execute(2).await.unwrap();
 
-        let next = claim.execute(2).await.unwrap();
-        assert_eq!(next.len(), 2, "claimed to run");
-        assert_eq!(*keys.refreshes.lock().unwrap(), [2, 2], "for these too");
+        assert_eq!(claims.len(), 2, "claimed to run, by the second claim");
+        assert_eq!(*keys.refreshes.lock().unwrap(), [2, 2]);
     }
 
-    /// As for keeping keys: each call may wait 5 seconds for an answer, while
+    /// As for keeping keys: each call may wait seconds for an answer, while
     /// the leases of the claim's other jobs run.
     #[tokio::test]
     async fn a_claim_releases_the_keys_of_all_that_died_in_it_together() {
@@ -558,7 +574,7 @@ mod tests {
         unknown(&jobs, at(-2)).await;
         let next = enqueue(&jobs, at(-1)).await;
 
-        let claims = slow(&jobs, at(0), at(1_000)).execute(2).await.unwrap();
+        let claims = slow(&jobs, at(0), at(1)).execute(2).await.unwrap();
 
         assert_eq!(claims.len(), 1);
         assert_eq!(claims[0].job().id(), first);

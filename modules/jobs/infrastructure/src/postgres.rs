@@ -25,7 +25,42 @@ impl PgJobQueue {
     pub fn new(db: impl Into<Database>) -> Self {
         Self { db: db.into() }
     }
+
+    /// Takes the job with this id and lease out of the queue, and frees its
+    /// unique key with it: by a later statement alone, the key would stay
+    /// with a job that is gone if an instance stopped between the two, or if
+    /// only the answer to the first were lost. Returns whether it did.
+    async fn complete_with_key(&self, id: Uuid, lease: Uuid) -> Result<bool, sqlx::Error> {
+        let mut tx = self.db.writer().begin_with(BEGIN_WITH_KEY).await?;
+        let removed: i64 = sqlx::query_scalar(
+            "WITH removed AS ( \
+                 DELETE FROM jobs.jobs WHERE id = $1 AND lease = $2 \
+                 RETURNING id, kind, unique_key \
+             ), freed AS ( \
+                 DELETE FROM jobs.unique_keys AS held USING removed \
+                 WHERE held.kind = removed.kind AND held.key_hash = removed.unique_key \
+                     AND held.job_id = removed.id \
+             ) \
+             SELECT count(*) FROM removed",
+        )
+        .bind(id)
+        .bind(lease)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(removed == 1)
+    }
 }
+
+/// Begins the end of a job and its unique key. Whatever locks the keys holds
+/// up no job: once a statement has waited half a second for a lock, it fails
+/// with [`LOCK_TIMEOUT`], and nothing has changed.
+const BEGIN_WITH_KEY: &str = "BEGIN; \
+     SET LOCAL lock_timeout = '500ms'; \
+     SET LOCAL idle_in_transaction_session_timeout = '2s'";
+
+/// The SQLSTATE of a statement that waited for longer than `lock_timeout`.
+const LOCK_TIMEOUT: &str = "55P03";
 
 macro_rules! job_columns {
     () => {
@@ -147,35 +182,24 @@ impl JobQueue for PgJobQueue {
     }
 
     async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError> {
-        if job.job().unique_key().is_none() {
-            let removed = sqlx::query("DELETE FROM jobs.jobs WHERE id = $1 AND lease = $2")
-                .bind(job.job().id().as_uuid())
-                .bind(lease(job)?)
-                .execute(self.db.writer())
-                .await
-                .map_err(AppError::internal)?;
-            return Ok(removed.rows_affected() == 1);
+        let (id, lease) = (job.job().id().as_uuid(), lease(job)?);
+        if job.job().unique_key().is_some() {
+            match self.complete_with_key(id, lease).await {
+                // The job leaves alone, and the caller releases its key next.
+                // After any other failure, the job may be gone: the statement
+                // below would then find nothing, and this would say that
+                // another claim holds it.
+                Err(sqlx::Error::Database(err)) if err.code().as_deref() == Some(LOCK_TIMEOUT) => {}
+                ended => return ended.map_err(AppError::internal),
+            }
         }
-        // The job's unique key goes with it. Freed by a later statement
-        // alone, it would stay with a job that is gone if the answer to this
-        // one were lost.
-        let removed: i64 = sqlx::query_scalar(
-            "WITH removed AS ( \
-                 DELETE FROM jobs.jobs WHERE id = $1 AND lease = $2 \
-                 RETURNING id, kind, unique_key \
-             ), freed AS ( \
-                 DELETE FROM jobs.unique_keys AS held USING removed \
-                 WHERE held.kind = removed.kind AND held.key_hash = removed.unique_key \
-                     AND held.job_id = removed.id \
-             ) \
-             SELECT count(*) FROM removed",
-        )
-        .bind(job.job().id().as_uuid())
-        .bind(lease(job)?)
-        .fetch_one(self.db.writer())
-        .await
-        .map_err(AppError::internal)?;
-        Ok(removed == 1)
+        let removed = sqlx::query("DELETE FROM jobs.jobs WHERE id = $1 AND lease = $2")
+            .bind(id)
+            .bind(lease)
+            .execute(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Ok(removed.rows_affected() == 1)
     }
 
     async fn retry(
@@ -224,16 +248,16 @@ impl JobQueue for PgJobQueue {
 
 /// How long a change to the unique keys may take, the wait for a
 /// connection included.
-const KEYS_ANSWER_WITHIN: Duration = Duration::from_secs(5);
+const KEYS_ANSWER_WITHIN: Duration = Duration::from_secs(3);
 
 /// Begins a change to the unique keys. The database ends it by itself once
-/// its statement has taken 4 seconds, as when it waits for a lock, or once
+/// its statement has taken 2 seconds, as when it waits for a lock, or once
 /// nothing has followed for as long, as when its instance is gone. Given up
 /// on from here alone, a statement would hold its connection until the lock
 /// ends, and could then go through after all.
 const BEGIN_CHANGE: &str = "BEGIN; \
-     SET LOCAL statement_timeout = '4s'; \
-     SET LOCAL idle_in_transaction_session_timeout = '4s'";
+     SET LOCAL statement_timeout = '2s'; \
+     SET LOCAL idle_in_transaction_session_timeout = '2s'";
 
 /// [`UniqueKeys`] backed by the `jobs.unique_keys` table, whatever queue
 /// the jobs wait in. Each change is one statement, so instances that take a

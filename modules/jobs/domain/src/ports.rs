@@ -61,8 +61,8 @@ pub trait JobQueue: Send + Sync {
     /// tell, such as SQS, removes it if it can and returns `true`.
     ///
     /// The caller releases the job's [unique key](UniqueKeys::release) next.
-    /// Postgres, which keeps both, frees the key with the job, so that
-    /// nothing can come between the two.
+    /// Postgres, which keeps both, frees the key with the job when no lock
+    /// keeps it from that, so that nothing comes between the two.
     async fn complete(&self, job: &ClaimedJob) -> Result<bool, AppError>;
 
     /// Gives the job back, due again at `run_at`, with the `error` of the

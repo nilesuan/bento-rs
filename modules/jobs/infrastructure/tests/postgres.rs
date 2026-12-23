@@ -80,22 +80,36 @@ mod postgres {
         holding
     }
 
-    /// Else whatever locks the table of keys would stop every module's jobs.
+    /// Else whatever locks the table of keys would hold up a job of any kind,
+    /// a connection for each, and the worker's loop when a job dies there.
     #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    async fn a_job_without_a_key_ends_while_the_keys_are_locked(pool: PgPool) {
+    async fn jobs_end_while_the_keys_are_locked(pool: PgPool) {
         let queue = PgJobQueue::new(pool.clone());
         let now = SystemClock.now();
-        let job = QueuedJob::new(JobId::generate(), SWEEP, "{}", now, now, None);
-        queue.push(&job).await.expect("push");
+        for key in [None, Some(UniqueKey::of("reports/1"))] {
+            let job = QueuedJob::new(JobId::generate(), SWEEP, "{}", now, now, None);
+            let added = queue.push(&job.with_unique_key(key)).await;
+            assert!(added.expect("push"));
+        }
         let until = now + TimeDelta::hours(1);
-        let claimed = queue.claim(now, until, 1).await.expect("claim");
+        let claimed = queue.claim(now, until, 2).await.expect("claim");
+        assert_eq!(claimed.len(), 2);
 
         let lock = hold(&pool, LOCKS_THE_TABLE).await;
-        let ended = tokio::time::timeout(Duration::from_secs(5), queue.complete(&claimed[0])).await;
-
-        assert!(ended.expect("it waits for no key").expect("complete"));
+        for job in &claimed {
+            let ended = tokio::time::timeout(Duration::from_secs(5), queue.complete(job)).await;
+            assert!(ended.expect("it ends").expect("complete"), "{job:?}");
+        }
         lock.rollback().await.expect("rollback");
+        assert_eq!(jobs_left(&pool).await, 0);
+    }
+
+    async fn jobs_left(pool: &PgPool) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM jobs.jobs")
+            .fetch_one(pool)
+            .await
+            .expect("the jobs")
     }
 
     /// A worker keeps the keys of the jobs it claimed before it runs any,
@@ -205,9 +219,9 @@ mod postgres {
     }
 
     /// A pool for `pool`'s database that never hears the answer to the first
-    /// COMMIT it sends, nor to anything it sends after that on the same
-    /// connection, as when a failover leaves one silent. Its connections go
-    /// through the task, and end with it.
+    /// COMMIT it sends: that connection is silent from then on, and closed 4
+    /// seconds later, as when a failover ends one. Its connections go through
+    /// the task, and end with it.
     async fn deaf_to_a_commit(pool: &PgPool) -> (PgPool, JoinHandle<()>) {
         let options = (*pool.connect_options()).clone();
         let database = (options.get_host().to_owned(), options.get_port());
@@ -229,8 +243,9 @@ mod postgres {
     }
 
     /// Passes on what `client` and `database` send each other, until `client`
-    /// sends a COMMIT while `heard` is true: then nothing that `database`
-    /// answers, and `heard` is false.
+    /// sends a COMMIT while `heard` is true: then `heard` is false, and once
+    /// `database` has answered, nothing is passed on for 4 seconds, and both
+    /// connections end.
     async fn relay(mut client: TcpStream, mut database: TcpStream, heard: Arc<AtomicBool>) {
         let mut asks = Vec::with_capacity(8_192);
         let mut answers = Vec::with_capacity(8_192);
@@ -246,16 +261,41 @@ mod postgres {
                     asks.clear();
                 }
                 read = database.read_buf(&mut answers) => {
-                    if !matches!(read, Ok(1..)) {
+                    if silent {
+                        // For longer than a change to the keys may take.
+                        tokio::time::sleep(Duration::from_secs(4)).await;
                         return;
                     }
-                    if !silent && client.write_all(&answers).await.is_err() {
+                    if !matches!(read, Ok(1..)) || client.write_all(&answers).await.is_err() {
                         return;
                     }
                     answers.clear();
                 }
             }
         }
+    }
+
+    /// Taken out a second time, it would not be there, and so be said to be
+    /// another claim's: the dead job kept for one that died would then be
+    /// deleted, and the job lost.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_job_whose_end_has_no_answer_is_not_said_to_be_another_claims(pool: PgPool) {
+        let queue = PgJobQueue::new(pool.clone());
+        let now = SystemClock.now();
+        let job = QueuedJob::new(JobId::generate(), SWEEP, "{}", now, now, None)
+            .with_unique_key(Some(UniqueKey::of("reports/1")));
+        assert!(queue.push(&job).await.expect("push"));
+        let until = now + TimeDelta::hours(1);
+        let claimed = queue.claim(now, until, 1).await.expect("claim");
+
+        let (deaf, relays) = deaf_to_a_commit(&pool).await;
+        let ended = PgJobQueue::new(deaf.clone()).complete(&claimed[0]).await;
+
+        ended.expect_err("no answer");
+        assert_eq!(jobs_left(&pool).await, 0, "it ended all the same");
+        relays.abort();
+        deaf.close().await;
     }
 
     /// Else it would be held, for a minute, by a job that is never queued.
@@ -273,8 +313,8 @@ mod postgres {
 
         let keys = PgUniqueKeys::new(deaf.clone());
         let (taken, holder) = tokio::join!(keys.take(SWEEP, key, first, now, until), async {
-            // Well before the take fails, five seconds from its start.
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // Well before the take fails, three seconds from its start.
+            tokio::time::sleep(Duration::from_secs(1)).await;
             sqlx::query_scalar::<_, Uuid>("SELECT job_id FROM jobs.unique_keys")
                 .fetch_one(&pool)
                 .await
