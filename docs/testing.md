@@ -73,9 +73,9 @@ On the same pushes as Commit, [Secrets](../.github/workflows/secrets.yml) scans 
 **A renamed copy.** A new project starts with `cargo xtask rename` ([guide](guides/new-project.md#2-rename)), which puts its name wherever the template's stands. Code that counts on the length of that name, or holds it in an identifier, where a project's may have a dash, compiles here and not there. So, in the template's own repository, which GitHub marks as a template, Format and lint ends by renaming its checkout to `my-api`, and runs `cargo check` on the affected packages, tests included (#312). It runs none of the copy's tests: one that makes a secret of the name, say, fails only for a short name. To run them, on what you have committed, for a name of your choice:
 
 ```sh
-git worktree add --detach ../renamed && cd ../renamed
-cargo xtask rename my-api && cargo test --workspace
-cd - && git worktree remove --force ../renamed
+git worktree add --detach ../renamed &&
+  (cd ../renamed && cargo xtask rename my-api && cargo test --workspace)
+git worktree remove --force ../renamed
 ```
 
 Outside the tiers, [Scorecard](../.github/workflows/scorecard.yml) scores how the repository guards its supply chain, on each push to `main` and weekly. It holds nothing: what falls short is an alert in code scanning ([ADR 0060](adr/0060-score-the-supply-chain-with-openssf-scorecard.md)).
