@@ -1,7 +1,9 @@
 //! Adapters for the files domain's ports.
 //!
-//! - [`FileRepository`](files_domain::FileRepository), for records:
-//!   [`PgFileRepository`] and [`InMemoryFileRepository`].
+//! - [`FileRepository`](files_domain::FileRepository), for records, and
+//!   [`ChangeLog`](files_domain::ChangeLog), for the records of their
+//!   deletions by someone other than their owner: [`PgFileRepository`] and
+//!   [`InMemoryFileRepository`], each of both.
 //! - [`BlobStore`](files_domain::BlobStore), for contents:
 //!   [`LocalBlobStore`] (a directory), [`S3BlobStore`] (S3, and services
 //!   with the same API) and [`InMemoryBlobStore`].

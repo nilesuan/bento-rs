@@ -15,6 +15,7 @@
 pub mod access;
 pub mod identity;
 pub mod orders;
+pub mod users;
 
 /// The modules that bridges call, in memory.
 #[cfg(test)]

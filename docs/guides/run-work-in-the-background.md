@@ -69,10 +69,13 @@ pub fn job_handlers(&self) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
 
 ## 3. Queue jobs from a use case
 
-The use case takes `jobs: Arc<dyn kernel::Jobs>`, which `server` passes to the module's `<Module>UseCases::new`. `DeleteFile` queues the job once the record is deleted:
+The use case takes `jobs: Arc<dyn kernel::Jobs>`, which `server` passes to the module's `<Module>UseCases::new`. `DeleteFile` queues the job once the record is deleted, with `change`, the record of the deletion when someone other than the file's owner deletes it ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)):
 
 ```rust
-self.files.delete(id).await?;
+self.files.delete(id, change.as_ref()).await?;
+if let Some(change) = change {
+    change.trace();
+}
 if let Err(err) = self.remove_content(&file).await {
     tracing::warn!(key = %file.blob_key(), error = ?err, "could not queue the removal of a deleted file's content; it is left behind");
 }

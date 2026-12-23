@@ -400,28 +400,34 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         Ok(result.rows_affected() == 1)
     }
 
-    async fn reset_password(
+    async fn claim_for_reset(
+        &self,
+        hash: &TokenHash,
+        at: Timestamp,
+    ) -> Result<Option<Uuid>, AppError> {
+        // One statement spends the link and returns its user, so a request
+        // that stops here leaves the link used in the database before any
+        // password is hashed: the fix for the slot-exhaustion advisory.
+        sqlx::query_scalar::<_, Uuid>(
+            "UPDATE identity.one_time_tokens SET used_at=$2 \
+             WHERE token_hash=$1 AND purpose='reset_password' AND used_at IS NULL AND expires_at>$2 \
+             RETURNING user_id",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .bind(PgTimestamp::from(at))
+        .fetch_optional(self.db.writer())
+        .await
+        .map_err(AppError::internal)
+    }
+
+    async fn complete_reset(
         &self,
         user_id: Uuid,
-        hash: &TokenHash,
         password: PasswordHash,
         at: Timestamp,
     ) -> Result<(), AppError> {
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         lock_user(&mut tx, user_id).await?;
-        let result = sqlx::query(
-            "UPDATE identity.one_time_tokens SET used_at=$3 WHERE user_id=$1 AND token_hash=$2 AND \
-             purpose='reset_password' AND used_at IS NULL AND expires_at>$3",
-        )
-        .bind(user_id)
-        .bind(hash.as_bytes().as_slice())
-        .bind(PgTimestamp::from(at))
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
-        if result.rows_affected() != 1 {
-            return Err(IdentityError::InvalidLink.into());
-        }
         sqlx::query(
             "INSERT INTO identity.credentials (user_id, password_hash, email_verified_at, created_at, \
              updated_at) VALUES ($1, $2, $3, $3, $3) ON CONFLICT (user_id) DO UPDATE SET \

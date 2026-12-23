@@ -18,7 +18,10 @@ use platform::cache::Cache;
 /// (ADR 0042).
 ///
 /// The cache only saves work: when it fails, the other directory answers.
-/// Its failures are logged at debug level; the cache logs its own outages.
+/// Its failures are logged at debug level, since the cache logs its own: a
+/// [`RedisCache`](platform::cache::RedisCache) logs an outage when it starts
+/// and when it ends, and a command that its server refuses, such as a `GET`
+/// that an ACL does not allow, at WARN, once every 5 seconds at most.
 pub struct CachedCustomerDirectory {
     inner: Arc<dyn CustomerDirectory>,
     cache: Arc<dyn Cache>,

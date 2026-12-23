@@ -3,11 +3,12 @@
 use async_graphql::{ComplexObject, SimpleObject};
 use files_application::FileView;
 use serde::Serialize;
+use utoipa::ToSchema;
 use uuid::Uuid;
 use web::DateTime;
 
 /// A file's record. Its content is at `GET /api/v1/files/{id}/content`.
-#[derive(Debug, Clone, Serialize, SimpleObject)]
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "File", complex)]
 pub struct FileDto {

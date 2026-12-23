@@ -4,7 +4,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use features_domain::{ChangeLog, FeatureState, FeatureStore};
+use features_domain::{ChangeLog, FeatureError, FeatureState, FeatureStore};
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 use uuid::Uuid;
 
@@ -36,8 +36,25 @@ impl FeatureStore for InMemoryFeatureStore {
         Ok(stored.rollouts.values().cloned().collect())
     }
 
-    async fn save(&self, state: &FeatureState, change: &Change) -> Result<(), AppError> {
+    async fn save(
+        &self,
+        state: &FeatureState,
+        read: Option<Timestamp>,
+        change: &Change,
+    ) -> Result<(), AppError> {
+        // Compared and replaced under one lock, as Postgres does in one
+        // statement.
         let mut stored = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(read) = read {
+            // To the microsecond, as Postgres keeps the time.
+            let current = stored
+                .rollouts
+                .get(&state.name)
+                .map(|rollout| rollout.updated_at.trunc_subsecs(6));
+            if current != Some(read.trunc_subsecs(6)) {
+                return Err(FeatureError::ChangedConcurrently.into());
+            }
+        }
         stored.rollouts.insert(state.name.clone(), state.clone());
         stored.changes.push(change.clone());
         Ok(())

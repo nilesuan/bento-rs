@@ -1,5 +1,6 @@
-//! What only Postgres can show: a row that an earlier release wrote still
-//! loads. Ignored by default, like the contract's Postgres run.
+//! What only Postgres can show: its table of changes refuses to have a
+//! record edited or removed (ADR 0046), and a row that an earlier release
+//! wrote still loads. Ignored by default, like the contract's Postgres run.
 
 use files_domain::{BlobKey, FileId, FileRepository, OwnerId};
 use files_infrastructure::PgFileRepository;
@@ -10,6 +11,12 @@ use uuid::Uuid;
 // they need, which CI selects them by (xtask/src/integrations.rs).
 mod postgres {
     use super::*;
+
+    #[sqlx::test(migrator = "files_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn records_of_changes_are_never_edited_or_removed(pool: PgPool) {
+        platform::testing::changes_refuse_edits(&pool, "files.changes").await;
+    }
 
     #[sqlx::test(migrator = "files_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]

@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use kernel::{AppError, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
 
 use crate::{BlobKey, File, FileId, OwnerId};
 
@@ -23,14 +23,30 @@ pub trait FileRepository: Send + Sync {
         page: PageRequest,
     ) -> Result<Page<File>, AppError>;
 
-    /// Deletes a file's record. Fails with
-    /// [`FileError::NotFound`](crate::FileError::NotFound) if there is none.
-    async fn delete(&self, id: FileId) -> Result<(), AppError>;
+    /// Deletes a file's record, and saves `change`, the record of the
+    /// action that deleted it, if there is one, in the same transaction
+    /// (ADR 0054). Fails with
+    /// [`FileError::NotFound`](crate::FileError::NotFound), and saves
+    /// nothing, if there is no record to delete.
+    async fn delete(&self, id: FileId, change: Option<&Change>) -> Result<(), AppError>;
 
     /// Up to `limit` of the owner's files, in no set order, read from the
     /// writer: for erasing them, which must miss none that a replica has
     /// not seen yet.
     async fn some_of_owner(&self, owner_id: OwnerId, limit: u32) -> Result<Vec<File>, AppError>;
+}
+
+/// The records of the files that someone deleted from another user
+/// (ADR 0054). Read only: nothing changes or deletes a record.
+#[async_trait]
+pub trait ChangeLog: Send + Sync {
+    /// The changes that `filter` lists, the newest first, a page at a time.
+    /// May lag a moment behind the writes.
+    async fn list(
+        &self,
+        filter: &ChangeFilter,
+        page: PageRequest,
+    ) -> Result<Page<Change>, AppError>;
 }
 
 /// Where file contents are kept: in a directory, in an S3 bucket, or in

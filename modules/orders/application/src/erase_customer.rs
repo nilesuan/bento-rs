@@ -37,7 +37,11 @@ impl UserEraser for EraseCustomerOrders {
 
 #[cfg(test)]
 mod tests {
-    use orders_domain::Order;
+    use kernel::{Actor, Change, ChangeFilter, PageRequest};
+    use orders_domain::{
+        ChangeLog, Order, OrderStatus,
+        authorization::{self, CANCEL_ORDER},
+    };
     use orders_infrastructure::InMemoryOrderRepository;
     use uuid::Uuid;
 
@@ -51,10 +55,22 @@ mod tests {
         let place = |customer| Order::place(CustomerId::from_uuid(customer), 1_000, clock().0);
         let (adas, bobs) = (place(ada).unwrap(), place(bob).unwrap());
         let mut cancelled = place(ada).unwrap();
-        cancelled.cancel(clock().0).unwrap();
         for order in [&adas, &cancelled, &bobs] {
             orders.insert(order).await.unwrap();
         }
+        // An admin cancelled one of hers, and the cancel was recorded.
+        cancelled.cancel(clock().0).unwrap();
+        let record = Change::new(
+            &Actor::user(Uuid::now_v7()),
+            CANCEL_ORDER,
+            authorization::order(cancelled.id()),
+            clock().0,
+        )
+        .principal(ada);
+        orders
+            .update(&cancelled, OrderStatus::Placed, Some(&record))
+            .await
+            .unwrap();
         let eraser = EraseCustomerOrders::new(orders.clone());
         let user = ErasedUser {
             id: ada,
@@ -69,5 +85,18 @@ mod tests {
         assert_eq!(orders.find_by_id(adas.id()).await.unwrap(), None);
         assert_eq!(orders.find_by_id(cancelled.id()).await.unwrap(), None);
         assert_eq!(orders.find_by_id(bobs.id()).await.unwrap(), Some(bobs));
+        let records = ChangeLog::list(
+            &*orders,
+            &ChangeFilter::default(),
+            PageRequest::first(10).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            records.into_items(),
+            [record],
+            "the record of the cancel outlives the order, and the erasure adds none: the \
+             users module records the deletion that the erasure follows (ADR 0049)"
+        );
     }
 }
