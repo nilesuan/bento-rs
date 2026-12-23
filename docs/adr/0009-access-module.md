@@ -5,6 +5,7 @@
 - Amended by [0029](0029-urn-resource-names.md): resources are named by URNs, `urn:bento::orders:order/<id>`
 - Amended by [0032](0032-retire-built-ins-by-name.md): a build retires only the built-ins it names as retired, and leaves those it does not know
 - Amended by [0033](0033-who-authorizes.md): a use case asks before it returns or changes anything, and identity's flows that prove who is calling take no actor
+- Amended by [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md): `bento grant-role` takes the user's id, and refuses an address
 
 ## Context
 
