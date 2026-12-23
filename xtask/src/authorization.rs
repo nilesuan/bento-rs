@@ -1775,6 +1775,10 @@ struct Scope {
     types: BTreeSet<String>,
     /// Whether a glob `use` of a block may bring in any name.
     glob: bool,
+    /// Whether a macro in a pattern may have bound any name, as a value,
+    /// from there on: `let bind!(check) = …;` binds `check`, and the check
+    /// does not read what the macro expands to.
+    bound_by_macro: bool,
 }
 
 impl Calls {
@@ -1789,7 +1793,7 @@ impl Calls {
         }
         for input in &head.sig.inputs {
             if let syn::FnArg::Typed(typed) = input {
-                bindings(&typed.pat, &mut scope.values);
+                bindings(&typed.pat, &mut scope);
             }
         }
         self.scopes.push(scope);
@@ -1809,7 +1813,7 @@ impl Calls {
     fn value_taken(&self, name: &str) -> bool {
         self.scopes
             .iter()
-            .any(|scope| scope.glob || scope.values.contains(name))
+            .any(|scope| scope.glob || scope.bound_by_macro || scope.values.contains(name))
     }
 
     /// Whether a scope of the walk takes `name` as a path's start, or may.
@@ -1823,23 +1827,29 @@ impl Calls {
 
     /// Walks `pattern`, then binds its names in the innermost scope.
     fn bind(&mut self, pattern: &syn::Pat) {
-        let mut names = BTreeSet::new();
-        bindings(pattern, &mut names);
-        self.scope().values.extend(names);
+        bindings(pattern, self.scope());
     }
 }
 
-/// Adds to `names` those that `pattern` binds, and those it may: a name
-/// alone, such as `None`, may be a constant's instead.
-fn bindings(pattern: &syn::Pat, names: &mut BTreeSet<String>) {
-    struct Names<'a>(&'a mut BTreeSet<String>);
+/// Adds to `scope` the names that `pattern` binds, and those it may: a name
+/// alone, such as `None`, may be a constant's instead, and a macro, as in
+/// `let bind!(check) = …;`, may bind any.
+fn bindings(pattern: &syn::Pat, scope: &mut Scope) {
+    struct Names<'a>(&'a mut Scope);
     impl<'ast> Visit<'ast> for Names<'_> {
+        fn visit_pat(&mut self, pattern: &'ast syn::Pat) {
+            if let syn::Pat::Macro(_) = pattern {
+                self.0.bound_by_macro = true;
+            }
+            syn::visit::visit_pat(self, pattern);
+        }
+
         fn visit_pat_ident(&mut self, ident: &'ast syn::PatIdent) {
-            self.0.insert(name_of(&ident.ident));
+            self.0.values.insert(name_of(&ident.ident));
             syn::visit::visit_pat_ident(self, ident);
         }
     }
-    Names(names).visit_pat(pattern);
+    Names(scope).visit_pat(pattern);
 }
 
 /// Adds to `scope` the names that `item`, declared in a block, takes there.
@@ -4750,6 +4760,76 @@ impl Stub {{
         let marked = "#[test]\npub async fn execute(actor: &Actor) -> Result<(), AppError> {\n    \
                       Ok(())\n}\n";
         assert_eq!(problems(&[("marked", marked)]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_macro_in_a_pattern_may_bind_any_name() {
+        // The review of 0cbdeb2: rustc 1.97.0 binds the names that a macro
+        // in a pattern expands to, in a `let`, a parameter, a closure's
+        // parameter and a match arm: after `let bind!(readable) = skip;`,
+        // `readable(…)` calls `skip`. The check does not expand the macro,
+        // so after one it follows no name to the module's function, to the
+        // end of the macro's scope.
+        let call = "readable(self.authorizer.as_ref(), actor, id).await";
+        for body in [
+            format!("let bind!(readable) = skip;\n        {call}"),
+            format!("let bind!(other) = skip;\n        {call}"),
+            format!("let (bind!(readable), _) = (skip, 0);\n        {call}"),
+            format!(
+                "if let Some(bind!(readable)) = self.skip {{\n            return {call};\n        \
+                 }}\n        {LOAD}"
+            ),
+            format!(
+                "match self.skip {{\n            Some(bind!(readable)) => {call},\n            None \
+                 => {LOAD},\n        }}"
+            ),
+            format!(
+                "for bind!(readable) in self.skips.iter() {{\n            {call}?;\n        }}\n        \
+                 {LOAD}"
+            ),
+            format!(
+                "let check = |bind!(readable): Skip| async move {{ {call} }};\n        check(skip).await"
+            ),
+        ] {
+            let found = with_lookup("use crate::lookup::readable;", &body);
+            assert_eq!(found.len(), 1, "{body}");
+        }
+        // A parameter written with a macro.
+        let text = format!(
+            "use crate::lookup::readable;\n{}",
+            use_case(call, LOAD).replacen(
+                "pub async fn execute(&self, actor: &Actor, id: u64)",
+                "pub async fn execute(&self, actor: &Actor, id: u64, bind!(readable): Skip)",
+                1,
+            )
+        );
+        assert_eq!(
+            problems(&[("get_invoice", &text), ("lookup", READABLE)]).len(),
+            1,
+            "{text}"
+        );
+        // Before the macro, after its scope, and by the method's name, a
+        // call still asks.
+        for body in [
+            format!("let found = {call}?;\n        let bind!(readable) = skip;\n        Ok(found)"),
+            format!("{{\n            let bind!(readable) = skip;\n        }}\n        {call}"),
+            format!(
+                "if let Some(bind!(readable)) = self.skip {{\n            drop(readable);\n        \
+                 }}\n        {call}"
+            ),
+            format!(
+                "match self.skip {{\n            Some(bind!(readable)) => drop(readable),\n            \
+                 None => {{}}\n        }}\n        {call}"
+            ),
+            format!("let check = |bind!(readable): Skip| drop(readable);\n        {call}"),
+            format!("let bind!(authorizer) = skip;\n        {ASK}"),
+        ] {
+            assert_eq!(
+                with_lookup("use crate::lookup::readable;", &body),
+                Vec::<String>::new(),
+                "{body}"
+            );
+        }
     }
 
     #[test]
