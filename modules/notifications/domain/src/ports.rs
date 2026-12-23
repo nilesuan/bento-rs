@@ -26,7 +26,8 @@ pub trait NotificationRepository: Send + Sync {
         limit: u32,
     ) -> Result<Vec<Notification>, AppError>;
 
-    /// Saves an outcome only while the original lease is still held.
+    /// Saves a try's count or its outcome, or a notification given back,
+    /// only while the original lease is still held.
     async fn update(
         &self,
         notification: &Notification,
