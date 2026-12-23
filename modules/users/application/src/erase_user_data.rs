@@ -460,20 +460,28 @@ impl JobHandler for EraseUserData {
                     user.id = %user.id,
                     "a deleted user's data is erased in every module; the erasure has finished"
                 );
-            } else if let Ok(None) = self.erasures.erasure(id).await {
-                // A last pass that an earlier release queued, for a deletion
-                // that it served, its first pass included, which noted
-                // nothing; or one run again once the sweep has deleted the
-                // record of its erasure: none goes on.
-                tracing::info!(
-                    user.id = %user.id,
-                    "a deleted user's data is erased in every module; no erasure of the user is noted, so none goes on"
-                );
             } else {
-                tracing::info!(
-                    user.id = %user.id,
-                    "a deleted user's data is erased in every module; the erasure goes on until its first pass and its latest last pass have succeeded, unless another run of this pass has ended it"
-                );
+                match self.erasures.erasure(id).await {
+                    // A last pass that an earlier release queued, for a
+                    // deletion that it served, its first pass included,
+                    // which noted nothing; or one run again once the sweep
+                    // has deleted the record of its erasure: none goes on.
+                    Ok(None) => tracing::info!(
+                        user.id = %user.id,
+                        "a deleted user's data is erased in every module; no erasure of the user is noted, so none goes on"
+                    ),
+                    Ok(Some(_)) => tracing::info!(
+                        user.id = %user.id,
+                        "a deleted user's data is erased in every module; the erasure goes on until its first pass and its latest last pass have succeeded, unless another run of this pass has ended it"
+                    ),
+                    // It has erased all it would: only what it says of the
+                    // erasure is unknown.
+                    Err(err) => tracing::warn!(
+                        user.id = %user.id,
+                        error = ?err,
+                        "a deleted user's data is erased in every module, but whether its erasure goes on could not be read"
+                    ),
+                }
             }
             return Ok(());
         }
@@ -976,7 +984,7 @@ mod tests {
     /// The messages of the events logged in a future that has its
     /// [`subscriber`](Self::subscriber).
     #[derive(Clone, Default)]
-    struct Logged(Arc<Mutex<Vec<String>>>);
+    struct Logged(Arc<Mutex<Vec<(tracing::Level, String)>>>);
 
     /// Two subscribers that listen to everything, and keep nothing.
     /// `tracing` asks who listens to a call site once, as it is first
@@ -994,7 +1002,23 @@ mod tests {
         }
 
         fn messages(&self) -> Vec<String> {
-            self.0.lock().unwrap().clone()
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, message)| message.clone())
+                .collect()
+        }
+
+        /// The messages of the events logged at `level`.
+        fn at(&self, level: tracing::Level) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(at, _)| *at == level)
+                .map(|(_, message)| message.clone())
+                .collect()
         }
     }
 
@@ -1024,7 +1048,11 @@ mod tests {
 
             let mut message = Message(None);
             event.record(&mut message);
-            self.0.lock().unwrap().extend(message.0);
+            let level = *event.metadata().level();
+            self.0
+                .lock()
+                .unwrap()
+                .extend(message.0.map(|message| (level, message)));
         }
 
         fn enter(&self, _: &tracing::span::Id) {}
@@ -2109,6 +2137,96 @@ mod tests {
         async fn forget_ended(&self, _: TimeDelta, _: u32) -> Result<u64, AppError> {
             Err(down())
         }
+    }
+
+    /// The erasures' store, which ends no erasure, as when one of the id
+    /// began after the pass was due, and then stops answering.
+    struct EndsNoneThenDown;
+
+    #[async_trait]
+    impl Erasures for EndsNoneThenDown {
+        async fn begin_erasure(
+            &self,
+            id: UserId,
+            erasure: Uuid,
+            at: Timestamp,
+            pass: Option<Uuid>,
+        ) -> Result<Uuid, AppError> {
+            ErasuresDown.begin_erasure(id, erasure, at, pass).await
+        }
+
+        async fn erasure(&self, id: UserId) -> Result<Option<Erasure>, AppError> {
+            ErasuresDown.erasure(id).await
+        }
+
+        async fn set_latest_pass(
+            &self,
+            id: UserId,
+            erasure: Uuid,
+            pass: Uuid,
+            first_pass_done: bool,
+        ) -> Result<bool, AppError> {
+            ErasuresDown
+                .set_latest_pass(id, erasure, pass, first_pass_done)
+                .await
+        }
+
+        async fn end_erasure(&self, _: UserId, _: LastPass) -> Result<bool, AppError> {
+            Ok(false)
+        }
+
+        async fn holds(&self, id: UserId, window: TimeDelta) -> Result<bool, AppError> {
+            ErasuresDown.holds(id, window).await
+        }
+
+        async fn forget_ended(&self, window: TimeDelta, limit: u32) -> Result<u64, AppError> {
+            ErasuresDown.forget_ended(window, limit).await
+        }
+    }
+
+    /// A last pass that ends no erasure, and then cannot read whether one
+    /// goes on, says so at WARN, rather than that the erasure goes on,
+    /// which it cannot tell. It has erased all it would, so it succeeds.
+    #[tokio::test]
+    async fn a_last_pass_that_cannot_read_whether_its_erasure_goes_on_says_so() {
+        let users = Arc::new(InMemoryUserRepository::default());
+        let ada = registered(&users).await;
+        let jobs = Arc::new(FakeJobs::new());
+        let orders = Arc::new(FakeUserEraser::new());
+        let logged = Logged::default();
+
+        handler_with(
+            users.clone(),
+            Arc::new(EndsNoneThenDown),
+            &jobs,
+            vec![("orders", orders.clone())],
+        )
+        .handle(&job(&last_pass(ada, "2026-01-01T00:02:05Z")))
+        .with_subscriber(logged.subscriber())
+        .await
+        .unwrap();
+
+        assert_eq!(orders.erased().len(), 1);
+        let erased = "a deleted user's data is erased in every module";
+        assert_eq!(
+            logged
+                .messages()
+                .into_iter()
+                .filter(|message| message.starts_with(erased))
+                .collect::<Vec<_>>(),
+            [format!(
+                "{erased}, but whether its erasure goes on could not be read"
+            )]
+        );
+        assert_eq!(
+            logged
+                .at(tracing::Level::WARN)
+                .into_iter()
+                .filter(|message| message.starts_with(erased))
+                .count(),
+            1,
+            "at WARN"
+        );
     }
 
     /// While the erasure's record cannot be read, a first pass of this
