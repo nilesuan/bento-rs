@@ -439,10 +439,22 @@ pub enum AuthConfig {
 pub struct BuiltinAuthConfig {
     /// Signs access tokens: at least 32 bytes, secret, and the same on
     /// every instance. Changing it signs everyone out of their current
-    /// access token (refresh tokens keep working). Every command but
-    /// `migrate` needs it, and checks it when it wires the modules, so
-    /// that a migration job needs only the database.
+    /// access token (refresh tokens keep working), unless the secret it
+    /// replaces is in `jwt_previous_secrets`. Every command but `migrate`
+    /// needs it, and checks it when it wires the modules, so that a
+    /// migration job needs only the database.
     pub jwt_secret: Option<String>,
+    /// Secrets that `jwt_secret` replaced, whose access tokens still work
+    /// until they expire, though they sign no more
+    /// (`AUTH_JWT_PREVIOUS_SECRETS`, separated by commas, with spaces
+    /// around each ignored; none by default). Each is checked as
+    /// `jwt_secret` is, and must not be it (ADR 0085).
+    pub jwt_previous_secrets: Vec<String>,
+    /// What the counts of the limits on attempts are kept by
+    /// (`AUTH_ATTEMPTS_KEY`): at least 32 bytes, secret, and the same on
+    /// every instance. Unset, they are kept by `jwt_secret`, and a new
+    /// secret starts every count again (ADR 0085).
+    pub attempts_key: Option<String>,
     /// The `iss` claim of access tokens.
     pub jwt_issuer: String,
     pub access_token_ttl: Duration,
@@ -459,8 +471,17 @@ pub struct BuiltinAuthConfig {
 /// Written by hand so the secret never reaches the logs.
 impl fmt::Debug for BuiltinAuthConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let previous = self.jwt_previous_secrets.len();
         f.debug_struct("BuiltinAuthConfig")
             .field("jwt_secret", &"<redacted>")
+            .field(
+                "jwt_previous_secrets",
+                &format_args!("[<redacted>; {previous}]"),
+            )
+            .field(
+                "attempts_key",
+                &self.attempts_key.as_ref().map(|_| "<redacted>"),
+            )
             .field("jwt_issuer", &self.jwt_issuer)
             .field("access_token_ttl", &self.access_token_ttl)
             .field("refresh_token_ttl", &self.refresh_token_ttl)
@@ -925,6 +946,8 @@ impl Config {
             auth: match env.parse_or("AUTH_PROVIDER", "builtin")? {
                 AuthProvider::Builtin => AuthConfig::Builtin(BuiltinAuthConfig {
                     jwt_secret: env.optional("AUTH_JWT_SECRET"),
+                    jwt_previous_secrets: env.list("AUTH_JWT_PREVIOUS_SECRETS"),
+                    attempts_key: env.optional("AUTH_ATTEMPTS_KEY"),
                     jwt_issuer: env.parse_or("AUTH_JWT_ISSUER", "bento")?,
                     access_token_ttl: Duration::from_secs(
                         env.parse_or("AUTH_ACCESS_TOKEN_TTL_SECS", "900")?,
@@ -1090,6 +1113,19 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
     /// The value, or `default` if the variable is unset or blank.
     fn optional_or(&self, name: &str, default: &str) -> String {
         self.optional(name).unwrap_or_else(|| default.to_owned())
+    }
+
+    /// The values separated by commas, each without the spaces around it,
+    /// leaving out the empty ones: none if the variable is unset or blank.
+    fn list(&self, name: &str) -> Vec<String> {
+        self.optional(name).map_or_else(Vec::new, |value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
     }
 
     /// Origins separated by commas, each written as browsers send it in
@@ -1798,6 +1834,50 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn previous_jwt_secrets_are_a_list_and_the_attempts_key_is_kept_as_set() {
+        let previous =
+            " secret-secret-secret-secret-secret-1 ,,secret-secret-secret-secret-secret-2,";
+        let attempts_key = " bento-bento-bento-bento-bento-bento ";
+
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("AUTH_JWT_PREVIOUS_SECRETS", previous),
+            ("AUTH_ATTEMPTS_KEY", attempts_key),
+        ])
+        .unwrap();
+
+        let AuthConfig::Builtin(auth) = config.auth else {
+            panic!("this server keeps the accounts");
+        };
+        assert_eq!(
+            auth.jwt_previous_secrets,
+            [
+                "secret-secret-secret-secret-secret-1",
+                "secret-secret-secret-secret-secret-2"
+            ],
+            "separated by commas, without the spaces around each or the empty ones"
+        );
+        assert_eq!(
+            auth.attempts_key.as_deref(),
+            Some(attempts_key),
+            "as it is set, as AUTH_JWT_SECRET is"
+        );
+        let blank = self::config(&[
+            DATABASE,
+            SECRET,
+            ("AUTH_JWT_PREVIOUS_SECRETS", " , "),
+            ("AUTH_ATTEMPTS_KEY", " "),
+        ])
+        .unwrap();
+        let AuthConfig::Builtin(auth) = blank.auth else {
+            panic!("this server keeps the accounts");
+        };
+        assert!(auth.jwt_previous_secrets.is_empty());
+        assert_eq!(auth.attempts_key, None);
+    }
+
     fn config_err(vars: &[(&str, &str)]) -> ConfigError {
         config(vars).expect_err("the configuration is refused")
     }
@@ -1827,6 +1907,8 @@ mod tests {
             panic!("this server keeps the accounts by default");
         };
         assert_eq!(auth.jwt_issuer, "bento");
+        assert!(auth.jwt_previous_secrets.is_empty(), "no previous secret");
+        assert_eq!(auth.attempts_key, None, "counted by the JWT secret");
         assert_eq!(auth.access_token_ttl, Duration::from_secs(15 * 60));
         assert_eq!(auth.refresh_token_ttl, Duration::from_secs(30 * 24 * 3600));
         assert_eq!(auth.token_retention, Duration::from_secs(30 * 24 * 3600));
@@ -3193,12 +3275,28 @@ mod tests {
             ("FILES_DATABASE_URL", "postgres://user:hunter2@files/app"),
             ("CACHE_URL", "rediss://user:hunter2@cache:6379"),
             ("AUTH_JWT_SECRET", "hunter2-hunter2-hunter2-hunter2-hunter2"),
+            (
+                "AUTH_JWT_PREVIOUS_SECRETS",
+                "hunter2-hunter2-hunter2-hunter2-hunter2-1,hunter2-hunter2-hunter2-hunter2-2",
+            ),
+            (
+                "AUTH_ATTEMPTS_KEY",
+                "hunter2-hunter2-hunter2-hunter2-hunter2-3",
+            ),
             ("MAIL_SMTP_URL", "smtps://user:hunter2@mail.example.com"),
         ])
         .unwrap();
         let debug = format!("{config:?}");
         assert!(!debug.contains("hunter2"), "{debug}");
         assert!(debug.contains("FILES_DATABASE_URL (<redacted>)"), "{debug}");
+        assert!(
+            debug.contains("jwt_previous_secrets: [<redacted>; 2]"),
+            "how many, never which: {debug}"
+        );
+        assert!(
+            debug.contains(r#"attempts_key: Some("<redacted>")"#),
+            "{debug}"
+        );
 
         let resend = self::config(&[
             DATABASE,

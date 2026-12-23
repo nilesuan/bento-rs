@@ -53,7 +53,7 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 5. With the Postgres queue, `psql "$DATABASE_URL" -c "SELECT kind, count(*) FROM jobs.jobs WHERE run_at < now() - interval '5 minutes' GROUP BY kind;"` returns no rows. Rows: the workers are not running, claiming or keeping up.
 6. `psql "$DATABASE_URL" -c "SELECT count(*) FROM notifications.notifications WHERE status = 'pending' AND next_attempt_at < now() - interval '5 minutes';"` returns 0. Otherwise: RB-06.
 7. `curl -fsS "$API/api/v1/jobs/dead?limit=1" -H @"$AUTH" | jq -r '.items[0].diedAt // "none"'` prints `none`, or a time before the change. The list is newest first, so a later time is a new dead job, however many there were: RB-05. curl's `returned error: 403` is no answer: the token may not read the kind of the newest dead job ([ADR 0071](../adr/0071-ask-about-each-item-a-list-returns.md)), so check again with one that may read every kind, such as an admin's.
-8. `curl -s "$API/api/v1/users/me" -H @"$AUTH"` answers 200. A 401: the token is refused (RB-08, if `AUTH_JWT_SECRET` changed). A 500: RB-04.
+8. `curl -s "$API/api/v1/users/me" -H @"$AUTH"` answers 200. A 401: the token is refused (RB-08, if `AUTH_JWT_SECRET` changed, and `AUTH_JWT_PREVIOUS_SECRETS` does not list the secret it replaced). A 500: RB-04.
 9. `curl -s -o /dev/null -w '%{http_code}\n' "$API/api/v1/audit/changes?limit=1" -H @"$AUTH"` prints `200`. The one list of changes reads every module's records on each page, each through its module's reader, and `/health/ready` checks only that the readers answer. A 500 logs "internal error" with "could not list the <module> module's records of changes": that module's reader lacks the table, as a replica that has not yet replayed a migration does, or its login cannot read it. Wait for the replica, or let the login read the table.
 
 **Verify:** each step as expected, on every instance.
@@ -147,7 +147,8 @@ Do not restart or add instances while Postgres or RabbitMQ is down, or, with `FI
 |---|---|---|
 | Database URLs | Every process | With a second role, if the database allows it |
 | Cache URL passwords | `serve`: the list of revoked tokens, and the orders example | Depends on the server; while instances disagree, a sign-out may not reach them all |
-| `AUTH_JWT_SECRET` | With built-in accounts, every command but `migrate` | No: new instances refuse old tokens |
+| `AUTH_JWT_SECRET` | With built-in accounts, every command but `migrate` | Yes, on a schedule: list the old one in `AUTH_JWT_PREVIOUS_SECRETS` until the tokens it signed expire ([guide](../guides/new-project.md#rotate-auth_jwt_secret)). After a departure or a leak, list nothing |
+| `AUTH_ATTEMPTS_KEY` | With built-in accounts, every command but `migrate` | No: a new one starts every count of the attempt limits again |
 | `MAIL_API_KEY`, `MAIL_SMTP_URL` passwords | The workers | Depends on the provider |
 | `AWS_*` keys | Every process, with `s3` or `sqs`; the workers, with `MAIL_TRANSPORT=ses` | Depends on the account |
 | `JOBS_RABBITMQ_URL` | All but `migrate` | Yes, with a second user |
@@ -157,15 +158,17 @@ Do not restart or add instances while Postgres or RabbitMQ is down, or, with `FI
 The `AUTH_OIDC_*` settings are not secret. Passwords, refresh tokens, email-link tokens and client secrets are stored only as hashes.
 
 1. List every consumer: C-SERVE, C-WORK, the one-off commands, and anything outside that shares the credential.
-2. Issue the new credential, with the same scope: `openssl rand -base64 48` for `AUTH_JWT_SECRET`.
+2. Issue the new credential, with the same scope: `openssl rand -base64 48` for `AUTH_JWT_SECRET` or `AUTH_ATTEMPTS_KEY`.
 3. Store it, and restart the consumers one by one. If one fails to start, give it the old value back, and stop. The exception is an `AUTH_JWT_SECRET` that is the example `.env.example` once held: the server refuses it for every command that reads it, `grant-role`, `attach-policy` and `work` included, so recover forward with the new secret, and never give an older binary the example to bring it back.
 4. Check through the service: readiness, an email sent, a download, a job done, telemetry arriving, or RB-03 step 8.
 5. Revoke the old credential.
 6. Check that it is refused, and that RB-03 passes. A failure now means step 1 missed a consumer.
 
-For `AUTH_JWT_SECRET`, restart the instances in quick succession. Clients refresh (`POST /api/v1/auth/refresh`), since refresh tokens keep working, and no session ends.
+For `AUTH_JWT_SECRET`, follow the [guide](../guides/new-project.md#rotate-auth_jwt_secret), which also says what a server without a cache server does:
+- **On a schedule**, while everyone who knows the old secret may still have it. First set `AUTH_ATTEMPTS_KEY`, if it is unset, or the new secret starts every count of the attempt limits again. Then set the new secret, and list the old one in `AUTH_JWT_PREVIOUS_SECRETS`, so that the restarted instances still read the tokens that it signed. Until the last restart, an instance not yet restarted refuses the tokens that the new secret signs, and their clients refresh, unless every instance listed the new secret first, as the guide says. Step 5 removes the old secret, one access-token lifetime (`AUTH_ACCESS_TOKEN_TTL_SECS`) after the last restart; until then, each start logs a WARN that begins "AUTH_JWT_PREVIOUS_SECRETS is set". Where step 3, or a rollback before step 5, gives the old secret back, swap the two settings' values: the server does not start with a secret that is in both, and once swapped, the tokens that either signed still work.
+- **After a departure or a leak**, list nothing, and remove the old secret if it is listed: whoever knows a listed secret can sign a token for any user. Set the new secret, with a new `AUTH_ATTEMPTS_KEY` if that is unset, holds the old secret or was exposed with it, and restart the instances in quick succession. Every token that the old secret signed is refused, and clients refresh (`POST /api/v1/auth/refresh`), since refresh tokens keep working, and no session ends. If an instance does not start, correct the new value: never give the old one back.
 
-**Verify:** step 6. Before step 5, roll back by restoring the old value. Never restore a leaked one.
+**Verify:** step 6. Before step 5, roll back by restoring the old value, or, for `AUTH_JWT_SECRET` on a schedule, by swapping the two. Never restore a leaked one.
 
 ### RB-09 Change the job queue or the blob store
 
@@ -206,7 +209,7 @@ RB-03 on every instance is the check: the probes, sign-in and the one list of ch
 - The template has no incident process: a project links its own. Record each change with its time, and after each use update the exercise record and any step that differed.
 - **Findings, open for the Maintainer:**
   - a failed email is never sent again ([`notification.rs`](../../modules/notifications/domain/src/notification.rs#L127-L137), [DEBT-01](tech-debt.md));
-  - nothing ends every session at once: a new `AUTH_JWT_SECRET` leaves refresh tokens working ([`config.rs`](../../shared/platform/src/config.rs#L398-L400)).
+  - nothing ends every session at once: a new `AUTH_JWT_SECRET` leaves refresh tokens working ([`config.rs`](../../shared/platform/src/config.rs#L440-L442)).
 
 ## Exercise record
 
@@ -236,7 +239,7 @@ N/A: the service uses no AI quality scores or prompt delivery.
 
 Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat model](threat-model.md) holds the scenarios.
 
-- **A leaked secret:** RB-08. Refresh tokens survive a new `AUTH_JWT_SECRET`.
+- **A leaked secret:** RB-08. A leaked `AUTH_JWT_SECRET` is replaced and listed nowhere, `AUTH_JWT_PREVIOUS_SECRETS` included, so that every token it signed is refused at once. Refresh tokens survive a new `AUTH_JWT_SECRET`.
 - **A leaked client secret:** revoking it stops it, and each access token bought with it, at the token's next request, wherever the instances share their list of revoked tokens ([ADR 0026](../adr/0026-revoke-access-tokens.md)). But such a token may already have created another secret. So contain before you clean up:
   1. Deny `identity:CreateClientSecret` on `urn:bento::identity:service-account/<id>` to the service account: put a policy with that `Deny` (`PUT /api/v1/policies/{name}`) and attach it (`PUT /api/v1/service-accounts/{id}/policies/{name}`). Or delete the service account, which ends its secrets for good, and make a new one.
   2. Revoke the leaked secret with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`.
