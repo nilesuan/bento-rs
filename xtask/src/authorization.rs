@@ -30,11 +30,12 @@
 //! `check`, `#[r#cfg(test)]` is `#[cfg(test)]`, and `#[cfg(not(r#test))]` is
 //! `#[cfg(not(test))]`. rustc compares names after Unicode's normalization,
 //! NFC, which the check does not do: it takes the Kelvin sign, `\u{212a}`, for
-//! `K`, as NFC does, but follows no call by a name that is not all ASCII, nor
-//! through one, as `che\u{301}ck(…)`, written with a combining accent, which
-//! calls what `let ch\u{e9}ck = …;` binds. A type is known by its module as
-//! well as its name, wherever its `impl` is and however a path or a `use`
-//! names it. A field or an `impl` typed by std's `Arc`, `Box` or `Rc` is taken
+//! `K`, as NFC does, in every name, a `cfg` option's and a module's too, but
+//! follows no call by a name that is not all ASCII, nor through one, as
+//! `che\u{301}ck(…)`, written with a combining accent, which calls what `let
+//! ch\u{e9}ck = …;` binds. A type is known by its module as well as its name,
+//! wherever its `impl` is and however a path or a `use` names it. A field or
+//! an `impl` typed by std's `Arc`, `Box` or `Rc` is taken
 //! for the type that it points to only where its path names std's: from the
 //! root, `::std::sync::Arc<GetOrder>`, or by a name that a `use` of its module
 //! brings in from `std::sync::Arc`, `std::rc::Rc` or `std::boxed::Box`, or
@@ -62,6 +63,18 @@
 //! `#[test]`, `#[r#test]` or as a path through a prelude of `core` or `std`,
 //! as `#[core::prelude::v1::test]`, is in no build without `test`, as one
 //! under `#[cfg(test)]`: no call is followed to it, and it is not checked.
+//! Under a name that a `use` gives it, as `#[only_in_tests]` after `use
+//! std::prelude::rust_2024::test as only_in_tests;`, it is read as another
+//! attribute named `test` is, below: the check takes each name that a `use`
+//! of the crate brings in, anywhere, for a path whose last name is `test`, or
+//! one of those names, renamed or not, through a `use` of the crate's own
+//! modules or a glob of one, for the built-in `#[test]`, and an attribute by
+//! that last name, `#[only_in_tests]` or `#[shim::only_in_tests]`, for one
+//! that may be it. It reads neither another crate nor what a macro writes:
+//! an attribute that another crate's `use` names so, as `use
+//! other::only_in_tests;` may, or that `#[macro_use] extern crate` loads, or
+//! one that a `use` written by a macro renames, is read as any other
+//! attribute.
 //! Where the crate, anywhere, brings in a `test` by a `use` or loads macros by
 //! `#[macro_use] extern crate`, rustc may read `#[test]` as another attribute,
 //! and where it declares, brings in or names by `extern crate … as` a `core`
@@ -127,6 +140,20 @@
 //! but no call through its type asks. An exception is named only by a line
 //! comment, as rustc reads one: never by text in a string or a character, nor
 //! by a line of a block comment, even one that starts with `//`.
+//!
+//! It reads each module that a build without `test` compiles from the file
+//! that rustc reads it from, named as rustc names it, `mod \u{212a}elvin;`
+//! from Kelvin.rs: the first `#[path]` that it is given, in the order they are
+//! written after `cfg_attr`s gave theirs, or its usual place, `x.rs` or
+//! `x/mod.rs`, and in any build without `test`, each file that some such build
+//! may read it from. Where such a build reads it from a file that is not
+//! there, the check refuses its `mod`, as rustc fails that build (E0583), and
+//! so it does where its name, or that of an inline module whose directory
+//! holds it, is not all ASCII: rustc names the file, or the directory, after
+//! the name's NFC, which the check does not do. Which builds read a module
+//! from a place it tells from the `cfg`s and `cfg_attr`s of the `mod` and of
+//! the modules and files around it, as it tells which versions of a function
+//! a build has, below, and past ten options it takes the place as read.
 //!
 //! It reads the items of each module that a build without `test` compiles,
 //! at the module's top level and in the modules declared inline there:
