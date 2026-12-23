@@ -1150,22 +1150,27 @@ mod tests {
     }
 
     #[test]
-    fn an_attempts_key_too_short_stops_the_server_and_is_not_shown() {
+    fn an_attempts_key_too_short_or_published_stops_the_server_unshown() {
         let secret = "secret".repeat(6);
 
-        let err = settings_of(&[
-            ("AUTH_JWT_SECRET", secret.as_str()),
-            ("AUTH_ATTEMPTS_KEY", "hunter2"),
-        ])
-        .err()
-        .map(|err| format!("{err:#}"))
-        .unwrap_or_default();
+        for (key, why) in [
+            ("hunter2", "AUTH_ATTEMPTS_KEY must be at least 32 bytes"),
+            (
+                "local-development-only-change-me-0123456789",
+                "AUTH_ATTEMPTS_KEY is the example once published",
+            ),
+        ] {
+            let err = settings_of(&[
+                ("AUTH_JWT_SECRET", secret.as_str()),
+                ("AUTH_ATTEMPTS_KEY", key),
+            ])
+            .err()
+            .map(|err| format!("{err:#}"))
+            .unwrap_or_default();
 
-        assert!(
-            err.contains("AUTH_ATTEMPTS_KEY must be at least 32 bytes"),
-            "{err}"
-        );
-        assert!(!err.contains("hunter2"), "{err}");
+            assert!(err.contains(why), "{err}");
+            assert!(!err.contains(key), "{err}");
+        }
     }
 
     /// The modules, in memory, of an environment that holds `vars`.

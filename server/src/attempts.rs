@@ -7,7 +7,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use identity_application::{AttemptLimits, FlowLimits};
 use identity_domain::{Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter, Limit};
-use identity_infrastructure::{InMemoryAttemptLimiter, RedisAttemptLimiter};
+use identity_infrastructure::{InMemoryAttemptLimiter, JwtAccessTokens, RedisAttemptLimiter};
 use kernel::{AppError, TimeDelta};
 use opentelemetry::{
     KeyValue, global,
@@ -27,15 +27,20 @@ const MAX_WINDOW: TimeDelta = TimeDelta::days(1);
 /// `AUTH_JWT_SECRET`, the size of HMAC-SHA256's key.
 const MIN_ATTEMPTS_KEY_BYTES: usize = 32;
 
-/// What the counts are kept by: `AUTH_ATTEMPTS_KEY`, which must be at least
-/// 32 bytes, when it is set, so that a new `AUTH_JWT_SECRET` keeps them;
-/// else `AUTH_JWT_SECRET`, as before the setting existed (ADR 0085). Set to
-/// the value of `AUTH_JWT_SECRET`, it keeps the counts made by it.
+/// What the counts are kept by: `AUTH_ATTEMPTS_KEY`, when it is set, so that
+/// a new `AUTH_JWT_SECRET` keeps them; else `AUTH_JWT_SECRET`, as before the
+/// setting existed (ADR 0085). The key must be at least 32 bytes, and not
+/// the example once published. Set to the value of `AUTH_JWT_SECRET`, it
+/// keeps the counts made by it.
 pub fn attempts_key<'a>(key: Option<&'a str>, jwt_secret: &'a str) -> anyhow::Result<&'a str> {
     match key {
         Some(key) if key.len() < MIN_ATTEMPTS_KEY_BYTES => anyhow::bail!(
             "AUTH_ATTEMPTS_KEY must be at least {MIN_ATTEMPTS_KEY_BYTES} bytes long: generate one \
              with `openssl rand -base64 48`"
+        ),
+        Some(key) if JwtAccessTokens::is_published(key.as_bytes()) => anyhow::bail!(
+            "AUTH_ATTEMPTS_KEY is the example once published in .env.example, so anyone could \
+             tell whose a count is: generate one with `openssl rand -base64 48`"
         ),
         Some(key) => Ok(key),
         None => Ok(jwt_secret),

@@ -186,14 +186,19 @@ impl JwtAccessTokens {
     fn unfit(secret: &[u8]) -> Option<Unfit> {
         if secret.len() < Self::MIN_SECRET_BYTES {
             Some(Unfit::TooShort)
-        } else if Self::PUBLISHED_SECRETS
-            .iter()
-            .any(|published| published.as_bytes() == secret)
-        {
+        } else if Self::is_published(secret) {
             Some(Unfit::Published)
         } else {
             None
         }
+    }
+
+    /// Whether `secret` is one that was published as an example, which
+    /// keeps nothing: no setting that holds a secret may be it.
+    pub fn is_published(secret: &[u8]) -> bool {
+        Self::PUBLISHED_SECRETS
+            .iter()
+            .any(|published| published.as_bytes() == secret)
     }
 
     /// The claims of `token`, if the secret that its `kid` names signed it,
