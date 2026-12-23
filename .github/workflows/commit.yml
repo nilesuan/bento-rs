@@ -146,6 +146,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.packages != ''
     runs-on: ubuntu-latest
+    # A test that waits forever fails, rather than hold this required check
+    # for GitHub's default of 6 hours (#330).
+    timeout-minutes: 30
     env:
       PACKAGES: ${{ needs.changes.outputs.packages }}
     steps:

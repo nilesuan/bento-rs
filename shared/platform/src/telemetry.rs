@@ -664,7 +664,29 @@ mod tests {
     fn with_rust_log(providers: &Providers, sentry: bool, directives: &str, f: impl FnOnce()) {
         let filter = EnvFilter::try_new(directives).unwrap();
         let subscriber = filtered(filter).with(export_layers(providers, sentry, SERVICE));
-        tracing::subscriber::with_default(subscriber, f);
+        let subscriber = tracing::Dispatch::new(subscriber);
+        // Keeps the subscriber until the process ends, or the tests could
+        // wait for themselves. As another test makes its own, tracing-core
+        // locks its list of them all, and may then be the last to let go of
+        // this one. The logger provider in it logs that it is dropped, and
+        // tracing-core takes the same lock to register that event (issue
+        // 3644 of tokio-rs/tracing).
+        std::mem::forget(subscriber.clone());
+        tracing::dispatcher::with_default(&subscriber, f);
+    }
+
+    /// Dropped with its test, a subscriber could hang them all.
+    #[test]
+    fn a_subscriber_stays_when_its_test_is_over() {
+        let (providers, _, _) = in_memory();
+        let mut subscriber = None;
+        with_layers(&providers, false, || {
+            subscriber = Some(tracing::dispatcher::get_default(
+                tracing::Dispatch::downgrade,
+            ));
+        });
+        let subscriber = subscriber.expect("the closure ran");
+        assert!(subscriber.upgrade().is_some(), "it went with its test");
     }
 
     /// The bodies of the log records that `logs` got, in order.
