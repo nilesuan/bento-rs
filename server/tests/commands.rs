@@ -71,13 +71,13 @@ mod binary {
     /// The binary, run in `dir` with only these variables. The settings that
     /// choose a backend are given, so that a `.env` above `dir`, which the
     /// binary would read for what is not set, changes nothing that matters.
-    fn bento(args: &[&str], database: &str, dir: &Path, files: &Path) -> Output {
-        bento_with(args, database, dir, files, &[JWT_SECRET])
+    fn run_binary(args: &[&str], database: &str, dir: &Path, files: &Path) -> Output {
+        run_binary_with(args, database, dir, files, &[JWT_SECRET])
     }
 
-    /// As [`bento`], with `env` instead of its `AUTH_JWT_SECRET`. `env` may
-    /// set again what [`bento`] sets.
-    fn bento_with(
+    /// As [`run_binary`], with `env` instead of its `AUTH_JWT_SECRET`.
+    /// `env` may set again what [`run_binary`] sets.
+    fn run_binary_with(
         args: &[&str],
         database: &str,
         dir: &Path,
@@ -89,7 +89,7 @@ mod binary {
             .expect("the binary runs")
     }
 
-    /// The command that [`bento_with`] runs.
+    /// The command that [`run_binary_with`] runs.
     fn command(
         args: &[&str],
         database: &str,
@@ -161,7 +161,7 @@ mod binary {
         // A directory that cannot be written, and one that cannot be made.
         for files in [dir.path().to_owned(), dir.absent()] {
             for command in ["serve", "work"] {
-                let output = bento(&[command], nowhere, dir.path(), &files);
+                let output = run_binary(&[command], nowhere, dir.path(), &files);
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(!output.status.success(), "{command} started: {stderr}");
                 let expected = format!("FILES_LOCAL_DIR {} cannot be written", files.display());
@@ -179,7 +179,7 @@ mod binary {
         // Nothing answers there: the setting is read before anything connects.
         let nowhere = "postgres://nobody@127.0.0.1:1/none";
 
-        let output = bento_with(
+        let output = run_binary_with(
             &["migrate"],
             nowhere,
             dir.path(),
@@ -212,7 +212,7 @@ mod binary {
             (token, "admin", token, an_id),
             (NOBODY, token, token, a_role),
         ] {
-            let output = bento(&["grant-role", user, role], nowhere, dir.path(), dir.path());
+            let output = run_binary(&["grant-role", user, role], nowhere, dir.path(), dir.path());
             let stderr = String::from_utf8_lossy(&output.stderr);
 
             assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -238,13 +238,13 @@ mod binary {
         // write in it.
         let files = dir.absent();
 
-        let migrate = bento(&["migrate"], &database.url, dir.path(), &files);
+        let migrate = run_binary(&["migrate"], &database.url, dir.path(), &files);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
         assert!(migrate.status.success(), "{stderr}");
 
         // It gets through startup, with every module wired, to its own error.
         // attach-policy and detach-policy start the same way.
-        let grant = bento(
+        let grant = run_binary(
             &["grant-role", NOBODY, "admin"],
             &database.url,
             dir.path(),
@@ -266,11 +266,11 @@ mod binary {
         let dir = tempfile::tempdir().expect("a directory");
         let files = dir.path().join("files");
 
-        let migrate = bento_with(&["migrate"], &database.url, dir.path(), &files, &[]);
+        let migrate = run_binary_with(&["migrate"], &database.url, dir.path(), &files, &[]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
         assert!(migrate.status.success(), "{stderr}");
 
-        let grant = bento_with(
+        let grant = run_binary_with(
             &["grant-role", NOBODY, "admin"],
             &database.url,
             dir.path(),
@@ -301,7 +301,7 @@ mod binary {
                 ("AUTH_JWT_PREVIOUS_SECRETS", previous),
                 ("LOG_FORMAT", "json"),
             ];
-            bento_with(args, &database.url, dir.path(), &files, &env)
+            run_binary_with(args, &database.url, dir.path(), &files, &env)
         };
         let grant_role = ["grant-role", NOBODY, "admin"];
         let one = "hunter2".repeat(5);
@@ -375,7 +375,7 @@ mod binary {
         ];
 
         // It serves no GraphQL, so GraphiQL's settings do not stop it.
-        let migrate = bento_with(&["migrate"], &database.url, dir.path(), &files, &env);
+        let migrate = run_binary_with(&["migrate"], &database.url, dir.path(), &files, &env);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
         assert!(migrate.status.success(), "{stderr}");
         assert!(!names_graphiqls_settings(&stderr), "{stderr}");
@@ -519,7 +519,7 @@ mod binary {
         let files = dir.path().join("files");
         let down = Down::new();
         let env: Vec<_> = down.provider().into_iter().chain(down.broker()).collect();
-        let run = |args: &[&str]| bento_with(args, &database.url, dir.path(), &files, &env);
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
 
         let migrate = run(&["migrate"]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
@@ -629,7 +629,7 @@ mod binary {
             ("AWS_SHARED_CREDENTIALS_FILE", credentials.as_str()),
             ("AWS_EC2_METADATA_DISABLED", "true"),
         ];
-        let run = |args: &[&str]| bento_with(args, &database.url, dir.path(), &files, &env);
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
 
         let migrate = run(&["migrate"]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
@@ -707,7 +707,8 @@ mod binary {
                 ("LOG_FORMAT", "json"),
             ];
             env.extend(settings);
-            let run = |args: &[&str]| bento_with(args, &database.url, dir.path(), &files, &env);
+            let run =
+                |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
 
             for args in [
                 &["migrate"][..],
@@ -1210,7 +1211,7 @@ mod binary {
             ("LOG_FORMAT", "json"),
             ("IDENTITY_CACHE_URL", cache.url.as_str()),
         ];
-        let run = |args: &[&str]| bento_with(args, &database.url, dir.path(), &files, &env);
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
 
         let migrate = run(&["migrate"]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
@@ -1283,7 +1284,7 @@ mod binary {
         );
         let dir = tempfile::tempdir().expect("a directory");
         let files = dir.path().join("files");
-        let run = |args: &[&str]| bento(args, &database.url, dir.path(), &files);
+        let run = |args: &[&str]| run_binary(args, &database.url, dir.path(), &files);
 
         let migrate = run(&["migrate"]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);

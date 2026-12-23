@@ -428,7 +428,7 @@ fn explain(packages: &[xtask::affected::Package], changed: &[std::path::PathBuf]
     eprintln!("{} files differ from {base}:", changed.len());
     for path in changed {
         let owner = match xtask::affected::owner(packages, path) {
-            Owner::Everything => "every package: every build reads it".to_owned(),
+            Owner::Everything => "every package: each one's build or checks use it".to_owned(),
             Owner::Image => "the Docker image".to_owned(),
             Owner::Fuzzing => "the fuzz targets".to_owned(),
             Owner::Code(name) => name.to_owned(),
