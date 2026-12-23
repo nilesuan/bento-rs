@@ -17,9 +17,9 @@ commands:
                     (default: origin/main)
     --all           every package, whatever changed
     --github        print, for $GITHUB_OUTPUT, `packages`, `all`, `image`,
-                    `msrv` and `fuzz`, and the integration tests the change
-                    calls for: `integrations`, `services` and `runs`
-                    (xtask/src/integrations.rs)
+                    `msrv`, `fuzz` and `generators`, and the integration
+                    tests the change calls for: `integrations`, `services`
+                    and `runs` (xtask/src/integrations.rs)
   architecture    check crate dependencies and migrations against the rules
                   in docs/architecture.md, that each use case asks its
                   authorizer or names its exception (ADR 0080), the
@@ -55,6 +55,20 @@ commands:
     --all           check every migration against the rules, without git,
                     and list the constraints added NOT VALID that no later
                     migration validates
+  new-module <module>
+                  write a module, such as `invoices`, that keeps one kind of
+                  thing, each with an owner and a name: its crates, its
+                  tables, its routes and fields, its policy and its tests,
+                  wired into the server (docs/guides/add-a-module.md)
+    --entity <entity>
+                    what it keeps, one of them, such as `line_item`
+                    (default: what the module's name is the plural of)
+  new-use-case <module> <UseCase>
+                  write a use case that acts on one of what the module
+                  keeps, named by a verb and what it acts on, such as
+                  `GetInvoice`, with its route, its field and its tests
+                  (docs/guides/add-a-use-case.md). `Get…` is whole; what
+                  another verb does is left for you to write
   new-migration <module> <description>
                   start a migration of the module: a file named by the
                   current time in UTC and its description, such as
@@ -88,6 +102,9 @@ fn main() -> ExitCode {
         ["new-migration", module, description, "--no-transaction"] => {
             new_migration(&root, module, description, true)
         }
+        ["new-module", module] => new_module(&root, module, None),
+        ["new-module", module, "--entity", entity] => new_module(&root, module, Some(entity)),
+        ["new-use-case", module, use_case] => new_use_case(&root, module, use_case),
         ["prove", options @ ..] => prove(&root, options),
         ["architecture"] => match xtask::architecture::check(&root) {
             Ok(violations) if violations.is_empty() => {
@@ -270,6 +287,112 @@ fn new_migration(root: &Path, module: &str, description: &str, no_transaction: b
     }
 }
 
+fn new_module(root: &Path, module: &str, entity: Option<&str>) -> ExitCode {
+    let now = time::UtcDateTime::now();
+    let made = match xtask::new_module::write(root, module, entity, now) {
+        Ok(made) => made,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let packages: Vec<String> = ["domain", "application", "infrastructure", "api"]
+        .iter()
+        .map(|layer| format!("{module}-{layer}"))
+        .collect();
+    let entity = made.entity;
+    generated(
+        root,
+        &made.written,
+        &packages,
+        &format!(
+            "The module `{module}` keeps `{entity}`s, each with an owner and a name. Next: put \
+             what yours has in place of the name, from the migration to the wire types, add use \
+             cases, such as with `cargo xtask new-use-case {module} Get{entity}`, and decide who \
+             may do what in modules/{module}/domain/policies/ (docs/guides/add-a-module.md). \
+             `cargo test --workspace` passes as it is."
+        ),
+    )
+}
+
+fn new_use_case(root: &Path, module: &str, use_case: &str) -> ExitCode {
+    let made = match xtask::new_use_case::write(root, module, use_case) {
+        Ok(made) => made,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let packages: Vec<String> = ["domain", "application", "api"]
+        .iter()
+        .map(|layer| format!("{module}-{layer}"))
+        .collect();
+    let action = &made.action;
+    let mut next = if made.new_action {
+        format!(
+            "Only admins may do it, until a policy allows `{action}`: add it to one in \
+             modules/{module}/domain/policies/, and raise BUILT_INS_REVISION in \
+             server/src/modules.rs."
+        )
+    } else {
+        format!("It asks for `{action}`, which the module's policies may allow already.")
+    };
+    if let Some(file) = &made.unfinished {
+        next = format!(
+            "What it does is not written yet: see the TODO in {}. Until it is, the use case \
+             answers with an internal error, and so its row in server/tests/api/refusals.rs \
+             fails.\n{next}",
+            file.display()
+        );
+    }
+    generated(root, &made.written, &packages, &next)
+}
+
+/// Lists what a command wrote, finishes it, and says what is `next`; or
+/// says what is left to do by hand.
+fn generated(
+    root: &Path,
+    written: &xtask::generate::Written,
+    packages: &[String],
+    next: &str,
+) -> ExitCode {
+    for path in &written.new {
+        println!("  new      {}", path.display());
+    }
+    for path in &written.changed {
+        println!("  changed  {}", path.display());
+    }
+    if !written.by_hand.is_empty() {
+        eprintln!(
+            "\nerror: {} addition(s) had no place, since the files have changed since the \
+             command was written. Make them by hand:\n",
+            written.by_hand.len()
+        );
+        for addition in &written.by_hand {
+            eprintln!("- {addition}\n");
+        }
+        eprintln!(
+            "Then run `cargo fmt --all`, `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- \
+             schema openapi built_ins` and `cargo xtask architecture`."
+        );
+        return ExitCode::FAILURE;
+    }
+    let packages: Vec<String> = ["server".to_owned()]
+        .into_iter()
+        .chain(packages.iter().cloned())
+        .collect();
+    match xtask::generate::finish(root, &packages) {
+        Ok(()) => {
+            println!("\n{next}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}\n\nThe files above are written: `git status` lists them.");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn prove(root: &Path, options: &[&str]) -> ExitCode {
     match xtask::prove::run(root, options) {
         Ok(proved) if proved.is_empty() => {
@@ -357,7 +480,10 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
     };
 
     if affected.everything {
-        eprintln!("Every package is affected, and the Docker image and the fuzz targets.");
+        eprintln!(
+            "Every package is affected, and the Docker image, the fuzz targets and the module \
+             generators."
+        );
     } else if affected.packages.is_empty() {
         eprintln!("No package is affected: nothing to build or test.");
     } else {
@@ -388,9 +514,14 @@ fn affected(root: &Path, options: &[&str]) -> ExitCode {
             }
         );
         eprintln!(
-            "The fuzz targets {}.",
+            "The fuzz targets {}, and the module generators {}.",
             if affected.fuzz {
                 "are built and run"
+            } else {
+                "are not run"
+            },
+            if affected.generators {
+                "are tried"
             } else {
                 "are not"
             }

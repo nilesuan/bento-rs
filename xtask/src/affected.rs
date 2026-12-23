@@ -36,6 +36,11 @@
 //! more than agents' instructions or a Markdown file outside every package,
 //! and when ClusterFuzzLite's settings, `.clusterfuzzlite/`, change
 //! ([ADR 0062](../../docs/adr/0062-fuzz-the-parsers-of-untrusted-text.md)).
+//!
+//! What `cargo xtask new-module` and `new-use-case` write is tried again
+//! when the commands or their templates change, and when what a new module
+//! is built from or wired into does: `shared/` and `server/`
+//! ([ADR 0106](../../docs/adr/0106-generate-modules-and-use-cases-from-templates.md)).
 
 use std::{
     collections::BTreeSet,
@@ -79,6 +84,18 @@ const IMAGE_FILES: &[&str] = &["Dockerfile", ".dockerignore", ".github/grype.yam
 /// their `fuzz/` directories: ClusterFuzzLite's image, build script and
 /// settings.
 const FUZZ_FILES: &[&str] = &[".clusterfuzzlite/"];
+
+/// What the generators write a module from, and what they wire it into.
+/// Nothing compiles what they write until someone runs them, so a change to
+/// the code in one of these calls for trying them.
+const GENERATORS: &[&str] = &[
+    "shared/",
+    "server/",
+    "xtask/src/generate.rs",
+    "xtask/src/new_module.rs",
+    "xtask/src/new_use_case.rs",
+    "xtask/templates/",
+];
 
 /// Instructions for coding agents, which any folder may hold
 /// ([ADR 0031](../../docs/adr/0031-instructions-per-folder.md)). No build
@@ -145,6 +162,9 @@ pub struct Affected {
     /// affected, by more than agents' instructions or a Markdown file
     /// outside every package, or a file that only their build reads changed.
     pub fuzz: bool,
+    /// Whether what `cargo xtask new-module` and `new-use-case` write must
+    /// be tried again.
+    pub generators: bool,
 }
 
 impl Affected {
@@ -160,6 +180,7 @@ impl Affected {
             image: true,
             msrv: true,
             fuzz: true,
+            generators: true,
         }
     }
 
@@ -179,15 +200,16 @@ impl Affected {
 
     /// Lines for `$GITHUB_OUTPUT`, which CI's jobs read: `packages`, the
     /// arguments above, empty when no package is affected; `all`; `image`;
-    /// `msrv`; and `fuzz`.
+    /// `msrv`; `fuzz`; and `generators`.
     pub fn github_output(&self) -> String {
         format!(
-            "packages={}\nall={}\nimage={}\nmsrv={}\nfuzz={}\n",
+            "packages={}\nall={}\nimage={}\nmsrv={}\nfuzz={}\ngenerators={}\n",
             self.cargo_args().join(" "),
             self.everything,
             self.image,
             self.msrv,
-            self.fuzz
+            self.fuzz,
+            self.generators
         )
     }
 }
@@ -270,6 +292,7 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
     let mut tests = BTreeSet::new();
     let mut image = false;
     let mut fuzz = false;
+    let mut generators = false;
     let mut dependencies = false;
     for path in changed {
         match owner(packages, path) {
@@ -282,11 +305,13 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
             Owner::Code(name) => {
                 code.insert(name);
                 fuzz = true;
+                generators |= matches_any(path, GENERATORS);
                 dependencies |= path.file_name().is_some_and(|file| file == MANIFEST);
             }
             Owner::Tests(name) => {
                 tests.insert(name);
                 fuzz = true;
+                generators |= matches_any(path, GENERATORS);
             }
             Owner::Nothing => {}
         }
@@ -301,6 +326,7 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
     Affected {
         everything: false,
         fuzz,
+        generators,
         packages: names.into_iter().map(str::to_owned).collect(),
         image: image || dependencies,
         msrv: dependencies,
@@ -669,6 +695,30 @@ mod tests {
         assert_eq!(names(&changing(&["xtask/src/affected.rs"])), ["xtask"]);
     }
 
+    /// They compile, and pass their tests, on what a new module is built
+    /// from and wired into.
+    #[test]
+    fn the_generators_are_tried_again_when_what_they_write_may_break() {
+        for path in [
+            "shared/kernel/src/lib.rs",
+            "server/src/modules.rs",
+            "server/tests/api/refusals.rs",
+            "xtask/src/new_module.rs",
+            "xtask/templates/use-case/get/rest.rs.tmpl",
+            "Cargo.toml",
+        ] {
+            assert!(changing(&[path]).generators, "{path}");
+        }
+        for path in [
+            "modules/orders/domain/src/order.rs",
+            "xtask/src/affected.rs",
+            "shared/AGENTS.md",
+            "docs/guides/add-a-module.md",
+        ] {
+            assert!(!changing(&[path]).generators, "{path}");
+        }
+    }
+
     #[test]
     fn a_package_manifest_affects_only_what_is_built_from_it() {
         let affected = changing(&["modules/orders/domain/Cargo.toml"]);
@@ -696,7 +746,7 @@ mod tests {
         assert!(affected.cargo_args().is_empty());
         assert_eq!(
             affected.github_output(),
-            "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=false\n"
+            "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=false\ngenerators=false\n"
         );
     }
 
@@ -737,7 +787,7 @@ mod tests {
         assert!(!affected.image && !affected.msrv && !affected.fuzz);
         assert_eq!(
             affected.github_output(),
-            "packages=-p xtask\nall=false\nimage=false\nmsrv=false\nfuzz=false\n"
+            "packages=-p xtask\nall=false\nimage=false\nmsrv=false\nfuzz=false\ngenerators=false\n"
         );
     }
 
@@ -763,7 +813,7 @@ mod tests {
         assert!(!affected.image && !affected.msrv);
         assert_eq!(
             affected.github_output(),
-            "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=true\n"
+            "packages=\nall=false\nimage=false\nmsrv=false\nfuzz=true\ngenerators=false\n"
         );
 
         let docs = changing(&["docs/testing.md"]);
@@ -809,13 +859,13 @@ mod tests {
         );
         assert_eq!(
             some.github_output(),
-            "packages=-p orders-application -p server -p xtask\nall=false\nimage=false\nmsrv=false\nfuzz=true\n"
+            "packages=-p orders-application -p server -p xtask\nall=false\nimage=false\nmsrv=false\nfuzz=true\ngenerators=false\n"
         );
         let all = changing(&["Cargo.lock"]);
         assert_eq!(all.cargo_args(), ["--workspace"]);
         assert_eq!(
             all.github_output(),
-            "packages=--workspace\nall=true\nimage=true\nmsrv=true\nfuzz=true\n"
+            "packages=--workspace\nall=true\nimage=true\nmsrv=true\nfuzz=true\ngenerators=true\n"
         );
     }
 }

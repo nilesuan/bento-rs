@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use async_graphql_axum::GraphQLResponse;
 use axum::{
-    Router,
+    Extension, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Request, State},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
@@ -12,6 +12,7 @@ use axum::{
 };
 use kernel::AppError;
 use opentelemetry::global;
+use platform::database::{ReadYourWrites, reading_from_writer};
 use tower::ServiceBuilder;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
@@ -24,10 +25,11 @@ use crate::{
     AppSchema, Health, Modules,
     auth::{self, Auth, ClientIp},
     build_schema, graphiql,
-    graphql::read_operations,
+    graphql::{holds_mutation, read_operations},
     observability::{self, HttpMetrics},
     openapi::{self, OPENAPI_PATH, openapi_json},
     rate_limits::{self, RequestLimits, RouteLimit},
+    read_your_writes::{self, Follows, GRAPHQL_PATH},
 };
 
 /// The largest body a route reads, in bytes, but uploads, which take up to
@@ -95,6 +97,12 @@ pub struct App {
     /// (`APP_RATE_LIMIT_*` and [`route_limits`]), and where they are
     /// counted. [`RequestLimits::off`] limits none.
     pub request_limits: RequestLimits,
+    /// Where callers' windows of read-your-writes are kept
+    /// (`DATABASE_READ_YOUR_WRITES_SECS`), from
+    /// `platform::resources::Resources::read_your_writes`: for a window
+    /// after a signed-in caller writes, their reads go to the writers.
+    /// `None` where no module reads a replica, and for in-memory modules.
+    pub read_your_writes: Option<ReadYourWrites>,
 }
 
 impl App {
@@ -112,7 +120,11 @@ impl App {
     /// address into the caller that use cases check. A request to a route,
     /// but the probes, is then counted against the caller's limits on
     /// requests ([`rate_limits::limit_requests`]), and refused with 429
-    /// past them. With origins to allow,
+    /// past them, then goes through [`read_your_writes::follow_writes`],
+    /// which sends a signed-in caller's reads to the writers just after
+    /// they write. Once it is answered, or has run out of time,
+    /// [`read_your_writes::open_windows`] has their next ones follow, if it
+    /// may have written. With origins to allow,
     /// [`cors`] answers browsers' preflight requests before that, so they
     /// need no token. The body limit is [`MAX_BODY_BYTES`], or
     /// `max_upload_bytes` on the upload route. The extractor rejects a
@@ -149,7 +161,10 @@ impl App {
             );
         }
 
-        rest.route("/graphql", graphql_route.with_state(schema))
+        rest.route(GRAPHQL_PATH, graphql_route.with_state(schema))
+            // Inside the limits on requests, so that a request past one
+            // asks no cache about its caller's window, and opens none.
+            .route_layer(middleware::from_fn(read_your_writes::follow_writes))
             // Inside the limits on requests, which so count these too.
             .route_layer(middleware::from_fn(auth::refuse_without_account))
             // Every route above, once its caller is known, and only those:
@@ -189,6 +204,13 @@ impl App {
                     // preflight needs neither, and every answer, a 503 or a
                     // refused token included, tells the browser it may read it.
                     .option_layer(cors)
+                    // Outside the timeout, which a slow cache could otherwise
+                    // use up once a write is saved, so that its caller got a
+                    // 503 for it.
+                    .layer(middleware::from_fn_with_state(
+                        self.read_your_writes,
+                        read_your_writes::open_windows,
+                    ))
                     .layer(middleware::from_fn_with_state(
                         self.request_timeout,
                         time_out,
@@ -296,16 +318,27 @@ fn cors(origins: Vec<HeaderValue>) -> Option<CorsLayer> {
 /// not a GraphQL request, the caller gets a problem response, as over REST.
 /// The operations share one `web::CostlyCalls`, so the request runs one
 /// field that checks a password or sends an email.
+///
+/// A request that holds a mutation says that it may write, so that its
+/// caller's next reads go to the writers ([`Follows`]): its `POST` alone does
+/// not tell, as a query comes in one as well. It then reads from the writers
+/// itself, every operation of its batch included.
 async fn graphql(
     State(schema): State<AppSchema>,
     CurrentActor(actor): CurrentActor,
+    follows: Option<Extension<Follows>>,
     web::Bytes(body): web::Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let operations = read_operations(&body).await?;
-    let response: GraphQLResponse = schema
-        .execute_batch(operations.data(actor).data(CostlyCalls::default()))
-        .await
-        .into();
+    let mut operations = read_operations(&body).await?;
+    let from_writer = holds_mutation(&mut operations)
+        && follows.is_some_and(|Extension(follows)| follows.writes(&actor));
+    let execution = schema.execute_batch(operations.data(actor).data(CostlyCalls::default()));
+    let response: GraphQLResponse = if from_writer {
+        reading_from_writer(execution).await
+    } else {
+        execution.await
+    }
+    .into();
     // Each answer is the caller's own, and some carry tokens or a new
     // client secret: no cache may keep one, as over REST.
     Ok((

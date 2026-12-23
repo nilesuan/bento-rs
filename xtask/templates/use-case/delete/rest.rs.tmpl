@@ -1,0 +1,18 @@
+/// Deletes a tiny widget.
+///
+/// `warehouse:DeleteTinyWidget`.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/tiny-widgets/{id}",
+    tag = "warehouse",
+    params(("id" = Uuid, Path, description = "The tiny widget's id.")),
+    responses((status = NO_CONTENT, description = "It is deleted."))
+)]
+async fn delete_tiny_widget(
+    State(use_cases): State<WarehouseUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    use_cases.delete_tiny_widget.execute(&actor, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

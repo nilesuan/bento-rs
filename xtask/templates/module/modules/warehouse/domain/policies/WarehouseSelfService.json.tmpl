@@ -1,0 +1,18 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "YourOwnTinyWidgets",
+      "Effect": "Allow",
+      "Action": [
+        "warehouse:CreateTinyWidget",
+        "warehouse:GetTinyWidget",
+        "warehouse:ListTinyWidgets"
+      ],
+      "Resource": "urn:<app>::warehouse:tiny-widget/*",
+      "Condition": {
+        "StringEquals": { "warehouse:OwnerId": "${principal:Id}" }
+      }
+    }
+  ]
+}

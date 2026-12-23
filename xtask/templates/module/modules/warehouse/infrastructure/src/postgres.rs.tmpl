@@ -1,0 +1,109 @@
+use async_trait::async_trait;
+use kernel::{AppError, Page, PageRequest, TimeAndId, Timestamp};
+use platform::database::{Database, PgTimestamp, push_page};
+use sqlx::QueryBuilder;
+use uuid::Uuid;
+use warehouse_domain::{OwnerId, TinyWidget, TinyWidgetId, TinyWidgetRepository};
+
+/// [`TinyWidgetRepository`] backed by the `warehouse.tiny_widgets` table.
+#[derive(Debug, Clone)]
+pub struct PgTinyWidgetRepository {
+    db: Database,
+}
+
+impl PgTinyWidgetRepository {
+    pub fn new(db: impl Into<Database>) -> Self {
+        Self { db: db.into() }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct TinyWidgetRow {
+    id: Uuid,
+    owner_id: Uuid,
+    name: String,
+    #[sqlx(try_from = "PgTimestamp")]
+    created_at: Timestamp,
+}
+
+impl From<TinyWidgetRow> for TinyWidget {
+    fn from(row: TinyWidgetRow) -> Self {
+        Self::restore(
+            TinyWidgetId::from_uuid(row.id),
+            OwnerId::from_uuid(row.owner_id),
+            row.name,
+            row.created_at,
+        )
+    }
+}
+
+#[async_trait]
+impl TinyWidgetRepository for PgTinyWidgetRepository {
+    async fn insert(&self, tiny_widget: &TinyWidget) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO warehouse.tiny_widgets (id, owner_id, name, created_at) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(tiny_widget.id().as_uuid())
+        .bind(tiny_widget.owner_id().as_uuid())
+        .bind(tiny_widget.name())
+        .bind(PgTimestamp::from(tiny_widget.created_at()))
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
+    }
+
+    async fn find_by_id(&self, id: TinyWidgetId) -> Result<Option<TinyWidget>, AppError> {
+        let row = sqlx::query_as::<_, TinyWidgetRow>(
+            "SELECT id, owner_id, name, created_at \
+             FROM warehouse.tiny_widgets WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(row.map(TinyWidget::from))
+    }
+
+    // From the reader: a list may lag a moment behind the writes.
+    async fn list_by_owner(
+        &self,
+        owner_id: OwnerId,
+        page: PageRequest,
+    ) -> Result<Page<TinyWidget>, AppError> {
+        let mut query = QueryBuilder::new(
+            "SELECT id, owner_id, name, created_at \
+             FROM warehouse.tiny_widgets WHERE owner_id = ",
+        );
+        query.push_bind(owner_id.as_uuid());
+        push_page(&mut query, &page, ("created_at", "id"), true)?;
+        let rows = query
+            .build_query_as::<TinyWidgetRow>()
+            .fetch_all(self.db.reader())
+            .await
+            .map_err(AppError::internal)?;
+        let tiny_widgets = rows.into_iter().map(TinyWidget::from).collect();
+        Ok(page.page(tiny_widgets, sort_key))
+    }
+
+    async fn delete_by_owner(&self, owner_id: OwnerId) -> Result<u64, AppError> {
+        let deleted = sqlx::query("DELETE FROM warehouse.tiny_widgets WHERE owner_id = $1")
+            .bind(owner_id.as_uuid())
+            .execute(self.db.writer())
+            .await
+            .map_err(AppError::internal)?;
+        Ok(deleted.rows_affected())
+    }
+}
+
+/// Where a tiny widget is in its owner's list: when it was created, then
+/// its id.
+pub(crate) fn sort_key(tiny_widget: &TinyWidget) -> TimeAndId {
+    // To the microsecond, as Postgres keeps it, so that in memory the list
+    // is in the same order, with the same cursors.
+    TimeAndId::new(
+        tiny_widget.created_at().trunc_subsecs(6),
+        tiny_widget.id().as_uuid(),
+    )
+}
