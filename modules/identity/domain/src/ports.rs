@@ -208,7 +208,8 @@ pub trait RevokedTokens: Send + Sync {
     /// the time to issue it at. A list whose server has just restarted would
     /// otherwise begin at the first check of a token, and refuse the one
     /// that a client has just signed in or refreshed to get. Fails when the
-    /// list cannot say that it has begun.
+    /// list cannot say that it has begun, or began too far ahead of this
+    /// instance's clock to wait for: tokens issued meanwhile are refused.
     async fn begin(&self) -> Result<(), AppError>;
 
     /// Refuses the access tokens of each of `sessions` for `ttl`, or for

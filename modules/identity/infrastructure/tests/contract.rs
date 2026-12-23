@@ -1566,7 +1566,7 @@ mod behind_a_proxy {
 
     use identity_domain::{RevokedTokens, SessionId};
     use identity_infrastructure::RedisRevokedTokens;
-    use kernel::{TimeDelta, Timestamp};
+    use kernel::{TimeDelta, Timestamp, testing::TracedErrors};
     use platform::cache::{RedisCache, redis_connection};
     use uuid::Uuid;
 
@@ -1680,6 +1680,29 @@ mod behind_a_proxy {
 
         assert!(!unlisted.expect("ask"), "refused, though never revoked");
         assert!(listed.expect("ask"), "a revoked token is let in");
+    }
+
+    /// The clock of the instance that began the list is ten minutes ahead of
+    /// this one's: every token issued here meanwhile is refused, so the list
+    /// says that it cannot promise otherwise, and logs why, once.
+    #[tokio::test]
+    async fn a_list_that_began_far_ahead_of_this_clock_fails_and_says_so_once() {
+        let errors = TracedErrors::start();
+        let began = (Timestamp::now() + TimeDelta::minutes(10)).timestamp();
+        let list = list(move |name, _| match name {
+            "MGET" => format!("*2\r\n{}{}", bulk(&began.to_string()), bulk(NEW)),
+            "INFO" => info(),
+            _ => "+OK\r\n".to_owned(),
+        });
+
+        let first = list.begin().await;
+        let second = list.begin().await;
+
+        assert!(first.is_err() && second.is_err(), "it promised too much");
+        let [event] = &errors.events()[..] else {
+            panic!("logged once: {:?}", errors.events());
+        };
+        assert!(event.message.contains("clock"), "{event:?}");
     }
 
     /// Nothing that such a proxy answers says that the list has begun on the

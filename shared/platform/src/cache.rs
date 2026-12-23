@@ -572,7 +572,7 @@ impl std::error::Error for Unchecked {}
 /// cache: a refusal pauses nothing ([`Reply`]).
 fn refused(err: &RedisError) -> bool {
     match err.kind() {
-        _ if from_a_replica(err) => false,
+        _ if may_be_from_a_replica(err) => false,
         // The redis crate knows no kind for `BUSY`, the answer to every
         // other command while a script runs past its time limit. Its
         // `code()` is `None` for a pipeline: each command has its own.
@@ -582,21 +582,25 @@ fn refused(err: &RedisError) -> bool {
             .is_some_and(|errors| errors.iter().any(|(_, error)| error.code() == "BUSY")),
         ErrorKind::Server(kind) => !matches!(
             kind,
-            ServerErrorKind::BusyLoading | ServerErrorKind::TryAgain | ServerErrorKind::ClusterDown
+            ServerErrorKind::TryAgain | ServerErrorKind::ClusterDown
         ),
         _ => false,
     }
 }
 
-/// Whether `err` is what only a replica answers: `READONLY` to a write, or
-/// `MASTERDOWN` to any command while it has lost its primary and serves no
-/// old data. Either way it ran nothing, so the request can be sent again.
-/// Redis before 7.0 answers a script that writes with an error of the
+/// Whether `err` is what a server answers that may have become a replica:
+/// `READONLY` to a write; `MASTERDOWN` to any command while it has lost its
+/// primary and serves no old data; or `LOADING` to any while it loads its
+/// data, as one that must copy its new primary's whole does, and one that
+/// has just started. In each case it ran nothing, so the request can be sent
+/// again. Redis before 7.0 answers a script that writes with an error of the
 /// script's own, `ERR`, that has the `READONLY` in its text.
-fn from_a_replica(err: &RedisError) -> bool {
+fn may_be_from_a_replica(err: &RedisError) -> bool {
     matches!(
         err.kind(),
-        ErrorKind::Server(ServerErrorKind::ReadOnly | ServerErrorKind::MasterDown)
+        ErrorKind::Server(
+            ServerErrorKind::ReadOnly | ServerErrorKind::MasterDown | ServerErrorKind::BusyLoading
+        )
     ) || err
         .detail()
         .is_some_and(|detail| detail.contains("-READONLY "))
@@ -744,11 +748,13 @@ impl fmt::Debug for RedisCache {
 }
 
 /// A connection to a Redis, which its clones share: made on first use, and
-/// made again when it is lost, or when a replica answers on it. A server
-/// that was the primary may live on as a replica of the one that took over,
-/// without closing its clients' connections. It refuses every write, and
-/// what it holds may be older than the new primary's; a new connection goes
-/// to the server that the URL names by now.
+/// made again when it is lost, or when what answers on it is, or may be, a
+/// replica. A server that was the primary may live on as a replica of the
+/// one that took over, without closing its clients' connections. It refuses
+/// every write, and what it holds may be older than the new primary's; a new
+/// connection goes to the server that the URL names by now. While it loads
+/// the new primary's data, it answers `LOADING` to everything else, as a
+/// server that has just started does too: that one is asked twice, in vain.
 #[derive(Clone)]
 pub struct RedisConnection(Arc<Shared>);
 
@@ -806,12 +812,13 @@ impl RedisConnection {
         Ok(current.clone())
     }
 
-    /// Sends `request`, and, if a replica answers, sends it once more, on a
-    /// new connection: a replica runs no write, so nothing is done twice.
+    /// Sends `request`, and, if the answer is, or may be, a replica's, sends
+    /// it once more, on a new connection. What was answered so ran no write,
+    /// so nothing is done twice.
     async fn send<T: FromRedisValue>(&self, request: &Request) -> Result<T, RedisError> {
         let current = self.lock().clone();
         let answer = match request.send(current.manager).await {
-            Err(err) if from_a_replica(&err) => {
+            Err(err) if may_be_from_a_replica(&err) => {
                 let newer = self.newer_than(current.number)?;
                 request.send(newer.manager).await?
             }
@@ -1690,6 +1697,15 @@ mod tests {
         }
     }
 
+    /// The same while it loads the data of the server that took over, which
+    /// it may have to copy whole.
+    fn as_a_replica_that_loads_its_primarys_data(name: &str) -> String {
+        match name {
+            "INFO" => as_a_replica(name),
+            _ => "-LOADING Redis is loading the dataset in memory\r\n".to_owned(),
+        }
+    }
+
     /// Once another server has taken over, the one that a cache is connected
     /// to may live on as its replica. A write that it refuses is sent again
     /// on a new connection, which goes to the new primary and serves every
@@ -1700,6 +1716,7 @@ mod tests {
             as_a_replica,
             as_a_replica_of_redis_6,
             as_a_replica_without_its_primary,
+            as_a_replica_that_loads_its_primarys_data,
         ] {
             let server = FakeServer::taken_over(replica, as_a_primary);
             let cache = server.cache();
@@ -1724,7 +1741,11 @@ mod tests {
     #[tokio::test]
     async fn what_a_replica_holds_is_asked_again_of_the_server_that_took_over() {
         let expected = ("value".to_owned(), RUN.to_owned());
-        for replica in [as_a_replica, as_a_replica_without_its_primary] {
+        for replica in [
+            as_a_replica,
+            as_a_replica_without_its_primary,
+            as_a_replica_that_loads_its_primarys_data,
+        ] {
             let server = FakeServer::taken_over(replica, as_a_primary);
             let answered = server.cache().command_with_run_id(get(KEY)).await;
             assert_eq!(answered.expect("the new primary answers"), expected);

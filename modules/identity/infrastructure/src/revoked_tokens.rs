@@ -5,7 +5,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicI64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -55,13 +58,38 @@ const LONGEST_WAIT: u64 = 5_000;
 /// Another instance may have begun the list, by a clock a little ahead of
 /// this one's. A second that is more than [`LONGEST_WAIT`] off is not waited
 /// for: one of the two clocks is wrong, and no request should last until
-/// this one catches up.
-async fn until_over(began: i64) {
+/// this one catches up. Returns whether the second has ended.
+async fn until_over(began: i64) -> bool {
     let over = began.saturating_add(1).saturating_mul(1_000);
     let left = over.saturating_sub(Timestamp::now().timestamp_millis());
-    if let Ok(left @ 1..=LONGEST_WAIT) = u64::try_from(left) {
+    let left = u64::try_from(left).unwrap_or(0);
+    if (1..=LONGEST_WAIT).contains(&left) {
         tokio::time::sleep(Duration::from_millis(left)).await;
     }
+    left <= LONGEST_WAIT
+}
+
+/// Waits until a token that this instance issues is not refused for its age
+/// by a list that began in the second `began` ([`until_over`]), and fails
+/// where that is too far off. Every client of this instance is then refused
+/// however often it refreshes, by answers that look like any other `401`, so
+/// this logs why: once for each `began`, as `logged` holds the last that it
+/// did for.
+async fn until_a_token_holds(began: i64, logged: &AtomicI64) -> Result<(), AppError> {
+    if until_over(began).await {
+        return Ok(());
+    }
+    if logged.swap(began, Ordering::Relaxed) != began {
+        tracing::error!(
+            ahead_secs = began.saturating_sub(Timestamp::now().timestamp()),
+            "the list of revoked access tokens began later than this instance's clock has it: \
+             every access token that this instance issues is refused until its clock gets there; \
+             the clock of this instance, or of the one that began the list, is wrong"
+        );
+    }
+    Err(AppError::internal(
+        "the list of revoked tokens began too far ahead of this instance's clock",
+    ))
 }
 
 /// Whether a list that began in the second `began` refuses a token issued
@@ -133,6 +161,9 @@ pub struct InMemoryRevokedTokens {
     entries: Arc<Mutex<HashMap<Entry, Instant>>>,
     /// The second the list began, since the epoch.
     began: i64,
+    /// See [`until_a_token_holds`]: the clock may be set back once the list
+    /// has begun.
+    logged_ahead: Arc<AtomicI64>,
 }
 
 /// A list that has known every revocation there has been, and refuses no
@@ -142,6 +173,7 @@ impl Default for InMemoryRevokedTokens {
         Self {
             entries: Arc::default(),
             began: i64::MIN,
+            logged_ahead: Arc::default(),
         }
     }
 }
@@ -154,6 +186,7 @@ impl InMemoryRevokedTokens {
         Self {
             entries: Arc::default(),
             began: now.timestamp(),
+            logged_ahead: Arc::default(),
         }
     }
 
@@ -173,8 +206,7 @@ impl InMemoryRevokedTokens {
 #[async_trait]
 impl RevokedTokens for InMemoryRevokedTokens {
     async fn begin(&self) -> Result<(), AppError> {
-        until_over(self.began).await;
-        Ok(())
+        until_a_token_holds(self.began, &self.logged_ahead).await
     }
 
     async fn revoke_sessions(
@@ -264,6 +296,8 @@ pub struct RedisRevokedTokens {
     server: RedisCache,
     prefix: String,
     unwritten: Arc<Mutex<Option<Unwritten>>>,
+    /// See [`until_a_token_holds`].
+    logged_ahead: Arc<AtomicI64>,
 }
 
 /// The second this instance began the list in, on a run of its server that
@@ -312,6 +346,7 @@ impl RedisRevokedTokens {
             server,
             prefix: prefix.into(),
             unwritten: Arc::default(),
+            logged_ahead: Arc::default(),
         }
     }
 
@@ -562,8 +597,7 @@ fn warn_that_it_begins_here() {
 impl RevokedTokens for RedisRevokedTokens {
     async fn begin(&self) -> Result<(), AppError> {
         let (_, began) = self.begun(&[]).await?;
-        until_over(began).await;
-        Ok(())
+        until_a_token_holds(began, &self.logged_ahead).await
     }
 
     async fn revoke_sessions(
@@ -600,6 +634,8 @@ impl RevokedTokens for RedisRevokedTokens {
 
 #[cfg(test)]
 mod tests {
+    use kernel::testing::TracedErrors;
+
     use super::*;
 
     /// The instance that began the list has a clock a little ahead of this
@@ -608,8 +644,9 @@ mod tests {
     async fn a_second_a_little_ahead_of_this_clock_is_waited_for() {
         let began = Timestamp::now().timestamp() + 1;
 
-        until_over(began).await;
+        let over = until_over(began).await;
 
+        assert!(over, "it says that the second is not over");
         assert!(!predates(Timestamp::now(), began), "issued too early");
     }
 
@@ -618,9 +655,27 @@ mod tests {
     async fn a_second_far_ahead_of_this_clock_is_not_waited_for() {
         let asked = Instant::now();
 
-        until_over(Timestamp::now().timestamp() + 60).await;
+        let over = until_over(Timestamp::now().timestamp() + 60).await;
 
+        assert!(!over, "it says that the second is over");
         assert!(asked.elapsed() < Duration::from_secs(1), "waited for it");
+    }
+
+    /// The clock was set back by a minute after the server started: the list
+    /// says that no token issued yet holds, and logs why, once.
+    #[tokio::test]
+    async fn a_list_in_memory_that_began_far_ahead_of_this_clock_fails_and_says_so_once() {
+        let errors = TracedErrors::start();
+        let list = InMemoryRevokedTokens::starting_at(Timestamp::now() + TimeDelta::minutes(1));
+
+        let first = list.begin().await;
+        let second = list.begin().await;
+
+        assert!(first.is_err() && second.is_err(), "it promised too much");
+        let [event] = &errors.events()[..] else {
+            panic!("logged once: {:?}", errors.events());
+        };
+        assert!(event.message.contains("clock"), "{event:?}");
     }
 
     /// A server that refused to write when it took over from `gone`, where

@@ -112,7 +112,8 @@ impl fmt::Debug for Session {
 ///
 /// While the list cannot say that it has, a token is issued all the same,
 /// as signing in and refreshing need only the database: at worst it is
-/// refused once, when the list answers again.
+/// refused once, when the list answers again, or until this instance's clock
+/// gets to where the list began, by a clock far ahead of it.
 pub(crate) async fn issue_time(revoked: &dyn RevokedTokens, clock: &dyn Clock) -> Timestamp {
     if let Err(err) = revoked.begin().await {
         tracing::debug!(
