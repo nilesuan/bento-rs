@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-22
 - Amends [0033](0033-who-authorizes.md)
-- Amended by [0092](0092-count-only-the-asks-that-every-build-without-tests-makes.md): only the asks that every build without `test` makes count. An ask under a `cfg` or `cfg_attr` that a feature or the target decides, or in an item declared in a body, does not; nor does a call through a name that a local binding takes, or one that may lead to a version that does not ask. Only a real comment names an exception
+- Amended by [0092](0092-count-only-the-asks-that-every-build-without-tests-makes.md): only the asks that every build without `test` makes count. An ask under a `cfg` or `cfg_attr` that a feature or the target decides, or in an item declared in a body, does not; nor does a call through a name that a local binding takes, or one that may lead to a version that does not ask, or out of the crate in some build, as through a re-export or a module that a `cfg` may leave out or move. A type is known by its module as well as its name, where this ADR says by its last name. Only a real comment names an exception
 
 ## Context
 
