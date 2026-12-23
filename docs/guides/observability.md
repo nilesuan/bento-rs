@@ -48,13 +48,13 @@ OpenTelemetry's settings are [its standard variables](https://opentelemetry.io/d
 | `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT`, `OTEL_EXPORTER_OTLP_LOGS_TIMEOUT` | unset | One signal's timeout, in place of the shared one |
 | `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `cumulative` | `delta` for the backends that want it: New Relic, Dynatrace, Datadog. Or `lowmemory` |
 | `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | `parentbased_always_on` | Which traces to keep: `parentbased_traceidratio` with `0.1` keeps a tenth of new traces, and follows callers' decisions |
-| `OTEL_PROPAGATORS` | `tracecontext,baggage` | The headers that carry a caller's trace into a request; `none` to ignore them. A job keeps the trace of the request that queued it whatever this says, and never its `baggage` ([ADR 0124](../adr/0124-keep-a-jobs-trace-without-its-callers-baggage.md)) |
+| `OTEL_PROPAGATORS` | `tracecontext,baggage` | The headers that carry a caller's trace into a request; `none` to ignore them. A part of a `baggage` header that cannot be read is left out, and the log does not say so. A job keeps the trace of the request that queued it whatever this says, and never its `baggage` ([ADR 0124](../adr/0124-keep-a-jobs-trace-without-its-callers-baggage.md)) |
 | `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | How often metrics are sent, in milliseconds |
 | `OTEL_BSP_SCHEDULE_DELAY`, `OTEL_BLRP_SCHEDULE_DELAY` | `5000`, `1000` | How long spans and log records wait to be sent in a batch, in milliseconds |
 | `SENTRY_DSN` | unset: Sentry is off | The Sentry project to report to. Keep it in your secret store, as it lets anyone send events to the project; it never reaches the logs. It must be `https://`, unless Sentry runs on this machine |
 | `SENTRY_ENVIRONMENT` | `production` (`development` in debug builds) | Such as `production` or `staging` |
 | `SENTRY_RELEASE` | `bento@<version>`, and `bento@<version>+<commit>` when the build named its commit | The release that issues are attributed to |
-| `RUST_LOG` | `info,sqlx::postgres::notice=warn` | What is logged, and so what stdout, OpenTelemetry and Sentry get. The AWS SDK's crates log nothing past `DEBUG`, whatever it says: at `TRACE` they would log each request whole, and through SES a request holds an email and its link ([ADR 0050](../adr/0050-hold-the-aws-sdk-at-debug.md)) |
+| `RUST_LOG` | `info,sqlx::postgres::notice=warn` | What is logged, and so what stdout, OpenTelemetry and Sentry get. The AWS SDK's crates log nothing past `DEBUG`, whatever it says: at `TRACE` they would log each request whole, and through SES a request holds an email and its link ([ADR 0050](../adr/0050-hold-the-aws-sdk-at-debug.md)). Nor is a caller's `baggage` header that cannot be read logged: OpenTelemetry's SDK would log it whole, up to 64 times |
 
 ## Name the commit
 
