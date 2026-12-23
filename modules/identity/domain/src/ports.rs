@@ -79,11 +79,26 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// this call did.
     async fn mark_used(&self, hash: &TokenHash, at: Timestamp) -> Result<bool, AppError>;
 
-    /// Consumes a valid link, sets the verified credential, invalidates reset links and revokes sessions atomically.
-    async fn reset_password(
+    /// Spends a usable reset link (unused, unexpired, purpose
+    /// `ResetPassword`) by its hash, atomically, and returns its user.
+    /// `None` when there is no such link.
+    ///
+    /// The link is spent even when the caller never goes on to set a
+    /// password: a request that stops after this leaves the link used, so
+    /// one link starts at most one password hash, across every instance. A
+    /// reset that fails after this needs a fresh link.
+    async fn claim_for_reset(
+        &self,
+        hash: &TokenHash,
+        at: Timestamp,
+    ) -> Result<Option<Uuid>, AppError>;
+
+    /// Sets the verified credential, invalidates the user's reset links and
+    /// revokes their sessions atomically, for a link already spent with
+    /// [`OneTimeTokenRepository::claim_for_reset`].
+    async fn complete_reset(
         &self,
         user_id: Uuid,
-        hash: &TokenHash,
         password: PasswordHash,
         at: Timestamp,
     ) -> Result<(), AppError>;
