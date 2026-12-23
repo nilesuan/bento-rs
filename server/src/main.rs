@@ -9,8 +9,9 @@
 //!   scale them apart from the API, and answers the health probes on
 //!   `APP_HEALTH_PORT` when that is set.
 //! - `bento migrate` applies pending migrations and exits.
-//! - `bento grant-role <email> <role>` gives a user a role, such as the
-//!   first `admin`.
+//! - `bento grant-role <user-id> <role>` gives a user a role, such as the
+//!   first `admin`. The person reads their id with their own token, from
+//!   `GET /api/v1/users/me`.
 //! - `bento attach-policy <role> <policy>` and `bento detach-policy <role>
 //!   <policy>`: the way back when admins have locked themselves out, by
 //!   detaching `AdministratorAccess` from `admin` or attaching a `Deny`.
@@ -22,6 +23,7 @@
 use std::{error::Error as _, net::SocketAddr, sync::Arc};
 
 use access_application::Principal;
+use access_domain::RoleName;
 use anyhow::{Context, bail};
 use axum::http::{HeaderName, HeaderValue};
 use files_domain::BlobStore;
@@ -46,6 +48,7 @@ use server::{
     migrations, module_names, notification_heartbeat,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use uuid::Uuid;
 
 /// The program, as telemetry names it. The commit is the one a build
 /// names in `GIT_COMMIT`, as the image's does; `cargo build` without it
@@ -69,7 +72,7 @@ enum Command {
     Serve,
     Work,
     Migrate,
-    GrantRole { email: String, role: String },
+    GrantRole { user: Uuid, role: RoleName },
     AttachPolicy { role: String, policy: String },
     DetachPolicy { role: String, policy: String },
 }
@@ -120,8 +123,12 @@ impl Command {
             Some("work") => Self::Work,
             Some("migrate") => Self::Migrate,
             Some("grant-role") => match (args.next(), args.next()) {
-                (Some(email), Some(role)) => Self::GrantRole { email, role },
-                _ => bail!("usage: bento grant-role <email> <role>"),
+                (Some(user), Some(role)) => Self::GrantRole {
+                    user: user_id(&user)?,
+                    role: RoleName::parse(&role)
+                        .context("the second argument is not the name of a role")?,
+                },
+                _ => bail!("usage: bento grant-role <user-id> <role>"),
             },
             Some("attach-policy") => match (args.next(), args.next()) {
                 (Some(role), Some(policy)) => Self::AttachPolicy { role, policy },
@@ -133,11 +140,24 @@ impl Command {
             },
             Some(other) => bail!(
                 "unknown command {other:?}; expected `serve` (default), `work`, `migrate`, \
-                 `grant-role <email> <role>`, `attach-policy <role> <policy>` or \
+                 `grant-role <user-id> <role>`, `attach-policy <role> <policy>` or \
                  `detach-policy <role> <policy>`"
             ),
         })
     }
+}
+
+/// The user that `text` names, by id. An address is refused, and the user
+/// who has it is never looked up: anyone can sign up with an address before
+/// its owner does, so it does not say whose account it is (ADR 0100). The
+/// error does not quote `text`, which a log may keep: it could be the
+/// person's access token, given by mistake.
+fn user_id(text: &str) -> anyhow::Result<Uuid> {
+    Uuid::parse_str(text).ok().context(
+        "the first argument is not a user's id. Roles are given by id, never by address, \
+         since anyone can sign up with an address before its owner does. The person reads \
+         their id with their own token, from GET /api/v1/users/me",
+    )
 }
 
 fn main() -> anyhow::Result<()> {
@@ -229,8 +249,8 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
 
     match &command {
         Command::Migrate => Ok(()),
-        Command::GrantRole { email, role } => {
-            grant_role(&modules(config, &resources, &command).await?, email, role).await
+        Command::GrantRole { user, role } => {
+            grant_role(&modules(config, &resources, &command).await?, *user, role).await
         }
         Command::AttachPolicy { role, policy } => {
             attach_policy(&modules(config, &resources, &command).await?, role, policy).await
@@ -602,22 +622,46 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     Ok(())
 }
 
-/// Gives a user a role, acting as the system. This is how the first admin
-/// is made; after that, admins can use the API.
-async fn grant_role(modules: &Modules, email: &str, role: &str) -> anyhow::Result<()> {
+/// Gives the user with this id a role, acting as the system. This is how
+/// the first admin is made; after that, admins can use the API. It prints
+/// the user's address, so that an id that is another user's shows.
+async fn grant_role(modules: &Modules, id: Uuid, role: &RoleName) -> anyhow::Result<()> {
     let user = modules
         .user_directory
-        .find_user_by_email(email)
+        .find_user(id)
         .await?
-        .with_context(|| format!("no user has the email {email:?}; sign up first"))?;
+        .with_context(|| {
+            format!(
+                "no user has the id {id}. The person signs up first, then reads theirs \
+                 with their own token, from GET /api/v1/users/me"
+            )
+        })?;
+    let address = spelled_out(&user.email);
+    let role = role.as_str();
     modules
         .access
         .assign_role
         .execute(&Actor::system(), Principal::User(user.id), role)
         .await
-        .with_context(|| format!("giving {email} the {role:?} role"))?;
-    println!("{email} has the {role} role, from their next request.");
+        .with_context(|| format!("giving {address} the {role} role"))?;
+    println!("{address} has the {role} role, from their next request.");
     Ok(())
+}
+
+/// `address`, with each character that is not plain ASCII by its number, as
+/// `\u{200b}`. Anyone may have signed up with it: a character that is
+/// invisible, or looks like another, would make it pass for someone else's.
+fn spelled_out(address: &str) -> String {
+    address
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() {
+                c.to_string()
+            } else {
+                c.escape_unicode().to_string()
+            }
+        })
+        .collect()
 }
 
 /// Attaches a policy to a role, acting as the system: the way back when
@@ -705,7 +749,19 @@ fn shutdown_signal() -> impl Future<Output = ()> {
 mod tests {
     use std::{process::Command, time::Duration};
 
-    use super::shutdown_signal;
+    use super::{shutdown_signal, spelled_out};
+
+    #[test]
+    fn an_address_that_only_looks_like_anothers_is_spelled_out() {
+        for (address, printed) in [
+            ("o'brien+ops@example.com", "o'brien+ops@example.com"),
+            // A zero-width space, and a Cyrillic letter that looks like an a.
+            ("ada\u{200b}@example.com", r"ada\u{200b}@example.com"),
+            ("\u{430}da@example.com", r"\u{430}da@example.com"),
+        ] {
+            assert_eq!(spelled_out(address), printed);
+        }
+    }
 
     #[tokio::test]
     async fn listens_for_sigterm_from_the_call_on() {
