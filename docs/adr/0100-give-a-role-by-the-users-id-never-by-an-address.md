@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amends [0009](0009-access-module.md)
-- Amended by [0127](0127-refuse-invisible-characters-in-email-addresses.md): sign-up refuses invisible characters, and one that an earlier release stored is printed as `\u{fffd}`
+- Amended by [0127](0127-refuse-invisible-characters-in-email-addresses.md): sign-up no longer accepts characters that are invisible; one that an earlier release stored is still printed by its number
 
 ## Context
 

@@ -6006,6 +6006,7 @@ dependencies = [
  "kernel",
  "serde",
  "users-application",
+ "users-domain",
  "utoipa",
  "utoipa-axum",
  "uuid",

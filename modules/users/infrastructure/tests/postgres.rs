@@ -6,7 +6,7 @@
 
 use kernel::AppError;
 use sqlx::PgPool;
-use users_domain::{UserId, UserRepository};
+use users_domain::{Email, UserId, UserRepository};
 use users_infrastructure::PgUserRepository;
 use uuid::Uuid;
 
@@ -50,13 +50,14 @@ mod postgres {
     async fn an_address_that_an_earlier_release_stored_still_loads(pool: PgPool) {
         // Earlier releases accepted invisible characters inside an address,
         // such as this zero-width space.
+        let stored = "ada\u{200b}@example.com";
         let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO users.users (id, email, name, created_at) \
              VALUES ($1, $2, 'Ada', now())",
         )
         .bind(id)
-        .bind("ada\u{200b}@example.com")
+        .bind(stored)
         .execute(&pool)
         .await
         .expect("insert a row as an earlier release could");
@@ -67,12 +68,17 @@ mod postgres {
             .await
             .expect("the row loads")
             .expect("the user is found");
+        let found = users
+            .find_by_email(&Email::from_stored(stored).expect("an account may have it"))
+            .await
+            .expect("the row loads by its address too");
         let page = users
             .list(kernel::PageRequest::first(10).expect("a page"))
             .await
             .expect("the page that holds the row loads");
 
-        assert_eq!(user.email().as_str(), "ada\u{fffd}@example.com");
+        assert_eq!(user.email().as_str(), stored);
+        assert_eq!(found.as_ref(), Some(&user));
         assert_eq!(page.items(), [user]);
     }
 

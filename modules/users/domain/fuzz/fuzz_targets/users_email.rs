@@ -11,7 +11,7 @@ const SPECIALS: [char; 11] = ['<', '>', '"', '(', ')', ',', ';', ':', '[', ']', 
 /// Some of the invisible characters that it refuses, so that an address
 /// does not pass for someone else's (ADR 0127). A test of the crate checks
 /// that it refuses them all.
-const INVISIBLE: [char; 11] = [
+const INVISIBLE: [char; 12] = [
     '\u{ad}',
     '\u{61c}',
     '\u{200b}',
@@ -20,6 +20,7 @@ const INVISIBLE: [char; 11] = [
     '\u{2060}',
     '\u{2800}',
     '\u{3164}',
+    '\u{e202}',
     '\u{fe0f}',
     '\u{feff}',
     '\u{16fe4}',
@@ -38,10 +39,11 @@ fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
     };
-    // An earlier release may have stored one with invisible characters:
-    // each is shown.
+    // An earlier release may have stored one with invisible characters: it
+    // is kept as it was, to find its user by, and people see each of them.
     if let Ok(stored) = Email::from_stored(text) {
-        assert!(!hides_a_character(stored.as_str()), "{stored:?}");
+        assert_eq!(stored.as_str(), text.trim().to_lowercase());
+        assert!(!hides_a_character(&stored.to_string()), "{stored:?}");
     }
     let Ok(email) = Email::parse(text) else {
         return;
@@ -71,4 +73,5 @@ fuzz_target!(|data: &[u8]| {
     // The Postgres adapter reads a stored address back with `from_stored`.
     assert_eq!(Email::parse(value).ok(), Some(email.clone()));
     assert_eq!(Email::from_stored(value).ok(), Some(email.clone()));
+    assert_eq!(email.to_string(), value, "people see it as it is");
 });

@@ -111,7 +111,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(user.email, "ada@example.com");
+        assert_eq!(user.email.as_str(), "ada@example.com");
         assert_eq!(user.name, "Ada Lovelace");
         assert_eq!(user.created_at.timestamp(), 1_767_225_600);
     }
