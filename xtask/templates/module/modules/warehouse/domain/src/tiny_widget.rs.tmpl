@@ -1,0 +1,136 @@
+use std::fmt;
+
+use kernel::Timestamp;
+use uuid::Uuid;
+
+use crate::TinyWidgetError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TinyWidgetId(Uuid);
+
+impl TinyWidgetId {
+    /// A new, time-ordered (UUIDv7) id.
+    pub fn generate() -> Self {
+        Self(Uuid::now_v7())
+    }
+
+    pub fn from_uuid(id: Uuid) -> Self {
+        Self(id)
+    }
+
+    pub fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+impl fmt::Display for TinyWidgetId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Who created a tiny widget and owns it. To this module it is only an id;
+/// that it is a users-module id is decided by whoever signs callers in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct OwnerId(Uuid);
+
+impl OwnerId {
+    pub fn from_uuid(id: Uuid) -> Self {
+        Self(id)
+    }
+
+    pub fn as_uuid(self) -> Uuid {
+        self.0
+    }
+}
+
+/// The longest name that a tiny widget may have, in characters.
+pub const MAX_NAME_CHARS: usize = 200;
+
+/// A tiny widget. Fields are private so every `TinyWidget` is valid: create
+/// one with [`TinyWidget::create`].
+///
+/// Its name stands for what yours has: replace it, from the migration to the
+/// wire types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TinyWidget {
+    id: TinyWidgetId,
+    owner_id: OwnerId,
+    name: String,
+    created_at: Timestamp,
+}
+
+impl TinyWidget {
+    /// Creates a tiny widget. Once trimmed, the name has 1 to
+    /// [`MAX_NAME_CHARS`] characters, none of them a control character.
+    pub fn create(owner_id: OwnerId, name: &str, now: Timestamp) -> Result<Self, TinyWidgetError> {
+        let name = name.trim();
+        let length = name.chars().count();
+        if length == 0 || length > MAX_NAME_CHARS || name.chars().any(char::is_control) {
+            return Err(TinyWidgetError::InvalidName);
+        }
+        Ok(Self {
+            id: TinyWidgetId::generate(),
+            owner_id,
+            name: name.to_owned(),
+            created_at: now,
+        })
+    }
+
+    /// Rebuilds a tiny widget from storage. For repository adapters only.
+    pub fn restore(
+        id: TinyWidgetId,
+        owner_id: OwnerId,
+        name: String,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id,
+            owner_id,
+            name,
+            created_at,
+        }
+    }
+
+    pub fn id(&self) -> TinyWidgetId {
+        self.id
+    }
+
+    pub fn owner_id(&self) -> OwnerId {
+        self.owner_id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn created_at(&self) -> Timestamp {
+        self.created_at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(name: &str) -> Result<TinyWidget, TinyWidgetError> {
+        TinyWidget::create(
+            OwnerId::from_uuid(Uuid::now_v7()),
+            name,
+            Timestamp::UNIX_EPOCH,
+        )
+    }
+
+    #[test]
+    fn a_name_is_trimmed() {
+        assert_eq!(named("  First ").unwrap().name(), "First");
+    }
+
+    #[test]
+    fn a_name_has_1_to_200_characters_and_no_control_character() {
+        assert!(named(&"é".repeat(MAX_NAME_CHARS)).is_ok());
+        for name in ["", "  ", "two\nlines", &"é".repeat(MAX_NAME_CHARS + 1)] {
+            assert_eq!(named(name), Err(TinyWidgetError::InvalidName), "{name:?}");
+        }
+    }
+}

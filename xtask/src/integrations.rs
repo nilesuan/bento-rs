@@ -1361,14 +1361,13 @@ pub fn check(root: &Path, options: &[&str]) -> Result<Checked, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
     // Its messages name each test binary, and the file its modules start
     // from. rustc's own are written as a build writes them.
-    let output = Command::new(&cargo)
+    let output = crate::cargo(root)
         .args([
             "test",
             "--no-run",
             "--message-format=json-render-diagnostics",
         ])
         .args(options)
-        .current_dir(root)
         .output()
         .map_err(|err| format!("could not run cargo test: {err}"))?;
     if !output.status.success() {

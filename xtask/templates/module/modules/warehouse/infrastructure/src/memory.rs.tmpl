@@ -1,0 +1,64 @@
+use std::sync::{Arc, PoisonError, RwLock};
+
+use async_trait::async_trait;
+use kernel::{AppError, Page, PageRequest};
+use warehouse_domain::{OwnerId, TinyWidget, TinyWidgetId, TinyWidgetRepository};
+
+/// [`TinyWidgetRepository`] kept in memory, for tests and for running the
+/// server without a database. Behaves like
+/// [`PgTinyWidgetRepository`](crate::PgTinyWidgetRepository).
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryTinyWidgetRepository {
+    tiny_widgets: Arc<RwLock<Vec<TinyWidget>>>,
+}
+
+#[async_trait]
+impl TinyWidgetRepository for InMemoryTinyWidgetRepository {
+    async fn insert(&self, tiny_widget: &TinyWidget) -> Result<(), AppError> {
+        self.tiny_widgets
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(tiny_widget.clone());
+        Ok(())
+    }
+
+    async fn find_by_id(&self, id: TinyWidgetId) -> Result<Option<TinyWidget>, AppError> {
+        let tiny_widgets = self
+            .tiny_widgets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(tiny_widgets
+            .iter()
+            .find(|tiny_widget| tiny_widget.id() == id)
+            .cloned())
+    }
+
+    async fn list_by_owner(
+        &self,
+        owner_id: OwnerId,
+        page: PageRequest,
+    ) -> Result<Page<TinyWidget>, AppError> {
+        let tiny_widgets = self
+            .tiny_widgets
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let theirs = tiny_widgets
+            .iter()
+            .filter(|tiny_widget| tiny_widget.owner_id() == owner_id);
+        // Newest first, in Postgres's order. Only what is on the page is
+        // copied.
+        Ok(page
+            .read(theirs, |tiny_widget| crate::postgres::sort_key(tiny_widget))?
+            .map(TinyWidget::clone))
+    }
+
+    async fn delete_by_owner(&self, owner_id: OwnerId) -> Result<u64, AppError> {
+        let mut tiny_widgets = self
+            .tiny_widgets
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = tiny_widgets.len();
+        tiny_widgets.retain(|tiny_widget| tiny_widget.owner_id() != owner_id);
+        Ok(u64::try_from(before - tiny_widgets.len()).unwrap_or(u64::MAX))
+    }
+}

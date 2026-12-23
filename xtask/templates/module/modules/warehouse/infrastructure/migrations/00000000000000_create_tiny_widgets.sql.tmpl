@@ -1,0 +1,11 @@
+-- The warehouse module owns every table in the `warehouse` schema.
+CREATE TABLE warehouse.tiny_widgets (
+    id         UUID PRIMARY KEY,
+    -- A users-module id. Deliberately no foreign key: modules never reference
+    -- each other's tables.
+    owner_id   UUID NOT NULL,
+    name       TEXT NOT NULL CHECK (char_length(name) BETWEEN 1 AND 200),
+    created_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX tiny_widgets_owner_idx ON warehouse.tiny_widgets (owner_id, created_at, id);

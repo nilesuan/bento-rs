@@ -98,7 +98,7 @@ pub fn write(
 
 /// The version of a migration made at `now`, as `date -u +%Y%m%d%H%M%S`
 /// writes it.
-fn version(now: UtcDateTime) -> String {
+pub(crate) fn version(now: UtcDateTime) -> String {
     format!(
         "{:04}{:02}{:02}{:02}{:02}{:02}",
         now.year(),

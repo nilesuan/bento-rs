@@ -1,0 +1,47 @@
+//! The wire types, shared by REST and GraphQL so the two APIs stay identical.
+
+use async_graphql::{InputObject, SimpleObject};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+use warehouse_application::{CreateTinyWidgetInput, TinyWidgetView};
+use web::DateTime;
+
+/// A tiny widget.
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "TinyWidget")]
+pub struct TinyWidgetDto {
+    pub id: Uuid,
+    pub owner_id: Uuid,
+    pub name: String,
+    pub created_at: DateTime,
+}
+
+impl From<TinyWidgetView> for TinyWidgetDto {
+    fn from(tiny_widget: TinyWidgetView) -> Self {
+        Self {
+            id: tiny_widget.id,
+            owner_id: tiny_widget.owner_id,
+            name: tiny_widget.name,
+            created_at: tiny_widget.created_at.into(),
+        }
+    }
+}
+
+/// Body of `POST /api/v1/tiny-widgets`, input of the `createTinyWidget`
+/// mutation. The owner is the signed-in user. Unknown fields are refused,
+/// as GraphQL refuses them.
+#[derive(Debug, Clone, Deserialize, InputObject, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[graphql(name = "CreateTinyWidgetInput")]
+pub struct CreateTinyWidgetRequest {
+    /// 1 to 200 characters, once trimmed.
+    pub name: String,
+}
+
+impl From<CreateTinyWidgetRequest> for CreateTinyWidgetInput {
+    fn from(request: CreateTinyWidgetRequest) -> Self {
+        Self { name: request.name }
+    }
+}

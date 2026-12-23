@@ -1,0 +1,23 @@
+[package]
+name = "warehouse-application"
+description = "Warehouse use cases. Depends on the domain's ports, never on their implementations."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+kernel.workspace = true
+warehouse-domain.workspace = true
+async-trait.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+kernel = { workspace = true, features = ["testing"] }
+warehouse-infrastructure.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

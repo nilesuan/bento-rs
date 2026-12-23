@@ -1,0 +1,77 @@
+use async_graphql::{Context, Object, Result, connection::Connection};
+use uuid::Uuid;
+use warehouse_application::WarehouseUseCases;
+use web::{connection, graphql_actor, graphql_error, graphql_page};
+
+use crate::dto::{CreateTinyWidgetRequest, TinyWidgetDto};
+
+/// The warehouse fields of the GraphQL `Query` root.
+pub struct WarehouseQuery {
+    use_cases: WarehouseUseCases,
+}
+
+impl WarehouseQuery {
+    pub fn new(use_cases: WarehouseUseCases) -> Self {
+        Self { use_cases }
+    }
+}
+
+#[Object]
+impl WarehouseQuery {
+    /// An owner's tiny widgets, newest first, a page at a time: yours when
+    /// `ownerId` is left out. Someone else's need a policy that allows
+    /// `warehouse:ListTinyWidgets` for them. A page also needs
+    /// `warehouse:ListTinyWidgets` and `warehouse:GetTinyWidget` for each
+    /// one on it, with its facts: a page that holds one the caller may not
+    /// read is refused whole, with `FORBIDDEN`. Pages hold the `first` ones
+    /// (20, at most 100), older than the one `after` names, or the `last`
+    /// ones, newer than the one `before` names.
+    async fn tiny_widgets(
+        &self,
+        ctx: &Context<'_>,
+        owner_id: Option<Uuid>,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+    ) -> Result<Connection<String, TinyWidgetDto>> {
+        let page = graphql_page(first, after, last, before)?;
+        let tiny_widgets = self
+            .use_cases
+            .list_tiny_widgets
+            .execute(graphql_actor(ctx), owner_id, page)
+            .await
+            .map_err(graphql_error)?;
+        Ok(connection(tiny_widgets))
+    }
+}
+
+/// The warehouse fields of the GraphQL `Mutation` root.
+pub struct WarehouseMutation {
+    use_cases: WarehouseUseCases,
+}
+
+impl WarehouseMutation {
+    pub fn new(use_cases: WarehouseUseCases) -> Self {
+        Self { use_cases }
+    }
+}
+
+#[Object]
+impl WarehouseMutation {
+    /// Creates a tiny widget for the signed-in user
+    /// (`warehouse:CreateTinyWidget`).
+    async fn create_tiny_widget(
+        &self,
+        ctx: &Context<'_>,
+        input: CreateTinyWidgetRequest,
+    ) -> Result<TinyWidgetDto> {
+        let tiny_widget = self
+            .use_cases
+            .create_tiny_widget
+            .execute(graphql_actor(ctx), input.into())
+            .await
+            .map_err(graphql_error)?;
+        Ok(tiny_widget.into())
+    }
+}
