@@ -216,8 +216,11 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              names its type with type arguments, as `impl<R: OrderRepository> GetOrder<R>` \
              does, even the use case's own, called as `self.check(…)` or `Self::check(…)`, nor \
              `impl GetOrder`'s, where `struct GetOrder<R = PgOrders>` makes it `impl \
-             GetOrder<PgOrders>`: the check does not compare the type arguments of `impl`s, and \
-             a method of `impl GetOrder<u8>` is not every value's. Nor does a call through \
+             GetOrder<PgOrders>`, nor one of an `impl` with a `where` clause or bounds, as \
+             `impl<'a> GetOrder where Rc<&'a ()>: Send`, which may hold for no value: the check \
+             does not compare the type arguments of `impl`s, nor read what a `where` clause or \
+             a bound holds for, and a method of `impl GetOrder<u8>` is not every value's. Nor \
+             does a call through \
              `self` or `Self` in an `impl` for a reference or a pointer to the type, as `impl \
              Queries for Arc<GetOrder>`: `Self` is the pointer, and a trait's method that the \
              pointer has, as `impl<T> Check for T` gives one, comes before the type's own; call \
@@ -228,9 +231,9 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              and Rust runs it first; write `Self::check(self, …)` there. Instead, call the \
              function by its path from `crate`, where it is defined, or a method that its \
              type's own `impl` gives in every build, one that names the type without type \
-             arguments and takes `self`, `&self` or `&mut self` as the caller does, where the \
-             type is a struct, an enum or a union declared without type or const parameters, \
-             lifetimes aside, or ask in the use case itself. \
+             arguments, a `where` clause or bounds and takes `self`, `&self` or `&mut self` as \
+             the caller does, where the type is a struct, an enum or a union declared without \
+             type or const parameters, lifetimes aside, or ask in the use case itself. \
              A generic use case, even one whose parameters all have defaults, asks in itself, \
              or calls a function of its module that takes the authorizer, by its path from \
              `crate`: `crate::get_order::check(self.authorizer.as_ref(), actor).await?`. If it \
@@ -393,16 +396,18 @@ enum Kind {
     /// A function of a module, by a path to it.
     Free,
     /// A method of an `impl` of no trait that names its type without type
-    /// arguments, `impl GetOrder`. Each value of the type has it, before any
-    /// trait's of that name, only where the check has read the type's
-    /// declaration and it has no type or const parameters
-    /// ([`Code::every_value`]): with `struct GetOrder<R = PgOrders>`, `impl
-    /// GetOrder` is `impl GetOrder<PgOrders>`, which a `GetOrder<R>` lacks.
+    /// arguments, a `where` clause or bounds ([`unbounded`]), `impl
+    /// GetOrder`. Each value of the type has it, before any trait's of that
+    /// name, only where the check has read the type's declaration and it has
+    /// no type or const parameters ([`Code::every_value`]): with `struct
+    /// GetOrder<R = PgOrders>`, `impl GetOrder` is `impl GetOrder<PgOrders>`,
+    /// which a `GetOrder<R>` lacks.
     Inherent,
     /// One that a call may reach only where a trait's method does not come
     /// first: a method of a trait's `impl`, or one of an `impl` that names
     /// its type with type arguments, `impl Wrapper<u8>`, which another value
-    /// of the type lacks.
+    /// of the type lacks, or that has a `where` clause or bounds, which may
+    /// hold for no value.
     Other,
     /// A trait's default method, which an `impl` may replace, and which
     /// each type that implements the trait without replacing it has.
@@ -524,6 +529,7 @@ impl Code {
                     let kind = if block.trait_.is_none()
                         && matches!(owner, Of::Path(_))
                         && plain(&block.self_ty)
+                        && unbounded(&block.generics)
                     {
                         Kind::Inherent
                     } else {
@@ -1291,6 +1297,24 @@ fn plain(ty: &syn::Type) -> bool {
                     .all(|argument| matches!(argument, syn::GenericArgument::Lifetime(_))),
                 syn::PathArguments::Parenthesized(_) => false,
             })
+}
+
+/// Whether `generics`, an `impl`'s, leave nothing that can make it not
+/// apply to a value of its type: no `where` clause and no bounds. With
+/// `impl<'a> GetOrder where Rc<&'a ()>: Send`, which holds for no value, a
+/// trait's method in scope answers `self.check(…)`, `Self::check(…)` and
+/// `GetOrder::check(…)`; the check does not read what a `where` clause or a
+/// bound holds for.
+fn unbounded(generics: &syn::Generics) -> bool {
+    generics
+        .where_clause
+        .as_ref()
+        .is_none_or(|clause| clause.predicates.is_empty())
+        && generics.params.iter().all(|parameter| match parameter {
+            syn::GenericParam::Lifetime(lifetime) => lifetime.bounds.is_empty(),
+            syn::GenericParam::Type(ty) => ty.bounds.is_empty(),
+            syn::GenericParam::Const(_) => true,
+        })
 }
 
 /// What a struct, an enum or a union whose generics are `generics`
@@ -3544,6 +3568,114 @@ pub struct UseCase {{
                     "{text}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn an_impl_with_a_where_clause_or_bounds_gives_no_values_methods() {
+        // The review of d23964f: `impl<'a> GetInvoice where Rc<&'a ()>: Send`
+        // holds for no value, so with `impl<T: ?Sized> Check for T` in scope,
+        // rustc 1.97.0 ran the trait's `check` for `self.check(…)`,
+        // `Self::check(self, …)` and `GetInvoice::check(self, …)`, and
+        // through a field typed `GetInvoice`, without a warning. An `impl`
+        // that names its type without type arguments gives every value's
+        // methods only where nothing can make it not apply: no `where` clause
+        // and no bounds.
+        let text = |generics: &str, call: &str| {
+            format!(
+                "\
+use std::{{future::Ready, rc::Rc, sync::Arc}};
+
+use kernel::{{Actor, AppError, Authorizer}};
+
+pub struct GetInvoice {{
+    authorizer: Arc<dyn Authorizer>,
+}}
+
+impl GetInvoice {{
+    /// The invoice.
+    pub async fn execute(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        {call}
+    }}
+}}
+
+{generics} {{
+    async fn check(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        {ASK}
+    }}
+}}
+
+/// A `check` that every type has, which asks nothing.
+pub trait Check {{
+    fn check(&self, _: &Actor, _: u64) -> Ready<Result<(), AppError>> {{
+        std::future::ready(Ok(()))
+    }}
+}}
+
+impl<T: ?Sized> Check for T {{}}
+"
+            )
+        };
+        let calls = [
+            "self.check(actor, id).await",
+            "Self::check(self, actor, id).await",
+            "GetInvoice::check(self, actor, id).await",
+        ];
+        for generics in [
+            "impl<'a> GetInvoice\nwhere\n    Rc<&'a ()>: Send,",
+            "impl GetInvoice\nwhere\n    GetInvoice: Send,",
+            "impl<'a: 'static> GetInvoice",
+        ] {
+            for call in calls {
+                let text = text(generics, call);
+                let found = problems(&[("get_invoice", &text)]);
+                assert_eq!(found.len(), 1, "{text}{found:#?}");
+                let line = line_of(&text, "pub async fn execute");
+                assert!(
+                    found[0].starts_with(&format!(
+                        "{SRC}/get_invoice.rs:{line}: `GetInvoice::execute` takes"
+                    )),
+                    "{}",
+                    found[0]
+                );
+                for advice in [
+                    "nor one of an `impl` with a `where` clause or bounds, as `impl<'a> GetOrder \
+                     where Rc<&'a ()>: Send`, which may hold for no value",
+                    "one that names the type without type arguments, a `where` clause or bounds",
+                ] {
+                    assert!(found[0].contains(advice), "{advice}: {}", found[0]);
+                }
+            }
+        }
+        // Without them, each call reaches the type's own `check` first.
+        for call in calls {
+            let text = text("impl GetInvoice", call);
+            assert_eq!(
+                problems(&[("get_invoice", &text)]),
+                Vec::<String>::new(),
+                "{text}"
+            );
+        }
+        // So through a field typed `Checked`, where another crate's trait,
+        // which the check does not read, may give every type a `check`.
+        for (owner, refused) in [
+            ("<'a> Checked\nwhere\n    Rc<&'a ()>: Send,", true),
+            ("Checked", false),
+        ] {
+            let checked = format!(
+                "pub struct Checked {{\n    authorizer: Arc<dyn Authorizer>,\n}}\n\n{}",
+                checking(owner, ASK).replace("    async fn check", "    pub(crate) async fn check")
+            );
+            let text = reorder_checking(
+                "use crate::checked::Checked;\nuse invoices_domain::Check;\n",
+                "    worker: Checked,",
+            );
+            let found = problems(&[("checked", &checked), ("reorder", &text)]);
+            assert_eq!(
+                found.len(),
+                usize::from(refused),
+                "{checked}{text}{found:#?}"
+            );
         }
     }
 
