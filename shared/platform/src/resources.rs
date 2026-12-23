@@ -7,11 +7,10 @@ use std::{
     sync::Arc,
 };
 
-use redis::aio::ConnectionManager;
 use sqlx::PgPool;
 
 use crate::{
-    cache::{self, Cache, MemoryCache, Namespaced, RedisCache},
+    cache::{self, Cache, MemoryCache, Namespaced, RedisCache, RedisConnection},
     config::{Config, Endpoint},
     database::{self, Database},
 };
@@ -39,7 +38,7 @@ pub struct Resources {
     /// Each distinct pool, with the variable that first named its URL.
     pools: Vec<(String, PgPool)>,
     /// Each distinct cache connection, likewise.
-    caches: Vec<(String, ConnectionManager)>,
+    caches: Vec<(String, RedisConnection)>,
 }
 
 /// Names the variable at fault, never its URL, which may hold a password.
@@ -155,7 +154,7 @@ impl Resources {
 struct Connections {
     max_connections: NonZeroU32,
     pools: HashMap<String, PgPool>,
-    caches: HashMap<String, ConnectionManager>,
+    caches: HashMap<String, RedisConnection>,
     resources: Resources,
 }
 
@@ -177,7 +176,7 @@ impl Connections {
         Ok(pool)
     }
 
-    fn cache(&mut self, endpoint: &Endpoint) -> Result<ConnectionManager, ResourceError> {
+    fn cache(&mut self, endpoint: &Endpoint) -> Result<RedisConnection, ResourceError> {
         if let Some(connection) = self.caches.get(&endpoint.url) {
             return Ok(connection.clone());
         }

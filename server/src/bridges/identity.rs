@@ -111,7 +111,7 @@ impl PrincipalGrants for AccessPrincipalGrants {
 
 #[cfg(test)]
 mod tests {
-    use kernel::SystemClock;
+    use kernel::{SystemClock, testing::FakeJobs};
     use notifications_application::{NotifierService, QueueEmail};
     use notifications_domain::{Message, NotificationStatus};
     use notifications_infrastructure::InMemoryNotificationRepository;
@@ -187,7 +187,11 @@ mod tests {
     #[tokio::test]
     async fn an_email_is_queued_as_identity_wrote_it() {
         let notifications = Arc::new(InMemoryNotificationRepository::default());
-        let queue_email = QueueEmail::new(notifications.clone(), Arc::new(SystemClock));
+        let queue_email = QueueEmail::new(
+            notifications.clone(),
+            Arc::new(FakeJobs::new()),
+            Arc::new(SystemClock),
+        );
         let outbox = NotificationsEmailOutbox::new(Arc::new(NotifierService::new(queue_email)));
         let ada = Uuid::now_v7();
 

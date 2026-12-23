@@ -1,10 +1,13 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
-use kernel::{AppError, Timestamp};
+use kernel::{AppError, TimeDelta, Timestamp};
 use notifications_domain::{
-    DeliveryHold, Email, EmailAddress, Message, Notification, NotificationId,
-    NotificationRepository, NotificationStatus, Subject,
+    Claim, DeliveryHold, Email, EmailAddress, Message, Notification, NotificationError,
+    NotificationId, NotificationRepository, NotificationStatus, Subject,
 };
 use platform::database::{Database, PgTimestamp};
+use sqlx::{Postgres, postgres::PgArguments, query::Query};
 use uuid::Uuid;
 
 /// [`NotificationRepository`] backed by the `notifications.notifications`
@@ -15,9 +18,67 @@ pub struct PgNotificationRepository {
 }
 
 impl PgNotificationRepository {
+    /// How long the database may take to answer each thing that a try at
+    /// sending an email asks of it, the wait for a connection included:
+    /// then it fails. A little longer than the 5 seconds that the pool
+    /// waits for a connection and the 8 that Postgres gives a statement at
+    /// most, whose own errors say what is wrong. `SendEmail`'s tests check
+    /// that a try has time for it.
+    pub const ANSWERS_WITHIN: Duration = Duration::from_millis(8_500);
+
     pub fn new(db: impl Into<Database>) -> Self {
         Self { db: db.into() }
     }
+
+    /// Runs `save`, one statement, and returns how many rows it changed.
+    async fn save(&self, save: Query<'_, Postgres, PgArguments>) -> Result<u64, AppError> {
+        answer(async {
+            let mut tx = self.db.writer().begin_with(BEGIN_SAVE).await?;
+            let saved = save.execute(&mut *tx).await?;
+            tx.commit().await?;
+            Ok(saved.rows_affected())
+        })
+        .await
+    }
+}
+
+/// Begins a claim. Postgres ends it by itself once a statement has taken 3
+/// seconds, as when it waits for a lock, or once nothing has followed for as
+/// long, as when its instance is gone. Given up on from here alone, a
+/// statement would keep its connection for as long as the lock lasts, as
+/// would that of each later try, until the pool had none left for any
+/// module.
+const BEGIN_CLAIM: &str = "BEGIN; \
+     SET LOCAL statement_timeout = '3s'; \
+     SET LOCAL idle_in_transaction_session_timeout = '3s'";
+
+/// As [`BEGIN_CLAIM`], for saving a try, which has nearly all the time that
+/// an answer may take. A claim that fails costs nothing, but an email whose
+/// send's outcome is not saved goes out again. And a migration that changes
+/// the table waits 5 seconds for its lock, with every later statement
+/// behind it.
+const BEGIN_SAVE: &str = "BEGIN; \
+     SET LOCAL statement_timeout = '8s'; \
+     SET LOCAL idle_in_transaction_session_timeout = '8s'";
+
+/// As [`BEGIN_CLAIM`], for holding an email. The hold itself has no limit:
+/// while a worker is stuck in a send, no other may send the email.
+const BEGIN_HOLD: &str = "BEGIN; SET LOCAL statement_timeout = '3s'";
+
+/// What the database answers to a try, or an error once it has taken
+/// [`PgNotificationRepository::ANSWERS_WITHIN`], as when a failover leaves
+/// its connection silent. Waiting on would take the try's own time, and end
+/// it as a failed one.
+async fn answer<T>(asked: impl Future<Output = Result<T, sqlx::Error>>) -> Result<T, AppError> {
+    let limit = PgNotificationRepository::ANSWERS_WITHIN;
+    tokio::time::timeout(limit, asked)
+        .await
+        .map_err(|_| {
+            AppError::internal(format!(
+                "the outbox's database did not answer within {limit:?}"
+            ))
+        })?
+        .map_err(AppError::internal)
 }
 
 /// The table's columns, in [`NotificationRow`] order. A macro so queries
@@ -121,76 +182,129 @@ impl NotificationRepository for PgNotificationRepository {
         Ok(())
     }
 
-    async fn claim_due(
+    async fn claim(
         &self,
+        id: NotificationId,
         now: Timestamp,
         lease_until: Timestamp,
-        limit: u32,
-    ) -> Result<Vec<Notification>, AppError> {
-        // SKIP LOCKED: concurrent workers each claim different rows instead
-        // of waiting for one another. Moving next_attempt_at is the lease.
-        // UPDATE ... RETURNING has no order, so `due` keeps each row's due
-        // time for the final ORDER BY. Only the channels this build can
-        // send: a later one, written by a newer release during a rollout,
-        // waits for it.
-        let rows = sqlx::query_as::<_, NotificationRow>(concat!(
+    ) -> Result<Claim, AppError> {
+        // SKIP LOCKED: another worker, a sweep or an erasure may hold the
+        // row at this moment, and none is waited for. Moving next_attempt_at
+        // is the lease. Only the channel that the job sends.
+        let claim = sqlx::query_as::<_, NotificationRow>(concat!(
             "WITH due AS ( \
-                 SELECT id AS due_id, next_attempt_at AS due_at \
-                 FROM notifications.notifications \
+                 SELECT id AS due_id FROM notifications.notifications \
+                 WHERE id = $1 AND status = 'pending' AND next_attempt_at <= $2 \
+                   AND channel = 'email' \
+                 FOR UPDATE SKIP LOCKED \
+             ) \
+             UPDATE notifications.notifications SET next_attempt_at = $3 \
+             FROM due WHERE id = due.due_id \
+             RETURNING ",
+            columns!()
+        ))
+        .bind(id.as_uuid())
+        .bind(PgTimestamp::from(now))
+        .bind(PgTimestamp::from(lease_until));
+        // Why it is not due, if it is not.
+        let look = sqlx::query_as::<_, (String, PgTimestamp)>(
+            "SELECT status, next_attempt_at FROM notifications.notifications \
+             WHERE id = $1 AND channel = 'email'",
+        )
+        .bind(id.as_uuid());
+        let (row, found) = answer(async {
+            let mut tx = self.db.writer().begin_with(BEGIN_CLAIM).await?;
+            let row = claim.fetch_optional(&mut *tx).await?;
+            let found = match row {
+                Some(_) => None,
+                None => look.fetch_optional(&mut *tx).await?,
+            };
+            tx.commit().await?;
+            Ok((row, found))
+        })
+        .await?;
+        let Some(row) = row else {
+            return Ok(match found {
+                Some((status, at)) if status == "pending" => Claim::NotBefore(at.into()),
+                Some((status, _)) if status == "failed" => Claim::GivenUp,
+                _ => Claim::Settled,
+            });
+        };
+        match row.into_notification() {
+            Ok(notification) => Ok(Claim::Due(notification)),
+            Err(err) => {
+                // Given up on, with the reason, so that it does not come
+                // back each time its lease ends. Only while this claim holds
+                // it, as `update` requires: a worker that stalled past its
+                // lease must not overwrite what another recorded since.
+                tracing::error!(
+                    notification = %id,
+                    error = %err,
+                    "an outbox row cannot be read; it is marked failed"
+                );
+                let give_up = sqlx::query(
+                    "UPDATE notifications.notifications \
+                     SET status = 'failed', last_error = $2, body = '' \
+                     WHERE id = $1 AND status = 'pending' AND next_attempt_at = $3 \
+                       AND next_attempt_at > clock_timestamp()",
+                )
+                .bind(id.as_uuid())
+                .bind(format!("unreadable: {err}"))
+                .bind(PgTimestamp::from(lease_until));
+                self.save(give_up).await?;
+                Err(NotificationError::GivenUp(id).into())
+            }
+        }
+    }
+
+    async fn take_overdue(
+        &self,
+        due_before: Timestamp,
+        now: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<NotificationId>, AppError> {
+        // On notifications_due_idx. The rule is Notification::is_overdue's.
+        // SKIP LOCKED: sweeps that run at once each take different rows.
+        // Only the channels this build has a job for: a later one, written
+        // by a newer release during a rollout, waits for it.
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "WITH overdue AS ( \
+                 SELECT id AS overdue_id FROM notifications.notifications \
                  WHERE status = 'pending' AND next_attempt_at <= $1 AND channel = 'email' \
+                   AND $2 - next_attempt_at >= next_attempt_at - created_at \
                  ORDER BY next_attempt_at, id \
                  LIMIT $3 \
                  FOR UPDATE SKIP LOCKED \
-             ), claimed AS ( \
-                 UPDATE notifications.notifications SET next_attempt_at = $2 \
-                 FROM due WHERE id = due.due_id \
-                 RETURNING ",
-            columns!(),
-            ", due.due_at \
              ) \
-             SELECT ",
-            columns!(),
-            " FROM claimed ORDER BY due_at, id"
-        ))
+             UPDATE notifications.notifications SET next_attempt_at = $2 \
+             FROM overdue WHERE id = overdue.overdue_id \
+             RETURNING id",
+        )
+        .bind(PgTimestamp::from(due_before))
         .bind(PgTimestamp::from(now))
-        .bind(PgTimestamp::from(lease_until))
         .bind(i64::from(limit))
         .fetch_all(self.db.writer())
         .await
         .map_err(AppError::internal)?;
+        Ok(ids.into_iter().map(NotificationId::from_uuid).collect())
+    }
 
-        // A row that cannot be read is given up on, with the reason, so
-        // that it neither holds back the rest of the batch nor comes back
-        // each time its lease ends. Only while this claim holds it, as
-        // `update` requires: a worker that stalled past its lease must not
-        // overwrite what another recorded since.
-        let mut claimed = Vec::with_capacity(rows.len());
-        for row in rows {
-            let id = row.id;
-            match row.into_notification() {
-                Ok(notification) => claimed.push(notification),
-                Err(err) => {
-                    tracing::error!(
-                        notification = %id,
-                        error = %err,
-                        "an outbox row cannot be read; it is marked failed"
-                    );
-                    sqlx::query(
-                        "UPDATE notifications.notifications \
-                         SET status = 'failed', last_error = $2, body = '' \
-                         WHERE id = $1 AND status = 'pending' AND next_attempt_at = $3 \
-                           AND next_attempt_at > clock_timestamp()",
-                    )
-                    .bind(id)
-                    .bind(format!("unreadable: {err}"))
-                    .bind(PgTimestamp::from(lease_until))
-                    .execute(self.db.writer())
-                    .await
-                    .map_err(AppError::internal)?;
-                }
-            }
-        }
-        Ok(claimed)
+    async fn give_back_overdue(
+        &self,
+        ids: &[NotificationId],
+        taken_at: Timestamp,
+    ) -> Result<(), AppError> {
+        let ids: Vec<Uuid> = ids.iter().map(|id| id.as_uuid()).collect();
+        sqlx::query(
+            "UPDATE notifications.notifications SET next_attempt_at = created_at \
+             WHERE id = ANY($1) AND status = 'pending' AND next_attempt_at = $2",
+        )
+        .bind(ids)
+        .bind(PgTimestamp::from(taken_at))
+        .execute(self.db.writer())
+        .await
+        .map_err(AppError::internal)?;
+        Ok(())
     }
 
     async fn update(
@@ -201,7 +315,7 @@ impl NotificationRepository for PgNotificationRepository {
     ) -> Result<bool, AppError> {
         // The body too: the domain drops it once nothing will send it again.
         let Message::Email(email) = notification.message();
-        let result = sqlx::query(
+        let save = sqlx::query(
             "UPDATE notifications.notifications \
              SET status = $2, attempts = $3, last_error = $4, next_attempt_at = $5, sent_at = $6, \
                  body = $9 \
@@ -216,11 +330,8 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(notification.sent_at().map(PgTimestamp::from))
         .bind(PgTimestamp::from(lease_until))
         .bind(PgTimestamp::from(now))
-        .bind(email.body())
-        .execute(self.db.writer())
-        .await
-        .map_err(AppError::internal)?;
-        Ok(result.rows_affected() == 1)
+        .bind(email.body());
+        Ok(self.save(save).await? == 1)
     }
 
     async fn hold_claimed(
@@ -228,26 +339,30 @@ impl NotificationRepository for PgNotificationRepository {
         id: NotificationId,
         lease_until: Timestamp,
         now: Timestamp,
+        send: TimeDelta,
     ) -> Result<Option<DeliveryHold>, AppError> {
         // FOR UPDATE: a deletion that holds the row is waited for, and then
         // the row is gone. The lock lasts as long as the transaction, which
         // the hold is: a deletion of the row waits until the worker drops
         // it, after the send. Dropped, the transaction rolls back, which
         // lets go of the row as its connection goes back to the pool.
-        let mut held = self.db.writer().begin().await.map_err(AppError::internal)?;
         let claimed = sqlx::query(
             "SELECT 1 FROM notifications.notifications \
              WHERE id = $1 AND status = 'pending' AND next_attempt_at = $2 \
-               AND next_attempt_at > GREATEST($3, clock_timestamp()) \
+               AND GREATEST($3, clock_timestamp()) < $4 \
              FOR UPDATE",
         )
         .bind(id.as_uuid())
         .bind(PgTimestamp::from(lease_until))
         .bind(PgTimestamp::from(now))
-        .fetch_optional(&mut *held)
-        .await
-        .map_err(AppError::internal)?;
-        Ok(claimed.map(|_| Box::new(held) as DeliveryHold))
+        .bind(PgTimestamp::from(lease_until - send));
+        let held = answer(async {
+            let mut held = self.db.writer().begin_with(BEGIN_HOLD).await?;
+            let claimed = claimed.fetch_optional(&mut *held).await?;
+            Ok(claimed.map(|_| held))
+        })
+        .await?;
+        Ok(held.map(|held| Box::new(held) as DeliveryHold))
     }
 
     async fn delete_addressed_to(

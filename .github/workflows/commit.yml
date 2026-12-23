@@ -43,8 +43,8 @@ jobs:
   # The packages that the branch's change can affect, since it left main,
   # whichever push this is (ADR 0022): a change to the users module checks
   # the users crates built from it, server, which links every module, and
-  # xtask; a change to the docs checks nothing. Called from ci.yml, every
-  # package.
+  # xtask; a change to the docs checks xtask alone, whose architecture test
+  # checks their links (ADR 0089). Called from ci.yml, every package.
   #
   # The other jobs are skipped when they have nothing to check, and a
   # skipped job counts as passed. Require this job too, so that a branch
@@ -108,6 +108,33 @@ jobs:
         run: |
           read -ra packages <<< "$PACKAGES"
           cargo clippy "${packages[@]}" --all-targets --locked -- -D warnings
+      # A new project starts with `cargo xtask rename`, which puts its name
+      # wherever the template's stands, and then pushes. Code that counts on
+      # that name's length, or holds it in an identifier, where a project's
+      # may have a dash, compiles here and not there (#312). A migration that
+      # the rename changed fails there, since the template's are merged
+      # already, and so does what breaks an architecture rule only under the
+      # new name (#324). It comes last, since it renames this checkout. A
+      # project made from the template is no template itself, and skips it.
+      - name: Check a renamed copy
+        if: github.event.repository.is_template
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          # First as it is, so that what fails below comes from the rename.
+          cargo --locked xtask architecture
+          cargo --locked xtask rename my-api
+          if ! git diff --exit-code HEAD -- 'modules/*/infrastructure/migrations/*.sql'; then
+            echo "::error::\`cargo xtask rename my-api\` changed a migration, and a merged one never changes: a new project's first push would fail \`cargo xtask migrations\`. Leave the migrations as they are in xtask/src/rename.rs."
+            exit 1
+          fi
+          if ! cargo check "${packages[@]}" --all-targets --locked; then
+            echo "::error::This compiles, but not once \`cargo xtask rename my-api\` has put my-api wherever the template's name stands. Keep that name out of identifiers, and out of text whose length or bytes the code counts on."
+            exit 1
+          fi
+          if ! cargo --locked xtask architecture; then
+            echo "::error::The architecture check passes here, but not once \`cargo xtask rename my-api\` has put my-api wherever the template's name stands, in files' paths too. Fix here what it names above."
+            exit 1
+          fi
 
   # The base of the test pyramid: every test of the affected packages that
   # needs no service. The domain's and the use cases', each port's contract
@@ -265,8 +292,9 @@ jobs:
 
   # Every crate that cargo resolves for the workspace, on every platform:
   # RustSec's advisories, licences, duplicates and sources, as deny.toml
-  # says (ADR 0056). A branch that changes only docs skips it. Each push to
-  # main runs it, so an advisory published since the last one fails there.
+  # says (ADR 0056). A branch that affects no package, such as one that
+  # changes only docker-compose.yml, skips it. Each push to main runs it, so
+  # an advisory published since the last one fails there.
   dependencies:
     name: Dependencies
     needs: changes

@@ -4,17 +4,25 @@
 //! request's headers and no cap on how many connections it serves: a client
 //! that opens a connection and sends its headers slowly, or not at all,
 //! holds a connection for ever, and enough of them hold the process
-//! ([GHSA-xqv5-5mvh-x7qw], [ADR 0098]). This serves each connection through
-//! a `hyper_util` builder with a [`TokioTimer`] and a header-read timeout,
-//! and closes any connection that has not sent a complete request within
-//! that timeout — before hyper has even told HTTP/1 from HTTP/2, which it
-//! does with an untimed read of its own, so a silent connection cannot sit
-//! in it for ever. All of this runs behind a cap on how many connections
-//! run at once, and keeps the graceful drain that
+//! ([GHSA-xqv5-5mvh-x7qw], [ADR 0098]). This serves each connection through a
+//! `hyper_util` builder restricted to HTTP/1 ([ADR 0123]), with a
+//! [`TokioTimer`] and a header-read timeout, so a connection that has not sent
+//! a complete request within that timeout is closed, and a kept-alive
+//! connection that then sits idle is closed too. An accept-to-first-request
+//! deadline backs up the timeout for the phase before hyper starts reading.
+//! All of this runs behind a cap on how many connections run at once, and
+//! keeps the graceful drain that
 //! `axum::serve(...).with_graceful_shutdown(...)` gave.
+//!
+//! HTTP/2 is not served: once an HTTP/2 connection had sent its first request
+//! it was held with no idle timeout, keeping its slot under the cap for ever
+//! — the exhaustion [ADR 0098] meant to prevent. The API is REST and GraphQL
+//! over request/response JSON, with no WebSocket or other upgrade, and sits
+//! behind a TLS-terminating proxy that speaks HTTP/1 to it ([ADR 0123]).
 //!
 //! [GHSA-xqv5-5mvh-x7qw]: https://github.com/nilesuan/bento-rs/security/advisories/GHSA-xqv5-5mvh-x7qw
 //! [ADR 0098]: ../../docs/adr/0098-time-out-and-cap-connections-when-serving.md
+//! [ADR 0123]: ../../docs/adr/0123-serve-http1-only.md
 
 use std::{
     net::SocketAddr,
@@ -75,14 +83,20 @@ pub async fn serve(
     // `ClientIp::Peer` and policies still see it.
     let mut make_service = router.into_make_service_with_connect_info::<SocketAddr>();
 
-    let mut builder = Builder::new(TokioExecutor::new());
-    // The header-read timeout needs a timer set, or it panics; set one for
-    // HTTP/1 and HTTP/2 whether or not the timeout is on.
+    // Serve HTTP/1 only, so no connection speaks HTTP/2: once an HTTP/2
+    // connection has sent its first request it has no idle timeout, and would
+    // keep its slot below for ever ([ADR 0123], [GHSA-xqv5-5mvh-x7qw]).
+    // `http1_only` takes effect with `serve_connection`, used below, not the
+    // `_with_upgrades` form; with the protocol fixed the builder skips its
+    // untimed protocol-detection read and arms the header-read timeout at once.
+    let mut builder = Builder::new(TokioExecutor::new()).http1_only();
+    // The header-read timeout needs a timer set, or it panics; set one whether
+    // or not the timeout is on.
     builder.http1().timer(TokioTimer::new());
-    builder.http2().timer(TokioTimer::new());
     // Pass the option as it is: `None` turns the timeout off, where skipping
-    // the call would instead leave hyper's built-in 30-second default on.
-    // This bounds HTTP/1 request heads; the deadline below bounds the rest.
+    // the call would instead leave hyper's built-in 30-second default on. This
+    // bounds a request head, and the idle between kept-alive requests; the
+    // deadline below bounds the time until the first request.
     builder
         .http1()
         .header_read_timeout(limits.header_read_timeout);
@@ -106,8 +120,12 @@ pub async fn serve(
                             continue;
                         }
                         tracing::warn!(%error, "accepting a connection failed; pausing briefly");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        continue;
+                        // Pause before retrying, but still stop promptly if
+                        // told to meanwhile, rather than hold the stop open.
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                            () = &mut shutdown => break,
+                        }
                     }
                 };
                 // Wait for a slot, so that no more than `max_connections` are
@@ -132,7 +150,7 @@ pub async fn serve(
                     inner: tower_service,
                     first: Arc::new(Mutex::new(Some(signal))),
                 };
-                let connection = builder.serve_connection_with_upgrades(
+                let connection = builder.serve_connection(
                     TokioIo::new(stream),
                     TowerToHyperService::new(tower_service),
                 );
@@ -156,12 +174,12 @@ pub async fn serve(
 }
 
 /// Drives one connection, closing it if it sends no complete request within
-/// `head_timeout`. The timeout covers the whole phase before the first
-/// request — including hyper's own untimed read that tells HTTP/1 from
-/// HTTP/2 — so a silent or half-spoken connection is dropped rather than
-/// held. Once a request arrives (signalled through `first_request`) the
-/// connection is served to its end with no further deadline, so a long-lived
-/// response is not cut off.
+/// `head_timeout`. The timeout covers the phase before the first request, so
+/// a silent connection is dropped rather than held, backing up hyper's own
+/// header-read timeout. Once a request arrives (signalled through
+/// `first_request`) the connection is served to its end with no further
+/// deadline, so a long-lived response is not cut off; an idle kept-alive
+/// connection is then closed by hyper's header-read timeout.
 async fn serve_connection<F>(
     connection: F,
     first_request: oneshot::Receiver<()>,
@@ -208,13 +226,14 @@ fn is_connection_error(error: &std::io::Error) -> bool {
 
 /// Wraps the per-connection service so that the first request it serves fires
 /// a signal. That lets [`serve`] bound the time from a connection opening to
-/// its first request — for HTTP/1 and HTTP/2 alike, before hyper has told the
-/// two apart — without bounding a long-lived request once it is under way.
+/// its first request without bounding a long-lived request once it is under
+/// way.
 #[derive(Clone)]
 struct SignalFirstRequest<S> {
     inner: S,
     /// Taken and fired once, on the first request; shared behind a mutex so
-    /// the clones made for concurrent HTTP/2 streams fire it only once.
+    /// that the per-request service clones on a kept-alive HTTP/1 connection
+    /// fire it only once.
     first: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
@@ -242,13 +261,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroUsize, time::Duration};
+    use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
     use axum::{Router, routing::get};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        sync::oneshot,
+        sync::{Notify, Semaphore, oneshot},
         time::timeout,
     };
 
@@ -304,9 +323,9 @@ mod tests {
         })
         .await;
 
-        // Open a connection and send nothing at all. hyper has not yet read
-        // enough to tell HTTP/1 from HTTP/2, so its own header-read timeout
-        // never arms; the deadline in `serve` closes the connection anyway.
+        // Open a connection and send nothing at all. Whether hyper's own
+        // header-read timeout or the accept-to-first-request deadline in
+        // `serve` closes it first, a silent connection is closed, not held.
         let mut silent = TcpStream::connect(addr).await.expect("connects");
 
         let mut buffer = [0u8; 16];
@@ -348,5 +367,178 @@ mod tests {
         let body_is_ok = response.trim_end().ends_with("ok");
         assert!(status == Some(200), "the request is served with 200");
         assert!(body_is_ok, "the response body is the handler's \"ok\"");
+    }
+
+    #[tokio::test]
+    async fn an_http2_client_gets_no_http2_session() {
+        let (addr, _stop) = start(ConnectionLimits {
+            header_read_timeout: Some(Duration::from_secs(5)),
+            max_connections: NonZeroUsize::new(16).expect("positive"),
+        })
+        .await;
+
+        // The connection preface a prior-knowledge HTTP/2 client sends first,
+        // then an empty SETTINGS frame (length 0, type 0x4, stream 0). An
+        // HTTP/1-only server reads the preface as a request line it cannot
+        // honour and answers over HTTP/1 (or closes the connection); it never
+        // speaks HTTP/2, so a client cannot open a connection, send one
+        // request and then hold it — and its connection-cap slot — idle for
+        // ever ([GHSA-xqv5-5mvh-x7qw]). The auto-detecting builder used to
+        // answer the preface with an HTTP/2 SETTINGS frame.
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        client
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+            .await
+            .expect("writes the HTTP/2 client preface");
+
+        // An HTTP/2 server's first frame is a SETTINGS frame, whose fourth
+        // byte (the frame type) is 0x4; an HTTP/1 reply begins "HTTP/".
+        let mut buffer = [0u8; 16];
+        let read = timeout(Duration::from_secs(5), client.read(&mut buffer))
+            .await
+            .expect("a prompt reply or a close")
+            .expect("reading the reply");
+        let spoke_http2 = read >= 4 && buffer[3] == 0x04;
+        assert!(
+            !spoke_http2,
+            "the server must not establish an HTTP/2 session"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_connection_cap_bounds_how_many_are_served_at_once() {
+        // A router whose one handler tells the test when a request is being
+        // served — so the test knows the permit is held — then waits to be
+        // released. With one permit, a second request cannot be served until
+        // the first ends.
+        let serving = Arc::new(Notify::new());
+        let gate = Arc::new(Semaphore::new(0));
+        let (serving_h, gate_h) = (serving.clone(), gate.clone());
+        let router = Router::new().route(
+            "/",
+            get(move || {
+                let serving = serving_h.clone();
+                let gate = gate_h.clone();
+                async move {
+                    serving.notify_one();
+                    // Hold the connection, and its permit, until the test opens
+                    // the gate; once open it stays open, so a later request is
+                    // not held by it.
+                    let _gate = gate.acquire_owned().await.expect("the gate opens");
+                    "ok"
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+        let addr = listener.local_addr().expect("the bound address");
+        let (stop, stopped) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = serve(
+                listener,
+                router,
+                ConnectionLimits {
+                    header_read_timeout: Some(Duration::from_secs(5)),
+                    max_connections: NonZeroUsize::new(1).expect("positive"),
+                },
+                async {
+                    let _ = stopped.await;
+                },
+            )
+            .await;
+        });
+        let _stop = stop;
+
+        // The first connection takes the one permit and holds it in its
+        // handler until released; `Connection: close` frees the permit the
+        // moment the handler returns.
+        let mut first = TcpStream::connect(addr).await.expect("connects");
+        first
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("writes the first request");
+        timeout(Duration::from_secs(5), serving.notified())
+            .await
+            .expect("the first request reaches its handler");
+
+        // A second connection sends a complete request, but with the only
+        // permit held it is not served, so no response arrives.
+        let mut second = TcpStream::connect(addr).await.expect("connects");
+        second
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("writes the second request");
+        let mut byte = [0u8; 1];
+        let early = timeout(Duration::from_millis(500), second.read(&mut byte)).await;
+        assert!(
+            early.is_err(),
+            "the second connection is not served while the cap is full"
+        );
+
+        // Open the gate: the first handler returns, its connection closes and
+        // its permit frees, so the second connection is served.
+        gate.add_permits(16);
+        let mut response = String::new();
+        timeout(Duration::from_secs(5), second.read_to_string(&mut response))
+            .await
+            .expect("the second connection is served once a permit frees")
+            .expect("reading the response");
+        let status = response
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok());
+        assert!(
+            status == Some(200),
+            "the second connection gets a 200 once a permit frees"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_kept_alive_connection_is_closed_and_frees_its_slot() {
+        let (addr, _stop) = start(ConnectionLimits {
+            header_read_timeout: Some(Duration::from_millis(300)),
+            max_connections: NonZeroUsize::new(1).expect("positive"),
+        })
+        .await;
+
+        // The first connection sends one request and keeps the connection
+        // alive (no `Connection: close`), then goes idle while holding the one
+        // permit. The server must still close it once it sits idle past the
+        // header-read timeout — the same slot-holding attack as over HTTP/2,
+        // which hyper's header-read timeout bounds on HTTP/1.
+        let mut idle = TcpStream::connect(addr).await.expect("connects");
+        idle.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("writes a keep-alive request");
+        let mut answer = [0u8; 256];
+        let answered = timeout(Duration::from_secs(5), idle.read(&mut answer))
+            .await
+            .expect("the first request is answered")
+            .expect("reading the first answer");
+        assert!(
+            answered > 0,
+            "the first request is answered and the connection stays open"
+        );
+
+        // A second connection can be served only once the idle one is closed
+        // and its permit freed.
+        let mut next = TcpStream::connect(addr).await.expect("connects");
+        next.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("writes a request");
+        let mut response = String::new();
+        timeout(Duration::from_secs(5), next.read_to_string(&mut response))
+            .await
+            .expect("the second connection is served once the idle one frees the slot")
+            .expect("reading the response");
+        let status = response
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok());
+        assert!(
+            status == Some(200),
+            "the second connection is served after the idle one is closed"
+        );
     }
 }

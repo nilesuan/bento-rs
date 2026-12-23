@@ -158,7 +158,7 @@ impl ClaimJobs {
             return self.bury(job, &reason, now).await;
         }
         let due_at = now + pass_over_delay(now - since);
-        match self.queue.pass_over(job, due_at, since).await {
+        match self.queue.pass_over(job, due_at, Some(since)).await {
             Ok(()) if queued.passed_over_at().is_none() => tracing::warn!(
                 job.id = %queued.id(),
                 job.kind = queued.kind(),

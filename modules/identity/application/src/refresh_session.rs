@@ -1,13 +1,14 @@
 use std::sync::Arc;
 
 use identity_domain::{
-    CredentialRepository, IdentityError, RefreshTokenRepository, RefreshTokenState, RevokedTokens,
-    SessionId, TokenHash, UserAccounts,
+    CredentialRepository, IdentityError, RefreshToken, RefreshTokenRepository, RefreshTokenState,
+    TokenHash, UserAccounts, jobs::RevocationFlow,
 };
 use kernel::{AppError, Clock, Timestamp};
 
 use crate::{
     IdentityPorts, Session, SessionSettings,
+    revocations::SessionRevocations,
     sessions::{REVOCATION_TTL, SessionIssuer},
 };
 
@@ -21,22 +22,22 @@ use crate::{
 ///
 /// The refresh tokens are revoked first, which needs only the database, so
 /// that the session stops refreshing even while the list of revoked tokens
-/// cannot answer. Should listing its access tokens fail then, any of its
-/// refresh tokens that comes back while they may still work lists them
-/// again.
+/// cannot answer. Should listing its access tokens fail then, a job lists
+/// them once the list answers (ADR 0093), and any of its refresh tokens
+/// that comes back while they may still work lists them again, queuing no
+/// other job.
 ///
 /// A session ends with its account: once the user is deleted, their refresh
 /// tokens are refused, even before the erasure of their data deletes them.
-/// The new access token is issued as of when the refresh began, before it
-/// checked the account, so that one issued as the user is deleted expires
-/// before the entry that the deletion wrote, however long the refresh runs
-/// (ADR 0074).
+/// The new tokens are issued as of just before it checked the account, so
+/// that an access token issued as the user is deleted expires before the
+/// entry that the deletion wrote, however long the refresh runs (ADR 0074).
 #[derive(Clone)]
 pub struct RefreshSession {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     credentials: Arc<dyn CredentialRepository>,
     accounts: Arc<dyn UserAccounts>,
-    revoked: Arc<dyn RevokedTokens>,
+    revocations: SessionRevocations,
     clock: Arc<dyn Clock>,
     sessions: SessionIssuer,
 }
@@ -47,23 +48,25 @@ impl RefreshSession {
             refresh_tokens: ports.refresh_tokens.clone(),
             credentials: ports.credentials.clone(),
             accounts: ports.accounts.clone(),
-            revoked: ports.revoked_tokens.clone(),
+            revocations: SessionRevocations::new(ports),
             clock: ports.clock.clone(),
             sessions: SessionIssuer::new(ports, settings),
         }
     }
 
     /// Ends a session whose refresh token came back: its refresh tokens,
-    /// then its access tokens.
-    async fn end(&self, session: SessionId, now: Timestamp) -> Result<(), AppError> {
-        self.refresh_tokens.revoke_session(session, now).await?;
-        self.list(session).await
-    }
-
-    /// Refuses the access tokens of a session that has ended.
-    async fn list(&self, session: SessionId) -> Result<(), AppError> {
-        self.revoked
-            .revoke_sessions(&[session], REVOCATION_TTL)
+    /// then its access tokens, or a job that lists them once the list
+    /// answers.
+    async fn end(&self, token: &RefreshToken, now: Timestamp) -> Result<(), AppError> {
+        self.refresh_tokens
+            .revoke_session(token.session_id(), now)
+            .await?;
+        self.revocations
+            .revoke(
+                RevocationFlow::RefreshTokenReuse,
+                token.user_id(),
+                &[token.session_id()],
+            )
             .await
     }
 
@@ -77,23 +80,28 @@ impl RefreshSession {
         match token.state(now) {
             RefreshTokenState::Active => {}
             RefreshTokenState::Used => {
-                self.end(token.session_id(), now).await?;
+                self.end(&token, now).await?;
                 return Err(IdentityError::InvalidRefreshToken.into());
             }
             // Revoked lately: its access tokens may still work, and listing
             // them may have failed. Listing them again costs one command.
+            // Whatever ended the session queued a job if it could not list
+            // them, so this queues none.
             RefreshTokenState::Revoked
                 if token
                     .revoked_at()
                     .is_some_and(|at| now - at < REVOCATION_TTL) =>
             {
-                self.list(token.session_id()).await?;
+                self.revocations.list_again(&[token.session_id()]).await?;
                 return Err(IdentityError::InvalidRefreshToken.into());
             }
             RefreshTokenState::Expired | RefreshTokenState::Revoked => {
                 return Err(IdentityError::InvalidRefreshToken.into());
             }
         }
+        // Before the check of the account: the new tokens are issued as of
+        // then, however long the reads since take (ADR 0074).
+        let issued_at = self.sessions.issue_time().await;
         // The user was deleted: their session went with their account.
         if self.accounts.find(token.user_id()).await?.is_none() {
             return Err(IdentityError::InvalidRefreshToken.into());
@@ -101,7 +109,7 @@ impl RefreshSession {
         // Two requests with the same token: only one may win. The loser is
         // treated as a reuse.
         if !self.refresh_tokens.mark_used(&hash, now).await? {
-            self.end(token.session_id(), now).await?;
+            self.end(&token, now).await?;
             return Err(IdentityError::InvalidRefreshToken.into());
         }
 
@@ -110,10 +118,13 @@ impl RefreshSession {
             .find(token.user_id())
             .await?
             .is_some_and(|credential| credential.is_email_verified());
-        // Issued at `now`, read before the check of the account, however
-        // long the reads since have taken (ADR 0074).
         self.sessions
-            .issue(token.user_id(), token.session_id(), email_verified, now)
+            .issue(
+                token.user_id(),
+                token.session_id(),
+                email_verified,
+                issued_at,
+            )
             .await
     }
 }
@@ -123,14 +134,15 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use async_trait::async_trait;
-    use identity_domain::{Credential, CredentialRepository};
-    use kernel::{AppError, TimeDelta, Timestamp};
+    use identity_domain::{Account, UserAccounts, jobs::RevocationToList};
+    use kernel::{AppError, ErrorKind, TimeDelta};
     use uuid::Uuid;
 
     use super::RefreshSession;
     use crate::{
         IdentityPorts, MAX_ACCESS_TOKEN_TTL, SessionSettings,
-        testing::{DeletedWhileUnderWay, Harness},
+        sessions::REVOCATION_TTL,
+        testing::{DeletedWhileUnderWay, Harness, TracedWarnings, UNLISTED},
     };
 
     #[tokio::test]
@@ -172,28 +184,33 @@ mod tests {
         assert_eq!(err.code(), "identity.invalid_refresh_token");
     }
 
-    /// Credentials that are read only once the user has been deleted, by a
-    /// refresh that was past its check of the account, and that then takes
-    /// long.
-    struct CredentialsReadAfterDeletion(Arc<dyn CredentialRepository>, Arc<DeletedWhileUnderWay>);
+    /// Accounts whose user is deleted as soon as a refresh has found them,
+    /// and that then takes long.
+    struct FoundThenDeleted(Arc<dyn UserAccounts>, Arc<DeletedWhileUnderWay>);
 
     #[async_trait]
-    impl CredentialRepository for CredentialsReadAfterDeletion {
-        async fn find(&self, user_id: Uuid) -> Result<Option<Credential>, AppError> {
-            self.1.delete(user_id).await?;
-            self.0.find(user_id).await
+    impl UserAccounts for FoundThenDeleted {
+        async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError> {
+            let found = self.0.find(id).await?;
+            self.1.delete(id).await?;
+            Ok(found)
         }
 
-        async fn verify_email(&self, user_id: Uuid, at: Timestamp) -> Result<(), AppError> {
-            self.0.verify_email(user_id, at).await
+        async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
+            self.0.find_by_email(email).await
         }
 
-        async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
-            self.0.insert(credential).await
+        async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
+            self.0.register(email, name).await
         }
 
-        async fn delete(&self, user_id: Uuid) -> Result<(), AppError> {
-            self.0.delete(user_id).await
+        async fn register_with_id(
+            &self,
+            id: Uuid,
+            email: &str,
+            name: &str,
+        ) -> Result<Account, AppError> {
+            self.0.register_with_id(id, email, name).await
         }
     }
 
@@ -213,10 +230,7 @@ mod tests {
         let ports = harness.ports();
         let refresh = RefreshSession::new(
             &IdentityPorts {
-                credentials: Arc::new(CredentialsReadAfterDeletion(
-                    ports.credentials.clone(),
-                    deletion.clone(),
-                )),
+                accounts: Arc::new(FoundThenDeleted(ports.accounts.clone(), deletion.clone())),
                 clock: deletion.clock.clone(),
                 ..ports.clone()
             },
@@ -300,6 +314,60 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), "identity.invalid_refresh_token");
         assert!(!harness.works(&legitimate.access_token).await);
+    }
+
+    #[tokio::test]
+    async fn a_reuse_while_the_list_refuses_queues_one_job_that_lists_the_session_once_it_answers()
+    {
+        let harness = Harness::new();
+        let stolen = harness.sign_up("ada@example.com").await;
+        let legitimate = harness
+            .accounts
+            .refresh_session
+            .execute(&stolen.refresh_token)
+            .await
+            .unwrap();
+        let refusing = harness.with_revocations_refused();
+        let refresh = &refusing.accounts().unwrap().refresh_session;
+        let traced = TracedWarnings::start();
+
+        let reuse = refresh.execute(&stolen.refresh_token).await.unwrap_err();
+        // The session's next token, revoked lately, comes back while the
+        // list still refuses: the job queued already lists it.
+        let again = refresh
+            .execute(&legitimate.refresh_token)
+            .await
+            .unwrap_err();
+
+        assert_eq!(reuse.kind(), ErrorKind::Internal, "a 500, as before");
+        assert_eq!(again.kind(), ErrorKind::Internal);
+        assert!(
+            harness.works(&legitimate.access_token).await,
+            "not listed yet"
+        );
+        assert_eq!(
+            harness.revocations_to_list(),
+            [RevocationToList {
+                flow: "refresh_token_reuse".to_owned(),
+                principal: stolen.user_id,
+                sessions: vec![harness.session_of(&legitimate.access_token)],
+                until: harness.now() + REVOCATION_TTL,
+            }],
+            "one job for the reuse, none for a token that comes back after"
+        );
+        let logged = traced.saying(UNLISTED);
+        let [event] = &logged[..] else {
+            panic!("one event: {:?}", traced.events());
+        };
+        assert_eq!(event.fields["flow"], "refresh_token_reuse");
+        for secret in [&stolen.refresh_token, &legitimate.refresh_token] {
+            assert!(!event.text().contains(secret.as_str()), "{event:?}");
+        }
+
+        harness.run_listing_jobs().await;
+
+        assert!(!harness.works(&legitimate.access_token).await);
+        assert!(!harness.works(&stolen.access_token).await);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

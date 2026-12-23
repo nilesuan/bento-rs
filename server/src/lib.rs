@@ -4,11 +4,10 @@
 //! decides which implementation answers each port ([`Modules`]), builds the
 //! GraphQL schema, the REST API's OpenAPI document ([`openapi()`]) and the
 //! HTTP router ([`App`]), resolves the caller of
-//! each request (`auth.rs`), runs background work (the job [`Worker`],
-//! [`deliver_notifications`] and the retention [`Sweeper`]), and owns
-//! process concerns (configuration,
-//! startup, shutdown, health, and each request's telemetry). Modules never
-//! depend on it.
+//! each request (`auth.rs`), runs background work (the job [`Worker`] and
+//! the [`Sweeper`]), and owns process concerns (configuration, startup,
+//! shutdown, health, and each request's telemetry). Modules never depend on
+//! it.
 
 mod app;
 mod attempts;
@@ -23,7 +22,6 @@ mod observability;
 mod openapi;
 mod retention;
 mod serve;
-mod worker;
 
 pub use app::App;
 pub use attempts::check_attempt_script;
@@ -33,9 +31,8 @@ pub use health::{Health, Heartbeat, Running};
 pub use jobs::{Handlers, JOB_POLL_INTERVAL, JOB_STALL, TracedJobs, Worker};
 pub use modules::{
     Authentication, BUILT_INS_REVISION, Modules, Settings, catalog, check_eviction_policy,
-    check_revocation_script, job_catalog, migrations, module_names,
+    check_revocation_reads, check_revocation_script, job_catalog, migrations, module_names,
 };
 pub use openapi::{OPENAPI_PATH, openapi, openapi_json};
-pub use retention::{SWEEP_INTERVAL, Sweeper, Swept};
+pub use retention::{REQUEUE_INTERVAL, SWEEP_INTERVAL, Sweeper, Swept};
 pub use serve::{ConnectionLimits, serve};
-pub use worker::{POLL_INTERVAL, deliver_notifications, notification_heartbeat};

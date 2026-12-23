@@ -1,7 +1,7 @@
 //! The bento binary.
 //!
 //! - `bento` (or `bento serve`) serves the API, and runs the background
-//!   workers (jobs, the email outbox, and the sweep of old rows) unless
+//!   workers (jobs, emails among them, and the sweep of old rows) unless
 //!   `APP_RUN_WORKERS` is `false`. Told to stop, it answers readiness with
 //!   503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves, then stops
 //!   accepting connections and finishes the requests in flight.
@@ -44,8 +44,8 @@ use platform::{
 };
 use server::{
     App, ClientIp, ConnectionLimits, Health, Heartbeat, Modules, Settings, Sweeper, Worker,
-    check_attempt_script, check_eviction_policy, check_revocation_script, deliver_notifications,
-    migrations, module_names, notification_heartbeat,
+    check_attempt_script, check_eviction_policy, check_revocation_reads, check_revocation_script,
+    migrations, module_names,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use uuid::Uuid;
@@ -91,7 +91,7 @@ impl Command {
     }
 
     /// Whether it sends email: `work`, and `serve` while it runs the
-    /// workers (`APP_RUN_WORKERS`), since only the worker delivers it. They
+    /// workers (`APP_RUN_WORKERS`), since only the job worker sends it. They
     /// make the configured sender as they start, and stop where it refuses
     /// a mail setting; the others start whatever it would refuse. A new
     /// command that sends email says so here: otherwise a sender that
@@ -109,10 +109,10 @@ impl Command {
     /// of a deleted user puts the user on it. They ask the identity
     /// module's cache server, as they start, whether it may evict the
     /// list's entries, and run the list's script once, and, where this
-    /// server keeps the accounts and a limit on attempts is on
-    /// (`AttemptLimitsConfig::counts_attempts`), the script that counts
-    /// attempts once, to stop where the server refuses either; the others
-    /// send it no `CONFIG` and no `EVAL`.
+    /// server keeps the accounts, what reads the list, and, where a limit on
+    /// attempts is on too (`AttemptLimitsConfig::counts_attempts`), the
+    /// script that counts attempts once, to stop where the server refuses
+    /// one of them; the others send it no `CONFIG`, `EVAL` or `INFO`.
     fn uses_revoked_tokens(&self) -> bool {
         matches!(self, Self::Serve | Self::Work)
     }
@@ -232,19 +232,28 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
                  access tokens: allow EVAL, and PTTL and SET on identity:revoked:*, to the user \
                  that its URL signs in as (docs/guides/run-the-image.md)",
             )?;
-        // Behind an identity provider, nothing counts attempts, nor where
-        // every limit is off.
-        if let AuthConfig::Builtin(auth) = &config.auth
-            && auth.limits.counts_attempts()
-        {
-            check_attempt_script(identity.cache_server.as_ref())
+        // Behind an identity provider, nothing reads the list, and nothing
+        // counts attempts, nor where every limit is off.
+        if let AuthConfig::Builtin(auth) = &config.auth {
+            check_revocation_reads(identity.cache_server.as_ref())
                 .await
                 .context(
-                    "the identity module's cache server must run the script that counts \
-                     attempts: allow EVAL, and GET, INCR, PTTL and PEXPIRE on \
-                     identity:attempts:*, to the user that its URL signs in as \
+                    "the identity module's cache server must run what reads the list of revoked \
+                     access tokens, and say which run of the server answers: use one without \
+                     cluster mode, whose INFO has a run_id, and allow INFO, and EVAL, MGET, GET \
+                     and SET on identity:revoked:*, to the user that its URL signs in as \
                      (docs/guides/run-the-image.md)",
                 )?;
+            if auth.limits.counts_attempts() {
+                check_attempt_script(identity.cache_server.as_ref())
+                    .await
+                    .context(
+                        "the identity module's cache server must run the script that counts \
+                         attempts: allow EVAL, and GET, INCR, PTTL and PEXPIRE on \
+                         identity:attempts:*, to the user that its URL signs in as \
+                         (docs/guides/run-the-image.md)",
+                    )?;
+            }
         }
     }
 
@@ -432,10 +441,11 @@ fn blob_store(config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
 }
 
 /// The background workers, running until `stopped` turns true: the one
-/// that runs the modules' jobs, the one that delivers the email outbox,
-/// and the one that deletes what is kept past its retention period, with
-/// the heartbeats of the first two. Each instance may run them; leases and
-/// skipped locks keep two instances from doing the same work.
+/// that runs the modules' jobs, and the one that deletes what is kept past
+/// its retention period, and finds the emails that no job sends. With them,
+/// the heartbeats of the loops that liveness watches. Each instance may run
+/// them; leases and skipped locks keep two instances from doing the same
+/// work.
 fn start_workers(
     modules: &Modules,
     config: &Config,
@@ -446,8 +456,8 @@ fn start_workers(
         modules.job_handlers.clone(),
         config.workers.job_concurrency,
     );
-    let notifications = notification_heartbeat();
-    let heartbeats = vec![jobs.heartbeat(), notifications.clone()];
+    let sweeper = Sweeper::new(modules);
+    let heartbeats = vec![jobs.heartbeat(), sweeper.heartbeat()];
     tracing::info!(
         concurrency = config.workers.job_concurrency.get(),
         "running background jobs"
@@ -455,16 +465,8 @@ fn start_workers(
     let workers = vec![
         ("the job worker", tokio::spawn(jobs.run(stopped.clone()))),
         (
-            "the notification worker",
-            tokio::spawn(deliver_notifications(
-                modules.notifications.deliver_due.clone(),
-                stopped.clone(),
-                notifications,
-            )),
-        ),
-        (
             "the retention sweeper",
-            tokio::spawn(Sweeper::new(modules).run(stopped.clone())),
+            tokio::spawn(sweeper.run(stopped.clone())),
         ),
     ];
     (workers, heartbeats)
@@ -480,11 +482,11 @@ async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::R
 
 /// Runs the background workers until Ctrl-C or SIGTERM, and with
 /// `APP_HEALTH_PORT`, answers the health probes on that port, and nothing
-/// else: liveness fails when the job worker or the notification worker is
-/// stuck or has ended, readiness when a database does not answer, or the
-/// job worker has not reached its queue yet or could not the last time it
-/// tried. Readiness answers 503 from the signal on, and the probes are
-/// answered until the workers have stopped.
+/// else: liveness fails when the job worker, or the search for overdue
+/// emails, is stuck or has ended, readiness when a database does not
+/// answer, or the job worker has not reached its queue yet or could not the
+/// last time it tried. Readiness answers 503 from the signal on, and the
+/// probes are answered until the workers have stopped.
 async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
     // Bound before the workers start, so that a port in use stops the
     // command before it claims anything.
@@ -507,19 +509,30 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
     let probes = listener.map(|(addr, listener)| {
         tracing::info!(%addr, "answering the health probes");
         let mut probes_stop = probes_stop;
-        tokio::spawn(
-            axum::serve(listener, health.router())
-                .with_graceful_shutdown(async move {
-                    let _ = probes_stop.wait_for(|done| *done).await;
-                })
-                .into_future(),
-        )
+        // Serve the probes through the same `serve` as the API, so the probe
+        // listener too has a header-read timeout, an accept-to-first-request
+        // deadline and a connection cap, rather than the bare `axum::serve`
+        // that left it open to the same slow-connection denial of service
+        // ([GHSA-xqv5-5mvh-x7qw], [ADR 0098], [ADR 0123]).
+        let limits = ConnectionLimits {
+            header_read_timeout: config.http.header_read_timeout,
+            max_connections: config.http.max_connections,
+        };
+        tokio::spawn(server::serve(
+            listener,
+            health.router(),
+            limits,
+            async move {
+                let _ = probes_stop.wait_for(|done| *done).await;
+            },
+        ))
     });
 
     shutdown.await;
     health.stop();
     stop.send_replace(true);
     stop_workers(workers).await?;
+    modules.queue.settled().await;
     probes_done.send_replace(true);
     if let Some(probes) = probes {
         probes
@@ -586,6 +599,7 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     if config.http.graphiql {
         tracing::info!("GET /graphql serves GraphiQL (APP_GRAPHIQL=true)");
     }
+    let queue = modules.queue.clone();
     let app = App {
         modules,
         health: health.clone(),
@@ -622,6 +636,7 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
     .await
     .context("serving HTTP")?;
     stop_workers(workers).await?;
+    queue.settled().await;
     tracing::info!("stopped");
     Ok(())
 }
