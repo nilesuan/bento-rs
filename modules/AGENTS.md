@@ -22,6 +22,8 @@ modules/<module>/
 
 ## Add a use case
 
+First settle, in the issue, what [docs/decide-first.md](../docs/decide-first.md) asks. Then:
+
 1. **Domain**: add the behaviour to the entity. Add any new error variant together with its code in the `From<…Error> for AppError` impl. Add a port method if you need new data. Declare the use case's action in `authorization.rs` (see "Add an action or a policy").
 2. **Infrastructure**: implement new port methods in every adapter of the port (`postgres.rs`, `memory.rs`, and for contents also `local.rs` and `s3.rs`). Add a migration if the schema changes.
 3. **Application**: add `src/<verb_noun>.rs` with a `VerbNoun` struct, `new(…)` and `async fn execute(&self, actor: &Actor, …) -> Result<_, AppError>` that checks the actor first (rule 13), plus unit tests that use the in-memory adapters and `kernel::testing::FakeAuthorizer`: what the use case asks (`asked()`), and what a caller gets when the answer is no (403, or the 404 of someone's data; 401 when anonymous). Register it in `<Module>UseCases`.
@@ -29,11 +31,11 @@ modules/<module>/
 5. **Tests**: end to end in `server/tests/api/`, with a row in its `refusals.rs` for each action that the new route and field ask for. A new port method gets checks in the port's contract, `infrastructure/tests/contract.rs`, which runs them against every adapter, Postgres included.
 6. If the API changed, run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` and commit what it rewrites.
 
-Walkthrough with code: [docs/guides/add-a-use-case.md](../docs/guides/add-a-use-case.md).
+Walkthrough with code: [the guide](../docs/guides/add-a-use-case.md).
 
 ## Change the database schema
 
-A migration runs while the previous release is still serving, and that release must keep working: during the rollout, and after a rollback. The reasons, the steps for each common change, and how to release them are in [docs/guides/change-the-database-schema.md](../docs/guides/change-the-database-schema.md).
+A migration runs while the previous release is still serving, and that release must keep working: during the rollout, and after a rollback. The reasons, the steps for each common change, and how to release them are in [the guide](../docs/guides/change-the-database-schema.md).
 
 1. **Add a migration**, never edit one that is on `main`: `cargo xtask new-migration <module> <description>` starts the file, in `modules/<module>/infrastructure/migrations/`. It changes its module's schema only (`<module>.<table>`), with keys made of UUIDs (rule 16).
 2. **Expand now, contract later.** Add tables, nullable columns, columns with a constant default, indexes, and constraints `NOT VALID`. Drop, rename, retype or `SET NOT NULL` what the previous release uses only in a later release, once the one that stopped using it runs everywhere. A rename is a new column that the code writes alongside the old one, never `RENAME`.
@@ -64,7 +66,7 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 ## Run work in the background
 
-Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is declared in the module's `domain/src/jobs.rs`, in `JOBS`, and its handler, a `kernel::JobHandler` in the application layer, is listed in `<Module>UseCases::job_handlers()`. A handler is idempotent, since a job can run twice, and returns `Internal` only for what may pass: any other error kills the job at once. A payload holds ids and values, never secrets. Whatever the queue, count on neither order nor a single run. The steps, with code and tests: [docs/guides/run-work-in-the-background.md](../docs/guides/run-work-in-the-background.md).
+Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is declared in the module's `domain/src/jobs.rs`, in `JOBS`, and its handler, a `kernel::JobHandler` in the application layer, is listed in `<Module>UseCases::job_handlers()`. A handler is idempotent, since a job can run twice, and returns `Internal` only for what may pass: any other error kills the job at once. A payload holds ids and values, never secrets. Whatever the queue, count on neither order nor a single run. The steps, with code and tests: [the guide](../docs/guides/run-work-in-the-background.md).
 
 ## Erase a deleted user
 
@@ -82,7 +84,7 @@ Follow [the guide](../docs/guides/cache-what-a-module-reads.md): wrap the port i
 
 ## Add a module
 
-Follow [docs/guides/add-a-module.md](../docs/guides/add-a-module.md): copy `modules/orders`, give it a schema of its own, register its crates, and wire it into `server`, as [its step 4](../docs/guides/add-a-module.md#4-wire-it-into-the-server) lists. If it needs another module, give it a port and a bridge (rule 3).
+Follow [the guide](../docs/guides/add-a-module.md): copy `modules/orders`, give it a schema of its own, register its crates, and wire it into `server`, as [its step 4](../docs/guides/add-a-module.md#4-wire-it-into-the-server) lists. If it needs another module, give it a port and a bridge (rule 3).
 
 ## Record what happens
 
