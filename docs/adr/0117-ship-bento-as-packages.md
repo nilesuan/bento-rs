@@ -1,10 +1,10 @@
 # 0117. Ship Bento as packages that a project installs and upgrades
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-23
-- Would supersede [0036](0036-version-numbers-say-what-porting-costs.md), and amend [0029](0029-urn-resource-names.md), [0032](0032-retire-built-ins-by-name.md), [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) and [0082](0082-list-the-external-crates-that-inner-layers-may-use.md)
+- Supersedes [0036](0036-version-numbers-say-what-porting-costs.md), and amends [0029](0029-urn-resource-names.md), [0032](0032-retire-built-ins-by-name.md), [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) and [0082](0082-list-the-external-crates-that-inner-layers-may-use.md), each once the step that overtakes it has merged ([below](#the-order-of-the-work))
 
-Nothing here is built. The results below come from a trial in a scratch folder on 2026-12-23, whose code is not kept.
+Nothing here was built when this was accepted. The results below come from a trial in a scratch folder on 2026-12-23, whose code is not kept.
 
 ## Context
 
@@ -195,4 +195,4 @@ Step 1 is worth doing even if the rest never comes. A new module would then take
 - Whether a release still needs its signed image, which would hold no project's modules. Step 3 decides.
 - Whether others want this: only the maintainer has asked. If the first projects mostly take packages over, merging releases into copies was the better choice. Steps 1 and 2 leave that open. Step 3 does not.
 
-**What changes with it.** Each step's pull request updates the records it overtakes: ADRs 0032, 0040 and 0082 with step 1, ADR 0029 with step 2, ADR 0036 with step 3, and with step 5 the product brief, ASM-08, RISK-01, the [roadmap](../product/roadmap.md), the [maintenance plan](../product/maintenance-plan.md), the [new project guide](../guides/new-project.md) and the definition of done in [AGENTS.md](../../AGENTS.md#definition-of-done).
+**What changes with it.** The [roadmap](../product/roadmap.md) and the evidence of ASM-08 change with this record. Each step's pull request updates what it overtakes: ADRs 0032, 0040 and 0082 with step 1, ADR 0029 with step 2, ADR 0036 with step 3, and with step 5 the product brief, RISK-01, the [maintenance plan](../product/maintenance-plan.md), the [new project guide](../guides/new-project.md) and the definition of done in [AGENTS.md](../../AGENTS.md#definition-of-done).
