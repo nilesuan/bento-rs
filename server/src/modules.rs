@@ -462,8 +462,10 @@ impl Modules {
         let identity_cache = resources.module("identity")?.cache_server;
         // Apart from the list of revoked tokens, which each signed-in
         // request asks: anyone can make attempts, as many at once as they
-        // like, and their counts must not hold it up (ADR 0084).
+        // like, and neither their counts nor what each asks the list before
+        // it gets a token must hold it up (ADR 0084).
         let attempt_counts = resources.cache_server_apart("identity")?;
+        let list_begins = resources.cache_server_apart("identity")?;
         let service_accounts = PgServiceAccountStore::new(identity.clone());
         let adapters = Adapters {
             users: Arc::new(users.clone()),
@@ -493,7 +495,7 @@ impl Modules {
             identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
             attempts: attempt_limiter(attempt_counts),
-            revoked_tokens: revoked_tokens(identity_cache, &*clock),
+            revoked_tokens: revoked_tokens(identity_cache.zip(list_begins), &*clock),
             job_queue,
             dead_jobs: Arc::new(dead_jobs.clone()),
             job_changes: Arc::new(dead_jobs),
@@ -920,16 +922,21 @@ impl Modules {
 /// when there is none, which begins as the process starts. Whether that
 /// server may evict the list's entries, [`check_eviction_policy`] asks, and
 /// whether it runs the list's script, [`check_revocation_script`], and what
-/// reads the list, [`check_revocation_reads`].
-fn revoked_tokens(cache_server: Option<RedisCache>, clock: &dyn Clock) -> Arc<dyn RevokedTokens> {
-    let Some(server) = cache_server else {
+/// reads the list, [`check_revocation_reads`]. `cache_server` is that server
+/// over two connections: the module's own, and one apart for what anyone who
+/// tries to sign in has the server ask the list.
+fn revoked_tokens(
+    cache_server: Option<(RedisCache, RedisCache)>,
+    clock: &dyn Clock,
+) -> Arc<dyn RevokedTokens> {
+    let Some((server, apart)) = cache_server else {
         tracing::info!(
             "revoked access tokens are kept in this process: with more than one instance, \
              set CACHE_URL or IDENTITY_CACHE_URL so that every instance refuses them"
         );
         return Arc::new(InMemoryRevokedTokens::starting_at(clock.now()));
     };
-    Arc::new(RedisRevokedTokens::new(server))
+    Arc::new(RedisRevokedTokens::new(server).with_begin_apart(apart))
 }
 
 /// Warns when the identity module's cache server may evict an entry of the

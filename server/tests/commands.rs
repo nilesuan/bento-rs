@@ -1514,6 +1514,7 @@ mod binary {
             })
             .expect("a token");
         let signed_in = format!("authorization: Bearer {ada}\r\n");
+        let mut checks = BTreeSet::new();
 
         runs_until_told_to_stop_after(
             command(&["serve"], &database.url, dir.path(), &files, &env),
@@ -1526,6 +1527,8 @@ mod binary {
                 // Nobody has the id that the token is for.
                 let ada = http::send(port, "GET /api/v1/users/me", &signed_in, "", deadline);
                 assert_eq!(ada, Some(404));
+                // So far, the list was asked only about her token.
+                checks = cache.connections_of("identity:revoked:");
                 let reset = http::send(
                     port,
                     "POST /api/v1/auth/request-password-reset",
@@ -1534,21 +1537,37 @@ mod binary {
                     deadline,
                 );
                 assert_eq!(reset, Some(202));
+                // No client has the id, but the list begins, where it must,
+                // before that is known.
+                let token = http::send(
+                    port,
+                    "POST /api/v1/auth/token",
+                    "content-type: application/x-www-form-urlencoded\r\n",
+                    "grant_type=client_credentials\
+                     &client_id=00000000-0000-0000-0000-000000000000&client_secret=bento",
+                    deadline,
+                );
+                assert_eq!(token, Some(401));
             },
         );
 
-        let revoked = cache.connections_of("identity:revoked:");
+        let begins = &cache.connections_of("identity:revoked:") - &checks;
         let attempts = cache.connections_of("identity:attempts:");
         let requests = cache.connections_of("server:requests:");
-        assert_eq!(revoked.len(), 1, "{revoked:?}");
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert_eq!(begins.len(), 1, "before a token is issued: {begins:?}");
         assert_eq!(attempts.len(), 1, "{attempts:?}");
         assert_eq!(
             requests.len(),
             2,
             "one for each kind of caller: {requests:?}"
         );
-        let all = &(&revoked | &attempts) | &requests;
-        assert_eq!(all.len(), 4, "{revoked:?} {attempts:?} {requests:?}");
+        let all = &(&(&checks | &begins) | &attempts) | &requests;
+        assert_eq!(
+            all.len(),
+            5,
+            "{checks:?} {begins:?} {attempts:?} {requests:?}"
+        );
     }
 
     #[test]

@@ -1645,9 +1645,9 @@ mod behind_a_proxy {
     /// The run of the one that took over.
     const NEW: &str = "ccccccccccccccccccccdddddddddddddddddddd";
 
-    /// A list on a server that answers each command as `answer` says, by its
-    /// name in capitals and how many of that name came before.
-    fn list(answer: impl Fn(&str, usize) -> String + Send + 'static) -> RedisRevokedTokens {
+    /// A server that answers each command as `answer` says, by its name in
+    /// capitals and how many of that name came before.
+    fn server(answer: impl Fn(&str, usize) -> String + Send + 'static) -> RedisCache {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
         let address = listener.local_addr().expect("a bound address");
         std::thread::spawn(move || {
@@ -1665,11 +1665,12 @@ mod behind_a_proxy {
             }
         });
         let connection = redis_connection(&format!("redis://{address}")).expect("a valid URL");
-        RedisRevokedTokens::new(RedisCache::new(
-            "IDENTITY_CACHE_URL",
-            connection.clone(),
-            connection,
-        ))
+        RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
+    }
+
+    /// A list on such a server.
+    fn list(answer: impl Fn(&str, usize) -> String + Send + 'static) -> RedisRevokedTokens {
+        RedisRevokedTokens::new(server(answer))
     }
 
     /// The name of the next command on `client`, in capitals; `None` once it
@@ -1788,6 +1789,47 @@ mod behind_a_proxy {
         let answer = refuses(&list).await;
 
         assert!(answer.is_err(), "a token is let in");
+    }
+
+    /// A server that has taken over, on which the list has yet to begin.
+    fn taken_over() -> RedisCache {
+        server(|name, nth| match (name, nth) {
+            ("MGET", 0) => values("1", GONE, false),
+            ("MGET", _) => values("5", NEW, false),
+            ("INFO", _) => info(),
+            ("EVAL", _) => ":1\r\n".to_owned(),
+            _ => "+OK\r\n".to_owned(),
+        })
+    }
+
+    /// A server that takes each command, and never answers.
+    fn silent() -> RedisCache {
+        server(|_, _| String::new())
+    }
+
+    /// Anyone can try to sign in, as often as they like, and each try has
+    /// the list begin first. A flood of tries that gets no answer pauses only
+    /// the connection that they use: a token is still checked, and the list
+    /// begins for it where it must.
+    #[tokio::test]
+    async fn a_token_is_checked_while_the_connection_that_sign_ins_use_gets_no_answer() {
+        let list = RedisRevokedTokens::new(taken_over()).with_begin_apart(silent());
+
+        let begun = list.begin().await;
+        let refused = refuses(&list).await;
+
+        assert!(begun.is_err(), "it asked over the connection of the checks");
+        assert!(!refused.expect("ask"), "refused, though never revoked");
+    }
+
+    /// Nor does the list begin before a token over any other connection.
+    #[tokio::test]
+    async fn the_list_begins_before_a_token_over_the_connection_apart() {
+        let list = RedisRevokedTokens::new(silent()).with_begin_apart(taken_over());
+
+        let begun = list.begin().await;
+
+        assert!(begun.is_ok(), "{begun:?}");
     }
 }
 
