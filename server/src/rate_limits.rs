@@ -19,10 +19,14 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use identity_api::TOKEN_PATH;
 use identity_domain::{Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter, Limit};
 use identity_infrastructure::{InMemoryAttemptLimiter, RedisAttemptLimiter};
 use kernel::{Actor, AppError, TimeDelta};
-use platform::{cache::RedisCache, config::RequestLimitsConfig};
+use platform::{
+    cache::{RedisCache, Unchecked},
+    config::RequestLimitsConfig,
+};
 use web::{ApiError, graphql_error, log_if_internal, retry_after_secs};
 
 /// The code of a request refused past a limit on requests. Once shipped,
@@ -36,12 +40,15 @@ pub const DEFAULT_BUCKET: &str = "default";
 /// caller past a limit waits until the window ends.
 const MAX_WINDOW: TimeDelta = TimeDelta::days(1);
 
-/// The OAuth token endpoint, which answers in OAuth's form, its refusals
-/// included (ADR 0025, ADR 0038).
-const TOKEN_ENDPOINT: &str = "/api/v1/auth/token";
+/// The keys that requests are counted under on the identity module's cache
+/// server, `server:requests:<hex>`: apart from the attempts',
+/// `identity:attempts:<hex>`.
+const KEY_PREFIX: &str = "server:requests";
 
-/// The draft standard's headers (draft-ietf-httpapi-ratelimit-headers):
-/// the limit that refused the request, and what is left of it.
+/// The draft standard's headers, as its version 12 writes them
+/// (draft-ietf-httpapi-ratelimit-headers-12): the limit that refused the
+/// request, and what is left of it. A later version may change them, so
+/// clients go by `Retry-After`, as the draft tells them to.
 const RATE_LIMIT_POLICY: HeaderName = HeaderName::from_static("ratelimit-policy");
 const RATE_LIMIT: HeaderName = HeaderName::from_static("ratelimit");
 
@@ -223,21 +230,47 @@ impl RequestLimits {
 /// Where requests are counted: on the identity module's cache server,
 /// beside the attempts, which every instance shares, or in this process's
 /// memory when there is none.
-pub fn request_limiter(
-    cache_server: Option<RedisCache>,
-    limits_on: bool,
-) -> Arc<dyn AttemptLimiter> {
+pub fn request_limiter(cache_server: Option<RedisCache>) -> Arc<dyn AttemptLimiter> {
     match cache_server {
-        Some(server) => Arc::new(RedisAttemptLimiter::with_prefix(server, "server:requests")),
-        None => {
-            if limits_on {
-                tracing::info!(
-                    "requests are counted in this process: with more than one instance, each \
-                     counts its own, so set CACHE_URL or IDENTITY_CACHE_URL"
-                );
-            }
-            Arc::new(InMemoryAttemptLimiter::default())
+        Some(server) => Arc::new(RedisAttemptLimiter::with_prefix(server, KEY_PREFIX)),
+        None => Arc::new(InMemoryAttemptLimiter::default()),
+    }
+}
+
+/// Runs the script that counts requests on the identity module's cache
+/// server, through [`RedisAttemptLimiter::check`], on one key of the kind
+/// that the counts use, `server:requests:<hex>`, by which no caller's
+/// requests are counted, for a second. A server that refuses it, as one
+/// whose ACL does not allow `EVAL`, or `GET`, `INCR`, `PTTL` and `PEXPIRE`
+/// on `server:requests:*`, does, would fail every request that is counted
+/// until it is changed. The start's check of the attempts' script (ADR
+/// 0096) does not show it: that script runs on the attempts' keys, and not
+/// at all where nothing counts attempts. So `serve` calls this once as it
+/// starts, when a limit on requests is on, and stops on the error it
+/// returns, which names the variable that set the server's URL, never the
+/// URL, and what the server answered. `work` counts no requests, and does
+/// not call it. A server that does not answer is no refusal: it warns, and
+/// `serve` starts. Without a cache server, the counts are in this process's
+/// memory, and nothing is run.
+pub async fn check_request_script(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
+    let Some(server) = cache_server else {
+        return Ok(());
+    };
+    match RedisAttemptLimiter::with_prefix(server.clone(), KEY_PREFIX)
+        .check()
+        .await
+    {
+        Err(Unchecked::NoAnswer { cache, error }) => {
+            tracing::warn!(
+                cache = %cache,
+                error,
+                "the identity module's cache server did not answer as this process started, so \
+                 whether it runs the script that counts requests was not checked: every request \
+                 that a limit counts fails while it does not answer"
+            );
+            Ok(())
         }
+        outcome => outcome,
     }
 }
 
@@ -310,7 +343,7 @@ impl Form {
     fn of(method: &Method, route: Option<&str>) -> Self {
         match (method, route) {
             (&Method::POST, Some("/graphql")) => Self::GraphQl,
-            (&Method::POST, Some(TOKEN_ENDPOINT)) => Self::OAuth,
+            (&Method::POST, Some(TOKEN_PATH)) => Self::OAuth,
             _ => Self::Problem,
         }
     }
@@ -360,7 +393,8 @@ fn refusal(quota: &Quota, limit: Limit, retry_after: TimeDelta, form: Form) -> R
     let name = structured_string(&quota.name);
     let window = limit.window.num_seconds();
     let policy = format!("{name};q={};w={window}", limit.max);
-    let left = format!("{name};r=0;t={}", retry_after_secs(wait));
+    // Nothing available (`a`) for the rest of the window (`w`).
+    let left = format!("{name};a=0;w={}", retry_after_secs(wait));
     for (header, value) in [(RATE_LIMIT_POLICY, policy), (RATE_LIMIT, left)] {
         if let Ok(value) = HeaderValue::from_str(&value) {
             response.headers_mut().insert(header, value);
@@ -458,7 +492,7 @@ mod tests {
     /// The token endpoint behind the limits, which answers in OAuth's form.
     fn token_router(limits: RequestLimits) -> Router {
         Router::new()
-            .route(TOKEN_ENDPOINT, axum::routing::post(|| async { "{}" }))
+            .route(TOKEN_PATH, axum::routing::post(|| async { "{}" }))
             .route_layer(middleware::from_fn_with_state(
                 Arc::new(limits),
                 limit_requests,
@@ -504,7 +538,7 @@ mod tests {
         assert_eq!(headers[RATE_LIMIT_POLICY], r#""default";q=3;w=60"#);
         assert_eq!(
             headers[RATE_LIMIT].to_str().unwrap(),
-            format!(r#""default";r=0;t={wait}"#)
+            format!(r#""default";a=0;w={wait}"#)
         );
         let problem = json(refused).await;
         assert_eq!(problem["status"], 429);
@@ -542,10 +576,10 @@ mod tests {
     async fn the_token_endpoint_is_refused_in_oauths_form() {
         let router = token_router(limits(&config(0, 1), Arc::default()));
         let anonymous = || Actor::anonymous().with_source_ip(IP);
-        let first = send(&router, Method::POST, TOKEN_ENDPOINT, anonymous()).await;
+        let first = send(&router, Method::POST, TOKEN_PATH, anonymous()).await;
         assert_eq!(first.status(), StatusCode::OK);
 
-        let refused = send(&router, Method::POST, TOKEN_ENDPOINT, anonymous()).await;
+        let refused = send(&router, Method::POST, TOKEN_PATH, anonymous()).await;
 
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(refused.headers()[header::CACHE_CONTROL], "no-store");
@@ -770,7 +804,7 @@ mod tests {
         let response = send(
             &router,
             Method::POST,
-            TOKEN_ENDPOINT,
+            TOKEN_PATH,
             Actor::anonymous().with_source_ip(IP),
         )
         .await;
@@ -781,6 +815,20 @@ mod tests {
         let body = json(response).await;
         assert_eq!(body["error"], "server_error");
         assert_eq!(body["error_description"], "internal error");
+    }
+
+    /// What a refusal does is shown with the binary (`tests/commands.rs`).
+    #[tokio::test]
+    async fn the_scripts_check_passes_without_a_cache_server_and_where_none_answers() {
+        assert!(check_request_script(None).await.is_ok());
+
+        // Nothing listens on port 1.
+        let connection = platform::cache::redis_connection("redis://127.0.0.1:1").unwrap();
+        let down = RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection);
+        assert!(
+            check_request_script(Some(&down)).await.is_ok(),
+            "no answer is no refusal"
+        );
     }
 
     #[test]

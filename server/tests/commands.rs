@@ -21,10 +21,13 @@
 //! counts attempts, and they do not run that script; the other commands neither ask it nor run either script, and
 //! still run where it refuses both. GraphiQL without introspection stops `serve`,
 //! the one command that serves GraphQL, before it reaches anything, while
-//! `migrate` still runs. A window of the limits on requests out of range
-//! stops `serve` before its workers start. Processes that migrate a database at once take turns: three
-//! `migrate` started together all succeed and leave no index invalid, and
-//! one that waits for its turn says so once.
+//! `migrate` still runs. With a limit on requests set, `serve`, the one
+//! command that counts them, stops before its workers start when the window
+//! is out of range, and when that cache server refuses the script on the
+//! requests' keys, behind an identity provider too; `work`, and `serve`
+//! without a limit, do not run it there. Processes that migrate a database
+//! at once take turns: three `migrate` started together all succeed and
+//! leave no index invalid, and one that waits for its turn says so once.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -1042,6 +1045,118 @@ mod binary {
         assert_eq!(
             names.iter().filter(|name| *name == "EVAL").count(),
             4,
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn with_requests_limited_serve_stops_where_the_cache_server_refuses_to_count_them() {
+        let database = Database::create(
+            "request_script",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // It runs the list's script and the attempts', and refuses the
+        // requests' keys, as an ACL made for the first two does.
+        let cache = FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "server:requests:");
+        // With a password, which it may not print.
+        let url = cache.url.replace("redis://", "redis://bento:hunter2@");
+        let port = free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_PORT", port.as_str()),
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", url.as_str()),
+        ];
+        let limited = [&env[..], &[("APP_RATE_LIMIT_PER_ADDRESS", "100")]].concat();
+
+        let output = output_once_ended(
+            command(&["serve"], &database.url, dir.path(), &files, &limited)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("the binary runs"),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let logged = String::from_utf8_lossy(&output.stdout);
+        assert!(!output.status.success(), "serve started: {logged}");
+        // The variable, the script, what to allow, and what the server said.
+        assert!(
+            stderr.contains("IDENTITY_CACHE_URL")
+                && stderr.contains("the script that counts requests")
+                && stderr.contains("server:requests:*")
+                && stderr.contains("no permissions to access one of the keys"),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("hunter2") && !logged.contains("hunter2"),
+            "{stderr} {logged}"
+        );
+        assert!(
+            !logged.contains("running background jobs"),
+            "the workers started: {logged}"
+        );
+        // The list's script on its two kinds of key, the attempts' once, and
+        // the requests' once.
+        let scripts = |cache: &FakeCache| {
+            let names = cache.names();
+            names.iter().filter(|name| *name == "EVAL").count()
+        };
+        assert_eq!(scripts(&cache), 4);
+
+        // `work` counts no requests, and nor does `serve` without a limit:
+        // they do not run it, and start.
+        runs_until_told_to_stop(
+            command(&["work"], &database.url, dir.path(), &files, &limited),
+            "running background jobs",
+        );
+        assert_eq!(scripts(&cache), 4 + 3);
+        runs_until_told_to_stop(
+            command(&["serve"], &database.url, dir.path(), &files, &env),
+            "listening",
+        );
+        assert_eq!(scripts(&cache), 4 + 3 + 3);
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn where_nothing_counts_attempts_serve_still_checks_that_requests_can_be_counted() {
+        let database = Database::create(
+            "request_script_alone",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // An ACL made for a deployment that counts no attempts: it allows
+        // the list's keys alone.
+        let cache = FakeCache::refusing(Some("noeviction"), Some(NOPERM_KEYS), "server:requests:");
+        let down = Down::new();
+        let port = free_port();
+        let mut env = vec![
+            ("LOG_FORMAT", "json"),
+            ("APP_PORT", port.as_str()),
+            ("APP_RATE_LIMIT_PER_PRINCIPAL", "100"),
+            ("IDENTITY_CACHE_URL", cache.url.as_str()),
+        ];
+        env.extend(down.provider());
+
+        let (started, stderr) =
+            run_to_the_end(command(&["serve"], &database.url, dir.path(), &files, &env));
+
+        assert!(!started, "serve started");
+        // Before it reaches for the provider, which is down.
+        assert!(
+            stderr.contains("the script that counts requests")
+                && !stderr.contains("setting up the identity provider"),
+            "{stderr}"
+        );
+        // The list's script on its two kinds of key, and the requests' once.
+        let names = cache.names();
+        assert_eq!(
+            names.iter().filter(|name| *name == "EVAL").count(),
+            3,
             "{names:?}"
         );
     }

@@ -2,9 +2,10 @@
 //! a caller past it gets 429 `request.too_many_requests` with `Retry-After`
 //! and the `RateLimit` headers over REST, and the same status with a
 //! `TOO_MANY_REQUESTS` error that carries `retryAfter` over GraphQL. A
-//! signed-in caller counts by its id, an anonymous one by its address; a
-//! route may count apart; the probes are never counted; and the limits on
-//! attempts (`attempts.rs`) count as before.
+//! signed-in caller counts by its id, an anonymous one, or one whose token
+//! is refused, by its address; a route may count apart; the probes, an
+//! unknown path and a method that a route does not take are never counted;
+//! and the limits on attempts (`attempts.rs`) count as before.
 
 use std::{sync::Arc, time::Duration};
 
@@ -87,7 +88,7 @@ fn assert_refused(response: &TestResponse, bucket: &str, max: u32, window: u64) 
     );
     assert_eq!(
         header(response, "ratelimit"),
-        Some(format!(r#""{bucket}";r=0;t={wait}"#).as_str())
+        Some(format!(r#""{bucket}";a=0;w={wait}"#).as_str())
     );
     wait
 }
@@ -246,6 +247,46 @@ async fn the_health_probes_are_never_limited() {
     }
     let first = get_from(&app, "/api/v1/features/enabled", ADDRESS).await;
     assert_eq!(first.status, StatusCode::OK, "the probes counted nothing");
+}
+
+#[tokio::test]
+async fn a_path_or_a_method_that_no_route_takes_is_never_counted() {
+    let app = TestApp::with_request_limits(limits(1, 1), Vec::new()).await;
+    let neither_is_counted = || async {
+        let unknown = get_from(&app, "/api/v1/nowhere", ADDRESS).await;
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{unknown:?}");
+        // GraphiQL is off, so the route takes POST alone.
+        let method = get_from(&app, "/graphql", ADDRESS).await;
+        assert_eq!(method.status, StatusCode::METHOD_NOT_ALLOWED, "{method:?}");
+    };
+
+    for _ in 0..3 {
+        neither_is_counted().await;
+    }
+    let first = get_from(&app, "/api/v1/features/enabled", ADDRESS).await;
+    assert_eq!(first.status, StatusCode::OK, "{first:?}");
+    let refused = get_from(&app, "/api/v1/features/enabled", ADDRESS).await;
+    assert_rest_refused(&refused, "default", 1, 60);
+    // Nor does the limit change what they answer.
+    neither_is_counted().await;
+}
+
+#[tokio::test]
+async fn a_request_whose_token_is_refused_counts_against_its_address() {
+    let app = TestApp::with_request_limits(limits(1, 2), Vec::new()).await;
+
+    // Another token each time, which none was given: no count of its own.
+    for guess in ["one", "two"] {
+        let mut headers = from(ADDRESS).to_vec();
+        headers.push((header::AUTHORIZATION, format!("Bearer {guess}")));
+        let me = app
+            .send_with(Method::GET, "/api/v1/users/me", None, &headers)
+            .await;
+        assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{me:?}");
+    }
+
+    let anonymous = get_from(&app, "/api/v1/features/enabled", ADDRESS).await;
+    assert_rest_refused(&anonymous, "default", 2, 60);
 }
 
 #[tokio::test]

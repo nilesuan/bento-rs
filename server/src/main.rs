@@ -43,8 +43,9 @@ use platform::{
 };
 use server::{
     App, ClientIp, Health, Heartbeat, Modules, RequestLimits, Settings, Sweeper, Worker,
-    check_attempt_script, check_eviction_policy, check_revocation_script, deliver_notifications,
-    migrations, module_names, notification_heartbeat, request_limiter, route_limits,
+    check_attempt_script, check_eviction_policy, check_request_script, check_revocation_script,
+    deliver_notifications, migrations, module_names, notification_heartbeat, request_limiter,
+    route_limits,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
@@ -240,8 +241,12 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
             detach_policy(&modules(config, &resources, &command).await?, role, policy).await
         }
         Command::Serve => {
+            // First, so that limits it refuses, such as a window out of
+            // range, or a cache server that refuses to count requests, stop
+            // `serve` before its workers, or anything else, start.
+            let request_limits = request_limits(config, &resources).await?;
             let modules = modules(config, &resources, &command).await?;
-            serve(modules, resources, config).await
+            serve(modules, resources, config, request_limits).await
         }
         Command::Work => {
             let modules = modules(config, &resources, &command).await?;
@@ -513,45 +518,58 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
 /// cache server beside the attempts, or in memory without one (ADR 0084).
 /// Their keys are the attempts': derived from `AUTH_JWT_SECRET`, which
 /// every instance shares. Behind an identity provider there is no such
-/// secret, so each instance draws its own, and counts apart.
-fn request_limits(config: &Config, resources: &Resources) -> anyhow::Result<RequestLimits> {
-    let settings = Settings::from_config(config)?;
-    let on = config.http.request_limits.per_principal > 0
-        || config.http.request_limits.per_address > 0
-        || !route_limits().is_empty();
-    let keys = match settings.attempt_keys() {
-        Some(keys) => keys.clone(),
-        None => {
-            if on {
-                tracing::info!(
-                    "requests are counted under keys of this process's own, as an identity \
-                     provider keeps the accounts and AUTH_JWT_SECRET is not set: with more than \
-                     one instance, each counts its own"
-                );
-            }
-            AttemptKeys::random()
-        }
-    };
-    let limiter = request_limiter(resources.module("identity")?.cache_server, on);
-    let limits = RequestLimits::new(&config.http.request_limits, keys, limiter)?
-        .with_routes(route_limits())?;
-    if limits.is_on() {
+/// secret, so each instance draws its own, and counts apart. With a limit
+/// on, that server runs the script that counts requests once, and one that
+/// refuses it is an error: every request counted would fail there.
+async fn request_limits(config: &Config, resources: &Resources) -> anyhow::Result<RequestLimits> {
+    let cache_server = resources.module("identity")?.cache_server;
+    let shared_keys = Settings::from_config(config)?.attempt_keys().cloned();
+    let limits = RequestLimits::new(
+        &config.http.request_limits,
+        shared_keys.clone().unwrap_or_else(AttemptKeys::random),
+        request_limiter(cache_server.clone()),
+    )?
+    .with_routes(route_limits())?;
+    if !limits.is_on() {
+        return Ok(limits);
+    }
+
+    check_request_script(cache_server.as_ref()).await.context(
+        "the identity module's cache server must run the script that counts requests: allow \
+         EVAL, and GET, INCR, PTTL and PEXPIRE on server:requests:*, to the user that its URL \
+         signs in as (docs/guides/run-the-image.md)",
+    )?;
+    if shared_keys.is_none() {
+        // Whether or not they share a cache server.
         tracing::info!(
-            per_principal = config.http.request_limits.per_principal,
-            per_address = config.http.request_limits.per_address,
-            window_secs = config.http.request_limits.window.as_secs(),
-            "requests are limited (APP_RATE_LIMIT_*)"
+            "requests are counted under keys of this process's own, as an identity provider \
+             keeps the accounts and AUTH_JWT_SECRET is not set: with more than one instance, \
+             each counts its own"
+        );
+    } else if cache_server.is_none() {
+        tracing::info!(
+            "requests are counted in this process: with more than one instance, each counts its \
+             own, so set CACHE_URL or IDENTITY_CACHE_URL"
         );
     }
+    tracing::info!(
+        per_principal = config.http.request_limits.per_principal,
+        per_address = config.http.request_limits.per_address,
+        window_secs = config.http.request_limits.window.as_secs(),
+        "requests are limited (APP_RATE_LIMIT_*)"
+    );
     Ok(limits)
 }
 
-/// Serves HTTP, and runs the background workers unless `APP_RUN_WORKERS`
-/// is false, until Ctrl-C or SIGTERM.
-async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
-    // Before the workers start, so that limits it refuses, such as a window
-    // out of range, stop serve before any work begins.
-    let request_limits = request_limits(config, &resources)?;
+/// Serves HTTP, holding callers to `request_limits`, and runs the
+/// background workers unless `APP_RUN_WORKERS` is false, until Ctrl-C or
+/// SIGTERM.
+async fn serve(
+    modules: Modules,
+    resources: Resources,
+    config: &Config,
+    request_limits: RequestLimits,
+) -> anyhow::Result<()> {
     // A cache only saves work: without one, the server is slower, not
     // broken, so it serves anyway.
     if let Err(err) = resources.check_caches().await {
