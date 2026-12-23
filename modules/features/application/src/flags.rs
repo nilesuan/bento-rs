@@ -24,6 +24,9 @@ impl RolloutFlags {
 
 #[async_trait]
 impl FeatureFlags for RolloutFlags {
+    // authorization: the FeatureFlags port, which a use case asks about its
+    // caller before its Authorizer (AGENTS.md rule 15); no request calls it
+    // (ADR 0080).
     async fn is_on(&self, actor: &Actor, feature: Feature) -> bool {
         if self.catalog.find(feature.name()).is_none() {
             tracing::warn!(
@@ -125,7 +128,12 @@ mod tests {
             Err(AppError::internal("the database does not answer"))
         }
 
-        async fn save(&self, _: &FeatureState, _: &kernel::Change) -> Result<(), AppError> {
+        async fn save(
+            &self,
+            _: &FeatureState,
+            _: Option<Timestamp>,
+            _: &kernel::Change,
+        ) -> Result<(), AppError> {
             Err(AppError::internal("the database does not answer"))
         }
 

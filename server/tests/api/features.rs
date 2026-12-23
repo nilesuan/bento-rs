@@ -4,11 +4,26 @@
 //! example.
 
 use axum::http::StatusCode;
+use kernel::TimeDelta;
 use serde_json::{Value, json};
 
 use crate::support::{TestApp, TestResponse, TestUser};
 
 const REORDER: &str = "/api/v1/features/orders:Reorder";
+
+/// `orders:Reorder` as `admin` lists it.
+async fn listed_reorder(app: &TestApp, admin: &TestUser) -> Value {
+    let listed = app.get_as(admin, "/api/v1/features").await;
+    assert_eq!(listed.status, StatusCode::OK, "{listed:?}");
+    listed
+        .body
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|feature| feature["name"] == "orders:Reorder")
+        .expect("orders:Reorder is listed")
+        .clone()
+}
 
 /// Places an order as `user` and returns its id.
 async fn place_order(app: &TestApp, user: &TestUser) -> String {
@@ -53,6 +68,7 @@ async fn a_feature_is_off_until_an_admin_turns_it_on() {
         json!({ "everyone": false, "percent": 0, "users": [] })
     );
     assert_eq!(listed.body[0]["updatedAt"], Value::Null);
+    assert_eq!(listed.body[0]["version"], Value::Null, "never set");
 
     let on = app
         .put_json_as(&admin, REORDER, json!({ "everyone": true }))
@@ -238,5 +254,205 @@ async fn graphql_sees_and_sets_rollouts_too() {
     assert_eq!(
         listed["data"]["features"],
         json!([{ "name": "orders:Reorder", "rollout": { "users": [ada.id] } }])
+    );
+}
+
+/// Two admins edit what they read of one rollout: the second save would
+/// undo the first unseen. With the version it read, it is refused, and
+/// nothing changes (ADR 0083).
+#[tokio::test]
+async fn a_change_made_from_a_stale_read_is_refused_and_changes_nothing() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let first = app
+        .put_json_as(&admin, REORDER, json!({ "users": [ada.id] }))
+        .await;
+    assert_eq!(first.status, StatusCode::OK, "{first:?}");
+    let read = first.body["version"].clone();
+    assert!(read.is_string(), "{first:?}");
+    assert_eq!(
+        listed_reorder(&app, &admin).await["version"],
+        read,
+        "the list gives the version the change answered"
+    );
+
+    // Sent back unchanged, it saves.
+    app.advance(TimeDelta::seconds(1));
+    let saved = app
+        .put_json_as(
+            &admin,
+            REORDER,
+            json!({ "users": [ada.id, bob.id], "expectedVersion": read }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{saved:?}");
+    assert_eq!(
+        saved.body["rollout"]["users"].as_array().map(Vec::len),
+        Some(2)
+    );
+    let current = saved.body["version"].clone();
+    assert!(current.is_string(), "{saved:?}");
+    assert_ne!(current, read, "each change has a version of its own");
+
+    // Another admin saves an edit of the first read: it would undo that.
+    app.advance(TimeDelta::seconds(1));
+    let stale = app
+        .put_json_as(
+            &admin,
+            REORDER,
+            json!({ "everyone": true, "expectedVersion": read }),
+        )
+        .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{stale:?}");
+    assert_eq!(stale.body["code"], "features.changed_concurrently");
+    let listed = listed_reorder(&app, &admin).await;
+    assert_eq!(listed["rollout"], saved.body["rollout"], "nothing changed");
+    assert_eq!(listed["version"], current);
+
+    // What no answer gave is not a version, the time it was set included.
+    let updated_at = listed["updatedAt"].clone();
+    for malformed in [json!(""), json!("yesterday"), updated_at] {
+        let refused = app
+            .put_json_as(
+                &admin,
+                REORDER,
+                json!({ "everyone": true, "expectedVersion": malformed }),
+            )
+            .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{malformed}: {refused:?}"
+        );
+        assert_eq!(refused.body["code"], "features.invalid_version");
+    }
+    assert_eq!(listed_reorder(&app, &admin).await["version"], current);
+
+    // Without one, a change replaces whatever is stored, as before.
+    let blind = app
+        .put_json_as(&admin, REORDER, json!({ "everyone": true }))
+        .await;
+    assert_eq!(blind.status, StatusCode::OK, "{blind:?}");
+    assert_eq!(blind.body["rollout"]["everyone"], true);
+}
+
+/// Erasing a deleted user takes them out of every rollout (ADR 0042). An
+/// admin's save of what they read before would name them again, for good;
+/// with the version it read, it is refused.
+#[tokio::test]
+async fn a_change_read_before_an_erasure_does_not_name_the_user_again() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let set = app
+        .put_json_as(&admin, REORDER, json!({ "users": [ada.id, bob.id] }))
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{set:?}");
+    let read = set.body["version"].clone();
+    app.advance(TimeDelta::seconds(1));
+    let deleted = app
+        .delete_as(&admin, &format!("/api/v1/users/{}", ada.id))
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    assert_eq!(app.run_jobs().await, 1, "the erasure's first pass");
+
+    let stale = app
+        .put_json_as(
+            &admin,
+            REORDER,
+            json!({ "users": [ada.id, bob.id], "expectedVersion": read }),
+        )
+        .await;
+
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{stale:?}");
+    assert_eq!(stale.body["code"], "features.changed_concurrently");
+    let listed = listed_reorder(&app, &admin).await;
+    assert_eq!(listed["rollout"]["users"], json!([bob.id]));
+    assert!(listed["version"].is_string(), "{listed}");
+    assert_ne!(listed["version"], read, "erasing her set the rollout again");
+}
+
+#[tokio::test]
+async fn graphql_refuses_a_change_made_from_a_stale_read_too() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let update = "mutation($rollout: RolloutInput!) { updateFeature(name: \"orders:Reorder\", \
+                  rollout: $rollout) { rollout { everyone users } version } }";
+    let set = app
+        .graphql_as(&admin, update, json!({ "rollout": { "users": [ada.id] } }))
+        .await;
+    assert_eq!(set["errors"], Value::Null, "{set}");
+    let read = set["data"]["updateFeature"]["version"].clone();
+    assert!(read.is_string(), "{set}");
+    let listed = app
+        .graphql_as(&admin, "{ features { name version } }", json!({}))
+        .await;
+    assert_eq!(
+        listed["data"]["features"],
+        json!([{ "name": "orders:Reorder", "version": read }])
+    );
+
+    app.advance(TimeDelta::seconds(1));
+    let saved = app
+        .graphql_as(
+            &admin,
+            update,
+            json!({ "rollout": { "everyone": true, "expectedVersion": read } }),
+        )
+        .await;
+    assert_eq!(saved["errors"], Value::Null, "{saved}");
+    let current = saved["data"]["updateFeature"]["version"].clone();
+    assert_ne!(current, read, "{saved}");
+
+    let stale = app
+        .graphql_as(
+            &admin,
+            update,
+            json!({ "rollout": { "users": [ada.id], "expectedVersion": read } }),
+        )
+        .await;
+    assert_eq!(stale["data"], Value::Null, "{stale}");
+    assert_eq!(
+        stale["errors"][0]["extensions"]["code"], "CONFLICT",
+        "{stale}"
+    );
+    assert_eq!(
+        stale["errors"][0]["extensions"]["reason"],
+        "features.changed_concurrently"
+    );
+    let malformed = app
+        .graphql_as(
+            &admin,
+            update,
+            json!({ "rollout": { "everyone": true, "expectedVersion": "yesterday" } }),
+        )
+        .await;
+    assert_eq!(
+        malformed["errors"][0]["extensions"]["code"], "BAD_USER_INPUT",
+        "{malformed}"
+    );
+    assert_eq!(
+        malformed["errors"][0]["extensions"]["reason"],
+        "features.invalid_version"
+    );
+
+    let listed = app
+        .graphql_as(
+            &admin,
+            "{ features { rollout { everyone users } version } }",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        listed["data"]["features"],
+        json!([{
+            "rollout": { "everyone": true, "users": [] },
+            "version": current,
+        }]),
+        "nothing changed"
     );
 }

@@ -21,8 +21,10 @@
 //! `identity.too_many_attempts` (429, ADR 0038). They take the actor for its
 //! address: they authorize nothing, since they prove who is calling.
 //!
-//! When a user is deleted, [`EraseUserIdentity`] stops their tokens and
-//! erases what the module keeps about them, whoever keeps the accounts.
+//! When a user is deleted, [`TokenRevocationService`] stops their tokens as
+//! the users module deletes the account, and [`EraseUserIdentity`] stops
+//! them again and erases what the module keeps about them, whoever keeps
+//! the accounts.
 
 mod attempts;
 mod authenticate;
@@ -47,6 +49,7 @@ mod sessions;
 mod sign_in;
 mod sign_out;
 mod sign_up;
+mod token_revocation;
 mod verify_email;
 
 use std::sync::Arc;
@@ -83,6 +86,7 @@ pub use sessions::{MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, Session, Session
 pub use sign_in::{SignIn, SignInInput};
 pub use sign_out::SignOut;
 pub use sign_up::{SignUp, SignUpInput};
+pub use token_revocation::TokenRevocationService;
 pub use verify_email::{ResendEmailVerification, VerifyEmail};
 
 /// Every port the identity use cases need when this server keeps the

@@ -331,10 +331,17 @@ mod tests {
             unreachable!("a sweep only deletes")
         }
 
-        async fn reset_password(
+        async fn claim_for_reset(
+            &self,
+            _: &TokenHash,
+            _: Timestamp,
+        ) -> Result<Option<Uuid>, AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn complete_reset(
             &self,
             _: Uuid,
-            _: &TokenHash,
             _: PasswordHash,
             _: Timestamp,
         ) -> Result<(), AppError> {

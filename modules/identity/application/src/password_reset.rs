@@ -1,8 +1,4 @@
-use std::{
-    collections::HashSet,
-    fmt,
-    sync::{Arc, Mutex, PoisonError},
-};
+use std::{fmt, sync::Arc};
 
 use identity_domain::{
     AttemptFlow, IdentityError, IdentityMailer, OneTimeTokenRepository, Password, PasswordHasher,
@@ -46,6 +42,9 @@ impl RequestPasswordReset {
 
     /// `actor` is whoever is calling, signed in or not: only its address
     /// counts.
+    // authorization: asking for a password reset, identity's flow that proves
+    // who the caller is by a link to their address, which no policy governs
+    // (ADR 0033).
     pub async fn execute(&self, actor: &Actor, email: &str) -> Result<(), AppError> {
         self.attempts
             .count(AttemptFlow::PasswordReset, actor, Target::Email(email))
@@ -90,11 +89,13 @@ impl fmt::Debug for ResetPasswordInput {
 /// A user who has no password yet, because sign-up failed half way, gets
 /// one: this is how such accounts are repaired.
 ///
-/// A link works for one request at a time. The link is used up only once
-/// the new password is hashed, so requests that brought it at once would
-/// each hash one, at 19 MiB and tens of milliseconds each: the others are
-/// refused as if they came after. Each instance of the server keeps its own
-/// count, so the same link runs at most one hash in each.
+/// A link works once. It is spent in the store before the new password is
+/// hashed, so of the requests that bring one link at once only the first
+/// hashes it, at 19 MiB and tens of milliseconds; the rest are refused.
+/// Because the link is spent before the hash, and in the store that every
+/// instance shares, a request that stops partway cannot free the link for
+/// another: one link starts at most one hash anywhere. A reset that fails
+/// after the link is spent needs a fresh link.
 #[derive(Clone)]
 pub struct ResetPassword {
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
@@ -102,8 +103,6 @@ pub struct ResetPassword {
     revoked: Arc<dyn RevokedTokens>,
     passwords: Arc<dyn PasswordHasher>,
     clock: Arc<dyn Clock>,
-    /// The links that a request is using.
-    in_use: Arc<Mutex<HashSet<TokenHash>>>,
 }
 
 impl ResetPassword {
@@ -114,32 +113,33 @@ impl ResetPassword {
             revoked: ports.revoked_tokens.clone(),
             passwords: ports.passwords.clone(),
             clock: ports.clock.clone(),
-            in_use: Arc::default(),
         }
     }
 
     pub async fn execute(&self, input: ResetPasswordInput) -> Result<(), AppError> {
         let password = Password::parse(&input.password)?;
         let hash = TokenHash::of(&input.token);
-        let _in_use = InUse::take(&self.in_use, hash).ok_or(IdentityError::InvalidLink)?;
         let now = self.clock.now();
-        let token = self
+        // Spend the link in the store first, before the expensive hash, so
+        // that a client who drops the request once the hash starts cannot
+        // free the link to start another: one link runs at most one hash,
+        // across every instance.
+        let user_id = self
             .one_time_tokens
-            .find(&hash)
+            .claim_for_reset(&hash, now)
             .await?
-            .filter(|token| token.is_usable_for(TokenPurpose::ResetPassword, now))
             .ok_or(IdentityError::InvalidLink)?;
         let password_hash = self.passwords.hash(&password).await?;
         self.one_time_tokens
-            .reset_password(token.user_id(), &hash, password_hash, now)
+            .complete_reset(user_id, password_hash, now)
             .await?;
-        // The password, the link and the refresh tokens changed in one
+        // The password, the links and the refresh tokens changed in one
         // transaction. Then the access tokens of every session that issued
         // one that may still work, under any setting, revoked before or not,
         // so that if listing them fails, the next reset lists them again.
         let sessions = self
             .refresh_tokens
-            .revoke_all(token.user_id(), now, now - REVOCATION_TTL)
+            .revoke_all(user_id, now, now - REVOCATION_TTL)
             .await?;
         self.revoked
             .revoke_sessions(&sessions, REVOCATION_TTL)
@@ -147,38 +147,12 @@ impl ResetPassword {
     }
 }
 
-/// A link that a request is using, until it is dropped.
-struct InUse {
-    links: Arc<Mutex<HashSet<TokenHash>>>,
-    hash: TokenHash,
-}
-
-impl InUse {
-    /// `None` when another request is using the link.
-    fn take(links: &Arc<Mutex<HashSet<TokenHash>>>, hash: TokenHash) -> Option<Self> {
-        let free = links
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(hash);
-        free.then(|| Self {
-            links: Arc::clone(links),
-            hash,
-        })
-    }
-}
-
-impl Drop for InUse {
-    fn drop(&mut self) {
-        self.links
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.hash);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use kernel::{ErrorKind, TimeDelta};
+
+    use async_trait::async_trait;
+    use identity_domain::PasswordHash;
 
     use super::*;
     use crate::{
@@ -187,6 +161,25 @@ mod tests {
     };
 
     const NEW_PASSWORD: &str = "a brand new passphrase";
+
+    /// A hasher whose work always fails, to show what a reset does when the
+    /// password cannot be hashed.
+    struct FailingHasher;
+
+    #[async_trait]
+    impl PasswordHasher for FailingHasher {
+        async fn hash(&self, _: &Password) -> Result<PasswordHash, AppError> {
+            Err(AppError::internal("hashing failed"))
+        }
+
+        async fn verify(&self, _: &str, _: &PasswordHash) -> Result<bool, AppError> {
+            unreachable!("a reset only hashes")
+        }
+
+        async fn verify_decoy(&self, _: &str) -> Result<(), AppError> {
+            unreachable!("a reset only hashes")
+        }
+    }
 
     fn input(token: &str, password: &str) -> ResetPasswordInput {
         ResetPasswordInput {
@@ -329,7 +322,8 @@ mod tests {
         let reset = &harness.accounts.reset_password;
         let hashed = harness.password_work();
 
-        // The first waits for its hash when the second starts.
+        // Both bring the same link: the first to claim it spends it and
+        // hashes, the other finds it spent and is refused before hashing.
         let (first, second) = tokio::join!(
             reset.execute(input(&token, NEW_PASSWORD)),
             reset.execute(input(&token, NEW_PASSWORD)),
@@ -349,6 +343,47 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(after.code(), "identity.invalid_link", "used up");
+    }
+
+    #[tokio::test]
+    async fn a_reset_whose_hash_fails_still_spends_the_link() {
+        let harness = Harness::new();
+        harness.sign_up("ada@example.com").await;
+        harness
+            .accounts
+            .request_password_reset
+            .execute(&Actor::anonymous(), "ada@example.com")
+            .await
+            .unwrap();
+        let token = harness
+            .mailer
+            .last_link("reset-password", "ada@example.com")
+            .unwrap();
+        // A valid password built from the run's random token, so the test
+        // adds no hard-coded credential.
+        let password = format!("new password for {token}");
+
+        // A reset whose hash fails returns the error, having already spent
+        // the link.
+        let mut ports = harness.ports();
+        ports.passwords = Arc::new(FailingHasher);
+        let err = ResetPassword::new(&ports)
+            .execute(input(&token, &password))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal);
+
+        // The real use case shares the same store, so it cannot reuse the
+        // spent link: a request that stops after the claim cannot free a
+        // link to start a second hash. A reset that failed needs a fresh
+        // link.
+        let after = harness
+            .accounts
+            .reset_password
+            .execute(input(&token, &password))
+            .await
+            .unwrap_err();
+        assert_eq!(after.code(), "identity.invalid_link");
     }
 
     #[tokio::test]

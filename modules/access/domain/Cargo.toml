@@ -16,9 +16,15 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+# The wildcard matcher's contract and proof (ADR 0091).
+vstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 
 [lints]
 workspace = true
+
+# `cargo xtask prove` proves this crate's contracts.
+[package.metadata.verus]
+verify = true
