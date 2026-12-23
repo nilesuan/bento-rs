@@ -89,7 +89,7 @@ The maintainer decided on 2026-12-05 to fix KI-02, KI-03, KI-05 and KI-13 to KI-
   - Failed sign-ins show as 401 answers on the sign-in route, in the request metrics and traces; they are not logged as events of their own. Since #42, an attempt refused past a limit is an INFO event, `too many attempts: refused`, and a point of `identity.attempts.refused`, each with its flow alone ([observability plan](observability-plan.md)).
   - Sessions end when a refresh token is reused, while its row is kept: since #37, until `AUTH_TOKEN_RETENTION_DAYS` (30) after it expired.
 - **Proposed decision:** decide in an ADR whether the template ships a limit on the auth endpoints, before the first project faces the internet.
-- **Actual authorized decision and date:** the template ships a limit, before 0.1.0, as the maintainer asked on 2026-12-05 ([PRD](prd.md#open-questions-and-decision)). Done in #42: the identity use cases limit how often each flow is tried, per address and, where there is one, per email or user ([ADR 0038](../adr/0038-limit-attempts.md)). The rest of the API: #213 (issue), on 2026-12-22, a layer of the server that limits every route, off until a project sets it ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)).
+- **Actual authorized decision and date:** the template ships a limit, before 0.1.0, as the maintainer asked on 2026-12-05 ([PRD](prd.md#open-questions-and-decision)). Done in #42: the identity use cases limit how often each flow is tried, per address and, where there is one, per email or user ([ADR 0038](../adr/0038-limit-attempts.md)). The rest of the API: #213 (issue), on 2026-12-23, a layer of the server that limits every route, off until a project sets it ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)).
 - **Review or expiry:** none: fixed.
 - **Resolution owner and due date:** Maintainer, done.
 
@@ -223,7 +223,7 @@ KI-04 is fixed by #32: sent and failed emails keep no body. What follows is abou
 ## Customer and operational implications
 
 There are no customers. A project made from the template inherits each issue above and should:
-- configure [gateway limits for the rest of the API](../guides/new-project.md#4-configure-sign-in-and-email) before it faces the internet;
+- set [limits on requests to the rest of the API](../guides/new-project.md#4-configure-sign-in-and-email), `APP_RATE_LIMIT_*` or a gateway's, before it faces the internet;
 - if made before #125, pin the base image that holds libc6 2.41-12+deb13u6, and remove the two ignores from `.github/grype.yaml` if it copied them ([changelog](../../CHANGELOG.md#010---2026-12-11), KI-25);
 - give each module of its own that keeps users' data an eraser, or deleting a user leaves that data behind ([add a module](../guides/add-a-module.md#6-erase-a-deleted-users-data)), and behind an identity provider, delete a user there first, and here once the last token it gave them has expired ([use an identity provider](../guides/use-an-identity-provider.md#delete-a-user)) (KI-16);
 - withdraw what a newer release's built-ins allow by detaching the policy, since a rollback no longer does, and start no older instance while a release that retires a built-in policy rolls out (KI-14, [ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md));

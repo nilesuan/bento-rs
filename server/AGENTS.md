@@ -19,7 +19,8 @@ src/auth.rs            middleware: access token and address -> kernel::Actor for
 src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
                        the identity.attempts.refused metric, and the check of their script as serve and work start
 src/rate_limits.rs     middleware: the limits on requests to every route but the probes (APP_RATE_LIMIT_*, ADR 0084),
-                       per principal or per address, counted in the attempts' store; a route's own in app.rs's route_limits()
+                       per principal or per address, counted in the attempts' store; a route's own in app.rs's route_limits();
+                       and the check that they can be counted, as serve starts
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
@@ -33,7 +34,7 @@ tests/telemetry.rs     the binary exports over OTLP, configured as a deployment 
 tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or find the SES region they send with; the other commands still run;
                        serve and work warn once at start when the identity module's cache server may evict keys or does not say, and stop when it refuses
                        the revocation script, or, unless an identity provider keeps the accounts or every AUTH_LIMIT_* count is 0, the attempts' script; the others neither ask it
-                       nor run either script;
+                       nor run either script; serve alone, with a limit on requests on, stops when it refuses that script on the requests' keys;
                        serve stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION,
                        and before its workers start with APP_RATE_LIMIT_WINDOW_SECS out of range;
                        processes that migrate at once take turns

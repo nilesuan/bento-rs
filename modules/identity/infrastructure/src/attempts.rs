@@ -181,6 +181,10 @@ return 0
 /// the counts' keys. As `serve` and `work` start, where this server keeps
 /// the accounts and a limit on attempts is on, `server` runs it once, and
 /// stops them when the server refuses it ([`RedisAttemptLimiter::check`]).
+///
+/// `server` counts requests with one of its own too, once a limit on them
+/// is on, under `server:requests:<hex>` (ADR 0084): `serve` runs the script
+/// there as it starts, and stops when the server refuses it.
 #[derive(Debug, Clone)]
 pub struct RedisAttemptLimiter {
     server: RedisCache,
@@ -195,7 +199,8 @@ impl RedisAttemptLimiter {
     }
 
     /// The same, with keys that start with `prefix`: counts of their own on
-    /// a server that another one uses, such as each test's.
+    /// a server that another one uses, such as the requests' in `server`,
+    /// or each test's.
     pub fn with_prefix(server: RedisCache, prefix: impl Into<String>) -> Self {
         Self {
             server,
@@ -214,7 +219,9 @@ impl RedisAttemptLimiter {
     /// where a flow counts attempts, so that a server that refuses `EVAL`, a
     /// command that the script runs, or the counts' keys, as an ACL may,
     /// stops them there, rather than fails each sign-in, sign-up, request
-    /// for a link and request for a token later.
+    /// for a link and request for a token later. `serve` calls it for the
+    /// requests' counts too, `server:requests:<hex>`, once a limit on
+    /// requests is on, whoever keeps the accounts.
     /// A server that does not answer is no refusal. It writes no other key.
     ///
     /// A server stops a script at the first command that it refuses, and
