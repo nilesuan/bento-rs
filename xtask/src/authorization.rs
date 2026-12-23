@@ -212,8 +212,9 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              builds leave out or move, a function or a method that some builds lack, a method \
              that the caller cannot name, that only a trait gives, or whose `self` the call \
              does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
-             method, or a type that the check cannot name. Nor does a method of an `impl` that \
-             names its type with type arguments, as `impl<R: OrderRepository> GetOrder<R>` \
+             method, or for `self.get_order.check(…)` on a field typed `GetOrder`, whatever the \
+             caller takes, or a type that the check cannot name. Nor does a method of an `impl` \
+             that names its type with type arguments, as `impl<R: OrderRepository> GetOrder<R>` \
              does, even the use case's own, called as `self.check(…)` or `Self::check(…)`, nor \
              `impl GetOrder`'s, where `struct GetOrder<R = PgOrders>` makes it `impl \
              GetOrder<PgOrders>`, nor one of an `impl` with a `where` clause or bounds, as \
@@ -233,9 +234,13 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              and Rust runs it first; write `Self::check(self, …)` there. Instead, call the \
              function by its path from `crate`, where it is defined, or a method that its \
              type's own `impl` gives in every build, one that names the type without type \
-             arguments, a `where` clause or bounds and takes `self`, `&self` or `&mut self` as \
-             the caller does, where the type is a struct, an enum or a union declared without \
-             type or const parameters, lifetimes aside, or ask in the use case itself. \
+             arguments, a `where` clause or bounds, where the type is a struct, an enum or a \
+             union declared without type or const parameters, lifetimes aside, and that takes \
+             `self`, `&self` or `&mut self` as the caller does, for a call on `self`, or as the \
+             field passes it, for a call through a field: `self` or `&self` on a field typed \
+             `GetOrder`, even where the caller takes `&mut self`, `&self` on a `&GetOrder` or an \
+             `Arc<GetOrder>`, and `&mut self` on a `&mut GetOrder`; or ask in the use case \
+             itself. \
              A generic use case, even one whose parameters all have defaults, asks in itself, \
              or calls a function of its module that takes the authorizer, by its path from \
              `crate`: `crate::get_order::check(self.authorizer.as_ref(), actor).await?`. If it \
@@ -3949,6 +3954,37 @@ impl<'a> GetInvoice<'a> {{
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_call_through_a_field_is_refused_with_the_receivers_that_count_there() {
+        // The review of d23964f: `execute(&mut self)` calling
+        // `self.worker.check(…)` on a `worker: Checked`, whose `check` takes
+        // `&mut self` and asks, is refused, since a trait's `check(&self)` in
+        // scope comes first, as rustc 1.97.0 ran it; the message said to call
+        // a method that takes `self` as the caller does, which this one does.
+        let text = reorder_checking("use crate::checked::Checked;\n", "    worker: Checked,")
+            .replace("execute(&self,", "execute(&mut self,");
+        assert!(text.contains("execute(&mut self,"), "{text}");
+        let unique = checked("").replace("check(&self, ", "check(&mut self, ");
+        let found = problems(&[("checked", &unique), ("reorder", &text)]);
+        assert_eq!(found.len(), 1, "{unique}{text}{found:#?}");
+        for advice in [
+            "as `check(&mut self)` for `self.check(…)` in a `&self` method, or for \
+             `self.get_order.check(…)` on a field typed `GetOrder`, whatever the caller takes",
+            "for a call on `self`, or as the field passes it, for a call through a field: `self` \
+             or `&self` on a field typed `GetOrder`, even where the caller takes `&mut self`, \
+             `&self` on a `&GetOrder` or an `Arc<GetOrder>`, and `&mut self` on a `&mut \
+             GetOrder`",
+        ] {
+            assert!(found[0].contains(advice), "{advice}: {}", found[0]);
+        }
+        // What it says to write passes.
+        assert_eq!(
+            problems(&[("checked", &checked("")), ("reorder", &text)]),
+            Vec::<String>::new(),
+            "{text}"
+        );
     }
 
     #[test]
