@@ -348,9 +348,10 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              that does not ask, or that something else may answer in some build, as another \
              crate's function or a trait's method may: through a name that only a glob brings \
              in, a type alias, a `use` or a re-export of another crate's, a module that some \
-             builds leave out or move, a function or a method that some builds lack, a method \
-             that the caller cannot name, that only a trait gives, or whose `self` the call \
-             does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
+             builds leave out or move, a function or a method that some builds lack, a field \
+             that the caller cannot name, which Rust passes over for one that `Deref` gives, a \
+             method that the caller cannot name, that only a trait gives, or whose `self` the \
+             call does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
              method, or for `self.get_order.check(…)` on a field typed `GetOrder`, whatever the \
              caller takes, or a type that the check cannot name. Nor does a call by a name that \
              is not all ASCII, or through one: rustc compares names after Unicode's \
@@ -479,6 +480,11 @@ struct Field {
     /// The builds without `test` that keep it, where they compile the
     /// struct's module.
     condition: Condition,
+    /// The module whose own code, and that of the modules inside it, may
+    /// name it, as its visibility says: Rust passes over a field that the
+    /// caller's module cannot name, and takes one of that name through
+    /// `Deref`.
+    seen: Vec<String>,
 }
 
 /// A type, a trait or a type alias that a module declares.
@@ -915,6 +921,7 @@ impl Code {
                                     passed: passed(&field.ty, &pointers),
                                     condition: around
                                         .and(&Condition::of(&field.attrs, &self.taken)),
+                                    seen: seen(&field.vis, &source.module),
                                 });
                         }
                     }
@@ -1213,6 +1220,12 @@ impl Code {
                         return None;
                     }
                     for declared in declarations {
+                        // Rust passes over a field that the caller cannot
+                        // name, and takes another of its name through
+                        // `Deref`, which the check does not follow.
+                        if !caller.module.starts_with(&declared.seen) {
+                            return None;
+                        }
                         let written = declared.written.as_ref()?;
                         let types = self.types_at(&written.module, &written.path, 0)?;
                         let methods = self.methods(
@@ -5517,6 +5530,101 @@ impl Other {
             1,
             "{one_never}"
         );
+    }
+
+    #[test]
+    fn a_field_that_the_caller_cannot_name_is_passed_over() {
+        // The review of e69ae70: Rust passes over a field that the caller's
+        // module cannot name, as it does a method, and takes one of that
+        // name through `Deref`: rustc 1.97.0 and 1.100.1 ran `Skip::check`
+        // for `self.worker.check(…)` in an `impl` outside `GetInvoice`'s
+        // module, though `GetInvoice` has a `worker: Checked` of its own,
+        // and `Checked::check` where `worker` is `pub(crate)`.
+        let invoice = |visibility: &str, inner: &str| {
+            format!(
+                "{inner}pub struct GetInvoice {{\n    {visibility}worker: crate::checks::Checked,\n    \
+                 pub(crate) other: crate::checks::Other,\n}}\n"
+            )
+        };
+        let checks = "\
+use std::ops::Deref;
+use std::sync::Arc;
+
+use kernel::{Actor, AppError, Authorizer};
+
+pub struct Checked {
+    authorizer: Arc<dyn Authorizer>,
+}
+
+impl Checked {
+    pub async fn check(&self, actor: &Actor) -> Result<(), AppError> {
+        self.authorizer.authorize(actor, &GET_INVOICE.on(invoice(1))).await
+    }
+}
+
+pub struct Skip;
+
+impl Skip {
+    pub(crate) async fn check(&self, _: &Actor) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+
+pub struct Other {
+    pub worker: Skip,
+}
+
+impl Deref for crate::invoices::GetInvoice {
+    type Target = Other;
+
+    fn deref(&self) -> &Other {
+        &self.other
+    }
+}
+";
+        let execute = "\
+use kernel::{Actor, AppError};
+
+impl crate::invoices::GetInvoice {
+    pub async fn execute(&self, actor: &Actor) -> Result<(), AppError> {
+        self.worker.check(actor).await
+    }
+}
+";
+        let mut wrong = Vec::new();
+        for (visibility, refused) in [
+            ("", true),
+            ("pub(self) ", true),
+            ("pub(in crate::invoices) ", true),
+            ("pub(crate) ", false),
+            ("pub(super) ", false),
+            ("pub(in crate) ", false),
+            ("pub ", false),
+        ] {
+            // The `impl` in a module beside the struct's.
+            let found = problems(&[
+                ("invoices", &invoice(visibility, "")),
+                ("checks", checks),
+                ("execute", execute),
+            ]);
+            let told = found.len() == 1
+                && found[0]
+                    .starts_with(&format!("{SRC}/execute.rs:4: `GetInvoice::execute` takes"))
+                && found[0].contains("a field that the caller cannot name");
+            if (refused && !told) || (!refused && !found.is_empty()) {
+                wrong.push(format!("{visibility:?}: {found:#?}"));
+            }
+            // In a module inside the struct's, which names each of them.
+            let inside = format!("mod execute {{\n{execute}}}\n\n");
+            let found = problems(&[
+                ("invoices", &invoice(visibility, &inside)),
+                ("checks", checks),
+            ]);
+            if !found.is_empty() {
+                wrong.push(format!("{visibility:?}, inside: {found:#?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
