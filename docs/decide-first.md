@@ -32,7 +32,7 @@ Answer these questions before you write a module or a feature, in its issue. The
 | Data | Which tables and columns does it add, in its module's own schema, with keys made of UUIDs? Does the previous release keep working while the migration runs, and after a rollback? Which reads must be current, and which may lag a moment, or come from a cache? | [Rules 4, 10 and 16](../AGENTS.md#rules); [change the database schema](guides/change-the-database-schema.md); [cache something](../modules/AGENTS.md#cache-something) |
 | Users' data | What does it keep about a person, an id included? What is it for, who can read it, and who else is it sent to? What erases it when the user is deleted? | [Erase a deleted user's data](guides/add-a-module.md#6-erase-a-deleted-users-data); [the data inventory](product/privacy.md#data-inventory), which says so for each kind of data |
 | Retention | Which rows pile up with use, and stop being needed? How long after that are they deleted? | [Retention](conventions.md#retention) |
-| Secrets | Does it take, make or keep a password, a token or a client secret? Then only a hash of it is stored, so that nothing can show it again, and it is never logged. The one exception is the body of an email that carries it, kept until the email is sent or given up on | [Rule 14](../AGENTS.md#rules) |
+| Secrets | Does it take, make or keep a password, a token or a client secret? Then only a hash of it is stored, so that nothing can show it again, but for the body of an email that carries it, kept until the email is sent or given up on. Neither is ever logged | [Rule 14](../AGENTS.md#rules) |
 
 ## How it runs, and how you will know
 

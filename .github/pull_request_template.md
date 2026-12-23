@@ -24,7 +24,7 @@
 - [ ] Behaviour that should reach users gradually is behind a feature, off until an admin turns it on
 - [ ] A new use case has a REST route and a GraphQL field, or "How" says why it lacks one; a field that hashes or checks a password, or sends an email, is guarded by `Costly`
 - [ ] A change to who may do what, or to what only admins may change, and what someone does to another user's data, leave a record in the module's `changes`
-- [ ] New data about users is erased with them, but for the records of changes, and rows that pile up and stop being needed are deleted after a retention period
+- [ ] New data about users is erased with them, but for the records of changes; rows that pile up and stop being needed are deleted after a retention period
 - [ ] New logs, spans and metrics show what the issue wants to know, and hold no secret or personal data
 - [ ] `server/schema.graphql` is regenerated if the GraphQL schema changed, and `server/openapi.json` if a REST route or wire type did
 - [ ] A REST change that breaks clients on purpose declares each of REST compatibility's findings in `server/openapi-breaking.md`, with its date and replacement, and in `CHANGELOG.md`
