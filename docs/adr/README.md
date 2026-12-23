@@ -119,3 +119,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0105](0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md) | Keep the server's login from turning off the refusal to edit records of changes, with a migration role | accepted |
 | [0107](0107-refuse-stds-own-io-in-inner-layers.md) | Refuse std's own I/O in inner layers, with an ast-grep rule | accepted |
 | [0117](0117-ship-bento-as-packages.md) | Ship Bento as packages that a project installs and upgrades, instead of a template that it copies | accepted |
+| [0119](0119-lock-one-existing-table-against-reads-in-each-migration.md) | Lock one existing table against reads in each migration, and list the merged migrations that break a rule newer than they are | accepted |
