@@ -1,12 +1,14 @@
 //! Which requests open their caller's window of read-your-writes (ADR
 //! 0087): one that may write, over REST or as a GraphQL mutation, from a
-//! signed-in caller, unless it is refused; and that one past a limit on
-//! requests asks about none. The in-memory stores have no replica, so no
-//! answer changes here: the tests ask the cache that keeps the windows
-//! which are open. `tests/read_your_writes.rs` shows, on Postgres, where
-//! the caller's reads go while theirs is.
+//! signed-in caller, unless it is refused, and also when it runs out of
+//! time; that one past a limit on requests asks about none; and that a
+//! cache that takes its time to keep a window fails no write. The in-memory
+//! stores have no replica, so no answer changes here: the tests ask the
+//! cache that keeps the windows which are open. `tests/read_your_writes.rs`
+//! shows, on Postgres, where the caller's reads go while theirs is.
 
 use std::{
+    convert::Infallible,
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -15,7 +17,11 @@ use std::{
 };
 
 use async_trait::async_trait;
-use axum::http::StatusCode;
+use axum::{
+    body::{Body, Bytes},
+    http::{Method, StatusCode, header},
+};
+use http_body_util::Channel;
 use kernel::AppError;
 use platform::{
     cache::{Cache, MemoryCache},
@@ -192,4 +198,92 @@ async fn a_request_past_a_limit_on_requests_asks_about_no_window_and_opens_none(
         "a refused request costs the cache nothing"
     );
     assert!(!windows.must_read_writer(ada.uuid()).await);
+}
+
+/// A cache that takes a minute to keep an entry, longer than the app lets a
+/// request run.
+#[derive(Default)]
+struct Slow(MemoryCache);
+
+#[async_trait]
+impl Cache for Slow {
+    async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError> {
+        self.0.get(key).await
+    }
+
+    async fn set(&self, key: &str, value: &[u8], ttl: Duration) -> Result<(), AppError> {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        self.0.set(key, value, ttl).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), AppError> {
+        self.0.delete(key).await
+    }
+}
+
+/// Else the client, told that it ran out of time, might write again.
+#[tokio::test]
+async fn a_cache_that_takes_its_time_turns_no_saved_write_into_a_timeout() {
+    let windows = ReadYourWrites::new(Arc::new(Slow::default()), Duration::from_secs(60));
+    let app = TestApp::with_read_your_writes(windows.clone()).await;
+    let ada = app.sign_up("ada@example.com").await;
+    let grace = app.sign_up("grace@example.com").await;
+
+    // From here on, time passes as soon as everything waits for it.
+    tokio::time::pause();
+    let placed = app
+        .post_as(&ada, "/api/v1/orders", json!({ "totalCents": 1500 }))
+        .await;
+    assert_eq!(placed.status, StatusCode::CREATED, "{placed:?}");
+    assert!(windows.must_read_writer(ada.uuid()).await, "it was awaited");
+
+    let placed = app
+        .graphql_as(
+            &grace,
+            "mutation { placeOrder(input: { totalCents: 1500 }) { id } }",
+            json!({}),
+        )
+        .await;
+    assert!(placed["data"]["placeOrder"]["id"].is_string(), "{placed}");
+    assert!(windows.must_read_writer(grace.uuid()).await);
+}
+
+/// It may have written before then, and its client is about to look.
+#[tokio::test]
+async fn a_write_that_runs_out_of_time_opens_its_callers_window() {
+    let windows = windows();
+    let app = TestApp::with_read_your_writes(windows.clone()).await;
+    let ada = app.sign_up("ada@example.com").await;
+    let grace = app.sign_up("grace@example.com").await;
+
+    tokio::time::pause();
+    for (caller, uri, opens, why) in [
+        (&ada, "/api/v1/orders", true, "it may write"),
+        (&grace, "/graphql", false, "nothing said that it writes"),
+    ] {
+        // A body that never ends: the handler waits for it until the time
+        // is up.
+        let (_still_sending, body) = Channel::<Bytes, Infallible>::new(1);
+        let headers = [
+            (header::CONTENT_TYPE, "application/json".to_owned()),
+            (
+                header::AUTHORIZATION,
+                format!("Bearer {}", caller.access_token),
+            ),
+        ];
+        let response = app
+            .send_raw(Method::POST, uri, Body::new(body), &headers)
+            .await
+            .json();
+        assert_eq!(
+            response.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{response:?}"
+        );
+        assert_eq!(
+            windows.must_read_writer(caller.uuid()).await,
+            opens,
+            "{why}"
+        );
+    }
 }

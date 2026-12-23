@@ -29,7 +29,7 @@ use crate::{
     observability::{self, HttpMetrics},
     openapi::{self, OPENAPI_PATH, openapi_json},
     rate_limits::{self, RequestLimits, RouteLimit},
-    read_your_writes::{self, FollowsWrites, GRAPHQL_PATH, Wrote},
+    read_your_writes::{self, Follows, GRAPHQL_PATH},
 };
 
 /// The largest body a route reads, in bytes, but uploads, which take up to
@@ -122,7 +122,9 @@ impl App {
     /// requests ([`rate_limits::limit_requests`]), and refused with 429
     /// past them, then goes through [`read_your_writes::follow_writes`],
     /// which sends a signed-in caller's reads to the writers just after
-    /// they write. With origins to allow,
+    /// they write. Once it is answered, or has run out of time,
+    /// [`read_your_writes::open_windows`] has their next ones follow, if it
+    /// may have written. With origins to allow,
     /// [`cors`] answers browsers' preflight requests before that, so they
     /// need no token. The body limit is [`MAX_BODY_BYTES`], or
     /// `max_upload_bytes` on the upload route. The extractor rejects a
@@ -162,10 +164,7 @@ impl App {
         rest.route(GRAPHQL_PATH, graphql_route.with_state(schema))
             // Inside the limits on requests, so that a request past one
             // asks no cache about its caller's window, and opens none.
-            .route_layer(middleware::from_fn_with_state(
-                self.read_your_writes,
-                read_your_writes::follow_writes,
-            ))
+            .route_layer(middleware::from_fn(read_your_writes::follow_writes))
             // Inside the limits on requests, which so count these too.
             .route_layer(middleware::from_fn(auth::refuse_without_account))
             // Every route above, once its caller is known, and only those:
@@ -205,6 +204,13 @@ impl App {
                     // preflight needs neither, and every answer, a 503 or a
                     // refused token included, tells the browser it may read it.
                     .option_layer(cors)
+                    // Outside the timeout, which a slow cache could otherwise
+                    // use up once a write is saved, so that its caller got a
+                    // 503 for it.
+                    .layer(middleware::from_fn_with_state(
+                        self.read_your_writes,
+                        read_your_writes::open_windows,
+                    ))
                     .layer(middleware::from_fn_with_state(
                         self.request_timeout,
                         time_out,
@@ -313,21 +319,21 @@ fn cors(origins: Vec<HeaderValue>) -> Option<CorsLayer> {
 /// The operations share one `web::CostlyCalls`, so the request runs one
 /// field that checks a password or sends an email.
 ///
-/// A request that holds a mutation says that it may have written
-/// ([`Wrote`]), so that its caller's next reads go to the writers: its
-/// `POST` alone does not tell, as a query comes in one as well. Where they
-/// do ([`FollowsWrites`]), it reads from the writers itself, every operation
-/// of its batch included.
+/// A request that holds a mutation says that it may write, so that its
+/// caller's next reads go to the writers ([`Follows`]): its `POST` alone does
+/// not tell, as a query comes in one as well. It then reads from the writers
+/// itself, every operation of its batch included.
 async fn graphql(
     State(schema): State<AppSchema>,
     CurrentActor(actor): CurrentActor,
-    follows_writes: Option<Extension<FollowsWrites>>,
+    follows: Option<Extension<Follows>>,
     web::Bytes(body): web::Bytes,
-) -> Result<Response, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let mut operations = read_operations(&body).await?;
-    let mutates = holds_mutation(&mut operations);
+    let from_writer = holds_mutation(&mut operations)
+        && follows.is_some_and(|Extension(follows)| follows.writes(&actor));
     let execution = schema.execute_batch(operations.data(actor).data(CostlyCalls::default()));
-    let response: GraphQLResponse = if mutates && follows_writes.is_some() {
+    let response: GraphQLResponse = if from_writer {
         reading_from_writer(execution).await
     } else {
         execution.await
@@ -335,13 +341,8 @@ async fn graphql(
     .into();
     // Each answer is the caller's own, and some carry tokens or a new
     // client secret: no cache may keep one, as over REST.
-    let mut response = (
+    Ok((
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         response,
-    )
-        .into_response();
-    if mutates {
-        response.extensions_mut().insert(Wrote);
-    }
-    Ok(response)
+    ))
 }
