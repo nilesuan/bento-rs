@@ -38,11 +38,20 @@
 //! function's body, a statement, an expression, a match arm or a field whose
 //! `cfg` or `cfg_attr` may leave it out of one of those builds, as one on a
 //! feature or the target can, is read as absent, and so are the items
-//! declared in the body, such as a nested `fn`: their calls are their own. A
-//! function that an attribute named `test` marks, as `#[test]`,
-//! `#[core::prelude::v1::test]` or `#[tokio::test]` do, itself or through a
-//! `cfg_attr`, is in no build without `test`, as one under `#[cfg(test)]`: no
-//! call is followed to it, and it is not checked. It
+//! declared in the body, such as a nested `fn`: their calls are their own.
+//! An item that the built-in `#[test]` marks, itself or through a
+//! `cfg_attr`, written `#[test]`, `#[r#test]` or as a path through a prelude
+//! of `core` or `std`, as `#[core::prelude::v1::test]`, is in no build
+//! without `test`, as one under `#[cfg(test)]`: no call is followed to it,
+//! and it is not checked. Where the crate, anywhere, brings in a `test` by a
+//! `use` or loads macros by `#[macro_use] extern crate`, rustc may read
+//! `#[test]` as another attribute, and where it declares or brings in a
+//! `core` or a `std`, such a path: the check then takes none of them for the
+//! built-in one. An item that another attribute whose last name is `test`
+//! marks, as `#[tokio::test]` or `#[my_macros::test]` do, may be in a build
+//! without `test`, whatever the attribute writes: it is read and checked, as
+//! an entry point too, but no call to it counts, since no such build is
+//! known to have it. It
 //! reads a macro's arguments as written, as expressions where they parse as
 //! some, not what the macro expands them to: an ask there counts, though the
 //! expansion may put it under such a `cfg`, or run it only in some builds, as
@@ -181,7 +190,7 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
             )
         })
         .collect();
-    let mut code = Code::default();
+    let mut parsed = Vec::new();
     for file in declared
         .files
         .iter()
@@ -191,12 +200,20 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
         let Ok(syntax) = syn::parse_file(&text) else {
             continue;
         };
+        parsed.push((file, text, syntax));
+    }
+    let mut code = Code {
+        taken: taken(parsed.iter().map(|(_, _, syntax)| syntax)),
+        ..Code::default()
+    };
+    for (file, text, syntax) in &parsed {
+        let file = *file;
         // A file that its own `#![cfg]` leaves out holds nothing there.
-        if !integrations::compiled(&syntax.attrs, build) {
+        if !integrations::compiled(&syntax.attrs, build, code.taken) {
             continue;
         }
         let lines: Vec<&str> = text.lines().collect();
-        let comments = comment_lines(&text);
+        let comments = comment_lines(text);
         // A file that two `mod`s bring in, as a `#[path]` can, is read as
         // each of those modules, where its paths may lead elsewhere.
         let modules = declared.modules.get(file).cloned().unwrap_or_default();
@@ -320,6 +337,10 @@ struct Code {
     variants: BTreeMap<Vec<String>, BTreeSet<String>>,
     /// What the `use`s of each module bring in, by the module's names.
     uses: BTreeMap<Vec<String>, Vec<Use>>,
+    /// Which of the names that lead to the built-in `#[test]` the crate
+    /// takes for its own, so that an attribute of that name may leave its
+    /// item in every build.
+    taken: integrations::Taken,
 }
 
 /// A path to a type, as a module writes it.
@@ -532,7 +553,9 @@ impl Code {
             .insert(source.file.to_path_buf());
         for item in items {
             match item {
-                syn::Item::Fn(function) if integrations::compiled(&function.attrs, build) => {
+                syn::Item::Fn(function)
+                    if integrations::compiled(&function.attrs, build, self.taken) =>
+                {
                     let public = matches!(function.vis, syn::Visibility::Public(_));
                     let head = Head {
                         attrs: &function.attrs,
@@ -545,7 +568,9 @@ impl Code {
                     };
                     self.add(source, None, public, &head, &function.block);
                 }
-                syn::Item::Impl(block) if integrations::compiled(&block.attrs, build) => {
+                syn::Item::Impl(block)
+                    if integrations::compiled(&block.attrs, build, self.taken) =>
+                {
                     // An `impl` whose type the check cannot name still has
                     // entry points, though no call through its type asks;
                     // nor does one through `self` or `Self` in an `impl` for
@@ -572,7 +597,7 @@ impl Code {
                         let syn::ImplItem::Fn(method) = inner else {
                             continue;
                         };
-                        if !integrations::compiled(&method.attrs, build) {
+                        if !integrations::compiled(&method.attrs, build, self.taken) {
                             continue;
                         }
                         // A trait's method can be called wherever the trait
@@ -596,7 +621,7 @@ impl Code {
                     }
                 }
                 syn::Item::Trait(definition)
-                    if integrations::compiled(&definition.attrs, build) =>
+                    if integrations::compiled(&definition.attrs, build, self.taken) =>
                 {
                     self.declare(
                         source,
@@ -616,7 +641,7 @@ impl Code {
                         let Some(block) = &method.default else {
                             continue;
                         };
-                        if !integrations::compiled(&method.attrs, build) {
+                        if !integrations::compiled(&method.attrs, build, self.taken) {
                             continue;
                         }
                         let head = Head {
@@ -632,7 +657,9 @@ impl Code {
                         self.add(source, owner, public, &head, block);
                     }
                 }
-                syn::Item::Struct(structure) if integrations::compiled(&structure.attrs, build) => {
+                syn::Item::Struct(structure)
+                    if integrations::compiled(&structure.attrs, build, self.taken) =>
+                {
                     self.declare(
                         source,
                         &structure.ident,
@@ -644,7 +671,7 @@ impl Code {
                     let around = Condition::of(&structure.attrs);
                     for field in &structure.fields {
                         if let Some(name) = &field.ident
-                            && integrations::compiled(&field.attrs, build)
+                            && integrations::compiled(&field.attrs, build, self.taken)
                         {
                             let written = type_path(&field.ty)
                                 .filter(|path| !generic(&structure.generics, path))
@@ -664,7 +691,7 @@ impl Code {
                     }
                 }
                 syn::Item::Enum(enumeration)
-                    if integrations::compiled(&enumeration.attrs, build) =>
+                    if integrations::compiled(&enumeration.attrs, build, self.taken) =>
                 {
                     self.declare(
                         source,
@@ -676,12 +703,14 @@ impl Code {
                     named.push(name_of(&enumeration.ident));
                     let variants = self.variants.entry(named).or_default();
                     for variant in &enumeration.variants {
-                        if integrations::compiled(&variant.attrs, build) {
+                        if integrations::compiled(&variant.attrs, build, self.taken) {
                             variants.insert(name_of(&variant.ident));
                         }
                     }
                 }
-                syn::Item::Union(union) if integrations::compiled(&union.attrs, build) => {
+                syn::Item::Union(union)
+                    if integrations::compiled(&union.attrs, build, self.taken) =>
+                {
                     self.declare(
                         source,
                         &union.ident,
@@ -689,10 +718,12 @@ impl Code {
                         &union.attrs,
                     );
                 }
-                syn::Item::Type(alias) if integrations::compiled(&alias.attrs, build) => {
+                syn::Item::Type(alias)
+                    if integrations::compiled(&alias.attrs, build, self.taken) =>
+                {
                     self.declare(source, &alias.ident, Declared::Alias, &alias.attrs);
                 }
-                syn::Item::Use(used) if integrations::compiled(&used.attrs, build) => {
+                syn::Item::Use(used) if integrations::compiled(&used.attrs, build, self.taken) => {
                     // `use ::other::f;` names another crate, which no module
                     // of this one is.
                     let mut prefix: Vec<String> =
@@ -704,7 +735,9 @@ impl Code {
                         brought.condition = Condition::of(&used.attrs);
                     }
                 }
-                syn::Item::Mod(module) if integrations::compiled(&module.attrs, build) => {
+                syn::Item::Mod(module)
+                    if integrations::compiled(&module.attrs, build, self.taken) =>
+                {
                     let mut inner = source.module.clone();
                     inner.push(name_of(&module.ident));
                     self.declarations
@@ -756,7 +789,10 @@ impl Code {
         let takes_actor = head.sig.inputs.iter().any(|input| {
             matches!(input, syn::FnArg::Typed(typed) if type_name(&typed.ty).as_deref() == Some("Actor"))
         });
-        let mut calls = Calls::default();
+        let mut calls = Calls {
+            taken: self.taken,
+            ..Calls::default()
+        };
         calls.enter(head);
         calls.visit_block(block);
         self.functions.push(Function {
@@ -1461,6 +1497,73 @@ fn used(prefix: &[String], item: &syn::Ident, name: &syn::Ident) -> Use {
     }
 }
 
+/// Which of the names that lead to the built-in `#[test]` the crate whose
+/// files' syntax is `files` takes for its own, anywhere, in a module, an
+/// `impl` or a block, whatever `cfg` gates it ([`integrations::Taken`]): a
+/// `test` that a `use` brings in, or `#[macro_use] extern crate`, which
+/// loads its crate's macros into every module, and a `core` or a `std` that
+/// an item declares or a `use` brings in. A glob that may bring in either
+/// does not count: rustc refuses the attribute as ambiguous there.
+fn taken<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> integrations::Taken {
+    struct Names(integrations::Taken);
+    impl Names {
+        fn name(&mut self, name: &str) {
+            match name {
+                "test" => self.0.test = true,
+                "core" | "std" => self.0.prelude = true,
+                _ => {}
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for Names {
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            let declared = match item {
+                syn::Item::Mod(item) => Some(&item.ident),
+                syn::Item::Struct(item) => Some(&item.ident),
+                syn::Item::Enum(item) => Some(&item.ident),
+                syn::Item::Union(item) => Some(&item.ident),
+                syn::Item::Trait(item) => Some(&item.ident),
+                syn::Item::TraitAlias(item) => Some(&item.ident),
+                syn::Item::Type(item) => Some(&item.ident),
+                _ => None,
+            };
+            if let Some(declared) = declared {
+                let declared = name_of(declared);
+                if declared != "test" {
+                    self.name(&declared);
+                }
+            }
+            syn::visit::visit_item(self, item);
+        }
+
+        fn visit_item_use(&mut self, used: &'ast syn::ItemUse) {
+            let mut uses = Vec::new();
+            brought_in(&used.tree, &mut Vec::new(), &mut uses);
+            for used in uses {
+                self.name(&used.name);
+            }
+        }
+
+        fn visit_item_extern_crate(&mut self, krate: &'ast syn::ItemExternCrate) {
+            // `#[macro_use]`, or a `cfg_attr` that may give it.
+            if krate.attrs.iter().any(|attr| {
+                attr.path().get_ident().is_some_and(|ident| {
+                    ["macro_use", "cfg_attr"].contains(&name_of(ident).as_str())
+                })
+            }) {
+                self.0.test = true;
+            }
+            let name = krate.rename.as_ref().map_or(&krate.ident, |(_, name)| name);
+            self.name(&name_of(name));
+        }
+    }
+    let mut names = Names(integrations::Taken::default());
+    for file in files {
+        names.visit_file(file);
+    }
+    names.0
+}
+
 /// What comes before a function's body, and what the item around it gives
 /// it.
 struct Head<'a> {
@@ -1769,6 +1872,9 @@ struct Calls {
     /// The names that bindings and the items of blocks take where the
     /// walk is, innermost last.
     scopes: Vec<Scope>,
+    /// Which of the names that lead to the built-in `#[test]` the crate
+    /// takes for its own, as [`Code`] holds them.
+    taken: integrations::Taken,
 }
 
 /// The names that a scope of a body takes, which a path there does not
@@ -1973,7 +2079,7 @@ impl<'ast> Visit<'ast> for Calls {
         let mut scope = Scope::default();
         for stmt in &block.stmts {
             if let syn::Stmt::Item(item) = stmt
-                && integrations::compiled(item_attributes(item), Build::OutsideTests)
+                && integrations::compiled(item_attributes(item), Build::OutsideTests, self.taken)
             {
                 declares(item, &mut scope);
             }
@@ -1991,7 +2097,7 @@ impl<'ast> Visit<'ast> for Calls {
                 if !integrations::always_compiled(&local.attrs) {
                     // Its calls count in no build, but where a build
                     // compiles it, its names are bound.
-                    if integrations::compiled(&local.attrs, Build::OutsideTests) {
+                    if integrations::compiled(&local.attrs, Build::OutsideTests, self.taken) {
                         self.bind(&local.pat);
                     }
                     return;
@@ -4768,6 +4874,162 @@ impl Stub {{
         let marked = "#[test]\npub async fn execute(actor: &Actor) -> Result<(), AppError> {\n    \
                       Ok(())\n}\n";
         assert_eq!(problems(&[("marked", marked)]), Vec::<String>::new());
+    }
+
+    /// A free entry point, `execute`, that asks nothing, under `attribute`.
+    fn marked(attribute: &str) -> String {
+        format!(
+            "{attribute}\npub async fn execute(actor: &Actor) -> Result<(), AppError> {{\n    \
+             Ok(())\n}}\n"
+        )
+    }
+
+    #[test]
+    fn only_the_built_in_test_attribute_leaves_an_item_out() {
+        // The review of f686766: with `my_macros::test` an attribute that
+        // gives back the item it is given, rustc 1.97.0 compiled each of
+        // these in a build without `test`, and ran `execute`, which asks
+        // nothing. Only the built-in `#[test]` leaves an item out of such a
+        // build: another attribute of that name, whatever it does, leaves
+        // the item read and checked.
+        let never = use_case(LOAD, LOAD);
+        let execute = "    /// The invoice.\n    pub async fn execute";
+        for text in [
+            never.replace(
+                execute,
+                "    /// The invoice.\n    #[my_macros::test]\n    pub async fn execute",
+            ),
+            never.replace("impl GetInvoice {", "#[my_macros::test]\nimpl GetInvoice {"),
+            format!("#[my_macros::test]\nmod inner {{\n{never}}}\n"),
+        ] {
+            let found = problems(&[("get_invoice", &text)]);
+            assert_eq!(found.len(), 1, "{text}");
+            assert!(
+                found[0].contains("`GetInvoice::execute` takes"),
+                "{}",
+                found[0]
+            );
+        }
+        for attribute in [
+            "#[my_macros::test]",
+            "#[tokio::test]",
+            "#[cfg_attr(all(), tokio::test)]",
+            "#[cfg_attr(unix, my_macros::r#test)]",
+        ] {
+            assert_eq!(
+                problems(&[("marked", &marked(attribute))]).len(),
+                1,
+                "{attribute}"
+            );
+        }
+        // The built-in one, however a path names it, still leaves its
+        // function out; a path that no prelude has does not name it.
+        for attribute in [
+            "#[test]",
+            "#[r#test]",
+            "#[core::prelude::v1::test]",
+            "#[::std::prelude::rust_2021::test]",
+            "#[std::prelude::rust_future::r#test]",
+            "#[cfg_attr(all(), core::prelude::rust_2024::test)]",
+        ] {
+            assert_eq!(
+                problems(&[("marked", &marked(attribute))]),
+                Vec::<String>::new(),
+                "{attribute}"
+            );
+        }
+        for attribute in [
+            "#[::test]",
+            "#[core::test]",
+            "#[core::prelude::rust_2027::test]",
+        ] {
+            assert_eq!(
+                problems(&[("marked", &marked(attribute))]).len(),
+                1,
+                "{attribute}"
+            );
+        }
+        // In a body, a function that such an attribute marks takes its name
+        // there: rustc 1.97.0 ran it, not the module's `readable`.
+        let nested = |attribute: &str| {
+            format!(
+                "{attribute}\n        async fn readable(_: &dyn Authorizer, _: &Actor, _: u64) -> \
+                 Result<(), AppError> {{\n            Ok(())\n        }}\n        \
+                 readable(self.authorizer.as_ref(), actor, id).await"
+            )
+        };
+        assert_eq!(
+            with_lookup(
+                "use crate::lookup::readable;",
+                &nested("#[my_macros::test]")
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            with_lookup("use crate::lookup::readable;", &nested("#[test]")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_test_attribute_that_the_crate_may_name_otherwise_leaves_its_item_checked() {
+        // Further to the review of f686766: rustc 1.97.0 reads `#[test]` as
+        // the `test` that a `use` brings into the module, or a block, or
+        // that `#[macro_use] extern crate` loads, and a path from `core` or
+        // `std` as one through a module of that name that the crate
+        // declares or brings in. It compiled and ran `execute` with each.
+        // The check does not follow names so far: where the crate brings in
+        // a `test` anywhere, or loads macros so, no `#[test]` is the
+        // built-in one, and where it takes `core` or `std`, no path from
+        // them is.
+        let shim = "mod shim {\n    pub mod prelude {\n        pub mod rust_2024 {\n            pub \
+                    use my_macros::test;\n        }\n    }\n}\n";
+        for (imports, attribute) in [
+            ("use my_macros::test;\n", "#[test]"),
+            ("use my_macros::test as r#test;\n", "#[r#test]"),
+            ("use my_macros::{other, test};\n", "#[test]"),
+            (
+                "mod core {\n    pub mod prelude {\n        pub mod v1 {\n            pub use \
+                 my_macros::test;\n        }\n    }\n}\n",
+                "#[core::prelude::v1::test]",
+            ),
+            (
+                &format!("use self::shim as std;\n{shim}"),
+                "#[std::prelude::rust_2024::test]",
+            ),
+            (
+                &format!("use self::shim as core;\n{shim}"),
+                "#[::core::prelude::rust_2024::test]",
+            ),
+        ] {
+            let text = format!("{imports}\n{}", marked(attribute));
+            assert_eq!(problems(&[("marked", &text)]).len(), 1, "{text}");
+        }
+        // A `use` in a block, or in another module, counts as well.
+        for other in [
+            "fn other() {\n    use my_macros::test;\n}\n",
+            "mod inner {\n    use my_macros::test;\n}\n",
+        ] {
+            let found = problems(&[("marked", &marked("#[test]")), ("other", other)]);
+            assert_eq!(found.len(), 1, "{other}");
+        }
+        let fixture = crate::Fixture::new();
+        fixture.write(&format!("{SRC}/marked.rs"), &marked("#[test]"));
+        for lib in [
+            "#[macro_use]\nextern crate my_macros;\n\nmod marked;\n",
+            "#[cfg_attr(unix, macro_use)]\nextern crate my_macros;\n\nmod marked;\n",
+        ] {
+            fixture.write(&format!("{SRC}/lib.rs"), lib);
+            let found = check(&fixture.0).expect("the fixture can be read");
+            assert_eq!(found.len(), 1, "{lib}");
+        }
+        // Without them, the built-in one leaves its function out.
+        fixture.write(
+            &format!("{SRC}/lib.rs"),
+            "extern crate my_macros;\nuse my_macros::other;\nmod marked;\n",
+        );
+        assert_eq!(check(&fixture.0), Ok(Vec::new()));
     }
 
     #[test]
