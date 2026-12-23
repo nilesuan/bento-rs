@@ -36,6 +36,7 @@ pub struct Made {
 
 const AUTHORIZATION: &str = "modules/warehouse/domain/src/authorization.rs";
 const APPLICATION: &str = "modules/warehouse/application/src/lib.rs";
+const USE_CASE: &str = "modules/warehouse/application/src/buff_up_tiny_widget.rs";
 const REST: &str = "modules/warehouse/api/src/rest.rs";
 const GRAPHQL: &str = "modules/warehouse/api/src/graphql.rs";
 const REFUSALS: &str = "server/tests/api/refusals.rs";
@@ -253,7 +254,7 @@ pub fn write(root: &Path, module: &str, use_case: &str) -> Result<Made, String> 
         .with(&word("buff_up").third_person(), &verb.third_person())
         .with_text("<row-id>", &row_id);
 
-    let file = names.fill("modules/warehouse/application/src/buff_up_tiny_widget.rs");
+    let file = names.fill(USE_CASE);
     if root.join(&file).exists() {
         return Err(format!("{file} is there already"));
     }
@@ -297,7 +298,7 @@ pub fn write(root: &Path, module: &str, use_case: &str) -> Result<Made, String> 
             .get(name)
             .ok_or_else(|| format!("xtask/templates/{} has no {name}.tmpl", kind.folder))
     };
-    plan.create(&file, template("use_case.rs")?)?;
+    plan.create(USE_CASE, template("use_case.rs")?)?;
     if new_action {
         for (path, at, addition) in ACTION {
             plan.add(path, *at, addition)?;
@@ -471,6 +472,23 @@ mod tests {
         // Reading and deleting one share a path, though the document, which
         // the snapshots' tests write, has neither yet.
         assert_eq!(counts(&copy), [paths + 3, operations + 4]);
+        assert_eq!(copy.new_violations(), [""; 0]);
+    }
+
+    /// The templates' own words go in the place of theirs, once.
+    #[test]
+    fn what_a_module_keeps_may_hold_the_templates_names() {
+        let copy = Fixture::of_workspace();
+        new_module::write(
+            &copy.0,
+            "menagerie",
+            Some("warehouse_okapi"),
+            UtcDateTime::UNIX_EPOCH,
+        )
+        .expect("a module");
+        let made = write(&copy.0, "menagerie", "BuffUpWarehouseOkapi").expect("a use case");
+        let file = "modules/menagerie/application/src/buff_up_warehouse_okapi.rs";
+        assert_eq!(made.written.new, [PathBuf::from(file)]);
         assert_eq!(copy.new_violations(), [""; 0]);
     }
 
