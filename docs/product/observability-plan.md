@@ -107,6 +107,10 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `AUTH_JWT_PREVIOUS_SECRETS is set: …`, once at each start but `migrate`'s while it lists a secret, since whoever knows one can sign a token for any user | `listed` (how many, never which) | [modules.rs] |
 | WARN | `the identity module's cache server may evict keys when it runs out of memory, …`, once as `serve` and `work` start, when the server names a `maxmemory-policy` other than `noeviction` | `policy` | [modules.rs] |
 | WARN | `the eviction policy of the identity module's cache server could not be read: …`, once as `serve` and `work` start, when the server refuses `CONFIG`, as ElastiCache and MemoryDB do, or does not answer | none | [modules.rs] |
+| WARN | `the identity module's cache server did not answer as this process started, so whether the list of revoked access tokens can be read there was not checked: …`, once as `serve` and `work` start, where this server keeps the accounts | `cache` (its variable), `error` | [modules.rs] |
+| WARN | `the list of revoked access tokens begins again: …`, once for each restart, failover, restore or loss of data of the identity module's cache server, and on a new one; every client then refreshes once, after one 401 | none | [revoked_tokens.rs] |
+| WARN | `the list of revoked access tokens begins again for this instance alone: …`, once for each instance, when that server refuses to write as well, as one that has just taken over may; every client then refreshes once for each instance it reaches, until the server writes again | none | [revoked_tokens.rs] |
+| ERROR | `the list of revoked access tokens began later than this instance's clock has it: …`, when that is too far ahead to wait for, more than 4 seconds, as an instance issues a token, once for each time the list begins so: every token it issues is refused until its clock gets there ([RB-07](runbook.md#rb-07-a-dependency-is-down)) | `ahead_secs` | [revoked_tokens.rs] |
 | WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that counts attempts was not checked: …`, once as `serve` and `work` start, where this server keeps the accounts and a limit on attempts is on | `cache` (its variable), `error` | [attempts.rs] |
 | WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that counts requests was not checked: …`, once as `serve` starts, once a limit on requests is on, unless an identity provider keeps the accounts | `cache` (its variable), `error` | [rate_limits.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
@@ -114,7 +118,7 @@ On stdout the spans are `request` and `job`; `trace_id` is set only while traces
 | WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |
 | WARN | `could not send the last traces` (or `metrics`, `logs`) | `error` | [telemetry.rs] |
 
-Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`.
+Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`. The table does not hold every event: for the others, such as some of what the RabbitMQ and SQS adapters log, read the code.
 
 ### What is not measured
 
@@ -260,6 +264,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [error.rs]: ../../shared/web/src/error.rs
 [provider.rs]: ../../modules/identity/application/src/provider.rs
 [oidc.rs]: ../../modules/identity/infrastructure/src/oidc.rs
+[revoked_tokens.rs]: ../../modules/identity/infrastructure/src/revoked_tokens.rs
 [senders.rs]: ../../modules/notifications/infrastructure/src/senders.rs
 [deliver_due.rs]: ../../modules/notifications/application/src/deliver_due.rs
 [outbox.rs]: ../../modules/notifications/infrastructure/src/postgres.rs
