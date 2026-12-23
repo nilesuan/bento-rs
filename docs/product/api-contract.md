@@ -202,7 +202,7 @@ A deletion of someone else's file, by an admin or anyone else a policy lets dele
 
 Each answer about a feature carries its rollout's `version`, opaque text, null while the rollout was never set. A change that sends it back unchanged, as `expectedVersion`, is saved only while the rollout is still at that version, and otherwise answers 409 `features.changed_concurrently`, `CONFLICT` over GraphQL, and changes nothing; text that is not a version, such as `updatedAt`, answers 422 `features.invalid_version`. Without `expectedVersion`, or with null, a change replaces whatever is set, so a change decided on a rollout never set, whose `version` is null, is not checked ([ADR 0083](../adr/0083-refuse-a-rollout-change-made-from-a-stale-read.md)). Send it, and select `version` over GraphQL, only once every instance runs a release that takes them: an earlier one refuses both.
 
-Each rollout set saves a record of who set it and when, in the same transaction ([ADR 0049](../adr/0049-record-every-admin-action.md)). Admins read it in [the one list](#audit), at `GET /audit/changes`, as `features:UpdateFeature` on `urn:bento::features:feature/<name>`. The record does not hold the rollout.
+Each rollout set saves a record of who set it and when, in the same transaction ([ADR 0049](../adr/0049-record-every-admin-action.md)). Admins read it in [the one list](#audit), at `GET /audit/changes`, as `features:UpdateFeature` on `urn:bento::features:feature/<name>`; those of `bento set-rollout`, which calls the same use case from a shell, have the system as their actor. The record does not hold the rollout.
 
 ### Jobs
 

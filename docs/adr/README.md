@@ -33,7 +33,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039, 0102 and 0103 |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096 and 0104 |
-| [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted |
+| [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted; amended by 0128 |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted |
 | [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043 and 0053 |
 | [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted; amended by 0048 and 0102 |
@@ -135,3 +135,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0123](0123-serve-http1-only.md) | Serve HTTP/1 only, so that an idle HTTP/2 connection cannot hold a connection-cap slot (amends 0098) | accepted |
 | [0124](0124-keep-a-jobs-trace-without-its-callers-baggage.md) | Keep a job's trace without its caller's baggage | accepted |
 | [0126](0126-a-modules-migrations-go-with-the-module.md) | Let a module's migrations go with the whole module, and only then (amends 0027 and 0032) | accepted |
+| [0128](0128-set-a-rollout-from-the-command-line-never-from-configuration.md) | Set a rollout from the command line, as the system, and never from configuration | accepted |

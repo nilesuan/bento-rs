@@ -51,7 +51,9 @@
 //! `DATABASE_RUN_MIGRATIONS` says, and runs while the identity provider and
 //! RabbitMQ are down, but for `retry`, which queues a job and says that it
 //! cannot. Its errors start with their code, and a call that is not whole gets
-//! its usage before it reaches anything.
+//! its usage before it reaches anything. `set-rollout` never migrates either,
+//! runs while both are down, prints the rollout that it set, and refuses a
+//! rollout that is not one, with its usage, before it reaches anything.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -865,6 +867,86 @@ mod binary {
                 "{call}: {stderr}"
             );
         }
+    }
+
+    #[test]
+    fn set_rollout_prints_its_usage_for_a_call_that_is_not_whole() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: arguments are read before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        for (args, why) in [
+            (&["set-rollout"][..], ""),
+            (&["set-rollout", "orders:Reorder"], ""),
+            (
+                &["set-rollout", "orders:Reorder", r#"{"everybody": true}"#],
+                "unknown field `everybody`",
+            ),
+        ] {
+            let output = run_binary(args, nowhere, dir.path(), dir.path());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("usage: bento set-rollout <feature>"),
+                "{args:?}: {stderr}"
+            );
+            assert!(stderr.contains(why), "{args:?}: {stderr}");
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn set_rollout_runs_while_the_provider_and_rabbitmq_are_down_and_never_migrates() {
+        let database = Database::create(
+            "set_rollout",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let down = Down::new();
+        let env: Vec<_> = down
+            .provider()
+            .into_iter()
+            .chain(down.broker())
+            .chain([("DATABASE_RUN_MIGRATIONS", "true")])
+            .collect();
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
+        let set = |rollout: &str| {
+            let output = run(&["set-rollout", "orders:Reorder", rollout]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{rollout}: {stderr}");
+            serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .expect("nothing but the feature")
+        };
+
+        // On a new database there is no feature to set, and it makes nothing.
+        let new = run(&["set-rollout", "orders:Reorder", "{}"]);
+        assert_eq!(new.status.code(), Some(1));
+        assert_eq!(count(&database, SCHEMAS), 0, "it migrated");
+
+        let migrate = run(&["migrate"]);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+
+        let on = set(r#"{"percent": 10}"#);
+        assert_eq!(on["name"], "orders:Reorder");
+        assert_eq!(on["rollout"]["percent"], 10);
+        let saved =
+            "SELECT percent::bigint FROM features.rollouts WHERE feature = 'orders:Reorder'";
+        assert_eq!(count(&database, saved), 10);
+
+        let off = set("{}");
+        assert_eq!(off["rollout"]["percent"], 0);
+        assert_eq!(count(&database, saved), 0);
+
+        // One that no module declares is refused as the API refuses it.
+        let unknown = run(&["set-rollout", "orders:Refunds", r#"{"everyone": true}"#]);
+        let stderr = String::from_utf8_lossy(&unknown.stderr);
+        assert_eq!(unknown.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Error: features.unknown_feature: no feature has that name"),
+            "{stderr}"
+        );
     }
 
     #[test]

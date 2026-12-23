@@ -16,14 +16,14 @@ None of these procedures, written from the code at `c615b15`, has been exercised
 
 ## Purpose and trigger
 
-RB-01 to RB-09 follow, each with its trigger. RB-07 is urgent, and so is RB-06 when every email fails. RB-01, RB-02 and RB-09 are planned, and RB-03 and RB-04 only diagnose.
+RB-01 to RB-10 follow, each with its trigger. RB-07 is urgent, and so are RB-06 when every email fails, and RB-10. RB-01, RB-02 and RB-09 are planned, and RB-03 and RB-04 only diagnose.
 
 The commands are for 0.1.0 on Docker. In development, use `cargo run -p server -- <command>`. C-SERVE, C-WORK and C-CLI are the [C4 model](c4.md)'s `bento serve`, `bento work` and one-off commands. No alerts ship ([observability plan](observability-plan.md)). For a suspected security incident, start with [Cybersecurity procedure selection](#cybersecurity-procedure-selection). The owner is the project's operator, and the Maintainer in the template. Backup: Unknown.
 
 ## Prerequisites and safety boundaries
 
 - **Access:** the platform, to run the image, read logs and restart; the secret store; `curl`, `jq` and `psql` with read access; and `aws` or `rabbitmqctl` where used. Writes need the project's change authority: Unknown.
-- **Target:** confirm the environment, and use the service's image. One-off commands install their own version's built-ins, and migrate while `DATABASE_RUN_MIGRATIONS=true`, but for `dead-jobs`, which never migrates, and `migrations` and `routes`, which change nothing. Where the instances connect as a role that may only read and write rows ([two database roles](build-and-deployment.md#two-database-roles)), `migrate` and `migrations` run with the migration role's database URLs, and the other commands with the instances' settings, `DATABASE_RUN_MIGRATIONS=false` among them.
+- **Target:** confirm the environment, and use the service's image. One-off commands install their own version's built-ins, and migrate while `DATABASE_RUN_MIGRATIONS=true`, but for `dead-jobs` and `set-rollout`, which never migrate, and `migrations` and `routes`, which change nothing. Where the instances connect as a role that may only read and write rows ([two database roles](build-and-deployment.md#two-database-roles)), `migrate` and `migrations` run with the migration role's database URLs, and the other commands with the instances' settings, `DATABASE_RUN_MIGRATIONS=false` among them.
 - **Stop** when an observation differs from the one expected. Migrations, deletions and revocations cannot be undone.
 - **Evidence** goes in the project's incident record, without email bodies ([KI-04](known-issues.md)), tokens or connection strings.
 - **Logs:** RB-04 reads the JSON log lines that the image writes (`LOG_FORMAT=json`). A service that logs with `LOG_FORMAT=pretty` gives it nothing to match, and no error: set `LOG_FORMAT=json` and restart before using it.
@@ -206,6 +206,16 @@ The other direction is the same, with `aws s3 sync s3://<bucket>/<prefix> <direc
 
 **Verify:** RB-03, an upload and a download, and a test file's deletion, which runs `job files:DeleteContent` from the new queue to `done`.
 
+### RB-10 Turn a feature off
+
+**Use** when a feature that is on for someone goes wrong. It takes no deploy and no token, and works while the API or the identity provider is down. With Postgres down, every feature is off already. NOT RUN: [`commands.rs`](../../server/tests/commands.rs) runs the command, and [`features.rs`](../../server/tests/api/features.rs) what it does to requests.
+
+1. Note who the feature is on for, to turn it on again later: `psql "${FEATURES_DATABASE_URL:-$DATABASE_URL}" -c "SELECT everyone, percent, users FROM features.rollouts WHERE feature = '<feature>'"`, with a feature such as `orders:Reorder`. No row: it was never on, so look for another cause.
+2. `docker run --rm --env-file <env file> <image> set-rollout <feature> '{}'` prints the feature with `"everyone": false`, `"percent": 0` and no `users`. It is off from the next request, on every instance. With an admin's token, `curl -s -X PUT "$API/api/v1/features/<feature>" -H @"$AUTH" -H 'content-type: application/json' -d '{}'` does the same, and the record then names you, not `system`.
+3. Once the cause is fixed, set who it is on for again, as in step 2 with a rollout in place of `{}`: a small share first, `'{"percent": 1}'`, or what step 1 showed.
+
+**Verify:** a request that needs the feature answers 404 with `feature.unavailable`, and `GET /api/v1/audit/changes?resource=urn:bento::features:feature/<feature>` lists the change.
+
 ## Roll back or escalate
 
 - Each procedure says how to undo it. Deployments follow [Failure and recovery](build-and-deployment.md#failure-and-recovery). There are no down migrations, a restored backup loses later writes, and sent emails, deletions and revocations are final.
@@ -230,7 +240,7 @@ RB-03 on every instance is the check: the probes, sign-in and the one list of ch
 | 2026-12-04 | CI (GitHub Actions) | `c615b15`, Postgres 18 | The binary starts, migrates, and answers both probes: part of RB-01 and RB-03 | PASS | CI run 47364609118, `the_binary_exports_traces_metrics_and_logs_over_otlp` | None |
 | 2026-12-23 | A coding agent, for the Maintainer | `7ecc8d1`, on one machine, not a deployment, with Postgres 16.16 | A role given by address ([below](#cybersecurity-procedure-selection)): steps 1 to 4, on three accounts that `2e40641` had made admins by address, and two more that had been given a role; and the same steps behind a stand-in identity provider, on an account that two identities shared | PASS | [KI-31's closure evidence](known-issues.md#closure-evidence) | None |
 | 2026-12-23 | A coding agent, for the Maintainer | `835a796`, on one machine, not a deployment, with Postgres 16.16 and Redis 7.0 | A leaked secret ([below](#cybersecurity-procedure-selection)): steps 2 to 5, with a backup from before the leak, and step 6's command, with requests from the operator alone, and RB-02's repair of a lockout, after tokens forged with the old secret had made service accounts and client secrets, given and taken away roles, groups and policies, written policies, deleted an admin, and locked the others out. Of step 1, only the new secret: the rest of it, the new backup and a deleted person's return are NOT RUN | PASS | [#334](https://github.com/nilesuan/bento-rs/pull/334) | None |
-| None yet | None | None | RB-01 to RB-09 | NOT RUN | RB-05's API is tested in memory in CI (T-03) | None |
+| None yet | None | None | RB-01 to RB-10 | NOT RUN | RB-05's API is tested in memory in CI (T-03) | None |
 
 ## Use by automation or an agent
 
