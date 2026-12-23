@@ -1,8 +1,8 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use identity_domain::{
-    AccessClaims, AccessTokens, RefreshToken, RefreshTokenRepository, SecretToken, SessionId,
-    Subject,
+    AccessClaims, AccessTokens, RefreshToken, RefreshTokenRepository, RevokedTokens, SecretToken,
+    SessionId, Subject,
 };
 use kernel::{AppError, Clock, TimeDelta, Timestamp};
 use uuid::Uuid;
@@ -106,11 +106,30 @@ impl fmt::Debug for Session {
     }
 }
 
+/// The time to issue an access token at, by a flow that has yet to check, or
+/// make, what the token will name: read once the list of revoked tokens has
+/// begun, so that the list does not refuse the token for its age (ADR 0099).
+///
+/// While the list cannot say that it has, a token is issued all the same,
+/// as signing in and refreshing need only the database: at worst it is
+/// refused once, when the list answers again, or until this instance's clock
+/// gets to where the list began, by a clock far ahead of it.
+pub(crate) async fn issue_time(revoked: &dyn RevokedTokens, clock: &dyn Clock) -> Timestamp {
+    if let Err(err) = revoked.begin().await {
+        tracing::debug!(
+            error = ?err,
+            "the list of revoked access tokens may have yet to begin; a token is issued anyway"
+        );
+    }
+    clock.now()
+}
+
 /// Issues the tokens of a session: shared by sign-up, sign-in and refresh.
 #[derive(Clone)]
 pub(crate) struct SessionIssuer {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     access_tokens: Arc<dyn AccessTokens>,
+    revoked: Arc<dyn RevokedTokens>,
     clock: Arc<dyn Clock>,
     settings: SessionSettings,
 }
@@ -120,15 +139,17 @@ impl SessionIssuer {
         Self {
             refresh_tokens: ports.refresh_tokens.clone(),
             access_tokens: ports.access_tokens.clone(),
+            revoked: ports.revoked_tokens.clone(),
             clock: ports.clock.clone(),
             settings,
         }
     }
 
-    /// The time to issue a session at: read by a flow before it checks, or
-    /// makes, the user's account, and passed to [`issue`](Self::issue).
-    pub(crate) fn now(&self) -> Timestamp {
-        self.clock.now()
+    /// The time to issue a session at ([`issue_time`]): read by a flow
+    /// before it checks, or makes, the user's account, and passed to
+    /// [`issue`](Self::issue).
+    pub(crate) async fn issue_time(&self) -> Timestamp {
+        issue_time(&*self.revoked, &*self.clock).await
     }
 
     /// An access token naming the user, and the next refresh token of the
@@ -180,5 +201,119 @@ impl SessionIssuer {
         self.refresh_tokens
             .revoke_session(session_id, self.clock.now())
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kernel::{Actor, AppError};
+    use uuid::Uuid;
+
+    use crate::{
+        IdentityUseCases, NewClientSecret, Session, SignInInput, SignUpInput,
+        testing::{Harness, PASSWORD},
+    };
+
+    /// The flows that issue an access token.
+    const FLOWS: [&str; 4] = ["sign-up", "sign-in", "refresh", "client credentials"];
+
+    /// Someone who has signed up, and a service account with a secret: what
+    /// each of the flows needs.
+    struct Callers {
+        harness: Harness,
+        ada: Session,
+        etl: Uuid,
+        secret: NewClientSecret,
+    }
+
+    impl Callers {
+        async fn new() -> Self {
+            let harness = Harness::new();
+            let ada = harness.sign_up("ada@example.com").await;
+            let etl = harness.service_account("etl").await;
+            let secret = harness.secret(etl).await;
+            Self {
+                harness,
+                ada,
+                etl,
+                secret,
+            }
+        }
+
+        /// The access token that `flow` gets from `use_cases`.
+        async fn token(
+            &self,
+            use_cases: &IdentityUseCases,
+            flow: &str,
+        ) -> Result<String, AppError> {
+            let (anyone, password) = (Actor::anonymous(), PASSWORD.to_owned());
+            let accounts = use_cases.accounts()?;
+            let session = match flow {
+                "sign-up" => {
+                    let (email, name) = ("grace@example.com".to_owned(), "Grace".to_owned());
+                    let input = SignUpInput {
+                        email,
+                        name,
+                        password,
+                    };
+                    accounts.sign_up.execute(&anyone, input).await?
+                }
+                "sign-in" => {
+                    let email = "ada@example.com".to_owned();
+                    let input = SignInInput { email, password };
+                    accounts.sign_in.execute(&anyone, input).await?
+                }
+                "refresh" => {
+                    accounts
+                        .refresh_session
+                        .execute(&self.ada.refresh_token)
+                        .await?
+                }
+                _ => {
+                    let bought = use_cases
+                        .service_accounts()?
+                        .issue_service_token
+                        .execute(&anyone, &self.etl.to_string(), &self.secret.value)
+                        .await?;
+                    return Ok(bought.access_token);
+                }
+            };
+            Ok(session.access_token)
+        }
+    }
+
+    /// The first call after the list's server restarted may be one that
+    /// issues a token. The client would take a 401 for a token that it has
+    /// just been given for the end of its session.
+    #[tokio::test]
+    async fn a_token_works_at_once_though_the_list_had_yet_to_begin() {
+        let callers = Callers::new().await;
+        for flow in FLOWS {
+            let use_cases = callers.harness.with_revocations_restarted();
+
+            let token = callers.token(&use_cases, flow).await.expect(flow);
+
+            let actor = use_cases.authenticate.execute(&token).await;
+            assert!(actor.is_ok(), "{flow}: its token is refused");
+            let old = use_cases
+                .authenticate
+                .execute(&callers.ada.access_token)
+                .await;
+            assert!(old.is_err(), "{flow}: a token of before the restart works");
+        }
+    }
+
+    /// Requests fail while the list cannot answer, but nobody is kept from
+    /// signing in for when it does.
+    #[tokio::test]
+    async fn a_token_is_issued_though_the_list_cannot_answer() {
+        let callers = Callers::new().await;
+        let use_cases = callers.harness.with_revocations_unreachable();
+        for flow in FLOWS {
+            let token = callers.token(&use_cases, flow).await.expect(flow);
+
+            let later = callers.harness.works(&token).await;
+            assert!(later, "{flow}: its token is refused once the list answers");
+        }
     }
 }

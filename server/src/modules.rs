@@ -903,7 +903,8 @@ impl Modules {
 /// cache server, which every instance shares, or in this process's memory
 /// when there is none, which begins as the process starts. Whether that
 /// server may evict the list's entries, [`check_eviction_policy`] asks, and
-/// whether it runs the list's script, [`check_revocation_script`].
+/// whether it runs the list's script, [`check_revocation_script`], and what
+/// reads the list, [`check_revocation_reads`].
 fn revoked_tokens(cache_server: Option<RedisCache>, clock: &dyn Clock) -> Arc<dyn RevokedTokens> {
     let Some(server) = cache_server else {
         tracing::info!(
@@ -960,11 +961,10 @@ pub async fn check_eviction_policy(cache_server: Option<&RedisCache>) {
 /// revoke would keep working: `serve` and `work`, which use the list, call
 /// it once as they start, and stop on the error it returns, which names the
 /// variable that set the server's URL, never the URL, and what the server
-/// answered. It checks nothing else: not `MGET`, which reads the list, nor
-/// `GET` and `SET` on `identity:revoked:began`, which the list ran before it
-/// had a script. A server that does not answer is no refusal: it warns, and
-/// the command starts. Without a cache server, the list is in this
-/// process's memory, and nothing is run.
+/// answered. It checks nothing else: what reads the list,
+/// [`check_revocation_reads`] runs. A server that does not answer is no
+/// refusal: it warns, and the command starts. Without a cache server, the
+/// list is in this process's memory, and nothing is run.
 pub async fn check_revocation_script(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
     let Some(server) = cache_server else {
         return Ok(());
@@ -977,6 +977,45 @@ pub async fn check_revocation_script(cache_server: Option<&RedisCache>) -> Resul
                 "the identity module's cache server did not answer as this process started, so \
                  whether it runs the script that lists revoked access tokens was not checked: \
                  each sign-out and deletion of a user fails while it does not answer"
+            );
+            Ok(())
+        }
+        outcome => outcome,
+    }
+}
+
+/// Reads the list of revoked access tokens on the identity module's cache
+/// server as the check of a token does, through
+/// [`RedisRevokedTokens::check_reads`]: which run of the server answers,
+/// `INFO` says, and when the list began and on which run, `MGET` reads, with
+/// the entries of a session and a principal that no token carries. Then it
+/// runs the script that begins the list on the run that answers, which
+/// changes nothing where it began there already (ADR 0099). A server that
+/// refuses to be read, as one whose ACL does not allow `INFO`, one of the
+/// `@dangerous` commands, or one in cluster mode, does, or whose `INFO`
+/// names no `run_id`, would fail every request with an access token. One
+/// that refuses the script would leave each instance to begin the list for
+/// itself, so each start of one would refuse every token issued before.
+/// `serve` and `work` call it once as they start, after
+/// [`check_revocation_script`], and stop on the error it returns, as they do
+/// on that one's. `work` reads no token, but shares the server, and its
+/// user, with `serve`. They call it only where this server keeps the
+/// accounts: behind an identity provider, which revokes its own tokens,
+/// nothing reads the list. A server that does not answer, or is a replica,
+/// is no refusal: it warns, and the command starts. Without a cache server,
+/// the list is in this process's memory, and nothing is run.
+pub async fn check_revocation_reads(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
+    let Some(server) = cache_server else {
+        return Ok(());
+    };
+    match RedisRevokedTokens::new(server.clone()).check_reads().await {
+        Err(Unchecked::NoAnswer { cache, error }) => {
+            tracing::warn!(
+                cache = %cache,
+                error,
+                "the identity module's cache server did not answer as this process started, so \
+                 whether the list of revoked access tokens can be read there was not checked: \
+                 each request with an access token fails while it does not answer"
             );
             Ok(())
         }

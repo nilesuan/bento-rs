@@ -109,18 +109,30 @@ jobs:
           read -ra packages <<< "$PACKAGES"
           cargo clippy "${packages[@]}" --all-targets --locked -- -D warnings
       # A new project starts with `cargo xtask rename`, which puts its name
-      # wherever the template's stands. Code that counts on that name's
-      # length, or holds it in an identifier, where a project's may have a
-      # dash, compiles here and not there (#312). It comes last, since it
-      # renames this checkout. A project made from the template is no
-      # template itself, and skips it.
-      - name: Check that a renamed copy compiles
+      # wherever the template's stands, and then pushes. Code that counts on
+      # that name's length, or holds it in an identifier, where a project's
+      # may have a dash, compiles here and not there (#312). A migration that
+      # the rename changed fails there, since the template's are merged
+      # already, and so does what breaks an architecture rule only under the
+      # new name (#324). It comes last, since it renames this checkout. A
+      # project made from the template is no template itself, and skips it.
+      - name: Check a renamed copy
         if: github.event.repository.is_template
         run: |
           read -ra packages <<< "$PACKAGES"
+          # First as it is, so that what fails below comes from the rename.
+          cargo --locked xtask architecture
           cargo --locked xtask rename my-api
+          if ! git diff --exit-code HEAD -- 'modules/*/infrastructure/migrations/*.sql'; then
+            echo "::error::\`cargo xtask rename my-api\` changed a migration, and a merged one never changes: a new project's first push would fail \`cargo xtask migrations\`. Leave the migrations as they are in xtask/src/rename.rs."
+            exit 1
+          fi
           if ! cargo check "${packages[@]}" --all-targets --locked; then
             echo "::error::This compiles, but not once \`cargo xtask rename my-api\` has put my-api wherever the template's name stands. Keep that name out of identifiers, and out of text whose length or bytes the code counts on."
+            exit 1
+          fi
+          if ! cargo --locked xtask architecture; then
+            echo "::error::The architecture check passes here, but not once \`cargo xtask rename my-api\` has put my-api wherever the template's name stands, in files' paths too. Fix here what it names above."
             exit 1
           fi
 

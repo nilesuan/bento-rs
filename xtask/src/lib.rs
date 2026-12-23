@@ -14,6 +14,7 @@ pub mod integrations;
 pub mod links;
 mod metadata;
 pub mod migrations;
+pub mod new_migration;
 pub mod prove;
 pub mod rename;
 pub mod workflows;

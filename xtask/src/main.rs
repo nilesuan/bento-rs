@@ -50,6 +50,13 @@ commands:
     --all           check every migration against the rules, without git,
                     and list the constraints added NOT VALID that no later
                     migration validates
+  new-migration <module> <description>
+                  start a migration of the module: a file named by the
+                  current time in UTC and its description, such as
+                  `add_phone`, for you to fill in. Prints its path
+    --no-transaction
+                    one that runs outside a transaction, for a statement
+                    such as CREATE INDEX CONCURRENTLY
   prove           prove the contracts that crates state in `verus!` blocks,
                   with Verus, which the first run fetches
                   (docs/guides/prove-a-function.md)
@@ -71,6 +78,10 @@ fn main() -> ExitCode {
         }
         ["integrations", "--check", options @ ..] => check_integrations(&root, options),
         ["migrations", options @ ..] => migrations(&root, options),
+        ["new-migration", module, description] => new_migration(&root, module, description, false),
+        ["new-migration", module, description, "--no-transaction"] => {
+            new_migration(&root, module, description, true)
+        }
         ["prove", options @ ..] => prove(&root, options),
         ["architecture"] => match xtask::architecture::check(&root) {
             Ok(violations) if violations.is_empty() => {
@@ -98,11 +109,15 @@ fn main() -> ExitCode {
                 for file in &renamed.files {
                     println!("  {}", file.display());
                 }
+                for (from, to) in &renamed.moved {
+                    println!("  {} -> {}", from.display(), to.display());
+                }
                 println!(
-                    "\nrenamed {} -> {name} in {} files. Next: review `git diff`, rewrite \
-                     README.md for your project, then commit.",
+                    "\nrenamed {} -> {name} in {} files, and moved {}. Next: review `git status` \
+                     and `git diff`, rewrite README.md for your project, then commit.",
                     renamed.from,
-                    renamed.files.len()
+                    renamed.files.len(),
+                    renamed.moved.len()
                 );
                 ExitCode::SUCCESS
             }
@@ -214,6 +229,21 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
         }
     }
     result
+}
+
+fn new_migration(root: &Path, module: &str, description: &str, no_transaction: bool) -> ExitCode {
+    let now = time::UtcDateTime::now();
+    match xtask::new_migration::write(root, module, description, now, no_transaction) {
+        Ok(path) => {
+            println!("{}", path.display());
+            eprintln!("Next: write what it changes, then run `cargo xtask migrations`.");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn prove(root: &Path, options: &[&str]) -> ExitCode {
