@@ -41,7 +41,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0018](0018-keyset-pagination.md) | Page lists by keyset, with opaque cursors | accepted |
 | [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020, amended by 0039, 0040, 0071, 0086, 0103, 0112 and 0124 |
 | [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted; amended by 0040 and 0086 |
-| [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted |
+| [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted; amended by 0112 |
 | [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted; amended by 0045, 0089 and 0106 |
 | [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | superseded by 0079 |
 | [0024](0024-groups-and-policies-on-users.md) | Let groups hold users, and attach policies to groups and to users | accepted; widened by 0025, amended by 0028 |
@@ -128,7 +128,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0107](0107-refuse-stds-own-io-in-inner-layers.md) | Refuse std's own I/O in inner layers, with an ast-grep rule | accepted |
 | [0110](0110-promise-the-names-of-spans-metrics-and-attributes.md) | Promise the names of spans, metrics and attributes, and name each process | accepted |
 | [0111](0111-give-each-graphql-operation-a-span-and-a-duration.md) | Give each GraphQL operation a span and a duration of its own, which say why a failed one failed | accepted |
-| [0112](0112-measure-the-jobs-that-wait-and-the-dead-ones.md) | Measure the jobs that wait and the dead ones, from every process that runs or queues jobs | accepted |
+| [0112](0112-measure-the-backlogs-of-jobs-and-of-email.md) | Measure the backlogs of jobs and of email, from every process that runs or queues them | accepted |
 | [0117](0117-ship-bento-as-packages.md) | Ship Bento as packages that a project installs and upgrades, instead of a template that it copies | accepted; amended by 0121 |
 | [0119](0119-lock-one-existing-table-against-reads-in-each-migration.md) | Lock one existing table against reads in each migration, and list the merged migrations that break a rule newer than they are | accepted |
 | [0121](0121-let-no-package-upgrade-lose-anything-in-silence.md) | Let no upgrade of Bento's packages lose anything in silence, and try it before publishing | accepted |

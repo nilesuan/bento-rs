@@ -1,55 +1,53 @@
-//! The gauges of background jobs: how many wait for a worker, for how long
-//! the one due the longest has waited, and how many dead jobs are kept.
-//! Each is read as the metrics are exported, and only then (ADR 0112).
+//! The gauges of what waits: how many jobs wait for a worker, and for how
+//! long the one due the longest has; how many dead jobs are kept, for an
+//! admin; and how many emails wait to be sent, and for how long the one
+//! queued first has. Each is read as the metrics are exported, and only
+//! then (ADR 0112).
 //!
 //! OpenTelemetry asks one gauge after the other for its value, on a thread
 //! of its own, and exports no metric before each has answered, however long
 //! that takes. So the async runtime does the reading, which that thread
-//! waits for only so long, and one reading serves all three.
+//! waits for only so long, and one reading serves them all.
 
 use std::{
     error::Error as _,
-    sync::{Arc, Mutex, PoisonError, mpsc},
+    sync::{
+        Arc, Mutex, PoisonError,
+        mpsc::{self, RecvTimeoutError},
+    },
     time::Duration,
 };
 
-use jobs_application::{CountDeadJobs, JobsUseCases, MeasureBacklog};
-use jobs_domain::Backlog;
-use kernel::AppError;
+use jobs_application::{CountDeadJobs, MeasureBacklog};
+use kernel::{AppError, TimeDelta};
+use notifications_application::MeasureOutbox;
 use opentelemetry::{global, metrics::Meter};
 use tokio::runtime::Handle;
 
-/// How long the queue and the store of dead jobs have to answer. A little
-/// longer than the 5 seconds that a read of Postgres waits for a database
-/// connection, whose own error then says what is wrong.
+use crate::Modules;
+
+/// How long each store has to answer. A little longer than the 5 seconds
+/// that a read of Postgres waits for a database connection, whose own error
+/// then says what is wrong.
 const PATIENCE: Duration = Duration::from_secs(6);
 
 /// Reports the gauges from now on, each time the metrics are exported. Call
 /// it once, in the runtime that is to do the reading.
 ///
 /// Every process that runs or queues jobs reports the same numbers, those of
-/// the whole queue: one that only queues them sees the backlog grow while no
-/// worker runs.
-pub fn report_jobs(jobs: &JobsUseCases) {
-    let meter = global::meter(env!("CARGO_PKG_NAME"));
-    let (measure_backlog, count_dead_jobs) =
-        (jobs.measure_backlog.clone(), jobs.count_dead_jobs.clone());
-    report_to(&meter, measure_backlog, count_dead_jobs, PATIENCE);
+/// the whole queue and the whole outbox: one that only queues them sees them
+/// grow while no worker runs.
+pub fn report_backlogs(modules: &Modules) {
+    let stores = Stores {
+        queue: modules.jobs.measure_backlog.clone(),
+        dead: modules.jobs.count_dead_jobs.clone(),
+        outbox: modules.notifications.measure_outbox.clone(),
+    };
+    let readings = Arc::new(Readings::new(stores, PATIENCE));
+    report_to(&global::meter(env!("CARGO_PKG_NAME")), &readings);
 }
 
-fn report_to(
-    meter: &Meter,
-    measure_backlog: MeasureBacklog,
-    count_dead_jobs: CountDeadJobs,
-    patience: Duration,
-) {
-    let readings = Arc::new(Readings {
-        measure_backlog,
-        count_dead_jobs,
-        patience,
-        runtime: Handle::current(),
-        last: Mutex::default(),
-    });
+fn report_to(meter: &Meter, readings: &Arc<Readings>) {
     let next_for = |gauge| {
         let readings = readings.clone();
         move || readings.next(gauge)
@@ -61,19 +59,19 @@ fn report_to(
         .with_unit("{job}")
         .with_description("Jobs that are due and wait for a worker.")
         .with_callback(move |gauge| {
-            if let Some(backlog) = reading().backlog {
-                gauge.observe(backlog.due, &[]);
+            if let Some(queue) = reading().queue {
+                gauge.observe(queue.due, &[]);
             }
         })
         .build();
-    let reading = next_for(Gauge::LongestWait);
+    let reading = next_for(Gauge::DueLongestWait);
     meter
         .f64_observable_gauge("jobs.due.longest_wait")
         .with_unit("s")
         .with_description("How long the job due the longest has waited for a worker.")
         .with_callback(move |gauge| {
-            if let Some(wait) = reading().backlog.and_then(|backlog| backlog.longest_wait) {
-                gauge.observe(wait.to_std().unwrap_or_default().as_secs_f64(), &[]);
+            if let Some(wait) = reading().queue.and_then(|queue| queue.longest_wait) {
+                gauge.observe(seconds(wait), &[]);
             }
         })
         .build();
@@ -88,27 +86,64 @@ fn report_to(
             }
         })
         .build();
+    let reading = next_for(Gauge::Pending);
+    meter
+        .u64_observable_gauge("notifications.pending.count")
+        .with_unit("{email}")
+        .with_description("Emails in the outbox that are neither sent nor given up on.")
+        .with_callback(move |gauge| {
+            if let Some(outbox) = reading().outbox {
+                gauge.observe(outbox.pending, &[]);
+            }
+        })
+        .build();
+    let reading = next_for(Gauge::PendingLongestWait);
+    meter
+        .f64_observable_gauge("notifications.pending.longest_wait")
+        .with_unit("s")
+        .with_description("How long the pending email that was queued first has waited.")
+        .with_callback(move |gauge| {
+            if let Some(outbox) = reading().outbox {
+                gauge.observe(seconds(outbox.longest_wait), &[]);
+            }
+        })
+        .build();
+}
+
+/// `wait`, as a gauge says it. A clock behind another's sees none.
+fn seconds(wait: TimeDelta) -> f64 {
+    wait.to_std().unwrap_or_default().as_secs_f64()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Gauge {
     Due,
-    LongestWait,
+    DueLongestWait,
     Dead,
+    Pending,
+    PendingLongestWait,
+}
+
+/// What counts, in each store.
+#[derive(Clone)]
+struct Stores {
+    queue: MeasureBacklog,
+    dead: CountDeadJobs,
+    outbox: MeasureOutbox,
 }
 
 /// What a reading found. What failed or took too long is missing, and the
 /// gauges that report it then export nothing, rather than an old number.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Reading {
-    backlog: Option<Backlog>,
+    queue: Option<jobs_domain::Backlog>,
     dead: Option<u64>,
+    outbox: Option<notifications_domain::Backlog>,
 }
 
 /// Takes the readings, one for all the gauges of an export.
 struct Readings {
-    measure_backlog: MeasureBacklog,
-    count_dead_jobs: CountDeadJobs,
+    stores: Stores,
     patience: Duration,
     runtime: Handle,
     /// The last reading, with the gauges that have reported it.
@@ -116,6 +151,17 @@ struct Readings {
 }
 
 impl Readings {
+    /// Reads `stores` in the current runtime, and gives each `patience` to
+    /// answer.
+    fn new(stores: Stores, patience: Duration) -> Self {
+        Self {
+            stores,
+            patience,
+            runtime: Handle::current(),
+            last: Mutex::default(),
+        }
+    }
+
     /// What `gauge` reports next. An export asks each gauge once, so one
     /// that has reported the last reading is asked for the next export, and
     /// takes a new one, which the others then report too.
@@ -130,45 +176,66 @@ impl Readings {
         reading
     }
 
-    /// Reads both in the runtime, and waits here for the answer. A process
-    /// that stops exports its metrics a last time once its runtime has
-    /// ended, which drops the task, and `answer` with it: nothing is found.
+    /// Reads every store in the runtime, and waits here for the answer. A
+    /// process that stops exports its metrics a last time once its runtime
+    /// has ended, which drops the task, and `answer` with it: nothing is
+    /// found.
     fn take(&self) -> Reading {
-        let (measure_backlog, count_dead_jobs) =
-            (self.measure_backlog.clone(), self.count_dead_jobs.clone());
-        let patience = self.patience;
+        let (stores, patience) = (self.stores.clone(), self.patience);
         let (answer, answered) = mpsc::channel();
         self.runtime.spawn(async move {
-            let (backlog, dead) = tokio::join!(
-                within(patience, measure_backlog.execute()),
-                within(patience, count_dead_jobs.execute()),
-            );
-            // Logged here: OpenTelemetry keeps what its own thread logs out
-            // of the logs that it exports.
-            let backlog = backlog.inspect_err(|err| {
-                tracing::warn!(
-                    error = err.source().unwrap_or(err),
-                    details = ?err,
-                    "counting the jobs that wait failed"
-                );
-            });
-            let dead = dead.inspect_err(|err| {
-                tracing::warn!(
-                    error = err.source().unwrap_or(err),
-                    details = ?err,
-                    "counting the dead jobs failed"
-                );
-            });
             // Fails only once the thread has stopped waiting.
-            let _ = answer.send(Reading {
-                backlog: backlog.ok(),
-                dead: dead.ok(),
-            });
+            let _ = answer.send(stores.read(patience).await);
         });
         // A moment more than the task takes, should the runtime be busy.
-        answered
-            .recv_timeout(patience + Duration::from_secs(1))
-            .unwrap_or_default()
+        match answered.recv_timeout(patience + Duration::from_secs(1)) {
+            Ok(reading) => reading,
+            Err(RecvTimeoutError::Timeout) => {
+                // To stdout alone: see `Stores::read`.
+                tracing::warn!("counting what waits failed: this process is too busy to do it");
+                Reading::default()
+            }
+            Err(RecvTimeoutError::Disconnected) => Reading::default(),
+        }
+    }
+}
+
+impl Stores {
+    /// Asks every store at once, each for `patience` at most. What fails is
+    /// logged here, in the runtime: OpenTelemetry keeps what its own thread
+    /// logs out of the logs that it exports.
+    async fn read(&self, patience: Duration) -> Reading {
+        let (queue, dead, outbox) = tokio::join!(
+            within(patience, self.queue.execute()),
+            within(patience, self.dead.execute()),
+            within(patience, self.outbox.execute()),
+        );
+        let queue = queue.inspect_err(|err| {
+            tracing::warn!(
+                error = err.source().unwrap_or(err),
+                details = ?err,
+                "counting the jobs that wait failed"
+            );
+        });
+        let dead = dead.inspect_err(|err| {
+            tracing::warn!(
+                error = err.source().unwrap_or(err),
+                details = ?err,
+                "counting the dead jobs failed"
+            );
+        });
+        let outbox = outbox.inspect_err(|err| {
+            tracing::warn!(
+                error = err.source().unwrap_or(err),
+                details = ?err,
+                "counting the emails that wait failed"
+            );
+        });
+        Reading {
+            queue: queue.ok(),
+            dead: dead.ok(),
+            outbox: outbox.ok(),
+        }
     }
 }
 
@@ -191,8 +258,9 @@ mod tests {
 
     use async_trait::async_trait;
     use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob};
-    use kernel::{
-        Change, Page, PageRequest, SystemClock, TimeDelta, Timestamp, testing::TracedErrors,
+    use kernel::{Change, Page, PageRequest, SystemClock, Timestamp, testing::TracedErrors};
+    use notifications_domain::{
+        Claim, DeliveryHold, Notification, NotificationId, NotificationRepository,
     };
     use opentelemetry::metrics::{Counter, MeterProvider as _};
     use opentelemetry_sdk::metrics::{
@@ -200,11 +268,12 @@ mod tests {
         data::{AggregatedMetrics, MetricData},
     };
     use tracing_subscriber::{filter::LevelFilter, fmt, layer::SubscriberExt};
+    use uuid::Uuid;
 
     use super::*;
     use crate::testing::Log;
 
-    /// What a [`Store`] does when it is asked how many jobs it holds.
+    /// What a [`Store`] does when it is asked how much it holds.
     #[derive(Clone, Copy)]
     enum Does {
         Answer(u64),
@@ -212,20 +281,28 @@ mod tests {
         Hang,
     }
 
-    /// A queue, or a store of dead jobs, that does as the test says.
+    /// A queue, a store of dead jobs or an outbox, that does as the test
+    /// says.
     struct Store {
         does: Mutex<Does>,
-        /// How long its oldest job has waited, if it can say.
+        /// For how long the first of what it holds has waited, if it can say.
         waits: Option<TimeDelta>,
         asked: AtomicUsize,
     }
 
     impl Store {
-        fn holding(jobs: u64) -> Self {
+        fn holding(count: u64) -> Self {
             Self {
-                does: Mutex::new(Does::Answer(jobs)),
-                waits: Some(TimeDelta::milliseconds(90_500)),
+                does: Mutex::new(Does::Answer(count)),
+                waits: None,
                 asked: AtomicUsize::new(0),
+            }
+        }
+
+        fn waiting(self, milliseconds: i64) -> Self {
+            Self {
+                waits: Some(TimeDelta::milliseconds(milliseconds)),
+                ..self
             }
         }
 
@@ -233,11 +310,11 @@ mod tests {
             *self.does.lock().unwrap() = does;
         }
 
-        async fn jobs(&self) -> Result<u64, AppError> {
+        async fn count(&self) -> Result<u64, AppError> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             let does = *self.does.lock().unwrap();
             match does {
-                Does::Answer(jobs) => Ok(jobs),
+                Does::Answer(count) => Ok(count),
                 Does::Fail => Err(AppError::internal("the store is down")),
                 Does::Hang => std::future::pending().await,
             }
@@ -246,9 +323,9 @@ mod tests {
 
     #[async_trait]
     impl JobQueue for Store {
-        async fn backlog(&self, _: Timestamp) -> Result<Backlog, AppError> {
-            Ok(Backlog {
-                due: self.jobs().await?,
+        async fn backlog(&self, _: Timestamp) -> Result<jobs_domain::Backlog, AppError> {
+            Ok(jobs_domain::Backlog {
+                due: self.count().await?,
                 longest_wait: self.waits,
             })
         }
@@ -287,7 +364,7 @@ mod tests {
     #[async_trait]
     impl DeadJobRepository for Store {
         async fn count(&self) -> Result<u64, AppError> {
-            self.jobs().await
+            self.count().await
         }
 
         async fn insert(&self, _: &DeadJob) -> Result<(), AppError> {
@@ -324,11 +401,87 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl NotificationRepository for Store {
+        async fn backlog(&self, _: Timestamp) -> Result<notifications_domain::Backlog, AppError> {
+            Ok(notifications_domain::Backlog {
+                pending: self.count().await?,
+                longest_wait: self.waits.unwrap(),
+            })
+        }
+
+        async fn insert(&self, _: &Notification) -> Result<(), AppError> {
+            unreachable!("a gauge only counts")
+        }
+
+        async fn claim(
+            &self,
+            _: NotificationId,
+            _: Timestamp,
+            _: Timestamp,
+        ) -> Result<Claim, AppError> {
+            unreachable!("a gauge only counts")
+        }
+
+        async fn take_overdue(
+            &self,
+            _: Timestamp,
+            _: Timestamp,
+            _: u32,
+        ) -> Result<Vec<NotificationId>, AppError> {
+            unreachable!("a gauge only counts")
+        }
+
+        async fn give_back_overdue(
+            &self,
+            _: &[NotificationId],
+            _: Timestamp,
+        ) -> Result<(), AppError> {
+            unreachable!("a gauge only counts")
+        }
+
+        async fn update(
+            &self,
+            _: &Notification,
+            _: Timestamp,
+            _: Timestamp,
+        ) -> Result<bool, AppError> {
+            unreachable!("a gauge only counts")
+        }
+
+        async fn hold_claimed(
+            &self,
+            _: NotificationId,
+            _: Timestamp,
+            _: Timestamp,
+            _: TimeDelta,
+        ) -> Result<Option<DeliveryHold>, AppError> {
+            unreachable!("a gauge only counts")
+        }
+
+        async fn delete_addressed_to(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: Timestamp,
+        ) -> Result<u64, AppError> {
+            unreachable!("a gauge only counts")
+        }
+
+        async fn delete_settled(&self, _: Timestamp, _: u32) -> Result<u64, AppError> {
+            unreachable!("a gauge only counts")
+        }
+    }
+
     /// The gauges, on metrics of the test's own that go out when it says so,
-    /// with another metric beside them.
+    /// with another metric beside them. At first, 3 jobs wait, the first of
+    /// them for 90.5 seconds, 2 are dead, and 4 emails wait, the first for
+    /// 7 seconds.
     struct Setup {
         queue: Arc<Store>,
         dead: Arc<Store>,
+        outbox: Arc<Store>,
+        readings: Arc<Readings>,
         requests: Counter<u64>,
         metrics: SdkMeterProvider,
         exported: InMemoryMetricExporter,
@@ -336,22 +489,31 @@ mod tests {
 
     impl Setup {
         /// Reports in the current runtime.
-        fn new(queue: Store, dead: Store, patience: Duration) -> Self {
+        fn new(patience: Duration) -> Self {
+            Self::with_queue(Store::holding(3).waiting(90_500), patience)
+        }
+
+        fn with_queue(queue: Store, patience: Duration) -> Self {
             let exported = InMemoryMetricExporter::default();
             let metrics = SdkMeterProvider::builder()
                 .with_periodic_exporter(exported.clone())
                 .build();
             let meter = metrics.meter("test");
-            let (queue, dead) = (Arc::new(queue), Arc::new(dead));
-            report_to(
-                &meter,
-                MeasureBacklog::new(queue.clone(), Arc::new(SystemClock)),
-                CountDeadJobs::new(dead.clone()),
-                patience,
-            );
+            let (queue, dead) = (Arc::new(queue), Arc::new(Store::holding(2)));
+            let outbox = Arc::new(Store::holding(4).waiting(7_000));
+            let clock = Arc::new(SystemClock);
+            let stores = Stores {
+                queue: MeasureBacklog::new(queue.clone(), clock.clone()),
+                dead: CountDeadJobs::new(dead.clone()),
+                outbox: MeasureOutbox::new(outbox.clone(), clock),
+            };
+            let readings = Arc::new(Readings::new(stores, patience));
+            report_to(&meter, &readings);
             Self {
                 queue,
                 dead,
+                outbox,
+                readings,
                 requests: meter.u64_counter("requests").build(),
                 metrics,
                 exported,
@@ -425,8 +587,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn each_export_reads_both_stores_once_and_says_what_they_answer() {
-        let setup = Setup::new(Store::holding(3), Store::holding(2), PATIENCE);
+    async fn each_export_reads_every_store_once_and_says_what_it_answers() {
+        let setup = Setup::new(PATIENCE);
 
         assert_eq!(
             setup.export().await,
@@ -434,38 +596,37 @@ mod tests {
                 ("jobs.dead.count {job}", 2.0),
                 ("jobs.due.count {job}", 3.0),
                 ("jobs.due.longest_wait s", 90.5),
+                ("notifications.pending.count {email}", 4.0),
+                ("notifications.pending.longest_wait s", 7.0),
             ])
         );
         setup.queue.does(Does::Answer(5));
         setup.dead.does(Does::Answer(0));
+        setup.outbox.does(Does::Answer(1));
         assert_eq!(
             setup.export().await,
             values([
                 ("jobs.dead.count {job}", 0.0),
                 ("jobs.due.count {job}", 5.0),
                 ("jobs.due.longest_wait s", 90.5),
+                ("notifications.pending.count {email}", 1.0),
+                ("notifications.pending.longest_wait s", 7.0),
             ])
         );
-        for store in [setup.queue, setup.dead] {
+        for store in [setup.queue, setup.dead, setup.outbox] {
             assert_eq!(store.asked.load(Ordering::SeqCst), 2, "once an export");
         }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_queue_that_cannot_say_how_long_its_jobs_have_waited_reports_their_number() {
-        let queue = Store {
-            waits: None,
-            ..Store::holding(3)
-        };
-        let setup = Setup::new(queue, Store::holding(2), PATIENCE);
+        let setup = Setup::with_queue(Store::holding(3), PATIENCE);
 
-        assert_eq!(
-            setup.export().await,
-            values([
-                ("jobs.dead.count {job}", 2.0),
-                ("jobs.due.count {job}", 3.0),
-            ])
-        );
+        let exported = setup.export().await;
+
+        assert_eq!(exported.get("jobs.due.count {job}"), Some(&3.0));
+        assert!(!exported.contains_key("jobs.due.longest_wait s"));
+        assert_eq!(exported.len(), 4, "{exported:?}");
     }
 
     /// An export never repeats an old number for a store that has stopped
@@ -478,43 +639,45 @@ mod tests {
             (Does::Hang, "no answer within 50ms"),
         ] {
             let (log, _subscriber) = logged();
-            let patience = Duration::from_millis(50);
-            let setup = Setup::new(Store::holding(3), Store::holding(2), patience);
-            assert_eq!(setup.export().await.len(), 3);
+            let setup = Setup::new(Duration::from_millis(50));
+            setup.requests.add(1, &[]);
+            let all = setup.export().await;
+            assert_eq!(all.len(), 6);
             assert_eq!(log.text(), "", "nothing is wrong");
 
-            setup.queue.does(does);
-            setup.requests.add(1, &[]);
-            assert_eq!(
-                setup.export().await,
-                values([("jobs.dead.count {job}", 2.0), ("requests ", 1.0)])
-            );
-            let line = format!(
-                "WARN server::job_gauges: counting the jobs that wait failed error={error} \
-                 details=AppError"
-            );
-            assert!(log.text().contains(&line), "{}", log.text());
+            for (store, holds, gauges, message) in [
+                (
+                    &setup.queue,
+                    3,
+                    "jobs.due.",
+                    "counting the jobs that wait failed",
+                ),
+                (
+                    &setup.dead,
+                    2,
+                    "jobs.dead.",
+                    "counting the dead jobs failed",
+                ),
+                (
+                    &setup.outbox,
+                    4,
+                    "notifications.pending.",
+                    "counting the emails that wait failed",
+                ),
+            ] {
+                store.does(does);
+                let mut others = all.clone();
+                others.retain(|name, _| !name.starts_with(gauges));
+                assert!(others.len() < all.len());
+                assert_eq!(setup.export().await, others);
+                let line =
+                    format!("WARN server::backlogs: {message} error={error} details=AppError");
+                assert_eq!(log.text().matches(&line).count(), 1, "{}", log.text());
 
-            setup.queue.does(Does::Answer(3));
-            setup.dead.does(does);
-            let exported = setup.export().await;
-            assert_eq!(
-                exported.keys().collect::<Vec<_>>(),
-                [
-                    "jobs.due.count {job}",
-                    "jobs.due.longest_wait s",
-                    "requests "
-                ]
-            );
-            let line = format!(
-                "WARN server::job_gauges: counting the dead jobs failed error={error} \
-                 details=AppError"
-            );
-            assert!(log.text().contains(&line), "{}", log.text());
-
-            setup.dead.does(Does::Answer(2));
-            assert_eq!(setup.export().await.len(), 4, "both answer again");
-            assert_eq!(log.text().matches("WARN").count(), 2, "{}", log.text());
+                store.does(Does::Answer(holds));
+                assert_eq!(setup.export().await, all, "it answers again");
+            }
+            assert_eq!(log.text().matches("WARN").count(), 3, "{}", log.text());
             // Its last export needs this thread, which runs what it reads.
             tokio::task::spawn_blocking(|| drop(setup)).await.unwrap();
         }
@@ -524,13 +687,18 @@ mod tests {
     /// process exports, and with them the only sign of it.
     #[tokio::test]
     async fn an_export_does_not_wait_for_long_for_a_runtime_that_is_stuck() {
-        let setup = Setup::new(Store::holding(3), Store::holding(2), Duration::ZERO);
+        let setup = Setup::new(Duration::ZERO);
         setup.requests.add(1, &[]);
 
         // Holds the only thread that could read the stores.
         setup.metrics.force_flush().unwrap();
 
         assert_eq!(setup.exported(), values([("requests ", 1.0)]));
+        // As that export did, on a thread whose log this test reads.
+        let (log, _subscriber) = logged();
+        assert_eq!(setup.readings.take(), Reading::default());
+        let line = "WARN server::backlogs: counting what waits failed: this process is too busy";
+        assert_eq!(log.text().matches(line).count(), 1, "{}", log.text());
         tokio::task::spawn_blocking(|| drop(setup)).await.unwrap();
     }
 
@@ -540,8 +708,7 @@ mod tests {
     fn a_process_that_stops_exports_its_other_metrics_without_waiting_for_a_store() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let hour = Duration::from_secs(60 * 60);
-        let setup =
-            runtime.block_on(async { Setup::new(Store::holding(3), Store::holding(2), hour) });
+        let setup = runtime.block_on(async { Setup::new(hour) });
         setup.queue.does(Does::Hang);
         setup.requests.add(1, &[]);
         let metrics = setup.metrics.clone();

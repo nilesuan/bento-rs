@@ -179,10 +179,16 @@ mod binary {
         )
     }
 
-    /// Waits until the metrics have the gauges of the jobs.
+    /// Waits until the metrics have the gauges of what waits.
     fn wait_for_gauges(collector: &Collector) {
         let deadline = Instant::now() + Duration::from_secs(60);
-        for gauge in ["jobs.due.count", "jobs.due.longest_wait", "jobs.dead.count"] {
+        for gauge in [
+            "jobs.due.count",
+            "jobs.due.longest_wait",
+            "jobs.dead.count",
+            "notifications.pending.count",
+            "notifications.pending.longest_wait",
+        ] {
             while !collector
                 .exports()
                 .iter()
@@ -266,7 +272,7 @@ mod binary {
 
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
-    fn a_process_that_only_runs_jobs_exports_their_gauges_too() {
+    fn a_process_that_only_runs_jobs_exports_the_gauges_of_what_waits_too() {
         let database = Database::create(
             "telemetry_work",
             &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),

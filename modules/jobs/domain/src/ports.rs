@@ -96,6 +96,8 @@ pub trait JobQueue: Send + Sync {
     /// - SQS counts approximately, and may be a minute or more behind. A job
     ///   due in more than 15 minutes counts as due now and then, until a
     ///   claim sends it on.
+    /// - RabbitMQ also counts none when it cannot reach the queue's leader,
+    ///   as while most of a cluster's nodes are down: a claim fails then.
     /// - Neither SQS nor RabbitMQ says for how long a job has waited.
     async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError>;
 }

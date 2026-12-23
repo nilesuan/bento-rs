@@ -15,7 +15,7 @@ use std::{
 use jobs_domain::{DeadJobRepository, JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys};
 use jobs_infrastructure::{PgDeadJobRepository, PgJobQueue, PgUniqueKeys};
 use kernel::{Clock, ErrorKind, SystemClock, TimeDelta};
-use platform::database::PgTimestamp;
+use platform::database::{Database, PgTimestamp};
 use sqlx::{
     PgPool, PgTransaction,
     postgres::{PgPoolOptions, PgSslMode},
@@ -162,6 +162,21 @@ mod postgres {
 
         lock.rollback().await.expect("rollback");
         assert_eq!(store.count().await.expect("count"), 0, "it answers again");
+    }
+
+    /// A replica may lag, and would show jobs that have run since as jobs
+    /// that wait. The dead ones are for people, who list them there too.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_backlog_is_read_from_the_writer_and_the_dead_jobs_from_a_replica(pool: PgPool) {
+        let gone = PgPoolOptions::new().connect_lazy_with((*pool.connect_options()).clone());
+        gone.close().await;
+
+        let queue = PgJobQueue::new(Database::new(pool.clone(), gone.clone()));
+        let backlog = queue.backlog(SystemClock.now()).await;
+        assert_eq!(backlog.expect("from the writer").due, 0);
+        let store = PgDeadJobRepository::new(Database::new(gone, pool));
+        assert_eq!(store.count().await.expect("from the replica"), 0);
     }
 
     async fn jobs_left(pool: &PgPool) -> i64 {

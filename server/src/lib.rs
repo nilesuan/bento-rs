@@ -14,13 +14,13 @@
 mod app;
 mod attempts;
 mod auth;
+mod backlogs;
 mod bridges;
 mod features;
 mod graphiql;
 mod graphql;
 mod graphql_telemetry;
 mod health;
-mod job_gauges;
 mod jobs;
 mod modules;
 mod observability;
@@ -36,10 +36,10 @@ mod testing;
 pub use app::{App, route_limits};
 pub use attempts::check_attempt_script;
 pub use auth::ClientIp;
+pub use backlogs::report_backlogs;
 pub use features::CountedFlags;
 pub use graphql::{AppSchema, Mutation, Query, build_schema};
 pub use health::{Health, Heartbeat, Running};
-pub use job_gauges::report_jobs;
 pub use jobs::{Handlers, JOB_POLL_INTERVAL, JOB_STALL, TracedJobs, Worker};
 pub use modules::{
     Authentication, BUILT_INS_REVISION, Modules, Settings, catalog, check_eviction_policy,

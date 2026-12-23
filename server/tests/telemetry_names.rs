@@ -35,7 +35,7 @@ use opentelemetry_sdk::{
     trace::{InMemorySpanExporter, SdkTracerProvider, SpanData},
 };
 use serde_json::json;
-use server::{CountedFlags, Handlers, Worker, report_jobs};
+use server::{CountedFlags, Handlers, Worker, report_backlogs};
 use tracing_subscriber::layer::SubscriberExt;
 use users_domain::jobs::ERASE_USER_DATA;
 
@@ -74,7 +74,7 @@ async fn the_server_exports_the_names_that_are_promised_and_no_other() {
     global::set_meter_provider(meters.clone());
 
     do_what_is_recorded().await;
-    // On another thread: this one runs what the gauges of the jobs read.
+    // On another thread: this one runs what the gauges of what waits read.
     tokio::task::spawn_blocking(move || meters.force_flush())
         .await
         .expect("no panic")
@@ -171,8 +171,8 @@ async fn do_what_is_recorded() {
     let at_once = NonZeroU32::new(100).expect("a number of jobs");
     let worker = Worker::new(&app.modules().jobs, handlers, at_once);
     worker.run_due().await;
-    // How many wait, and how many are dead.
-    report_jobs(&app.modules().jobs);
+    // How many jobs and emails wait, and how many jobs are dead.
+    report_backlogs(app.modules());
 
     // A request that the server fails: a readiness check while it stops.
     app.begin_stopping();

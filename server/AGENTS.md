@@ -30,7 +30,7 @@ src/read_your_writes.rs  middleware: a signed-in caller's reads go to the writer
 src/graphql.rs         the GraphQL schema, merged from every module
 src/graphql_telemetry.rs  each GraphQL operation's span and duration (ADR 0111)
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
-src/job_gauges.rs      the gauges of the jobs that wait and of the dead ones, read as the metrics go out (ADR 0112)
+src/backlogs.rs        the gauges of the jobs and emails that wait and of dead jobs, read as the metrics go out (ADR 0112)
 src/retention.rs       the Sweeper: every hour, runs each module's use case that deletes what it keeps past its retention period;
                        every minute, queues a job for each email that is overdue
 src/testing.rs         what several modules' tests here use
