@@ -28,6 +28,8 @@ commands:
                   commit or digest, or a path in the repository, but not the
                   images that `container:`, `services:` or a script start,
                   nor what a step's local action runs (ADR 0075, ADR 0081),
+                  that each step that runs ClusterFuzzLite's images ends
+                  its listing of artifacts at the last page (ADR 0095),
                   and that nothing hides code that has a contract from Verus
                   (ADR 0091); also runs as part of `cargo test`
   integrations    list the integrations: the services that some tests need,

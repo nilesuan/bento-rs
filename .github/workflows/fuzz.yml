@@ -45,6 +45,38 @@ concurrency:
 # Dependabot does not move a docker:// step: move the digests and the
 # environment together, here and in pull-request.yml.
 
+# ClusterFuzzLite finds an artifact, such as a target's corpus, by listing
+# every artifact of the repository, 100 a page, and it stops only once it
+# has seen as many as its first page counted. When the list changes while it
+# reads, it asks for empty pages until GitHub refuses, and by then it has
+# spent the hour's API requests of every run of the repository (ADR 0095).
+# So each step that runs one of its images runs this script first: it ends
+# that loop at a page with no items, then runs the image's own entrypoint,
+# which the step's args name. It fails the step when the loop is not the
+# code it expects: when a new digest changes it, check whether ClusterFuzzLite
+# still asks for pages past the last, then update the script, here and in
+# pull-request.yml, or drop it. cargo xtask architecture checks that both
+# hold the same script, and that each such step runs it.
+env:
+  STOP_AT_THE_LAST_PAGE: |
+    import os
+    import sys
+
+    path = "/opt/oss-fuzz/infra/cifuzz/filestore/github_actions/github_api.py"
+    loop = "    for item in response_json[items_key]:\n"
+    with open(path) as file:
+        code = file.read()
+    if code.count(loop) != 1:
+        sys.exit(
+            f"{path} is not the code that STOP_AT_THE_LAST_PAGE patches: check "
+            "whether its _get_items still asks for pages past the last (ADR 0095), "
+            "then update or drop STOP_AT_THE_LAST_PAGE"
+        )
+    with open(path, "w") as file:
+        file.write(code.replace(loop, "    if not response_json[items_key]:\n      break\n" + loop))
+    print(f"{path}: the listing of artifacts ends at its last page (ADR 0095)", flush=True)
+    os.execvp("python3", ["python3", sys.argv[1]])
+
 jobs:
   batch:
     name: Batch fuzzing
@@ -67,10 +99,22 @@ jobs:
           egress-policy: audit
       - name: Build the fuzz targets
         uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-build-fuzzers:v1@sha256:c71f997e0399ad3cb205bcfbb112751cb3fba588567c3dceccc68fd697d6c2da
+        with:
+          # The image's own entrypoint, after STOP_AT_THE_LAST_PAGE.
+          entrypoint: python3
+          args: >-
+            -c "import os; exec(os.environ['STOP_AT_THE_LAST_PAGE'])"
+            /opt/oss-fuzz/infra/cifuzz/build_fuzzers_entrypoint.py
         env:
           BAD_BUILD_CHECK: 'true'
       - name: Run the fuzz targets
         uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-run-fuzzers:v1@sha256:431e9064aaa4681bdb85d8cb940646fddde0aa562d8a174f060c3b3cede5885b
+        with:
+          # The image's own entrypoint, after STOP_AT_THE_LAST_PAGE.
+          entrypoint: python3
+          args: >-
+            -c "import os; exec(os.environ['STOP_AT_THE_LAST_PAGE'])"
+            /opt/oss-fuzz/infra/cifuzz/run_fuzzers_entrypoint.py
         env:
           FUZZ_SECONDS: '3600'
           MODE: batch
@@ -98,10 +142,22 @@ jobs:
           egress-policy: audit
       - name: Build the fuzz targets
         uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-build-fuzzers:v1@sha256:c71f997e0399ad3cb205bcfbb112751cb3fba588567c3dceccc68fd697d6c2da
+        with:
+          # The image's own entrypoint, after STOP_AT_THE_LAST_PAGE.
+          entrypoint: python3
+          args: >-
+            -c "import os; exec(os.environ['STOP_AT_THE_LAST_PAGE'])"
+            /opt/oss-fuzz/infra/cifuzz/build_fuzzers_entrypoint.py
         env:
           BAD_BUILD_CHECK: 'true'
       - name: Prune the corpus
         uses: docker://gcr.io/oss-fuzz-base/clusterfuzzlite-run-fuzzers:v1@sha256:431e9064aaa4681bdb85d8cb940646fddde0aa562d8a174f060c3b3cede5885b
+        with:
+          # The image's own entrypoint, after STOP_AT_THE_LAST_PAGE.
+          entrypoint: python3
+          args: >-
+            -c "import os; exec(os.environ['STOP_AT_THE_LAST_PAGE'])"
+            /opt/oss-fuzz/infra/cifuzz/run_fuzzers_entrypoint.py
         env:
           FUZZ_SECONDS: '600'
           MODE: prune
