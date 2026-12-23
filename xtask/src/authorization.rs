@@ -13,74 +13,87 @@
 //!
 //! The check reads syntax, as any build without `test` compiles the crate,
 //! whatever features and target it has: it sees what a function calls, not
-//! what a value is. A call asks when its method is named as one of
-//! [`ASKS`], whatever its receiver, since no other type has methods of those
-//! names, or when it is a function of the `Authorizer` trait,
-//! `Authorizer::authorize(…)`. A call to a function of the crate is followed
-//! where its path leads: `self.check(…)` and `Self::check(…)` to the method
-//! of the caller's type, `self.get_order.execute(…)` to the method of the
-//! type of that field, `GetOrder::execute(…)` to the method of that type,
-//! and `readable_file(…)` or `get_file::readable_file(…)` to the function of
-//! the module that the path names, through `crate`, `self`, `super` and the
-//! names that the caller's module brings in with `use`. A type is known by
-//! its module as well as its name, wherever its `impl` is and however a path
-//! or a `use` names it. A call it cannot follow, such as one through a local
-//! variable or into another crate, does not ask. It sees that a use case
-//! asks, not what it asks nor what it does with the answer: its tests show
-//! that.
+//! what a value is. A call asks when its method is named as one of [`ASKS`],
+//! whatever its receiver, or when it is a function of the `Authorizer` trait,
+//! `Authorizer::authorize(…)`: the check reads the method's name, not its
+//! receiver's type, so a method of one of those names counts whatever type
+//! has it, even one of the crate's own that asks nothing, as
+//! [ADR 0080](../../docs/adr/0080-check-that-use-cases-authorize.md) decided,
+//! and review holds that. A call to a function of the crate is followed where
+//! its path leads: `self.check(…)` and `Self::check(…)` to the method of the
+//! caller's type, `self.get_order.execute(…)` to the method of the type of
+//! that field, `GetOrder::execute(…)` to the method of that type, and
+//! `readable_file(…)` or `get_file::readable_file(…)` to the function of the
+//! module that the path names, through `crate`, `self`, `super` and the names
+//! that the caller's module brings in with `use`. Names are compared as Rust
+//! compares them: `r#check` is `check`. A type is known by its module as well
+//! as its name, wherever its `impl` is and however a path or a `use` names
+//! it. A call it cannot follow, such as one through a local variable or into
+//! another crate, does not ask. It sees that a use case asks, not what it
+//! asks nor what it does with the answer: its tests show that.
 //!
 //! It counts only what every build without `test` asks, and an ask only
-//! through a call whose target it can show is the same in each of them. In
-//! a function's body, a statement, an expression, a match arm or a field
-//! whose `cfg` or `cfg_attr` may leave it out of one of those builds, as one
-//! on a feature or the target can, is read as absent, and so are the items
-//! declared in the body, such as a nested `fn`: their calls are their own.
-//! It reads a macro's arguments as written, as expressions where they parse
-//! as some, not what the macro expands them to: an ask there counts, though
-//! the expansion may put it under such a `cfg`, or run it only in some
-//! builds, as `debug_assert!` does. A name that a local binding or an item
-//! of the body takes there, as a closure does, is not followed to the
-//! module's function of that name.
-//! Where a call may lead to more than one function, as to a helper with a
-//! version for each target, or to a field whose type a `cfg` chooses, it
-//! asks only if each of them asks, and only where every build has one of
-//! them: in a build with none, the prelude, a glob, a macro's item or a
-//! trait's method may answer it. A call that something else may answer in
-//! some build does not ask: one through a glob, a type alias, a `use` or a
-//! re-export of another crate's, or a module that a build may leave out or
-//! read from another file; a method that the caller's module cannot name,
-//! which Rust passes over; and one that only a trait gives, or an `impl`
-//! that names its type with type arguments, even a generic use case's own
-//! `impl<R: Repository> GetOrder<R>`, though each value of `Self` has its
+//! through a call whose target it can show is the same in each of them. In a
+//! function's body, a statement, an expression, a match arm or a field whose
+//! `cfg` or `cfg_attr` may leave it out of one of those builds, as one on a
+//! feature or the target can, is read as absent, and so are the items
+//! declared in the body, such as a nested `fn`: their calls are their own. It
+//! reads a macro's arguments as written, as expressions where they parse as
+//! some, not what the macro expands them to: an ask there counts, though the
+//! expansion may put it under such a `cfg`, or run it only in some builds, as
+//! `debug_assert!` does. A name that a local binding or an item of the body
+//! takes there, as a closure does, is not followed to the module's function
+//! of that name; but one that a macro's statement in the body declares, as
+//! `bind!(check);` may, is not seen as taken, and the call is followed to the
+//! module's function, though Rust runs what the macro declared. Where a call
+//! may lead to more than one function, as to a helper with a version for each
+//! target, or to a field whose type a `cfg` chooses, it asks only if each of
+//! them asks, and only where every build has one of them: in a build with
+//! none, the prelude, a glob, a macro's item or a trait's method may answer
+//! it. A call that something else may answer in some build does not ask: one
+//! through a glob, a type alias, a `use` or a re-export of another crate's,
+//! or a module that a build may leave out or read from another file, but for
+//! the module that the path is written in and those around it, which each
+//! build that compiles the path has; a method that the caller's module cannot
+//! name, which Rust passes over; and one that only a trait gives, or an
+//! `impl` that names its type with type arguments, even a generic use case's
+//! own `impl<R: Repository> GetOrder<R>`, though each value of `Self` has its
 //! methods: the check does not compare the type arguments of `impl`s. Nor
 //! does an `impl` that names its type without them, `impl GetOrder`, give
 //! methods that every value of it has, unless the check has read the type's
-//! declaration, a struct, an enum or a union of the crate, and it has no
-//! type or const parameters, lifetimes aside: with
-//! `struct GetOrder<R = PgOrders>`, `impl GetOrder` is
-//! `impl GetOrder<PgOrders>`, whose methods a `GetOrder<R>` lacks, and in
-//! `impl<R> GetOrder<R>` a trait's method in scope answers `self.check(…)`.
-//! A method call reaches a method of the type's own before a trait's only
-//! where it takes `self` as the call passes it: `self.check(…)` in a
-//! `&self` method, a `check(&self)`, and `self.get_order.execute(…)`, an
-//! `execute(self)` or `execute(&self)` of `get_order: GetOrder`. Through a
-//! field, a trait's method in scope that takes it by value comes first even
-//! so: each such method of the crate's traits that any type may have, of
-//! those that the check reads, must ask too, and other crates' traits the
-//! check does not read. The check compares only the receivers `self`,
-//! `&self` and `&mut self`: in a method that takes `self: Arc<Self>`,
-//! `self: Box<Self>` or another type, no method call on `self` counts, even
-//! to a method of the type's own that takes `self` so too, which Rust runs
-//! first; `Self::check(self, …)` does. In an `impl` for a reference or a
-//! pointer to the type, as `impl Queries for Arc<GetOrder>`, `Self` is the
-//! pointer, which has none of the type's methods, and a trait's method that
-//! the pointer has, as `impl<T> Check for T` gives one, answers
+//! declaration, a struct, an enum or a union of the crate, and it has no type
+//! or const parameters, lifetimes aside, and unless the `impl` has no `where`
+//! clause and no bounds: with `struct GetOrder<R = PgOrders>`,
+//! `impl GetOrder` is `impl GetOrder<PgOrders>`, whose methods a
+//! `GetOrder<R>` lacks, and in `impl<R> GetOrder<R>` a trait's method in
+//! scope answers `self.check(…)`; `impl<'a> GetOrder where Rc<&'a ()>: Send`
+//! is for no value, and the check does not read what a `where` clause or a
+//! bound holds for. A path, `Self::check(…)` or `GetOrder::check(…)`, takes
+//! the type's own first, but where the enum `GetOrder` has a variant `check`,
+//! in any build without `test`, the path builds that variant instead, and
+//! does not count. A method call reaches a method of the type's own before a
+//! trait's only where it takes `self` as the call passes it: `self.check(…)`
+//! in a `&self` method, a `check(&self)`, and `self.get_order.execute(…)`, an
+//! `execute(self)` or `execute(&self)` of `get_order: GetOrder`, whatever the
+//! caller takes. Through a field, a trait's method in scope that takes it by
+//! value comes first even so: each such method of the crate's traits that any
+//! type may have, of those that the check reads, must ask too, and other
+//! crates' traits the check does not read. The check compares only the
+//! receivers `self`, `&self` and `&mut self`: in a method that takes
+//! `self: Arc<Self>`, `self: Box<Self>` or another type, no method call on
+//! `self` counts, even to a method of the type's own that takes `self` so
+//! too, which Rust runs first; `Self::check(self, …)` does. In an `impl` for
+//! a reference or a pointer to the type, as `impl Queries for Arc<GetOrder>`,
+//! `Self` is the pointer, which has none of the type's methods, and a trait's
+//! method that the pointer has, as `impl<T> Check for T` gives one, answers
 //! `self.check(…)` before the type's own: no call through `self` or `Self`
 //! there counts, though `self.field` is still the type's field, and
 //! `GetOrder::check(self, …)` takes the type's own first. An `impl` whose
 //! type no path of the crate names, as `<T as Trait>::Type` does, has entry
-//! points, but no call through its type asks. An exception is named only by
-//! a comment, never by text in a string.
+//! points, but no call through its type asks. An exception is named only by a
+//! line comment, as rustc reads one: never by text in a string or a
+//! character, nor by a line of a block comment, even one that starts with
+//! `//`.
 //!
 //! It reads the items of each module that a build without `test` compiles,
 //! at the module's top level and in the modules declared inline there:
