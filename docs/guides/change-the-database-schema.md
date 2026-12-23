@@ -93,7 +93,7 @@ A foreign key joins tables of the same module only.
 In production, run `bento migrate` as its own step before the rollout, and run every instance with `DATABASE_RUN_MIGRATIONS=false`. A process that starts to migrate while the step runs waits its turn. A process of a release from before #152, such as 0.1.0, does not: it waits for sqlx's lock within a statement, and can deadlock with a process that builds an index `CONCURRENTLY` ([KI-26](../product/known-issues.md#ki-26-migrating-in-more-than-one-process-at-once)). So in the rollout from such a release, run the step alone: until it ends, start no other process that migrates, of either release. The steps are in [build and deployment](../product/build-and-deployment.md#deployment-procedure) and the [runbook](../product/runbook.md) (RB-01). A separate step has three advantages over migrating at each start:
 - a slow migration does not hold up an instance's start, or fail its health check;
 - a failure is one failed step, while the old release keeps serving, rather than instances that restart over and over;
-- the step can connect as a database role that may change the schema, and the instances as one that may only read and write the tables.
+- the step can connect as a database role that may change the schema, and the instances as one that may only read and write the tables ([the grants](../product/build-and-deployment.md#two-database-roles)).
 
 Migrating at each start suits development, and a single instance.
 
@@ -106,9 +106,9 @@ To roll back, run the previous release with `DATABASE_RUN_MIGRATIONS=false`: the
 `bento migrate` exits with status 1, and the error names the module and the migration. The migrations before it stay applied.
 
 - **"waited …, the session's lock_timeout, for another process to finish migrating this database".** Another process held the migrations' lock for longer than the session's `lock_timeout` or `statement_timeout`, and this one applied nothing to that module. The error names the session that holds the lock, by its `pid`, as [RB-01](../product/runbook.md#rb-01-deploy-a-new-version-and-apply-migrations)'s query does. Run `migrate` again once that process has finished.
-- **"canceling statement due to lock timeout".** A long transaction held the table. The migration rolled back, and nothing changed. To see which transactions are open longest, run `SELECT pid, now() - xact_start AS open_for, state, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start LIMIT 5;`. Then run `migrate` again.
+- **"canceling statement due to lock timeout".** A long transaction held the table. The migration rolled back, and nothing changed. To see which transactions are open longest, run `SELECT pid, now() - xact_start AS open_for, state, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start LIMIT 5;`. Run it as a superuser, or as a member of `pg_read_all_stats`: any other role sees when its own transactions began, but no other login's, such as a backup's or, with [two database roles](../product/build-and-deployment.md#two-database-roles), the instances'. Then run `migrate` again.
 - **A `CREATE INDEX CONCURRENTLY` failed.** It leaves an invalid index behind, which Postgres updates but never uses. Drop that index, and only that one:
-  1. Read the index's name in the failed migration's SQL, and connect to its module's writer: `<MODULE>_DATABASE_URL` if the module has a database of its own, otherwise `DATABASE_URL`.
+  1. Read the index's name in the failed migration's SQL, and connect to its module's writer with the URL that `migrate` uses, whose role owns the index: `<MODULE>_DATABASE_URL` if the module has a database of its own, otherwise `DATABASE_URL`.
   2. Check that it is invalid: `SELECT indisvalid FROM pg_index WHERE indexrelid = '<module>.<index>'::regclass;` shows `f`. Another invalid index belongs to something else: leave it.
   3. Check that nothing else is building it: no other `migrate` runs, and `SELECT pid, query FROM pg_stat_activity WHERE query ILIKE '%<index>%';` shows only your own query.
   4. `DROP INDEX CONCURRENTLY <module>.<index>;`, then run `migrate` again.
