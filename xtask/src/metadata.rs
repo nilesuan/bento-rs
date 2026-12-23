@@ -1,6 +1,6 @@
-//! The workspace's packages and their dependencies, as `cargo metadata`
-//! describes them: what [`crate::architecture`] checks and
-//! [`crate::affected`] follows.
+//! The workspace's packages, their dependencies and where they are built, as
+//! `cargo metadata` describes them: what [`crate::architecture`] checks,
+//! [`crate::affected`] follows and [`crate::dependencies`] copies between.
 
 use std::{
     path::{Path, PathBuf},
@@ -14,6 +14,10 @@ use serde_json::Value;
 pub(crate) struct Metadata {
     pub workspace_root: PathBuf,
     pub target_directory: PathBuf,
+    /// Where Cargo keeps what it compiles on the way to what it leaves in
+    /// `target_directory`: the same folder, unless `build.build-dir` names
+    /// another.
+    pub build_directory: PathBuf,
     pub packages: Vec<Package>,
     /// The root manifest's `[workspace.metadata]`.
     #[serde(default)]

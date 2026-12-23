@@ -32,6 +32,10 @@ commands:
                   its listing of artifacts at the last page (ADR 0095),
                   and that nothing hides code that has a contract from Verus
                   (ADR 0091); also runs as part of `cargo test`
+  copy-dependencies <checkout>
+                  copy the dependencies that this checkout has compiled to
+                  the build folder of another, such as a new worktree, which
+                  then compiles only the workspace's own crates (ADR 0114)
   integrations    list the integrations: the services that some tests need,
                   and the files whose change calls for their tests
     --check [<cargo test options>]
@@ -75,6 +79,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["integrations", "--check", options @ ..] => check_integrations(&root, options),
+        ["copy-dependencies", checkout] => copy_dependencies(checkout),
         ["migrations", options @ ..] => migrations(&root, options),
         ["new-migration", module, description] => new_migration(&root, module, description, false),
         ["new-migration", module, description, "--no-transaction"] => {
@@ -131,6 +136,33 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
     ExitCode::FAILURE
+}
+
+/// Copies what the checkout that holds the current directory compiled, and
+/// not `workspace_root`'s: that is the one where xtask itself was compiled.
+fn copy_dependencies(checkout: &str) -> ExitCode {
+    match xtask::dependencies::copy(Path::new("."), Path::new(checkout)) {
+        Ok(copied) if copied.packages == 0 => {
+            println!(
+                "dependencies: none to copy, {} has all that this checkout compiled",
+                copied.to.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(copied) => {
+            println!(
+                "dependencies: {} copied to {} ({:.1} GB)",
+                copied.packages,
+                copied.to.display(),
+                copied.bytes as f64 / 1e9
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn migrations(root: &Path, options: &[&str]) -> ExitCode {

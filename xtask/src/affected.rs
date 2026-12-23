@@ -593,6 +593,7 @@ mod tests {
             r#"{
                 "workspace_root": "/work",
                 "target_directory": "/work/target",
+                "build_directory": "/work/target",
                 "packages": [
                     {"name": "app", "manifest_path": "/work/app/Cargo.toml", "dependencies": [
                         {"name": "lib", "kind": null},

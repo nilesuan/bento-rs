@@ -307,6 +307,13 @@ string_slice = "warn"
 [workspace.lints.rustdoc]
 private_intra_doc_links = "allow"
 
+# What a stack trace shows of a dependency, the file and line of each call,
+# and no more: full debug info took over a third of a checkout's disk, and
+# only a debugger that steps into a dependency needs it (ADR 0114). The
+# workspace's own crates keep theirs.
+[profile.dev.package."*"]
+debug = "line-tables-only"
+
 # Argon2 is slow on purpose, and far slower again unoptimised: optimise it
 # even in debug builds, so signing in stays quick during development.
 [profile.dev.package.argon2]
