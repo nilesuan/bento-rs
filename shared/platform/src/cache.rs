@@ -26,6 +26,8 @@ use tokio::{
 };
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
+use crate::telemetry;
+
 /// Bytes under string keys, each kept for a time to live.
 ///
 /// A cache may forget anything at any time: an entry expires, is evicted to
@@ -232,18 +234,25 @@ impl RedisCache {
     /// measures the server, and not the line in front of it. This many at
     /// once, to a server a millisecond away, can still be 256,000 a second.
     ///
-    /// A [`command`](Self::command) waits there for up to a
-    /// [`PAUSE`](Self::PAUSE): to its adapter, giving up is an error. What
-    /// the [`Cache`] port sends waits for a [`PATIENCE`](Self::PATIENCE) at
-    /// most. One that gets no place is not sent, and fails alone.
+    /// A [`command`](Self::command) waits there for a
+    /// [`PATIENCE`](Self::PATIENCE) at most, and what the [`Cache`] port
+    /// sends for a [`CACHED_PATIENCE`](Self::CACHED_PATIENCE). One that gets
+    /// no place is not sent, and fails alone.
     const MOST_AT_ONCE: usize = 256;
+
+    /// How long a [`command`](Self::command) waits for its place: to its
+    /// adapter, giving up is an error, which may fail a request. As long as
+    /// one from each of 1,024 connections, `APP_MAX_CONNECTIONS`'s default,
+    /// would take a server that answers each just in time. Not longer: a
+    /// request may send a few of them, one after the other.
+    const PATIENCE: Duration = Duration::from_secs(2);
 
     /// How long what the [`Cache`] port sends waits for its place. Long
     /// enough for a thousand at once to have theirs, on a server a few
     /// milliseconds away; short enough that one which cannot keep up costs a
     /// request little, since its adapters take giving up for a miss, and
     /// find the value where it comes from.
-    const PATIENCE: Duration = Duration::from_millis(50);
+    const CACHED_PATIENCE: Duration = Duration::from_millis(50);
 
     /// `name` says which server it is in logs, such as `CACHE_URL`.
     pub fn new(name: &str, writer: RedisConnection, reader: RedisConnection) -> Self {
@@ -264,7 +273,8 @@ impl RedisCache {
     /// within [`TIMEOUT`](Self::TIMEOUT), again on a new connection when its
     /// own was lost, and failing at once during a [`PAUSE`](Self::PAUSE). So
     /// `command` must do no harm when it runs twice. Behind other commands,
-    /// it waits for up to a pause, where those wait for 50 ms.
+    /// it waits for its turn for 2 seconds at most, where those wait for
+    /// 50 ms.
     ///
     /// For what an adapter keeps in the cache server that is not a cache,
     /// such as the identity module's revoked tokens: such an adapter treats
@@ -275,7 +285,7 @@ impl RedisCache {
     where
         T: FromRedisValue + Send + 'static,
     {
-        self.run(&self.writer, command, Self::PAUSE).await
+        self.run(&self.writer, command, Self::PATIENCE).await
     }
 
     /// Runs `command` as [`command`](Self::command) does, but returns
@@ -286,7 +296,7 @@ impl RedisCache {
     where
         T: FromRedisValue + Send + 'static,
     {
-        let answer = self.answer(&self.writer, command, Self::PAUSE).await?;
+        let answer = self.answer(&self.writer, command, Self::PATIENCE).await?;
         Ok(answer.ok())
     }
 
@@ -312,7 +322,7 @@ impl RedisCache {
         T: FromRedisValue + Send + 'static,
     {
         let (_, value, server): (Value, T, String) = self
-            .run(&self.writer, Request::on_run(command), Self::PAUSE)
+            .run(&self.writer, Request::on_run(command), Self::PATIENCE)
             .await?;
         match run_id(&server) {
             Some(run_id) => Ok((value, run_id)),
@@ -985,13 +995,16 @@ impl RedisConnection {
     /// Runs `exchange`, which sends on this connection, where the connection
     /// lives, since the client makes it where a command is first sent: on
     /// [`APART`], or on the runtime that this runs on. It runs to its end,
-    /// even when whoever waits for it leaves, and logs where they do. An
-    /// error only when it panics, which the panic hook reports.
+    /// even when whoever waits for it leaves. What it logs goes where their
+    /// own does, their error reports included. An error only when it panics,
+    /// which the panic hook reports.
     async fn run<T: Send + 'static>(
         &self,
         exchange: impl Future<Output = T> + Send + 'static,
     ) -> Result<T, RedisError> {
-        let exchange = exchange.in_current_span().with_current_subscriber();
+        let exchange = telemetry::in_current_reports(exchange)
+            .in_current_span()
+            .with_current_subscriber();
         let under_way = if self.0.apart {
             APART.spawn(exchange)
         } else {
@@ -1070,7 +1083,7 @@ impl Cache for RedisCache {
     async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError> {
         let mut command = redis::cmd("GET");
         command.arg(key);
-        self.run(&self.reader, command, Self::PATIENCE).await
+        self.run(&self.reader, command, Self::CACHED_PATIENCE).await
     }
 
     async fn set(&self, key: &str, value: &[u8], ttl: Duration) -> Result<(), AppError> {
@@ -1078,13 +1091,14 @@ impl Cache for RedisCache {
         let millis = u64::try_from(clamp(ttl).as_millis()).unwrap_or(u64::MAX);
         let mut command = redis::cmd("SET");
         command.arg(key).arg(value).arg("PX").arg(millis);
-        self.run(&self.writer, command, Self::PATIENCE).await
+        self.run(&self.writer, command, Self::CACHED_PATIENCE).await
     }
 
     async fn delete(&self, key: &str) -> Result<(), AppError> {
         let mut command = redis::cmd("DEL");
         command.arg(key);
-        self.run::<()>(&self.writer, command, Self::PATIENCE).await
+        self.run::<()>(&self.writer, command, Self::CACHED_PATIENCE)
+            .await
     }
 }
 
@@ -1132,7 +1146,13 @@ mod tests {
         sync::{LazyLock, atomic::AtomicUsize},
     };
 
-    use tracing_subscriber::{layer::SubscriberExt as _, registry::LookupSpan};
+    use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer};
+    use tracing_subscriber::{
+        Layer as _,
+        filter::{LevelFilter, filter_fn},
+        layer::SubscriberExt as _,
+        registry::LookupSpan,
+    };
 
     use super::*;
 
@@ -1782,6 +1802,53 @@ mod tests {
         assert_a_refusal(refusal, &server);
     }
 
+    /// A request's error report has what the cache logged as the request
+    /// waited, though each command runs in a task of its own, and on a
+    /// connection apart on another thread.
+    #[test]
+    fn an_error_report_has_what_the_cache_logged_for_its_request() {
+        LazyLock::force(&LISTENERS);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        for apart in [false, true] {
+            let server = FakeServer::refusing();
+            let request = async {
+                let cache = if apart {
+                    server.cache_apart()
+                } else {
+                    server.cache()
+                };
+                assert!(cache.get(KEY).await.is_err());
+                tracing::error!("the request failed");
+            };
+            // As `telemetry` sets them up: a WARN goes with the next ERROR.
+            let warned = filter_fn(|event| *event.level() == tracing::Level::WARN);
+            let reported = tracing_subscriber::registry()
+                .with(BreadcrumbLayer::new().with_filter(warned))
+                .with(ErrorLayer::new().with_filter(LevelFilter::ERROR));
+
+            let events = sentry::test::with_captured_events(|| {
+                let none = tracing::Span::none();
+                let request = telemetry::report_errors("GET /orders", &[], &none, request);
+                runtime.block_on(request.with_subscriber(reported));
+            });
+
+            let [event] = events.as_slice() else {
+                panic!("expected one event, got {events:?}");
+            };
+            let logged = event.breadcrumbs.iter();
+            let logged: Vec<_> = logged
+                .filter_map(|crumb| crumb.message.as_deref())
+                .collect();
+            assert!(
+                matches!(logged[..], [refusal] if refusal.starts_with("the cache refused")),
+                "{logged:?}"
+            );
+        }
+    }
+
     /// A command whose connection is lost before its answer comes is sent
     /// again on a new one, once, and starts no pause.
     #[tokio::test]
@@ -1900,7 +1967,7 @@ mod tests {
         .await;
 
         let after = gave_up.each_ref().map(|(_, after)| *after);
-        assert_eq!(after, [50, 50, 50, 5_000], "a PATIENCE, and a PAUSE");
+        assert_eq!(after, [50, 50, 50, 2_000], "of each kind");
         for (error, _) in &gave_up {
             assert!(error.contains("no place"), "{error}");
         }
