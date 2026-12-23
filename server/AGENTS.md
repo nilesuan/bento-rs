@@ -20,6 +20,7 @@ src/health.rs          the health probes, for serve and for work (APP_HEALTH_POR
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
 src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
                        the identity.attempts.refused metric, and the check of their script as serve and work start
+src/features.rs        CountedFlags, the kernel::FeatureFlags that modules ask: counts each check, the features.checks metric
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module
 src/graphql_telemetry.rs  each GraphQL operation's span and duration (ADR 0111)

@@ -1,0 +1,136 @@
+//! Counts what the modules ask of feature flags: how often each feature is
+//! asked for, and is on, before its flag is removed. A check counts even
+//! when the caller is then refused. Whether a feature is on for everyone,
+//! its rollout says, not the count.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use kernel::{Actor, Feature, FeatureFlags};
+use opentelemetry::{
+    KeyValue, global,
+    metrics::{Counter, Meter},
+};
+
+/// A [`FeatureFlags`] that counts each check, by feature and answer: the
+/// `features.checks` metric. Never who asked.
+pub struct CountedFlags {
+    inner: Arc<dyn FeatureFlags>,
+    checks: Counter<u64>,
+}
+
+impl CountedFlags {
+    pub fn new(inner: Arc<dyn FeatureFlags>) -> Self {
+        Self::with_meter(inner, &global::meter(env!("CARGO_PKG_NAME")))
+    }
+
+    fn with_meter(inner: Arc<dyn FeatureFlags>, meter: &Meter) -> Self {
+        Self {
+            inner,
+            checks: meter
+                .u64_counter("features.checks")
+                .with_unit("{check}")
+                .with_description(
+                    "Times a use case asked whether a feature is on, by feature and answer: on \
+                     or off.",
+                )
+                .build(),
+        }
+    }
+}
+
+#[async_trait]
+impl FeatureFlags for CountedFlags {
+    async fn is_on(&self, actor: &Actor, feature: Feature) -> bool {
+        let on = self.inner.is_on(actor, feature).await;
+        // The names that OpenTelemetry gives a flag's evaluation.
+        self.checks.add(
+            1,
+            &[
+                KeyValue::new("feature_flag.key", feature.name()),
+                KeyValue::new("feature_flag.result.variant", if on { "on" } else { "off" }),
+            ],
+        );
+        on
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kernel::{ErrorKind, testing::FakeFeatures};
+    use opentelemetry::metrics::MeterProvider as _;
+    use opentelemetry_sdk::metrics::{
+        InMemoryMetricExporter, SdkMeterProvider,
+        data::{AggregatedMetrics, MetricData},
+    };
+    use uuid::Uuid;
+
+    use super::*;
+
+    const REORDER: Feature = Feature::new("orders:Reorder", "Place an order again.");
+    const REFUNDS: Feature = Feature::new("orders:Refunds", "Pay an order back.");
+
+    /// On for one user.
+    struct OnFor(Uuid);
+
+    #[async_trait]
+    impl FeatureFlags for OnFor {
+        async fn is_on(&self, actor: &Actor, _: Feature) -> bool {
+            actor.is(self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn checks_are_counted_by_feature_and_answer_and_not_by_caller() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let ada = Uuid::now_v7();
+        let flags = CountedFlags::with_meter(Arc::new(OnFor(ada)), &provider.meter("test"));
+
+        assert!(flags.is_on(&Actor::user(ada), REORDER).await);
+        assert!(flags.require(&Actor::user(ada), REORDER).await.is_ok());
+        // Someone whom it then refuses.
+        let other = Actor::user(Uuid::now_v7());
+        assert!(flags.require(&other, REORDER).await.is_err());
+
+        provider.force_flush().unwrap();
+        let mut points = Vec::new();
+        for resource in exporter.get_finished_metrics().unwrap() {
+            for metric in resource.scope_metrics().flat_map(|scope| scope.metrics()) {
+                assert_eq!(metric.name(), "features.checks");
+                assert_eq!(metric.unit(), "{check}");
+                let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                    panic!("not a counter: {metric:?}");
+                };
+                for point in sum.data_points() {
+                    let mut attributes: Vec<_> = point
+                        .attributes()
+                        .map(|kv| format!("{}={}", kv.key, kv.value))
+                        .collect();
+                    attributes.sort();
+                    points.push((attributes.join(" "), point.value()));
+                }
+            }
+        }
+        points.sort();
+        let of = |answer| {
+            format!("feature_flag.key=orders:Reorder feature_flag.result.variant={answer}")
+        };
+        assert_eq!(points, [(of("off"), 1), (of("on"), 2)]);
+    }
+
+    #[tokio::test]
+    async fn it_answers_as_the_flags_it_counts() {
+        let caller = Actor::user(Uuid::now_v7());
+        let flags = CountedFlags::new(Arc::new(FakeFeatures::on(&[REORDER])));
+
+        assert!(flags.is_on(&caller, REORDER).await);
+        assert!(flags.require(&caller, REORDER).await.is_ok());
+        assert!(!flags.is_on(&caller, REFUNDS).await);
+        let refused = flags.require(&caller, REFUNDS).await.unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::NotFound);
+        assert_eq!(refused.code(), "feature.unavailable");
+    }
+}
