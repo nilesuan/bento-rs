@@ -198,9 +198,19 @@ pub trait AccessTokens: Send + Sync {
 /// when its process starts, and a list in Redis when it finds that its
 /// server is new, restarted, was replaced or lost its data, any of which may
 /// have lost entries (ADR 0099). The client gets a 401, and refreshes: once,
-/// since a list says so only when a token issued from then on is accepted.
+/// since no token is issued before the list has begun
+/// ([`begin`](Self::begin)).
 #[async_trait]
 pub trait RevokedTokens: Send + Sync {
+    /// Has the list begin, where it has not, and waits for the second it
+    /// began in to end: a token issued from then on is not refused for its
+    /// age. Every flow that issues an access token calls it before it reads
+    /// the time to issue it at. A list whose server has just restarted would
+    /// otherwise begin at the first check of a token, and refuse the one
+    /// that a client has just signed in or refreshed to get. Fails when the
+    /// list cannot say that it has begun.
+    async fn begin(&self) -> Result<(), AppError>;
+
     /// Refuses the access tokens of each of `sessions` for `ttl`, or for
     /// longer where a session is listed already until later.
     async fn revoke_sessions(&self, sessions: &[SessionId], ttl: TimeDelta)

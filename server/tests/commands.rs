@@ -700,11 +700,6 @@ mod binary {
                 ("CONFIG", Some(policy), _) => {
                     format!("*2\r\n{}{}", bulk("maxmemory-policy"), bulk(policy))
                 }
-                // The script that begins the list of revoked tokens has two
-                // keys, and returns when it began, and that it did.
-                ("EVAL", _, None) if arguments.get(1).is_some_and(|keys| keys == "2") => {
-                    "*2\r\n:1766448000\r\n:1\r\n".to_owned()
-                }
                 ("EVAL", _, None) => ":1\r\n".to_owned(),
                 ("EVAL", _, Some(refusal)) => format!("-{refusal}\r\n"),
                 ("MGET", _, _) => {
