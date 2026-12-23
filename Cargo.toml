@@ -145,6 +145,10 @@ getrandom = "0.4.3"
 # that the store cannot be matched against a list of emails or addresses.
 hmac = "0.13.0"
 http-body-util = "0.1.5"
+# Serves HTTP connections with a timer, so `bento serve` can bound how long
+# it waits for a client's request headers and cap how many connections it
+# serves at once (slowloris, GHSA-xqv5-5mvh-x7qw). axum::serve sets neither.
+hyper-util = { version = "0.1.21", features = ["server-auto", "server-graceful", "service", "tokio"] }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
 # RabbitMQ (AMQP 0.9.1), for the job queue: on tokio, with rustls and the
 # aws-lc-rs crypto provider. Its `rustls` feature brings the platform
