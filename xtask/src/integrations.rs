@@ -523,6 +523,22 @@ enum Predicate {
 }
 
 impl Predicate {
+    /// Adds to `options` each that it tests.
+    fn options(&self, options: &mut BTreeSet<(String, Option<String>)>) {
+        match self {
+            Self::Literal(_) => {}
+            Self::Option(name, value) => {
+                options.insert((name.clone(), value.clone()));
+            }
+            Self::All(each) | Self::Any(each) => {
+                for predicate in each {
+                    predicate.options(options);
+                }
+            }
+            Self::Not(not) => not.options(options),
+        }
+    }
+
     /// What it is in every build without `test`, where it can tell: `None`
     /// when it may depend on another option, which some builds set and
     /// others do not. `Some(false)` only when no such build holds it.
@@ -632,6 +648,90 @@ pub(crate) fn compiled(attrs: &[syn::Attribute], build: Build<'_>) -> bool {
 /// target, and for a `cfg` or `cfg_attr` that does not parse.
 pub(crate) fn always_compiled(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().all(|attr| kept_outside_tests(&attr.meta))
+}
+
+/// The builds that keep an item, as the `cfg`s and `cfg_attr`s among its
+/// attributes, and those of the items around it, say: each where its
+/// predicate holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Condition(Predicate);
+
+impl Condition {
+    /// That of an item whose attributes are `attrs`. A `cfg` or a
+    /// `cfg_attr` that does not parse keeps it in no build.
+    pub(crate) fn of(attrs: &[syn::Attribute]) -> Self {
+        Self(Predicate::All(
+            attrs.iter().map(|attr| keeps(&attr.meta)).collect(),
+        ))
+    }
+
+    /// That of an item inside another, whose condition is `self`, with
+    /// `inner` its own.
+    pub(crate) fn and(&self, inner: &Self) -> Self {
+        Self(Predicate::All(vec![self.0.clone(), inner.0.clone()]))
+    }
+
+    /// Whether every build without `test` keeps the item.
+    pub(crate) fn always(&self) -> bool {
+        one_always([self])
+    }
+}
+
+/// How many options, other than `test`, [`one_always`] tries every value
+/// of. Past them it does not tell.
+const OPTIONS: usize = 10;
+
+/// Whether every build without `test` keeps one of the items whose
+/// conditions are `each`, whatever else it sets: as for `#[cfg(unix)]` and
+/// `#[cfg(not(unix))]`. It tries each value of each option that they test,
+/// as if any could be set without the others, so it never answers yes
+/// where some build keeps none; false past [`OPTIONS`] options, and for
+/// none.
+pub(crate) fn one_always<'a>(each: impl IntoIterator<Item = &'a Condition>) -> bool {
+    let any = Predicate::Any(each.into_iter().map(|each| each.0.clone()).collect());
+    let mut options = BTreeSet::new();
+    any.options(&mut options);
+    options.remove(&("test".to_owned(), None));
+    if options.len() > OPTIONS {
+        return false;
+    }
+    let options: Vec<(String, Option<String>)> = options.into_iter().collect();
+    (0..1_u32 << options.len()).all(|set| {
+        let configuration = Configuration {
+            options: options
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| set >> bit & 1 == 1)
+                .map(|(_, option)| option.clone())
+                .collect(),
+        };
+        configuration.holds(&any)
+    })
+}
+
+/// Where `meta`, an attribute, keeps its item: everywhere, but for a `cfg`
+/// or a `cfg_attr` that may give one, and nowhere for one that does not
+/// parse, which rustc refuses.
+fn keeps(meta: &syn::Meta) -> Predicate {
+    let path = meta.path();
+    if !path.is_ident("cfg") && !path.is_ident("cfg_attr") {
+        return Predicate::Literal(true);
+    }
+    let syn::Meta::List(list) = meta else {
+        return Predicate::Literal(false);
+    };
+    if path.is_ident("cfg") {
+        return list
+            .parse_args::<Predicate>()
+            .unwrap_or(Predicate::Literal(false));
+    }
+    match list.parse_args::<CfgAttr>() {
+        Ok(cfg_attr) => Predicate::Any(vec![
+            Predicate::Not(Box::new(cfg_attr.predicate)),
+            Predicate::All(cfg_attr.attributes.iter().map(keeps).collect()),
+        ]),
+        Err(_) => Predicate::Literal(false),
+    }
 }
 
 /// Whether `meta`, an attribute, leaves its item in every build without
@@ -2791,6 +2891,59 @@ cargo() {{
         ] {
             assert!(!always(attributes), "{attributes}");
         }
+    }
+
+    #[test]
+    fn items_cover_every_build_without_test_only_if_each_such_build_keeps_one() {
+        let condition = |attributes: &str| {
+            let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
+                .expect("the attributes are a function's");
+            Condition::of(&function.attrs)
+        };
+        let covered = |each: &[&str]| {
+            let conditions: Vec<Condition> = each.iter().map(|each| condition(each)).collect();
+            one_always(&conditions)
+        };
+        for each in [
+            &["#[cfg(unix)]", "#[cfg(not(unix))]"][..],
+            &["#[cfg(any(unix, not(unix)))]"],
+            &["#[cfg(not(test))]"],
+            &["#[cfg(feature = \"x\")]", "#[cfg(not(feature = \"x\"))]"],
+            &[
+                "#[cfg(all(unix, feature = \"x\"))]",
+                "#[cfg(not(unix))]",
+                "#[cfg(not(feature = \"x\"))]",
+            ],
+            &["#[cfg_attr(unix, cfg(feature = \"x\"))]", "#[cfg(unix)]"],
+            &["#[allow(unused)]"],
+        ] {
+            assert!(covered(each), "{each:?}");
+        }
+        for each in [
+            &[][..],
+            &["#[cfg(unix)]"],
+            &["#[cfg(unix)]", "#[cfg(windows)]"],
+            &["#[cfg(test)]", "#[cfg(feature = \"x\")]"],
+            &["#[cfg(any(test, unix))]", "#[cfg(not(any(unix, windows)))]"],
+            &["#[cfg_attr(unix, cfg(test))]"],
+            // What does not parse keeps nothing.
+            &["#[cfg(version(\"1.80\"))]", "#[cfg(not(unix))]"],
+            &["#[cfg]"],
+            &["#[cfg_attr(unix)]", "#[cfg(unix)]"],
+        ] {
+            assert!(!covered(each), "{each:?}");
+        }
+        // Within an item that only some builds keep.
+        let unix = condition("#[cfg(unix)]");
+        assert!(!unix.and(&condition("#[cfg(not(test))]")).always());
+        assert!(condition("").and(&condition("#[cfg(not(test))]")).always());
+        // Past the options it tries, it does not tell.
+        let many: Vec<String> = (0..=OPTIONS)
+            .map(|option| format!("#[cfg(any(o{option}, not(o{option})))]"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(!covered(&many), "{many:?}");
+        assert!(covered(&many[1..]), "{many:?}");
     }
 
     #[test]

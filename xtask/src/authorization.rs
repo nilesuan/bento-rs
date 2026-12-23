@@ -24,24 +24,39 @@
 //! the module that the path names, through `crate`, `self`, `super` and the
 //! names that the caller's module brings in with `use`. A type is known by
 //! its module as well as its name, wherever its `impl` is and however a path
-//! names it. A call it cannot follow, such as one through a local variable
-//! or into another crate, does not ask. It sees that a use case asks, not
-//! what it asks nor what it does with the answer: its tests show that.
+//! or a `use` names it. A call it cannot follow, such as one through a local
+//! variable or into another crate, does not ask. It sees that a use case
+//! asks, not what it asks nor what it does with the answer: its tests show
+//! that.
 //!
-//! It counts only what every build without `test` asks. In a function's
-//! body, a statement, an expression, a match arm or a field whose `cfg` or
-//! `cfg_attr` may leave it out of one of those builds, as one on a feature
-//! or the target can, is read as absent, and so are the items declared in
-//! the body, such as a nested `fn`: their calls are their own. A name that a
-//! local binding or an item of the body takes there, as a closure does, is
-//! not followed to the module's function of that name. Where a call may lead
-//! to more than one function, as to a helper with a version for each
-//! target, or to a field whose type a `cfg` chooses, it asks only if each of
-//! them asks. A call that may lead out of the crate in some build does not
-//! ask: one through a `use`, a glob or a re-export that may bring in
-//! another crate's function, or through a module that a build may leave out
-//! or read from another file, where another crate's may take its place. An
-//! exception is named only by a comment, never by text in a string.
+//! It counts only what every build without `test` asks, and an ask only
+//! through a call whose target it can show is the same in each of them. In
+//! a function's body, a statement, an expression, a match arm or a field
+//! whose `cfg` or `cfg_attr` may leave it out of one of those builds, as one
+//! on a feature or the target can, is read as absent, and so are the items
+//! declared in the body, such as a nested `fn`: their calls are their own. A
+//! name that a local binding or an item of the body takes there, as a
+//! closure does, is not followed to the module's function of that name.
+//! Where a call may lead to more than one function, as to a helper with a
+//! version for each target, or to a field whose type a `cfg` chooses, it
+//! asks only if each of them asks, and only where every build has one of
+//! them: in a build with none, the prelude, a glob, a macro's item or a
+//! trait's method may answer it. A call that something else may answer in
+//! some build does not ask: one through a glob, a type alias, a `use` or a
+//! re-export of another crate's, or a module that a build may leave out or
+//! read from another file; a method that the caller's module cannot name,
+//! which Rust passes over; and one that only a trait gives, or an `impl`
+//! that names its type with type arguments. A method call reaches a method
+//! of the type's own before a trait's only where it takes `self` as the call
+//! passes it: `self.check(…)` in a `&self` method, a `check(&self)`, and
+//! `self.get_order.execute(…)`, an `execute(self)` or `execute(&self)` of
+//! `get_order: GetOrder`. Through a field, a trait's method in scope that
+//! takes it by value comes first even so: of the crate's traits, each such
+//! method that any type may have must ask too, and other crates' traits the
+//! check does not read. An `impl` whose type no path of the crate names, as
+//! `<T as Trait>::Type` does, has entry points, but no call through its type
+//! asks. An exception is named only by a comment, never by text in a
+//! string.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -53,7 +68,7 @@ use syn::visit::Visit;
 
 use crate::{
     architecture::{entries, file_name},
-    integrations::{self, Build},
+    integrations::{self, Build, Condition, one_always},
 };
 
 /// The methods of `kernel::Authorizer` that refuse a caller whom no policy
@@ -156,10 +171,16 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              under a `cfg` or `cfg_attr` that a feature or the target decides, in a function \
              declared inside the use case, or through a name that a local binding takes, such \
              as a closure's, does not count, and nor does a call that may lead to a version \
-             that does not ask, or to another crate's function, as one through a glob, a `use`, \
-             a re-export or a module that some builds leave out may: call the function by its \
-             path from `crate`, where it is defined. If it is one of the exceptions of ADR \
-             0033, an identity flow that proves who the caller is or a use case that only the \
+             that does not ask, or that something else may answer in some build, as another \
+             crate's function or a trait's method may: through a name that only a glob brings \
+             in, a type alias, a `use` or a re-export of another crate's, a module that some \
+             builds leave out or move, a function or a method that some builds lack, a method \
+             that the caller cannot name, that only a trait gives, or whose `self` the call \
+             does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
+             method, or a type that the check cannot name. Instead, call the function by its \
+             path from `crate`, where it is defined, or a method that its type's own `impl` \
+             gives in every build, which takes `self` as the caller does, or ask in the use \
+             case itself. If it is one of the exceptions of ADR 0033, an identity flow that proves who the caller is or a use case that only the \
              system or a bridge calls, say which in a comment on a line of its own above it: \
              `{EXCEPTION} <reason>`.",
             file = function.file.display(),
@@ -189,13 +210,11 @@ struct Source<'a> {
 #[derive(Debug, Default)]
 struct Code {
     functions: Vec<Function>,
-    /// The types that each field of a struct may name, by the struct, its
-    /// module's names then its own, and by the field's name: one for each
-    /// declaration of the field that a build without `test` may compile, as
-    /// the struct's module writes it, `GetOrder` for `get_order: GetOrder`,
-    /// or for `Arc<GetOrder>`, and `None` for a type it does not follow,
-    /// such as a trait object.
-    fields: BTreeMap<(Vec<String>, String), Vec<Option<Written>>>,
+    /// Each declaration of each field of a struct that a build without
+    /// `test` may compile, by the struct, its module's names then its own,
+    /// and by the field's name, as `#[cfg(not(test))]` and `#[cfg(test)]`
+    /// give two.
+    fields: BTreeMap<(Vec<String>, String), Vec<Field>>,
     /// Each module of the crate, by the names of the modules from its root:
     /// `[]` for `lib.rs`, `["get_file"]` for `get_file.rs`.
     modules: BTreeSet<Vec<String>>,
@@ -224,16 +243,31 @@ struct Written {
     path: Vec<String>,
 }
 
+/// A declaration of a field of a struct.
+#[derive(Debug)]
+struct Field {
+    /// The type that it names, as the struct's module writes it: `GetOrder`
+    /// for `get_order: GetOrder`, or for `Arc<GetOrder>`, and `None` for a
+    /// type that the check does not follow, such as a trait object or a
+    /// generic parameter of the struct.
+    written: Option<Written>,
+    /// How a method call on the field passes it to a method of that type
+    /// that comes before any trait's, as [`passed`] gives it.
+    passed: &'static [Receiver],
+    /// The builds without `test` that keep it, where they compile the
+    /// struct's module.
+    condition: Condition,
+}
+
 /// A type, a trait or a type alias that a module declares.
 #[derive(Debug)]
 struct Type {
     name: String,
-    /// For a type alias, the path that it stands for, as its module writes
-    /// it: empty where the check cannot follow it.
-    alias: Option<Vec<String>>,
-    /// Whether every build without `test` that compiles its module compiles
-    /// it.
-    always: bool,
+    /// Whether it is a type alias, which the check does not follow.
+    alias: bool,
+    /// The builds without `test` that keep it, where they compile its
+    /// module.
+    condition: Condition,
 }
 
 /// The type, or the trait, that a method belongs to, as the check knows it.
@@ -243,8 +277,24 @@ enum Owner {
     /// the names of its module from the crate's root, then its own.
     Known(Vec<Vec<String>>),
     /// One whose path the check cannot follow, such as a type that a macro
-    /// declares, by its last name: it may be any type of that name.
+    /// declares or a type alias, by its last name: it may be any type of
+    /// that name.
     Unknown(String),
+    /// One that no path of the crate names, such as `<T as Trait>::Type`, a
+    /// tuple or a generic parameter of its `impl`: it may be any type.
+    Unnamed,
+}
+
+/// The type or the trait whose method a function is, as its `impl` or its
+/// trait writes it.
+#[derive(Debug, Clone)]
+enum Of {
+    /// By a path, as its module writes it: `["GetOrder"]`, or `["crate",
+    /// "orders", "GetOrder"]`.
+    Path(Vec<String>),
+    /// By no path of the crate, as [`Owner::Unnamed`]; with the name that a
+    /// message gives it.
+    Unnamed(String),
 }
 
 /// A name that a `use` brings into its module, and the path it stands for,
@@ -255,11 +305,42 @@ enum Owner {
 struct Use {
     name: String,
     path: Vec<String>,
-    /// Whether every build without `test` compiles it.
-    always: bool,
-    /// Whether it is more than private, and so re-exports what it brings
-    /// in, to a glob of its module.
-    shared: bool,
+    /// The builds without `test` that compile it.
+    condition: Condition,
+}
+
+/// How Rust finds a function by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A function of a module, by a path to it.
+    Free,
+    /// A method of its type's own, in an `impl` that names the type without
+    /// type arguments, `impl GetOrder`, so that each value of the type has
+    /// it, before any trait's of that name.
+    Inherent,
+    /// One that a call may reach only where a trait's method does not come
+    /// first: a method of a trait's `impl`, or one of an `impl` that names
+    /// its type with type arguments, `impl Wrapper<u8>`, which another value
+    /// of the type lacks.
+    Other,
+    /// A trait's default method, which an `impl` may replace, and which
+    /// each type that implements the trait without replacing it has.
+    Provided,
+}
+
+/// How a method takes `self`, as its first parameter says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Receiver {
+    /// `self`, `mut self` or `self: Self`.
+    Value,
+    /// `&self` or `self: &Self`.
+    Shared,
+    /// `&mut self` or `self: &mut Self`.
+    Unique,
+    /// Another type, such as `self: Box<Self>`.
+    Other,
+    /// None: a function of the type, which no method call reaches.
+    Absent,
 }
 
 /// A function or a method, and what it calls.
@@ -273,17 +354,21 @@ struct Function {
     /// The line of its `fn`, counted from 1.
     line: usize,
     /// The type whose method it is, or the trait whose default method it
-    /// is, if it is either, as its module writes it: `["GetOrder"]`, or
-    /// `["crate", "orders", "GetOrder"]`.
-    owner: Option<Vec<String>>,
+    /// is, if it is either.
+    owner: Option<Of>,
     name: String,
+    kind: Kind,
+    receiver: Receiver,
     /// Whether it is an entry point of a use case: an `async fn` that takes
     /// the caller's `Actor`, `pub`, a method of a trait, or a default method
     /// of a `pub` trait.
     entry: bool,
-    /// Whether every build without `test` that compiles its module compiles
-    /// it.
-    always: bool,
+    /// The builds without `test` that keep it, where they compile its
+    /// module.
+    condition: Condition,
+    /// The module whose own code, and that of the modules inside it, may
+    /// name it, as its visibility says: `[]`, the crate's root, for `pub`.
+    seen: Vec<String>,
     /// Whether a comment names its exception.
     excepted: bool,
     /// Whether it asks the `Authorizer` itself.
@@ -295,7 +380,12 @@ struct Function {
 impl Function {
     /// Its name, after its type's if it is a method: `GetOrder::execute`.
     fn name(&self) -> String {
-        match self.owner.as_ref().and_then(|owner| owner.last()) {
+        let owner = match &self.owner {
+            Some(Of::Path(path)) => path.last(),
+            Some(Of::Unnamed(name)) => Some(name),
+            None => None,
+        };
+        match owner {
             Some(owner) => format!("{owner}::{}", self.name),
             None => self.name.clone(),
         }
@@ -331,14 +421,28 @@ impl Code {
                         vis: &function.vis,
                         sig: &function.sig,
                         around: None,
-                        always: integrations::always_compiled(&function.attrs),
+                        condition: Condition::of(&function.attrs),
+                        seen: seen(&function.vis, &source.module),
+                        kind: Kind::Free,
                     };
                     self.add(source, None, public, &head, &function.block);
                 }
                 syn::Item::Impl(block) if integrations::compiled(&block.attrs, build) => {
-                    let Some(owner) = type_path(&block.self_ty) else {
-                        continue;
+                    // An `impl` whose type the check cannot name still has
+                    // entry points, though no call through its type asks.
+                    let owner = match type_path(&block.self_ty) {
+                        Some(path) if !generic(&block.generics, &path) => Of::Path(path),
+                        _ => Of::Unnamed(label(&block.self_ty)),
                     };
+                    let kind = if block.trait_.is_none()
+                        && matches!(owner, Of::Path(_))
+                        && plain(&block.self_ty)
+                    {
+                        Kind::Inherent
+                    } else {
+                        Kind::Other
+                    };
+                    let around = Condition::of(&block.attrs);
                     for inner in &block.items {
                         let syn::ImplItem::Fn(method) = inner else {
                             continue;
@@ -355,8 +459,13 @@ impl Code {
                             vis: &method.vis,
                             sig: &method.sig,
                             around: Some(&block.generics),
-                            always: integrations::always_compiled(&block.attrs)
-                                && integrations::always_compiled(&method.attrs),
+                            condition: around.and(&Condition::of(&method.attrs)),
+                            seen: if block.trait_.is_some() {
+                                Vec::new()
+                            } else {
+                                seen(&method.vis, &source.module)
+                            },
+                            kind,
                         };
                         self.add(source, Some(owner.clone()), public, &head, &method.block);
                     }
@@ -364,11 +473,12 @@ impl Code {
                 syn::Item::Trait(definition)
                     if integrations::compiled(&definition.attrs, build) =>
                 {
-                    self.declare(source, &definition.ident, None, &definition.attrs);
+                    self.declare(source, &definition.ident, false, &definition.attrs);
                     // A default method of a `pub` trait can be called on
                     // each type that implements it and does not replace it.
                     let public = matches!(definition.vis, syn::Visibility::Public(_));
                     let inherited = syn::Visibility::Inherited;
+                    let around = Condition::of(&definition.attrs);
                     for inner in &definition.items {
                         let syn::TraitItem::Fn(method) = inner else {
                             continue;
@@ -384,46 +494,50 @@ impl Code {
                             vis: &inherited,
                             sig: &method.sig,
                             around: Some(&definition.generics),
-                            always: integrations::always_compiled(&definition.attrs)
-                                && integrations::always_compiled(&method.attrs),
+                            condition: around.and(&Condition::of(&method.attrs)),
+                            seen: Vec::new(),
+                            kind: Kind::Provided,
                         };
-                        let owner = Some(vec![definition.ident.to_string()]);
+                        let owner = Some(Of::Path(vec![definition.ident.to_string()]));
                         self.add(source, owner, public, &head, block);
                     }
                 }
                 syn::Item::Struct(structure) if integrations::compiled(&structure.attrs, build) => {
-                    self.declare(source, &structure.ident, None, &structure.attrs);
+                    self.declare(source, &structure.ident, false, &structure.attrs);
                     let mut owner = source.module.clone();
                     owner.push(structure.ident.to_string());
-                    // Each declaration of a field that a build may compile
-                    // is one of its types, as `#[cfg(not(test))]` and
-                    // `#[cfg(test)]` give two.
+                    let around = Condition::of(&structure.attrs);
                     for field in &structure.fields {
                         if let Some(name) = &field.ident
                             && integrations::compiled(&field.attrs, build)
                         {
-                            let written = type_path(&field.ty).map(|path| Written {
-                                module: source.module.clone(),
-                                path,
-                            });
+                            let written = type_path(&field.ty)
+                                .filter(|path| !generic(&structure.generics, path))
+                                .map(|path| Written {
+                                    module: source.module.clone(),
+                                    path,
+                                });
                             self.fields
                                 .entry((owner.clone(), name.to_string()))
                                 .or_default()
-                                .push(written);
+                                .push(Field {
+                                    written,
+                                    passed: passed(&field.ty),
+                                    condition: around.and(&Condition::of(&field.attrs)),
+                                });
                         }
                     }
                 }
                 syn::Item::Enum(enumeration)
                     if integrations::compiled(&enumeration.attrs, build) =>
                 {
-                    self.declare(source, &enumeration.ident, None, &enumeration.attrs);
+                    self.declare(source, &enumeration.ident, false, &enumeration.attrs);
                 }
                 syn::Item::Union(union) if integrations::compiled(&union.attrs, build) => {
-                    self.declare(source, &union.ident, None, &union.attrs);
+                    self.declare(source, &union.ident, false, &union.attrs);
                 }
                 syn::Item::Type(alias) if integrations::compiled(&alias.attrs, build) => {
-                    let path = type_path(&alias.ty).unwrap_or_default();
-                    self.declare(source, &alias.ident, Some(path), &alias.attrs);
+                    self.declare(source, &alias.ident, true, &alias.attrs);
                 }
                 syn::Item::Use(used) if integrations::compiled(&used.attrs, build) => {
                     // `use ::other::f;` names another crate, which no module
@@ -434,8 +548,7 @@ impl Code {
                     let start = uses.len();
                     brought_in(&used.tree, &mut prefix, uses);
                     for brought in uses.iter_mut().skip(start) {
-                        brought.always = integrations::always_compiled(&used.attrs);
-                        brought.shared = !matches!(used.vis, syn::Visibility::Inherited);
+                        brought.condition = Condition::of(&used.attrs);
                     }
                 }
                 syn::Item::Mod(module) if integrations::compiled(&module.attrs, build) => {
@@ -458,13 +571,13 @@ impl Code {
         }
     }
 
-    /// Adds `name`, a type, a trait or, with the path it stands for, a type
-    /// alias, to what the module of `source` declares.
+    /// Adds `name`, a type, a trait or, if `alias` says so, a type alias,
+    /// to what the module of `source` declares.
     fn declare(
         &mut self,
         source: &Source<'_>,
         name: &syn::Ident,
-        alias: Option<Vec<String>>,
+        alias: bool,
         attrs: &[syn::Attribute],
     ) {
         self.types
@@ -473,7 +586,7 @@ impl Code {
             .push(Type {
                 name: name.to_string(),
                 alias,
-                always: integrations::always_compiled(attrs),
+                condition: Condition::of(attrs),
             });
     }
 
@@ -482,7 +595,7 @@ impl Code {
     fn add(
         &mut self,
         source: &Source<'_>,
-        owner: Option<Vec<String>>,
+        owner: Option<Of>,
         public: bool,
         head: &Head<'_>,
         block: &syn::Block,
@@ -499,8 +612,11 @@ impl Code {
             line: line(head.sig.fn_token.span),
             owner,
             name: head.sig.ident.to_string(),
+            kind: head.kind,
+            receiver: receiver(head.sig),
             entry: public && head.sig.asyncness.is_some() && takes_actor,
-            always: head.always,
+            condition: head.condition.clone(),
+            seen: head.seen.clone(),
             excepted: excepted(
                 source.comments,
                 source.lines,
@@ -576,20 +692,23 @@ impl Code {
 
     /// The type or the trait whose method `function` is, if it is one: the
     /// ones of the crate that its path leads to, or, where the check cannot
-    /// follow it, any of its last name.
+    /// follow it, any of its last name, or any at all.
     fn owner(&self, function: &Function) -> Option<Owner> {
-        let path = function.owner.as_ref()?;
-        Some(match self.types_at(&function.module, path, 0) {
-            Some(types) => Owner::Known(types),
-            None => Owner::Unknown(path.last().cloned().unwrap_or_default()),
+        Some(match function.owner.as_ref()? {
+            Of::Path(path) => match self.types_at(&function.module, path, 0) {
+                Some(types) => Owner::Known(types),
+                None => Owner::Unknown(path.last().cloned().unwrap_or_default()),
+            },
+            Of::Unnamed(_) => Owner::Unnamed,
         })
     }
 
     /// The functions of the crate that `call`, in `caller`, a method of
     /// `owner` if it is one, may be, in one build or another: `None` where
     /// it may lead to one that the check does not read, such as a method of
-    /// a trait object, or a function of another crate. `owners` gives the
-    /// owner of each function, by its index.
+    /// a trait object, a trait's method or a function of another crate, or
+    /// to none in some build, where something else may answer it. `owners`
+    /// gives the owner of each function, by its index.
     fn callees(
         &self,
         caller: &Function,
@@ -598,19 +717,56 @@ impl Code {
         owners: &[Option<Owner>],
     ) -> Option<Vec<usize>> {
         match call {
-            Call::OnSelf(name) => self.methods(owner?, name, owners),
+            // Rust takes the first method, of the type's own then of a trait
+            // in scope, that takes `self` as the call passes it, then by
+            // reference, then by `&mut`: one of the type's own comes first
+            // only where it takes `self` as the caller does.
+            Call::OnSelf(name) => {
+                let takes = match caller.receiver {
+                    Receiver::Value | Receiver::Shared | Receiver::Unique => {
+                        std::slice::from_ref(&caller.receiver)
+                    }
+                    Receiver::Other | Receiver::Absent => &[],
+                };
+                self.methods(owner?, name, &caller.module, Some(takes), owners)
+            }
             Call::OnField { field, name } => {
                 let Owner::Known(structures) = owner? else {
                     return None;
                 };
                 let mut found = Vec::new();
                 for structure in structures {
-                    for named in self.fields.get(&(structure.clone(), field.clone()))? {
-                        let written = named.as_ref()?;
+                    let declarations = self.fields.get(&(structure.clone(), field.clone()))?;
+                    // A build without the field may find another of its
+                    // name, through `Deref`.
+                    if !one_always(declarations.iter().map(|declared| &declared.condition)) {
+                        return None;
+                    }
+                    for declared in declarations {
+                        let written = declared.written.as_ref()?;
                         let types = self.types_at(&written.module, &written.path, 0)?;
-                        found.extend(self.methods(&Owner::Known(types), name, owners)?);
+                        found.extend(self.methods(
+                            &Owner::Known(types),
+                            name,
+                            &caller.module,
+                            Some(declared.passed),
+                            owners,
+                        )?);
                     }
                 }
+                // A trait's method in scope that takes the field as the call
+                // passes it may come before the type's own, as one that takes
+                // it by value does before `&self`: of the crate's, each that
+                // any type may have, a default method or one of an `impl`
+                // whose type the check cannot name, is a version too.
+                found.extend(self.matching(|index, function| {
+                    function.name == *name
+                        && (function.kind == Kind::Provided
+                            || matches!(
+                                owners.get(index),
+                                Some(Some(Owner::Unknown(_) | Owner::Unnamed))
+                            ))
+                }));
                 Some(found)
             }
             Call::Path(path) => self.along(caller, owner, path, owners),
@@ -630,7 +786,9 @@ impl Code {
         let (name, qualifier) = path.split_last()?;
         match qualifier {
             [] => self.bare(module, name, 0),
-            [only] if only == "Self" => self.methods(owner?, name, owners),
+            // A path takes the type's own function first, however it takes
+            // `self`.
+            [only] if only == "Self" => self.methods(owner?, name, module, None, owners),
             _ => match self.absolute(module, qualifier, 0) {
                 // A function of a module of the crate, as a call of its name
                 // there finds it, through what the module brings in too.
@@ -638,7 +796,7 @@ impl Code {
                 // A method of a type of the crate.
                 _ => {
                     let types = self.types_at(module, qualifier, 0)?;
-                    self.methods(&Owner::Known(types), name, owners)
+                    self.methods(&Owner::Known(types), name, module, None, owners)
                 }
             },
         }
@@ -646,20 +804,24 @@ impl Code {
 
     /// The functions of the crate that `name(…)`, in `module`, may call: the
     /// module's own functions of that name and those that its `use`s bring
-    /// in by it, and, unless one of those is in every build, those that its
-    /// globs bring in, which a build without them reads. `None` where a
-    /// `use` may bring in one of another crate, or a glob one that its
-    /// module only re-exports, or after `depth` `use`s too many.
+    /// in by it. `None` unless one of those is there in every build without
+    /// `test` that compiles the module, read from one place: in a build
+    /// without them, a glob, the prelude or a macro's item may answer the
+    /// name; and where a `use` may bring in one of another crate, or after
+    /// `depth` `use`s too many. A glob is never followed: what it brings in
+    /// depends on what the caller may name, and a macro's item may take its
+    /// place.
     fn bare(&self, module: &[String], name: &str, depth: usize) -> Option<Vec<usize>> {
-        if depth > USES {
+        if depth > USES || !self.single(module) {
             return None;
         }
-        let uses = self.uses.get(module).map(Vec::as_slice).unwrap_or_default();
-        // Where a `cfg` chooses between two places for the module, what is
-        // in one may not be in the other.
-        let single = self.single(module);
         let mut found = self.function(module, name);
-        let mut always = single && self.any_always(&found);
+        let mut conditions: Vec<&Condition> = found
+            .iter()
+            .filter_map(|index| self.functions.get(*index))
+            .map(|function| &function.condition)
+            .collect();
+        let uses = self.uses.get(module).map(Vec::as_slice).unwrap_or_default();
         for used in uses.iter().filter(|used| used.name == name) {
             let target = self.absolute(module, &used.path, 0)?;
             let (last, home) = target.split_last()?;
@@ -673,42 +835,9 @@ impl Code {
                 return None;
             }
             found.extend(functions);
-            always |= single && used.always;
+            conditions.push(&used.condition);
         }
-        if always {
-            return Some(found);
-        }
-        let mut certain = false;
-        let mut elsewhere = false;
-        for glob in uses.iter().filter(|used| used.name == "*") {
-            match self.absolute(module, &glob.path, 0) {
-                Some(target) if self.modules.contains(&target) => {
-                    // A glob brings in what its module re-exports, which
-                    // the check does not follow: to a module inside it,
-                    // as `use super::*;` is, what its private `use`s bring
-                    // in too.
-                    let inside = module.starts_with(&target);
-                    if self.re_exports(&target, name, inside)
-                        || self.re_exports(&target, "*", inside)
-                    {
-                        return None;
-                    }
-                    let functions = self.function(&target, name);
-                    certain |= single
-                        && glob.always
-                        && self.single(&target)
-                        && self.any_always(&functions);
-                    found.extend(functions);
-                }
-                _ => elsewhere = true,
-            }
-        }
-        // Two globs that bring in one name refuse to compile, unless a
-        // build leaves one of them out.
-        if elsewhere && !certain {
-            return None;
-        }
-        Some(found)
+        one_always(conditions).then_some(found)
     }
 
     /// The types and traits of the crate that `path`, as module `module`
@@ -730,41 +859,37 @@ impl Code {
         if !self.modules.contains(&home) {
             return None;
         }
-        let (types, _) = self.type_in(&home, name, depth)?;
+        let types = self.type_in(&home, name, depth)?;
         (!types.is_empty()).then_some(types)
     }
 
     /// The types and traits of the crate that `name`, in `module`, may
     /// name, as [`Self::bare`] finds functions: those that the module
-    /// declares by that name, or a type alias there stands for, and those
-    /// that its `use`s bring in by it, and, unless one of those is in every
-    /// build, those that its globs bring in. With them, whether one of them
-    /// is in every build without `test` that compiles the module. `None`
-    /// where it may name one of another crate, or one that the check does
-    /// not follow, or after `depth` steps too many.
-    fn type_in(
-        &self,
-        module: &[String],
-        name: &str,
-        depth: usize,
-    ) -> Option<(Vec<Vec<String>>, bool)> {
-        if depth > USES {
+    /// declares by that name and those that its `use`s bring in by it.
+    /// `None` unless one of those is there in every build without `test`
+    /// that compiles the module, read from one place, where the name may be
+    /// a type alias, which the check does not follow, or one of another
+    /// crate, or after `depth` steps too many.
+    fn type_in(&self, module: &[String], name: &str, depth: usize) -> Option<Vec<Vec<String>>> {
+        if depth > USES || !self.single(module) {
             return None;
         }
-        let single = self.single(module);
         let mut found = Vec::new();
-        let mut always = false;
+        let mut conditions = Vec::new();
         let declared = self
             .types
             .get(module)
             .map(Vec::as_slice)
             .unwrap_or_default();
         for declared in declared.iter().filter(|declared| declared.name == name) {
-            match &declared.alias {
-                None => found.push(module.iter().cloned().chain([name.to_owned()]).collect()),
-                Some(path) => found.extend(self.types_at(module, path, depth + 1)?),
+            if declared.alias {
+                return None;
             }
-            always |= single && declared.always;
+            let path: Vec<String> = module.iter().cloned().chain([name.to_owned()]).collect();
+            if !found.contains(&path) {
+                found.push(path);
+            }
+            conditions.push(&declared.condition);
         }
         let uses = self.uses.get(module).map(Vec::as_slice).unwrap_or_default();
         for used in uses.iter().filter(|used| used.name == name) {
@@ -773,32 +898,10 @@ impl Code {
             if !self.modules.contains(home) {
                 return None;
             }
-            // A `use` of a function or a module brings in no type.
-            let (types, _) = self.type_in(home, last, depth + 1)?;
-            if !types.is_empty() {
-                found.extend(types);
-                always |= single && used.always;
-            }
+            found.extend(self.type_in(home, last, depth + 1)?);
+            conditions.push(&used.condition);
         }
-        if always {
-            return Some((found, true));
-        }
-        let mut certain = false;
-        let mut elsewhere = false;
-        for glob in uses.iter().filter(|used| used.name == "*") {
-            match self.absolute(module, &glob.path, 0) {
-                Some(target) if self.modules.contains(&target) => {
-                    let (types, sure) = self.type_in(&target, name, depth + 1)?;
-                    certain |= single && glob.always && sure;
-                    found.extend(types);
-                }
-                _ => elsewhere = true,
-            }
-        }
-        if elsewhere && !certain {
-            return None;
-        }
-        Some((found, certain))
+        one_always(conditions).then_some(found)
     }
 
     /// The names, from the crate's root, of `path` as module `module` writes
@@ -808,9 +911,8 @@ impl Code {
     /// `None` when the path leaves the crate, as one into another crate does,
     /// after `depth` `use`s too many, where its first name may be brought in
     /// more than one way, or only by some builds, and where it goes through
-    /// a module that some build may leave out, where another crate's may take
-    /// its place: as a first name, which another crate's name may be, or
-    /// after it, where a `use` or a glob may bring one in.
+    /// a module that some build may leave out or read from another file,
+    /// where another crate's or a macro's may take its place.
     fn absolute(&self, module: &[String], path: &[String], depth: usize) -> Option<Vec<String>> {
         let (first, rest) = path.split_first()?;
         let mut absolute = match first.as_str() {
@@ -824,7 +926,7 @@ impl Code {
                 match (self.modules.contains(&held), used.next(), used.next()) {
                     (true, None, _) if self.holds(module, first) => held,
                     (false, Some(only), None)
-                        if only.always && self.single(module) && depth < USES =>
+                        if only.condition.always() && self.single(module) && depth < USES =>
                     {
                         self.absolute(module, &only.path, depth + 1)?
                     }
@@ -842,16 +944,8 @@ impl Code {
             if !self.modules.contains(&absolute) {
                 return None;
             }
-            // Where a build may leave a module out, a `use` or a glob of the
-            // one around it may bring in another crate's by its name.
             let next: Vec<String> = absolute.iter().chain([name]).cloned().collect();
-            if self.modules.contains(&next)
-                && !self.holds(&absolute, name)
-                && self.uses.get(&absolute).is_some_and(|uses| {
-                    uses.iter()
-                        .any(|used| used.name == *name || used.name == "*")
-                })
-            {
+            if self.modules.contains(&next) && !self.holds(&absolute, name) {
                 return None;
             }
             absolute = next;
@@ -883,64 +977,78 @@ impl Code {
                 .is_some_and(|declarations| declarations.as_slice() == [true])
     }
 
-    /// Whether one of the functions at `indices` is in every build without
-    /// `test` that compiles its module.
-    fn any_always(&self, indices: &[usize]) -> bool {
-        indices.iter().any(|index| {
-            self.functions
-                .get(*index)
-                .is_some_and(|function| function.always)
-        })
+    /// Whether every build without `test` that compiles module `from`
+    /// compiles module `module`, read from one place: it is `from`, or a
+    /// module around it, or each module between the one around both and it
+    /// holds the next.
+    fn present(&self, module: &[String], from: &[String]) -> bool {
+        let shared = module
+            .iter()
+            .zip(from)
+            .take_while(|(one, other)| one == other)
+            .count();
+        self.single(module)
+            && (shared..module.len()).all(|depth| match module.get(depth) {
+                Some(name) => self.holds(&module[..depth], name),
+                None => false,
+            })
     }
 
-    /// Whether a `use` of `module` that is more than private, or any where
-    /// `private` says that its private ones count, brings in `name`, and so
-    /// re-exports it.
-    fn re_exports(&self, module: &[String], name: &str, private: bool) -> bool {
-        self.uses.get(module).is_some_and(|uses| {
-            uses.iter()
-                .any(|used| (used.shared || private) && used.name == name)
-        })
-    }
-
-    /// The methods named `name` of `owner`: for each type or trait of the
-    /// crate that it may be, those of its own and those of each `impl` whose
-    /// type the check cannot follow and has its last name. `None` where one
-    /// that it may be has none, as where a trait gives it the method.
-    /// `owners` gives the owner of each function, by its index.
-    fn methods(&self, owner: &Owner, name: &str, owners: &[Option<Owner>]) -> Option<Vec<usize>> {
-        let of = |index: usize, function: &Function, holds: &dyn Fn(&Owner) -> bool| {
-            function.name == name
-                && owners
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .is_some_and(holds)
+    /// The methods named `name` of `owner` that code in module `from` may
+    /// call: for each type or trait of the crate that it may be, those of
+    /// its own and those of each `impl` whose type the check cannot follow
+    /// and has its last name, but for a method of its own that `from`
+    /// cannot name, which Rust passes over. `None` where the check cannot
+    /// follow the owner, and where a build without `test` that compiles
+    /// `from` may have none of the type's own, of an `impl` that names it
+    /// without type arguments, that takes `self` as one of `takes`, if the
+    /// call reaches only those first: there, a trait's method may answer the
+    /// call, as one may where the type has none at all. `owners` gives the
+    /// owner of each function, by its index.
+    fn methods(
+        &self,
+        owner: &Owner,
+        name: &str,
+        from: &[String],
+        takes: Option<&[Receiver]>,
+        owners: &[Option<Owner>],
+    ) -> Option<Vec<usize>> {
+        let Owner::Known(types) = owner else {
+            return None;
         };
-        match owner {
-            Owner::Known(types) => {
-                let mut found = Vec::new();
-                for named in types {
-                    let last = named.last()?;
-                    let methods = self.matching(|index, function| {
-                        of(index, function, &|owner: &Owner| match owner {
+        let mut found = Vec::new();
+        for named in types {
+            let last = named.last()?;
+            let methods = self.matching(|index, function| {
+                function.name == name
+                    && from.starts_with(&function.seen)
+                    && owners
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|owner| match owner {
                             Owner::Known(types) => types.contains(named),
                             Owner::Unknown(unknown) => unknown == last,
+                            Owner::Unnamed => false,
                         })
-                    });
-                    if methods.is_empty() {
-                        return None;
-                    }
-                    found.extend(methods);
-                }
-                Some(found)
+            });
+            let own = methods.iter().filter_map(|index| {
+                let function = self.functions.get(*index)?;
+                let known = matches!(
+                    owners.get(*index),
+                    Some(Some(Owner::Known(types))) if types == std::slice::from_ref(named)
+                );
+                (known
+                    && function.kind == Kind::Inherent
+                    && takes.is_none_or(|takes| takes.contains(&function.receiver))
+                    && self.present(&function.module, from))
+                .then_some(&function.condition)
+            });
+            if !one_always(own) {
+                return None;
             }
-            Owner::Unknown(last) => Some(self.matching(|index, function| {
-                of(index, function, &|owner: &Owner| match owner {
-                    Owner::Known(types) => types.iter().any(|named| named.last() == Some(last)),
-                    Owner::Unknown(unknown) => unknown == last,
-                })
-            })),
+            found.extend(methods);
         }
+        Some(found)
     }
 
     /// The function named `name` of `module` that is no method.
@@ -960,8 +1068,101 @@ impl Code {
     }
 }
 
+/// The module whose own code, and that of the modules inside it, may name
+/// an item of module `module` whose visibility is `vis`: `[]`, the crate's
+/// root, for `pub` and `pub(crate)`, the module around for `pub(super)`,
+/// and `module` itself for an item without `pub`, or one whose `pub(in …)`
+/// the check does not read.
+fn seen(vis: &syn::Visibility, module: &[String]) -> Vec<String> {
+    let syn::Visibility::Restricted(restricted) = vis else {
+        return match vis {
+            syn::Visibility::Public(_) => Vec::new(),
+            _ => module.to_vec(),
+        };
+    };
+    let mut names = restricted
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string());
+    let mut within = match names.next().as_deref() {
+        Some("crate") => Vec::new(),
+        Some("self") => module.to_vec(),
+        Some("super") => match module.split_last() {
+            Some((_, around)) => around.to_vec(),
+            None => return module.to_vec(),
+        },
+        _ => return module.to_vec(),
+    };
+    for name in names {
+        if name == "super" {
+            if within.pop().is_none() {
+                return module.to_vec();
+            }
+        } else {
+            within.push(name);
+        }
+    }
+    // rustc refuses a `pub(in …)` that names no module around the item's.
+    if module.starts_with(&within) {
+        within
+    } else {
+        module.to_vec()
+    }
+}
+
+/// Whether `path`, the type of an item whose generics are `generics`,
+/// starts with one of its generic type parameters, as `T` in `impl<T>
+/// Queries for T`, which names no type of the crate.
+fn generic(generics: &syn::Generics, path: &[String]) -> bool {
+    path.first().is_some_and(|first| {
+        generics
+            .type_params()
+            .any(|parameter| parameter.ident == first)
+    })
+}
+
+/// Whether `ty`, the type of an `impl`, names its type without type
+/// arguments, lifetimes aside, as `GetOrder` or `crate::orders::GetOrder`,
+/// so that the methods of the `impl` are those of each value of it.
+fn plain(ty: &syn::Type) -> bool {
+    let syn::Type::Path(path) = ty else {
+        return false;
+    };
+    path.qself.is_none()
+        && path
+            .path
+            .segments
+            .iter()
+            .all(|segment| match &segment.arguments {
+                syn::PathArguments::None => true,
+                syn::PathArguments::AngleBracketed(arguments) => arguments
+                    .args
+                    .iter()
+                    .all(|argument| matches!(argument, syn::GenericArgument::Lifetime(_))),
+                syn::PathArguments::Parenthesized(_) => false,
+            })
+}
+
+/// What a message calls the type of an `impl` that no path of the crate
+/// names: its last name, as `UseCase` for `<Billing as Family>::UseCase`,
+/// or `_` for a type without one, such as a tuple.
+fn label(ty: &syn::Type) -> String {
+    match ty {
+        syn::Type::Reference(reference) => label(&reference.elem),
+        syn::Type::Paren(inner) => label(&inner.elem),
+        syn::Type::Group(inner) => label(&inner.elem),
+        syn::Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .map_or_else(|| "_".to_owned(), |segment| segment.ident.to_string()),
+        _ => "_".to_owned(),
+    }
+}
+
 /// Adds to `uses` what `tree`, a `use` after the names of `prefix`, brings
-/// in, as a private `use` that every build compiles.
+/// in, as a `use` that every build compiles.
 fn brought_in(tree: &syn::UseTree, prefix: &mut Vec<String>, uses: &mut Vec<Use>) {
     match tree {
         syn::UseTree::Path(path) => {
@@ -974,8 +1175,7 @@ fn brought_in(tree: &syn::UseTree, prefix: &mut Vec<String>, uses: &mut Vec<Use>
         syn::UseTree::Glob(_) => uses.push(Use {
             name: "*".to_owned(),
             path: prefix.clone(),
-            always: true,
-            shared: false,
+            condition: Condition::of(&[]),
         }),
         syn::UseTree::Group(group) => {
             for tree in &group.items {
@@ -1000,8 +1200,7 @@ fn used(prefix: &[String], item: &syn::Ident, name: &syn::Ident) -> Use {
     Use {
         name,
         path,
-        always: true,
-        shared: false,
+        condition: Condition::of(&[]),
     }
 }
 
@@ -1013,9 +1212,12 @@ struct Head<'a> {
     sig: &'a syn::Signature,
     /// The generics of the `impl` or the trait that it is in.
     around: Option<&'a syn::Generics>,
-    /// Whether every build without `test` that compiles its module compiles
-    /// it.
-    always: bool,
+    /// The builds without `test` that keep it, where they compile its
+    /// module.
+    condition: Condition,
+    /// The module inside which its visibility lets code name it.
+    seen: Vec<String>,
+    kind: Kind,
 }
 
 impl Head<'_> {
@@ -1249,6 +1451,32 @@ fn type_path(ty: &syn::Type) -> Option<Vec<String>> {
             )
         }
         _ => None,
+    }
+}
+
+/// How a method call on a field of type `ty` passes it to a method of the
+/// type that [`type_path`] gives, where that comes before any trait's: by
+/// value or by reference to a value of the type, as `&self` or `&mut self`
+/// to a reference to it, as its reference passes it, and by reference
+/// through a pointer such as `Arc`. Otherwise, a trait's method in scope
+/// that takes the field as the call passes it comes first.
+fn passed(ty: &syn::Type) -> &'static [Receiver] {
+    // A path to a type, not to a pointer around one.
+    let named = |ty: &syn::Type| {
+        matches!(ty, syn::Type::Path(path) if !path.path.segments.last().is_some_and(|last| {
+            ["Arc", "Box", "Rc"].contains(&last.ident.to_string().as_str())
+        }))
+    };
+    match ty {
+        syn::Type::Path(_) if named(ty) => &[Receiver::Value, Receiver::Shared],
+        syn::Type::Reference(reference) if named(&reference.elem) => {
+            if reference.mutability.is_some() {
+                &[Receiver::Unique]
+            } else {
+                &[Receiver::Shared]
+            }
+        }
+        _ => &[Receiver::Shared],
     }
 }
 
@@ -1656,6 +1884,27 @@ fn item_attributes(item: &syn::Item) -> &[syn::Attribute] {
     }
 }
 
+/// How the function whose signature is `sig` takes `self`.
+fn receiver(sig: &syn::Signature) -> Receiver {
+    let Some(syn::FnArg::Receiver(receiver)) = sig.inputs.first() else {
+        return Receiver::Absent;
+    };
+    // `syn` gives `self`, `&self` and `&mut self` their types too: `Self`,
+    // `&Self` and `&mut Self`.
+    let is_self = |ty: &syn::Type| matches!(ty, syn::Type::Path(path) if path.qself.is_none() && path.path.is_ident("Self"));
+    match &*receiver.ty {
+        syn::Type::Reference(reference) if is_self(&reference.elem) => {
+            if reference.mutability.is_some() {
+                Receiver::Unique
+            } else {
+                Receiver::Shared
+            }
+        }
+        ty if is_self(ty) => Receiver::Value,
+        _ => Receiver::Other,
+    }
+}
+
 /// Whether `expr` is `self`.
 fn is_self(expr: &syn::Expr) -> bool {
     matches!(expr, syn::Expr::Path(path) if path.qself.is_none() && path.path.is_ident("self"))
@@ -1832,7 +2081,6 @@ pub(crate) async fn readable(authorizer: &dyn Authorizer, actor: &Actor, id: u64
         for (imports, function) in [
             ("use crate::lookup::readable;", "readable"),
             ("use crate::{lookup::readable as visible};", "visible"),
-            ("use crate::lookup::*;", "readable"),
             ("use crate::lookup;", "lookup::readable"),
             ("", "crate::lookup::readable"),
             ("", "super::lookup::readable"),
@@ -2022,16 +2270,19 @@ impl {owner} {{
             }
         }
         // An `impl` in another module than its type's, which names it by a
-        // path or brings it in.
+        // path or brings it in, with a method that the caller can name.
         for (imports, owner) in [
             ("", "crate::invoices::UseCase"),
             ("", "super::invoices::UseCase"),
             ("use crate::invoices::UseCase;\n", "UseCase"),
             ("use crate::invoices::UseCase as Invoices;\n", "Invoices"),
-            ("use crate::invoices::*;\n", "UseCase"),
         ] {
             for (own, other, refused) in [(ASK, never, false), (never, ASK, true)] {
-                let checks = format!("{imports}{}", checking(owner, own));
+                let checks = format!(
+                    "{imports}{}",
+                    checking(owner, own)
+                        .replace("    async fn check", "    pub(crate) async fn check")
+                );
                 let found = problems(&[
                     ("checks", &checks),
                     ("invoices", &invoices("self.check(actor, id).await")),
@@ -2088,7 +2339,6 @@ impl Reorder {{
                        authorizer.authorize(actor, &GET_INVOICE.on(invoice(id))).await\n    }\n}\n";
         for (imports, refused) in [
             ("use crate::checker::Checker;\n", false),
-            ("use crate::checker::*;\n", false),
             ("use invoices_domain::*;\n", true),
         ] {
             let text = format!(
@@ -2136,11 +2386,11 @@ impl Reorder {{
             "{}",
             found[0]
         );
-        // Where each variant asks, and nothing else may bring it in.
-        assert_eq!(
-            variants(READABLE, "use crate::lookup::*;"),
-            Vec::<String>::new()
-        );
+        // Even where each variant asks: what such a module holds is never
+        // certain, by a glob, a `use` or a path.
+        for imports in ["use crate::lookup::*;", "use crate::lookup::readable;"] {
+            assert_eq!(variants(READABLE, imports).len(), 1, "{imports}");
+        }
 
         // The caller's own module, chosen between two files.
         let found = crate_of(&[
@@ -2247,10 +2497,11 @@ impl Reorder {{
             }
         }
 
-        // A glob of the module around brings in its private `use`s too.
+        // A glob of the module around, which brings in its private `use`s
+        // too, brings in nothing that counts.
         for (used, refused) in [
             ("#[cfg(not(unix))]\nuse invoices_domain::readable;\n", true),
-            ("", false),
+            ("", true),
         ] {
             let found = crate_of(&[
                 ("lib.rs", "mod lookup;\n"),
@@ -2262,6 +2513,470 @@ impl Reorder {{
             ]);
             assert_eq!(found.len(), usize::from(refused), "{used}{found:#?}");
         }
+    }
+
+    /// `Checked`, whose `check`, in an `impl` that `attributes` give, asks.
+    fn checked(attributes: &str) -> String {
+        format!(
+            "pub struct Checked {{\n    authorizer: Arc<dyn Authorizer>,\n}}\n\n{attributes}\n{}",
+            checking("Checked", ASK).replace("    async fn check", "    pub(crate) async fn check")
+        )
+    }
+
+    /// `Reorder`, whose `execute` calls `self.worker.check(…)`, with
+    /// `fields` its fields, after `imports`.
+    fn reorder_checking(imports: &str, fields: &str) -> String {
+        format!(
+            "\
+{imports}
+pub struct Reorder {{
+{fields}
+}}
+
+impl Reorder {{
+    pub async fn execute(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        self.worker.check(actor, id).await
+    }}
+}}
+"
+        )
+    }
+
+    #[test]
+    fn an_entry_point_is_checked_whatever_its_impl_names() {
+        // CodeRabbit's review of 379a883: an `impl` whose type no path of
+        // the crate names, as a projection does, still has entry points,
+        // and no call through its type asks.
+        let queries = |owner: &str, body: &str| {
+            format!(
+                "\
+{}
+{owner} {{
+    async fn execute(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        {body}
+    }}
+}}
+",
+                checked("").replace("Checked", "UseCase")
+            )
+        };
+        for owner in [
+            "impl Queries for <Billing as Family>::UseCase",
+            "impl Queries for (UseCase, u64)",
+            // A generic parameter names no type of the crate.
+            "impl<UseCase: Family> Queries for UseCase",
+        ] {
+            for body in [
+                LOAD,
+                "self.check(actor, id).await",
+                "Self::check(self, actor, id).await",
+            ] {
+                let text = queries(owner, body);
+                let found = problems(&[("queries", &text)]);
+                assert_eq!(found.len(), 1, "{text}{found:#?}");
+                assert!(
+                    found[0].contains("::execute` takes the caller's `Actor`"),
+                    "{}",
+                    found[0]
+                );
+            }
+            // An ask of its own counts.
+            let text = queries(owner, ASK);
+            assert_eq!(
+                problems(&[("queries", &text)]),
+                Vec::<String>::new(),
+                "{text}"
+            );
+        }
+        let found = problems(&[(
+            "queries",
+            &queries("impl Queries for <Billing as Family>::UseCase", LOAD),
+        )]);
+        assert!(
+            found[0].contains("`UseCase::execute` takes"),
+            "{}",
+            found[0]
+        );
+        // Nor does a field whose type is a generic parameter of its struct.
+        let text = format!(
+            "{}\n{}",
+            checked(""),
+            reorder_checking("", "    worker: Checked,").replace("Reorder {", "Reorder<Checked> {")
+        );
+        assert_eq!(problems(&[("reorder", &text)]).len(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_name_that_only_a_glob_brings_in_does_not_ask() {
+        // CodeRabbit's review of 379a883: a glob of a sibling does not bring
+        // in its private `readable`, so the call is to another crate's, by
+        // its glob; a public one may be shadowed by a macro's item; and
+        // what a glob brings in is never followed.
+        let private = READABLE.replace("pub(crate) async fn", "async fn");
+        for (lookup, imports) in [
+            (
+                private.as_str(),
+                "use crate::lookup::*;\nuse invoices_domain::*;",
+            ),
+            (READABLE, "use crate::lookup::*;\nuse invoices_domain::*;"),
+            (READABLE, "use crate::lookup::*;"),
+            (READABLE, "use self::super::lookup::*;"),
+        ] {
+            let text = calling(imports, "readable");
+            let found = problems(&[("get_invoice", &text), ("lookup", lookup)]);
+            assert_eq!(found.len(), 1, "{lookup}{text}");
+            for advice in [
+                "a name that only a glob brings in",
+                "call the function by its path from `crate`",
+                "or ask in the use case itself",
+            ] {
+                assert!(found[0].contains(advice), "{advice}: {}", found[0]);
+            }
+        }
+        // The same of a type, and of a private type alias, whose type's
+        // method asks, where another crate's glob may name another type.
+        let check = "Checked::check(self.authorizer.as_ref(), actor, id).await";
+        let associated = checked("").replace("check(&self,", "check(authorizer: &dyn Authorizer,");
+        for (checker, call, imports) in [
+            (
+                associated.clone(),
+                check.to_owned(),
+                "use crate::checker::*;\nuse invoices_domain::*;\n",
+            ),
+            (
+                associated.clone(),
+                check.to_owned(),
+                "use crate::checker::*;\n",
+            ),
+            (
+                format!("{associated}\ntype Alias = Checked;\n"),
+                check.replace("Checked::", "Alias::"),
+                "use crate::checker::*;\nuse invoices_domain::*;\n",
+            ),
+        ] {
+            let text = format!("{imports}{}", invoices(&call));
+            let found = problems(&[("checker", &checker), ("invoices", &text)]);
+            assert_eq!(found.len(), 1, "{checker}{text}{found:#?}");
+        }
+    }
+
+    #[test]
+    fn a_type_alias_is_not_followed() {
+        // CodeRabbit's review of 379a883: what an alias stands for, and
+        // whether the caller may name it, the check does not establish.
+        let fields = "    worker: Alias,";
+        for imports in [
+            "use crate::checked::Checked;\n\ntype Alias = Checked;\n",
+            "use crate::checked::Alias;\n",
+        ] {
+            let text = reorder_checking(imports, fields);
+            let found = problems(&[
+                (
+                    "checked",
+                    &format!("{}\npub(crate) type Alias = Checked;\n", checked("")),
+                ),
+                ("reorder", &text),
+            ]);
+            assert_eq!(found.len(), 1, "{text}{found:#?}");
+            assert!(found[0].contains("a type alias"), "{}", found[0]);
+        }
+        // Named plainly, it asks.
+        let text = reorder_checking("use crate::checked::Checked;\n", "    worker: Checked,");
+        assert_eq!(
+            problems(&[("checked", &checked("")), ("reorder", &text)]),
+            Vec::<String>::new(),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_method_that_some_build_lacks_does_not_ask() {
+        // CodeRabbit's review of 379a883: where a build has no `check` of
+        // the type's own, a trait's in scope answers `self.worker.check(…)`,
+        // through an alias or not.
+        let imports =
+            "use crate::checked::Checked;\nuse invoices_domain::Check;\n\ntype Alias = Checked;\n";
+        for (attributes, field, refused) in [
+            ("", "Checked", false),
+            ("#[cfg(feature = \"x\")]", "Alias", true),
+            ("#[cfg(feature = \"x\")]", "Checked", true),
+            ("#[cfg(unix)]", "Checked", true),
+            ("#[cfg_attr(unix, cfg(feature = \"x\"))]", "Checked", true),
+        ] {
+            let text = reorder_checking(imports, &format!("    worker: {field},"));
+            let found = problems(&[("checked", &checked(attributes)), ("reorder", &text)]);
+            assert_eq!(
+                found.len(),
+                usize::from(refused),
+                "{attributes} {field}{found:#?}"
+            );
+        }
+        // Versions for every build that each ask still do.
+        let either = format!(
+            "{}\n#[cfg(not(feature = \"x\"))]\n{}",
+            checked("#[cfg(feature = \"x\")]"),
+            checking("Checked", ASK).replace("    async fn check", "    pub(crate) async fn check")
+        );
+        let text = reorder_checking(imports, "    worker: Checked,");
+        assert_eq!(
+            problems(&[("checked", &either), ("reorder", &text)]),
+            Vec::<String>::new(),
+            "{either}"
+        );
+
+        // An `impl` in a module that some build leaves out.
+        let text = reorder_checking("use crate::checked::Checked;\n", "    worker: Checked,");
+        for (declared, refused) in [
+            ("#[cfg(unix)]\nmod checks;\n", true),
+            ("mod checks;\n", false),
+        ] {
+            let found = crate_of(&[
+                ("lib.rs", "mod checked;\nmod reorder;\n"),
+                (
+                    "checked.rs",
+                    &format!(
+                        "{declared}\npub struct Checked {{\n    authorizer: Arc<dyn Authorizer>,\n}}\n"
+                    ),
+                ),
+                (
+                    "checked/checks.rs",
+                    &checking("super::Checked", ASK)
+                        .replace("    async fn check", "    pub(crate) async fn check"),
+                ),
+                ("reorder.rs", &text),
+            ]);
+            assert_eq!(found.len(), usize::from(refused), "{declared}{found:#?}");
+        }
+
+        // A field that some build lacks, where `Deref` may find another.
+        let text = reorder_checking(
+            "use crate::checked::Checked;\n",
+            "    #[cfg(unix)]\n    worker: Checked,",
+        );
+        assert_eq!(
+            problems(&[("checked", &checked("")), ("reorder", &text)]).len(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_method_that_the_caller_cannot_name_does_not_ask() {
+        // Rust passes over a method that the caller's module cannot name,
+        // for a trait's in scope.
+        for (visibility, refused) in [
+            ("", true),
+            ("pub(self) ", true),
+            ("pub(in crate::checks) ", true),
+            ("pub(super) ", false),
+            ("pub(in crate) ", false),
+            ("pub(crate) ", false),
+            ("pub ", false),
+        ] {
+            let checks = checking("crate::invoices::UseCase", ASK).replace(
+                "    async fn check",
+                &format!("    {visibility}async fn check"),
+            );
+            let found = problems(&[
+                ("checks", &checks),
+                ("invoices", &invoices("self.check(actor, id).await")),
+            ]);
+            assert_eq!(found.len(), usize::from(refused), "{checks}{found:#?}");
+        }
+    }
+
+    #[test]
+    fn a_method_that_only_a_trait_gives_does_not_ask() {
+        // A trait's default method, which an `impl` may replace.
+        let queries = "\
+pub trait Queries {
+    fn authorizer(&self) -> &dyn Authorizer;
+
+    async fn get(&self, actor: &Actor, id: u64) -> Result<(), AppError> {
+        self.check(actor, id).await
+    }
+
+    async fn check(&self, actor: &Actor, id: u64) -> Result<(), AppError> {
+        self.authorizer().authorize(actor, &GET_INVOICE.on(invoice(id))).await
+    }
+}
+";
+        let found = problems(&[("queries", queries)]);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].contains("`Queries::get` takes"), "{}", found[0]);
+        // A method of a trait's `impl`, which another trait's in scope may
+        // answer instead.
+        let text = format!(
+            "{}\n{}",
+            invoices("self.check(actor, id).await"),
+            checking("Check for UseCase", ASK)
+        );
+        assert_eq!(problems(&[("invoices", &text)]).len(), 1, "{text}");
+        // A method of an `impl` that names its type with type arguments,
+        // which another value of the type lacks.
+        let wrapper = format!(
+            "pub struct Wrapper<T>(T);\n\n{}",
+            checking("Wrapper<u8>", ASK)
+                .replace("    async fn check", "    pub(crate) async fn check")
+        );
+        for (field, refused) in [("Wrapper<String>", true), ("Wrapper<u8>", true)] {
+            let text = reorder_checking(
+                "use crate::wrapper::Wrapper;\n",
+                &format!("    worker: {field},"),
+            );
+            let found = problems(&[("reorder", &text), ("wrapper", &wrapper)]);
+            assert_eq!(found.len(), usize::from(refused), "{field}{found:#?}");
+        }
+    }
+
+    #[test]
+    fn a_method_that_a_trait_may_answer_first_does_not_ask() {
+        // Rust takes the first method, of the type's own then of a trait in
+        // scope, that takes `self` as the call passes it, then by reference,
+        // then by `&mut`: a trait's `check(&self)` answers `self.check(…)`
+        // in a `&self` method before the type's `check(&mut self)`, and one
+        // that takes no `self` no method call reaches.
+        for (caller, receiver, refused) in [
+            ("&self", "&self, ", false),
+            ("&self", "self: &Self, ", false),
+            ("&self", "&mut self, ", true),
+            ("&self", "self, ", true),
+            ("&self", "self: Box<Self>, ", true),
+            ("&self", "", true),
+            ("&mut self", "&mut self, ", false),
+            ("&mut self", "&self, ", true),
+            ("self: Box<Self>", "self: Box<Self>, ", true),
+        ] {
+            let text = format!(
+                "{}\n{}",
+                invoices("self.check(actor, id).await")
+                    .replace("execute(&self,", &format!("execute({caller},")),
+                checking("UseCase", ASK).replace("check(&self, ", &format!("check({receiver}"))
+            );
+            let found = problems(&[("invoices", &text)]);
+            assert_eq!(found.len(), usize::from(refused), "{text}{found:#?}");
+            if refused {
+                assert!(
+                    found[0].contains("or whose `self` the call does not reach first"),
+                    "{}",
+                    found[0]
+                );
+            }
+        }
+        // `self.worker` passes a `Checked`, which the type's own `check`
+        // takes first by value or by reference, a `&Checked` by reference,
+        // and an `Arc<Checked>` by reference, after `Arc`'s.
+        for (field, receiver, refused) in [
+            ("Checked", "&self, ", false),
+            ("Checked", "self, ", false),
+            ("Checked", "&mut self, ", true),
+            ("Checked", "self: Box<Self>, ", true),
+            ("Checked", "", true),
+            ("&'static Checked", "&self, ", false),
+            ("&'static Checked", "self, ", true),
+            ("&'static mut Checked", "&mut self, ", false),
+            ("&'static mut Checked", "&self, ", true),
+            ("Arc<Checked>", "&self, ", false),
+            ("Arc<Checked>", "self, ", true),
+        ] {
+            let checked = checked("").replace("check(&self, ", &format!("check({receiver}"));
+            let text = reorder_checking(
+                "use crate::checked::Checked;\n",
+                &format!("    worker: {field},"),
+            );
+            let found = problems(&[("checked", &checked), ("reorder", &text)]);
+            assert_eq!(
+                found.len(),
+                usize::from(refused),
+                "{field}{checked}{found:#?}"
+            );
+        }
+        // So may a trait's that takes it by value: of the crate's, each that
+        // any type may have, a default method or one of an `impl` whose type
+        // the check cannot name, must ask too.
+        let declared = "trait Check {\n    fn check(self, actor: &Actor, id: u64);\n}\n";
+        let never = "    fn check(self, actor: &Actor, id: u64) {}\n}\n";
+        for (checks, refused) in [
+            (format!("trait Check {{\n{never}"), true),
+            (format!("{declared}\nimpl<T> Check for T {{\n{never}"), true),
+            (
+                format!(
+                    "{declared}\ntype Alias = crate::checked::Checked;\n\nimpl Check for Alias \
+                     {{\n{never}"
+                ),
+                true,
+            ),
+            (
+                format!(
+                    "trait Check {{\n    fn check(self, actor: &Actor, id: u64) {{\n        \
+                     {ASK}\n    }}\n}}\n"
+                ),
+                false,
+            ),
+        ] {
+            let text = reorder_checking("use crate::checked::Checked;\n", "    worker: Checked,");
+            let found = problems(&[
+                ("checked", &checked("")),
+                ("checks", &checks),
+                ("reorder", &text),
+            ]);
+            assert_eq!(found.len(), usize::from(refused), "{checks}{found:#?}");
+        }
+        // A path takes the type's own function first, however it takes
+        // `self`.
+        let text = format!(
+            "{}\n{}",
+            invoices("Self::check(actor, id).await"),
+            checking("UseCase", ASK).replace("check(&self, ", "check(")
+        );
+        assert_eq!(
+            problems(&[("invoices", &text)]),
+            Vec::<String>::new(),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_function_that_some_build_lacks_does_not_ask() {
+        // Where a build has none of its versions, a glob, the prelude, as
+        // for `drop`, or a macro's item may answer the name.
+        for (name, attribute) in [
+            ("readable", "#[cfg(unix)]"),
+            ("drop", "#[cfg(feature = \"checked\")]"),
+        ] {
+            let text = format!(
+                "{attribute}\nasync fn {name}(authorizer: &dyn Authorizer, actor: &Actor, id: u64) -> \
+                 Result<(), AppError> {{\n    {}\n}}\n{}",
+                READABLE
+                    .lines()
+                    .nth(1)
+                    .expect("READABLE asks on its second line")
+                    .trim(),
+                use_case(
+                    &format!("{name}(self.authorizer.as_ref(), actor, id).await"),
+                    LOAD
+                )
+            );
+            let found = problems(&[("get_invoice", &text)]);
+            assert_eq!(found.len(), 1, "{text}");
+            assert!(
+                found[0].contains("a function or a method that some builds lack"),
+                "{}",
+                found[0]
+            );
+        }
+        // Through a module that some build leaves out, though nothing else
+        // brings in its name.
+        let found = crate_of(&[
+            ("lib.rs", "mod get_invoice;\nmod outer;\n"),
+            ("outer.rs", "#[cfg(unix)]\npub(crate) mod lookup;\n"),
+            ("outer/lookup.rs", READABLE),
+            (
+                "get_invoice.rs",
+                &calling("", "crate::outer::lookup::readable"),
+            ),
+        ]);
+        assert_eq!(found.len(), 1, "{found:#?}");
     }
 
     #[test]
@@ -2700,7 +3415,7 @@ let f = br##\"\"#
             ),
             (
                 "use crate::lookup::*;\nuse invoices_domain::*;\n".to_owned(),
-                false,
+                true,
             ),
             (
                 "#[cfg(unix)]\nuse crate::lookup;\n#[cfg(not(unix))]\nuse invoices_domain as \
@@ -2718,9 +3433,8 @@ let f = br##\"\"#
             assert_eq!(found.len(), usize::from(refused), "{imports}{found:#?}");
         }
 
-        // A glob of a module that re-exports what it brings in may bring
-        // in another crate's where the module's own is left out; a private
-        // `use` there re-exports nothing.
+        // A version that some build lacks leaves the name to something
+        // else there, whatever the crate's globs bring in, or not.
         let text = format!(
             "{}use crate::lookup::*;\n{}",
             own("#[cfg(unix)]", asks),
@@ -2729,7 +3443,8 @@ let f = br##\"\"#
         for (lookup, refused) in [
             ("pub use invoices_domain::*;\n", true),
             ("pub(crate) use invoices_domain::readable;\n", true),
-            ("use invoices_domain::*;\n", false),
+            ("use invoices_domain::*;\n", true),
+            (READABLE, true),
         ] {
             let found = problems(&[("get_invoice", &text), ("lookup", lookup)]);
             assert_eq!(found.len(), usize::from(refused), "{lookup}{found:#?}");
