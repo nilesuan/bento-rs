@@ -17,12 +17,13 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{self, Write},
     ops::Range,
     path::{Path, PathBuf},
 };
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use syn::UseTree;
 
 use crate::{
     architecture::{self, entries},
@@ -350,31 +351,6 @@ impl<'a> Code<'a> {
         })
     }
 
-    /// What the file's `use` lines name.
-    fn imported(&self) -> BTreeSet<String> {
-        let mut names = BTreeSet::new();
-        let mut in_import = false;
-        for token in self.tokens.clone() {
-            match &token {
-                TokenTree::Ident(ident) if ident == "use" => in_import = true,
-                TokenTree::Punct(mark) if mark.as_char() == ';' => in_import = false,
-                _ if in_import => identifiers(token, &mut names),
-                _ => {}
-            }
-        }
-        names
-    }
-
-    /// Where the first `use` of a crate is, after those of the standard
-    /// library, which are kept apart.
-    fn first_import(&self) -> Option<usize> {
-        let standard = ["use std", "use core", "use alloc"];
-        self.starts.iter().copied().find(|start| {
-            let line = &self.text[*start..];
-            line.starts_with("use ") && !standard.iter().any(|text| line.starts_with(text))
-        })
-    }
-
     /// The end of the last entry in those brackets that ends in `,` or `;`
     /// and holds `text`.
     fn last_entry(&self, texts: &[String], holding: &str) -> Option<usize> {
@@ -402,21 +378,6 @@ impl<'a> Code<'a> {
             }
         }
         last
-    }
-}
-
-/// Adds every identifier in `token` to `names`.
-fn identifiers(token: TokenTree, names: &mut BTreeSet<String>) {
-    match token {
-        TokenTree::Ident(ident) => {
-            names.insert(ident.to_string());
-        }
-        TokenTree::Group(group) => {
-            for token in group.stream() {
-                identifiers(token, names);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -504,10 +465,68 @@ fn add(text: &str, at: At, addition: &str, names: &Names) -> Result<Option<Strin
     })
 }
 
-/// A file to write: its whole text, and whether it is new.
+/// The imports of `code` itself, not those of a module or a function in it.
+fn imports(code: &syn::File) -> impl Iterator<Item = &syn::ItemUse> {
+    code.items.iter().filter_map(|item| match item {
+        syn::Item::Use(import) => Some(import),
+        _ => None,
+    })
+}
+
+/// The path of what `tree`, an import's, brings in as `name`, such as
+/// `web::Path`.
+fn brought_in(tree: &UseTree, name: &str) -> Option<String> {
+    match tree {
+        UseTree::Path(path) => {
+            brought_in(&path.tree, name).map(|rest| format!("{}::{rest}", path.ident))
+        }
+        UseTree::Name(item) => (item.ident == name).then(|| name.to_owned()),
+        UseTree::Rename(item) => (item.rename == name).then(|| item.ident.to_string()),
+        UseTree::Glob(_) => None,
+        UseTree::Group(group) => group.items.iter().find_map(|tree| brought_in(tree, name)),
+    }
+}
+
+/// Where `code` can import `name` of `from`, a crate or a module of one, and
+/// what to write there: in the list of what it imports from there already, or
+/// above its first import that is not the standard library's, which are kept
+/// apart.
+fn import_of(code: &syn::File, from: &str, name: &str) -> Option<(usize, String)> {
+    // Not next to one that only some builds have, or that is there for others.
+    let plain = || {
+        imports(code).filter(|import| {
+            import.attrs.is_empty() && matches!(import.vis, syn::Visibility::Inherited)
+        })
+    };
+    let list = plain().find_map(|import| {
+        let mut tree = &import.tree;
+        for part in from.split("::") {
+            match tree {
+                UseTree::Path(path) if path.ident == part => tree = &path.tree,
+                _ => return None,
+            }
+        }
+        match tree {
+            UseTree::Group(list) => Some(list.brace_token.span.open().byte_range().end),
+            _ => None,
+        }
+    });
+    if let Some(list) = list {
+        return Some((list, format!("{name}, ")));
+    }
+    let first = plain().find(|import| match &import.tree {
+        UseTree::Path(path) => !["std", "core", "alloc"].iter().any(|std| path.ident == std),
+        _ => true,
+    })?;
+    let place = first.use_token.span.byte_range().start;
+    Some((place, format!("use {from}::{name};\n")))
+}
+
+/// A file to write: its whole text, and the text that it had before, unless
+/// it is new.
 struct Planned {
     text: String,
-    new: bool,
+    before: Option<String>,
 }
 
 /// What a command will write, worked out before it writes any of it.
@@ -552,7 +571,7 @@ impl<'a> Plan<'a> {
             return Err(format!("{} is there already", path.display()));
         }
         let text = self.fill(template);
-        self.files.insert(path, Planned { text, new: true });
+        self.files.insert(path, Planned { text, before: None });
         Ok(())
     }
 
@@ -564,7 +583,8 @@ impl<'a> Plan<'a> {
             std::collections::btree_map::Entry::Vacant(unknown) => {
                 let text = fs::read_to_string(self.root.join(unknown.key()))
                     .map_err(|err| format!("could not read {}: {err}", unknown.key().display()))?;
-                unknown.insert(Planned { text, new: false })
+                let before = Some(text.clone());
+                unknown.insert(Planned { text, before })
             }
         };
         Ok(&mut file.text)
@@ -608,55 +628,106 @@ impl<'a> Plan<'a> {
         }
     }
 
-    /// Imports `name` of `krate` into the Rust file at `path`, unless the
-    /// file imports it already.
-    pub fn import(&mut self, path: &str, krate: &str, name: &str) -> Result<(), String> {
+    /// Imports `name` of `from`, a crate or a module of one, into the Rust
+    /// file at `path`, unless the file imports it already. It refuses a file
+    /// that imports something else as `name`, which the plan's code would then
+    /// mean.
+    pub fn import(&mut self, path: &str, from: &str, name: &str) -> Result<(), String> {
+        let file = self.fill(path);
         let text = self.read(path)?;
-        let code = Code::read(text).map_err(|err| format!("{path} {err}"))?;
-        if code.imported().contains(name) {
-            return Ok(());
-        }
-        let list = code.inside(&[format!("use {krate}::{{")]);
-        let (place, import) = match (list, code.first_import()) {
-            (Some(list), _) => (list.range.start, format!("{name}, ")),
-            (None, Some(first)) => (first, format!("use {krate}::{name};\n")),
-            (None, None) => {
-                self.by_hand
-                    .push(format!("in {path}, `use {krate}::{name};`"));
-                return Ok(());
+        let code =
+            syn::parse_file(text).map_err(|err| format!("{file} is not Rust code: {err}"))?;
+        let wanted = format!("{from}::{name}");
+        match imports(&code).find_map(|import| brought_in(&import.tree, name)) {
+            Some(known) if known == wanted => {}
+            Some(known) => {
+                return Err(format!(
+                    "{file} imports `{known}`, so `{name}` would mean two things there"
+                ));
             }
-        };
-        text.insert_str(place, &import);
+            None => match import_of(&code, from, name) {
+                Some((place, import)) => text.insert_str(place, &import),
+                None => self.by_hand.push(format!("in {file}, `use {wanted};`")),
+            },
+        }
         Ok(())
     }
 
-    /// Writes every file. A new one never over a file that someone else has
-    /// written since.
+    /// Writes every file, a new one never over what someone else has written
+    /// since. The new ones go first: Cargo reads no workspace whose manifest
+    /// names a crate that is not there. If one cannot be written, those before
+    /// it are taken back.
     pub fn write(self) -> Result<Written, String> {
+        let mut files: Vec<(PathBuf, Planned)> = self
+            .files
+            .into_iter()
+            .filter(|(_, file)| file.before.as_ref() != Some(&file.text))
+            .collect();
+        files.sort_by_key(|(_, file)| file.before.is_some());
+
         let mut written = Written {
             new: Vec::new(),
             changed: Vec::new(),
             by_hand: self.by_hand,
         };
-        for (path, file) in self.files {
-            let full = self.root.join(&path);
-            let result = if file.new {
-                full.parent()
-                    .map_or(Ok(()), fs::create_dir_all)
-                    .and_then(|()| fs::File::create_new(&full))
-                    .and_then(|mut new| new.write_all(file.text.as_bytes()))
-            } else {
-                fs::write(&full, &file.text)
+        let mut undo = Vec::new();
+        for (path, file) in files {
+            let kind = match file.before {
+                Some(_) => &mut written.changed,
+                None => &mut written.new,
             };
-            result.map_err(|err| format!("could not write {}: {err}", path.display()))?;
-            if file.new {
-                written.new.push(path);
-            } else {
-                written.changed.push(path);
+            if let Err(err) = put(&self.root.join(&path), file, &mut undo) {
+                let state = take_back(undo);
+                return Err(format!(
+                    "could not write {}: {err}. {state}",
+                    path.display()
+                ));
             }
+            kind.push(path);
         }
         Ok(written)
     }
+}
+
+/// Takes back one step of a write.
+type Undo = Box<dyn FnOnce() -> io::Result<()>>;
+
+/// Takes back every step, the last one first, and says what that leaves.
+fn take_back(steps: Vec<Undo>) -> &'static str {
+    let undone = steps.into_iter().rev().map(|step| step());
+    if undone.filter(Result::is_err).count() == 0 {
+        "The project is as it was."
+    } else {
+        "What was written before it could not all be taken back: see `git status`."
+    }
+}
+
+/// Writes `file` at `path`, and adds to `undo` what takes each step back.
+fn put(path: &Path, file: Planned, undo: &mut Vec<Undo>) -> io::Result<()> {
+    let missing = |folder: &&Path| !folder.exists();
+    let mut folders: Vec<_> = path.ancestors().skip(1).take_while(missing).collect();
+    while let Some(folder) = folders.pop() {
+        fs::create_dir(folder)?;
+        let folder = folder.to_owned();
+        undo.push(Box::new(move || fs::remove_dir(folder)));
+    }
+    let at = path.to_owned();
+    let mut open = match file.before {
+        Some(before) => {
+            let open = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)?;
+            undo.push(Box::new(move || fs::write(at, before)));
+            open
+        }
+        None => {
+            let open = fs::File::create_new(path)?;
+            undo.push(Box::new(move || fs::remove_file(at)));
+            open
+        }
+    };
+    open.write_all(file.text.as_bytes())
 }
 
 /// Where the addition goes, for someone who makes it by hand.
@@ -1024,11 +1095,13 @@ mod tests {
     fn a_plan_writes_nothing_until_it_is_whole_and_never_over_a_new_file() {
         let project = Fixture::new();
         project.write("known.rs", "mod a;\n");
+        project.write("read.rs", "mod b;\n");
         let text = |path: &str| fs::read_to_string(project.0.join(path)).ok();
         let mut plan = Plan::new(&project.0, Names::default());
 
         plan.create("deep/new.rs", "fn new() {}\n")
             .expect("it is new");
+        plan.read("read.rs").expect("it is there");
         plan.add("known.rs", At::After(&[], "mod "), "mod new;")
             .expect("Rust code");
         plan.add("known.rs", At::After(&[], "mod "), "mod newer;")
@@ -1049,12 +1122,65 @@ mod tests {
             text("known.rs").as_deref(),
             Some("mod a;\nmod new;\nmod newer;\n")
         );
+    }
 
-        let mut late = Plan::new(&project.0, Names::default());
-        late.create("late.rs", "mine").expect("it is new");
+    /// Someone may write a file, or take one away, after the plan is made.
+    #[test]
+    fn a_plan_that_cannot_be_written_whole_leaves_the_project_as_it_was() {
+        let project = Fixture::new();
+        project.write("known.rs", "mod a;\n");
+        project.write("old/last.rs", "mod a;\n");
+        let plan = || {
+            let mut plan = Plan::new(&project.0, Names::default());
+            for path in ["deep/down/new.rs", "late.rs", "old/new.rs"] {
+                plan.create(path, "mine").expect("it is new");
+            }
+            for path in ["known.rs", "old/last.rs"] {
+                plan.add(path, At::After(&[], "mod "), "mod new;")
+                    .expect("Rust code");
+            }
+            plan
+        };
+        let read = |path: &str| fs::read_to_string(project.0.join(path)).ok();
+
+        let late = plan();
         project.write("late.rs", "someone else's");
-        late.write().expect_err("someone wrote it since");
-        assert_eq!(text("late.rs").as_deref(), Some("someone else's"));
+        // A file keeps its time until it is written.
+        let long_ago = std::time::SystemTime::UNIX_EPOCH;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(project.0.join("known.rs"))
+            .and_then(|known| known.set_modified(long_ago))
+            .expect("set its time");
+        let failed = late.write().expect_err("someone wrote it since");
+        assert!(failed.starts_with("could not write late.rs: "), "{failed}");
+        assert!(failed.ends_with(" The project is as it was."), "{failed}");
+        assert_eq!(read("late.rs").as_deref(), Some("someone else's"));
+        assert!(!project.0.join("deep").exists());
+        let known = fs::metadata(project.0.join("known.rs")).and_then(|known| known.modified());
+        assert_eq!(known.expect("its time"), long_ago, "the new ones go first");
+        fs::remove_file(project.0.join("late.rs")).expect("remove");
+
+        let late = plan();
+        fs::remove_file(project.0.join("old/last.rs")).expect("remove");
+        let failed = late.write().expect_err("someone took it away since");
+        assert!(
+            failed.starts_with("could not write old/last.rs: "),
+            "{failed}"
+        );
+        assert_eq!(read("known.rs").as_deref(), Some("mod a;\n"));
+        assert_eq!(
+            [read("late.rs"), read("old/new.rs"), read("old/last.rs")],
+            [const { None }; 3]
+        );
+        assert!(!project.0.join("deep").exists());
+        assert!(project.0.join("old").exists());
+
+        let failed = take_back(vec![
+            Box::new(|| Err(io::Error::other("it is not there"))),
+            Box::new(|| Ok(())),
+        ]);
+        assert!(failed.contains("could not all be taken back"), "{failed}");
     }
 
     /// A project may have moved what the additions go next to: it gets the
@@ -1112,6 +1238,30 @@ mod tests {
                 "use axum::Router;\n\nfn f(path: web::Path) {}\n",
                 Some("use web::Path;\nuse axum::Router;\n\nfn f(path: web::Path) {}\n"),
             ),
+            (
+                "use axum::Router;\nuse web::{Json};\n",
+                Some("use axum::Router;\nuse web::{Path, Json};\n"),
+            ),
+            // Imported by another name.
+            (
+                "use web::Path as Id;\n",
+                Some("use web::Path;\nuse web::Path as Id;\n"),
+            ),
+            // For others, for the tests alone, or by them.
+            (
+                "pub use web::{Json};\nuse axum::Router;\n",
+                Some("pub use web::{Json};\nuse web::Path;\nuse axum::Router;\n"),
+            ),
+            (
+                "#[cfg(test)]\nuse web::{Json};\nuse axum::Router;\n",
+                Some("#[cfg(test)]\nuse web::{Json};\nuse web::Path;\nuse axum::Router;\n"),
+            ),
+            (
+                "mod tests {\n    use web::{Json, Path};\n}\n\nuse axum::Router;\n",
+                Some(
+                    "mod tests {\n    use web::{Json, Path};\n}\n\nuse web::Path;\nuse axum::Router;\n",
+                ),
+            ),
         ] {
             let project = Fixture::new();
             project.write("known.rs", text);
@@ -1121,10 +1271,62 @@ mod tests {
             assert_eq!(left, imported.unwrap_or(text));
             assert_eq!(plan.by_hand, [""; 0]);
         }
+    }
+
+    #[test]
+    fn a_name_is_imported_from_a_module_of_a_crate_too() {
+        for (text, imported) in [
+            ("use axum::{Router, http::StatusCode};\n", None),
+            (
+                "use axum::http::{Method};\n",
+                Some("use axum::http::{StatusCode, Method};\n"),
+            ),
+            (
+                "use axum::{Router};\n",
+                Some("use axum::http::StatusCode;\nuse axum::{Router};\n"),
+            ),
+        ] {
+            let project = Fixture::new();
+            project.write("known.rs", text);
+            let mut plan = Plan::new(&project.0, Names::default());
+            plan.import("known.rs", "axum::http", "StatusCode")
+                .expect("Rust code");
+            let left = plan.read("known.rs").expect("read").clone();
+            assert_eq!(left, imported.unwrap_or(text));
+        }
+    }
+
+    #[test]
+    fn a_name_that_a_file_imports_from_elsewhere_is_refused() {
+        for (text, known) in [
+            ("use std::path::{self, Path};\n", "std::path::Path"),
+            ("use uuid::{Uuid as Path};\n", "uuid::Uuid"),
+            ("use web::old::Path;\nuse web::Json;\n", "web::old::Path"),
+        ] {
+            let project = Fixture::new();
+            project.write("known.rs", text);
+            let mut plan = Plan::new(&project.0, Names::default());
+            assert_eq!(
+                plan.import("known.rs", "web", "Path"),
+                Err(format!(
+                    "known.rs imports `{known}`, so `Path` would mean two things there"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_has_no_place_is_left_to_import_by_hand() {
         let project = Fixture::new();
-        project.write("known.rs", "fn a() {}\n");
-        let mut plan = Plan::new(&project.0, Names::default());
-        plan.import("known.rs", "web", "Path").expect("Rust code");
-        assert_eq!(plan.by_hand, ["in known.rs, `use web::Path;`"]);
+        project.write("server/Cargo.toml", "[[bin]]\nname = \"my-api\"\n");
+        project.write("modules/warehouses/rest.rs", "fn a() {}\n");
+        let names = Names::of(&project.0, &name("warehouses"), &name("crate")).expect("names");
+        let mut plan = Plan::new(&project.0, names);
+        plan.import("modules/warehouse/rest.rs", "web", "Path")
+            .expect("Rust code");
+        assert_eq!(
+            plan.by_hand,
+            ["in modules/warehouses/rest.rs, `use web::Path;`"]
+        );
     }
 }

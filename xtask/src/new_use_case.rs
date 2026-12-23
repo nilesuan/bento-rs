@@ -142,8 +142,8 @@ struct Kind {
     field: (&'static str, &'static str),
     /// Where the field goes.
     field_at: At,
-    /// What the handler and the resolver import, by file and crate, which
-    /// the module's others may not.
+    /// What the handler and the resolver import, by file and where from,
+    /// which the module's others may not.
     imports: &'static [(&'static str, &'static str, &'static str)],
     /// Its row in the table of refusals.
     row: &'static str,
@@ -312,8 +312,10 @@ pub fn write(root: &Path, module: &str, use_case: &str) -> Result<Made, String> 
         kind.field_at,
         &format!("\n{}", template("graphql.rs")?.trim_end()),
     )?;
-    for (path, krate, name) in kind.imports {
-        plan.import(path, krate, name)?;
+    for (path, from, name) in kind.imports {
+        plan.import(path, from, name).map_err(|why| {
+            format!("{why}: write this one by hand, as docs/guides/add-a-use-case.md says.")
+        })?;
     }
     // Below the module's other rows.
     plan.add(
@@ -465,6 +467,37 @@ mod tests {
         assert_eq!(copy.new_violations(), [""; 0]);
     }
 
+    /// A lion of the sea's is no sea lion, and where the table has a bear
+    /// already, the den's is another.
+    #[test]
+    fn a_row_asks_for_what_its_own_module_keeps() {
+        let copy = Fixture::of_workspace();
+        let known = "\n// \"<bear>\", stands for another module's.\n";
+        copy.write(REFUSALS, &(copy.read(REFUSALS) + known));
+        let mut rows = Vec::new();
+        for (module, entity, row) in [
+            ("zoo", "sea_lion", "GET /api/v1/sea-lions/<sea-lion>"),
+            ("sea", "lion", "GET /api/v1/lions/<lion>"),
+            ("den", "bear", "GET /api/v1/bears/<den:bear>"),
+        ] {
+            new_module::write(&copy.0, module, Some(entity), UtcDateTime::UNIX_EPOCH)
+                .expect("a module");
+            rows.push((
+                module,
+                format!("Get{}", Name::snake(entity).expect("a name").to_pascal()),
+                row,
+            ));
+        }
+        for (module, use_case, row) in rows {
+            write(&copy.0, module, &use_case).expect("a use case");
+            let table = copy.read(REFUSALS);
+            assert!(
+                table.contains(&format!("        \"{row}\",\n")),
+                "{module}: {row}"
+            );
+        }
+    }
+
     /// Orders is the example that a module written by hand follows, for as
     /// long as a project keeps it.
     #[test]
@@ -507,6 +540,10 @@ mod tests {
             let known = fs::read_to_string(copy.0.join(&path)).unwrap_or_default();
             copy.write(&path, &format!("{known}{}\n", by_hand.fill(text)));
         }
+        new_module::write(&copy.0, "pond", Some("frog"), UtcDateTime::UNIX_EPOCH)
+            .expect("a module");
+        let rest = "modules/pond/api/src/rest.rs";
+        copy.write(rest, &format!("use std::path::Path;\n{}", copy.read(rest)));
         let files = || crate::links::files(&copy.0, &mut Vec::new());
         let before = files();
         for (module, use_case, why) in [
@@ -530,6 +567,11 @@ mod tests {
             ),
             ("users", "JuggleUser", "which the command's use cases need"),
             ("den", "FindHidden", "`hidden` would mean two things"),
+            (
+                "pond",
+                "FindFrog",
+                "rest.rs imports `std::path::Path`, so `Path` would mean two",
+            ),
         ] {
             let refused = write(&copy.0, module, use_case).expect_err(why);
             assert!(refused.contains(why), "{module} {use_case}: {refused}");

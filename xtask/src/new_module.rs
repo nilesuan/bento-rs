@@ -432,10 +432,11 @@ fn singulars(word: &str) -> Vec<Name> {
 
 /// What may stand for the id of one `entity` in the table of refusals: its
 /// name, as `<order>`, and, for where another module's is called that, its
-/// module's name too.
+/// module's name too, as `<shop:order>`. `<shop-order>` would be the shop
+/// order that another may keep.
 pub(crate) fn row_ids(module: &Name, entity: &Name) -> [String; 2] {
     let (module, entity) = (module.to_kebab(), entity.to_kebab());
-    [format!("<{entity}>"), format!("<{module}-{entity}>")]
+    [format!("<{entity}>"), format!("<{module}:{entity}>")]
 }
 
 /// Whether the table of refusals makes something for `id` to stand for.
@@ -693,7 +694,7 @@ mod tests {
         );
         assert!(
             copy.read(REFUSALS)
-                .contains("                \"<graphql-sea-lion>\",\n")
+                .contains("                \"<graphql:sea-lion>\",\n")
         );
     }
 
