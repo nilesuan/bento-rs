@@ -17,7 +17,7 @@ src/graphiql.html      the page: React, React DOM and GraphiQL by exact version 
 src/health.rs          the health probes, for serve and for work (APP_HEALTH_PORT), and the Heartbeat of the job and notification workers
 src/auth.rs            middleware: access token and address -> kernel::Actor for each request
 src/attempts.rs        the identity module's limits on attempts: settings -> AttemptLimits, where they are counted,
-                       and the identity.attempts.refused metric
+                       the identity.attempts.refused metric, and the check of their script as serve and work start
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/graphql.rs         the GraphQL schema, merged from every module
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
@@ -30,7 +30,8 @@ tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
 tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or find the SES region they send with; the other commands still run;
                        serve and work warn once at start when the identity module's cache server may evict keys or does not say, and stop when it refuses
-                       the revocation script; the others neither ask it nor run the script;
+                       the revocation script, or, unless an identity provider keeps the accounts, the attempts' script; the others neither ask it
+                       nor run either script;
                        serve stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION;
                        processes that migrate at once take turns
 tests/mail_transport.rs  each start that uses MAIL_TRANSPORT=log warns, once, that no email is sent, and each but migrate

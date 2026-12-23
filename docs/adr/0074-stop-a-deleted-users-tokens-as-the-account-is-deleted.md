@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-16
 - Amends [0026](0026-revoke-access-tokens.md) and [0042](0042-erase-a-user-in-every-module.md)
+- Amended by [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md): a server that refuses the list's script under running instances no longer pauses the cache after each refusal
 
 ## Context
 
