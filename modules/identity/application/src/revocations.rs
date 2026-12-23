@@ -169,7 +169,7 @@ fn out_of_time(listed: usize, total: usize, spent: TimeDelta) -> AppError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     use async_trait::async_trait;
     use kernel::{ErrorKind, testing::FakeJobs};
@@ -200,7 +200,7 @@ mod tests {
         inner: Arc<dyn RevokedTokens>,
         clock: Arc<MovingClock>,
         per_session: TimeDelta,
-        answers: AtomicUsize,
+        answers: Mutex<usize>,
     }
 
     #[async_trait]
@@ -213,12 +213,16 @@ mod tests {
             for _ in sessions {
                 self.clock.advance(self.per_session);
             }
-            let answered = self
-                .answers
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                    left.checked_sub(1)
-                });
-            if answered.is_err() {
+            let answered = {
+                let mut left = self
+                    .answers
+                    .lock()
+                    .expect("no test panics while it holds the count");
+                let answered = *left > 0;
+                *left = left.saturating_sub(1);
+                answered
+            };
+            if !answered {
                 return RefusingWrites(self.inner.clone())
                     .revoke_sessions(sessions, ttl)
                     .await;
@@ -266,7 +270,7 @@ mod tests {
                     inner: listed.clone(),
                     clock: clock.clone(),
                     per_session,
-                    answers: AtomicUsize::new(answers),
+                    answers: Mutex::new(answers),
                 }),
                 jobs,
                 clock,
