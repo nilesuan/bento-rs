@@ -174,8 +174,10 @@ const USES: usize = 16;
 
 /// Checks the application crate of each module under `root`. Returns one
 /// message for each entry point of a use case that neither asks its
-/// `Authorizer` nor names its exception, and for each file of the crate that
-/// does not parse; each says how to fix it.
+/// `Authorizer` nor names its exception, for each file of the crate that
+/// does not parse, and for each module that a build without `test`
+/// compiles from a file that is not there, or that the check cannot name;
+/// each says how to fix it.
 pub fn check(root: &Path) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
     for module in entries(&root.join("modules"))? {
@@ -206,6 +208,34 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
             )
         })
         .collect();
+    for missing in &declared.missing {
+        let file = missing.file.display();
+        let (line, module) = (missing.line, &missing.module);
+        problems.push(if missing.looked.is_empty() {
+            format!(
+                "{file}:{line}: the check that use cases ask their Authorizer cannot tell which \
+                 file rustc reads the module `{module}` from, so it cannot read the use cases in \
+                 it. rustc names a module's file, and the directory of an inline module's, after \
+                 its name's normalization, NFC, which the check does not do, and the name of this \
+                 module, or of an inline module around it, is not all ASCII. Name them in ASCII, \
+                 or give the `mod`, or the inline module around it, a `#[path]`."
+            )
+        } else {
+            let looked: Vec<String> = missing
+                .looked
+                .iter()
+                .map(|file| file.display().to_string())
+                .collect();
+            format!(
+                "{file}:{line}: the module `{module}` is not in {looked}, where a build without \
+                 `test` that compiles it reads it from, so the check that use cases ask their \
+                 Authorizer cannot read it. rustc fails such a build (E0583): add the file, give \
+                 the `mod` a `#[path]` to the file that holds it, or a `cfg` that leaves it out \
+                 of the builds that do not have it.",
+                looked = looked.join(" or "),
+            )
+        });
+    }
     let mut parsed = Vec::new();
     for file in declared
         .files
@@ -5680,6 +5710,146 @@ impl Other {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_module_is_read_from_the_file_that_rustc_reads_for_its_name() {
+        // The review of bd5e240: rustc compares names after NFC, which makes
+        // the Kelvin sign `K`, so that rustc 1.97.0 read `mod \u{212a}elvin;`
+        // from Kelvin.rs, and the `mod inner;` of `mod \u{212a} { … }` from
+        // K/inner.rs, where the check looked for files named with the Kelvin
+        // sign, found none, and checked none of their use cases.
+        let never = use_case(LOAD, LOAD);
+        let mut wrong = Vec::new();
+        for (lib, file) in [
+            ("mod \u{212a}elvin;\n", "Kelvin.rs"),
+            ("mod \u{212a} {\n    mod inner;\n}\n", "K/inner.rs"),
+            (
+                "mod r#\u{212a}elvin {\n    mod inner;\n}\n",
+                "Kelvin/inner.rs",
+            ),
+        ] {
+            let fixture = crate::Fixture::new();
+            fixture.write(&format!("{SRC}/lib.rs"), lib);
+            fixture.write(&format!("{SRC}/{file}"), &never);
+            let found = check(&fixture.0).expect("the fixture can be read");
+            if found.len() != 1
+                || !found[0].starts_with(&format!("{SRC}/{file}:"))
+                || !found[0].contains("`GetInvoice::execute` takes")
+            {
+                wrong.push(format!("{lib:?}: {found:#?}"));
+            }
+            fixture.write(&format!("{SRC}/{file}"), &use_case(ASK, LOAD));
+            let found = check(&fixture.0).expect("the fixture can be read");
+            if !found.is_empty() {
+                wrong.push(format!("{lib:?}, asking: {found:#?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_module_whose_file_is_not_there_is_refused() {
+        // The review of bd5e240: the check skipped, without a word, a `mod x;`
+        // whose file it did not find. rustc 1.97.0 fails a build that
+        // compiles such a module (E0583), and reads it as each of these
+        // `lib.rs` says in a build that compiles it, with the feature `x`
+        // or without it.
+        let asks = use_case(ASK, LOAD);
+        let mut wrong = Vec::new();
+        for (lib, files) in [
+            ("mod missing;\n", &[][..]),
+            ("#[cfg(feature = \"x\")]\nmod missing;\n", &[]),
+            ("mod inline {\n    mod missing;\n}\n", &[]),
+            // rustc reads the file that `#[path]` names, and no other.
+            ("#[path = \"gone.rs\"]\nmod live;\n", &["live.rs"]),
+            // Without the feature, rustc reads imp.rs.
+            (
+                "#[cfg_attr(feature = \"x\", path = \"x.rs\")]\nmod imp;\n",
+                &["x.rs"],
+            ),
+            // With it, the first `#[path]`.
+            (
+                "#[cfg_attr(feature = \"x\", path = \"gone.rs\")]\n#[path = \"live.rs\"]\nmod imp;\n",
+                &["live.rs"],
+            ),
+        ] {
+            let fixture = crate::Fixture::new();
+            fixture.write(&format!("{SRC}/lib.rs"), lib);
+            for file in files {
+                fixture.write(&format!("{SRC}/{file}"), &asks);
+            }
+            let found = check(&fixture.0).expect("the fixture can be read");
+            if found.len() != 1
+                || !found[0].starts_with(&format!("{SRC}/lib.rs:"))
+                || !found[0].contains("E0583")
+            {
+                wrong.push(format!("{lib:?}: {found:#?}"));
+            }
+        }
+        // A file that no build without `test` reads it from need not be
+        // there: rustc 1.97.0 compiled each of these, with the feature `x`
+        // and without it.
+        for (lib, files) in [
+            ("#[cfg(test)]\nmod missing;\n", &[][..]),
+            (
+                "#[cfg_attr(all(), path = \"live.rs\")]\nmod get_invoice;\n",
+                &["live.rs"],
+            ),
+            (
+                "#[cfg_attr(feature = \"x\", path = \"x.rs\")]\n#[cfg_attr(not(feature = \"x\"), \
+                 path = \"other.rs\")]\nmod imp;\n",
+                &["x.rs", "other.rs"],
+            ),
+            (
+                "#[cfg(feature = \"x\")]\n#[cfg_attr(not(feature = \"x\"), path = \
+                 \"gone.rs\")]\nmod imp;\n",
+                &["imp.rs"],
+            ),
+            (
+                "#[path = \"live.rs\"]\n#[cfg_attr(feature = \"x\", path = \"gone.rs\")]\nmod imp;\n",
+                &["live.rs"],
+            ),
+        ] {
+            let fixture = crate::Fixture::new();
+            fixture.write(&format!("{SRC}/lib.rs"), lib);
+            for file in files {
+                fixture.write(&format!("{SRC}/{file}"), &asks);
+            }
+            let found = check(&fixture.0).expect("the fixture can be read");
+            if !found.is_empty() {
+                wrong.push(format!("{lib:?}: {found:#?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_module_whose_folder_rustc_names_after_nfc_is_refused() {
+        // rustc 1.97.0 read the `mod inner;` of `mod cafe\u{301} { … }`,
+        // written with a combining accent, from caf\u{e9}/inner.rs, the name
+        // after NFC, though cafe\u{301}/inner.rs was there too. The check does
+        // not do NFC, so it cannot tell which file a build reads.
+        let fixture = crate::Fixture::new();
+        fixture.write(
+            &format!("{SRC}/lib.rs"),
+            "mod cafe\u{301} {\n    mod inner;\n}\n",
+        );
+        fixture.write(&format!("{SRC}/cafe\u{301}/inner.rs"), &use_case(ASK, LOAD));
+        let found = check(&fixture.0).expect("the fixture can be read");
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(
+            found[0].starts_with(&format!("{SRC}/lib.rs:")) && found[0].contains("not all ASCII"),
+            "{}",
+            found[0]
+        );
+        // A `#[path]` names the folder by itself.
+        fixture.write(
+            &format!("{SRC}/lib.rs"),
+            "#[path = \"cafe\"]\nmod cafe\u{301} {\n    mod inner;\n}\n",
+        );
+        fixture.write(&format!("{SRC}/cafe/inner.rs"), &use_case(ASK, LOAD));
+        assert_eq!(check(&fixture.0), Ok(Vec::new()));
     }
 
     #[test]
