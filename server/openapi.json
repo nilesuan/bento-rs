@@ -1,0 +1,4429 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "bento",
+    "description": "The REST API. Every route under `/api/v1` is here, generated from its handler and its wire types. Errors are RFC 9457 problem details with a stable `code`, but the token endpoint's, which are OAuth's. A caller without a token is anonymous; policies decide what each caller may do.",
+    "version": "0.2.0"
+  },
+  "paths": {
+    "/api/v1/access/changes": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "A page of the changes to who may do what.",
+        "description": "Who changed policies, roles, groups and what principals hold, and\nwhen, the newest first (`access:ListChanges`).",
+        "operationId": "list_access_changes",
+        "parameters": [
+          {
+            "name": "actor",
+            "in": "query",
+            "description": "Only the changes that this user or service account made.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "principal",
+            "in": "query",
+            "description": "Only the changes that gave something to this user or service\naccount, or took something from them.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "resource",
+            "in": "query",
+            "description": "Only the changes to this resource, by its URN.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many changes a page holds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `nextCursor` of the page before the one wanted.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `previousCursor` of the page after the one wanted.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of changes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageDto_ChangeDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/audit/changes": {
+      "get": {
+        "tags": [
+          "audit"
+        ],
+        "summary": "A page of the changes that every module records.",
+        "description": "Who changed what, and when: one list, the newest first\n(`audit:ListChanges`, which the built-in `AdministratorAccess` policy\nallows admins).",
+        "operationId": "list_changes",
+        "parameters": [
+          {
+            "name": "actor",
+            "in": "query",
+            "description": "Only the changes that this user or service account made.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "principal",
+            "in": "query",
+            "description": "Only the changes that gave something to this user or service\naccount, or took something from them.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "resource",
+            "in": "query",
+            "description": "Only the changes to this resource, by its URN.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many changes a page holds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `nextCursor` of the page before the one wanted.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `previousCursor` of the page after the one wanted.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of changes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageDto_ChangeDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/refresh": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Exchanges a refresh token for new tokens.",
+        "description": "A refresh token works once: reused, it ends its session.",
+        "operationId": "refresh",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The session, with new tokens.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`: the tokens must not be cached."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/request-password-reset": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Emails a link to reset the password.",
+        "description": "Answers the same whether or not the address has an account. Counts its\nattempts, and answers 429 `identity.too_many_attempts` with\n`Retry-After` past its limit.",
+        "operationId": "request_password_reset",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmailRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "A link is on its way, if the address has an account."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/resend-verification": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Emails a new link to confirm the address.",
+        "description": "To the signed-in user. Counts its attempts, and answers 429\n`identity.too_many_attempts` with `Retry-After` past its limit.",
+        "operationId": "resend_verification",
+        "responses": {
+          "204": {
+            "description": "Sent, or nothing to confirm."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/reset-password": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Sets a new password.",
+        "description": "With the token that the emailed link carries.",
+        "operationId": "reset_password",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResetPasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The password is set."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/sign-in": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Starts a session.",
+        "description": "Counts its attempts, and answers 429 `identity.too_many_attempts` with\n`Retry-After` past its limit (ADR 0038).",
+        "operationId": "sign_in",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignInRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The new session.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`: the tokens must not be cached."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/sign-out": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Ends the session.",
+        "description": "Its access tokens included, on every instance that shares the list of\nrevoked tokens; ADR 0026 gives the exceptions.",
+        "operationId": "sign_out",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Signed out."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/sign-up": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Creates an account and signs in.",
+        "description": "Counts its attempts, and answers 429 `identity.too_many_attempts` with\n`Retry-After` past its limit (ADR 0038).",
+        "operationId": "sign_up",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignUpRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The new session.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`: the tokens must not be cached."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/auth/token": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Exchanges a service account's client id and secret for an access token.",
+        "description": "OAuth 2.0's client credentials grant (RFC 6749, section 4.4), in OAuth's\nform rather than this API's: a form-encoded request, the credentials in\nit or in HTTP Basic, and OAuth's field names and errors, each with\n`Cache-Control: no-store`. It counts its attempts per address, and past\nits limit answers 429 with `Retry-After`. What answers before OAuth\ndoes, or instead of it, answers as every other route does, with a\nproblem: behind an identity provider, 404 `identity.provider_managed`;\na body over the limit, 413; a request out of time, 503.",
+        "operationId": "token",
+        "requestBody": {
+          "description": "The grant, and the credentials unless HTTP Basic sends them.",
+          "content": {
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenForm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "An access token.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is not a client credentials grant: `invalid_request` or `unsupported_grant_type`; or it sends a `scope`, which tokens here do not have: `invalid_scope`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`invalid_client`: the client id or the secret is wrong, or the secret has expired or was revoked. `WWW-Authenticate` names Basic.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "`identity.provider_managed`, as a problem: an identity provider keeps the accounts, and this server has no service accounts.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`request.too_large`, as a problem: the body is over the limit that every route but the upload has.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`temporarily_unavailable`: too many token requests from this address. `Retry-After` says how long to wait.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`server_error`: something failed that the client cannot fix.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`request.timeout`, as a problem: the request ran out of time (`APP_REQUEST_TIMEOUT_SECS`).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {},
+          {
+            "basic": []
+          }
+        ]
+      }
+    },
+    "/api/v1/auth/verify-email": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Confirms the email address.",
+        "description": "With the token that the emailed link carries.",
+        "operationId": "verify_email",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Confirmed."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/features": {
+      "get": {
+        "tags": [
+          "features"
+        ],
+        "summary": "Every feature, and who it is on for.",
+        "description": "`features:ListFeatures`.",
+        "operationId": "list_features",
+        "responses": {
+          "200": {
+            "description": "Every feature.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FeatureDto"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/features/enabled": {
+      "get": {
+        "tags": [
+          "features"
+        ],
+        "summary": "The features that are on for the caller.",
+        "description": "Their names (`features:ListEnabledFeatures`, which every caller has\nthrough `FeaturesSelfService`).",
+        "operationId": "list_enabled_features",
+        "responses": {
+          "200": {
+            "description": "The names of the features on for the caller.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/features/{name}": {
+      "put": {
+        "tags": [
+          "features"
+        ],
+        "summary": "Sets who a feature is on for.",
+        "description": "Replaces what it was; `{}` turns it off (`features:UpdateFeature`).",
+        "operationId": "update_feature",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The feature: `<module>:<Feature>`, such as `orders:Reorder`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RolloutRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The feature, with its new rollout.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeatureDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/files": {
+      "get": {
+        "tags": [
+          "files"
+        ],
+        "summary": "A page of an owner's files.",
+        "description": "Yours by default, the newest first (`files:ListFiles`, then\n`files:ListFiles` and `files:GetFile` for each file on the page: one\nrefused refuses the page).",
+        "operationId": "list_files",
+        "parameters": [
+          {
+            "name": "ownerId",
+            "in": "query",
+            "description": "The user whose files to list: the caller by default.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many files a page holds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `nextCursor` of the page before the one wanted.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `previousCursor` of the page after the one wanted.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of files.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageDto_FileDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Uploads a file.",
+        "description": "The request body, whatever its media type, for the signed-in user\n(`files:UploadFile`). Its `Content-Type` is the file's media type,\n`application/octet-stream` if absent. A body over `FILES_MAX_BYTES`\ngets a 413. GraphQL has no upload: a GraphQL request is JSON.",
+        "operationId": "upload_file",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "query",
+            "description": "What a download of the file is saved as.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The file's content: its `Content-Type` is the file's media type.",
+          "content": {
+            "*/*": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The file's record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/files/{id}": {
+      "get": {
+        "tags": [
+          "files"
+        ],
+        "summary": "A file's record.",
+        "description": "`files:GetFile`.",
+        "operationId": "get_file",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The file's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The file's record.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Deletes a file.",
+        "description": "`files:DeleteFile`.",
+        "operationId": "delete_file",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The file's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/files/{id}/content": {
+      "get": {
+        "tags": [
+          "files"
+        ],
+        "summary": "Downloads a file's content.",
+        "description": "As an attachment, in its own media type (`files:GetFile`). Browsers\nsave it rather than show it, and would not run anything in it even if\nshown: whatever users upload, HTML included, cannot act as a page of\nthis API.",
+        "operationId": "download_file",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The file's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The content, in the file's media type.",
+            "headers": {
+              "Content-Disposition": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`attachment`, with the file's name."
+              }
+            },
+            "content": {
+              "*/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/groups": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Every group, its roles and its policies.",
+        "description": "`access:ListGroups`.",
+        "operationId": "list_groups",
+        "responses": {
+          "200": {
+            "description": "Every group.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/GroupDto"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/groups/{group}": {
+      "put": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Creates a group, or changes its description.",
+        "description": "`access:PutGroup`.",
+        "operationId": "put_group",
+        "parameters": [
+          {
+            "name": "group",
+            "in": "path",
+            "description": "The group's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutGroupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The group.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GroupDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Deletes a group.",
+        "description": "`access:DeleteGroup`.",
+        "operationId": "delete_group",
+        "parameters": [
+          {
+            "name": "group",
+            "in": "path",
+            "description": "The group's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/groups/{group}/members": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "A page of a group's members.",
+        "description": "The most recently added first (`access:ListGroupMembers`).",
+        "operationId": "list_group_members",
+        "parameters": [
+          {
+            "name": "group",
+            "in": "path",
+            "description": "The group's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many members a page holds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `nextCursor` of the page before the one wanted.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `previousCursor` of the page after the one wanted.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of members.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageDto_MemberDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/groups/{group}/members/{id}": {
+      "put": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Adds a user or a service account to a group.",
+        "description": "`access:AddGroupMember`.",
+        "operationId": "add_group_member",
+        "parameters": [
+          {
+            "name": "group",
+            "in": "path",
+            "description": "The group's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's or service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Removes a member from a group.",
+        "description": "`access:RemoveGroupMember`.",
+        "operationId": "remove_group_member",
+        "parameters": [
+          {
+            "name": "group",
+            "in": "path",
+            "description": "The group's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's or service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/groups/{group}/policies/{policy}": {
+      "put": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Attaches a policy to a group.",
+        "description": "`access:AttachGroupPolicy`.",
+        "operationId": "attach_group_policy",
+        "parameters": [
+          {
+            "name": "group",
+            "in": "path",
+            "description": "The group's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "policy",
+            "in": "path",
+            "description": "The policy's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Detaches a policy from a group.",
+        "description": "`access:DetachGroupPolicy`.",
+        "operationId": "detach_group_policy",
+        "parameters": [
+          {
+            "name": "group",
+            "in": "path",
+            "description": "The group's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "policy",
+            "in": "path",
+            "description": "The policy's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/groups/{group}/roles/{role}": {
+      "put": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Gives a group a role.",
+        "description": "`access:AssignGroupRole`.",
+        "operationId": "assign_group_role",
+        "parameters": [
+          {
+            "name": "group",
+            "in": "path",
+            "description": "The group's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "role",
+            "in": "path",
+            "description": "The role's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Takes a role away from a group.",
+        "description": "`access:RevokeGroupRole`.",
+        "operationId": "revoke_group_role",
+        "parameters": [
+          {
+            "name": "group",
+            "in": "path",
+            "description": "The group's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "role",
+            "in": "path",
+            "description": "The role's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/identity/changes": {
+      "get": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "A page of the changes to service accounts.",
+        "description": "Who created and deleted service accounts, and created and revoked\ntheir secrets, and when, the newest first (`identity:ListChanges`).",
+        "operationId": "list_identity_changes",
+        "parameters": [
+          {
+            "name": "actor",
+            "in": "query",
+            "description": "Only the changes that this user or service account made.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "principal",
+            "in": "query",
+            "description": "Only the changes that gave something to this user or service\naccount, or took something from them.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "resource",
+            "in": "query",
+            "description": "Only the changes to this resource, by its URN.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many changes a page holds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `nextCursor` of the page before the one wanted.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `previousCursor` of the page after the one wanted.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of changes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageDto_ChangeDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/jobs/dead": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "A page of dead jobs.",
+        "description": "The newest first: all of them, or those of one kind\n(`jobs:ListDeadJobs`, then `jobs:ListDeadJobs` and `jobs:GetDeadJob`\nfor each kind on the page: one refused refuses the page).",
+        "operationId": "list_dead_jobs",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "Only the dead jobs of this kind, such as `files:DeleteContent`.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many dead jobs a page holds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `nextCursor` of the page before the one wanted.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `previousCursor` of the page after the one wanted.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of dead jobs.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageDto_DeadJobDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/jobs/dead/{id}": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "One dead job.",
+        "description": "`jobs:GetDeadJob`.",
+        "operationId": "get_dead_job",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The job's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The dead job.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeadJobDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Forgets a dead job.",
+        "description": "Without running it (`jobs:DeleteDeadJob`).",
+        "operationId": "delete_dead_job",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The job's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Forgotten."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/jobs/dead/{id}/retry": {
+      "post": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Queues a dead job again.",
+        "description": "With all its tries ahead of it (`jobs:RetryDeadJob`).",
+        "operationId": "retry_dead_job",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The job's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Queued again."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/orders": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "A page of a customer's orders.",
+        "description": "Yours by default, the newest first (`orders:ListOrders`, then\n`orders:ListOrders` and `orders:GetOrder` for each order on the page:\none refused refuses the page).",
+        "operationId": "list_orders",
+        "parameters": [
+          {
+            "name": "customerId",
+            "in": "query",
+            "description": "The customer whose orders to list: the caller by default.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many orders a page holds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `nextCursor` of the page before the one wanted.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `previousCursor` of the page after the one wanted.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of orders.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageDto_OrderDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Places an order.",
+        "description": "For the signed-in user (`orders:PlaceOrder`).",
+        "operationId": "place_order",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlaceOrderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The order placed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/orders/{id}": {
+      "get": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "One order.",
+        "description": "`orders:GetOrder`.",
+        "operationId": "get_order",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The order's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/orders/{id}/cancel": {
+      "post": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Cancels an order.",
+        "description": "`orders:CancelOrder`.",
+        "operationId": "cancel_order",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The order's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The order, cancelled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/orders/{id}/reorder": {
+      "post": {
+        "tags": [
+          "orders"
+        ],
+        "summary": "Places the same order again.",
+        "description": "For you (`orders:GetOrder`, then `orders:PlaceOrder`), once the\n`orders:Reorder` feature is on for you: until then, 404\n`feature.unavailable`.",
+        "operationId": "reorder",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The id of the order to place again.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "The new order.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrderDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/policies": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Every policy.",
+        "description": "`access:ListPolicies`, then `access:ListPolicies` and `access:GetPolicy`\nfor each policy: one refused refuses the list.",
+        "operationId": "list_policies",
+        "responses": {
+          "200": {
+            "description": "Every policy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PolicyDto"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/policies/{name}": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "One policy.",
+        "description": "`access:GetPolicy`.",
+        "operationId": "get_policy",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The policy's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The policy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Creates or replaces a policy.",
+        "description": "Its document is checked against what the modules declare\n(`access:PutPolicy`).",
+        "operationId": "put_policy",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The policy's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The policy.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Deletes a policy.",
+        "description": "Only one attached to no role, group or principal (`access:DeletePolicy`).",
+        "operationId": "delete_policy",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The policy's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/roles": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Every role, and its policies.",
+        "description": "`access:ListRoles`.",
+        "operationId": "list_roles",
+        "responses": {
+          "200": {
+            "description": "Every role.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RoleDto"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/roles/{role}": {
+      "put": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Creates a role, or changes its description.",
+        "description": "`access:PutRole`.",
+        "operationId": "put_role",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "path",
+            "description": "The role's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutRoleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The role.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Deletes a role.",
+        "description": "`access:DeleteRole`.",
+        "operationId": "delete_role",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "path",
+            "description": "The role's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/roles/{role}/policies/{policy}": {
+      "put": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Attaches a policy to a role.",
+        "description": "`access:AttachRolePolicy`.",
+        "operationId": "attach_role_policy",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "path",
+            "description": "The role's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "policy",
+            "in": "path",
+            "description": "The policy's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Detaches a policy from a role.",
+        "description": "`access:DetachRolePolicy`.",
+        "operationId": "detach_role_policy",
+        "parameters": [
+          {
+            "name": "role",
+            "in": "path",
+            "description": "The role's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "policy",
+            "in": "path",
+            "description": "The policy's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/service-accounts": {
+      "get": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "A page of service accounts.",
+        "description": "The newest first (`identity:ListServiceAccounts`, then\n`identity:ListServiceAccounts` and `identity:GetServiceAccount` for each\naccount on the page: one refused refuses the page).",
+        "operationId": "list_service_accounts",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many service accounts a page holds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `nextCursor` of the page before the one wanted.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `previousCursor` of the page after the one wanted.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of service accounts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageDto_ServiceAccountDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Creates a service account.",
+        "description": "`identity:CreateServiceAccount`.",
+        "operationId": "create_service_account",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateServiceAccountRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The new service account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceAccountDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/service-accounts/{id}": {
+      "get": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "One service account.",
+        "description": "`identity:GetServiceAccount`; a service account may read its own\nthrough `IdentitySelfService`.",
+        "operationId": "get_service_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The service account.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceAccountDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Deletes a service account.",
+        "description": "Its secrets and its grants too (`identity:DeleteServiceAccount`).",
+        "operationId": "delete_service_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/service-accounts/{id}/groups": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "The groups a service account is in.",
+        "description": "`access:ListUserGroups`.\nOn `urn:bento::identity:service-account/<id>`.",
+        "operationId": "list_service_account_groups",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Its groups.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/GroupDto"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/service-accounts/{id}/policies": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "The policies attached to a service account.",
+        "description": "`access:ListUserPolicies`.\nOn `urn:bento::identity:service-account/<id>`.",
+        "operationId": "list_service_account_policies",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Its policies.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PolicyDto"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/service-accounts/{id}/policies/{policy}": {
+      "put": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Attaches a policy to a service account.",
+        "description": "`access:AttachUserPolicy`.\nOn `urn:bento::identity:service-account/<id>`.",
+        "operationId": "attach_service_account_policy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "policy",
+            "in": "path",
+            "description": "The policy's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Detaches a policy from a service account.",
+        "description": "`access:DetachUserPolicy`.\nOn `urn:bento::identity:service-account/<id>`.",
+        "operationId": "detach_service_account_policy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "policy",
+            "in": "path",
+            "description": "The policy's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/service-accounts/{id}/roles": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "The roles a service account was given.",
+        "description": "`access:ListUserRoles`.\nOn `urn:bento::identity:service-account/<id>`.",
+        "operationId": "list_service_account_roles",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Its roles.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RoleDto"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/service-accounts/{id}/roles/{role}": {
+      "put": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Gives a service account a role.",
+        "description": "`access:AssignRole`, on the role, `urn:bento::access:role/<role>`.",
+        "operationId": "assign_service_account_role",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "role",
+            "in": "path",
+            "description": "The role's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Takes a role away from a service account.",
+        "description": "`access:RevokeRole`, on the role, `urn:bento::access:role/<role>`.",
+        "operationId": "revoke_service_account_role",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "role",
+            "in": "path",
+            "description": "The role's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/service-accounts/{id}/secrets": {
+      "get": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "A service account's client secrets that work.",
+        "description": "Without the secrets themselves (`identity:ListClientSecrets`).",
+        "operationId": "list_client_secrets",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Its secrets that work.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ClientSecretDto"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Creates a client secret.",
+        "description": "Returned this once, and never again (`identity:CreateClientSecret`).",
+        "operationId": "create_client_secret",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateClientSecretRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The new secret.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`: the secret must not be cached."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NewClientSecretDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/service-accounts/{id}/secrets/{secret}": {
+      "delete": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Revokes a client secret.",
+        "description": "`identity:RevokeClientSecret`.",
+        "operationId": "revoke_client_secret",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The service account's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "secret",
+            "in": "path",
+            "description": "The secret's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Revoked."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/users": {
+      "get": {
+        "tags": [
+          "users"
+        ],
+        "summary": "A page of users.",
+        "description": "The newest first (`users:ListUsers`, then `users:ListUsers` and\n`users:GetUser` for each user on the page: one refused refuses the page).",
+        "operationId": "list_users",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "How many users a page holds.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "The `nextCursor` of the page before the one wanted.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "The `previousCursor` of the page after the one wanted.",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of users.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PageDto_UserDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/users/me": {
+      "get": {
+        "tags": [
+          "users"
+        ],
+        "summary": "The signed-in user.",
+        "description": "A service account has no user: it gets a 403.",
+        "operationId": "get_me",
+        "responses": {
+          "200": {
+            "description": "The signed-in user.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/users/{id}": {
+      "get": {
+        "tags": [
+          "users"
+        ],
+        "summary": "One user.",
+        "description": "Yourself, or anyone a policy lets you read (`users:GetUser`).",
+        "operationId": "get_user",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The user.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "users"
+        ],
+        "summary": "Deletes a user.",
+        "description": "Erases their data in every module (`users:DeleteUser`; admins only, by\ndefault).",
+        "operationId": "delete_user",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/users/{id}/groups": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "The groups a user is in.",
+        "description": "`access:ListUserGroups`; everyone may list their own.",
+        "operationId": "list_user_groups",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Its groups.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/GroupDto"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/users/{id}/policies": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "The policies attached to a user.",
+        "description": "`access:ListUserPolicies`; everyone may list their own.",
+        "operationId": "list_user_policies",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Its policies.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PolicyDto"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/users/{id}/policies/{policy}": {
+      "put": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Attaches a policy to a user.",
+        "description": "`access:AttachUserPolicy`.",
+        "operationId": "attach_user_policy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "policy",
+            "in": "path",
+            "description": "The policy's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Detaches a policy from a user.",
+        "description": "`access:DetachUserPolicy`.",
+        "operationId": "detach_user_policy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "policy",
+            "in": "path",
+            "description": "The policy's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/users/{id}/roles": {
+      "get": {
+        "tags": [
+          "access"
+        ],
+        "summary": "The roles a user was given.",
+        "description": "`access:ListUserRoles`; everyone may list their own.",
+        "operationId": "list_user_roles",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Its roles.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RoleDto"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
+    "/api/v1/users/{id}/roles/{role}": {
+      "put": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Gives a user a role.",
+        "description": "`access:AssignRole`, on the role, `urn:bento::access:role/<role>`.",
+        "operationId": "assign_user_role",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "role",
+            "in": "path",
+            "description": "The role's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "access"
+        ],
+        "summary": "Takes a role away from a user.",
+        "description": "`access:RevokeRole`, on the role, `urn:bento::access:role/<role>`.",
+        "operationId": "revoke_user_role",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The user's id.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "role",
+            "in": "path",
+            "description": "The role's name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Done."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ActorKindDto": {
+        "type": "string",
+        "description": "Who made a change: `USER`, `SERVICE_ACCOUNT`, `SYSTEM` (startup, a\ncommand such as `bento grant-role`, or a job such as a deleted user's\nerasure) or `ANONYMOUS`, the same in JSON and GraphQL.",
+        "enum": [
+          "ANONYMOUS",
+          "USER",
+          "SERVICE_ACCOUNT",
+          "SYSTEM"
+        ]
+      },
+      "ChangeDto": {
+        "type": "object",
+        "description": "A change to who may do what: who made it, which action, on what, and\nwhen. Kept for good: nothing changes or deletes one.",
+        "required": [
+          "id",
+          "changedAt",
+          "actorKind",
+          "action",
+          "resource"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "changedAt": {
+            "$ref": "#/components/schemas/DateTime"
+          },
+          "actorKind": {
+            "$ref": "#/components/schemas/ActorKindDto"
+          },
+          "actorId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The user or service account that made it: null for the system and\nfor anonymous callers."
+          },
+          "action": {
+            "type": "string",
+            "description": "The action, as policies name it: `access:AssignRole`."
+          },
+          "resource": {
+            "type": "string",
+            "description": "What it acted on: `urn:bento::access:role/admin`."
+          },
+          "related": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The other resource it linked or unlinked, if any: the policy attached\nto a role, the client secret created."
+          },
+          "principalId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The user or service account it gave something to or took something\nfrom, if any."
+          }
+        }
+      },
+      "ClientSecretDto": {
+        "type": "object",
+        "description": "A client secret, as it is known once handed over: when it expires and\nwas last used. Never the secret, which is not kept.",
+        "required": [
+          "id",
+          "createdAt",
+          "expiresAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "createdAt": {
+            "$ref": "#/components/schemas/DateTime"
+          },
+          "expiresAt": {
+            "$ref": "#/components/schemas/DateTime",
+            "description": "It stops working then: create the next one before."
+          },
+          "lastUsedAt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DateTime",
+                "description": "When it was last exchanged for an access token."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "CreateClientSecretRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/service-accounts/{id}/secrets` (`{}` for the\ndefaults), input of the `createClientSecret` mutation.",
+        "properties": {
+          "expiresInDays": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "How many days the secret works: 1 to 365, or 90 when left out.",
+            "minimum": 0
+          }
+        }
+      },
+      "CreateServiceAccountRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/service-accounts`, input of the\n`createServiceAccount` mutation.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "1 to 63 characters: a lowercase letter, then lowercase letters,\ndigits, `-` and `_`. Unique."
+          },
+          "description": {
+            "type": "string",
+            "description": "What the service account is for."
+          }
+        }
+      },
+      "DateTime": {
+        "type": "string",
+        "format": "date-time",
+        "description": "A time in UTC, in RFC 3339 with `Z`, with 0, 3, 6 or 9 fractional digits: `2026-12-09T09:48:11.120Z`."
+      },
+      "DeadJobDto": {
+        "type": "object",
+        "description": "A job that died: it could never succeed, or it ran out of tries. Retry\nit once what killed it is fixed, or delete it.",
+        "required": [
+          "id",
+          "kind",
+          "payload",
+          "attempts",
+          "enqueuedAt",
+          "diedAt",
+          "error"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "kind": {
+            "type": "string",
+            "description": "Its kind, such as `files:DeleteContent`."
+          },
+          "payload": {
+            "description": "What it carried, as its module wrote it."
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many times it was tried.",
+            "minimum": 0
+          },
+          "enqueuedAt": {
+            "$ref": "#/components/schemas/DateTime"
+          },
+          "diedAt": {
+            "$ref": "#/components/schemas/DateTime"
+          },
+          "error": {
+            "type": "string",
+            "description": "Why it died: the error of its last try, with its causes."
+          }
+        }
+      },
+      "EmailRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/auth/request-password-reset`. The mutation takes\n`email` as an argument.",
+        "required": [
+          "email"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          }
+        }
+      },
+      "FeatureDto": {
+        "type": "object",
+        "description": "A feature that is being released, and who it is on for.",
+        "required": [
+          "name",
+          "description",
+          "rollout"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "`<module>:<Feature>`: `orders:Reorder`."
+          },
+          "description": {
+            "type": "string",
+            "description": "What turning it on changes."
+          },
+          "rollout": {
+            "$ref": "#/components/schemas/RolloutDto"
+          },
+          "updatedAt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DateTime",
+                "description": "When its rollout was last set. Null if it never was: it is off."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updatedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Who set it: a user's or a service account's id. Null if no one has,\nor if the system did."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The version of its rollout. Send it back unchanged, as\n`expectedVersion`, with a change decided on this answer, so that the\nchange is refused if the rollout changed since. Opaque: never read\nor build one. Null if its rollout was never set: a change decided on\nthis answer then has none to send, and replaces whatever is set by\nthe time it is saved."
+          }
+        }
+      },
+      "FileDto": {
+        "type": "object",
+        "description": "A file's record. Its content is at `GET /api/v1/files/{id}/content`.",
+        "required": [
+          "id",
+          "ownerId",
+          "name",
+          "contentType",
+          "sizeBytes",
+          "createdAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "ownerId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string",
+            "description": "What a download is saved as."
+          },
+          "contentType": {
+            "type": "string",
+            "description": "The media type, with any parameters: `text/plain; charset=utf-8`."
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The size of the content, in bytes. GraphQL reads it through the\nresolver below.",
+            "minimum": 0
+          },
+          "createdAt": {
+            "$ref": "#/components/schemas/DateTime"
+          }
+        }
+      },
+      "GroupDto": {
+        "type": "object",
+        "description": "A group of users. Its members hold the roles given to it, and the\npolicies attached to it apply to them.",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "roles",
+          "policies"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Never changes. Routes and policies name the group, not its id."
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names of the roles given to it."
+          },
+          "policies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names of the policies attached to it."
+          }
+        }
+      },
+      "LinkTokenRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/auth/verify-email`. The mutation takes `token`\nas an argument.",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "The token from the link in the email."
+          }
+        }
+      },
+      "MemberDto": {
+        "type": "object",
+        "description": "A member of a group.",
+        "required": [
+          "id",
+          "addedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The id of the user or service account."
+          },
+          "addedAt": {
+            "$ref": "#/components/schemas/DateTime",
+            "description": "When it was added to the group."
+          }
+        }
+      },
+      "NewClientSecretDto": {
+        "type": "object",
+        "description": "A new client secret, with the secret itself: returned this once, since\nonly its hash is kept.",
+        "required": [
+          "id",
+          "clientId",
+          "clientSecret",
+          "createdAt",
+          "expiresAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The secret's id, to revoke it later."
+          },
+          "clientId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The OAuth client id: the service account's id."
+          },
+          "clientSecret": {
+            "type": "string",
+            "description": "The OAuth client secret. Keep it in a secret store."
+          },
+          "createdAt": {
+            "$ref": "#/components/schemas/DateTime"
+          },
+          "expiresAt": {
+            "$ref": "#/components/schemas/DateTime"
+          }
+        }
+      },
+      "OrderDto": {
+        "type": "object",
+        "description": "An order.",
+        "required": [
+          "id",
+          "customerId",
+          "totalCents",
+          "status",
+          "placedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "customerId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "totalCents": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The total, in cents. GraphQL reads it through the resolver below."
+          },
+          "status": {
+            "$ref": "#/components/schemas/OrderStatusDto"
+          },
+          "placedAt": {
+            "$ref": "#/components/schemas/DateTime"
+          },
+          "cancelledAt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DateTime"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "OrderStatusDto": {
+        "type": "string",
+        "description": "`PLACED` or `CANCELLED`, the same in JSON and GraphQL.",
+        "enum": [
+          "PLACED",
+          "CANCELLED"
+        ]
+      },
+      "PageDto_ChangeDto": {
+        "type": "object",
+        "description": "A page of a list, as the body of a REST response: the items, and the\ncursors that read the pages on either side of it.\n\n```json\n{ \"items\": [{ \"id\": \"…\" }], \"nextCursor\": \"AQEAAAAAa…\", \"previousCursor\": null }\n```",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "A change to who may do what: who made it, which action, on what, and\nwhen. Kept for good: nothing changes or deletes one.",
+              "required": [
+                "id",
+                "changedAt",
+                "actorKind",
+                "action",
+                "resource"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "changedAt": {
+                  "$ref": "#/components/schemas/DateTime"
+                },
+                "actorKind": {
+                  "$ref": "#/components/schemas/ActorKindDto"
+                },
+                "actorId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "uuid",
+                  "description": "The user or service account that made it: null for the system and\nfor anonymous callers."
+                },
+                "action": {
+                  "type": "string",
+                  "description": "The action, as policies name it: `access:AssignRole`."
+                },
+                "resource": {
+                  "type": "string",
+                  "description": "What it acted on: `urn:bento::access:role/admin`."
+                },
+                "related": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The other resource it linked or unlinked, if any: the policy attached\nto a role, the client secret created."
+                },
+                "principalId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "uuid",
+                  "description": "The user or service account it gave something to or took something\nfrom, if any."
+                }
+              }
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `after` for the next page: `null` on the last one."
+          },
+          "previousCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `before` for the previous page: `null` on the first one."
+          }
+        }
+      },
+      "PageDto_DeadJobDto": {
+        "type": "object",
+        "description": "A page of a list, as the body of a REST response: the items, and the\ncursors that read the pages on either side of it.\n\n```json\n{ \"items\": [{ \"id\": \"…\" }], \"nextCursor\": \"AQEAAAAAa…\", \"previousCursor\": null }\n```",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "A job that died: it could never succeed, or it ran out of tries. Retry\nit once what killed it is fixed, or delete it.",
+              "required": [
+                "id",
+                "kind",
+                "payload",
+                "attempts",
+                "enqueuedAt",
+                "diedAt",
+                "error"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "kind": {
+                  "type": "string",
+                  "description": "Its kind, such as `files:DeleteContent`."
+                },
+                "payload": {
+                  "description": "What it carried, as its module wrote it."
+                },
+                "attempts": {
+                  "type": "integer",
+                  "format": "int32",
+                  "description": "How many times it was tried.",
+                  "minimum": 0
+                },
+                "enqueuedAt": {
+                  "$ref": "#/components/schemas/DateTime"
+                },
+                "diedAt": {
+                  "$ref": "#/components/schemas/DateTime"
+                },
+                "error": {
+                  "type": "string",
+                  "description": "Why it died: the error of its last try, with its causes."
+                }
+              }
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `after` for the next page: `null` on the last one."
+          },
+          "previousCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `before` for the previous page: `null` on the first one."
+          }
+        }
+      },
+      "PageDto_FileDto": {
+        "type": "object",
+        "description": "A page of a list, as the body of a REST response: the items, and the\ncursors that read the pages on either side of it.\n\n```json\n{ \"items\": [{ \"id\": \"…\" }], \"nextCursor\": \"AQEAAAAAa…\", \"previousCursor\": null }\n```",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "A file's record. Its content is at `GET /api/v1/files/{id}/content`.",
+              "required": [
+                "id",
+                "ownerId",
+                "name",
+                "contentType",
+                "sizeBytes",
+                "createdAt"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "ownerId": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "name": {
+                  "type": "string",
+                  "description": "What a download is saved as."
+                },
+                "contentType": {
+                  "type": "string",
+                  "description": "The media type, with any parameters: `text/plain; charset=utf-8`."
+                },
+                "sizeBytes": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "The size of the content, in bytes. GraphQL reads it through the\nresolver below.",
+                  "minimum": 0
+                },
+                "createdAt": {
+                  "$ref": "#/components/schemas/DateTime"
+                }
+              }
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `after` for the next page: `null` on the last one."
+          },
+          "previousCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `before` for the previous page: `null` on the first one."
+          }
+        }
+      },
+      "PageDto_MemberDto": {
+        "type": "object",
+        "description": "A page of a list, as the body of a REST response: the items, and the\ncursors that read the pages on either side of it.\n\n```json\n{ \"items\": [{ \"id\": \"…\" }], \"nextCursor\": \"AQEAAAAAa…\", \"previousCursor\": null }\n```",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "A member of a group.",
+              "required": [
+                "id",
+                "addedAt"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "The id of the user or service account."
+                },
+                "addedAt": {
+                  "$ref": "#/components/schemas/DateTime",
+                  "description": "When it was added to the group."
+                }
+              }
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `after` for the next page: `null` on the last one."
+          },
+          "previousCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `before` for the previous page: `null` on the first one."
+          }
+        }
+      },
+      "PageDto_OrderDto": {
+        "type": "object",
+        "description": "A page of a list, as the body of a REST response: the items, and the\ncursors that read the pages on either side of it.\n\n```json\n{ \"items\": [{ \"id\": \"…\" }], \"nextCursor\": \"AQEAAAAAa…\", \"previousCursor\": null }\n```",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "An order.",
+              "required": [
+                "id",
+                "customerId",
+                "totalCents",
+                "status",
+                "placedAt"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "customerId": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "totalCents": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "The total, in cents. GraphQL reads it through the resolver below."
+                },
+                "status": {
+                  "$ref": "#/components/schemas/OrderStatusDto"
+                },
+                "placedAt": {
+                  "$ref": "#/components/schemas/DateTime"
+                },
+                "cancelledAt": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/DateTime"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `after` for the next page: `null` on the last one."
+          },
+          "previousCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `before` for the previous page: `null` on the first one."
+          }
+        }
+      },
+      "PageDto_ServiceAccountDto": {
+        "type": "object",
+        "description": "A page of a list, as the body of a REST response: the items, and the\ncursors that read the pages on either side of it.\n\n```json\n{ \"items\": [{ \"id\": \"…\" }], \"nextCursor\": \"AQEAAAAAa…\", \"previousCursor\": null }\n```",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "A service account: a program that calls the API on its own behalf.",
+              "required": [
+                "id",
+                "name",
+                "description",
+                "createdAt"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "Also its OAuth client id."
+                },
+                "name": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string"
+                },
+                "createdAt": {
+                  "$ref": "#/components/schemas/DateTime"
+                }
+              }
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `after` for the next page: `null` on the last one."
+          },
+          "previousCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `before` for the previous page: `null` on the first one."
+          }
+        }
+      },
+      "PageDto_UserDto": {
+        "type": "object",
+        "description": "A page of a list, as the body of a REST response: the items, and the\ncursors that read the pages on either side of it.\n\n```json\n{ \"items\": [{ \"id\": \"…\" }], \"nextCursor\": \"AQEAAAAAa…\", \"previousCursor\": null }\n```",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "A registered user.",
+              "required": [
+                "id",
+                "email",
+                "name",
+                "createdAt"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "email": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "createdAt": {
+                  "$ref": "#/components/schemas/DateTime"
+                }
+              }
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `after` for the next page: `null` on the last one."
+          },
+          "previousCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Send it as `before` for the previous page: `null` on the first one."
+          }
+        }
+      },
+      "PlaceOrderRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/orders`, input of the `placeOrder` mutation. The\ncustomer is the signed-in user. Unknown fields are refused, as GraphQL\nrefuses them: a client that still sends `customerId` learns that it is\nnot used, rather than have the order placed for the caller.",
+        "required": [
+          "totalCents"
+        ],
+        "properties": {
+          "totalCents": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The total, in cents: from 1 to 2147483647, the largest `Int`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PolicyDto": {
+        "type": "object",
+        "description": "A policy: statements that allow or deny actions on resources, in the\ngrammar of AWS IAM. It applies to the roles, groups and users it is\nattached to.",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "document",
+          "builtIn",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Never changes. Routes and policies name the policy, not its id."
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "document": {
+            "type": "object",
+            "description": "The policy document, in canonical form: `Version` first, then\n`Statement` as an array."
+          },
+          "builtIn": {
+            "type": "boolean",
+            "description": "Ships with the code: it changes with the code, and cannot be changed\nor deleted through the API."
+          },
+          "createdAt": {
+            "$ref": "#/components/schemas/DateTime"
+          },
+          "updatedAt": {
+            "$ref": "#/components/schemas/DateTime"
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "description": "RFC 9457 problem details, plus our stable `code`: the body of every\nerror but the OAuth token endpoint's, as `application/problem+json`.",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "code"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "Always `about:blank`: the status and the `code` say what went wrong."
+          },
+          "title": {
+            "type": "string",
+            "description": "The status's reason phrase, such as `Not Found`."
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The HTTP status code.",
+            "minimum": 0
+          },
+          "detail": {
+            "type": "string",
+            "description": "What went wrong, for a person to read. It may change: never match on it."
+          },
+          "code": {
+            "type": "string",
+            "description": "The stable code of the error, such as `users.email_taken`. Once\nshipped, it never changes: match on it."
+          }
+        }
+      },
+      "PutGroupRequest": {
+        "type": "object",
+        "description": "Body of `PUT /api/v1/groups/{group}`, input of the `putGroup` mutation.",
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "What the group is for."
+          }
+        }
+      },
+      "PutPolicyRequest": {
+        "type": "object",
+        "description": "Body of `PUT /api/v1/policies/{name}`, input of the `putPolicy`\nmutation.",
+        "required": [
+          "document"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "What the policy is for."
+          },
+          "document": {
+            "type": "object",
+            "description": "The policy document, in the IAM grammar: `{ \"Statement\": [{ \"Effect\":\n\"Allow\", \"Action\": \"orders:GetOrder\", \"Resource\": \"urn:bento::orders:order/*\" }] }`."
+          }
+        }
+      },
+      "PutRoleRequest": {
+        "type": "object",
+        "description": "Body of `PUT /api/v1/roles/{role}`, input of the `putRole` mutation.",
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "What the role is for."
+          }
+        }
+      },
+      "RefreshTokenRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/auth/refresh` and `POST /api/v1/auth/sign-out`.\nThe mutations take `refreshToken` as an argument.",
+        "required": [
+          "refreshToken"
+        ],
+        "properties": {
+          "refreshToken": {
+            "type": "string"
+          }
+        }
+      },
+      "ResetPasswordRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/auth/reset-password`, input of the\n`resetPassword` mutation.",
+        "required": [
+          "token",
+          "password"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "The token from the link in the reset email."
+          },
+          "password": {
+            "type": "string",
+            "description": "The new password: 12 to 128 characters."
+          }
+        }
+      },
+      "RoleDto": {
+        "type": "object",
+        "description": "A role: who the policies attached to it apply to. Every signed-in user\nholds `authenticated`, and every anonymous caller `anonymous`.",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "builtIn",
+          "policies"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Never changes. Routes and policies name the role, not its id."
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "builtIn": {
+            "type": "boolean",
+            "description": "Ships with the code, and cannot be changed or deleted; its policies\ncan be attached and detached."
+          },
+          "policies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names of the policies attached to it."
+          }
+        }
+      },
+      "RolloutDto": {
+        "type": "object",
+        "description": "Who a feature is on for: anyone that one of these includes. All empty\nmeans no one, which is where every feature starts.",
+        "required": [
+          "everyone",
+          "percent",
+          "users"
+        ],
+        "properties": {
+          "everyone": {
+            "type": "boolean",
+            "description": "Every caller, signed in or not."
+          },
+          "percent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "This share of signed-in users, from 0 to 100. Each user's place is\nfixed, so raising it only adds users.",
+            "minimum": 0
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "These signed-in users."
+          }
+        }
+      },
+      "RolloutRequest": {
+        "type": "object",
+        "description": "Body of `PUT /api/v1/features/{name}`, input of the `updateFeature`\nmutation: who the feature is on for, replacing what it was. Fields left\nout are empty, so `{}` turns the feature off.\n\nUnknown fields are refused: since this replaces the whole rollout, a\nmisspelt `everyone` would otherwise turn the feature off.\n\nWith `expectedVersion`, the change is saved only while the rollout is\nstill at that version, so that it undoes no change made since\n(ADR 0083).",
+        "properties": {
+          "everyone": {
+            "type": "boolean",
+            "description": "Every caller, signed in or not."
+          },
+          "percent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "This share of signed-in users, from 0 to 100.",
+            "minimum": 0
+          },
+          "users": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "These signed-in users, at most 1000."
+          },
+          "expectedVersion": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `version` of the feature that this change was decided on, as an\nanswer gave it. The change is then saved only while the rollout is\nstill at that version. Once anyone has changed it since, an admin or\nthe erasure of a deleted user, it is refused with\n`features.changed_concurrently` (409; `CONFLICT` over GraphQL), and\nnothing changes: read the feature again, and decide again. Left\nout or null, the change replaces the rollout, whatever it is now."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ServiceAccountDto": {
+        "type": "object",
+        "description": "A service account: a program that calls the API on its own behalf.",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "createdAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Also its OAuth client id."
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "createdAt": {
+            "$ref": "#/components/schemas/DateTime"
+          }
+        }
+      },
+      "SessionDto": {
+        "type": "object",
+        "description": "The tokens of a session, returned by sign-up, sign-in and refresh. The\nfield names follow OAuth 2.0 token responses, in camelCase.",
+        "required": [
+          "accessToken",
+          "tokenType",
+          "expiresIn",
+          "refreshToken",
+          "userId",
+          "emailVerified"
+        ],
+        "properties": {
+          "accessToken": {
+            "type": "string",
+            "description": "Send it with every request: `Authorization: Bearer <accessToken>`."
+          },
+          "tokenType": {
+            "type": "string",
+            "description": "Always `Bearer`."
+          },
+          "expiresIn": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds until the access token expires."
+          },
+          "refreshToken": {
+            "type": "string",
+            "description": "Exchange it, once, for new tokens before the access token expires."
+          },
+          "userId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "emailVerified": {
+            "type": "boolean",
+            "description": "Whether the user has confirmed their email address."
+          }
+        }
+      },
+      "SignInRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/auth/sign-in`, input of the `signIn` mutation.",
+        "required": [
+          "email",
+          "password"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          }
+        }
+      },
+      "SignUpRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/auth/sign-up`, input of the `signUp` mutation.",
+        "required": [
+          "email",
+          "name",
+          "password"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string",
+            "description": "12 to 128 characters."
+          }
+        }
+      },
+      "TokenError": {
+        "type": "object",
+        "description": "An error, in OAuth's form (section 5.2).",
+        "required": [
+          "error",
+          "error_description"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "OAuth's code: `invalid_request`, `invalid_client`,\n`unsupported_grant_type`, `invalid_scope`, `temporarily_unavailable`\nor `server_error`."
+          },
+          "error_description": {
+            "type": "string",
+            "description": "What went wrong, for a person to read."
+          }
+        }
+      },
+      "TokenForm": {
+        "type": "object",
+        "description": "The form a client posts. Not `Debug`: it holds the secret.",
+        "required": [
+          "grant_type"
+        ],
+        "properties": {
+          "grant_type": {
+            "type": "string",
+            "description": "`client_credentials`, the only grant there is."
+          },
+          "client_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The service account's client id, unless HTTP Basic sends it."
+          },
+          "client_secret": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One of its client secrets, unless HTTP Basic sends it."
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Leave it out: a token carries no scope, and policies decide what it\nmay do, so a `scope` is refused with `invalid_scope`."
+          }
+        }
+      },
+      "TokenResponse": {
+        "type": "object",
+        "description": "A successful response (section 5.1). Not `Debug`: it holds the token.",
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_in"
+        ],
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "description": "Send it with every request: `Authorization: Bearer <access_token>`."
+          },
+          "token_type": {
+            "type": "string",
+            "description": "Always `Bearer`."
+          },
+          "expires_in": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds until the access token expires."
+          }
+        }
+      },
+      "UserDto": {
+        "type": "object",
+        "description": "A registered user.",
+        "required": [
+          "id",
+          "email",
+          "name",
+          "createdAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "email": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "createdAt": {
+            "$ref": "#/components/schemas/DateTime"
+          }
+        }
+      }
+    },
+    "responses": {
+      "Problem": {
+        "description": "An error, as RFC 9457 problem details with the stable `code`. A 401 carries `WWW-Authenticate: Bearer`, and a refusal that says how long to wait carries `Retry-After`.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            }
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "basic": {
+        "type": "http",
+        "scheme": "basic",
+        "description": "The client id and secret, at the token endpoint only."
+      },
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "An access token: from signing in, from `POST /api/v1/auth/token` for a service account, or from the identity provider. Without one, the caller is anonymous."
+      },
+      "oauth2": {
+        "type": "oauth2",
+        "flows": {
+          "clientCredentials": {
+            "tokenUrl": "/api/v1/auth/token",
+            "scopes": {}
+          }
+        },
+        "description": "A service account's client id and secret, exchanged for an access token. A token carries no scope: policies decide what it may do."
+      }
+    }
+  },
+  "security": [
+    {},
+    {
+      "bearer": []
+    },
+    {
+      "oauth2": []
+    }
+  ]
+}

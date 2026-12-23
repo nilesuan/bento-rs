@@ -110,6 +110,8 @@ impl PolicyAuthorizer {
 
 #[async_trait]
 impl Authorizer for PolicyAuthorizer {
+    // authorization: the Authorizer itself, which use cases ask: it answers,
+    // and has no one to ask (ADR 0080).
     async fn decide(&self, actor: &Actor, request: &AccessRequest) -> Result<Decision, AppError> {
         if actor.is_system() {
             return Ok(Decision::Allow);
@@ -121,6 +123,8 @@ impl Authorizer for PolicyAuthorizer {
     /// Reads the caller's policies once, however many requests there are,
     /// and decides each as [`decide`](Self::decide) does: a list's asks
     /// about the items on its page cost one read, not one each.
+    // authorization: the Authorizer itself, which use cases ask: it answers,
+    // and has no one to ask (ADR 0080).
     async fn authorize_each(
         &self,
         actor: &Actor,

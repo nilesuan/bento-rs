@@ -16,7 +16,7 @@ mod view;
 use std::{sync::Arc, time::Duration};
 
 use kernel::{Authorizer, ChangeRecords, Clock, JobHandler, JobKind, Jobs, UserEraser};
-use users_domain::{ChangeLog, UserRepository, jobs::ERASE_USER_DATA};
+use users_domain::{ChangeLog, UserRepository, UserSessions, jobs::ERASE_USER_DATA};
 
 use crate::change_records::Records;
 
@@ -47,12 +47,14 @@ pub struct UsersUseCases {
 impl UsersUseCases {
     /// `authorizer` decides what each caller may do: the access module's,
     /// in the server. `changes` reads the records that `users` saves with
-    /// each deletion. `jobs` queues the module's jobs: the jobs module's,
-    /// in the server.
+    /// each deletion. `sessions` ends a deleted user's sessions: the
+    /// identity module's, in the server, through a bridge. `jobs` queues the
+    /// module's jobs: the jobs module's, in the server.
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         users: Arc<dyn UserRepository>,
         changes: Arc<dyn ChangeLog>,
+        sessions: Arc<dyn UserSessions>,
         jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
     ) -> Self {
@@ -60,7 +62,13 @@ impl UsersUseCases {
             register_user: RegisterUser::new(users.clone(), clock.clone()),
             get_user: GetUser::new(authorizer.clone(), users.clone()),
             list_users: ListUsers::new(authorizer.clone(), users.clone()),
-            delete_user: DeleteUser::new(authorizer, users.clone(), jobs.clone(), clock.clone()),
+            delete_user: DeleteUser::new(
+                authorizer,
+                users.clone(),
+                sessions,
+                jobs.clone(),
+                clock.clone(),
+            ),
             users,
             changes,
             jobs,
@@ -105,5 +113,50 @@ impl UsersUseCases {
                 longest_run,
             )),
         )]
+    }
+}
+
+/// Test doubles shared by the use-case tests.
+#[cfg(test)]
+mod testing {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use kernel::AppError;
+    use users_domain::{UserId, UserSessions};
+    use uuid::Uuid;
+
+    /// The sessions of users: notes whose it ended, or, once
+    /// [`down`](Self::down), ends none, as when the identity module cannot
+    /// reach its list of revoked tokens.
+    #[derive(Default)]
+    pub struct Sessions {
+        ended: Mutex<Vec<Uuid>>,
+        down: bool,
+    }
+
+    impl Sessions {
+        pub fn down() -> Self {
+            Self {
+                down: true,
+                ..Self::default()
+            }
+        }
+
+        /// Whose sessions it ended, in order.
+        pub fn ended(&self) -> Vec<Uuid> {
+            self.ended.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl UserSessions for Sessions {
+        async fn end_all(&self, id: UserId) -> Result<(), AppError> {
+            if self.down {
+                return Err(AppError::internal("the sessions cannot be ended"));
+            }
+            self.ended.lock().unwrap().push(id.as_uuid());
+            Ok(())
+        }
     }
 }

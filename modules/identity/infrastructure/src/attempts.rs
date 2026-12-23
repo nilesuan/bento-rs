@@ -4,14 +4,18 @@
 
 use std::{
     collections::HashMap,
+    num::NonZeroU32,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
-use identity_domain::{Attempt, AttemptFlow, AttemptKey, AttemptLimit, AttemptLimiter};
+use identity_domain::{
+    Attempt, AttemptFlow, AttemptKey, AttemptKeys, AttemptLimit, AttemptLimiter, Limit,
+};
 use kernel::{AppError, TimeDelta};
-use platform::cache::RedisCache;
+use platform::cache::{RedisCache, Unchecked};
+use uuid::Uuid;
 
 /// A window in whole milliseconds, at least one.
 fn millis(window: TimeDelta) -> u64 {
@@ -22,6 +26,10 @@ fn millis(window: TimeDelta) -> u64 {
 fn wait(millis: u64) -> TimeDelta {
     TimeDelta::milliseconds(i64::try_from(millis).unwrap_or(i64::MAX).max(1))
 }
+
+/// How long the count that [`RedisAttemptLimiter::check`] makes lasts: a
+/// second. Its script writes it, as it writes any count.
+const CHECK_WINDOW: TimeDelta = TimeDelta::seconds(1);
 
 /// A key's count, and when its window ends.
 #[derive(Debug, Clone, Copy)]
@@ -167,6 +175,12 @@ return 0
 /// only lets its key try again sooner, so the server may evict, unlike
 /// the list of revoked tokens; with `noeviction`, a server out of memory
 /// refuses new counts, and the flows fail until it has room.
+///
+/// The script, `ATTEMPT`, runs through `EVAL`, so the server must allow
+/// `EVAL`, and the `GET`, `INCR`, `PTTL` and `PEXPIRE` that it runs, on
+/// the counts' keys. As `serve` and `work` start, where this server keeps
+/// the accounts and a limit on attempts is on, `server` runs it once, and
+/// stops them when the server refuses it ([`RedisAttemptLimiter::check`]).
 #[derive(Debug, Clone)]
 pub struct RedisAttemptLimiter {
     server: RedisCache,
@@ -188,6 +202,66 @@ impl RedisAttemptLimiter {
             prefix: prefix.into(),
         }
     }
+
+    /// Runs the script that counts attempts once, as an attempt runs it,
+    /// on one key of the kind that the counts use, `<prefix>:<hex>`,
+    /// `identity:attempts:<hex>` in `server`: a keyed hash under a key of
+    /// its own, which no caller's attempts are counted by, allowed one
+    /// attempt in a window of a second, outside the pause after failures.
+    /// So it runs each command of the script, and its count expires within
+    /// a second. `serve` and `work` call it as they start, where this server
+    /// keeps the accounts and a limit on attempts is on, the only places
+    /// where a flow counts attempts, so that a server that refuses `EVAL`, a
+    /// command that the script runs, or the counts' keys, as an ACL may,
+    /// stops them there, rather than fails each sign-in, sign-up, request
+    /// for a link and request for a token later.
+    /// A server that does not answer is no refusal. It writes no other key.
+    ///
+    /// A server stops a script at the first command that it refuses, and
+    /// keeps what the script wrote before: one that refuses `PTTL` or
+    /// `PEXPIRE` keeps the count without an expiry. So after a refusal,
+    /// the check deletes its count, where the server lets it.
+    pub async fn check(&self) -> Result<(), Unchecked> {
+        let key = AttemptKeys::derived_from(Uuid::now_v7().as_bytes())
+            .principal(AttemptFlow::SignIn, Uuid::now_v7());
+        let limit = AttemptLimit {
+            key,
+            limit: Limit {
+                max: NonZeroU32::MIN,
+                window: CHECK_WINDOW,
+            },
+        };
+        let checked = self.server.check::<()>(self.count(&[limit])).await;
+        if let Err(Unchecked::Refused { .. }) = checked {
+            let mut forget = redis::cmd("DEL");
+            forget.arg(self.key(&key));
+            // What the server answers changes nothing: the refusal is
+            // what the check reports.
+            let _ = self.server.check::<()>(forget).await;
+        }
+        checked
+    }
+
+    /// The key that counts the attempts of `key`.
+    fn key(&self, key: &AttemptKey) -> String {
+        format!("{}:{}", self.prefix, key.to_hex())
+    }
+
+    /// The command that checks and counts an attempt against `limits`: the
+    /// same for an attempt and for the check.
+    fn count(&self, limits: &[AttemptLimit]) -> redis::Cmd {
+        let mut command = redis::cmd("EVAL");
+        command.arg(ATTEMPT).arg(limits.len());
+        for limit in limits {
+            command.arg(self.key(&limit.key));
+        }
+        for limit in limits {
+            command
+                .arg(limit.limit.max.get())
+                .arg(millis(limit.limit.window));
+        }
+        command
+    }
 }
 
 #[async_trait]
@@ -200,17 +274,7 @@ impl AttemptLimiter for RedisAttemptLimiter {
         if limits.is_empty() {
             return Ok(Attempt::Allowed);
         }
-        let mut command = redis::cmd("EVAL");
-        command.arg(ATTEMPT).arg(limits.len());
-        for limit in limits {
-            command.arg(format!("{}:{}", self.prefix, limit.key.to_hex()));
-        }
-        for limit in limits {
-            command
-                .arg(limit.limit.max.get())
-                .arg(millis(limit.limit.window));
-        }
-        let left: i64 = self.server.command(command).await?;
+        let left: i64 = self.server.command(self.count(limits)).await?;
         match u64::try_from(left) {
             Ok(0) => Ok(Attempt::Allowed),
             Ok(left) => Ok(Attempt::Refused {

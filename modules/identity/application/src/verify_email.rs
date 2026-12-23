@@ -82,6 +82,9 @@ impl ResendEmailVerification {
         }
     }
 
+    // authorization: resending a verification link acts only on the
+    // caller's own address, and needs a person (`actor.require_user()`),
+    // with no policy (ADR 0033).
     pub async fn execute(&self, actor: &Actor) -> Result<(), AppError> {
         let user_id = actor.require_user()?;
         self.attempts
