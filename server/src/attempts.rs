@@ -7,25 +7,50 @@ use anyhow::Context;
 use async_trait::async_trait;
 use identity_application::{AttemptLimits, FlowLimits};
 use identity_domain::{Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter, Limit};
-use identity_infrastructure::{InMemoryAttemptLimiter, RedisAttemptLimiter};
+use identity_infrastructure::{InMemoryAttemptLimiter, JwtAccessTokens, RedisAttemptLimiter};
 use kernel::{AppError, TimeDelta};
 use opentelemetry::{
     KeyValue, global,
     metrics::{Counter, Meter},
 };
-use platform::{cache::RedisCache, config::AttemptLimitsConfig};
+use platform::{
+    cache::{RedisCache, Unchecked},
+    config::AttemptLimitsConfig,
+};
 
 /// The longest `AUTH_LIMIT_WINDOW_SECS` may be: a day. A count lasts its
 /// window, so a longer one would lock a real user out for longer than a
 /// person waits.
 const MAX_WINDOW: TimeDelta = TimeDelta::days(1);
 
-/// The limits `config` sets, with keys derived from `jwt_secret`, which
-/// every instance shares, so that each makes the same keys.
-pub fn attempt_limits(
-    config: &AttemptLimitsConfig,
-    jwt_secret: &str,
-) -> anyhow::Result<AttemptLimits> {
+/// The fewest bytes `AUTH_ATTEMPTS_KEY` may have: 256 bits, as
+/// `AUTH_JWT_SECRET`, the size of HMAC-SHA256's key.
+const MIN_ATTEMPTS_KEY_BYTES: usize = 32;
+
+/// What the counts are kept by: `AUTH_ATTEMPTS_KEY`, when it is set, so that
+/// a new `AUTH_JWT_SECRET` keeps them; else `AUTH_JWT_SECRET`, as before the
+/// setting existed (ADR 0085). The key must be at least 32 bytes, and not
+/// the example once published. Set to the value of `AUTH_JWT_SECRET`, it
+/// keeps the counts made by it.
+pub fn attempts_key<'a>(key: Option<&'a str>, jwt_secret: &'a str) -> anyhow::Result<&'a str> {
+    match key {
+        Some(key) if key.len() < MIN_ATTEMPTS_KEY_BYTES => anyhow::bail!(
+            "AUTH_ATTEMPTS_KEY must be at least {MIN_ATTEMPTS_KEY_BYTES} bytes long: generate one \
+             with `openssl rand -base64 48`"
+        ),
+        Some(key) if JwtAccessTokens::is_published(key.as_bytes()) => anyhow::bail!(
+            "AUTH_ATTEMPTS_KEY is the example once published in .env.example, so anyone could \
+             tell whose a count is: generate one with `openssl rand -base64 48`"
+        ),
+        Some(key) => Ok(key),
+        None => Ok(jwt_secret),
+    }
+}
+
+/// The limits `config` sets, with keys derived from `key`, which every
+/// instance shares, so that each makes the same keys: see
+/// [`attempts_key`].
+pub fn attempt_limits(config: &AttemptLimitsConfig, key: &str) -> anyhow::Result<AttemptLimits> {
     let window = TimeDelta::from_std(config.window)
         .ok()
         .filter(|window| *window >= TimeDelta::seconds(1) && *window <= MAX_WINDOW)
@@ -53,7 +78,7 @@ pub fn attempt_limits(
             config.verification_per_user,
         ),
         client_credentials: limits(config.token_per_address, 0),
-        ..AttemptLimits::unlimited(AttemptKeys::derived_from(jwt_secret.as_bytes()))
+        ..AttemptLimits::unlimited(AttemptKeys::derived_from(key.as_bytes()))
     })
 }
 
@@ -70,6 +95,43 @@ pub fn attempt_limiter(cache_server: Option<RedisCache>) -> Arc<dyn AttemptLimit
             );
             Arc::new(InMemoryAttemptLimiter::default())
         }
+    }
+}
+
+/// Runs the script that counts attempts on the identity module's cache
+/// server, through [`RedisAttemptLimiter::check`], on one key of the kind
+/// that the counts use, `identity:attempts:<hex>`, by which no caller's
+/// attempts are counted, for a second (ADR 0096). A server that refuses
+/// it, as one whose ACL does not allow `EVAL`, or `GET`, `INCR`, `PTTL`
+/// and `PEXPIRE` on `identity:attempts:*`, does, would fail each sign-in,
+/// sign-up, request for a reset or verification link, and request for a
+/// service account's token until it is changed: `serve` and `work` call it
+/// once as they start, after the list of revoked tokens' check, and stop
+/// on the error it returns, which names the variable that set the server's
+/// URL, never the URL, and what the server answered. `work` counts no
+/// attempts, but shares the server, and its user, with `serve`. They call
+/// it only where this server keeps the accounts and a limit on attempts is
+/// on (`AttemptLimitsConfig::counts_attempts`): behind an identity
+/// provider, or with every `AUTH_LIMIT_*` count at 0, nothing counts
+/// attempts. A server that does not answer is no refusal: it warns, and
+/// the command starts. Without a cache server, the counts are in this
+/// process's memory, and nothing is run.
+pub async fn check_attempt_script(cache_server: Option<&RedisCache>) -> Result<(), Unchecked> {
+    let Some(server) = cache_server else {
+        return Ok(());
+    };
+    match RedisAttemptLimiter::new(server.clone()).check().await {
+        Err(Unchecked::NoAnswer { cache, error }) => {
+            tracing::warn!(
+                cache = %cache,
+                error,
+                "the identity module's cache server did not answer as this process started, so \
+                 whether it runs the script that counts attempts was not checked: signing in, \
+                 signing up, and asking for a link or a token fail while it does not answer"
+            );
+            Ok(())
+        }
+        outcome => outcome,
     }
 }
 

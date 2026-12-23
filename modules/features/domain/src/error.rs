@@ -14,6 +14,13 @@ pub enum FeatureError {
         Rollout::MAX_USERS
     )]
     TooManyUsers,
+    /// The rollout was set again after the change's client read it, by an
+    /// admin or by erasing a deleted user: saving the change would undo
+    /// that (ADR 0083).
+    #[error("the rollout changed after this version of it was read; read it again")]
+    ChangedConcurrently,
+    #[error("this is not a version that a rollout's answer gave")]
+    InvalidVersion,
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -29,6 +36,12 @@ impl From<FeatureError> for AppError {
                 AppError::validation("features.invalid_percent", message)
             }
             FeatureError::TooManyUsers => AppError::validation("features.too_many_users", message),
+            FeatureError::ChangedConcurrently => {
+                AppError::conflict("features.changed_concurrently", message)
+            }
+            FeatureError::InvalidVersion => {
+                AppError::validation("features.invalid_version", message)
+            }
         }
     }
 }
@@ -59,6 +72,18 @@ mod tests {
                 ErrorKind::Validation,
                 "features.too_many_users",
                 "a rollout can name at most 1000 users; for more, use a percentage",
+            ),
+            (
+                FeatureError::ChangedConcurrently,
+                ErrorKind::Conflict,
+                "features.changed_concurrently",
+                "the rollout changed after this version of it was read; read it again",
+            ),
+            (
+                FeatureError::InvalidVersion,
+                ErrorKind::Validation,
+                "features.invalid_version",
+                "this is not a version that a rollout's answer gave",
             ),
         ];
 

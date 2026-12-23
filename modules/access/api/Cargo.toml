@@ -16,6 +16,8 @@ async-graphql.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+utoipa.workspace = true
+utoipa-axum.workspace = true
 uuid.workspace = true
 
 [lints]

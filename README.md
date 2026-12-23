@@ -3,7 +3,7 @@
 [![CI](https://github.com/nilesuan/bento-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/nilesuan/bento-rs/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/nilesuan/bento-rs/badge)](https://scorecard.dev/viewer/?uri=github.com/nilesuan/bento-rs)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Rust 1.94.1+](https://img.shields.io/badge/rust-1.94.1%2B-orange.svg)
+![Rust 1.95.0+](https://img.shields.io/badge/rust-1.95.0%2B-orange.svg)
 
 A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies, feature flags, email and file storage ready to use. It is designed to be extended by AI coding agents, with people reviewing.
 
@@ -69,7 +69,7 @@ Upload a file, and download it. Its content goes to `data/files`, the default `F
 curl -s 'localhost:8080/api/v1/files?name=notes.txt' -H "authorization: Bearer $TOKEN" \
   -H 'content-type: text/plain' --data-binary 'Hello, Ada'
 # {"id":"01a23e7d-1a4f-7c4e-9a0e-5b3c2f8d4e61","ownerId":"01a23e7c-fcbf-77c7-b536-cd57d9f17e3f","name":"notes.txt","contentType":"text/plain","sizeBytes":10,...}
-FILE_ID=01a23e7d-1a4f-7c4e-9a0e-5b3c2f8d4e61  # use the id returned by your upload
+FILE_ID=<the id>
 curl -s "localhost:8080/api/v1/files/$FILE_ID/content" -H "authorization: Bearer $TOKEN"
 # Hello, Ada
 ```
@@ -82,12 +82,17 @@ curl -s localhost:8080/api/v1/users -H "authorization: Bearer $TOKEN"
 # {"type":"about:blank","title":"Forbidden","status":403,"detail":"you may not perform users:ListUsers on urn:bento::users:user/*: no policy allows it","code":"authorization.denied"}
 ```
 
-Give Ada the `admin` role from the command line. It applies from Ada's next request, with the same access token:
+Give Ada the `admin` role from the command line, by the user id that Ada reads with the access token. It applies from Ada's next request, with the same access token:
 
 ```sh
-cargo run -p server -- grant-role ada@example.com admin
+curl -s localhost:8080/api/v1/users/me -H "authorization: Bearer $TOKEN"
+# {"id":"01a23e7c-fcbf-77c7-b536-cd57d9f17e3f","email":"ada@example.com","name":"Ada Lovelace",...}
+ADA_ID=<the id>
+cargo run -p server -- grant-role "$ADA_ID" admin
 # ada@example.com has the admin role, from their next request.
 ```
+
+The command refuses an address: anyone can sign up with one before its owner does, so only the id that a person reads with their own token says which account is theirs. When the role is for someone else, take the id from them in person, or over a channel where you know that it is them.
 
 Now `GET /api/v1/users` answers, and Ada can manage access. This policy lets support staff cancel orders under $50, and attaching it to the `support` role puts it into effect:
 
@@ -197,14 +202,15 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo run -p server` | Run the API and the background workers: jobs and email |
 | `cargo run -p server -- work` | Run only the background workers, to scale them apart from the API (`APP_RUN_WORKERS=false` there) |
 | `cargo run -p server -- migrate` | Apply migrations and exit |
-| `cargo run -p server -- grant-role <email> <role>` | Give a user a role, such as the first `admin` |
+| `cargo run -p server -- grant-role <user-id> <role>` | Give a user a role, such as the first `admin`, by the id they read with their own token at `GET /api/v1/users/me` |
 | `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
 | `cargo test --workspace` | Every test that needs no service, as CI runs them on each push |
 | `cargo test -p 'users-*'` | One module's tests: every crate whose name starts with `users-` |
 | `cargo xtask affected` | The packages your change can affect, which CI checks on each push: `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi`, which tests nothing when nothing is affected. On stderr, the integration tests a pull request runs for it, and the commands that run them |
 | `cargo test --workspace -- --include-ignored` | Every test, as CI runs them on `main`, with `DATABASE_URL` set to a running Postgres, and S3Mock, ElasticMQ, RabbitMQ and Valkey running |
 | `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
-| `cargo xtask architecture` | Check the dependency rule, the migration layout, the AGENTS.md files, that the Markdown files' links resolve, anchors included, and that each workflow names what it runs by commit or digest |
+| `cargo xtask architecture` | Check the dependency rule, the migration layout, the AGENTS.md files, that the Markdown files' relative links resolve, anchors included ([ADR 0089](docs/adr/0089-check-that-markdown-links-resolve.md)), and that each job's and step's `uses:` names its action, reusable workflow or `docker://` image by commit or digest, or a path in the repository. The images that `container:`, `services:` or a script start, and what a step's local action runs, are left to review ([ADR 0075](docs/adr/0075-check-that-workflows-pin-what-they-run.md), [ADR 0081](docs/adr/0081-pass-a-local-step-action-until-the-repository-has-one.md)). Also that each step that runs ClusterFuzzLite's images ends its listing of the repository's artifacts at the last page ([ADR 0095](docs/adr/0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md)) |
+| `cargo xtask prove` | Prove, with Verus, the contracts that some functions state, such as the matcher of policies' wildcards ([guide](docs/guides/prove-a-function.md)) |
 | `cargo xtask migrations` | Check that your new migrations keep the running release working, and that merged ones are unchanged |
 | `cargo xtask rename <name>` | Turn the template into your project |
 | `docker build -t bento .` | Build the production image |
@@ -225,7 +231,7 @@ The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
 This repository is built to be changed by coding agents and reviewed by people:
 
 - **[AGENTS.md](AGENTS.md)** holds the commands, rules and definition of done. Each folder with rules of its own has an AGENTS.md too, such as [modules/AGENTS.md](modules/AGENTS.md), with the recipes for work in a module. Codex, Cursor, Copilot, Gemini and others read them directly; Claude Code reads each through the CLAUDE.md beside it.
-- **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, migrations that would break or block the running release, actions and images that a workflow does not pin, `unwrap`, indexing, slicing and `panic!` outside tests and changes to the GraphQL schema are all checked by `cargo test`, `cargo xtask`, clippy and CI, with messages that explain the fix.
+- **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, migrations that would break or block the running release, actions and images that a workflow does not pin, `unwrap`, indexing, slicing and `panic!` outside tests, the contracts of the functions that state one, and changes to the GraphQL schema are all checked by `cargo test`, `cargo xtask`, clippy and CI, with messages that explain the fix.
 - **Feedback is fast.** The test suite runs in seconds without a database, so agents can run it after every change.
 - **There are patterns to copy.** Eight complete modules, and guides for [adding a use case](docs/guides/add-a-use-case.md), [adding a module](docs/guides/add-a-module.md) and [running work in the background](docs/guides/run-work-in-the-background.md) whose code has been compiled and tested.
 - **Decisions are written down** in [docs/adr/](docs/adr/), so they are not undone by accident.
@@ -240,7 +246,7 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 | [docs/architecture.md](docs/architecture.md) | Modules, layers, the dependency rule, swapping adapters, security, notifications, files, data, databases and caches per module, errors, HTTP surface, configuration |
 | [docs/conventions.md](docs/conventions.md) | Naming, modelling, authorization, errors, logging, dependencies, git |
 | [docs/testing.md](docs/testing.md) | What to test where, and how to run it |
-| [docs/guides/](docs/guides/) | Add a use case, add a module, run work in the background, change the database schema, start a new project, use an identity provider, call the API from another service, send email, send telemetry to a backend |
+| [docs/guides/](docs/guides/) | Add a use case, add a module, prove a function, run work in the background, change the database schema, start a new project, use an identity provider, call the API from another service, send email, send telemetry to a backend |
 | [docs/adr/](docs/adr/) | Architecture decision records |
 | [docs/product/](docs/product/status.md) | The product's documents: status, requirements, plans, risks, designs, the test report and operations, listed in the [register](docs/product/register.md) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Workflow, review checklist, commits |
@@ -249,7 +255,7 @@ To hand work to an agent, open an issue with the **Task** template (goal, accept
 
 ## Not included yet
 
-These are deliberate gaps, each a good first decision record and pull request: limits on requests beyond the account flows and the token endpoint, passwords and an identity provider together, multi-factor authentication without a provider, SMS and push notifications, asynchronous events between modules, an OpenAPI document, and streaming uploads and presigned S3 URLs.
+These are deliberate gaps, each a good first decision record and pull request: limits on requests beyond the account flows and the token endpoint, passwords and an identity provider together, multi-factor authentication without a provider, SMS and push notifications, asynchronous events between modules, and streaming uploads and presigned S3 URLs.
 
 ## License
 

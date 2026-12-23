@@ -20,7 +20,7 @@ use notifications_infrastructure::InMemoryMailbox;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
 use orders_infrastructure::InMemoryOrderRepository;
 use serde_json::{Value, json};
-use server::{App, ClientIp, Health, Modules, Settings, Sweeper, Swept, Worker};
+use server::{App, Authentication, ClientIp, Health, Modules, Settings, Sweeper, Swept, Worker};
 use tokio::sync::watch;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -38,13 +38,32 @@ pub const CLIENT_IP_HEADER: &str = "x-forwarded-for";
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
 
 /// The settings of the router that `Settings` does not hold. By default,
-/// those of a deployment that sets none of them: no CORS, no GraphiQL and
-/// no introspection.
+/// those of a deployment that sets none of them: no CORS, no GraphiQL, no
+/// introspection and no OpenAPI document.
 #[derive(Debug, Default)]
 struct Http {
     cors_allowed_origins: Vec<HeaderValue>,
     graphiql: bool,
     introspection: bool,
+    openapi: bool,
+}
+
+/// The test settings, with `secret` as `AUTH_JWT_SECRET` and `previous` as
+/// `AUTH_JWT_PREVIOUS_SECRETS`. The limits on attempts keep the keys of the
+/// test settings, as with `AUTH_ATTEMPTS_KEY` set.
+pub fn jwt_settings(secret: &str, previous: &[&str]) -> Settings {
+    let mut settings = Settings::for_tests();
+    let Authentication::Builtin {
+        jwt_secret,
+        jwt_previous_secrets,
+        ..
+    } = &mut settings.authentication
+    else {
+        panic!("the test settings keep the accounts");
+    };
+    secret.clone_into(jwt_secret);
+    *jwt_previous_secrets = previous.iter().map(|&secret| secret.to_owned()).collect();
+    settings
 }
 
 /// The app, driven in-process through `tower::ServiceExt::oneshot`.
@@ -111,6 +130,19 @@ impl RawResponse {
     }
 }
 
+/// The callers of a list whose items have a read action of their own
+/// ([`TestApp::list_callers`]): such a list answers only a caller who may
+/// also read what it returns (ADR 0071, ADR 0077), so only `reading` gets a
+/// page that holds an item.
+pub struct ListCallers {
+    /// Allowed the list action alone.
+    pub listing: TestUser,
+    /// Allowed the list and read actions, and denied the read action.
+    pub denied_reading: TestUser,
+    /// Allowed the list and read actions.
+    pub reading: TestUser,
+}
+
 /// A signed-in user and their tokens.
 #[derive(Debug, Clone)]
 pub struct TestUser {
@@ -171,6 +203,12 @@ impl TestApp {
         .await
     }
 
+    /// The app, signing access tokens with `secret`, and reading those that
+    /// `secret` or one of `previous` signed: see [`jwt_settings`].
+    pub async fn with_jwt_secrets(secret: &str, previous: &[&str]) -> Self {
+        Self::with_settings(&jwt_settings(secret, previous)).await
+    }
+
     /// The app, with the default limits on attempts changed by `limits`.
     pub async fn with_attempt_limits(limits: impl FnOnce(&mut AttemptLimits)) -> Self {
         Self::with_settings(&Settings::for_tests().with_attempt_limits(limits)).await
@@ -188,6 +226,17 @@ impl TestApp {
         let http = Http {
             graphiql,
             introspection,
+            ..Http::default()
+        };
+        Self::build(&Settings::for_tests(), http).await
+    }
+
+    /// The app, serving the REST API's OpenAPI document (`APP_OPENAPI`).
+    /// Every other test app has it off, as a deployment that does not set
+    /// it.
+    pub async fn with_openapi() -> Self {
+        let http = Http {
+            openapi: true,
             ..Http::default()
         };
         Self::build(&Settings::for_tests(), http).await
@@ -243,6 +292,7 @@ impl TestApp {
             cors_allowed_origins: http.cors_allowed_origins,
             graphiql: http.graphiql,
             introspection: http.introspection,
+            openapi: http.openapi,
         }
         .router();
         Self {
@@ -298,9 +348,9 @@ impl TestApp {
         self.clock.now()
     }
 
-    /// Whether no file's content is stored.
-    pub fn no_file_content(&self) -> bool {
-        self.blobs.is_empty()
+    /// How many files' contents are stored.
+    pub fn file_contents(&self) -> usize {
+        self.blobs.len()
     }
 
     /// Deletes what is kept past its retention period, as the server's
@@ -519,6 +569,51 @@ impl TestApp {
             .put_as(admin, &format!("/api/v1/roles/{role}/policies/{policy}"))
             .await;
         assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+    }
+
+    /// Signs up the [`ListCallers`] of a list whose items have a read action
+    /// of their own: `list` and `read` are its actions, such as
+    /// `users:ListUsers` and `users:GetUser`, which policies that `admin`
+    /// writes allow, or deny, on every resource. They apply from the
+    /// callers' next request.
+    pub async fn list_callers(&self, admin: &TestUser, list: &str, read: &str) -> ListCallers {
+        let allow =
+            |actions: Value| json!({ "Effect": "Allow", "Action": actions, "Resource": "*" });
+        let deny_read = json!({ "Effect": "Deny", "Action": read, "Resource": "*" });
+        ListCallers {
+            listing: self
+                .user_allowed(admin, "listing", json!([allow(json!(list))]))
+                .await,
+            denied_reading: self
+                .user_allowed(
+                    admin,
+                    "denied_reading",
+                    json!([allow(json!([list, read])), deny_read]),
+                )
+                .await,
+            reading: self
+                .user_allowed(admin, "reading", json!([allow(json!([list, read]))]))
+                .await,
+        }
+    }
+
+    /// Signs a user up as `<role>@example.com`, and gives them `role`, a
+    /// role of their own, with one policy of the same name that holds
+    /// `statements`.
+    async fn user_allowed(&self, admin: &TestUser, role: &str, statements: Value) -> TestUser {
+        self.grant(admin, role, role, json!({ "Statement": statements }))
+            .await;
+        self.user_with_role(&format!("{role}@example.com"), role)
+            .await
+    }
+
+    /// A list as `user` reads it: over REST at `uri`, and over GraphQL with
+    /// `query`.
+    pub async fn list_as(&self, user: &TestUser, uri: &str, query: &str) -> (TestResponse, Value) {
+        (
+            self.get_as(user, uri).await,
+            self.graphql_as(user, query, json!({})).await,
+        )
     }
 
     /// Queues `job` as a module would, and returns its id.

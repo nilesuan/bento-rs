@@ -21,10 +21,19 @@ commands:
                     calls for: `integrations`, `services` and `runs`
                     (xtask/src/integrations.rs)
   architecture    check crate dependencies and migrations against the rules
-                  in docs/architecture.md, the AGENTS.md files, that the
-                  Markdown files' links resolve, anchors included (ADR 0089),
-                  and that each workflow names what it runs by commit or
-                  digest (ADR 0075); also runs as part of `cargo test`
+                  in docs/architecture.md, that each use case asks its
+                  authorizer or names its exception (ADR 0080), the
+                  AGENTS.md files, that the Markdown files' relative links
+                  resolve, anchors included (ADR 0089), that each job's and
+                  step's `uses:` names its action, reusable workflow or
+                  docker:// image by commit or digest, or a path in the
+                  repository, but not the images that `container:`,
+                  `services:` or a script start, nor what a step's local
+                  action runs (ADR 0075, ADR 0081), that each step that runs
+                  ClusterFuzzLite's images ends its listing of artifacts at
+                  the last page (ADR 0095), and that nothing hides code that
+                  has a contract from Verus (ADR 0091); also runs as part of
+                  `cargo test`
   integrations    list the integrations: the services that some tests need,
                   and the files whose change calls for their tests
     --check [<cargo test options>]
@@ -38,7 +47,15 @@ commands:
     --base <ref>    the branch releases are built from: a migration that
                     is on it is merged, and never changes; the others are
                     new (default: origin/main)
-    --all           check every migration against the rules, without git
+    --all           check every migration against the rules, without git,
+                    and list the constraints added NOT VALID that no later
+                    migration validates
+  prove           prove the contracts that crates state in `verus!` blocks,
+                  with Verus, which the first run fetches
+                  (docs/guides/prove-a-function.md)
+    [--workspace | -p <package>...]
+                    the packages whose contracts to prove, as `affected`
+                    prints them (default: --workspace)
   rename <name>   rename the project: binary, database, URLs and docs";
 
 fn main() -> ExitCode {
@@ -54,6 +71,7 @@ fn main() -> ExitCode {
         }
         ["integrations", "--check", options @ ..] => check_integrations(&root, options),
         ["migrations", options @ ..] => migrations(&root, options),
+        ["prove", options @ ..] => prove(&root, options),
         ["architecture"] => match xtask::architecture::check(&root) {
             Ok(violations) if violations.is_empty() => {
                 println!("architecture: ok");
@@ -165,7 +183,7 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
             );
         }
     }
-    if problems == 0 {
+    let result = if problems == 0 {
         println!("migrations: ok ({} checked)", changes.added.len());
         ExitCode::SUCCESS
     } else {
@@ -174,6 +192,43 @@ fn migrations(root: &Path, options: &[&str]) -> ExitCode {
              docs/guides/change-the-database-schema.md"
         );
         ExitCode::FAILURE
+    };
+    if all {
+        match xtask::migrations::unvalidated(root) {
+            Ok(constraints) => {
+                for constraint in constraints {
+                    println!("note: {constraint}");
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    result
+}
+
+fn prove(root: &Path, options: &[&str]) -> ExitCode {
+    match xtask::prove::run(root, options) {
+        Ok(proved) if proved.is_empty() => {
+            println!("proofs: none of these packages has a contract");
+            ExitCode::SUCCESS
+        }
+        Ok(proved) => {
+            for proved in &proved {
+                match proved.verified {
+                    Some(count) => println!("{}: {count} verified", proved.name),
+                    None => println!("{}: unchanged since it was last proved", proved.name),
+                }
+            }
+            println!("proofs: ok");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -391,7 +446,7 @@ fn explain(packages: &[xtask::affected::Package], changed: &[std::path::PathBuf]
     eprintln!("{} files differ from {base}:", changed.len());
     for path in changed {
         let owner = match xtask::affected::owner(packages, path) {
-            Owner::Everything => "every package: every build reads it".to_owned(),
+            Owner::Everything => "every package: each one's build or checks use it".to_owned(),
             Owner::Image => "the Docker image".to_owned(),
             Owner::Fuzzing => "the fuzz targets".to_owned(),
             Owner::Code(name) => name.to_owned(),

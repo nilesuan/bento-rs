@@ -9,10 +9,10 @@ This guide gives the rules, the steps for common changes, and how to release the
 
 ## How migrations run
 
-- Each module's migrations are SQL files in `modules/<module>/infrastructure/migrations/`, named `<UTC timestamp>_<description>.sql`. Make the name with `date -u +%Y%m%d%H%M%S`. A module changes only its own schema, and names every table `<module>.<table>` ([AGENTS.md](../../AGENTS.md), rule 4).
+- Each module's migrations are SQL files in `modules/<module>/infrastructure/migrations/`, named `<UTC timestamp>_<description>.sql`. Make the name with `date -u +%Y%m%d%H%M%S`. A module changes only its own schema ([AGENTS.md](../../AGENTS.md), rule 4). It names every table `<module>.<table>`, and everything else it creates `<module>.<name>`, such as a function, a type, a sequence or a view: without a schema, Postgres puts it in `public` by default, which every module on the database shares. The body of a function, a procedure or a `DO` block names no other module's schema ([ADR 0088](../adr/0088-keep-what-a-migration-creates-in-its-modules-schema.md)).
 - They are embedded in the binary. Each module keeps its history in `<module>._sqlx_migrations`.
 - They run with `bento migrate`, or at each start while `DATABASE_RUN_MIGRATIONS=true`, the default, in the order of `migrations()` in [`server/src/modules.rs`](../../server/src/modules.rs).
-- Processes that migrate a database at once take turns. Each tries an advisory lock of the server's own, `MIGRATION_LOCK` in [`platform::database`](../../shared/platform/src/database.rs), every 100 ms until it is free, and logs "another process is migrating this database; waiting for it to finish" once each time it waits. It never waits within a statement, which would keep a snapshot that an index built `CONCURRENTLY` waits to end, so it cannot deadlock with a process that builds one ([KI-26](../product/known-issues.md#ki-26-migrating-in-more-than-one-process-at-once)). While it holds the lock, it applies a module's migrations, under sqlx's own lock too.
+- Processes that migrate a database at once take turns. Each tries an advisory lock of the server's own, `MIGRATION_LOCK` in [`platform::database`](../../shared/platform/src/database.rs), every 100 ms until it is free, and logs "another process is migrating this database; waiting for it to finish" once each time it waits. Where its session sets `lock_timeout` or `statement_timeout`, it gives up once the smaller has passed, as a statement that waited for the lock would. It never waits within a statement, which would keep a snapshot that an index built `CONCURRENTLY` waits to end, so it cannot deadlock with a process that builds one ([KI-26](../product/known-issues.md#ki-26-migrating-in-more-than-one-process-at-once)). While it holds the lock, it applies a module's migrations, under sqlx's own lock too.
 - Each migration runs in a transaction, together with its history row, so it applies whole or not at all.
 - A migration whose first line is `-- no-transaction` runs without one. sqlx sends a migration to Postgres as one message, and Postgres runs the statements of one message in a transaction all the same. So such a migration holds exactly one statement. Otherwise `CREATE INDEX CONCURRENTLY` fails with "cannot run inside a transaction block".
 - A merged migration never changes, and is never renamed or deleted. A server whose database ran the old version refuses to start, and one whose database did not runs the new version. There are no down migrations.
@@ -93,7 +93,7 @@ A foreign key joins tables of the same module only.
 In production, run `bento migrate` as its own step before the rollout, and run every instance with `DATABASE_RUN_MIGRATIONS=false`. A process that starts to migrate while the step runs waits its turn. A process of a release from before #152, such as 0.1.0, does not: it waits for sqlx's lock within a statement, and can deadlock with a process that builds an index `CONCURRENTLY` ([KI-26](../product/known-issues.md#ki-26-migrating-in-more-than-one-process-at-once)). So in the rollout from such a release, run the step alone: until it ends, start no other process that migrates, of either release. The steps are in [build and deployment](../product/build-and-deployment.md#deployment-procedure) and the [runbook](../product/runbook.md) (RB-01). A separate step has three advantages over migrating at each start:
 - a slow migration does not hold up an instance's start, or fail its health check;
 - a failure is one failed step, while the old release keeps serving, rather than instances that restart over and over;
-- the step can connect as a database role that may change the schema, and the instances as one that may only read and write the tables.
+- the step can connect as a database role that may change the schema, and the instances as one that may only read and write the tables ([the grants](../product/build-and-deployment.md#two-database-roles)).
 
 Migrating at each start suits development, and a single instance.
 
@@ -105,9 +105,10 @@ To roll back, run the previous release with `DATABASE_RUN_MIGRATIONS=false`: the
 
 `bento migrate` exits with status 1, and the error names the module and the migration. The migrations before it stay applied.
 
-- **"canceling statement due to lock timeout".** A long transaction held the table. The migration rolled back, and nothing changed. To see which transactions are open longest, run `SELECT pid, now() - xact_start AS open_for, state, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start LIMIT 5;`. Then run `migrate` again.
+- **"waited …, the session's lock_timeout, for another process to finish migrating this database".** Another process held the migrations' lock for longer than the session's `lock_timeout` or `statement_timeout`, and this one applied nothing to that module. The error names the session that holds the lock, by its `pid`, as [RB-01](../product/runbook.md#rb-01-deploy-a-new-version-and-apply-migrations)'s query does. Run `migrate` again once that process has finished.
+- **"canceling statement due to lock timeout".** A long transaction held the table. The migration rolled back, and nothing changed. To see which transactions are open longest, run `SELECT pid, now() - xact_start AS open_for, state, left(query, 80) FROM pg_stat_activity WHERE xact_start IS NOT NULL ORDER BY xact_start LIMIT 5;`. Run it as a superuser, or as a member of `pg_read_all_stats`: any other role sees when its own transactions began, but no other login's, such as a backup's or, with [two database roles](../product/build-and-deployment.md#two-database-roles), the instances'. Then run `migrate` again.
 - **A `CREATE INDEX CONCURRENTLY` failed.** It leaves an invalid index behind, which Postgres updates but never uses. Drop that index, and only that one:
-  1. Read the index's name in the failed migration's SQL, and connect to its module's writer: `<MODULE>_DATABASE_URL` if the module has a database of its own, otherwise `DATABASE_URL`.
+  1. Read the index's name in the failed migration's SQL, and connect to its module's writer with the URL that `migrate` uses, whose role owns the index: `<MODULE>_DATABASE_URL` if the module has a database of its own, otherwise `DATABASE_URL`.
   2. Check that it is invalid: `SELECT indisvalid FROM pg_index WHERE indexrelid = '<module>.<index>'::regclass;` shows `f`. Another invalid index belongs to something else: leave it.
   3. Check that nothing else is building it: no other `migrate` runs, and `SELECT pid, query FROM pg_stat_activity WHERE query ILIKE '%<index>%';` shows only your own query.
   4. `DROP INDEX CONCURRENTLY <module>.<index>;`, then run `migrate` again.
@@ -124,14 +125,21 @@ To roll back, run the previous release with `DATABASE_RUN_MIGRATIONS=false`: the
 - an index built or dropped without `CONCURRENTLY`, `CONCURRENTLY` in a transaction, or `IF NOT EXISTS` with it;
 - a `-- no-transaction` migration with more than one statement;
 - a drop, rename, type change, `SET NOT NULL`, dropped default or dropped constraint on an existing table, or a `TRUNCATE` of one, whichever of its tables it is;
+- a drop of anything else but an index, such as a function, a type, a view or a trigger;
 - a constraint added without `NOT VALID`, validated in the migration that added it under any name, or a `PRIMARY KEY USING INDEX`, whose columns must be `NOT NULL` already;
+- a constraint that builds its index while it blocks an existing table's writes: `UNIQUE` or `PRIMARY KEY` without `USING INDEX`, a new column's included, and any `EXCLUDE`;
 - an `UPDATE` or `DELETE` of an existing table, inside a `WITH` statement too;
 - a `NOT NULL` column added without a default, or with `DEFAULT NULL`;
 - a column that rewrites the table, or is checked against every row;
-- a table outside the module's schema;
-- a new table whose primary key is not made of UUIDs, or that has none.
+- `SET SCHEMA`, `SET TABLESPACE`, `SET LOGGED`, `SET UNLOGGED` or `SET WITHOUT …` on an existing table;
+- a table, function, procedure, type, domain, sequence or view outside the module's schema, but a temporary table, sequence or view;
+- a name in another module's schema, in a statement or in the body of a function, a procedure or a `DO` block;
+- a new table whose primary key is not made of UUIDs, or that has none;
+- a `-- safe:` comment (below) that gives no reason.
 
 `cargo xtask migrations --all` checks every migration against the rules, without git. CI runs the check in its Migrations job, and a test in `xtask/tests/migrations.rs` runs it on every migration.
+
+After its result, `--all` lists each constraint that a migration added to a table `NOT VALID` and that no later one validates, with the statement that validates it. It fails nothing, since the old rows that break the constraint may still have to be fixed (rule 4). CI runs `--all` on each push to `main`, so the Migrations job there shows what still waits. A constraint that its migration gave no name is listed by the one that Postgres gives it, such as `users_phone_check`, worked out from the SQL: `\d users.users` shows the real one. The list comes from the migrations' own `CREATE TABLE`, `ALTER TABLE` and `DROP TABLE` statements, not from what a `DO` block does, a `CASCADE` drops elsewhere, or a later change to a table does to its partitions. To ask a database instead: `SELECT conrelid::regclass, conname FROM pg_constraint WHERE NOT convalidated;`.
 
 A statement that breaks a rule may still be safe: a drop after the release that stopped using the column, an `UPDATE` of a table that holds a few rows. Someone who has checked that writes why, in a comment above the statement, and the check accepts it:
 
@@ -144,4 +152,4 @@ ALTER TABLE users.users DROP COLUMN legacy_name;
 
 Reviewers read these reasons. Some rules take no reason, because following them always costs little: the lock timeout, a single statement without a transaction, `CONCURRENTLY` outside a transaction, `VALIDATE` in its own migration, and the module's own schema.
 
-The check reads statements, not data. It cannot see inside functions, and it does not know how large a table is. It accepts any `-- safe:` reason as written, without checking it, and it cannot tell whether the running release writes rows that a new constraint accepts. Review still decides whether a migration is safe to run.
+The check reads statements, not data. In the body of a function, a procedure or a `DO` block, it reads only the names, for another module's schema: not what the body does, nor a name in a string or built at run time. It does not know how large a table is. It accepts any `-- safe:` reason as written, without checking it, and it cannot tell whether the running release writes rows that a new constraint accepts. Review still decides whether a migration is safe to run.

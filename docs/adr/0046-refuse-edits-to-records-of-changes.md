@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-08
 - Amends [0041](0041-record-changes-to-who-may-do-what.md)
+- Amended by [0105](0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md): where a migration role owns the tables, the server's login cannot drop or disable the trigger
 
 ## Context
 

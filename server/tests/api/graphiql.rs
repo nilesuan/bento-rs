@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use async_graphql::parser::{parse_schema, types::TypeSystemDefinition};
 use axum::{
     body::Body,
     http::{HeaderMap, Method, StatusCode, header},
@@ -246,4 +247,239 @@ async fn graphiql_serves_the_pinned_page_under_its_policy() {
     assert_eq!(schema["data"]["__schema"]["queryType"]["name"], "Query");
     let refused = app.send(Method::DELETE, "/graphql", None, None).await;
     assert_eq!(refused.headers[header::ALLOW], "GET,HEAD,POST");
+}
+
+/// graphql-js's introspection query, as GraphiQL 4.1.2 sends it to read the
+/// schema: `getIntrospectionQuery` with GraphiQL's options, descriptions
+/// and nothing more, as `graphiql.min.js` writes it, up to its last
+/// fragment, `TypeRef`, which [`type_ref`] writes.
+const INTROSPECTION: &str = "
+    query IntrospectionQuery {
+      __schema {
+        queryType { name kind }
+        mutationType { name kind }
+        subscriptionType { name kind }
+        types {
+          ...FullType
+        }
+        directives {
+          name
+          description
+          locations
+          args {
+            ...InputValue
+          }
+        }
+      }
+    }
+
+    fragment FullType on __Type {
+      kind
+      name
+      description
+      fields(includeDeprecated: true) {
+        name
+        description
+        args {
+          ...InputValue
+        }
+        type {
+          ...TypeRef
+        }
+        isDeprecated
+        deprecationReason
+      }
+      inputFields {
+        ...InputValue
+      }
+      interfaces {
+        ...TypeRef
+      }
+      enumValues(includeDeprecated: true) {
+        name
+        description
+        isDeprecated
+        deprecationReason
+      }
+      possibleTypes {
+        ...TypeRef
+      }
+    }
+
+    fragment InputValue on __InputValue {
+      name
+      description
+      type { ...TypeRef }
+      defaultValue
+    }
+";
+
+/// The fragment `TypeRef` of [`INTROSPECTION`], which reads `ofType`
+/// `depth` times: 9 in graphql-js's, whose deepest path, `__schema` `types`
+/// `fields` `args` `type`, then `ofType` 9 times and `name`, is 15 fields
+/// deep.
+fn type_ref(depth: usize) -> String {
+    format!(
+        "fragment TypeRef on __Type {{ kind name {}{}}}",
+        "ofType { kind name ".repeat(depth),
+        "} ".repeat(depth)
+    )
+}
+
+/// The tokens of `query`, without the white space between them, which
+/// means nothing to GraphQL.
+fn tokens(query: &str) -> Vec<String> {
+    let mut spaced = String::with_capacity(query.len());
+    for c in query.chars() {
+        if "{}():".contains(c) {
+            spaced.extend([' ', c, ' ']);
+        } else {
+            spaced.push(c);
+        }
+    }
+    spaced.split_whitespace().map(str::to_owned).collect()
+}
+
+/// The query that GraphiQL's page sends in place of GraphiQL's own to read
+/// the schema: the text between backticks that starts with
+/// `query IntrospectionQuery`.
+fn page_introspection(page: &str) -> &str {
+    let mut named = page.match_indices("query IntrospectionQuery");
+    let (at, _) = named
+        .next()
+        .unwrap_or_else(|| panic!("the page holds no query named IntrospectionQuery: {page}"));
+    assert!(named.next().is_none(), "one query has that name: {page}");
+    let start = page[..at].rfind('`').expect("a backtick opens the query") + 1;
+    let end = at + page[at..].find('`').expect("a backtick closes the query");
+    assert!(page[start..at].trim().is_empty(), "{page}");
+    let query = &page[start..end];
+    // So that the page sends the text as written.
+    assert!(
+        !query.contains(['\\', '$']),
+        "no escape or placeholder: {query}"
+    );
+    query
+}
+
+/// Sends `query` as GraphiQL sends the query it reads the schema with,
+/// named `IntrospectionQuery`, and returns the response's body.
+async fn introspect(app: &TestApp, query: &str) -> Value {
+    let response = app
+        .post(
+            "/graphql",
+            json!({ "query": query, "operationName": "IntrospectionQuery" }),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{response:?}");
+    response.body
+}
+
+/// The name of each type that `server/schema.graphql` defines.
+fn defined_types() -> Vec<String> {
+    let snapshot = parse_schema(include_str!("../../schema.graphql")).expect("the snapshot parses");
+    snapshot
+        .definitions
+        .into_iter()
+        .filter_map(|definition| match definition {
+            TypeSystemDefinition::Type(definition) => Some(definition.node.name.node.to_string()),
+            TypeSystemDefinition::Schema(_) | TypeSystemDefinition::Directive(_) => None,
+        })
+        .collect()
+}
+
+/// Adds to `cut` where, in `value`, found at `path`, a list or a non-null
+/// type leaves out the type it wraps. GraphiQL builds no schema from an
+/// answer that holds one: "Decorated type deeper than introspection query."
+fn cut_short(value: &Value, path: &str, cut: &mut Vec<String>) {
+    match value {
+        Value::Object(fields) => {
+            let wraps = matches!(
+                fields.get("kind").and_then(Value::as_str),
+                Some("LIST" | "NON_NULL")
+            );
+            if wraps && !fields.get("ofType").is_some_and(Value::is_object) {
+                cut.push(path.to_owned());
+            }
+            for (key, field) in fields {
+                cut_short(field, &format!("{path}.{key}"), cut);
+            }
+        }
+        Value::Array(items) => {
+            for (at, item) in items.iter().enumerate() {
+                let name = item["name"].as_str().map_or(at.to_string(), str::to_owned);
+                cut_short(item, &format!("{path}[{name}]"), cut);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn graphiql_reads_the_schema_with_the_query_its_page_sends() {
+    let app = TestApp::with_graphql(true, true).await;
+    let response = app
+        .send_raw(Method::GET, "/graphql", Body::empty(), &[])
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let page = String::from_utf8(response.body).expect("an HTML page");
+
+    // GraphiQL's own query, but for how deep `TypeRef` reads: 10 fields.
+    let query = page_introspection(&page);
+    let shallow = format!("{INTROSPECTION}{}", type_ref(4));
+    assert_eq!(tokens(query), tokens(&shallow), "{query}");
+
+    let answer = introspect(&app, query).await;
+    assert!(messages(&answer).is_empty(), "{answer}");
+    let schema = &answer["data"]["__schema"];
+    assert_eq!(schema["queryType"]["name"], "Query", "{answer}");
+    assert_eq!(schema["mutationType"]["name"], "Mutation", "{answer}");
+    let types: BTreeSet<&str> = schema["types"]
+        .as_array()
+        .expect("a list of types")
+        .iter()
+        .filter_map(|definition| definition["name"].as_str())
+        .collect();
+    let missing: Vec<String> = defined_types()
+        .into_iter()
+        .filter(|name| !types.contains(name.as_str()))
+        .collect();
+    assert!(missing.is_empty(), "types missing: {missing:?}");
+    let mut cut = Vec::new();
+    cut_short(schema, "__schema", &mut cut);
+    assert!(
+        cut.is_empty(),
+        "GraphiQL's page reads a type through 4 lists and non-nulls, as many as the depth \
+         limit of 10 lets it, and GraphiQL would build no schema from what it reads of these, \
+         which wrap theirs in more: {cut:?}"
+    );
+
+    // GraphiQL's own, 15 fields deep, is refused as before.
+    let full = introspect(&app, &format!("{INTROSPECTION}{}", type_ref(9))).await;
+    assert_eq!(messages(&full), ["Query is nested too deep."], "{full}");
+}
+
+/// An operation `depth` fields deep, 5 or more: `{ __schema { queryType {
+/// fields { type { ofType { … { name } } } } } } }`. Introspection's types
+/// nest as deep as an operation asks.
+fn nested(depth: usize) -> String {
+    let wrappers = depth - 5;
+    format!(
+        "{{ __schema {{ queryType {{ fields {{ type {{ {}name{} }} }} }} }} }}",
+        "ofType { ".repeat(wrappers),
+        " }".repeat(wrappers)
+    )
+}
+
+#[tokio::test]
+async fn every_operation_is_held_to_a_depth_of_ten_whatever_the_settings() {
+    for app in [
+        TestApp::in_memory().await,
+        TestApp::with_graphql(true, true).await,
+    ] {
+        let ten = app.graphql(&nested(10), json!({})).await;
+        assert!(messages(&ten).is_empty(), "{ten}");
+
+        let eleven = app.graphql(&nested(11), json!({})).await;
+        assert_eq!(messages(&eleven), ["Query is nested too deep."], "{eleven}");
+    }
 }

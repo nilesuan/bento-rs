@@ -183,7 +183,7 @@ async fn policies_admins_write_apply_at_once_and_a_deny_wins() {
         &admin,
         "auditor",
         "ListEveryone",
-        json!({ "Statement": { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "urn:bento::users:user/*" } }),
+        json!({ "Statement": { "Effect": "Allow", "Action": ["users:ListUsers", "users:GetUser"], "Resource": "urn:bento::users:user/*" } }),
     )
     .await;
     let assigned = app
@@ -372,7 +372,10 @@ async fn policies_and_roles_are_managed_over_graphql_too() {
             }"#,
             json!({
                 "id": ada.id,
-                "document": { "Statement": { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "*" } }
+                "document": { "Statement": [
+                    { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "*" },
+                    { "Effect": "Allow", "Action": "users:GetUser", "Resource": "*" }
+                ] }
             }),
         )
         .await;
@@ -479,7 +482,7 @@ async fn a_group_gives_its_members_its_roles_and_policies_from_the_next_request(
         .put_json_as(
             &admin,
             "/api/v1/policies/ListEveryone",
-            json!({ "document": { "Statement": { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "*" } } }),
+            json!({ "document": { "Statement": { "Effect": "Allow", "Action": ["users:ListUsers", "users:GetUser"], "Resource": "*" } } }),
         )
         .await;
     assert_eq!(policy.status, StatusCode::OK, "{policy:?}");
@@ -532,7 +535,7 @@ async fn a_policy_attached_to_a_user_applies_to_them_alone() {
     app.put_json_as(
         &admin,
         "/api/v1/policies/ListEveryone",
-        json!({ "document": { "Statement": { "Effect": "Allow", "Action": "users:ListUsers", "Resource": "*" } } }),
+        json!({ "document": { "Statement": { "Effect": "Allow", "Action": ["users:ListUsers", "users:GetUser"], "Resource": "*" } } }),
     )
     .await;
 
@@ -558,6 +561,119 @@ async fn a_policy_attached_to_a_user_applies_to_them_alone() {
         to_self.status,
         StatusCode::FORBIDDEN,
         "no promoting yourself"
+    );
+}
+
+#[tokio::test]
+async fn listing_users_needs_the_right_to_read_them() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let callers = app
+        .list_callers(&admin, "users:ListUsers", "users:GetUser")
+        .await;
+    let (uri, query) = ("/api/v1/users", "{ users { nodes { email } } }");
+
+    let (rest, graphql) = app.list_as(&callers.reading, uri, query).await;
+    assert_eq!(rest.status, StatusCode::OK, "{rest:?}");
+    assert!(graphql.get("errors").is_none(), "{graphql}");
+    assert_eq!(
+        rest.body["items"].as_array().map(Vec::len),
+        Some(4),
+        "the admin and the three callers: {rest:?}"
+    );
+    assert_eq!(
+        graphql["data"]["users"]["nodes"].as_array().map(Vec::len),
+        Some(4),
+        "{graphql}"
+    );
+    for (caller, why) in [
+        (&callers.listing, "no policy allows it"),
+        (&callers.denied_reading, "a policy denies it"),
+    ] {
+        let (rest, graphql) = app.list_as(caller, uri, query).await;
+        let refusal =
+            format!("you may not perform users:GetUser on urn:bento::users:user/*: {why}");
+        assert_eq!(
+            rest.status,
+            StatusCode::FORBIDDEN,
+            "{}: {rest:?}",
+            caller.email
+        );
+        assert_eq!(rest.body["code"], "authorization.denied");
+        assert_eq!(rest.body["detail"], refusal, "it names no user");
+        assert_eq!(
+            graphql["errors"][0]["extensions"]["code"], "FORBIDDEN",
+            "{}: {graphql}",
+            caller.email
+        );
+        assert_eq!(graphql["errors"][0]["message"], refusal);
+    }
+}
+
+#[tokio::test]
+async fn listing_policies_needs_the_right_to_read_them() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let callers = app
+        .list_callers(&admin, "access:ListPolicies", "access:GetPolicy")
+        .await;
+    let (uri, query) = ("/api/v1/policies", "{ policies { name } }");
+
+    let (rest, graphql) = app.list_as(&callers.reading, uri, query).await;
+    assert_eq!(rest.status, StatusCode::OK, "{rest:?}");
+    assert!(graphql.get("errors").is_none(), "{graphql}");
+    let listed = names(&rest.body);
+    assert!(
+        listed.contains(&"AdministratorAccess") && listed.contains(&"reading"),
+        "the built-in policies and the callers': {listed:?}"
+    );
+    assert_eq!(names(&graphql["data"]["policies"]), listed);
+    for (caller, why) in [
+        (&callers.listing, "no policy allows it"),
+        (&callers.denied_reading, "a policy denies it"),
+    ] {
+        let (rest, graphql) = app.list_as(caller, uri, query).await;
+        let refusal =
+            format!("you may not perform access:GetPolicy on urn:bento::access:policy/*: {why}");
+        assert_eq!(
+            rest.status,
+            StatusCode::FORBIDDEN,
+            "{}: {rest:?}",
+            caller.email
+        );
+        assert_eq!(rest.body["code"], "authorization.denied");
+        assert_eq!(rest.body["detail"], refusal, "it names no policy");
+        assert_eq!(
+            graphql["errors"][0]["extensions"]["code"], "FORBIDDEN",
+            "{}: {graphql}",
+            caller.email
+        );
+        assert_eq!(graphql["errors"][0]["message"], refusal);
+    }
+}
+
+#[tokio::test]
+async fn a_user_who_may_not_list_users_is_refused_as_the_readme_shows() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+
+    let refused = app.get_as(&ada, "/api/v1/users").await;
+
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        refused.content_type.as_deref(),
+        Some("application/problem+json")
+    );
+    assert_eq!(
+        refused.body,
+        json!({
+            "type": "about:blank",
+            "title": "Forbidden",
+            "status": 403,
+            "detail": "you may not perform users:ListUsers on urn:bento::users:user/*: no policy allows it",
+            "code": "authorization.denied"
+        }),
+        "README.md shows this answer: the list action is asked first"
     );
 }
 

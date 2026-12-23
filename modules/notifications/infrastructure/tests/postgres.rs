@@ -46,7 +46,8 @@ mod postgres {
             "https://example.com/reset?token=secret-2",
         );
         let retried = email("cy@example.com", "https://example.com/reset?token=secret-3");
-        for notification in [&sent, &refused, &retried] {
+        let out_of_tries = email("dee@example.com", "https://example.com/reset?token=secret");
+        for notification in [&sent, &refused, &retried, &out_of_tries] {
             outbox.insert(notification).await.expect("insert");
         }
         let now = Timestamp::now();
@@ -57,6 +58,12 @@ mod postgres {
                 claimed.record_delivery(now);
             } else if claimed.id() == refused.id() {
                 claimed.record_failure(&DeliveryError::permanent("no such mailbox"), now);
+            } else if claimed.id() == out_of_tries.id() {
+                // Claimed again after its last try, which never ended.
+                for _ in 0..Notification::MAX_ATTEMPTS {
+                    assert!(claimed.start_try());
+                }
+                assert!(!claimed.start_try());
             } else {
                 claimed.record_failure(&DeliveryError::temporary("busy"), now);
             }
@@ -72,6 +79,11 @@ mod postgres {
             stored_body(&pool, &refused).await,
             "",
             "so is one given up on"
+        );
+        assert_eq!(
+            stored_body(&pool, &out_of_tries).await,
+            "",
+            "and one out of tries"
         );
         assert_eq!(
             stored_body(&pool, &retried).await,

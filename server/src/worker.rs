@@ -210,8 +210,8 @@ mod tests {
         assert_eq!(due, 2, "the rest is given back, due at once");
     }
 
-    /// The in-memory outbox, which stops answering after two updates, as a
-    /// database cut off mid-query does: its third update never ends.
+    /// The in-memory outbox, which stops answering after three updates, as
+    /// a database cut off mid-query does: its fourth update never ends.
     struct StopsAnswering {
         outbox: Arc<InMemoryNotificationRepository>,
         updates: AtomicUsize,
@@ -238,7 +238,7 @@ mod tests {
             lease_until: Timestamp,
             now: Timestamp,
         ) -> Result<bool, AppError> {
-            if self.updates.fetch_add(1, Ordering::SeqCst) >= 2 {
+            if self.updates.fetch_add(1, Ordering::SeqCst) >= 3 {
                 std::future::pending::<()>().await;
             }
             self.outbox.update(notification, lease_until, now).await
@@ -291,8 +291,9 @@ mod tests {
         }
         let mailbox = InMemoryMailbox::default();
         let (stop, stopped) = watch::channel(false);
-        // The first update saves the email in hand, the second gives one
-        // back, and the third never ends.
+        // The first update counts the try of the email in hand, the second
+        // saves its outcome, the third gives one back, and the fourth never
+        // ends.
         let deliver = DeliverDueNotifications::new(
             Arc::new(StopsAnswering {
                 outbox: outbox.clone(),

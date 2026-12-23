@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     net::{IpAddr, SocketAddr},
-    num::{NonZeroU16, NonZeroU32},
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     path::PathBuf,
     str::FromStr,
     time::Duration,
@@ -111,6 +111,25 @@ pub struct HttpConfig {
     pub port: u16,
     /// Requests running longer than this get a 503.
     pub request_timeout: Duration,
+    /// How long `bento serve` waits for a client to send a request's
+    /// headers, in full, before it closes the connection
+    /// (`APP_HEADER_READ_TIMEOUT_SECS`, 30 by default; `0` turns it off).
+    /// It bounds a connection that sends its headers slowly, or not at all,
+    /// which the per-request [`request_timeout`](Self::request_timeout) does
+    /// not, since that starts only once a request has been read
+    /// ([GHSA-xqv5-5mvh-x7qw]). It also bounds how long a kept-alive
+    /// connection may sit idle between requests, so a value that is too
+    /// small closes idle connections that clients would reuse.
+    ///
+    /// [GHSA-xqv5-5mvh-x7qw]: https://github.com/nilesuan/bento-rs/security/advisories/GHSA-xqv5-5mvh-x7qw
+    pub header_read_timeout: Option<Duration>,
+    /// The most connections `bento serve` serves at once
+    /// (`APP_MAX_CONNECTIONS`, 1024 by default): once it holds this many, it
+    /// stops accepting new ones until one ends, so a flood of slow or idle
+    /// connections cannot exhaust the process's memory or file descriptors.
+    /// A deployment facing the internet without a proxy that limits
+    /// connections may need a higher value.
+    pub max_connections: NonZeroUsize,
     /// How long `bento serve` goes on serving after it is told to stop,
     /// while `/health/ready` answers 503, so that load balancers stop
     /// sending it requests before it stops accepting them
@@ -143,6 +162,12 @@ pub struct HttpConfig {
     /// `null`, and the errors suggest nothing: clients read the schema from
     /// `server/schema.graphql`.
     pub graphql_introspection: bool,
+    /// Whether `GET /api/openapi.json` serves the REST API's OpenAPI
+    /// document (`APP_OPENAPI`, `false` by default; `.env.example` sets
+    /// `true`), as introspection serves GraphQL's schema. Off, it answers
+    /// 404, as a path no route has: clients read the document from
+    /// `server/openapi.json`.
+    pub openapi: bool,
 }
 
 impl HttpConfig {
@@ -414,10 +439,22 @@ pub enum AuthConfig {
 pub struct BuiltinAuthConfig {
     /// Signs access tokens: at least 32 bytes, secret, and the same on
     /// every instance. Changing it signs everyone out of their current
-    /// access token (refresh tokens keep working). Every command but
-    /// `migrate` needs it, and checks it when it wires the modules, so
-    /// that a migration job needs only the database.
+    /// access token (refresh tokens keep working), unless the secret it
+    /// replaces is in `jwt_previous_secrets`. Every command but `migrate`
+    /// needs it, and checks it when it wires the modules, so that a
+    /// migration job needs only the database.
     pub jwt_secret: Option<String>,
+    /// Secrets that `jwt_secret` replaced, whose access tokens still work
+    /// until they expire, though they sign no more
+    /// (`AUTH_JWT_PREVIOUS_SECRETS`, separated by commas, with spaces
+    /// around each ignored; none by default). Each is checked as
+    /// `jwt_secret` is, and must not be it (ADR 0085).
+    pub jwt_previous_secrets: Vec<String>,
+    /// What the counts of the limits on attempts are kept by
+    /// (`AUTH_ATTEMPTS_KEY`): at least 32 bytes, secret, and the same on
+    /// every instance. Unset, they are kept by `jwt_secret`, and a new
+    /// secret starts every count again (ADR 0085).
+    pub attempts_key: Option<String>,
     /// The `iss` claim of access tokens.
     pub jwt_issuer: String,
     pub access_token_ttl: Duration,
@@ -434,8 +471,17 @@ pub struct BuiltinAuthConfig {
 /// Written by hand so the secret never reaches the logs.
 impl fmt::Debug for BuiltinAuthConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let previous = self.jwt_previous_secrets.len();
         f.debug_struct("BuiltinAuthConfig")
             .field("jwt_secret", &"<redacted>")
+            .field(
+                "jwt_previous_secrets",
+                &format_args!("[<redacted>; {previous}]"),
+            )
+            .field(
+                "attempts_key",
+                &self.attempts_key.as_ref().map(|_| "<redacted>"),
+            )
             .field("jwt_issuer", &self.jwt_issuer)
             .field("access_token_ttl", &self.access_token_ttl)
             .field("refresh_token_ttl", &self.refresh_token_ttl)
@@ -493,6 +539,38 @@ impl Default for AttemptLimitsConfig {
             verification_per_user: 3,
             token_per_address: 300,
         }
+    }
+}
+
+impl AttemptLimitsConfig {
+    /// Whether any limit is on, so that some flow counts attempts on the
+    /// identity module's cache server. With every count at `0`, none does,
+    /// and nothing runs the script that counts them.
+    pub fn counts_attempts(&self) -> bool {
+        // Every field named, so that a new limit is counted here too.
+        let Self {
+            window: _,
+            sign_in_per_address,
+            sign_in_per_email,
+            sign_up_per_address,
+            password_reset_per_address,
+            password_reset_per_email,
+            verification_per_address,
+            verification_per_user,
+            token_per_address,
+        } = *self;
+        [
+            sign_in_per_address,
+            sign_in_per_email,
+            sign_up_per_address,
+            password_reset_per_address,
+            password_reset_per_email,
+            verification_per_address,
+            verification_per_user,
+            token_per_address,
+        ]
+        .into_iter()
+        .any(|count| count > 0)
     }
 }
 
@@ -815,12 +893,33 @@ impl Config {
                 request_timeout: Duration::from_secs(
                     env.parse_or("APP_REQUEST_TIMEOUT_SECS", "30")?,
                 ),
+                header_read_timeout: match env
+                    .parse_or::<u64>("APP_HEADER_READ_TIMEOUT_SECS", "30")?
+                {
+                    0 => None,
+                    secs => Some(Duration::from_secs(secs)),
+                },
+                max_connections: {
+                    let value: NonZeroUsize = env.parse_or("APP_MAX_CONNECTIONS", "1024")?;
+                    // `server` caps connections with a `tokio::sync::Semaphore`,
+                    // which panics above its `MAX_PERMITS` (`usize::MAX >> 3`).
+                    // Refuse such a value with a clear error, not a startup panic.
+                    if value.get() > usize::MAX >> 3 {
+                        return Err(ConfigError::Invalid {
+                            name: "APP_MAX_CONNECTIONS",
+                            value: value.to_string(),
+                            reason: format!("must be at most {}", usize::MAX >> 3),
+                        });
+                    }
+                    value
+                },
                 shutdown_delay: Duration::from_secs(env.parse_or("APP_SHUTDOWN_DELAY_SECS", "0")?),
                 web_url: env.parse_or("APP_WEB_URL", "http://localhost:3000")?,
                 client_ip_header: env.optional("APP_CLIENT_IP_HEADER"),
                 cors_allowed_origins: env.origins("APP_CORS_ALLOWED_ORIGINS")?,
                 graphiql: env.parse_or("APP_GRAPHIQL", "false")?,
                 graphql_introspection: env.parse_or("APP_GRAPHQL_INTROSPECTION", "false")?,
+                openapi: env.parse_or("APP_OPENAPI", "false")?,
             },
             database: DatabaseConfig {
                 central: database,
@@ -847,6 +946,8 @@ impl Config {
             auth: match env.parse_or("AUTH_PROVIDER", "builtin")? {
                 AuthProvider::Builtin => AuthConfig::Builtin(BuiltinAuthConfig {
                     jwt_secret: env.optional("AUTH_JWT_SECRET"),
+                    jwt_previous_secrets: env.list("AUTH_JWT_PREVIOUS_SECRETS"),
+                    attempts_key: env.optional("AUTH_ATTEMPTS_KEY"),
                     jwt_issuer: env.parse_or("AUTH_JWT_ISSUER", "bento")?,
                     access_token_ttl: Duration::from_secs(
                         env.parse_or("AUTH_ACCESS_TOKEN_TTL_SECS", "900")?,
@@ -1012,6 +1113,19 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
     /// The value, or `default` if the variable is unset or blank.
     fn optional_or(&self, name: &str, default: &str) -> String {
         self.optional(name).unwrap_or_else(|| default.to_owned())
+    }
+
+    /// The values separated by commas, each without the spaces around it,
+    /// leaving out the empty ones: none if the variable is unset or blank.
+    fn list(&self, name: &str) -> Vec<String> {
+        self.optional(name).map_or_else(Vec::new, |value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
     }
 
     /// Origins separated by commas, each written as browsers send it in
@@ -1645,6 +1759,39 @@ mod tests {
     }
 
     #[test]
+    fn attempts_are_counted_while_any_limit_is_on() {
+        let off = AttemptLimitsConfig {
+            sign_in_per_address: 0,
+            sign_in_per_email: 0,
+            sign_up_per_address: 0,
+            password_reset_per_address: 0,
+            password_reset_per_email: 0,
+            verification_per_address: 0,
+            verification_per_user: 0,
+            token_per_address: 0,
+            ..AttemptLimitsConfig::default()
+        };
+        let one_on: [fn(&mut AttemptLimitsConfig); 8] = [
+            |limits| limits.sign_in_per_address = 1,
+            |limits| limits.sign_in_per_email = 1,
+            |limits| limits.sign_up_per_address = 1,
+            |limits| limits.password_reset_per_address = 1,
+            |limits| limits.password_reset_per_email = 1,
+            |limits| limits.verification_per_address = 1,
+            |limits| limits.verification_per_user = 1,
+            |limits| limits.token_per_address = 1,
+        ];
+
+        assert!(AttemptLimitsConfig::default().counts_attempts());
+        assert!(!off.counts_attempts());
+        for (on, set) in one_on.iter().enumerate() {
+            let mut limits = off;
+            set(&mut limits);
+            assert!(limits.counts_attempts(), "limit {on}");
+        }
+    }
+
+    #[test]
     fn attempt_limits_are_read_and_zero_turns_one_off() {
         let config = config(&[
             DATABASE,
@@ -1687,6 +1834,50 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn previous_jwt_secrets_are_a_list_and_the_attempts_key_is_kept_as_set() {
+        let previous =
+            " secret-secret-secret-secret-secret-1 ,,secret-secret-secret-secret-secret-2,";
+        let attempts_key = " bento-bento-bento-bento-bento-bento ";
+
+        let config = config(&[
+            DATABASE,
+            SECRET,
+            ("AUTH_JWT_PREVIOUS_SECRETS", previous),
+            ("AUTH_ATTEMPTS_KEY", attempts_key),
+        ])
+        .unwrap();
+
+        let AuthConfig::Builtin(auth) = config.auth else {
+            panic!("this server keeps the accounts");
+        };
+        assert_eq!(
+            auth.jwt_previous_secrets,
+            [
+                "secret-secret-secret-secret-secret-1",
+                "secret-secret-secret-secret-secret-2"
+            ],
+            "separated by commas, without the spaces around each or the empty ones"
+        );
+        assert_eq!(
+            auth.attempts_key.as_deref(),
+            Some(attempts_key),
+            "as it is set, as AUTH_JWT_SECRET is"
+        );
+        let blank = self::config(&[
+            DATABASE,
+            SECRET,
+            ("AUTH_JWT_PREVIOUS_SECRETS", " , "),
+            ("AUTH_ATTEMPTS_KEY", " "),
+        ])
+        .unwrap();
+        let AuthConfig::Builtin(auth) = blank.auth else {
+            panic!("this server keeps the accounts");
+        };
+        assert!(auth.jwt_previous_secrets.is_empty());
+        assert_eq!(auth.attempts_key, None);
+    }
+
     fn config_err(vars: &[(&str, &str)]) -> ConfigError {
         config(vars).expect_err("the configuration is refused")
     }
@@ -1697,11 +1888,17 @@ mod tests {
 
         assert_eq!(config.http.addr().to_string(), "127.0.0.1:8080");
         assert_eq!(config.http.request_timeout, Duration::from_secs(30));
+        assert_eq!(
+            config.http.header_read_timeout,
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(config.http.max_connections.get(), 1024);
         assert_eq!(config.http.web_url, "http://localhost:3000");
         assert_eq!(config.http.client_ip_header, None);
         assert!(config.http.cors_allowed_origins.is_empty(), "CORS is off");
         assert!(!config.http.graphiql, "GraphiQL is off");
         assert!(!config.http.graphql_introspection, "introspection is off");
+        assert!(!config.http.openapi, "the OpenAPI document is off");
         assert_eq!(config.database.max_connections.get(), 10);
         assert!(config.database.run_migrations);
         assert_eq!(config.cache, None);
@@ -1710,6 +1907,8 @@ mod tests {
             panic!("this server keeps the accounts by default");
         };
         assert_eq!(auth.jwt_issuer, "bento");
+        assert!(auth.jwt_previous_secrets.is_empty(), "no previous secret");
+        assert_eq!(auth.attempts_key, None, "counted by the JWT secret");
         assert_eq!(auth.access_token_ttl, Duration::from_secs(15 * 60));
         assert_eq!(auth.refresh_token_ttl, Duration::from_secs(30 * 24 * 3600));
         assert_eq!(auth.token_retention, Duration::from_secs(30 * 24 * 3600));
@@ -1907,6 +2106,50 @@ mod tests {
                 .to_string()
                 .starts_with("invalid value \"-1\" for APP_SHUTDOWN_DELAY_SECS"),
             "{bad_delay}"
+        );
+    }
+
+    #[test]
+    fn the_header_read_timeout_and_connection_cap_are_set_or_turned_off() {
+        let set = config(&[
+            DATABASE,
+            SECRET,
+            ("APP_HEADER_READ_TIMEOUT_SECS", "5"),
+            ("APP_MAX_CONNECTIONS", "64"),
+        ])
+        .unwrap();
+        assert_eq!(set.http.header_read_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(set.http.max_connections.get(), 64);
+
+        // 0 turns the header-read timeout off.
+        let off = config(&[DATABASE, SECRET, ("APP_HEADER_READ_TIMEOUT_SECS", "0")]).unwrap();
+        assert_eq!(off.http.header_read_timeout, None);
+
+        // The connection cap must be a positive number: 0 and other
+        // non-positive values are refused rather than blocking every
+        // connection.
+        for value in ["0", "-1", "bad"] {
+            let error = config(&[DATABASE, SECRET, ("APP_MAX_CONNECTIONS", value)]).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Invalid { name: "APP_MAX_CONNECTIONS", value: ref invalid, .. } if invalid == value),
+                "{error}"
+            );
+        }
+
+        // A value above the connection semaphore's limit is refused here,
+        // rather than left to panic as the server starts.
+        let too_many = ((usize::MAX >> 3) + 1).to_string();
+        let error =
+            config(&[DATABASE, SECRET, ("APP_MAX_CONNECTIONS", too_many.as_str())]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConfigError::Invalid {
+                    name: "APP_MAX_CONNECTIONS",
+                    ..
+                }
+            ),
+            "{error}"
         );
     }
 
@@ -2976,6 +3219,26 @@ mod tests {
     }
 
     #[test]
+    fn the_openapi_document_is_off_unless_set_to_true() {
+        let read = |openapi: Option<&str>| {
+            let mut vars = vec![DATABASE, SECRET];
+            vars.extend(openapi.map(|value| ("APP_OPENAPI", value)));
+            config(&vars).expect("it is read").http.openapi
+        };
+
+        assert!(!read(None));
+        assert!(!read(Some("false")));
+        assert!(read(Some("true")));
+        for value in ["yes", "1", "on", "TRUE", " true", ""] {
+            let err = config_err(&[DATABASE, SECRET, ("APP_OPENAPI", value)]);
+            assert!(
+                matches!(&err, ConfigError::Invalid { name: "APP_OPENAPI", value: shown, .. } if shown == value),
+                "APP_OPENAPI={value:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn graphiql_and_introspection_are_true_or_false_and_nothing_else() {
         for name in ["APP_GRAPHIQL", "APP_GRAPHQL_INTROSPECTION"] {
             for value in ["yes", "1", "on", "TRUE", " true", ""] {
@@ -3012,12 +3275,28 @@ mod tests {
             ("FILES_DATABASE_URL", "postgres://user:hunter2@files/app"),
             ("CACHE_URL", "rediss://user:hunter2@cache:6379"),
             ("AUTH_JWT_SECRET", "hunter2-hunter2-hunter2-hunter2-hunter2"),
+            (
+                "AUTH_JWT_PREVIOUS_SECRETS",
+                "hunter2-hunter2-hunter2-hunter2-hunter2-1,hunter2-hunter2-hunter2-hunter2-2",
+            ),
+            (
+                "AUTH_ATTEMPTS_KEY",
+                "hunter2-hunter2-hunter2-hunter2-hunter2-3",
+            ),
             ("MAIL_SMTP_URL", "smtps://user:hunter2@mail.example.com"),
         ])
         .unwrap();
         let debug = format!("{config:?}");
         assert!(!debug.contains("hunter2"), "{debug}");
         assert!(debug.contains("FILES_DATABASE_URL (<redacted>)"), "{debug}");
+        assert!(
+            debug.contains("jwt_previous_secrets: [<redacted>; 2]"),
+            "how many, never which: {debug}"
+        );
+        assert!(
+            debug.contains(r#"attempts_key: Some("<redacted>")"#),
+            "{debug}"
+        );
 
         let resend = self::config(&[
             DATABASE,

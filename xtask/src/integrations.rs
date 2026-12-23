@@ -439,6 +439,12 @@ pub enum Build<'a> {
     /// The build that a configuration describes, such as that of a test
     /// binary that `cargo test` builds: only what rustc compiles there.
     Of(&'a Configuration),
+    /// Any build without `test`, as `cargo build` makes one, whatever else
+    /// it sets: what only a build with `test` compiles is left out, and what
+    /// a `cfg` on any other option gives, such as a feature or the target's,
+    /// is read, since some build sets it. A module's files are looked for
+    /// wherever such a build can put them.
+    OutsideTests,
 }
 
 impl Build<'_> {
@@ -446,6 +452,7 @@ impl Build<'_> {
         match self {
             Self::Any => true,
             Self::Of(configuration) => configuration.holds(predicate),
+            Self::OutsideTests => predicate.outside_tests() != Some(false),
         }
     }
 }
@@ -515,6 +522,40 @@ enum Predicate {
     Not(Box<Predicate>),
 }
 
+impl Predicate {
+    /// What it is in every build without `test`, where it can tell: `None`
+    /// when it may depend on another option, which some builds set and
+    /// others do not. `Some(false)` only when no such build holds it.
+    fn outside_tests(&self) -> Option<bool> {
+        match self {
+            Self::Literal(value) => Some(*value),
+            Self::Option(name, None) if name == "test" => Some(false),
+            Self::Option(..) => None,
+            Self::All(all) => {
+                let values: Vec<Option<bool>> = all.iter().map(Self::outside_tests).collect();
+                if values.contains(&Some(false)) {
+                    Some(false)
+                } else if values.iter().all(|value| *value == Some(true)) {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            Self::Any(any) => {
+                let values: Vec<Option<bool>> = any.iter().map(Self::outside_tests).collect();
+                if values.contains(&Some(true)) {
+                    Some(true)
+                } else if values.iter().all(|value| *value == Some(false)) {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            Self::Not(not) => not.outside_tests().map(|value| !value),
+        }
+    }
+}
+
 impl syn::parse::Parse for Predicate {
     fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         if input.peek(syn::LitBool) {
@@ -576,6 +617,12 @@ enum Given {
     Ignore(Option<String>),
     /// `#[path = "…"]`.
     Path(String),
+}
+
+/// Whether `attrs` leave their item in `build`: false when a `cfg` among
+/// them, or one that a `cfg_attr` gives, leaves it out there.
+pub(crate) fn compiled(attrs: &[syn::Attribute], build: Build<'_>) -> bool {
+    attributes_in(attrs, build).is_some()
 }
 
 /// The attributes that `attrs` give an item in `build`, of those the reader
@@ -688,7 +735,7 @@ fn collect(
                 // module's usual place, unless it has a `#[path]` of its
                 // own, which every build gives it.
                 let (paths, conventional) = match build {
-                    Build::Any => (
+                    Build::Any | Build::OutsideTests => (
                         named,
                         !module.attrs.iter().any(|attr| attr.path().is_ident("path")),
                     ),
@@ -916,6 +963,11 @@ pub struct Declarations {
     /// The files it is built from: the one its modules start from, and each
     /// that one of their `mod`s brings in.
     pub files: Vec<PathBuf>,
+    /// The module that each of `files` is, by the names of the modules from
+    /// the one its modules start from: `[]` for that file, `["queue"]` for
+    /// the file of its `mod queue;`. A file that two `mod`s bring in is the
+    /// first's.
+    pub modules: BTreeMap<PathBuf, Vec<String>>,
 }
 
 /// The ignored tests of one test binary in `build`, as its files declare
@@ -966,6 +1018,9 @@ impl Walk<'_> {
         };
         if !self.found.files.iter().any(|found| found == file) {
             self.found.files.push(file.to_path_buf());
+            self.found
+                .modules
+                .insert(file.to_path_buf(), modules.clone());
         }
         let Some(read) = read(&contents, self.build) else {
             self.found.unread.push(file.to_path_buf());
@@ -2582,6 +2637,60 @@ cargo() {{
             ],
             "any build reads all of it"
         );
+        assert_eq!(
+            names(Build::OutsideTests),
+            [
+                "cases::postgres::stores",
+                "rabbitmq::claims",
+                "sqs::claims",
+                "checks::redis::counts",
+                "checks::s3::stores",
+                "windows_only::postgres::windows",
+            ],
+            "a build without `test` may set any other option"
+        );
+        assert_eq!(
+            declared(root, Build::Of(&split), read).modules,
+            BTreeMap::from([
+                (PathBuf::from("tests/configured.rs"), Vec::new()),
+                (
+                    PathBuf::from("tests/support/split.rs"),
+                    vec!["checks".to_owned()]
+                ),
+            ]),
+            "each file is the module whose `mod` brings it in"
+        );
+    }
+
+    #[test]
+    fn outside_tests_a_cfg_holds_unless_only_a_build_with_test_holds_it() {
+        let given = |attributes: &str| {
+            let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
+                .expect("the attributes are a function's");
+            attributes_in(&function.attrs, Build::OutsideTests)
+        };
+        for attributes in [
+            "#[cfg(unix)]",
+            "#[cfg(feature = \"testing\")]",
+            "#[cfg(not(test))]",
+            "#[cfg(not(unix))]",
+            "#[cfg(any(test, feature = \"testing\"))]",
+            "#[cfg(all(not(test), windows))]",
+            "#[cfg(all())]",
+            "#[cfg_attr(test, cfg(any()))]",
+        ] {
+            assert!(given(attributes).is_some(), "{attributes}");
+        }
+        for attributes in [
+            "#[cfg(test)]",
+            "#[cfg(all(test, unix))]",
+            "#[cfg(not(any(unix, not(test))))]",
+            "#[cfg(any())]",
+            "#[cfg(false)]",
+            "#[cfg_attr(unix, cfg(test))]",
+        ] {
+            assert!(given(attributes).is_none(), "{attributes}");
+        }
     }
 
     #[test]

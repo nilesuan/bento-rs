@@ -6,6 +6,7 @@ use async_graphql::{
 };
 use kernel::{Page, PageRequest};
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use crate::graphql_error;
 
@@ -15,7 +16,7 @@ use crate::graphql_error;
 /// ```json
 /// { "items": [{ "id": "…" }], "nextCursor": "AQEAAAAAa…", "previousCursor": null }
 /// ```
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PageDto<T> {
     pub items: Vec<T>,

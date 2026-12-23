@@ -11,9 +11,10 @@ pub struct Database {
 
 impl Database {
     /// `test` names the test, which makes the name unique with the
-    /// process id.
+    /// process id. The name leaves the project's out, which may hold a
+    /// dash: SQL would need it quoted.
     pub fn create(test: &str, admin: &str) -> Self {
-        let name = format!("bento_{test}_test_{}", std::process::id());
+        let name = format!("server_{test}_test_{}", std::process::id());
         let (base, query) = admin.split_once('?').unwrap_or((admin, ""));
         let (server, _) = base
             .rsplit_once('/')

@@ -16,7 +16,8 @@ use identity_infrastructure::{
     PgRefreshTokenRepository, PgServiceAccountStore,
 };
 use kernel::{
-    Action, Actor, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeDelta, Timestamp,
+    Action, Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
+    TimeAndId, TimeDelta, Timestamp,
 };
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
@@ -234,6 +235,98 @@ async fn one_time_tokens_work_once(store: &dyn OneTimeTokenRepository) {
         .expect("find")
         .expect("stored");
     assert!(other_purpose.is_usable_for(TokenPurpose::VerifyEmail, now));
+}
+
+async fn claiming_a_reset_link_spends_it(store: &dyn OneTimeTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let issue =
+        |purpose| OneTimeToken::issue(SecretToken::generate().hash(), user_id, purpose, now);
+    let reset = issue(TokenPurpose::ResetPassword);
+    let verify = issue(TokenPurpose::VerifyEmail);
+    let expired = issue(TokenPurpose::ResetPassword);
+    for token in [&reset, &verify, &expired] {
+        store.insert(token).await.expect("insert");
+    }
+
+    // The first claim spends a usable reset link and returns its user.
+    assert_eq!(
+        store
+            .claim_for_reset(reset.hash(), now)
+            .await
+            .expect("claim"),
+        Some(user_id)
+    );
+    // A spent link cannot be claimed again, so one link starts one hash.
+    assert_eq!(
+        store
+            .claim_for_reset(reset.hash(), now)
+            .await
+            .expect("claim again"),
+        None
+    );
+
+    // A link of another purpose, an expired link, and an unknown link are
+    // not reset links to claim, and none is spent.
+    assert_eq!(
+        store
+            .claim_for_reset(verify.hash(), now)
+            .await
+            .expect("verify link"),
+        None
+    );
+    assert_eq!(
+        store
+            .claim_for_reset(expired.hash(), expired.expires_at())
+            .await
+            .expect("expired link"),
+        None
+    );
+    let unknown = SecretToken::generate().hash();
+    assert_eq!(
+        store
+            .claim_for_reset(&unknown, now)
+            .await
+            .expect("unknown link"),
+        None
+    );
+}
+
+async fn completing_a_reset_spends_the_users_reset_links(store: &dyn OneTimeTokenRepository) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let issue =
+        |purpose| OneTimeToken::issue(SecretToken::generate().hash(), user_id, purpose, now);
+    let claimed = issue(TokenPurpose::ResetPassword);
+    let other = issue(TokenPurpose::ResetPassword);
+    for token in [&claimed, &other] {
+        store.insert(token).await.expect("insert");
+    }
+
+    assert_eq!(
+        store
+            .claim_for_reset(claimed.hash(), now)
+            .await
+            .expect("claim"),
+        Some(user_id)
+    );
+    store
+        .complete_reset(user_id, PasswordHash::from_phc("$argon2id$done"), now)
+        .await
+        .expect("complete");
+
+    // Completing a reset spends the user's reset links — the claimed one and
+    // any other still unused — so none can start another hash.
+    for link in [&claimed, &other] {
+        assert!(
+            !store
+                .find(link.hash())
+                .await
+                .expect("find")
+                .expect("stored")
+                .is_usable_for(TokenPurpose::ResetPassword, now)
+        );
+    }
 }
 
 async fn expired_one_time_tokens_are_deleted_a_batch_at_a_time(store: &dyn OneTimeTokenRepository) {
@@ -515,6 +608,41 @@ async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccount
             .expect("delete again")
     );
     assert_eq!(store.find(middle.id()).await.expect("find"), None);
+}
+
+/// A client can make up a cursor, with a time that Postgres refuses: one
+/// from before 4714 BC. No service account is older than it.
+async fn a_cursor_from_before_4714_bc_is_older_than_every_service_account(
+    store: &dyn ServiceAccountStore,
+) {
+    let now = SystemClock.now();
+    let account = |name: &str, seconds| {
+        ServiceAccount::create(name, "", now + TimeDelta::seconds(seconds))
+            .expect("a valid account")
+    };
+    let (oldest, middle, newest) = (
+        account("etl", 0),
+        account("billing-worker", 1),
+        account("crm_sync", 2),
+    );
+    for created in [&oldest, &middle, &newest] {
+        ServiceAccountRepository::insert(store, created, &change())
+            .await
+            .expect("insert");
+    }
+    let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+    let page = |request: Result<PageRequest, AppError>| async {
+        ServiceAccountRepository::list(store, request.expect("a valid page"))
+            .await
+            .expect("list")
+    };
+
+    let after = page(PageRequest::after(cursor.clone(), 2)).await;
+    assert!(after.items().is_empty() && !after.has_next());
+
+    let before = page(PageRequest::before(cursor, 2)).await;
+    assert_eq!(before.items(), [middle, oldest], "the oldest");
+    assert!(before.has_previous(), "a newer one comes before them");
 }
 
 async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAccountStore) {
@@ -862,6 +990,8 @@ mod one_time_tokens {
     kernel::contract_tests! {
         checks: [
             one_time_tokens_work_once,
+            claiming_a_reset_link_spends_it,
+            completing_a_reset_spends_the_users_reset_links,
             deleting_a_users_one_time_tokens_leaves_the_others,
             expired_one_time_tokens_are_deleted_a_batch_at_a_time,
         ];
@@ -896,6 +1026,7 @@ mod service_accounts {
     kernel::contract_tests! {
         checks: [
             service_accounts_are_kept_listed_and_deleted,
+            a_cursor_from_before_4714_bc_is_older_than_every_service_account,
             a_write_and_its_record_are_saved_together,
             client_secrets_work_until_revoked_two_at_a_time,
             client_secrets_that_stopped_working_are_deleted_a_batch_at_a_time,
@@ -925,6 +1056,7 @@ mod revoked_tokens {
             a_revoked_session_is_refused_and_no_other,
             a_revoked_principal_is_refused_in_every_session_and_in_none,
             entries_last_their_time_to_live_and_no_longer,
+            an_entry_listed_again_keeps_the_later_end,
             several_sessions_or_none_can_be_revoked_at_once,
             a_token_issued_before_the_list_began_is_refused,
         ];
@@ -1023,6 +1155,52 @@ mod revoked_tokens {
 
         assert!(!revoked(list, Uuid::now_v7(), Some(session)).await);
         assert!(!revoked(list, principal, None).await);
+    }
+
+    /// Instances whose request timeouts differ list a deleted user for
+    /// different times: the last to write must not cut the other short.
+    async fn an_entry_listed_again_keeps_the_later_end(list: &dyn RevokedTokens) {
+        let (shortened, lengthened) = (Uuid::now_v7(), Uuid::now_v7());
+        let (session, other) = (SessionId::new(), SessionId::new());
+        let short = TimeDelta::milliseconds(300);
+
+        // Long, then short: the long one stays.
+        list.revoke_principal(shortened, MINUTE)
+            .await
+            .expect("revoke");
+        list.revoke_principal(shortened, short)
+            .await
+            .expect("revoke again");
+        list.revoke_sessions(&[session], MINUTE)
+            .await
+            .expect("revoke");
+        list.revoke_sessions(&[session], short)
+            .await
+            .expect("revoke again");
+        // Short, then long: the long one wins.
+        list.revoke_principal(lengthened, short)
+            .await
+            .expect("revoke");
+        list.revoke_principal(lengthened, MINUTE)
+            .await
+            .expect("revoke again");
+        list.revoke_sessions(&[other], short).await.expect("revoke");
+        list.revoke_sessions(&[other], MINUTE)
+            .await
+            .expect("revoke again");
+
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        assert!(
+            revoked(list, shortened, None).await,
+            "a shorter revocation cut a longer one short"
+        );
+        assert!(
+            revoked(list, Uuid::now_v7(), Some(session)).await,
+            "a shorter revocation cut a session's longer one short"
+        );
+        assert!(revoked(list, lengthened, None).await);
+        assert!(revoked(list, Uuid::now_v7(), Some(other)).await);
     }
 
     async fn several_sessions_or_none_can_be_revoked_at_once(list: &dyn RevokedTokens) {
@@ -1217,7 +1395,7 @@ mod postgres {
 
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    async fn reset_link_survives_a_failed_credential_write(pool: PgPool) {
+    async fn a_claimed_reset_link_is_spent_even_if_the_write_fails(pool: PgPool) {
         let links = PgOneTimeTokenRepository::new(pool.clone());
         let credentials = PgCredentialRepository::new(pool.clone());
         let now = SystemClock.now();
@@ -1229,28 +1407,72 @@ mod postgres {
             now,
         );
         links.insert(&link).await.expect("insert reset link");
+
+        // Claiming spends the link, before any password is hashed.
+        assert_eq!(
+            links
+                .claim_for_reset(link.hash(), now)
+                .await
+                .expect("claim"),
+            Some(user)
+        );
+        assert_eq!(
+            links
+                .claim_for_reset(link.hash(), now)
+                .await
+                .expect("claim again"),
+            None,
+            "the link is spent, so a dropped or retried request starts no second hash"
+        );
+
+        // A write that fails after the claim rolls back with no credential,
+        // but the link stays spent: a reset that fails needs a fresh link.
         sqlx::query("ALTER TABLE identity.credentials ADD CHECK (password_hash <> 'rejected')")
             .execute(&pool)
             .await
             .expect("install failure fixture");
         assert!(
             links
-                .reset_password(user, link.hash(), PasswordHash::from_phc("rejected"), now)
+                .complete_reset(user, PasswordHash::from_phc("rejected"), now)
                 .await
                 .is_err()
+        );
+        assert_eq!(
+            credentials.find(user).await.expect("read credential"),
+            None,
+            "the failed write left no credential"
         );
         assert!(
             links
                 .find(link.hash())
                 .await
-                .expect("read link after rollback")
-                .expect("link still exists")
-                .is_usable_for(TokenPurpose::ResetPassword, now)
+                .expect("read link")
+                .expect("link exists")
+                .used_at()
+                .is_some(),
+            "the link is still spent after the failed write"
+        );
+
+        // A fresh claim and a write that succeeds complete a reset, with the
+        // email verified.
+        let fresh = OneTimeToken::issue(
+            SecretToken::generate().hash(),
+            user,
+            TokenPurpose::ResetPassword,
+            now,
+        );
+        links.insert(&fresh).await.expect("insert fresh link");
+        assert_eq!(
+            links
+                .claim_for_reset(fresh.hash(), now)
+                .await
+                .expect("claim"),
+            Some(user)
         );
         links
-            .reset_password(user, link.hash(), PasswordHash::from_phc("accepted"), now)
+            .complete_reset(user, PasswordHash::from_phc("accepted"), now)
             .await
-            .expect("retry reset");
+            .expect("apply reset");
         assert!(
             credentials
                 .find(user)
@@ -1259,13 +1481,274 @@ mod postgres {
                 .expect("credential exists")
                 .is_email_verified()
         );
+    }
+}
+
+/// A cache server that does not answer may run the list's script once it
+/// does: its check says so, and refuses nothing.
+#[tokio::test]
+async fn the_revocation_scripts_check_tells_no_answer_from_a_refusal() {
+    // Nothing listens on port 1.
+    let connection = platform::cache::redis_connection("redis://127.0.0.1:1").expect("a valid URL");
+    let list = identity_infrastructure::RedisRevokedTokens::new(platform::cache::RedisCache::new(
+        "IDENTITY_CACHE_URL",
+        connection.clone(),
+        connection,
+    ));
+
+    let answer = list.check().await;
+
+    assert!(
+        matches!(answer, Err(platform::cache::Unchecked::NoAnswer { .. })),
+        "{answer:?}"
+    );
+}
+
+/// The same for the script that counts attempts.
+#[tokio::test]
+async fn the_attempt_scripts_check_tells_no_answer_from_a_refusal() {
+    // Nothing listens on port 1.
+    let connection = platform::cache::redis_connection("redis://127.0.0.1:1").expect("a valid URL");
+    let limits = identity_infrastructure::RedisAttemptLimiter::new(
+        platform::cache::RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection),
+    );
+
+    let answer = limits.check().await;
+
+    assert!(
+        matches!(answer, Err(platform::cache::Unchecked::NoAnswer { .. })),
+        "{answer:?}"
+    );
+}
+
+// The tests are in a module named after the integration whose service
+// they need, which CI selects them by (xtask/src/integrations.rs).
+mod redis {
+    use identity_domain::RevokedTokens;
+    use identity_infrastructure::{RedisAttemptLimiter, RedisRevokedTokens};
+    use kernel::TimeDelta;
+    use platform::cache::{RedisCache, Unchecked, redis_connection};
+    use uuid::Uuid;
+
+    /// The Valkey of `docker-compose.yml`, on the writer alone, as its
+    /// default user, who may run every command.
+    fn admin() -> RedisCache {
+        server("redis://localhost:6379")
+    }
+
+    fn server(url: &str) -> RedisCache {
+        let connection = redis_connection(url).expect("a valid URL");
+        RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
+    }
+
+    /// Adds a user of that Valkey, with the password `secret`, whom
+    /// `rules` limit, as an ACL may, and returns its name.
+    async fn limited_user(rules: &[&str]) -> String {
+        let name = format!("check-{}", Uuid::now_v7());
+        let mut command = ::redis::cmd("ACL");
+        command.arg("SETUSER").arg(&name).arg("on").arg(">secret");
+        for rule in rules {
+            command.arg(*rule);
+        }
+        let () = admin().command(command).await.expect("add the user");
+        name
+    }
+
+    async fn remove_user(name: &str) {
+        let mut command = ::redis::cmd("ACL");
+        command.arg("DELUSER").arg(name);
+        let _: i64 = admin().command(command).await.expect("remove the user");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_scripts_check_passes_where_the_server_runs_it() {
+        let list =
+            RedisRevokedTokens::with_prefix(admin(), format!("test:revoked:{}", Uuid::now_v7()));
+
+        list.check().await.expect("the script runs");
+    }
+
+    /// An ACL that refuses scripts, or the list's keys while it gives the
+    /// limits on attempts theirs: the check finds either out, as a refusal.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_scripts_check_finds_out_a_server_that_refuses_it() {
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        let without_scripts = limited_user(&["~*", "+@all", "-@scripting"]).await;
+        let other_keys = limited_user(&["~test:attempts:*", "+@all"]).await;
+        let mut answers = Vec::new();
+        for user in [&without_scripts, &other_keys] {
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let list = RedisRevokedTokens::with_prefix(server, prefix.clone());
+            answers.push((user.clone(), list.check().await));
+        }
+        remove_user(&without_scripts).await;
+        remove_user(&other_keys).await;
+
+        for (user, answer) in answers {
+            match answer {
+                Err(Unchecked::Refused { cache, error }) => {
+                    assert_eq!(&*cache, "IDENTITY_CACHE_URL");
+                    assert!(!error.contains("secret"), "{error}");
+                }
+                other => panic!("{user}: {other:?}"),
+            }
+        }
+    }
+
+    /// An ACL that lets the script write some kinds of the list's keys but
+    /// not the other: the check runs it on a key of each kind that the list
+    /// writes, a session's and a principal's, so it finds out either, and
+    /// passes where the ACL allows those two kinds and nothing else.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revocation_scripts_check_runs_it_on_each_kind_of_key_that_the_list_writes() {
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        // `[^p]*`: every key of the list but principals'; `[^s]*`, but
+        // sessions'.
+        let but_principals = limited_user(&[&format!("~{prefix}:[^p]*"), "+@all"]).await;
+        let but_sessions = limited_user(&[&format!("~{prefix}:[^s]*"), "+@all"]).await;
+        let the_lists_keys = limited_user(&[
+            &format!("~{prefix}:session:*"),
+            &format!("~{prefix}:principal:*"),
+            "+@all",
+        ])
+        .await;
+        let mut answers = Vec::new();
+        for user in [&but_principals, &but_sessions, &the_lists_keys] {
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let list = RedisRevokedTokens::with_prefix(server, prefix.clone());
+            answers.push(list.check().await);
+        }
+        for user in [&but_principals, &but_sessions, &the_lists_keys] {
+            remove_user(user).await;
+        }
+
+        let [principals, sessions, both] = &answers[..] else {
+            panic!("three answers: {answers:?}");
+        };
         assert!(
-            !links
-                .find(link.hash())
-                .await
-                .expect("read consumed link")
-                .expect("link exists")
-                .is_usable_for(TokenPurpose::ResetPassword, now)
+            matches!(principals, Err(Unchecked::Refused { .. })),
+            "a server that refuses principals' keys passed: {principals:?}"
+        );
+        assert!(
+            matches!(sessions, Err(Unchecked::Refused { .. })),
+            "a server that refuses sessions' keys passed: {sessions:?}"
+        );
+        assert_eq!(both, &Ok(()), "the list's own keys are enough");
+    }
+
+    /// The keys under `prefix`, with how long each has left, in
+    /// milliseconds: -1 for none.
+    async fn keys_under(prefix: &str) -> Vec<(String, i64)> {
+        let mut command = ::redis::cmd("KEYS");
+        command.arg(format!("{prefix}:*"));
+        let keys: Vec<String> = admin().command(command).await.expect("list the keys");
+        let mut left = Vec::new();
+        for key in keys {
+            let mut pttl = ::redis::cmd("PTTL");
+            pttl.arg(&key);
+            let millis: i64 = admin().command(pttl).await.expect("ask");
+            left.push((key, millis));
+        }
+        left
+    }
+
+    /// The check counts once, by a key of the counts' kind, a prefix and 64
+    /// hex digits, which lasts a second at most.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_attempt_scripts_check_passes_where_the_server_runs_it_and_counts_for_a_second() {
+        let prefix = format!("test:attempts:{}", Uuid::now_v7());
+        let limits = RedisAttemptLimiter::with_prefix(admin(), prefix.clone());
+
+        limits.check().await.expect("the script runs");
+
+        let keys = keys_under(&prefix).await;
+        let [(key, left)] = &keys[..] else {
+            panic!("one count: {keys:?}");
+        };
+        let hex = key.strip_prefix(&format!("{prefix}:")).unwrap_or_default();
+        assert!(
+            hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()),
+            "{key}"
+        );
+        assert!((1..=1_000).contains(left), "{key} lasts {left} ms");
+    }
+
+    /// An ACL that refuses scripts, one of the commands that the script
+    /// runs, or the counts' keys while it gives the list of revoked tokens
+    /// its own: the check finds each out, as a refusal, and leaves no
+    /// count behind, though a script that the server stops after its
+    /// `INCR` keeps it.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_attempt_scripts_check_finds_out_a_server_that_refuses_it() {
+        let prefix = format!("test:attempts:{}", Uuid::now_v7());
+        let mut users = vec![
+            limited_user(&["~*", "+@all", "-@scripting"]).await,
+            limited_user(&["~test:revoked:*", "+@all"]).await,
+        ];
+        for command in ["-get", "-incr", "-pttl", "-pexpire"] {
+            users.push(limited_user(&["~*", "+@all", command]).await);
+        }
+        let mut answers = Vec::new();
+        for user in &users {
+            let server = server(&format!("redis://{user}:secret@localhost:6379"));
+            let limits = RedisAttemptLimiter::with_prefix(server, prefix.clone());
+            answers.push((user.clone(), limits.check().await));
+        }
+        for user in &users {
+            remove_user(user).await;
+        }
+
+        for (user, answer) in answers {
+            match answer {
+                Err(Unchecked::Refused { cache, error }) => {
+                    assert_eq!(&*cache, "IDENTITY_CACHE_URL");
+                    assert!(!error.contains("secret"), "{error}");
+                }
+                other => panic!("{user}: {other:?}"),
+            }
+        }
+        let left = keys_under(&prefix).await;
+        assert!(left.is_empty(), "counts left behind: {left:?}");
+    }
+
+    /// A key on the list of revoked tokens that has no end, which only
+    /// someone writing to the server by hand can make, keeps it: listing it
+    /// for a while would let it lapse.
+    #[tokio::test]
+    #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
+    async fn the_revoked_tokens_script_never_gives_an_end_to_an_entry_that_has_none() {
+        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+        let server = RedisCache::new(
+            "the Valkey of docker-compose.yml",
+            connection.clone(),
+            connection,
+        );
+        let prefix = format!("test:revoked:{}", Uuid::now_v7());
+        let list = RedisRevokedTokens::with_prefix(server.clone(), prefix.clone());
+        let user = Uuid::now_v7();
+        let key = format!("{prefix}:principal:{user}");
+        // `::redis`, the crate: inside this module, `redis` is the module.
+        let mut set = ::redis::cmd("SET");
+        set.arg(&key).arg(1);
+        let () = server.command(set).await.expect("list the user for good");
+
+        let listed = list.revoke_principal(user, TimeDelta::minutes(1)).await;
+        let mut pttl = ::redis::cmd("PTTL");
+        pttl.arg(&key);
+        let left: i64 = server.command(pttl).await.expect("ask");
+        let mut del = ::redis::cmd("DEL");
+        del.arg(&key);
+        let _: i64 = server.command(del).await.expect("clean up");
+
+        listed.expect("list the user for a minute");
+        assert_eq!(
+            left, -1,
+            "listing the user for a minute gave the entry an end"
         );
     }
 }
