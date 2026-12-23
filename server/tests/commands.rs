@@ -197,26 +197,24 @@ mod binary {
         // Nothing answers there: the id is read before anything connects.
         let nowhere = "postgres://nobody@127.0.0.1:1/none";
 
-        // The second stands for an access token, given by mistake.
-        for given in ["ada@example.com", "header.payload.signature"] {
-            let output = bento(
-                &["grant-role", given, "admin"],
-                nowhere,
-                dir.path(),
-                dir.path(),
-            );
+        // Stands for an access token, given by mistake.
+        let token = "header.payload.signature";
+        // What to give instead.
+        let an_id = "The person reads their id with their own token, from GET /api/v1/users/me";
+        let a_role = "role names are 1 to 63 lower-case letters";
+        for (user, role, refused, says) in [
+            ("ada@example.com", "admin", "ada@example.com", an_id),
+            (token, "admin", token, an_id),
+            (NOBODY, token, token, a_role),
+        ] {
+            let output = bento(&["grant-role", user, role], nowhere, dir.path(), dir.path());
             let stderr = String::from_utf8_lossy(&output.stderr);
 
             assert_eq!(output.status.code(), Some(1), "{stderr}");
-            // What to give instead, and where the person reads it.
-            assert!(
-                stderr.contains("the first argument is not a user's id")
-                    && stderr.contains("GET /api/v1/users/me"),
-                "{stderr}"
-            );
-            // Not what was given, which a log may keep.
-            assert!(!stderr.contains(given), "{stderr}");
-            assert!(output.stdout.is_empty(), "{given}");
+            assert!(stderr.contains(says), "{stderr}");
+            // Not what it refused, which a log may keep.
+            assert!(!stderr.contains(refused), "{stderr}");
+            assert!(output.stdout.is_empty(), "{refused}");
             assert!(!stderr.contains("connecting to the databases"), "{stderr}");
         }
     }
@@ -1105,6 +1103,7 @@ mod binary {
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn grant_role_gives_the_role_to_the_user_with_the_id_and_to_no_address() {
         const ADA: &str = "01a23e7c-0000-7000-8000-000000000001";
+        const LOOK_ALIKE: &str = "01a23e7c-0000-7000-8000-000000000003";
         const ROLES_GIVEN: &str = "SELECT count(*) FROM access.role_assignments";
         let database = Database::create(
             "grant_role",
@@ -1121,7 +1120,8 @@ mod binary {
             &database,
             "INSERT INTO users.users (id, email, name, created_at) VALUES
                 ('01a23e7c-0000-7000-8000-000000000001', 'ada@example.com', 'Ada', now()),
-                ('01a23e7c-0000-7000-8000-000000000002', 'grace@example.com', 'Grace', now())",
+                ('01a23e7c-0000-7000-8000-000000000002', 'grace@example.com', 'Grace', now()),
+                ('01a23e7c-0000-7000-8000-000000000003', U&'ada\\200B@example.com', 'Ada', now())",
         );
 
         // A user has the address, and may not be its owner. The refusal does
@@ -1151,6 +1151,17 @@ mod binary {
                    AND given.principal_id = '01a23e7c-0000-7000-8000-000000000001'",
             ),
             1
+        );
+
+        // So does the id of someone whose address only looks like the
+        // person's: this one holds a zero-width space.
+        let look_alike = run(&["grant-role", LOOK_ALIKE, "admin"]);
+        let stderr = String::from_utf8_lossy(&look_alike.stderr);
+        assert!(look_alike.status.success(), "{stderr}");
+        let stdout = String::from_utf8_lossy(&look_alike.stdout);
+        assert!(
+            stdout.contains(r"ada\u{200b}@example.com has the admin role"),
+            "{stdout}"
         );
     }
 

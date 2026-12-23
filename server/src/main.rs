@@ -23,6 +23,7 @@
 use std::{error::Error as _, net::SocketAddr, sync::Arc};
 
 use access_application::Principal;
+use access_domain::RoleName;
 use anyhow::{Context, bail};
 use axum::http::{HeaderName, HeaderValue};
 use files_domain::BlobStore;
@@ -71,7 +72,7 @@ enum Command {
     Serve,
     Work,
     Migrate,
-    GrantRole { user: Uuid, role: String },
+    GrantRole { user: Uuid, role: RoleName },
     AttachPolicy { role: String, policy: String },
     DetachPolicy { role: String, policy: String },
 }
@@ -124,7 +125,8 @@ impl Command {
             Some("grant-role") => match (args.next(), args.next()) {
                 (Some(user), Some(role)) => Self::GrantRole {
                     user: user_id(&user)?,
-                    role,
+                    role: RoleName::parse(&role)
+                        .context("the second argument is not the name of a role")?,
                 },
                 _ => bail!("usage: bento grant-role <user-id> <role>"),
             },
@@ -620,7 +622,7 @@ async fn serve(modules: Modules, resources: Resources, config: &Config) -> anyho
 /// Gives the user with this id a role, acting as the system. This is how
 /// the first admin is made; after that, admins can use the API. It prints
 /// the user's address, so that an id that is another user's shows.
-async fn grant_role(modules: &Modules, id: Uuid, role: &str) -> anyhow::Result<()> {
+async fn grant_role(modules: &Modules, id: Uuid, role: &RoleName) -> anyhow::Result<()> {
     let user = modules
         .user_directory
         .find_user(id)
@@ -631,16 +633,18 @@ async fn grant_role(modules: &Modules, id: Uuid, role: &str) -> anyhow::Result<(
                  with their own token, from GET /api/v1/users/me"
             )
         })?;
+    // Anyone may have signed up with it: a character that is invisible, or
+    // looks like another, would make it pass for the person's. Each one that
+    // is not plain ASCII is printed by its number, as `\u{200b}`.
+    let address = user.email.escape_default();
+    let role = role.as_str();
     modules
         .access
         .assign_role
         .execute(&Actor::system(), Principal::User(user.id), role)
         .await
-        .with_context(|| format!("giving {} the {role:?} role", user.email))?;
-    println!(
-        "{} has the {role} role, from their next request.",
-        user.email
-    );
+        .with_context(|| format!("giving {address} the {role} role"))?;
+    println!("{address} has the {role} role, from their next request.");
     Ok(())
 }
 

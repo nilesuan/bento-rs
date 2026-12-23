@@ -89,7 +89,7 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 1. The person signs up: `printf '%s' "$PASSWORD" | jq -Rs '{email: "admin@example.com", name: "Admin", password: .}' | curl -s -i "$API/api/v1/auth/sign-up" -H 'content-type: application/json' -d @-` answers 201. With an identity provider, they call `GET /api/v1/users/me` once instead.
 2. A 409 with `users.email_taken` says only that an account has the address, not whose it is: someone else may have signed up with it. The person signs in to it with their own password, or, if they cannot, resets the password through the email sent to the address. A reset that answers 204 signs out whoever else was in the account, on every instance that shares the list of revoked tokens; after any other answer, request a new link and reset again. Where the instances share no list ([KI-20](known-issues.md)), wait `AUTH_ACCESS_TOKEN_TTL_SECS`, 15 minutes by default, before step 4. With an identity provider, which has the passwords, only an admin can free the address. Give the role first to someone whose own call works. They delete the user who has the address, [at the provider first, and here once that user's last token has expired](../guides/use-an-identity-provider.md#delete-a-user), and then the person calls again. Stop if none of these can be done.
 3. With their own token, the person reads the account's id: `GET /api/v1/users/me` answers 200 with the `id` and their address. They give the id to the operator in person, or over a channel where the operator knows that it is them. The operator never looks it up by address, in the database or in `GET /api/v1/users`: that finds whoever signed up with the address ([ADR 0100](../adr/0100-give-a-role-by-the-users-id-never-by-an-address.md)).
-4. `docker run --rm --env-file <env file> <image> grant-role <user-id> admin` prints "admin@example.com has the admin role, from their next request.", with the person's address. Stop on "no user has the id …". If it prints another address, the id was another user's: repeat steps 3 and 4 with the right one, then have the new admin take the role from the other user, as below.
+4. `docker run --rm --env-file <env file> <image> grant-role <user-id> admin` prints "admin@example.com has the admin role, from their next request.", with the person's address. Stop on "no user has the id …". If it prints another address, the id was another user's. A `\u{…}` stands for a character that is not plain ASCII, which may be invisible or look like another: unless the person's address has it, this is another address too. Repeat steps 3 and 4 with the right id. Then have the new admin take the role from the other user, as below, and undo what they did with it, as in step 4 of [a role given by address](#cybersecurity-procedure-selection).
 
 **Verify:** with their token, `GET /api/v1/jobs/dead?limit=1` answers 200, not 403. Undo with `DELETE /api/v1/users/<id>/roles/admin`. After a lockout, `attach-policy admin AdministratorAccess` or `detach-policy admin <policy>`, run as in step 4, repairs access. These commands and `grant-role` check no token and queue no job, so they run while the identity provider or RabbitMQ is down; they need Postgres.
 
@@ -265,7 +265,22 @@ Report vulnerabilities through [SECURITY.md](../../SECURITY.md). The [threat mod
 
   An id is a user's or a service account's: `GET /api/v1/users/{id}` or `GET /api/v1/service-accounts/{id}` finds it. If `authenticated`, `service` or `anonymous` holds the policy, every such caller is an admin, and the list does not show them. Revoke, and repair as in RB-02.
 - **A role given by address**, as `grant-role` gave them until [ADR 0100](../adr/0100-give-a-role-by-the-users-id-never-by-an-address.md), may have gone to someone who signed up with an address that is not theirs:
-  1. List the roles that commands gave: `psql "$DATABASE_URL" -c "SELECT changed_at, resource, principal_id FROM access.changes WHERE actor_kind = 'system' AND action = 'access:AssignRole' ORDER BY changed_at;"`.
+  1. List every role given, and each one held with no record of it, as an instance of a release before #43 left none:
+
+     ```sh
+     psql "$DATABASE_URL" <<'SQL'
+     SELECT changed_at, actor_kind, actor_id, split_part(resource, '/', 2) AS role, principal_id
+       FROM access.changes WHERE action = 'access:AssignRole'
+     UNION ALL
+     SELECT a.assigned_at, 'no record', NULL, r.name, a.principal_id
+       FROM access.role_assignments a JOIN access.roles r ON r.id = a.role_id
+       WHERE NOT EXISTS (SELECT 1 FROM access.changes c WHERE c.action = 'access:AssignRole'
+         AND c.principal_id = a.principal_id AND split_part(c.resource, '/', 2) = r.name)
+     ORDER BY changed_at;
+     SQL
+     ```
+
+     `system` is a command, which took an address until ADR 0100. `user` is an admin, whom `actor_id` names, and who may have looked the id up by address: ask them. Check each of these, and each one with no record.
   2. Have the person that each was meant for read their id with their own token, as in RB-02's step 3. It must be the `principal_id`. Have them say, too, whether they made the account themselves: if someone else did, and they took it back with a password reset after `changed_at`, someone else held the role until that reset, though the id is the same.
   3. Where the id is another, or the person cannot sign in, someone else holds the role now. Take it away with `DELETE /api/v1/users/<principal_id>/roles/<role>`, and have the person take the account back, as in RB-02's step 2. Where no other admin can act, the account comes first.
   4. Where someone else holds the role, held it, or may have, read what the account did until the person took it back, at `GET /api/v1/audit/changes?actor=<principal_id>&limit=100`, then each next page with `&after=<nextCursor>`, and undo it. An admin can have given roles and policies to others, and made service accounts and client secrets: read what each of those did too, the same way. Then list the admins, as for an unknown admin, above. What they read is not recorded.
