@@ -1187,7 +1187,7 @@ mod dead_jobs {
         ChangeLog,
         authorization::{DELETE_DEAD_JOB, RETRY_DEAD_JOB, dead_job},
     };
-    use kernel::{Action, Actor, Change, ChangeFilter};
+    use kernel::{Action, Actor, Change, ChangeFilter, CursorKey as _};
     use uuid::Uuid;
 
     use super::*;
@@ -1201,6 +1201,7 @@ mod dead_jobs {
             records_who_retried_and_deleted_dead_jobs,
             lists_dead_jobs_newest_first_all_or_of_one_kind,
             pages_through_dead_jobs_of_a_kind_both_ways,
+            a_cursor_from_before_4714_bc_is_older_than_every_dead_job,
             a_new_dead_job_does_not_move_the_next_page,
             forgets_those_that_died_before_a_time_the_first_first,
             passes_over_the_kinds_it_keeps_however_old,
@@ -1617,6 +1618,28 @@ mod dead_jobs {
         assert_eq!(tie.items(), &all[1..2], "back before a tie, by id");
         let last = page(PageRequest::last(2)).await;
         assert_eq!(last.items(), &all[3..]);
+    }
+
+    /// A client can make up a cursor, with a time that Postgres refuses:
+    /// one from before 4714 BC. No job died before it.
+    async fn a_cursor_from_before_4714_bc_is_older_than_every_dead_job(
+        dead_jobs: &dyn DeadJobRepository,
+    ) {
+        let all = five_dead_jobs(dead_jobs).await;
+        let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+        let page = |request: Result<PageRequest, AppError>| async move {
+            dead_jobs
+                .list(Some(DELETE_CONTENT), request.expect("a valid page"))
+                .await
+                .expect("list")
+        };
+
+        let after = page(PageRequest::after(cursor.clone(), 2)).await;
+        assert!(after.items().is_empty() && !after.has_next());
+
+        let before = page(PageRequest::before(cursor, 2)).await;
+        assert_eq!(before.items(), &all[3..], "the oldest");
+        assert!(before.has_previous(), "newer ones come before them");
     }
 
     async fn a_new_dead_job_does_not_move_the_next_page(dead_jobs: &dyn DeadJobRepository) {
