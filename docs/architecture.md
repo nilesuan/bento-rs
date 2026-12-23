@@ -479,6 +479,8 @@ flowchart LR
 
 In memory, each module's cache holds at most 10,000 entries (`MemoryCache::DEFAULT_CAPACITY`). A full one makes room by dropping its expired entries, or else the one closest to expiring.
 
+To add a cache, follow [Cache what a module reads](guides/cache-what-a-module-reads.md), which also says which of the common caching strategies fit.
+
 ## Errors
 
 One error type, `kernel::AppError`, flows from ports through use cases to the transports. It carries a kind, a stable code (`users.email_taken`) and a message ([ADR 0006](adr/0006-one-error-model.md)).
