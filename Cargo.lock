@@ -10,7 +10,7 @@ checksum = "fe438c63458706e03479442743baae6c88256498e6431708f6dfc520a26515d3"
 
 [[package]]
 name = "access-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "access-application",
  "async-graphql",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "access-application"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "access-contracts",
  "access-domain",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "access-contracts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "access-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "access-infrastructure"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "access-domain",
  "async-trait",
@@ -493,7 +493,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audit-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-graphql",
  "audit-application",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "audit-application"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "audit-domain",
  "kernel",
@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "audit-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kernel",
 ]
@@ -1801,7 +1801,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "features-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1815,7 +1815,7 @@ dependencies = [
 
 [[package]]
 name = "features-application"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "features-domain",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "features-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -1839,7 +1839,7 @@ dependencies = [
 
 [[package]]
 name = "features-infrastructure"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "features-domain",
@@ -1868,7 +1868,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "files-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "files-application"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "files-domain",
@@ -1898,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "files-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "files-infrastructure"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "files-domain",
@@ -2573,7 +2573,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
 name = "identity-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -2592,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "identity-application"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "identity-contracts",
@@ -2606,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "identity-contracts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -2615,7 +2615,7 @@ dependencies = [
 
 [[package]]
 name = "identity-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2630,7 +2630,7 @@ dependencies = [
 
 [[package]]
 name = "identity-infrastructure"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -2782,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "jobs-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -2798,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "jobs-application"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "jobs-domain",
@@ -2811,7 +2811,7 @@ dependencies = [
 
 [[package]]
 name = "jobs-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "jobs-infrastructure"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2882,7 +2882,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3167,7 +3167,7 @@ dependencies = [
 
 [[package]]
 name = "notifications-application"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -3181,7 +3181,7 @@ dependencies = [
 
 [[package]]
 name = "notifications-contracts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -3190,7 +3190,7 @@ dependencies = [
 
 [[package]]
 name = "notifications-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -3201,7 +3201,7 @@ dependencies = [
 
 [[package]]
 name = "notifications-infrastructure"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "orders-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -3615,7 +3615,7 @@ dependencies = [
 
 [[package]]
 name = "orders-application"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -3627,7 +3627,7 @@ dependencies = [
 
 [[package]]
 name = "orders-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -3637,7 +3637,7 @@ dependencies = [
 
 [[package]]
 name = "orders-infrastructure"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -3929,7 +3929,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -4875,7 +4875,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "access-api",
  "access-application",
@@ -5976,7 +5976,7 @@ checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
 name = "users-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -5991,7 +5991,7 @@ dependencies = [
 
 [[package]]
 name = "users-application"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -6006,7 +6006,7 @@ dependencies = [
 
 [[package]]
 name = "users-contracts"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -6015,7 +6015,7 @@ dependencies = [
 
 [[package]]
 name = "users-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -6026,7 +6026,7 @@ dependencies = [
 
 [[package]]
 name = "users-infrastructure"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
@@ -6301,7 +6301,7 @@ dependencies = [
 
 [[package]]
 name = "web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-graphql",
  "axum",
@@ -6647,7 +6647,7 @@ checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proc-macro2",
  "serde",
