@@ -2,7 +2,7 @@
 
 These instructions add to [the root's AGENTS.md](../AGENTS.md), whose [rules](../AGENTS.md#rules) apply here too: "rule 13" below is one of them. The [identity](identity/AGENTS.md), [access](access/AGENTS.md) and [notifications](notifications/AGENTS.md) modules add rules of their own.
 
-`users` and `orders` are the examples that show every pattern: copy from them. `orders` shows private data, ownership, and policies with conditions.
+Copy from the examples: `orders` shows private data, ownership, and policies with conditions.
 
 ## A module's layers
 
@@ -25,11 +25,11 @@ modules/<module>/
 First settle, in the issue, what [docs/decide-first.md](../docs/decide-first.md) asks. Then:
 
 1. **Domain**: add the behaviour to the entity. Add any new error variant together with its code in the `From<…Error> for AppError` impl. Add a port method if you need new data. Declare the use case's action in `authorization.rs` (see "Add an action or a policy").
-2. **Infrastructure**: implement new port methods in every adapter of the port (`postgres.rs`, `memory.rs`, and for contents also `local.rs` and `s3.rs`). Add a migration if the schema changes.
+2. **Infrastructure**: implement new port methods in every adapter of the port (rule 12). Add a migration if the schema changes.
 3. **Application**: add `src/<verb_noun>.rs` with a `VerbNoun` struct, `new(…)` and `async fn execute(&self, actor: &Actor, …) -> Result<_, AppError>` that checks the actor first (rule 13), plus unit tests that use the in-memory adapters and `kernel::testing::FakeAuthorizer`: what the use case asks (`asked()`), and what a caller gets when the answer is no (403, or the 404 of someone's data; 401 when anonymous). Register it in `<Module>UseCases`.
-4. **API**: add a handler in `rest.rs` (take `CurrentActor`, or `CurrentUser` before the `Bytes` body extractor for a handler that reads a large body, so a caller who is not a user is refused before the body is read, as the file upload handler does ([ADR 0097](../docs/adr/0097-refuse-an-upload-with-no-user-before-reading-its-body.md)); `#[utoipa::path]`, `routes!`), a field in `graphql.rs` (use `graphql_actor(ctx)`) and wire types in `dto.rs` (`ToSchema`).
-5. **Tests**: end to end in `server/tests/api/`, with a row in its `refusals.rs` for each action that the new route and field ask for. A new port method gets checks in the port's contract, `infrastructure/tests/contract.rs`, which runs them against every adapter, Postgres included.
-6. If the API changed, run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` and commit what it rewrites.
+4. **API**: add a handler in `rest.rs` (take `CurrentActor`, or, where the body may be large, `CurrentUser` before `Bytes`, so that a caller who is not a user is refused before it is read ([ADR 0097](../docs/adr/0097-refuse-an-upload-with-no-user-before-reading-its-body.md)); `#[utoipa::path]`, `routes!`), a field in `graphql.rs` (use `graphql_actor(ctx)`) and wire types in `dto.rs` (`ToSchema`).
+5. **Tests**: end to end in `server/tests/api/`, with a row in its `refusals.rs` for each action that the new route and field ask for. A new port method gets checks in the port's contract (rule 12).
+6. If the API changed, update the GraphQL and OpenAPI snapshots, and commit them.
 
 Walkthrough with code: [the guide](../docs/guides/add-a-use-case.md).
 
@@ -44,7 +44,7 @@ A migration runs while the previous release is still serving, and that release m
 5. **Validate later.** Add a `CHECK` or foreign key to an existing table `NOT VALID`, and `VALIDATE CONSTRAINT` in a later migration. `NOT VALID` still checks new writes, so the running release must already write only rows that pass.
 6. **Change many rows from a job**, in batches, never with an `UPDATE` or `DELETE` in a migration.
 7. **Run `cargo xtask migrations`**, and fix what it reports. Write a `-- safe: <reason>` or a `-- safe to wait: <reason>` comment, which overrides a rule, only with a reason that the person you work for has confirmed, never just to pass the check.
-8. **Deploying.** In deployment configuration that you write, run `bento migrate` as its own step before the rollout, and instances with `DATABASE_RUN_MIGRATIONS=false`. Never write a down migration, or undo one by hand: roll back the code, and fix forward.
+8. **Deploying.** In deployment configuration that you write, migrate in a step of its own before the rollout, and run instances with `DATABASE_RUN_MIGRATIONS=false` ([how](../docs/guides/change-the-database-schema.md#releasing)). Never write a down migration, or undo one by hand: roll back the code, and fix forward.
 
 ## Page a list
 
@@ -54,14 +54,14 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 1. Declare the action in the checking module's `domain/src/authorization.rs` (`pub const EXPORT_ORDERS: Action = Action::new("orders:ExportOrders");`), add it to `MODULE_ACCESS.actions`, ask for it in the use case, and add its row to `server/tests/api/refusals.rs`: CI fails without one. A new kind of resource goes in `resource_types`, with a function that names one with `kernel::urn`; a new fact that policies may test goes in `condition_keys`.
 2. To let users do it by default, allow it in a built-in policy: a JSON file in `domain/policies/`, listed in `MODULE_ACCESS.policies` with the roles it is attached to (`attach_to`). Every signed-in user holds `authenticated`, every service account `service`, and callers without a token `anonymous`. The next startup installs the change. Admins hold `AdministratorAccess`, which allows everything.
-3. The rest is run-time data. Admins write policies, roles and groups, attach policies to them and to principals, give roles, and fill groups, through the API ([its routes](../docs/architecture.md#http-surface)) or `bento grant-role`. Changes apply from the caller's next request.
+3. The rest is run-time data: admins write policies, roles and groups, and say who holds them, through the API ([its routes](../docs/architecture.md#http-surface)). Changes apply from the caller's next request.
 
 ## Put a feature behind a flag
 
 1. **Declare it** in the module's `domain/src/features.rs`, and add it to `FEATURES`: `pub const EXPORT_ORDERS: Feature = Feature::new("orders:ExportOrders", "What turning it on changes.");`. A module's first feature also needs `pub mod features;` in `domain/src/lib.rs`, and its `FEATURES` in `feature_catalog()` in `server/src/modules.rs`.
 2. **Ask in the use case**, never in a handler, resolver or adapter. The use case takes `features: Arc<dyn FeatureFlags>`, which `server` passes to the module's `<Module>UseCases::new`, and starts with `self.features.require(actor, EXPORT_ORDERS).await?`. To change only part of what it does, branch on `self.features.is_on(actor, EXPORT_ORDERS).await`, and leave the code for off as it was.
-3. **Test both sides** with `kernel::testing::FakeFeatures`, `off()` and `on(&[EXPORT_ORDERS])`, as [testing](../docs/testing.md#writing-tests) says. End to end, an admin turns the feature on first (`PUT /api/v1/features/orders:ExportOrders`), as in `server/tests/api/features.rs`.
-4. **Release it** at run time. An admin sets who it is on for with `PUT /api/v1/features/{name}`: `{"users": ["<id>"]}`, then `{"percent": 10}`, then `{"everyone": true}`; `{}` turns it off. Changes apply from the next request. Clients learn what is on for them from `GET /api/v1/features/enabled`.
+3. **Test both sides** with `kernel::testing::FakeFeatures`, and end to end, where an admin turns the feature on first, as [testing](../docs/testing.md#writing-tests) says.
+4. **Release it** at run time: an admin sets who it is on for, such as a few users, then a share of them all, then everyone ([rollouts](../docs/architecture.md#rollouts)).
 5. **Remove it** once it is on for everyone and has proved itself: delete the feature and its checks, and keep the code for on. Its name stays retired.
 
 ## Run work in the background
@@ -74,9 +74,9 @@ A module with users' data has an idempotent `kernel::UserEraser` in `server`'s `
 
 ## Add or swap an adapter
 
-1. Implement the port in `modules/<module>/infrastructure/src/<adapter>.rs`, such as an `AzureBlobStore` for `files_domain::BlobStore`, and export it from `lib.rs`.
-2. Add it to the port's contract, `infrastructure/tests/contract.rs`: one more line in `kernel::contract_tests!`, with the attributes it needs (for a service, [its integration's](../docs/testing.md#writing-tests) name and `#[ignore]`) and its constructor. It may replace the others once it passes every check.
-3. Choose it in `server`: `src/main.rs` builds the adapters that depend on configuration (`blob_store`, the email sender, the job queue), `src/modules.rs` the rest. Add its settings to `platform::config` and `.env.example`.
+1. Implement the port in `infrastructure/src/<adapter>.rs`, and export it from `lib.rs` ([those that swap today](../docs/architecture.md#swapping-an-adapter)).
+2. Add it to the port's contract (rule 12): one more line in `kernel::contract_tests!`, with the attributes it needs (for a service, [its integration's](../docs/testing.md#writing-tests) name and `#[ignore]`) and its constructor. It may replace the others once it passes every check.
+3. Choose it in `server` (rule 5). Add its settings to `platform::config` and `.env.example`.
 
 ## Cache something
 
@@ -88,4 +88,4 @@ Follow [the guide](../docs/guides/add-a-module.md): copy `modules/orders`, give 
 
 ## Record what happens
 
-Record with `tracing`, in any layer: events, and spans with `#[tracing::instrument(name = "…", skip_all, fields(…))]`. Metrics use OpenTelemetry's API, in adapters and `server` only, with attributes of few values. Never record a secret or personal data. Span and metric names are promised: [list new ones](../docs/guides/observability.md#record-your-own).
+Record with `tracing`, in any layer: events, and spans with `#[tracing::instrument(name = "…", skip_all, fields(…))]`. Never call a vendor's SDK, such as Sentry's: `platform::telemetry` decides where it goes. Metrics use OpenTelemetry's API, in adapters and `server` only, with attributes of few values. Never record a secret or personal data. Span and metric names are promised: [list new ones](../docs/guides/observability.md#record-your-own).
