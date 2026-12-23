@@ -269,7 +269,8 @@ mod binary {
             bento_with(args, &database.url, dir.path(), &files, &env)
         };
         let grant_role = ["grant-role", "nobody@example.com", "admin"];
-        let listed = format!("{},{}", "hunter2".repeat(5), "secret".repeat(6));
+        let one = "hunter2".repeat(5);
+        let two = format!("{one},{}", "secret".repeat(6));
         let says = "AUTH_JWT_PREVIOUS_SECRETS is set";
 
         let migrate = run(&["migrate"], "hunter2");
@@ -278,13 +279,15 @@ mod binary {
         assert_eq!(warnings(&stdout_lines(&migrate), says), 0);
 
         // Through startup, with every module wired, to its own error.
-        for (previous, warned) in [(listed.as_str(), 1), ("", 0)] {
+        for (previous, listed) in [(one.as_str(), 1), (two.as_str(), 2), ("", 0)] {
             let grant = run(&grant_role, previous);
             let stderr = String::from_utf8_lossy(&grant.stderr);
             assert!(stderr.contains("no user has the email"), "{stderr}");
             let lines = stdout_lines(&grant);
+            let warned = usize::from(listed > 0);
             assert_eq!(warnings(&lines, says), warned, "{lines:#?}");
-            assert_eq!(warnings(&lines, r#""listed":2"#), warned, "{lines:#?}");
+            let how_many = format!(r#""listed":{listed}"#);
+            assert_eq!(warnings(&lines, &how_many), warned, "{lines:#?}");
             let shown = lines.iter().any(|line| line.contains("hunter2"));
             assert!(!shown, "never the secret");
         }
