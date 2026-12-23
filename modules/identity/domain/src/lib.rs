@@ -26,6 +26,8 @@ pub mod authorization;
 mod credential;
 mod error;
 mod external;
+pub mod jobs;
+mod late_listing;
 mod one_time;
 mod password;
 mod ports;
@@ -39,6 +41,7 @@ pub use attempts::{
 pub use credential::Credential;
 pub use error::IdentityError;
 pub use external::{ExternalClaims, ExternalIdentity};
+pub use late_listing::late_listing_ms;
 pub use one_time::{OneTimeToken, TokenPurpose};
 pub use password::{Password, PasswordHash};
 pub use ports::{
