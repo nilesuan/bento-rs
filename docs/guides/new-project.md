@@ -71,11 +71,11 @@ While step 3's restart rolls through, an instance still on the old settings refu
 
 To go back before step 5, swap the two settings' values, and restart every instance: restoring the old `AUTH_JWT_SECRET` alone leaves it in both, and the server does not start. Then do steps 4 to 6 with the two secrets' parts exchanged: until step 5 removes it from the list, the new secret is still accepted.
 
-**An emergency replacement**, after a departure or a leak:
+**An emergency replacement**, after a departure or a leak. If someone may have used the secret, start with the runbook's steps for [a leaked secret](../product/runbook.md#cybersecurity-procedure-selection): they shut that person out first, and then find and undo what was done with it, which outlives it.
 
 1. Set `AUTH_JWT_SECRET` to a new secret, and unset `AUTH_JWT_PREVIOUS_SECRETS`, so that no older one is accepted either. If `AUTH_ATTEMPTS_KEY` is unset, or holds a value that was exposed too, such as the old secret or an earlier one, give it a new value in the same step, and the counts start again; otherwise they go on.
 2. Restart every instance at once. Every token that the old secret signed is refused from then on, and its clients refresh, unless their session was ended meanwhile.
-3. Check that every instance has the new settings, in the same way. After a leak, follow the rest of [RB-08](../product/runbook.md#rb-08-rotate-a-secret) too.
+3. Check that every instance has the new settings, in the same way.
 
 **Without a cache server** for the identity module, neither `IDENTITY_CACHE_URL` nor `CACHE_URL`, the list of revoked tokens and the counts of attempts are in the server's memory, and begin again as it starts. Any restart, a rotation's included, then refuses the access tokens issued before it, whose clients refresh once, and starts every count again ([ADR 0026](../adr/0026-revoke-access-tokens.md), [ADR 0038](../adr/0038-limit-attempts.md)). With more than one instance, you need the cache server anyway.
 
