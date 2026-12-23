@@ -484,8 +484,10 @@ mod tests {
             harness.session_of(&last.access_token),
         ];
         expected.sort();
-        let earlier = harness.session_of(&before.access_token);
-        assert_eq!(sessions, expected, "and not {earlier}, a second earlier");
+        assert_eq!(
+            sessions, expected,
+            "the sessions of the last 61 minutes, and not the one a second earlier"
+        );
         let old_session = harness
             .accounts
             .refresh_session
