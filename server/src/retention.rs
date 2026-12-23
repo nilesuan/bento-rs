@@ -806,6 +806,10 @@ mod tests {
             unreachable!("a sweep only deletes")
         }
 
+        async fn count(&self) -> Result<u64, AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
         async fn delete(&self, _: JobId, _: &kernel::Change) -> Result<(), AppError> {
             unreachable!("a sweep only deletes")
         }

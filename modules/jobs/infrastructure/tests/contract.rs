@@ -17,7 +17,8 @@
 mod support;
 
 use jobs_domain::{
-    ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys,
+    Backlog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob, UniqueKey,
+    UniqueKeys,
 };
 use jobs_infrastructure::{
     InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys, PgDeadJobRepository,
@@ -57,6 +58,8 @@ mod queue {
             pushing_a_job_again_does_not_fail,
             push_says_whether_a_job_pushed_while_claimed_runs_again,
             claims_made_at_once_take_every_job,
+            the_backlog_is_the_jobs_that_are_due,
+            a_claimed_job_is_in_the_backlog_again_once_its_lease_runs_out,
         ];
 
         #[tokio::test]
@@ -134,6 +137,22 @@ mod queue {
 
         async fn push(&self, job: &QueuedJob) {
             self.queue.push(job).await.expect("push");
+        }
+
+        /// What waits now, which is to be `due` jobs. A broker may count a
+        /// moment late, so a live queue is asked again for up to five
+        /// seconds.
+        async fn backlog_of(&self, due: u64) -> Backlog {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let backlog = self.queue.backlog(self.now()).await.expect("backlog");
+                let is_live = matches!(self.time, Time::Live);
+                if backlog.due == due || !is_live || tokio::time::Instant::now() > deadline {
+                    assert_eq!(backlog.due, due, "{backlog:?}");
+                    return backlog;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
 
         /// Claims up to `limit` jobs, leased for [`LEASE`].
@@ -581,6 +600,38 @@ mod queue {
                 "nothing added, as it said"
             );
         }
+    }
+
+    async fn the_backlog_is_the_jobs_that_are_due(queue: &Queue) {
+        let empty = queue.backlog_of(0).await;
+        let now = queue.now();
+        for seconds in [10, 30, 20] {
+            queue.push(&job_at(now - TimeDelta::seconds(seconds))).await;
+        }
+        queue.push(&job_at(now + TimeDelta::days(1))).await;
+
+        let waiting = queue.backlog_of(3).await;
+
+        // A broker that keeps its own time cannot say for how long.
+        if matches!(queue.time, Time::Told(_)) {
+            assert_eq!(empty.longest_wait, Some(TimeDelta::zero()), "none waits");
+            // To the millisecond: Postgres keeps no nanoseconds.
+            let wait = waiting.longest_wait.map(|wait| wait.num_milliseconds());
+            assert_eq!(wait, Some(30_000), "the one due the longest");
+        } else {
+            assert_eq!((empty.longest_wait, waiting.longest_wait), (None, None));
+        }
+    }
+
+    async fn a_claimed_job_is_in_the_backlog_again_once_its_lease_runs_out(queue: &Queue) {
+        queue.push(&job_at(queue.now())).await;
+        queue.backlog_of(1).await;
+        let claimed = queue.claim_all_leased(1, 10, WAIT).await;
+        assert_eq!(claimed.len(), 1);
+
+        queue.backlog_of(0).await;
+        queue.wait(WAIT).await;
+        queue.backlog_of(1).await;
     }
 
     /// Postgres and memory never hand one job to two claims. A standard SQS
@@ -1332,6 +1383,7 @@ mod dead_jobs {
             a_new_dead_job_does_not_move_the_next_page,
             forgets_those_that_died_before_a_time_the_first_first,
             passes_over_the_kinds_it_keeps_however_old,
+            counts_the_dead_jobs_of_every_kind,
         ];
 
         #[tokio::test]
@@ -1467,6 +1519,19 @@ mod dead_jobs {
             Some(erasure),
             "kept, however old"
         );
+    }
+
+    async fn counts_the_dead_jobs_of_every_kind(dead_jobs: &dyn DeadJobRepository) {
+        let now = SystemClock.now();
+        assert_eq!(dead_jobs.count().await.expect("count"), 0);
+        let one = dead_at(DELETE_CONTENT, now);
+        dead_jobs.insert(&one).await.expect("insert");
+        assert_eq!(dead_jobs.count().await.expect("count"), 1);
+        let other = dead_at(ERASE_USER_DATA, now);
+        dead_jobs.insert(&other).await.expect("insert");
+        assert_eq!(dead_jobs.count().await.expect("count"), 2);
+        assert!(dead_jobs.forget(&one).await.expect("forget"));
+        assert_eq!(dead_jobs.count().await.expect("count"), 1);
     }
 
     async fn keeps_finds_and_deletes_dead_jobs(dead_jobs: &dyn Store) {

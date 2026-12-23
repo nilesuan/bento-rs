@@ -191,7 +191,7 @@ What every queue promises is less than Postgres keeps, so code must not count on
    AWS_REGION=eu-west-1
    ```
    Credentials are read as every AWS SDK reads them: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, or the instance, task or pod role.
-3. **Allow** `sqs:SendMessage`, `sqs:ReceiveMessage` and `sqs:DeleteMessage` on the queue: the API instances send, and the workers do all three. A queue encrypted with a key of your own also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key. Allow nobody else to send: a worker runs whatever job a message holds, so sending to the queue is as powerful as writing to the jobs module's tables.
+3. **Allow** `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:GetQueueAttributes` on the queue: the API instances send, the workers do the first three, and both ask how many jobs wait, where metrics are exported. A queue encrypted with a key of your own also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key. Allow nobody else to send: a worker runs whatever job a message holds, so sending to the queue is as powerful as writing to the jobs module's tables.
 4. **A redrive policy is optional.** It moves away messages that hold no job, which a worker logs and leaves alone. Its `maxReceiveCount` must be higher than the most tries of any kind of job: 10 by default, 12 for `identity:ListRevokedTokens` and 20 for `users:EraseUserData`, so above 20 in the template. Otherwise SQS moves a job to its own dead-letter queue before the job has had all its tries, and admins never see it.
 5. **Keep the retention period** (4 days by default) longer than any backlog you expect. A message that waits longer is lost. Retries and long waits send new messages, so only jobs that no worker reaches are at risk.
 
@@ -208,6 +208,7 @@ What differs from Postgres:
 - **Tries.** They come from SQS's count of how often it has handed a message out, which SQS calls approximate.
 - **Long waits.** A job due more than 15 minutes ahead is sent again every 15 minutes until its time, at no cost in tries.
 - **Polling.** An idle worker keeps one long poll open, so it asks SQS for jobs about once a second: some 2.6 million requests a month for each idle instance.
+- **Watching.** `jobs.due.count` is SQS's own count, approximate and perhaps a minute or more behind, and there is no `jobs.due.longest_wait`: CloudWatch has `ApproximateAgeOfOldestMessage`.
 
 ### RabbitMQ
 
@@ -245,6 +246,7 @@ What differs from Postgres:
 - **Tries.** Each time RabbitMQ has a job back counts as a try: a lease that ran out, a worker that stopped, a consumer timeout, or a claim that failed and gave back what it took. RabbitMQ counts them in its `x-acquired-count` header.
 - **Polling.** A worker takes jobs one message at a time, and asks about once a second when the queue is empty.
 - **Outages.** When the connection drops, a worker opens another at its next claim, and the jobs it held go back in the queue. Until the broker answers, lapin, the AMQP client, logs errors of its own beside the worker's.
+- **Watching.** RabbitMQ does not say for how long a job has waited, so there is no `jobs.due.longest_wait`: a `jobs.due.count` that stays above zero says that the workers do not keep up.
 
 ### Switching queues
 
@@ -267,6 +269,6 @@ It is kept, with its payload, how many times it was tried, and its last error an
 
 GraphQL has the same as `deadJobs`, `deadJob`, `retryDeadJob` and `deleteDeadJob`. To share them, attach `JobsReadOnlyAccess` or `JobsFullAccess` to a role. To give a team only its module's jobs, write a policy with a condition on `jobs:Kind`, such as `"StringLike": { "jobs:Kind": "files:*" }`. The list shows each job's payload and error, as reading it does, so it needs `jobs:GetDeadJob` as well as `jobs:ListDeadJobs`, under the same condition, for each kind on the page. A page that holds a kind the caller may not read is refused: REST returns HTTP 403, and GraphQL returns HTTP 200 with an error whose `extensions.code` is `FORBIDDEN`. Such a team lists its own kinds one at a time, with `?kind=files:DeleteContent` over REST or by passing `kind: "files:DeleteContent"` to `deadJobs` over GraphQL. This gives the initial authorization check the kind ([ADR 0071](../adr/0071-ask-about-each-item-a-list-returns.md)). A `Deny` of `jobs:ListDeadJobs` alone does not stop `jobs:GetDeadJob`: deny both, or the kind it hides from the list can still be read by id.
 
-A job that dies is logged at `ERROR`, so it reaches Sentry: as `job <kind>` when a try killed it. Each try is a trace of its own, named `job <kind>` and linked to the request that queued the job, and its duration goes into `jobs.try.duration`, by `job.kind` and `outcome`. A rising count of `outcome=dead` is worth an alert ([observability](observability.md)).
+A job that dies is logged at `ERROR`, so it reaches Sentry: as `job <kind>` when a try killed it. Each try is a trace of its own, named `job <kind>` and linked to the request that queued the job, and its duration goes into `jobs.try.duration`, by `job.kind` and `outcome`. Two things are worth an alert ([observability](observability.md#what-is-recorded)): dead jobs, which `jobs.dead.count` counts until an admin deals with them or their retention period ends, and jobs that no worker takes, by `jobs.due.longest_wait` and `jobs.due.count`.
 
 Not every dead job is worth a retry. A `notifications:SendEmail` job that died after its email was given up on sends nothing when it is retried, since the email's body is gone: its user asks for another link ([RB-06](../product/runbook.md#rb-06-email-that-is-not-delivered)).

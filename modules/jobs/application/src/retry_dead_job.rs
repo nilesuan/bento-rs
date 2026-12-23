@@ -100,7 +100,7 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use jobs_domain::ClaimedJob;
+    use jobs_domain::{Backlog, ClaimedJob};
     use jobs_infrastructure::InMemoryJobQueue;
     use kernel::{
         Author, FixedClock, Timestamp,
@@ -206,6 +206,10 @@ mod tests {
             since: Option<Timestamp>,
         ) -> Result<(), AppError> {
             self.queue.pass_over(job, run_at, since).await
+        }
+
+        async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError> {
+            self.queue.backlog(now).await
         }
     }
 

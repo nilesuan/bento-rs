@@ -18,8 +18,8 @@ This plan lists what the template's code records, where it can send it, and what
 
 1. **Are API requests answered in time?** The request span and `http.server.request.duration`, by route; `the request failed`; `internal error`. Over GraphQL, where a failed operation answers 200, the operation's span and `api.graphql.operation.duration`, by type and `error.type`.
 2. **Can people sign in?** The same, for the sign-in and refresh routes; with an identity provider, its key warnings.
-3. **Do emails leave?** `jobs.try.duration` with the `job.kind` `notifications:SendEmail`, since a job sends each email (#56), and the job events, whose error names the email that a try did not send; the reason is in its `last_error`, since a mail server's reply can repeat the address. While the provider refuses the sender, `the email provider refuses the sender: …` says so, and emails wait (#204). Two more events tell of emails without a job: `could not queue the job that sends an email; …` and `emails that no job had sent …`.
-4. **Do background jobs finish?** The `job <kind>` span, `jobs.try.duration` and the job events.
+3. **Do emails leave?** `jobs.try.duration` with the `job.kind` `notifications:SendEmail`, since a job sends each email (#56), and the job events, whose error names the email that a try did not send; the reason is in its `last_error`, since a mail server's reply can repeat the address. While the provider refuses the sender, `the email provider refuses the sender: …` says so, and emails wait (#204). Two more events tell of emails without a job: `could not queue the job that sends an email; …` and `emails that no job had sent …`. The emails that wait for a worker are among the jobs of `jobs.due.count`.
+4. **Do background jobs finish?** The `job <kind>` span, `jobs.try.duration` and the job events. When too few workers run, or none, `jobs.due.count` and `jobs.due.longest_wait`; and for the jobs that an admin has yet to deal with, `jobs.dead.count`.
 5. **Do uploads and downloads work?** The request signals for the files routes.
 6. **Do the dependencies answer?** Only indirectly: readiness, cache, flag and broker warnings, slow SQL.
 7. **How often is a feature asked for, and on, before its flag goes?** `features.checks`, by feature and answer, also of a caller who is then refused. Whether it is on for everyone, its rollout says (`GET /api/v1/features`).
@@ -56,6 +56,9 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | `http.server.request.duration` | histogram, `s` | `http.request.method`, `url.scheme`, `http.response.status_code`, `http.route`, `error.type` | each request that returns, the timeout's 503s included; not one whose handler panics, nor the probes that `bento work` answers. Buckets from 0.005 to 10 | [HTTP server metrics]: Stable | [observability.rs] |
 | `api.graphql.operation.duration` | histogram, `s` | `graphql.operation.type`, `error.type` | each GraphQL operation, whether or not it fails; not one cut short, by its request's timeout or by a caller that leaves, nor one whose resolver panics. Buckets from 0.005 to 10 | None | [graphql_telemetry.rs] |
 | `jobs.try.duration` | histogram, `s` | `job.kind`, `outcome` | each try whose end is recorded; not a job that dies when claimed. Buckets from 0.005 to 300 | None | [jobs.rs] |
+| `jobs.due.count` | gauge, `{job}` | | how many jobs are due and wait for a worker, as the metrics go out: not one that waits for its time, nor one that a worker runs. Each process that runs or queues jobs says it of the whole queue, so take the greatest, never the sum. The queue in Postgres stops counting at 100,000; SQS's number is approximate, and may be a minute or more behind | None | [job_gauges.rs] |
+| `jobs.due.longest_wait` | gauge, `s` | | how long the job due the longest has waited, by each process, as `jobs.due.count`; 0 when none waits. Nothing with SQS or RabbitMQ, which do not say | None | [job_gauges.rs] |
+| `jobs.dead.count` | gauge, `{job}` | | how many dead jobs are kept, by each process, as `jobs.due.count`, and up to 100,000 | None | [job_gauges.rs] |
 | `features.checks` | counter, `{check}` | `feature_flag.key`, `feature_flag.result.variant` | each time a use case asks whether a feature is on and gets an answer; not a check cut short, by its request's or its job's timeout or by a caller that leaves, nor a client that lists what is on for it | None | [features.rs] |
 | `identity.attempts.refused` | counter, `{attempt}` | `flow` | each attempt refused past a limit; not one that failed because the counts could not be had, which is a 500 | None | [attempts.rs] |
 
@@ -133,6 +136,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `could not release a job's unique key; …` | `error`, `job.id`, `job.kind` | [enqueue_job.rs] |
 | ERROR | `claiming jobs failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
 | ERROR | `ending the try failed; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
+| WARN | `counting the jobs that wait failed`, at each export of the metrics until the queue answers within 6 seconds | `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [job_gauges.rs] |
+| WARN | `counting the dead jobs failed`, likewise, for the database that keeps them | `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [job_gauges.rs] |
 | WARN | `could not put the job off; …`, of each job put off while the queue takes none back | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
 | WARN | `stopping before the job queue has taken every job; …`, once, as a process ends while the queue does not answer | `jobs`, how many it leaves | [jobs.rs] |
 | ERROR | `a message on the job queue holds no job; …` | `message.id` | [sqs.rs], [rabbitmq.rs] |
@@ -179,8 +184,8 @@ Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: amon
 - **Successful requests** leave no log line at the default `RUST_LOG`: tower-http logs them at `DEBUG`.
 - **GraphQL:** no span or duration for a field. A request refused before its operations run, such as one past a limit (413), has the request's signals alone.
 - **Dependencies:** no span or metric for calls to databases, caches, the blob store, brokers, mail or the identity provider; no cache hits or pool metrics.
-- **The outbox:** no backlog, age or delivery time. A failed email shows as its dead job.
-- **The job queue:** no depth, wait, lag or dead-job count. A job that dies when claimed has no `jobs.try.duration` point; one that runs twice counts twice.
+- **The outbox:** no backlog, age or delivery time of its own. The emails that wait for a worker are among the jobs that are due; those that wait to be tried again, or for the provider to accept the sender, are not. A failed email shows as its dead job.
+- **The job queue:** nothing by kind of what waits or is dead, nor how many jobs wait for their time or run. With SQS and RabbitMQ, not for how long the jobs that are due have waited ([ADR 0112](../adr/0112-measure-the-jobs-that-wait-and-the-dead-ones.md)). A job that dies when claimed has no `jobs.try.duration` point; one that runs twice counts twice.
 - **Panics:** no data point for the request; Sentry, when on, gets the panic.
 - **Resources and instances:** no process, runtime, in-flight or size metrics, and no profiling ([not included yet](../architecture.md#not-included-yet)).
 - **Data correctness:** a record without content, or content without a record, shows only as a failed download or a warning.
@@ -223,7 +228,7 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 
 ## Dashboards and alerting
 
-None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`outcome` `dead`, or new `jobs.dead_jobs` rows, which include deaths at claim time); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, by `the email provider refuses the sender: …`, which someone must act on within a day, and by `queuing jobs for overdue emails failed`; 5xx and timeouts by route; GraphQL operations that the server failed (`error.type` `internal`); readiness failures; a cache that stays out; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports.
+None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`jobs.dead.count`, which includes those that died when claimed, or `outcome` `dead`); jobs that no worker takes (`jobs.due.longest_wait`, or, with SQS and RabbitMQ, a `jobs.due.count` that stays above zero); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, by `the email provider refuses the sender: …`, which someone must act on within a day, and by `queuing jobs for overdue emails failed`; 5xx and timeouts by route; GraphQL operations that the server failed (`error.type` `internal`); readiness failures; a cache that stays out; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports, as the gauges of jobs do while the queue and the database answer.
 
 ## Monitoring the telemetry system
 
@@ -239,6 +244,7 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 | GraphQL operations' spans and metric | each operation a span inside its request's, a batch's too; why it failed, by code; an error, as its request's is, when the server failed it; what its resolvers log inside it; no password or address of a sign-in | unit tests ([graphql_telemetry.rs]) | local | Local PASS | Local: 2026-12-23, for #61 |
 | Feature checks | each counted, by feature and answer, and never by caller, with a caller who is then refused; the flags that the modules are given count | unit tests ([features.rs]) and [telemetry_names.rs] | local | Local PASS | Local: 2026-12-23, for #85 |
 | Jobs, those that send emails included | each try a trace linked to the one that queued it; tries counted by outcome | unit tests ([jobs.rs], [enqueue_job.rs]) | CI | PASS | CI run |
+| The gauges of jobs | how many wait, for how long, and how many are dead, on each queue; one reading an export; nothing for a store that fails or hangs, a `WARN`, and every other metric all the same; from `serve` and from `work` | unit tests ([job_gauges.rs]), the ports' [contract](../../modules/jobs/infrastructure/tests/contract.rs) and [server/tests/telemetry.rs](../../server/tests/telemetry.rs) | local | Local PASS | Local: 2026-12-23, for #61, with Postgres 16.16, RabbitMQ 4.4.1 and ElasticMQ 1.7.1 |
 | Logs and Sentry | log records in their trace; the exporters' crates on stdout only; `ERROR` events as issues | unit tests ([telemetry.rs]) | CI | PASS | CI run |
 | The AWS SDK's logs | nothing of its crates' past `DEBUG`, whatever `RUST_LOG` says | `the_aws_sdk_records_nothing_past_debug_whatever_rust_log_says` ([telemetry.rs]) | local; CI | Local PASS reported in #78; CI PASS | Local: `1740422`, 2026-12-07. CI run [47944756415](https://github.com/nilesuan/bento-rs/actions/runs/47944756415/job/147067800600) on `0c1c029` (#78), 2026-12-07 |
 | A `baggage` header that cannot be read | nothing of it in the log, whatever `RUST_LOG` says, but its length when it is over 8 KB | `a_baggage_that_cannot_be_read_does_not_reach_the_log` ([telemetry.rs]) | local; CI | Local PASS; CI PASS | Local: 2026-12-23, for #354. CI run [51441595307](https://github.com/nilesuan/bento-rs/actions/runs/51441595307) on `25813d8` (#354), 2026-12-23 |
@@ -261,7 +267,7 @@ Findings, each checked against the code:
 - Three statements had fallen behind the code, and #16 corrects them. [conventions.md](../conventions.md) named `DatabaseConfig` among the types that write a redacting `Debug`; it derives `Debug`, and `Endpoint` redacts ([config.rs]). The [guide] said stdout lines carry `trace_id`, which they do only while traces are exported, and that a dropped batch logs a warning, where the SDK also logs an `ERROR`.
 - A job that dies when claimed ([claim_jobs.rs] line 74) gets no `jobs.try.duration` point ([what is not measured](#what-is-not-measured)).
 
-Open questions for the maintainer, in the [PRD](prd.md#open-questions-and-decision): metrics of the job queue, which holds the emails' jobs too, and of dead jobs; and security events.
+An open question for the maintainer, in the [PRD](prd.md#open-questions-and-decision): security events.
 
 ## Observing delivery agents
 
@@ -318,6 +324,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [observability.rs]: ../../server/src/observability.rs
 [graphql_telemetry.rs]: ../../server/src/graphql_telemetry.rs
 [jobs.rs]: ../../server/src/jobs.rs
+[job_gauges.rs]: ../../server/src/job_gauges.rs
 [health.rs]: ../../server/src/health.rs
 [attempts.rs]: ../../server/src/attempts.rs
 [rate_limits.rs]: ../../server/src/rate_limits.rs

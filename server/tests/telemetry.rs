@@ -143,20 +143,14 @@ mod binary {
         String::from_utf8(rest.get(..usize::from(*length))?.to_vec()).ok()
     }
 
-    #[test]
-    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
-    fn the_binary_exports_traces_metrics_and_logs_over_otlp() {
-        let database = Database::create(
-            "telemetry",
-            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
-        );
-        let collector = Collector::start();
-        let port = free_port();
+    /// Runs `bento <command>`, which exports to `collector`.
+    fn start(command: &str, port: u16, database: &Database, collector: &Collector) -> Server {
         let files = std::env::temp_dir().join(format!("bento-telemetry-test-{port}"));
 
         // Only these variables, and no .env: the working directory has none.
-        let _server = Server(
+        Server(
             Command::new(env!("CARGO_BIN_EXE_bento"))
+                .arg(command)
                 .env_clear()
                 .current_dir(std::env::temp_dir())
                 .envs([
@@ -165,7 +159,7 @@ mod binary {
                     ("APP_PORT", &port.to_string()),
                     ("AUTH_JWT_SECRET", "telemetry-test-only-0123456789abcdef"),
                     ("MAIL_TRANSPORT", "log"),
-                    ("FILES_LOCAL_DIR", files.to_str().unwrap()),
+                    ("FILES_LOCAL_DIR", files.to_str().expect("a path in UTF-8")),
                     ("RUST_LOG", "info"),
                     (
                         "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -182,7 +176,34 @@ mod binary {
                 .stdout(Stdio::null())
                 .spawn()
                 .expect("the binary starts"),
+        )
+    }
+
+    /// Waits until the metrics have the gauges of the jobs.
+    fn wait_for_gauges(collector: &Collector) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for gauge in ["jobs.due.count", "jobs.due.longest_wait", "jobs.dead.count"] {
+            while !collector
+                .exports()
+                .iter()
+                .any(|export| export.path == "/v1/metrics" && contains(&export.body, gauge))
+            {
+                assert!(Instant::now() < deadline, "{gauge} never came");
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn the_binary_exports_traces_metrics_and_logs_over_otlp() {
+        let database = Database::create(
+            "telemetry",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
         );
+        let collector = Collector::start();
+        let port = free_port();
+        let _server = start("serve", port, &database, &collector);
 
         let deadline = Instant::now() + Duration::from_secs(60);
         while get(port, "/health/live", deadline) != Some(200) {
@@ -240,5 +261,19 @@ mod binary {
             assert!(Instant::now() < deadline, "the request's span never came");
             thread::sleep(Duration::from_millis(100));
         }
+        wait_for_gauges(&collector);
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn a_process_that_only_runs_jobs_exports_their_gauges_too() {
+        let database = Database::create(
+            "telemetry_work",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let collector = Collector::start();
+        let _worker = start("work", free_port(), &database, &collector);
+
+        wait_for_gauges(&collector);
     }
 }

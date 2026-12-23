@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta, Timestamp};
 
 use crate::{ClaimedJob, DeadJob, JobId, QueuedJob, UniqueKey};
 
@@ -87,6 +87,29 @@ pub trait JobQueue: Send + Sync {
         run_at: Timestamp,
         since: Option<Timestamp>,
     ) -> Result<(), AppError>;
+
+    /// What waits in the queue at `now`, for those who watch it. It changes
+    /// nothing, and is asked for often: each queue answers with what it can
+    /// say at once, and a caller may stop waiting for the answer.
+    ///
+    /// - Postgres stops counting at 100,000 jobs.
+    /// - SQS counts approximately, and may be a minute or more behind. A job
+    ///   due in more than 15 minutes counts as due now and then, until a
+    ///   claim sends it on.
+    /// - Neither SQS nor RabbitMQ says for how long a job has waited.
+    async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError>;
+}
+
+/// What waits in a [`JobQueue`] at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backlog {
+    /// How many jobs are due, and wait for a claim. A job whose lease ran
+    /// out is due again, and counts.
+    pub due: u64,
+    /// For how long the job that is due the longest has waited, since it
+    /// fell due: zero when none is due, and `None` from a queue that cannot
+    /// say.
+    pub longest_wait: Option<TimeDelta>,
 }
 
 /// Where the keys of unique jobs are kept, whatever queue the jobs wait in:
@@ -156,6 +179,12 @@ pub trait DeadJobRepository: Send + Sync {
     /// A page of dead jobs, newest first: by when they died, then by id
     /// ([`TimeAndId`](kernel::TimeAndId)). Only those of `kind`, if given.
     async fn list(&self, kind: Option<&str>, page: PageRequest) -> Result<Page<DeadJob>, AppError>;
+
+    /// How many dead jobs are kept, of every kind, for those who watch them.
+    /// May lag a moment behind the writes. It is asked for often: Postgres
+    /// stops counting at 100,000, and a caller may stop waiting for the
+    /// answer.
+    async fn count(&self) -> Result<u64, AppError>;
 
     /// Forgets a dead job, because an admin deleted it, and saves `change`,
     /// the record of that, in the same transaction (ADR 0049). Fails with

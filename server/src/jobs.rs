@@ -581,7 +581,7 @@ impl JobMetrics {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use jobs_domain::{ClaimedJob, JobId, JobQueue, QueuedJob, retry_delay};
+    use jobs_domain::{Backlog, ClaimedJob, JobId, JobQueue, QueuedJob, retry_delay};
     use jobs_infrastructure::{InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys};
     use kernel::{
         Actor, Clock, ErrorKind, FixedClock, PageRequest, SystemClock, TimeDelta, Timestamp,
@@ -1338,6 +1338,11 @@ mod tests {
             self.check("pass_over")?;
             self.pushes.acquire().await.unwrap().forget();
             self.queue.pass_over(job, run_at, since).await
+        }
+
+        async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError> {
+            self.check("backlog")?;
+            self.queue.backlog(now).await
         }
     }
 
