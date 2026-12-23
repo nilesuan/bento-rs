@@ -38,6 +38,7 @@ mod records {
             deletes_files,
             deleting_a_missing_file_is_not_found,
             finds_some_of_an_owners_files_up_to_a_limit,
+            finds_only_the_owners_files_created_until_a_time,
             records_who_deleted_each_file,
             a_duplicate_record_leaves_the_file_as_it_was,
         ];
@@ -260,14 +261,59 @@ mod records {
         };
         adas.sort_by_key(|file| file.id().as_uuid());
 
-        let two = files.some_of_owner(ada, 2).await.expect("some");
-        let all = files.some_of_owner(ada, 10).await.expect("all");
-        let none = files.some_of_owner(owner(), 10).await.expect("none");
+        let two = files.some_of_owner(ada, now, 2).await.expect("some");
+        let all = files.some_of_owner(ada, now, 10).await.expect("all");
+        let none = files
+            .some_of_owner(owner(), Timestamp::MAX, 10)
+            .await
+            .expect("none");
 
         assert_eq!(two.len(), 2);
         assert!(two.iter().all(|file| adas.contains(file)), "only hers");
         assert_eq!(by_id(all), adas);
         assert!(none.is_empty());
+    }
+
+    /// The erasure of a deleted owner's files deletes those created until
+    /// the pass that erases them, and none that an account made again
+    /// under the same id created since (ADR 0094).
+    async fn finds_only_the_owners_files_created_until_a_time(files: &dyn FileRepository) {
+        let ada = owner();
+        let until = Timestamp::from_timestamp_micros(Timestamp::now().timestamp_micros())
+            .expect("a time in range");
+        let earlier = file_at(ada, "earlier.txt", until - TimeDelta::minutes(1));
+        let then = file_at(ada, "then.txt", until);
+        let later = file_at(ada, "later.txt", until + TimeDelta::microseconds(1));
+        for file in [&earlier, &then, &later] {
+            files.insert(file).await.expect("insert");
+        }
+        let names = |found: Vec<File>| {
+            let mut names: Vec<String> = found
+                .iter()
+                .map(|file| file.name().as_str().to_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let until_then = files.some_of_owner(ada, until, 10).await.expect("some");
+        let any = files
+            .some_of_owner(ada, Timestamp::MAX, 10)
+            .await
+            .expect("all");
+        let before = files
+            .some_of_owner(ada, until - TimeDelta::minutes(2), 10)
+            .await
+            .expect("none");
+        let earliest = files
+            .some_of_owner(ada, Timestamp::MIN, 10)
+            .await
+            .expect("none, of a time Postgres does not hold");
+
+        assert_eq!(names(until_then), ["earlier.txt", "then.txt"]);
+        assert_eq!(names(any), ["earlier.txt", "later.txt", "then.txt"]);
+        assert!(before.is_empty());
+        assert!(earliest.is_empty());
     }
 
     async fn records_who_deleted_each_file(files: &dyn Store) {

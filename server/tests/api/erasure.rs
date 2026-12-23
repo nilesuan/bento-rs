@@ -701,6 +701,105 @@ async fn behind_a_provider_a_first_pass_run_again_after_the_erasure_has_finished
     assert_eq!(run_the_last_pass(&app).await, 0, "no last pass after it");
 }
 
+/// Behind a provider, the files module's job for the rest of a deleted
+/// owner's files, run late, deletes none of the files of the account that
+/// the same identity made since, under the same id: only those created
+/// until the pass that queued it. Here a copy of it comes back once the
+/// erasure has finished, as a queue that hands a job out twice, or an
+/// admin's retry of a copy that died, would bring it (#279).
+#[tokio::test]
+async fn behind_a_provider_a_late_job_for_the_rest_of_the_files_keeps_those_of_the_account_made_again()
+ {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider(&provider).await;
+    let ada = TestUser::with_token("ada@example.com", provider.token("ada"));
+    let me = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(me.status, StatusCode::OK, "{me:?}");
+    let id = me.body["id"].as_str().expect("an id").to_owned();
+    let admin = provider_admin(&app, &provider).await;
+    // More than the erasure deletes at a time: it leaves the rest to a job.
+    for n in 0..101 {
+        let upload = app
+            .upload_as(
+                &ada,
+                &format!("/api/v1/files?name=old-{n}.txt"),
+                Some("text/plain"),
+                b"old",
+            )
+            .await;
+        assert_eq!(upload.status, StatusCode::CREATED, "{upload:?}");
+    }
+    let deleted = app.delete_as(&admin, &format!("/api/v1/users/{id}")).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    let worker = Worker::new(
+        &app.modules().jobs,
+        app.modules().job_handlers.clone(),
+        NonZeroU32::new(16).expect("not zero"),
+    );
+    assert_eq!(worker.run_due().await, 1, "the erasure's first pass");
+    // What the first pass queued: the job for the rest of her files, and
+    // the removal of each content it deleted.
+    let claims = app
+        .modules()
+        .jobs
+        .claim_jobs
+        .execute(500)
+        .await
+        .expect("a claim");
+    let rest: Vec<_> = claims
+        .iter()
+        .filter(|claim| claim.kind().name() != "files:DeleteContent")
+        .map(|claim| {
+            let payload: Value = claim.job().payload().expect("a payload");
+            (claim.kind(), payload)
+        })
+        .collect();
+    let [(kind, payload)] = rest.as_slice() else {
+        panic!("one job for the rest of her files: {rest:?}");
+    };
+    // Its lease runs out, and it runs with the last pass, which ends the
+    // erasure.
+    run_the_last_pass(&app).await;
+    app.advance(until_the_last_pass());
+    let back = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(back.status, StatusCode::OK, "{back:?}");
+    assert_eq!(back.body["id"], id.as_str(), "the same id");
+    let files = app.get_as(&ada, "/api/v1/files").await;
+    assert_eq!(files.body["items"], json!([]), "nothing of before");
+    let upload = app
+        .upload_as(
+            &ada,
+            "/api/v1/files?name=new.txt",
+            Some("text/plain"),
+            b"new",
+        )
+        .await;
+    assert_eq!(upload.status, StatusCode::CREATED, "{upload:?}");
+
+    app.enqueue(NewJob::new(*kind, payload).expect("a payload"))
+        .await;
+    app.run_jobs().await;
+
+    let files = app.get_as(&ada, "/api/v1/files").await;
+    assert_eq!(files.status, StatusCode::OK, "{files:?}");
+    assert_eq!(
+        files.body["items"].as_array().map(Vec::len),
+        Some(1),
+        "the file of the account made again stays: {files:?}"
+    );
+    let content = app
+        .download_as(
+            &ada,
+            &format!(
+                "/api/v1/files/{}/content",
+                upload.body["id"].as_str().expect("an id")
+            ),
+        )
+        .await;
+    assert_eq!(content.status, StatusCode::OK);
+    assert_eq!(content.body, b"new");
+}
+
 /// A request that was running when a user was deleted may still write for
 /// them after the erasure's first pass: an order past its check of the
 /// customer, an upload storing its content, an email on its way to the
