@@ -543,6 +543,13 @@ fn clash(root: &Path, files: &[(String, String)], names: &Names) -> Result<Optio
             return Ok(taken(&name, "server/openapi.json"));
         }
     }
+    let ids = operation_ids(&document);
+    for name in ["create_tiny_widget", "list_tiny_widgets"] {
+        let name = names.fill(name);
+        if ids.contains(name.as_str()) {
+            return Ok(taken(&name, "server/openapi.json"));
+        }
+    }
     Ok(None)
 }
 
@@ -607,6 +614,17 @@ fn fields(code: &str, declaration: &str) -> BTreeSet<String> {
         .take_while(|line| !line.starts_with('}'))
         .filter_map(|line| line.trim().split_once(':'))
         .map(|(field, _)| field.trim_start_matches("pub ").to_owned())
+        .collect()
+}
+
+/// The ids of the operations in an OpenAPI document, each of which has one of
+/// its own: its handler's name, where that gives no other.
+pub(crate) fn operation_ids(document: &Value) -> BTreeSet<&str> {
+    let paths = document["paths"].as_object().into_iter().flatten();
+    paths
+        .filter_map(|(_, methods)| methods.as_object())
+        .flatten()
+        .filter_map(|(_, operation)| operation["operationId"].as_str())
         .collect()
 }
 
@@ -722,6 +740,14 @@ mod tests {
             .read(MODULES)
             .replace(retired, &format!("{retired}\"VivariumSelfService\", "));
         copy.write(MODULES, &modules);
+        let documented = r#""paths": {
+            "/api/v1/pools/{id}": {
+                "get": { "operationId": "list_sea_lions" },
+                "post": { "operationId": "create_walrus" }
+            },"#;
+        let document = copy.read("server/openapi.json");
+        let document = document.replacen("\"paths\": {", documented, 1);
+        copy.write("server/openapi.json", &document);
         let files = || crate::links::files(&copy.0, &mut Vec::new());
         let before = files();
         for (module, entity, why) in [
@@ -783,6 +809,16 @@ mod tests {
                 "menagerie",
                 Some("member"),
                 "server/openapi.json has `MemberDto`",
+            ),
+            (
+                "menagerie",
+                Some("sea_lion"),
+                "server/openapi.json has `list_sea_lions`",
+            ),
+            (
+                "menagerie",
+                Some("walrus"),
+                "server/openapi.json has `create_walrus`",
             ),
         ] {
             let refused = write(&copy.0, module, entity, noon()).expect_err(why);

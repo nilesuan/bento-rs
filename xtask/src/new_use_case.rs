@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::{
     generate::{At, Name, Names, Plan, Written, templates},
     migrations,
-    new_module::{is_row_id, names_in_schema, row_ids, two_meanings},
+    new_module::{is_row_id, names_in_schema, operation_ids, row_ids, two_meanings},
 };
 
 /// What [`write()`] wrote, and what is left to do.
@@ -279,6 +279,13 @@ pub fn write(root: &Path, module: &str, use_case: &str) -> Result<Made, String> 
         return Err(format!(
             "server/openapi.json has `{} {path}` already",
             method.to_uppercase()
+        ));
+    }
+    let id = names.fill("buff_up_tiny_widget");
+    if operation_ids(&document).contains(id.as_str()) {
+        return Err(format!(
+            "server/openapi.json has an operation `{id}` already, of another path: name the use \
+             case in other words"
         ));
     }
     // The document may lag the code, until the snapshots are updated.
@@ -551,7 +558,10 @@ mod tests {
         write(&copy.0, "menagerie", "GetArcticFox").expect("a use case");
         copy.write(
             "server/openapi.json",
-            r#"{ "paths": { "/api/v1/arctic-foxes/{id}/feed": { "post": {} } } }"#,
+            r#"{ "paths": {
+                "/api/v1/arctic-foxes/{id}/feed": { "post": {} },
+                "/api/v1/kennels/{id}": { "post": { "operationId": "wash_arctic_fox" } }
+            } }"#,
         );
         copy.write(
             "server/schema.graphql",
@@ -613,6 +623,11 @@ mod tests {
                 "menagerie",
                 "FeedArcticFox",
                 "has `POST /api/v1/arctic-foxes/{id}/feed`",
+            ),
+            (
+                "menagerie",
+                "WashArcticFox",
+                "has an operation `wash_arctic_fox` already",
             ),
             (
                 "menagerie",

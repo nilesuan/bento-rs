@@ -27,7 +27,7 @@ How they work:
 
 - **A template is code as this repository writes it**, in [`xtask/templates/`](../../xtask/templates/), for a module called `warehouse` that keeps tiny widgets. Two words, since each way of writing them differs (`tiny_widget`, `TinyWidget`, `tiny-widget`), so the command puts the name in the place of the stand-in, written the same way. A template has no conditions and no loops.
 - **An addition to a file goes where the file's own code says**, such as last in `Catalog::new([`. The command reads the file's tokens, so a comment misleads nothing, and no file needs a marker. A project's files change: when one has lost such a place, the command writes the rest, prints what is left to add and to which file, and fails.
-- **What it cannot write, it refuses before it writes anything**, with the reason, such as a name that Rust, Postgres or GraphQL keeps for itself, or one that another module's type, GraphQL field or path has already. It asks what the module keeps when its name does not say, as `boxes` does not. When a file then cannot be written, those written before it are taken back.
+- **What it cannot write, it refuses before it writes anything**, with the reason, such as a name that Rust, Postgres or GraphQL keeps for itself, or one that another module's type, GraphQL field, path or operation has already. It asks what the module keeps when its name does not say, as `boxes` does not. When a file then cannot be written, those written before it are taken back.
 - **It ends as a person would**: it formats what it wrote, updates the snapshots, which builds the server, and checks the architecture. Then it says what comes next.
 
 What keeps them from going stale:
