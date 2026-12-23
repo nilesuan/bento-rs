@@ -34,6 +34,9 @@ pub enum Names {
     PassedOn,
     /// With the same words after each, so that they still can.
     AddedTo,
+    /// Names of the pooler's own, but one for the statements of every client,
+    /// so that they still can.
+    Shared,
     /// None has a name, so that each takes the place of the one before it.
     TakenAway,
     /// Each client's statements get names of the pooler's own.
@@ -117,7 +120,7 @@ async fn serve(
         };
         let mut postgres = postgres.lock().expect("no other client panicked");
         let named = |name: &[u8]| match names {
-            Names::PassedOn | Names::AddedTo => (on, name.to_vec()),
+            Names::PassedOn | Names::AddedTo | Names::Shared => (on, name.to_vec()),
             Names::TakenAway => (on, Vec::new()),
             Names::KeptApart => (number, name.to_vec()),
         };
@@ -148,6 +151,7 @@ async fn serve(
                     let name = match names {
                         Names::PassedOn => words[1].to_vec(),
                         Names::AddedTo => [words[1], b"_added"].concat(),
+                        Names::Shared => b"pooler_1".to_vec(),
                         Names::TakenAway => Vec::new(),
                         Names::KeptApart => format!("pooler_{number}").into_bytes(),
                     };

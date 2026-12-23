@@ -839,6 +839,8 @@ mod tests {
         let shared: Lend = |client, _| if client == 2 { 1 } else { client };
         // Only the last two clients reach the same one of eight poolers.
         let of_eight: Lend = |client, _| client.min(7);
+        // The first client, asked again, gets the second's from then on.
+        let moves: Lend = |client, trip| if client == 0 && trip > 1 { 1 } else { client };
         // All but the first client reach another pooler.
         let others: Lend = |client, _| if client == 0 { 0 } else { OTHERS + client };
         // All but the first client are gone before they close.
@@ -859,6 +861,8 @@ mod tests {
             (in_turn, Names::PassedOn, Lending::MixedStatements),
             (shared, Names::PassedOn, Lending::MixedStatements),
             (of_eight, Names::PassedOn, Lending::MixedStatements),
+            (moves, Names::PassedOn, Lending::MixedStatements),
+            (moves, Names::Shared, Lending::MixedStatements),
         ] {
             let pool = pool(&pooler(lend, names).await, NonZeroU32::MIN).unwrap();
 
@@ -885,13 +889,11 @@ mod tests {
         let another: Lend = |client, trip| but(3, 0, client, trip);
         // The third client runs the second's.
         let another_visitor: Lend = |client, trip| but(6, 1, client, trip);
-        // The first client, asked again, runs the second's.
-        let another_later: Lend = |client, trip| but(4, client.max(1), client, trip);
         // The second client runs its statement where there is none, so sqlx
         // prepares it again.
         let unknown: Lend = |client, trip| but(3, 9, client, trip);
 
-        for lend in [taken, another, another_visitor, another_later, unknown] {
+        for lend in [taken, another, another_visitor, unknown] {
             let pool = pool(&pooler(lend, Names::PassedOn).await, NonZeroU32::MIN).unwrap();
 
             assert_eq!(lending(&pool).await.unwrap(), Lending::MixedStatements);
