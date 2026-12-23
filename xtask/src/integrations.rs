@@ -656,7 +656,8 @@ pub(crate) struct Taken {
     /// Whether the crate brings in a `test` by a `use`, or loads macros by
     /// `#[macro_use] extern crate`, anywhere.
     pub(crate) test: bool,
-    /// Whether it declares, or brings in, a `core` or a `std` anywhere.
+    /// Whether it declares, brings in, or names by `extern crate … as`, a
+    /// `core` or a `std` anywhere.
     pub(crate) prelude: bool,
 }
 

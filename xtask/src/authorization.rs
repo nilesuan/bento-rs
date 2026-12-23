@@ -16,8 +16,8 @@
 //! what a value is. A call asks when its method is named as one of [`ASKS`],
 //! whatever its receiver, or when it is a function of the `Authorizer` trait,
 //! `Authorizer::authorize(…)`: the check reads the method's name, not its
-//! receiver's type, so a method of one of those names counts whatever type
-//! has it, even one of the crate's own that asks nothing, as
+//! receiver's type, so a method of one of those names counts whatever type has
+//! it, even one of the crate's own that asks nothing, as
 //! [ADR 0080](../../docs/adr/0080-check-that-use-cases-authorize.md) decided,
 //! and review holds that. A call to a function of the crate is followed where
 //! its path leads: `self.check(…)` and `Self::check(…)` to the method of the
@@ -28,67 +28,79 @@
 //! that the caller's module brings in with `use`. Names are compared as Rust
 //! compares them, an attribute's too: `r#check` is `check`, and
 //! `#[r#cfg(test)]` is `#[cfg(test)]`. A type is known by its module as well
-//! as its name, wherever its `impl` is and however a path or a `use` names
-//! it. A call it cannot follow, such as one through a local variable or into
-//! another crate, does not ask. It sees that a use case asks, not what it
+//! as its name, wherever its `impl` is and however a path or a `use` names it.
+//! A field or an `impl` typed by std's `Arc`, `Box` or `Rc` is taken for the
+//! type that it points to only where its path names std's: from the root,
+//! `::std::sync::Arc<GetOrder>`, or by a name that a `use` of its module
+//! brings in from `std::sync::Arc`, `std::rc::Rc` or `std::boxed::Box`, or
+//! `alloc`'s, in every build without `test` that compiles the module, and
+//! where the crate declares, brings in or names by `extern crate … as` no
+//! `std` or `alloc` of its own. Any other is taken for the type that its path
+//! names, as any type is, which a type alias or a `use` of another type may
+//! be: `Arc<GetOrder>` without such a `use`; `std::sync::Arc<GetOrder>`, which
+//! a module's own `std` would take, even one that a macro writes; and the
+//! prelude's `Box`, written bare, before which a glob's or a macro's `Box`
+//! comes, as one that a derive writes, which the check does not read. It takes
+//! `std`, `core` and `alloc` for Rust's own crates, as it reads the crate's
+//! source and not its manifest, where a dependency may be given one of those
+//! names. A call it cannot follow, such as one through a local variable or
+//! into another crate, does not ask. It sees that a use case asks, not what it
 //! asks nor what it does with the answer: its tests show that.
 //!
 //! It counts only what every build without `test` asks, and an ask only
 //! through a call whose target it can show is the same in each of them. In a
 //! function's body, a statement, an expression, a match arm or a field whose
 //! `cfg` or `cfg_attr` may leave it out of one of those builds, as one on a
-//! feature or the target can, is read as absent, and so are the items
-//! declared in the body, such as a nested `fn`: their calls are their own.
-//! An item that the built-in `#[test]` marks, itself or through a
-//! `cfg_attr`, written `#[test]`, `#[r#test]` or as a path through a prelude
-//! of `core` or `std`, as `#[core::prelude::v1::test]`, is in no build
-//! without `test`, as one under `#[cfg(test)]`: no call is followed to it,
-//! and it is not checked. Where the crate, anywhere, brings in a `test` by a
-//! `use` or loads macros by `#[macro_use] extern crate`, rustc may read
-//! `#[test]` as another attribute, and where it declares or brings in a
-//! `core` or a `std`, such a path: the check then takes none of them for the
-//! built-in one. An item that another attribute whose last name is `test`
-//! marks, as `#[tokio::test]` or `#[my_macros::test]` do, may be in a build
-//! without `test`, whatever the attribute writes: it is read and checked, as
-//! an entry point too, but no call to it counts, since no such build is
-//! known to have it. It
-//! reads a macro's arguments as written, as expressions where they parse as
-//! some, not what the macro expands them to: an ask there counts, though the
-//! expansion may put it under such a `cfg`, or run it only in some builds, as
-//! `debug_assert!` does. A name that a local binding or an item of the body
-//! takes there, as a closure does, is not followed to the module's function
-//! of that name, and after a macro in a pattern, as `let bind!(check) = …;`
-//! or a parameter `bind!(check): Check`, which may bind any name, no name is,
-//! to the end of the pattern's scope; but one that a macro's statement in the
-//! body declares, as `bind!(check);` may, is not seen as taken, and the call
-//! is followed to the module's function, though Rust runs what the macro
-//! declared. Where a call
-//! may lead to more than one function, as to a helper with a version for each
-//! target, or to a field whose type a `cfg` chooses, it asks only if each of
-//! them asks, and only where every build has one of them: in a build with
-//! none, the prelude, a glob, a macro's item or a trait's method may answer
-//! it. A call that something else may answer in some build does not ask: one
-//! through a glob, a type alias, a `use` or a re-export of another crate's,
-//! or a module that a build may leave out or read from another file, but for
-//! the module that the path is written in and those around it, which each
-//! build that compiles the path has; a method that the caller's module cannot
-//! name, which Rust passes over; and one that only a trait gives, or an
-//! `impl` that names its type with type arguments, even a generic use case's
-//! own `impl<R: Repository> GetOrder<R>`, though each value of `Self` has its
-//! methods: the check does not compare the type arguments of `impl`s. Nor
-//! does an `impl` that names its type without them, `impl GetOrder`, give
-//! methods that every value of it has, unless the check has read the type's
-//! declaration, a struct, an enum or a union of the crate, and it has no type
-//! or const parameters, lifetimes aside, and unless the `impl` has no `where`
-//! clause and no bounds: with `struct GetOrder<R = PgOrders>`,
-//! `impl GetOrder` is `impl GetOrder<PgOrders>`, whose methods a
-//! `GetOrder<R>` lacks, and in `impl<R> GetOrder<R>` a trait's method in
-//! scope answers `self.check(…)`; `impl<'a> GetOrder where Rc<&'a ()>: Send`
-//! is for no value, and the check does not read what a `where` clause or a
-//! bound holds for. A path, `Self::check(…)` or `GetOrder::check(…)`, takes
-//! the type's own first, but where the enum `GetOrder` has a variant `check`,
-//! in any build without `test`, the path builds that variant instead, and
-//! does not count. A method call reaches a method of the type's own before a
+//! feature or the target can, is read as absent, and so are the items declared
+//! in the body, such as a nested `fn`: their calls are their own. An item that
+//! the built-in `#[test]` marks, itself or through a `cfg_attr`, written
+//! `#[test]`, `#[r#test]` or as a path through a prelude of `core` or `std`,
+//! as `#[core::prelude::v1::test]`, is in no build without `test`, as one
+//! under `#[cfg(test)]`: no call is followed to it, and it is not checked.
+//! Where the crate, anywhere, brings in a `test` by a `use` or loads macros by
+//! `#[macro_use] extern crate`, rustc may read `#[test]` as another attribute,
+//! and where it declares, brings in or names by `extern crate … as` a `core`
+//! or a `std`, such a path: the check then takes none of them for the built-in
+//! one. An item that another attribute whose last name is `test` marks, as
+//! `#[tokio::test]` or `#[my_macros::test]` do, may be in a build without
+//! `test`, whatever the attribute writes: it is read and checked, as an entry
+//! point too, but no call to it counts, since no such build is known to have
+//! it. It reads a macro's arguments as written, as expressions where they
+//! parse as some, not what the macro expands them to: an ask there counts,
+//! though the expansion may put it under such a `cfg`, or run it only in some
+//! builds, as `debug_assert!` does. A name that a local binding or an item of
+//! the body takes there, as a closure does, is not followed to the module's
+//! function of that name, and after a macro in a pattern, as `let bind!(check)
+//! = …;` or a parameter `bind!(check): Check`, which may bind any name, no
+//! name is, to the end of the pattern's scope; but one that a macro's
+//! statement in the body declares, as `bind!(check);` may, is not seen as
+//! taken, and the call is followed to the module's function, though Rust runs
+//! what the macro declared. Where a call may lead to more than one function,
+//! as to a helper with a version for each target, or to a field whose type a
+//! `cfg` chooses, it asks only if each of them asks, and only where every
+//! build has one of them: in a build with none, the prelude, a glob, a macro's
+//! item or a trait's method may answer it. A call that something else may
+//! answer in some build does not ask: one through a glob, a type alias, a
+//! `use` or a re-export of another crate's, or a module that a build may leave
+//! out or read from another file, but for the module that the path is written
+//! in and those around it, which each build that compiles the path has; a
+//! method that the caller's module cannot name, which Rust passes over; and
+//! one that only a trait gives, or an `impl` that names its type with type
+//! arguments, even a generic use case's own `impl<R: Repository> GetOrder<R>`,
+//! though each value of `Self` has its methods: the check does not compare the
+//! type arguments of `impl`s. Nor does an `impl` that names its type without
+//! them, `impl GetOrder`, give methods that every value of it has, unless the
+//! check has read the type's declaration, a struct, an enum or a union of the
+//! crate, and it has no type or const parameters, lifetimes aside, and unless
+//! the `impl` has no `where` clause and no bounds: with `struct GetOrder<R =
+//! PgOrders>`, `impl GetOrder` is `impl GetOrder<PgOrders>`, whose methods a
+//! `GetOrder<R>` lacks, and in `impl<R> GetOrder<R>` a trait's method in scope
+//! answers `self.check(…)`; `impl<'a> GetOrder where Rc<&'a ()>: Send` is for
+//! no value, and the check does not read what a `where` clause or a bound
+//! holds for. A path, `Self::check(…)` or `GetOrder::check(…)`, takes the
+//! type's own first, but where the enum `GetOrder` has a variant `check`, in
+//! any build without `test`, the path builds that variant instead, and does
+//! not count. A method call reaches a method of the type's own before a
 //! trait's only where it takes `self` as the call passes it: `self.check(…)`
 //! in a `&self` method, a `check(&self)`, and `self.get_order.execute(…)`, an
 //! `execute(self)` or `execute(&self)` of `get_order: GetOrder`, whatever the
@@ -96,21 +108,20 @@
 //! value comes first even so: each such method of the crate's traits that any
 //! type may have, of those that the check reads, must ask too, and other
 //! crates' traits the check does not read. The check compares only the
-//! receivers `self`, `&self` and `&mut self`: in a method that takes
-//! `self: Arc<Self>`, `self: Box<Self>` or another type, no method call on
-//! `self` counts, even to a method of the type's own that takes `self` so
-//! too, which Rust runs first; `Self::check(self, …)` does. In an `impl` for
-//! a reference or a pointer to the type, as `impl Queries for Arc<GetOrder>`,
-//! `Self` is the pointer, which has none of the type's methods, and a trait's
-//! method that the pointer has, as `impl<T> Check for T` gives one, answers
+//! receivers `self`, `&self` and `&mut self`: in a method that takes `self:
+//! Arc<Self>`, `self: Box<Self>` or another type, no method call on `self`
+//! counts, even to a method of the type's own that takes `self` so too, which
+//! Rust runs first; `Self::check(self, …)` does. In an `impl` for a reference
+//! or a pointer to the type, as `impl Queries for Arc<GetOrder>`, `Self` is
+//! the pointer, which has none of the type's methods, and a trait's method
+//! that the pointer has, as `impl<T> Check for T` gives one, answers
 //! `self.check(…)` before the type's own: no call through `self` or `Self`
 //! there counts, though `self.field` is still the type's field, and
-//! `GetOrder::check(self, …)` takes the type's own first. An `impl` whose
-//! type no path of the crate names, as `<T as Trait>::Type` does, has entry
-//! points, but no call through its type asks. An exception is named only by a
-//! line comment, as rustc reads one: never by text in a string or a
-//! character, nor by a line of a block comment, even one that starts with
-//! `//`.
+//! `GetOrder::check(self, …)` takes the type's own first. An `impl` whose type
+//! no path of the crate names, as `<T as Trait>::Type` does, has entry points,
+//! but no call through its type asks. An exception is named only by a line
+//! comment, as rustc reads one: never by text in a string or a character, nor
+//! by a line of a block comment, even one that starts with `//`.
 //!
 //! It reads the items of each module that a build without `test` compiles,
 //! at the module's top level and in the modules declared inline there:
@@ -202,8 +213,13 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
         };
         parsed.push((file, text, syntax));
     }
+    let own = taken(parsed.iter().map(|(_, _, syntax)| syntax));
     let mut code = Code {
-        taken: taken(parsed.iter().map(|(_, _, syntax)| syntax)),
+        taken: integrations::Taken {
+            test: own.contains("test"),
+            prelude: own.contains("core") || own.contains("std"),
+        },
+        own,
         ..Code::default()
     };
     for (file, text, syntax) in &parsed {
@@ -278,7 +294,9 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              field passes it, for a call through a field: `self` or `&self` on a field typed \
              `GetOrder`, even where the caller takes `&mut self`, `&self` on a `&GetOrder` or an \
              `Arc<GetOrder>`, and `&mut self` on a `&mut GetOrder`; or ask in the use case \
-             itself. \
+             itself. An `Arc`, a `Box` or an `Rc` counts only as std's, written from the root, \
+             `::std::sync::Arc<GetOrder>`, or after a `use` of it that every build has, as \
+             `use std::sync::Arc;`, the prelude's `Box` too: `use std::boxed::Box;`. \
              A generic use case, even one whose parameters all have defaults, asks in itself, \
              or calls a function of its module that takes the authorizer, by its path from \
              `crate`: `crate::get_order::check(self.authorizer.as_ref(), actor).await?`. If it \
@@ -341,6 +359,10 @@ struct Code {
     /// takes for its own, so that an attribute of that name may leave its
     /// item in every build.
     taken: integrations::Taken,
+    /// Which of `test`, `core`, `std` and `alloc` the crate takes for its
+    /// own ([`taken`]), so that a path through one may lead elsewhere than
+    /// to Rust's own.
+    own: BTreeSet<&'static str>,
 }
 
 /// A path to a type, as a module writes it.
@@ -441,6 +463,71 @@ struct Use {
     path: Vec<String>,
     /// The builds without `test` that compile it.
     condition: Condition,
+}
+
+/// How a module names std's `Arc`, `Box` and `Rc`, which the check sees
+/// through to the type that they point to ([`type_path`]).
+#[derive(Debug, Default)]
+struct Pointers {
+    /// The names that a `use` of the module brings in from one of them, in
+    /// every build without `test` that compiles the module, as `Arc` after
+    /// `use std::sync::Arc;` ([`Code::pointers`]).
+    names: BTreeSet<String>,
+    /// Those of `std` and `alloc` that are Rust's own: those that the crate
+    /// does not take for its own ([`taken`]).
+    crates: Vec<&'static str>,
+}
+
+/// std's pointers, by their module in `std` and in `alloc`, and their name.
+const POINTERS: [(&str, &str); 3] = [("sync", "Arc"), ("rc", "Rc"), ("boxed", "Box")];
+
+impl Pointers {
+    /// Whether `names`, a path from a crate, as `["std", "sync", "Arc"]`,
+    /// names one of std's pointers.
+    fn std(&self, names: &[String]) -> bool {
+        matches!(names, [krate, module, name]
+            if self.crates.contains(&krate.as_str())
+                && POINTERS.contains(&(module.as_str(), name.as_str())))
+    }
+
+    /// The type that `ty` points to, where `ty` is one of std's pointers:
+    /// written from the root, as `::std::sync::Arc<GetOrder>`, or by a name
+    /// that [`Self::names`] holds, as `Arc<GetOrder>` after `use
+    /// std::sync::Arc;`. Not without the root's `::`, as
+    /// `std::sync::Arc<GetOrder>`, nor the prelude's `Box`, written bare:
+    /// a module's own `std` or `Box` comes before Rust's there, even one
+    /// that a macro writes, such as a derive, which the check does not read.
+    fn pointee<'a>(&self, ty: &'a syn::TypePath) -> Option<&'a syn::Type> {
+        if ty.qself.is_some()
+            || ty
+                .path
+                .segments
+                .iter()
+                .rev()
+                .skip(1)
+                .any(|segment| !segment.arguments.is_none())
+        {
+            return None;
+        }
+        let last = ty.path.segments.last()?;
+        let syn::PathArguments::AngleBracketed(arguments) = &last.arguments else {
+            return None;
+        };
+        let Some(syn::GenericArgument::Type(inner)) = arguments.args.first() else {
+            return None;
+        };
+        let names: Vec<String> = ty
+            .path
+            .segments
+            .iter()
+            .map(|segment| name_of(&segment.ident))
+            .collect();
+        let std = match names.as_slice() {
+            [name] => ty.path.leading_colon.is_none() && self.names.contains(name),
+            names => ty.path.leading_colon.is_some() && self.std(names),
+        };
+        std.then_some(inner)
+    }
 }
 
 /// How Rust finds a function by its name.
@@ -546,6 +633,7 @@ enum Call {
 impl Code {
     /// Adds what `items` hold, from `source`, as `build` compiles them.
     fn read(&mut self, source: &Source<'_>, items: &[syn::Item], build: Build<'_>) {
+        let pointers = self.pointers(items, build);
         self.modules.insert(source.module.clone());
         self.files
             .entry(source.module.clone())
@@ -575,11 +663,11 @@ impl Code {
                     // entry points, though no call through its type asks;
                     // nor does one through `self` or `Self` in an `impl` for
                     // a pointer to the type.
-                    let owner = match type_path(&block.self_ty) {
+                    let owner = match type_path(&block.self_ty, &pointers) {
                         Some(path) if generic(&block.generics, &path) => {
                             Of::Unnamed(label(&block.self_ty))
                         }
-                        Some(path) if pointer(&block.self_ty) => Of::Pointer(path),
+                        Some(path) if pointer(&block.self_ty, &pointers) => Of::Pointer(path),
                         Some(path) => Of::Path(path),
                         None => Of::Unnamed(label(&block.self_ty)),
                     };
@@ -673,7 +761,7 @@ impl Code {
                         if let Some(name) = &field.ident
                             && integrations::compiled(&field.attrs, build, self.taken)
                         {
-                            let written = type_path(&field.ty)
+                            let written = type_path(&field.ty, &pointers)
                                 .filter(|path| !generic(&structure.generics, path))
                                 .map(|path| Written {
                                     module: source.module.clone(),
@@ -684,7 +772,7 @@ impl Code {
                                 .or_default()
                                 .push(Field {
                                     written,
-                                    passed: passed(&field.ty),
+                                    passed: passed(&field.ty, &pointers),
                                     condition: around.and(&Condition::of(&field.attrs)),
                                 });
                         }
@@ -755,6 +843,51 @@ impl Code {
                 _ => {}
             }
         }
+    }
+
+    /// How the module whose items are `items` names std's pointers: the
+    /// names that its `use`s bring in from one of them, where one such `use`
+    /// is in every build without `test` that compiles the module. There, no
+    /// other item of the module may take the name, as rustc refuses two of
+    /// one name, and a glob's, or the prelude's `Box`, comes after it; where
+    /// a build has none, a glob or a macro's item may give the name.
+    fn pointers(&self, items: &[syn::Item], build: Build<'_>) -> Pointers {
+        let mut pointers = Pointers {
+            names: BTreeSet::new(),
+            crates: ["std", "alloc"]
+                .into_iter()
+                .filter(|krate| !self.own.contains(krate))
+                .collect(),
+        };
+        let mut conditions: BTreeMap<String, Vec<Condition>> = BTreeMap::new();
+        for item in items {
+            let syn::Item::Use(used) = item else {
+                continue;
+            };
+            if !integrations::compiled(&used.attrs, build, self.taken) {
+                continue;
+            }
+            // `use ::std::sync::Arc;` and `use std::sync::Arc;` lead to the
+            // same crate, but where the crate takes `std` for its own: a
+            // glob's `std`, or a macro's, makes the `use` ambiguous there,
+            // which rustc refuses.
+            let mut uses = Vec::new();
+            brought_in(&used.tree, &mut Vec::new(), &mut uses);
+            for brought in uses {
+                if pointers.std(&brought.path) {
+                    conditions
+                        .entry(brought.name)
+                        .or_default()
+                        .push(Condition::of(&used.attrs));
+                }
+            }
+        }
+        pointers.names = conditions
+            .into_iter()
+            .filter(|(_, conditions)| one_always(conditions))
+            .map(|(name, _)| name)
+            .collect();
+        pointers
     }
 
     /// Adds `name`, a type, a trait or a type alias, as `declared` says, to
@@ -1497,21 +1630,27 @@ fn used(prefix: &[String], item: &syn::Ident, name: &syn::Ident) -> Use {
     }
 }
 
-/// Which of the names that lead to the built-in `#[test]` the crate whose
-/// files' syntax is `files` takes for its own, anywhere, in a module, an
-/// `impl` or a block, whatever `cfg` gates it ([`integrations::Taken`]): a
-/// `test` that a `use` brings in, or `#[macro_use] extern crate`, which
-/// loads its crate's macros into every module, and a `core` or a `std` that
-/// an item declares or a `use` brings in. A glob that may bring in either
-/// does not count: rustc refuses the attribute as ambiguous there.
-fn taken<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> integrations::Taken {
-    struct Names(integrations::Taken);
+/// Which of the names that rustc reads as Rust's own, where the crate does
+/// not take them for its own, the crate whose files' syntax is `files`
+/// takes, anywhere, in a module, an `impl` or a block, whatever `cfg` gates
+/// it: `test`, for a `test` that a `use` brings in, or for `#[macro_use]
+/// extern crate`, which loads its crate's macros into every module, so that
+/// `#[test]` may be another attribute ([`integrations::Taken`]); and `core`,
+/// `std` or `alloc`, for one that an item declares, a `use` brings in, or
+/// `extern crate … as` names, so that a path through it may lead elsewhere.
+/// A glob that may bring in one does not count: rustc refuses as ambiguous
+/// an attribute, or a `use`, that starts with a name that a glob may give,
+/// and a type written from the root, `::std::sync::Arc`, starts with a
+/// crate. Nor does `extern crate alloc;`, which names Rust's own.
+fn taken<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> BTreeSet<&'static str> {
+    struct Names(BTreeSet<&'static str>);
     impl Names {
         fn name(&mut self, name: &str) {
-            match name {
-                "test" => self.0.test = true,
-                "core" | "std" => self.0.prelude = true,
-                _ => {}
+            if let Some(own) = ["test", "core", "std", "alloc"]
+                .into_iter()
+                .find(|own| *own == name)
+            {
+                self.0.insert(own);
             }
         }
     }
@@ -1551,13 +1690,14 @@ fn taken<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> integrations::Ta
                     ["macro_use", "cfg_attr"].contains(&name_of(ident).as_str())
                 })
             }) {
-                self.0.test = true;
+                self.0.insert("test");
             }
-            let name = krate.rename.as_ref().map_or(&krate.ident, |(_, name)| name);
-            self.name(&name_of(name));
+            if let Some((_, name)) = &krate.rename {
+                self.name(&name_of(name));
+            }
         }
     }
-    let mut names = Names(integrations::Taken::default());
+    let mut names = Names(BTreeSet::new());
     for file in files {
         names.visit_file(file);
     }
@@ -1779,22 +1919,23 @@ fn type_name(ty: &syn::Type) -> Option<String> {
     }
 }
 
-/// The path that `ty` names, as [`type_name`] reads it, with all its names:
-/// `["GetOrder"]` for `Arc<GetOrder>`, `["crate", "orders", "GetOrder"]` for
+/// The path that `ty`, in a module whose pointers are `pointers`, names,
+/// without the references around it and std's pointers ([`Pointers`]), with
+/// all its names: `["GetOrder"]` for `&GetOrder`, or for `Arc<GetOrder>`
+/// after `use std::sync::Arc;`, `["crate", "orders", "GetOrder"]` for
 /// `crate::orders::GetOrder`, and `["::", "other", "Type"]` for
-/// `::other::Type`. `None` for `<T as Trait>::Type`, too.
-fn type_path(ty: &syn::Type) -> Option<Vec<String>> {
+/// `::other::Type`. Another type whose last name is `Arc`, `Box` or `Rc`
+/// gives its own path, as any type does: `["Arc"]` for `Arc<GetOrder>`
+/// after `use crate::wrapper::Wrapper as Arc;`. `None` for `<T as
+/// Trait>::Type`, too.
+fn type_path(ty: &syn::Type, pointers: &Pointers) -> Option<Vec<String>> {
     match ty {
-        syn::Type::Reference(reference) => type_path(&reference.elem),
-        syn::Type::Paren(inner) => type_path(&inner.elem),
-        syn::Type::Group(inner) => type_path(&inner.elem),
+        syn::Type::Reference(reference) => type_path(&reference.elem, pointers),
+        syn::Type::Paren(inner) => type_path(&inner.elem, pointers),
+        syn::Type::Group(inner) => type_path(&inner.elem, pointers),
         syn::Type::Path(path) if path.qself.is_none() => {
-            let last = path.path.segments.last()?;
-            if ["Arc", "Box", "Rc"].contains(&name_of(&last.ident).as_str())
-                && let syn::PathArguments::AngleBracketed(arguments) = &last.arguments
-                && let Some(syn::GenericArgument::Type(inner)) = arguments.args.first()
-            {
-                return type_path(inner);
+            if let Some(inner) = pointers.pointee(path) {
+                return type_path(inner, pointers);
             }
             Some(
                 path.path
@@ -1814,24 +1955,15 @@ fn type_path(ty: &syn::Type) -> Option<Vec<String>> {
     }
 }
 
-/// Whether `ty` is a reference or a pointer, as `&GetOrder`, `Arc<GetOrder>`,
-/// `Box<GetOrder>` or `Rc<GetOrder>`, around the type that [`type_path`]
-/// gives, rather than that type itself.
-fn pointer(ty: &syn::Type) -> bool {
+/// Whether `ty` is a reference or one of std's pointers ([`Pointers`]), as
+/// `&GetOrder` or `Arc<GetOrder>`, around the type that [`type_path`] gives,
+/// rather than that type itself.
+fn pointer(ty: &syn::Type, pointers: &Pointers) -> bool {
     match ty {
         syn::Type::Reference(_) => true,
-        syn::Type::Paren(inner) => pointer(&inner.elem),
-        syn::Type::Group(inner) => pointer(&inner.elem),
-        syn::Type::Path(path) if path.qself.is_none() => {
-            path.path.segments.last().is_some_and(|last| {
-                ["Arc", "Box", "Rc"].contains(&name_of(&last.ident).as_str())
-                    && matches!(
-                        &last.arguments,
-                        syn::PathArguments::AngleBracketed(arguments)
-                            if matches!(arguments.args.first(), Some(syn::GenericArgument::Type(_)))
-                    )
-            })
-        }
+        syn::Type::Paren(inner) => pointer(&inner.elem, pointers),
+        syn::Type::Group(inner) => pointer(&inner.elem, pointers),
+        syn::Type::Path(path) => pointers.pointee(path).is_some(),
         _ => false,
     }
 }
@@ -1840,15 +1972,13 @@ fn pointer(ty: &syn::Type) -> bool {
 /// type that [`type_path`] gives, where that comes before any trait's: by
 /// value or by reference to a value of the type, as `&self` or `&mut self`
 /// to a reference to it, as its reference passes it, and by reference
-/// through a pointer such as `Arc`. Otherwise, a trait's method in scope
-/// that takes the field as the call passes it comes first.
-fn passed(ty: &syn::Type) -> &'static [Receiver] {
-    // A path to a type, not to a pointer around one.
-    let named = |ty: &syn::Type| {
-        matches!(ty, syn::Type::Path(path) if !path.path.segments.last().is_some_and(|last| {
-            ["Arc", "Box", "Rc"].contains(&name_of(&last.ident).as_str())
-        }))
-    };
+/// through one of std's pointers ([`Pointers`]), such as `Arc`. Otherwise, a
+/// trait's method in scope that takes the field as the call passes it comes
+/// first.
+fn passed(ty: &syn::Type, pointers: &Pointers) -> &'static [Receiver] {
+    // A path to a type, not to one of std's pointers around one.
+    let named =
+        |ty: &syn::Type| matches!(ty, syn::Type::Path(path) if pointers.pointee(path).is_none());
     match ty {
         syn::Type::Path(_) if named(ty) => &[Receiver::Value, Receiver::Shared],
         syn::Type::Reference(reference) if named(&reference.elem) => {
@@ -2490,6 +2620,8 @@ pub(crate) async fn readable(authorizer: &dyn Authorizer, actor: &Actor, id: u64
         let reorder = |field: &str| {
             format!(
                 "\
+use std::sync::Arc;
+
 use crate::get_invoice::GetInvoice;
 
 pub struct Reorder {{
@@ -2715,7 +2847,11 @@ impl Reorder {{
                      {\n        true\n    }\n}\n\npub struct Reorder {\n    use_case: UseCase,\n}\n";
         for (imports, field, refused) in [
             ("", "crate::invoices::UseCase", false),
-            ("use crate::invoices::UseCase;\n", "Arc<UseCase>", false),
+            (
+                "use std::sync::Arc;\n\nuse crate::invoices::UseCase;\n",
+                "Arc<UseCase>",
+                false,
+            ),
             (
                 "use crate::invoices::{self, UseCase};\n",
                 "invoices::UseCase",
@@ -3480,7 +3616,7 @@ impl<T> Check for T {{
         let text = |owner: &str, call: &str| {
             format!(
                 "\
-use std::{{future::Ready, rc::Rc, sync::Arc}};
+use std::{{boxed::Box, future::Ready, rc::Rc, sync::Arc}};
 
 use kernel::{{Actor, AppError, Authorizer}};
 
@@ -3549,6 +3685,8 @@ impl<T> Check for T {{}}
             // Through `self`, a field is the type's.
             let fields = format!(
                 "\
+use std::{{boxed::Box, rc::Rc, sync::Arc}};
+
 use crate::checked::Checked;
 
 pub struct UseCase {{
@@ -3585,12 +3723,12 @@ pub struct UseCase {{
         // `self.worker.check(…)` on an `Arc<Checked>` runs that of `impl
         // Check for Arc<Checked>`, which must ask too.
         let checks = format!(
-            "{}\n{}",
+            "use std::sync::Arc;\n\n{}\n{}",
             checked(""),
             checking("Check for Arc<Checked>", "BODY")
         );
         let text = reorder_checking(
-            "use crate::checked::Checked;\n",
+            "use std::sync::Arc;\n\nuse crate::checked::Checked;\n",
             "    worker: Arc<Checked>,",
         );
         for (body, refused) in [("Ok(())", true), (ASK, false)] {
@@ -3657,7 +3795,7 @@ pub struct UseCase {{
         ] {
             let checked = checked("").replace("check(&self, ", &format!("check({receiver}"));
             let text = reorder_checking(
-                "use crate::checked::Checked;\n",
+                "use std::sync::Arc;\n\nuse crate::checked::Checked;\n",
                 &format!("    worker: {field},"),
             );
             let found = problems(&[("checked", &checked), ("reorder", &text)]);
@@ -4113,6 +4251,9 @@ impl<'a> GetInvoice<'a> {{
              or `&self` on a field typed `GetOrder`, even where the caller takes `&mut self`, \
              `&self` on a `&GetOrder` or an `Arc<GetOrder>`, and `&mut self` on a `&mut \
              GetOrder`",
+            "An `Arc`, a `Box` or an `Rc` counts only as std's, written from the root, \
+             `::std::sync::Arc<GetOrder>`, or after a `use` of it that every build has, as `use \
+             std::sync::Arc;`, the prelude's `Box` too: `use std::boxed::Box;`.",
         ] {
             assert!(found[0].contains(advice), "{advice}: {}", found[0]);
         }
@@ -4711,6 +4852,156 @@ impl Stub {{
         );
     }
 
+    /// `Other`, which derefs `Wrapper` to, and whose `check` asks nothing.
+    const OTHER: &str = "\
+pub struct Other;
+
+impl Other {
+    pub(crate) async fn check(&self, actor: &Actor, id: u64) -> Result<(), AppError> {
+        Ok(())
+    }
+}
+";
+
+    #[test]
+    fn only_a_pointer_of_std_s_is_seen_through() {
+        // The review of f686766: the check took each type whose last name is
+        // `Arc`, `Box` or `Rc` for std's, and followed its first type
+        // argument. With each of these, rustc 1.97.0 ran `Other::check`,
+        // which asks nothing, for `self.worker.check(…)` on a field written
+        // `Arc<Checked>`, where `Checked::check` asks.
+        let reorder = |imports: &str, field: &str| {
+            format!(
+                "{}\n{OTHER}\n{}",
+                checked(""),
+                reorder_checking(imports, &format!("    worker: {field},"))
+            )
+        };
+        let mut wrong = Vec::new();
+        let deref = "pub struct Arc<T>(T, Other);\n\nimpl<T> std::ops::Deref for Arc<T> {\n    \
+                     type Target = Other;\n\n    fn deref(&self) -> &Other {\n        &self.1\n    \
+                     }\n}\n";
+        for (imports, field) in [
+            ("use crate::wrapper::Wrapper as Arc;", "Arc<Checked>"),
+            ("type Arc<T> = crate::wrapper::Wrapper<T>;", "Arc<Checked>"),
+            (deref, "Arc<Checked>"),
+            (&deref.replace("Arc", "Box"), "Box<Checked>"),
+            // A name that std does not give.
+            ("", "crate::wrapper::Arc<Checked>"),
+            ("use std::sync;", "sync::Arc<Checked>"),
+            ("", "Arc<Checked>"),
+            // A glob, or a macro's item, may bring in another `Box` than
+            // the prelude's, and another `std` than Rust's where a path does
+            // not start from the root: rustc 1.97.0 took a macro's `mod std`
+            // for `std::sync::Arc<u8>`. A derive is a macro too, which the
+            // check does not read, so the prelude's `Box` does not count.
+            ("use crate::wrapper::*;", "Box<Checked>"),
+            ("use crate::wrapper::*;", "Arc<Checked>"),
+            ("boxes!();", "Box<Checked>"),
+            ("", "Box<Checked>"),
+            ("", "std::sync::Arc<Checked>"),
+            ("", "alloc::boxed::Box<Checked>"),
+            ("use crate::wrapper::*;", "std::sync::Arc<Checked>"),
+            // A `std` or an `alloc` of the crate's own, anywhere: no path
+            // through one counts, even from the root, where `::std` is
+            // Rust's but `::alloc` may be the crate that `extern crate …
+            // as alloc;` names.
+            (
+                "mod std {\n    pub mod sync {\n        pub use crate::wrapper::Wrapper as Arc;\n    \
+                 }\n}\nuse std::sync::Arc;",
+                "Arc<Checked>",
+            ),
+            ("use crate::wrapper as std;", "std::sync::Arc<Checked>"),
+            ("use crate::wrapper as std;", "::std::sync::Arc<Checked>"),
+            (
+                "extern crate wrapper as alloc;",
+                "::alloc::sync::Arc<Checked>",
+            ),
+            ("mod alloc {}\nuse alloc::rc::Rc;", "Rc<Checked>"),
+            // A `use` of std's in one build, and of another in the next.
+            (
+                "#[cfg(unix)]\nuse std::sync::Arc;\n#[cfg(not(unix))]\nuse crate::wrapper::Wrapper \
+                 as Arc;",
+                "Arc<Checked>",
+            ),
+            (
+                "#[cfg(unix)]\nuse std::sync::Arc;\nuse crate::wrapper::*;",
+                "Arc<Checked>",
+            ),
+        ] {
+            let found = problems(&[("reorder", &reorder(imports, field))]);
+            if found.len() != 1 || !found[0].contains("`Reorder::execute` takes") {
+                wrong.push(format!("{imports:?} {field}: {found:?}"));
+            }
+        }
+        // std's, by a `use` that every build has, or a path from the root.
+        for (imports, field) in [
+            ("use std::sync::Arc;", "Arc<Checked>"),
+            ("use std::{fmt, sync::Arc};", "Arc<Checked>"),
+            ("use ::std::sync::Arc;", "Arc<Checked>"),
+            ("use r#std::sync::r#Arc;", "Arc<Checked>"),
+            (
+                "extern crate alloc;\nuse ::alloc::sync::Arc;",
+                "Arc<Checked>",
+            ),
+            ("use std::rc::Rc;", "Rc<Checked>"),
+            ("use std::boxed::Box;", "Box<Checked>"),
+            ("use std::sync::Arc as Shared;", "Shared<Checked>"),
+            (
+                "use std::sync::Arc;\nuse crate::wrapper::*;",
+                "Arc<Checked>",
+            ),
+            ("use std::sync::Arc;\nboxes!();", "Arc<Checked>"),
+            (
+                "#[cfg(unix)]\nuse std::sync::Arc;\n#[cfg(not(unix))]\nuse alloc::sync::Arc;",
+                "Arc<Checked>",
+            ),
+            (
+                "use std::boxed::Box;\nuse crate::wrapper::*;",
+                "Box<Checked>",
+            ),
+            ("", "::std::sync::Arc<Checked>"),
+            ("", "::std::rc::Rc<Checked>"),
+            ("", "::alloc::boxed::Box<Checked>"),
+            ("use std::sync::Arc;", "&Arc<Checked>"),
+        ] {
+            let found = problems(&[("reorder", &reorder(imports, field))]);
+            if !found.is_empty() {
+                wrong.push(format!("{imports:?} {field}: {found:?}"));
+            }
+        }
+        // An `impl` for a crate's own `Box` is that `Box`'s: rustc ran its
+        // `worker`'s `check`, not `GetInvoice`'s. Nor is one for the
+        // prelude's, written bare, `GetInvoice`'s, as a macro's `Box` would
+        // come first; after `use std::boxed::Box;`, it is.
+        let local = |declared: &str| {
+            format!(
+                "use std::sync::Arc;\n{declared}\n{}\n{OTHER}\npub struct GetInvoice {{\n    \
+                 worker: Arc<Checked>,\n}}\n\npub trait Queries {{\n    async fn execute(&self, \
+                 actor: &Actor, id: u64) -> Result<(), AppError>;\n}}\n\nimpl Queries for \
+                 Box<GetInvoice> {{\n    async fn execute(&self, actor: &Actor, id: u64) -> \
+                 Result<(), AppError> {{\n        self.worker.check(actor, id).await\n    }}\n}}\n",
+                checked("")
+            )
+        };
+        let declared = "pub struct Box<T> {\n    pub inner: T,\n    pub worker: Other,\n}\n";
+        let found = problems(&[("get_invoice", &local(declared))]);
+        if found.len() != 1 || !found[0].contains("`Box::execute` takes") {
+            wrong.push(format!(
+                "impl Queries for a local Box<GetInvoice>: {found:?}"
+            ));
+        }
+        let found = problems(&[("get_invoice", &local(""))]);
+        if found.len() != 1 || !found[0].contains("`Box::execute` takes") {
+            wrong.push(format!("impl Queries for Box<GetInvoice>: {found:?}"));
+        }
+        let found = problems(&[("get_invoice", &local("use std::boxed::Box;"))]);
+        if !found.is_empty() {
+            wrong.push(format!("impl Queries for std's Box<GetInvoice>: {found:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn a_file_that_two_modules_bring_in_is_checked_as_each() {
         // The case of the issue's comment: get_invoice.rs is also
@@ -5030,6 +5321,20 @@ impl Stub {{
             "extern crate my_macros;\nuse my_macros::other;\nmod marked;\n",
         );
         assert_eq!(check(&fixture.0), Ok(Vec::new()));
+        // `extern crate … as core;` takes `core`, and `extern crate core;`
+        // names Rust's own.
+        fixture.write(
+            &format!("{SRC}/marked.rs"),
+            &marked("#[core::prelude::v1::test]"),
+        );
+        for (lib, refused) in [
+            ("extern crate my_macros as core;\nmod marked;\n", true),
+            ("extern crate core;\nmod marked;\n", false),
+        ] {
+            fixture.write(&format!("{SRC}/lib.rs"), lib);
+            let found = check(&fixture.0).expect("the fixture can be read");
+            assert_eq!(found.len(), usize::from(refused), "{lib}");
+        }
     }
 
     #[test]
