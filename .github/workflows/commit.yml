@@ -188,17 +188,18 @@ jobs:
         if: github.event.repository.is_template && needs.changes.outputs.generators == 'true'
         run: |
           trap 'echo "::error::What the module generators write fails a check that CI makes of every change. The log above says which, and in which file: change its template in xtask/templates/, or where xtask/src/new_module.rs or new_use_case.rs puts it."' ERR
-          cargo --locked xtask new-module invoices
-          cargo --locked xtask new-use-case invoices GetInvoice
-          cargo test -p 'invoices-*' -p server --locked
+          # A long name, for which `cargo fmt` breaks the most lines.
+          cargo --locked xtask new-module purchasing --entity purchase_order_line
+          cargo --locked xtask new-use-case purchasing GetPurchaseOrderLine
+          cargo test -p 'purchasing-*' -p server --locked
           # What these two do is left to write, and the test of the refusals
           # fails until it is written. Everything else holds already.
-          cargo --locked xtask new-use-case invoices CancelInvoice
-          cargo --locked xtask new-use-case invoices DeleteInvoice
-          cargo test -p invoices-application --locked
+          cargo --locked xtask new-use-case purchasing CancelPurchaseOrderLine
+          cargo --locked xtask new-use-case purchasing DeletePurchaseOrderLine
+          cargo test -p purchasing-application --locked
           cargo fmt --all --check
-          cargo clippy -p 'invoices-*' -p server --all-targets --locked -- -D warnings
-          RUSTDOCFLAGS='-D warnings' cargo doc -p 'invoices-*' --no-deps --document-private-items --locked
+          cargo clippy -p 'purchasing-*' -p server --all-targets --locked -- -D warnings
+          RUSTDOCFLAGS='-D warnings' cargo doc -p 'purchasing-*' --no-deps --document-private-items --locked
 
   # Tests try some inputs; a proof covers them all. Verus proves the
   # contracts that the affected packages state in `verus!` blocks. `cargo

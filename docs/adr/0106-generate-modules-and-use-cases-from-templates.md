@@ -32,7 +32,7 @@ How they work:
 
 What keeps them from going stale:
 
-- **`cargo test` runs each command on a copy of this workspace**, and checks what it wrote against the rules: every place is there, no stand-in is left, and neither the architecture check nor the migrations check finds anything. It compiles nothing, so it takes about two seconds. #222 proposed that a test compile the copy too. That takes minutes, and `cargo test` is run after each edit.
+- **`cargo test` runs each command on a copy of this workspace**, and checks what it wrote against the rules: every place is there, no stand-in is left, and neither the architecture check nor the migrations check finds anything. One test formats the copy before each use case, for a short name and for a long one, since `cargo fmt` breaks the lines that a long name makes too long. They compile nothing, so they take about six seconds. #222 proposed that a test compile the copy too. That takes minutes, and `cargo test` is run after each edit.
 - **CI compiles it.** Tests without services ends by writing a module and three use cases, and runs on them what CI runs on every change: the tests, clippy, the format and the docs. It does so in the template's repository, when the change is to what they build on, `shared/` or `server/`, or to the commands or their templates. `cargo xtask affected --github` says so, as `generators`, which amends [ADR 0022](0022-check-what-a-change-affects.md).
 
 ## Consequences

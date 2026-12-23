@@ -67,8 +67,8 @@ const NEEDS: &[(&str, &str)] = &[
         "modules/warehouse/application/src/view.rs",
         "impl From<&TinyWidget> for TinyWidgetView {",
     ),
-    (APPLICATION, "authorizer: Arc<dyn Authorizer>,"),
-    (APPLICATION, "tiny_widgets: Arc<dyn TinyWidgetRepository>,"),
+    (APPLICATION, "authorizer: Arc<dyn Authorizer>"),
+    (APPLICATION, "tiny_widgets: Arc<dyn TinyWidgetRepository>"),
     (
         APPLICATION,
         "pub async fn stored_tiny_widget(tiny_widgets: &InMemoryTinyWidgetRepository, …: Uuid",
@@ -400,16 +400,27 @@ fn entities(root: &Path, module: &str) -> Vec<Name> {
 
 /// The first of what the templates need that the module does not have.
 fn missing(names: &Names, read: impl Fn(&str) -> String) -> Option<(String, String)> {
-    let without_spaces = |text: &str| text.split_whitespace().collect::<String>();
     NEEDS
         .iter()
         .map(|(path, text)| (names.fill(path), names.fill(text)))
-        .find(|(path, text)| !has(&without_spaces(&read(path)), &without_spaces(text)))
+        .find(|(path, text)| !has(&read(path), text))
 }
 
-/// Whether `code` has `text`, with any name in place of its `…`.
+/// `code` without its spaces, nor what `cargo fmt` adds as it breaks a line
+/// that is too long: a comma after the last of a list, and braces around what
+/// an arm of a `match` gives.
+fn unbroken(code: &str) -> String {
+    let code: String = code.split_whitespace().collect();
+    code.replace(",)", ")")
+        .replace(",>", ">")
+        .replace("=>{", "=>")
+}
+
+/// Whether `code` has `text`, with any name in place of its `…`, however
+/// `cargo fmt` breaks the lines of either.
 fn has(code: &str, text: &str) -> bool {
-    let (start, end) = text.split_once('…').unwrap_or((text, ""));
+    let (code, text) = (unbroken(code), unbroken(text));
+    let (start, end) = text.split_once('…').unwrap_or((&text, ""));
     code.match_indices(start).any(|(at, _)| {
         code[at + start.len()..]
             .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_')
@@ -668,16 +679,60 @@ mod tests {
 
     #[test]
     fn what_a_module_must_have_may_hold_any_name() {
-        let code = "pubasyncfnstored_order(orders:&InMemoryOrderRepository,customer:Uuid,";
-        assert!(has(
-            code,
-            "stored_order(orders:&InMemoryOrderRepository,…:Uuid"
-        ));
-        assert!(has(code, "stored_order("));
-        assert!(!has(
-            code,
-            "stored_order(orders:&InMemoryOrderRepository,…:u64"
-        ));
-        assert!(!has(code, "stored_file("));
+        let code = "pub async fn stored_order(orders: &InMemoryOrderRepository, customer: Uuid,";
+        for (text, there) in [
+            (
+                "stored_order(orders: &InMemoryOrderRepository, …: Uuid",
+                true,
+            ),
+            ("stored_order(", true),
+            (
+                "stored_order(orders: &InMemoryOrderRepository, …: u64",
+                false,
+            ),
+            ("stored_file(", false),
+        ] {
+            assert_eq!(has(code, text), there, "{text}");
+        }
+    }
+
+    #[test]
+    fn what_a_module_must_have_may_be_on_more_lines() {
+        for (text, broken) in [
+            (
+                "fn f(a: A) -> B<C>;",
+                "fn f(\n    a: A,\n) -> B<\n    C,\n>;",
+            ),
+            ("E::F => g(\"h\",", "E::F => {\n    g(\"h\", i)\n}"),
+        ] {
+            assert!(has(broken, text), "{broken}");
+            assert!(has(text, text), "{text}");
+        }
+        assert!(!has("fn f(a: A, b: B) -> B<C>;", "fn f(a: A) -> B<C>;"));
+    }
+
+    /// `cargo fmt`, with which `new-module` ends, breaks the lines that a
+    /// long name makes too long, and joins those that a short one leaves
+    /// room for.
+    #[test]
+    fn a_use_case_fits_a_module_whatever_the_length_of_its_names() {
+        let copy = Fixture::of_workspace();
+        let kept = [
+            ("menagerie", "yak"),
+            ("vivarium", "yellow_bellied_sea_snake"),
+        ];
+        for (module, entity) in kept {
+            new_module::write(&copy.0, module, Some(entity), UtcDateTime::UNIX_EPOCH)
+                .expect("a module");
+        }
+        for verb in ["Get", "Feed", "Delete"] {
+            let formatted = crate::cargo(&copy.0).args(["fmt", "--all"]).status();
+            assert!(formatted.expect("cargo runs").success());
+            for (module, entity) in kept {
+                let entity = Name::snake(entity).expect("a name").to_pascal();
+                let made = write(&copy.0, module, &format!("{verb}{entity}")).expect("a use case");
+                assert_eq!(made.written.by_hand, [""; 0], "{verb}{entity}");
+            }
+        }
     }
 }

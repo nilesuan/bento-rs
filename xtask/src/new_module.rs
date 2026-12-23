@@ -421,9 +421,10 @@ fn named_or_only(module: &str, given: Option<&str>) -> Result<Name, String> {
 }
 
 /// The words whose plural is `word`, but for one that may not be a plural:
-/// `status`, `analysis`, `address`.
+/// `status`, `analysis`, `address`, `canvas`.
 fn singulars(word: &str) -> Vec<Name> {
-    if ["us", "is", "ss"].iter().any(|end| word.ends_with(end)) {
+    let no_plurals = ["alias", "atlas", "bias", "canvas", "gas", "lens", "news"];
+    if ["us", "is", "ss"].iter().any(|end| word.ends_with(end)) || no_plurals.contains(&word) {
         return Vec::new();
     }
     let y = word.strip_suffix("ies").map(|stem| format!("{stem}y"));
@@ -838,6 +839,8 @@ mod tests {
             ("status", &[]),
             ("analysis", &[]),
             ("address", &[]),
+            ("canvas", &[]),
+            ("cameras", &["camera"]),
         ] {
             let found: Vec<String> = singulars(module).iter().map(Name::to_snake).collect();
             assert_eq!(found, words, "{module}");

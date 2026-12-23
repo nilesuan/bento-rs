@@ -120,7 +120,7 @@ git worktree add --detach ../renamed &&
 git worktree remove --force ../renamed
 ```
 
-**A generated module.** `cargo xtask new-module` and `cargo xtask new-use-case` write code that nothing compiles until someone runs them ([ADR 0106](adr/0106-generate-modules-and-use-cases-from-templates.md)). So, in the template's own repository, Tests without services ends by writing a module, `invoices`, and three use cases into its checkout, and asks of them what CI asks of every change: the tests, clippy, the format and the docs. It does so on `main`, and on a branch that changes what they are built on or wired into, `shared/` or `server/`, or the commands or their templates, which `cargo xtask affected --github` prints as `generators=true`. The first two commands there leave everything passing. To try the same on what you have committed:
+**A generated module.** `cargo xtask new-module` and `cargo xtask new-use-case` write code that nothing compiles until someone runs them ([ADR 0106](adr/0106-generate-modules-and-use-cases-from-templates.md)). So, in the template's own repository, Tests without services ends by writing a module and three use cases into its checkout, and asks of them what CI asks of every change: the tests, clippy, the format and the docs. They are for purchase order lines, since `cargo fmt` breaks the most lines for a long name. It does so on `main`, and on a branch that changes what they are built on or wired into, `shared/` or `server/`, or the commands or their templates, which `cargo xtask affected --github` prints as `generators=true`. The first two commands there leave everything passing. To try the same on what you have committed:
 
 ```sh
 git worktree add --detach ../generated &&
