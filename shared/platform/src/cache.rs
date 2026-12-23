@@ -163,7 +163,10 @@ impl Cache for MemoryCache {
 /// when it starts and when it ends. A command that the server refuses,
 /// such as one that an ACL does not allow, fails alone: the server
 /// answered, so it starts no pause, and, when it is the command that tries
-/// the server, it ends the outage, as a value does.
+/// the server, it ends the outage, as a value does. It is logged at WARN,
+/// naming the variable and what the server answered, once a
+/// [`PAUSE`](RedisCache::PAUSE) at most, since the adapters that cache
+/// treat it as a miss and log it only at DEBUG.
 #[derive(Clone)]
 pub struct RedisCache {
     /// Names the server in logs: the variable that set its URL.
@@ -179,7 +182,8 @@ impl RedisCache {
     /// The longest a command may take, reconnecting included.
     pub const TIMEOUT: Duration = Duration::from_millis(500);
 
-    /// How long the cache is skipped after a command gets no answer.
+    /// How long the cache is skipped after a command gets no answer, and
+    /// how long after a refused command that was logged the others are not.
     pub const PAUSE: Duration = Duration::from_secs(5);
 
     /// `name` says which server it is in logs, such as `CACHE_URL`.
@@ -247,7 +251,8 @@ impl RedisCache {
 
     /// Runs `command` on `connection`, unless the cache is paused. A command
     /// that gets no answer starts a pause; one that the server refuses fails
-    /// alone, and ends the outage when it is the probe, as a value does.
+    /// alone, and ends the outage when it is the probe, as a value does. A
+    /// refusal is logged once a [`PAUSE`](Self::PAUSE) at most.
     async fn run<T: FromRedisValue>(
         &self,
         connection: &ConnectionManager,
@@ -284,10 +289,20 @@ impl RedisCache {
         }
         match reply {
             Reply::Value(value) => Ok(value),
-            Reply::Refused(error) => Err(AppError::internal(format!(
-                "the cache at {} refused the command: {error}",
-                self.name
-            ))),
+            Reply::Refused(error) => {
+                if self.breaker.refusal(self.now()) {
+                    tracing::warn!(
+                        cache = %self.name,
+                        %error,
+                        "the cache refused a command; it is not skipped, and refusals in the next {:?} are not logged",
+                        Self::PAUSE
+                    );
+                }
+                Err(AppError::internal(format!(
+                    "the cache at {} refused the command: {error}",
+                    self.name
+                )))
+            }
             Reply::NoAnswer(error) => {
                 if turn == Some(Turn::Started) {
                     tracing::warn!(
@@ -406,6 +421,9 @@ fn refused(err: &RedisError) -> bool {
 /// before an outage started and answers after it says nothing about the
 /// server now.
 ///
+/// It also decides which refused commands are logged: one a pause at most
+/// ([`refusal`](Self::refusal)), which changes nothing else.
+///
 /// Times are milliseconds from any fixed start.
 #[derive(Debug)]
 struct Breaker {
@@ -413,6 +431,9 @@ struct Breaker {
     paused_until: AtomicU64,
     /// Counts the outages, so that a probe ends only its own.
     outages: AtomicU64,
+    /// Until when a refused command is not logged: a pause after the last
+    /// one that was; 0 before any was.
+    refusals_quiet_until: AtomicU64,
     pause: u64,
 }
 
@@ -441,6 +462,7 @@ impl Breaker {
         Self {
             paused_until: AtomicU64::new(0),
             outages: AtomicU64::new(0),
+            refusals_quiet_until: AtomicU64::new(0),
             pause: u64::try_from(pause.as_millis()).unwrap_or(u64::MAX).max(1),
         }
     }
@@ -500,6 +522,26 @@ impl Breaker {
         } else {
             self.failed(now).then_some(Turn::Started)
         }
+    }
+
+    /// Records that the server refused a command at `now`. True when that
+    /// is to be logged: the first refusal, then the first that comes a pause
+    /// or more after the last one logged, so that a server that refuses
+    /// every command is logged once a pause, not at each. Of the commands
+    /// refused at once, one is logged. It changes nothing else: what a
+    /// refusal does to a pause, [`record`](Self::record) decides.
+    fn refusal(&self, now: u64) -> bool {
+        let quiet_until = self.refusals_quiet_until.load(Ordering::Relaxed);
+        now >= quiet_until
+            && self
+                .refusals_quiet_until
+                .compare_exchange(
+                    quiet_until,
+                    now.saturating_add(self.pause),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
     }
 }
 
@@ -593,6 +635,15 @@ impl Cache for Namespaced {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead as _, BufReader, Read as _, Write as _},
+        net::{Ipv4Addr, TcpListener, TcpStream},
+        sync::atomic::AtomicUsize,
+    };
+
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
     use super::*;
 
     const MINUTE: Duration = Duration::from_secs(60);
@@ -814,6 +865,40 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_is_logged_at_most_once_a_pause() {
+        let breaker = Breaker::new(Duration::from_secs(5));
+
+        assert!(breaker.refusal(1_000), "the first is logged");
+        assert!(!breaker.refusal(1_000));
+        assert!(!breaker.refusal(5_999), "none within a pause of it");
+        assert!(breaker.refusal(6_000), "then the first a pause later");
+        assert!(!breaker.refusal(6_001));
+    }
+
+    #[test]
+    fn a_logged_refusal_neither_pauses_the_server_nor_changes_an_outage() {
+        let breaker = Breaker::new(Duration::from_secs(5));
+        assert!(breaker.refusal(0));
+        assert_eq!(breaker.admit(1), Admission::Run, "no pause");
+
+        assert!(breaker.failed(1_000), "an outage starts, and is logged");
+        // A command sent before the outage, refused after it started.
+        assert!(breaker.refusal(5_000), "a pause after the last logged");
+        assert_eq!(breaker.record(None, true, 5_000), None, "ends nothing");
+        assert_eq!(breaker.admit(5_001), Admission::Skip, "the pause goes on");
+        let Admission::Probe(outage) = breaker.admit(6_000) else {
+            panic!("the pause has ended");
+        };
+        assert!(!breaker.refusal(6_001), "the refused probe, within a pause");
+        assert_eq!(
+            breaker.record(Some(outage), true, 6_001),
+            Some(Turn::Ended),
+            "still ends the outage, as a value does"
+        );
+        assert_eq!(breaker.admit(6_002), Admission::Run);
+    }
+
+    #[test]
     fn no_answer_starts_a_pause_and_keeps_it_when_it_is_the_probes() {
         for reply in no_answers() {
             let breaker = Breaker::new(Duration::from_secs(5));
@@ -856,6 +941,249 @@ mod tests {
         );
         let message = format!("{:?}", second.unwrap_err());
         assert!(message.contains("TEST_CACHE_URL is paused"), "{message}");
+    }
+
+    /// The password of [`Refusing`]'s URL, which no log may show.
+    const PASSWORD: &str = "hunter2";
+
+    /// A key, which no log may show either.
+    const KEY: &str = "test:refused:customer-exists";
+
+    /// A server that speaks Redis's protocol and refuses every command, as
+    /// one whose ACL lets its user run none does: it answers `AUTH` with
+    /// `OK`, whatever the password, and anything else with `NOPERM`, which
+    /// the client ignores for the `CLIENT SETINFO` that it sends as it
+    /// connects. It counts the other commands that it refuses.
+    struct Refusing {
+        /// Its URL, with a user and [`PASSWORD`].
+        url: String,
+        refused: Arc<AtomicUsize>,
+    }
+
+    impl Refusing {
+        fn start() -> Self {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+            let port = listener.local_addr().expect("a bound address").port();
+            let refused = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&refused);
+            std::thread::spawn(move || {
+                for client in listener.incoming().map_while(Result::ok) {
+                    let counted = Arc::clone(&counted);
+                    std::thread::spawn(move || refuse(client, &counted));
+                }
+            });
+            Self {
+                url: format!("redis://bento:{PASSWORD}@127.0.0.1:{port}"),
+                refused,
+            }
+        }
+
+        /// A cache on it, named by its variable, as `server` names one.
+        fn cache(&self) -> RedisCache {
+            let connection = redis_connection(&self.url).expect("a valid URL");
+            RedisCache::new("TEST_CACHE_URL", connection.clone(), connection)
+        }
+
+        /// How many of the cache's commands it has refused.
+        fn refused(&self) -> usize {
+            self.refused.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Answers `client`, for [`Refusing`], until it goes.
+    fn refuse(client: TcpStream, refused: &AtomicUsize) {
+        let Ok(mut replies) = client.try_clone() else {
+            return;
+        };
+        let mut commands = BufReader::new(client);
+        while let Some(name) = next_command(&mut commands) {
+            let reply = if name == "AUTH" {
+                "+OK\r\n".to_owned()
+            } else {
+                if name != "CLIENT" {
+                    refused.fetch_add(1, Ordering::SeqCst);
+                }
+                format!(
+                    "-NOPERM User bento has no permissions to run the '{}' command\r\n",
+                    name.to_ascii_lowercase()
+                )
+            };
+            if replies.write_all(reply.as_bytes()).is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The name of the next command on `client`, an array of bulk strings,
+    /// in capitals; `None` once the client has gone.
+    fn next_command(client: &mut BufReader<TcpStream>) -> Option<String> {
+        let count: usize = next_line(client)?.strip_prefix('*')?.parse().ok()?;
+        let arguments = (0..count)
+            .map(|_| next_bulk(client))
+            .collect::<Option<Vec<_>>>()?;
+        Some(arguments.first()?.to_ascii_uppercase())
+    }
+
+    /// The next line on `client`, without its end; `None` once it has gone.
+    fn next_line(client: &mut BufReader<TcpStream>) -> Option<String> {
+        let mut line = String::new();
+        match client.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(line.trim_end().to_owned()),
+        }
+    }
+
+    /// The next bulk string on `client`, as text.
+    fn next_bulk(client: &mut BufReader<TcpStream>) -> Option<String> {
+        let length: usize = next_line(client)?.strip_prefix('$')?.parse().ok()?;
+        let mut bytes = vec![0_u8; length + 2];
+        client.read_exact(&mut bytes).ok()?;
+        bytes.truncate(length);
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// `cache`, with a clock that reads a pause later: to the breaker that
+    /// they share, a pause has passed.
+    fn a_pause_later(cache: &RedisCache) -> RedisCache {
+        RedisCache {
+            started: cache
+                .started
+                .checked_sub(RedisCache::PAUSE)
+                .expect("this machine has run for longer than a pause"),
+            ..cache.clone()
+        }
+    }
+
+    /// The fields of each WARN logged in a future that has its
+    /// [`subscriber`](Self::subscriber), as text.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<Fields>>>);
+
+    /// An event's fields, by name.
+    type Fields = Vec<(&'static str, String)>;
+
+    impl Warnings {
+        fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync + use<> {
+            tracing_subscriber::registry().with(self.clone())
+        }
+
+        fn logged(&self) -> Vec<Fields> {
+            self.0.lock().expect("no test panicked holding it").clone()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut fields = Recorded::default();
+                event.record(&mut fields);
+                self.0
+                    .lock()
+                    .expect("no test panicked holding it")
+                    .push(fields.0);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Recorded(Fields);
+
+    impl tracing::field::Visit for Recorded {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+            self.0.push((field.name(), format!("{value:?}")));
+        }
+    }
+
+    /// The value of the field called `name`.
+    fn field<'a>(fields: &'a Fields, name: &str) -> Option<&'a str> {
+        fields
+            .iter()
+            .find(|(field, _)| *field == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Checks that `fields` are those of the WARN of a command that the
+    /// server refused: they name the variable and what the server answered,
+    /// and show neither the URL, its password nor the key.
+    fn assert_a_refusal(fields: &Fields, server: &Refusing) {
+        assert!(
+            field(fields, "message").is_some_and(|message| message.contains("refused")),
+            "{fields:?}"
+        );
+        assert_eq!(field(fields, "cache"), Some("TEST_CACHE_URL"), "{fields:?}");
+        assert!(
+            field(fields, "error").is_some_and(|error| error.contains("no permissions")),
+            "{fields:?}"
+        );
+        for (name, value) in fields {
+            for hidden in [server.url.as_str(), PASSWORD, KEY] {
+                assert!(!value.contains(hidden), "{name} shows {hidden:?}: {value}");
+            }
+        }
+    }
+
+    /// A command that the server refuses, as an ACL may refuse a module's
+    /// cache its `GET` and `SET`, is logged at WARN, since an adapter that
+    /// caches logs its cache's errors only at DEBUG: once a pause at most,
+    /// by the variable that names the server. It is sent, as is each after
+    /// it: nothing pauses.
+    #[tokio::test]
+    async fn a_refused_command_is_logged_once_a_pause_by_its_variable_and_pauses_nothing() {
+        let server = Refusing::start();
+        let cache = server.cache();
+        let later = a_pause_later(&cache);
+        let warnings = Warnings::default();
+
+        async {
+            assert!(cache.get(KEY).await.is_err());
+            assert_eq!(warnings.logged().len(), 1, "the first refusal is logged");
+            assert!(cache.set(KEY, b"1", MINUTE).await.is_err());
+            assert_eq!(warnings.logged().len(), 1, "none within a pause of it");
+            assert!(later.get(KEY).await.is_err());
+            assert_eq!(warnings.logged().len(), 2, "then the first a pause later");
+        }
+        .with_subscriber(warnings.subscriber())
+        .await;
+
+        assert_eq!(server.refused(), 3, "each command was sent: none skipped");
+        for fields in warnings.logged() {
+            assert_a_refusal(&fields, &server);
+        }
+    }
+
+    /// The probe of an outage that the server refuses is sent once, and
+    /// ends the outage, as a value does: logging the refusal changes
+    /// neither.
+    #[tokio::test]
+    async fn a_refused_probe_is_sent_once_ends_the_outage_and_is_logged() {
+        let server = Refusing::start();
+        let cache = server.cache();
+        let later = a_pause_later(&cache);
+        assert!(cache.breaker.failed(cache.now()), "an outage starts");
+        let warnings = Warnings::default();
+
+        async {
+            assert!(cache.get(KEY).await.is_err(), "skipped during the pause");
+            assert!(later.get(KEY).await.is_err(), "the probe, refused");
+        }
+        .with_subscriber(warnings.subscriber())
+        .await;
+
+        assert_eq!(server.refused(), 1, "only the probe was sent, once");
+        assert_eq!(
+            later.breaker.admit(later.now()),
+            Admission::Run,
+            "the outage has ended"
+        );
+        let logged = warnings.logged();
+        let [refusal] = logged.as_slice() else {
+            panic!("expected one WARN, got {logged:?}");
+        };
+        assert_a_refusal(refusal, &server);
     }
 
     // The tests are in a module named after the integration whose service
