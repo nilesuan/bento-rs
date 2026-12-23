@@ -48,8 +48,15 @@
 //! which Rust passes over; and one that only a trait gives, or an `impl`
 //! that names its type with type arguments, even a generic use case's own
 //! `impl<R: Repository> GetOrder<R>`, though each value of `Self` has its
-//! methods: the check does not compare the type arguments of `impl`s. A
-//! method call reaches a method of the type's own before a trait's only
+//! methods: the check does not compare the type arguments of `impl`s. Nor
+//! does an `impl` that names its type without them, `impl GetOrder`, give
+//! methods that every value of it has, unless the check has read the type's
+//! declaration, a struct, an enum or a union of the crate, and it has no
+//! type or const parameters, lifetimes aside: with
+//! `struct GetOrder<R = PgOrders>`, `impl GetOrder` is
+//! `impl GetOrder<PgOrders>`, whose methods a `GetOrder<R>` lacks, and in
+//! `impl<R> GetOrder<R>` a trait's method in scope answers `self.check(…)`.
+//! A method call reaches a method of the type's own before a trait's only
 //! where it takes `self` as the call passes it: `self.check(…)` in a
 //! `&self` method, a `check(&self)`, and `self.get_order.execute(…)`, an
 //! `execute(self)` or `execute(&self)` of `get_order: GetOrder`. Through a
@@ -193,13 +200,16 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
              method, or a type that the check cannot name. Nor does a method of an `impl` that \
              names its type with type arguments, as `impl<R: OrderRepository> GetOrder<R>` \
-             does, even the use case's own, called as `self.check(…)` or `Self::check(…)`: the \
-             check does not compare the type arguments of `impl`s, and a method of `impl \
-             GetOrder<u8>` is not every value's. Instead, call the function by its path from \
-             `crate`, where it is defined, or a method that its type's own `impl` gives in every \
-             build, one that names the type without type arguments and takes `self` as the \
-             caller does, or ask in the use case itself. A generic use case asks in itself, or \
-             calls a function of its module that takes the authorizer, by its path from \
+             does, even the use case's own, called as `self.check(…)` or `Self::check(…)`, nor \
+             `impl GetOrder`'s, where `struct GetOrder<R = PgOrders>` makes it `impl \
+             GetOrder<PgOrders>`: the check does not compare the type arguments of `impl`s, and \
+             a method of `impl GetOrder<u8>` is not every value's. Instead, call the function by \
+             its path from `crate`, where it is defined, or a method that its type's own `impl` \
+             gives in every build, one that names the type without type arguments and takes \
+             `self` as the caller does, where the type is a struct, an enum or a union declared \
+             without type or const parameters, lifetimes aside, or ask in the use case itself. \
+             A generic use case, even one whose parameters all have defaults, asks in itself, \
+             or calls a function of its module that takes the authorizer, by its path from \
              `crate`: `crate::get_order::check(self.authorizer.as_ref(), actor).await?`. If it \
              is one of the exceptions of ADR 0033, an identity flow that proves who the caller \
              is or a use case that only the system or a bridge calls, say which in a comment on \
@@ -284,11 +294,27 @@ struct Field {
 #[derive(Debug)]
 struct Type {
     name: String,
-    /// Whether it is a type alias, which the check does not follow.
-    alias: bool,
+    declared: Declared,
     /// The builds without `test` that keep it, where they compile its
     /// module.
     condition: Condition,
+}
+
+/// What a declaration of a [`Type`] declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Declared {
+    /// A struct, an enum or a union without type or const parameters,
+    /// lifetimes aside, as `struct GetOrder`: an `impl` that names it
+    /// without type arguments gives methods that every value of it has.
+    Plain,
+    /// A struct, an enum or a union with type or const parameters, as
+    /// `struct GetOrder<R = PgOrders>`, of which `impl GetOrder` names one
+    /// type alone, `GetOrder<PgOrders>`.
+    Parameters,
+    /// A trait.
+    Trait,
+    /// A type alias, which the check does not follow.
+    Alias,
 }
 
 /// The type, or the trait, that a method belongs to, as the check knows it.
@@ -335,9 +361,12 @@ struct Use {
 enum Kind {
     /// A function of a module, by a path to it.
     Free,
-    /// A method of its type's own, in an `impl` that names the type without
-    /// type arguments, `impl GetOrder`, so that each value of the type has
-    /// it, before any trait's of that name.
+    /// A method of an `impl` of no trait that names its type without type
+    /// arguments, `impl GetOrder`. Each value of the type has it, before any
+    /// trait's of that name, only where the check has read the type's
+    /// declaration and it has no type or const parameters
+    /// ([`Code::every_value`]): with `struct GetOrder<R = PgOrders>`, `impl
+    /// GetOrder` is `impl GetOrder<PgOrders>`, which a `GetOrder<R>` lacks.
     Inherent,
     /// One that a call may reach only where a trait's method does not come
     /// first: a method of a trait's `impl`, or one of an `impl` that names
@@ -494,7 +523,12 @@ impl Code {
                 syn::Item::Trait(definition)
                     if integrations::compiled(&definition.attrs, build) =>
                 {
-                    self.declare(source, &definition.ident, false, &definition.attrs);
+                    self.declare(
+                        source,
+                        &definition.ident,
+                        Declared::Trait,
+                        &definition.attrs,
+                    );
                     // A default method of a `pub` trait can be called on
                     // each type that implements it and does not replace it.
                     let public = matches!(definition.vis, syn::Visibility::Public(_));
@@ -524,7 +558,12 @@ impl Code {
                     }
                 }
                 syn::Item::Struct(structure) if integrations::compiled(&structure.attrs, build) => {
-                    self.declare(source, &structure.ident, false, &structure.attrs);
+                    self.declare(
+                        source,
+                        &structure.ident,
+                        declared(&structure.generics),
+                        &structure.attrs,
+                    );
                     let mut owner = source.module.clone();
                     owner.push(structure.ident.to_string());
                     let around = Condition::of(&structure.attrs);
@@ -552,13 +591,23 @@ impl Code {
                 syn::Item::Enum(enumeration)
                     if integrations::compiled(&enumeration.attrs, build) =>
                 {
-                    self.declare(source, &enumeration.ident, false, &enumeration.attrs);
+                    self.declare(
+                        source,
+                        &enumeration.ident,
+                        declared(&enumeration.generics),
+                        &enumeration.attrs,
+                    );
                 }
                 syn::Item::Union(union) if integrations::compiled(&union.attrs, build) => {
-                    self.declare(source, &union.ident, false, &union.attrs);
+                    self.declare(
+                        source,
+                        &union.ident,
+                        declared(&union.generics),
+                        &union.attrs,
+                    );
                 }
                 syn::Item::Type(alias) if integrations::compiled(&alias.attrs, build) => {
-                    self.declare(source, &alias.ident, true, &alias.attrs);
+                    self.declare(source, &alias.ident, Declared::Alias, &alias.attrs);
                 }
                 syn::Item::Use(used) if integrations::compiled(&used.attrs, build) => {
                     // `use ::other::f;` names another crate, which no module
@@ -592,13 +641,13 @@ impl Code {
         }
     }
 
-    /// Adds `name`, a type, a trait or, if `alias` says so, a type alias,
-    /// to what the module of `source` declares.
+    /// Adds `name`, a type, a trait or a type alias, as `declared` says, to
+    /// what the module of `source` declares.
     fn declare(
         &mut self,
         source: &Source<'_>,
         name: &syn::Ident,
-        alias: bool,
+        declared: Declared,
         attrs: &[syn::Attribute],
     ) {
         self.types
@@ -606,7 +655,7 @@ impl Code {
             .or_default()
             .push(Type {
                 name: name.to_string(),
-                alias,
+                declared,
                 condition: Condition::of(attrs),
             });
     }
@@ -903,7 +952,7 @@ impl Code {
             .map(Vec::as_slice)
             .unwrap_or_default();
         for declared in declared.iter().filter(|declared| declared.name == name) {
-            if declared.alias {
+            if declared.declared == Declared::Alias {
                 return None;
             }
             let path: Vec<String> = module.iter().cloned().chain([name.to_owned()]).collect();
@@ -1022,10 +1071,11 @@ impl Code {
     /// cannot name, which Rust passes over. `None` where the check cannot
     /// follow the owner, and where a build without `test` that compiles
     /// `from` may have none of the type's own, of an `impl` that names it
-    /// without type arguments, that takes `self` as one of `takes`, if the
-    /// call reaches only those first: there, a trait's method may answer the
-    /// call, as one may where the type has none at all. `owners` gives the
-    /// owner of each function, by its index.
+    /// without type arguments, of a type declared without type or const
+    /// parameters ([`Self::every_value`]), that takes `self` as one of
+    /// `takes`, if the call reaches only those first: there, a trait's
+    /// method may answer the call, as one may where the type has none at
+    /// all. `owners` gives the owner of each function, by its index.
     fn methods(
         &self,
         owner: &Owner,
@@ -1040,6 +1090,7 @@ impl Code {
         let mut found = Vec::new();
         for named in types {
             let last = named.last()?;
+            let every = self.every_value(named);
             let methods = self.matching(|index, function| {
                 function.name == name
                     && from.starts_with(&function.seen)
@@ -1058,7 +1109,8 @@ impl Code {
                     owners.get(*index),
                     Some(Some(Owner::Known(types))) if types == std::slice::from_ref(named)
                 );
-                (known
+                (every
+                    && known
                     && function.kind == Kind::Inherent
                     && takes.is_none_or(|takes| takes.contains(&function.receiver))
                     && self.present(&function.module, from))
@@ -1070,6 +1122,32 @@ impl Code {
             found.extend(methods);
         }
         Some(found)
+    }
+
+    /// Whether an `impl` that names the type `named`, by the names of its
+    /// module and its own, without type arguments gives methods that every
+    /// value of it has, before any trait's: only where the check has read
+    /// its declaration, a struct, an enum or a union, and no declaration of
+    /// it that a build without `test` may compile has type or const
+    /// parameters, lifetimes aside. With `struct GetOrder<R = PgOrders>`,
+    /// `impl GetOrder` is `impl GetOrder<PgOrders>`, whose methods a
+    /// `GetOrder<R>` lacks: in `impl<R> GetOrder<R>`, a trait's method in
+    /// scope answers `self.check(…)` and `Self::check(…)`. So with a default
+    /// const parameter.
+    fn every_value(&self, named: &[String]) -> bool {
+        let Some((name, module)) = named.split_last() else {
+            return false;
+        };
+        let mut declarations = self
+            .types
+            .get(module)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter(|declaration| declaration.name == *name)
+            .peekable();
+        declarations.peek().is_some()
+            && declarations.all(|declaration| declaration.declared == Declared::Plain)
     }
 
     /// The function named `name` of `module` that is no method.
@@ -1145,7 +1223,9 @@ fn generic(generics: &syn::Generics, path: &[String]) -> bool {
 
 /// Whether `ty`, the type of an `impl`, names its type without type
 /// arguments, lifetimes aside, as `GetOrder` or `crate::orders::GetOrder`,
-/// so that the methods of the `impl` are those of each value of it.
+/// so that the methods of the `impl` are those of each value of it, where
+/// the type's declaration has no type or const parameters either
+/// ([`Code::every_value`]).
 fn plain(ty: &syn::Type) -> bool {
     let syn::Type::Path(path) = ty else {
         return false;
@@ -1163,6 +1243,21 @@ fn plain(ty: &syn::Type) -> bool {
                     .all(|argument| matches!(argument, syn::GenericArgument::Lifetime(_))),
                 syn::PathArguments::Parenthesized(_) => false,
             })
+}
+
+/// What a struct, an enum or a union whose generics are `generics`
+/// declares: [`Declared::Plain`] where it has no type or const parameters,
+/// lifetimes aside.
+fn declared(generics: &syn::Generics) -> Declared {
+    if generics
+        .params
+        .iter()
+        .all(|parameter| matches!(parameter, syn::GenericParam::Lifetime(_)))
+    {
+        Declared::Plain
+    } else {
+        Declared::Parameters
+    }
 }
 
 /// What a message calls the type of an `impl` that no path of the crate
@@ -2881,8 +2976,9 @@ pub trait Queries {
                 "a method of an `impl` that names its type with type arguments, as \
                  `impl<R: OrderRepository> GetOrder<R>` does",
                 "even the use case's own, called as `self.check(…)` or `Self::check(…)`",
-                "A generic use case asks in itself, or calls a function of its module that takes \
-                 the authorizer, by its path from `crate`: \
+                "A generic use case, even one whose parameters all have defaults, asks in \
+                 itself, or calls a function of its module that takes the authorizer, by its \
+                 path from `crate`: \
                  `crate::get_order::check(self.authorizer.as_ref(), actor).await?`",
             ] {
                 assert!(found[0].contains(advice), "{advice}: {}", found[0]);
@@ -2908,6 +3004,183 @@ pub trait Queries {
                 problems(&[("get_invoice", &text)]),
                 Vec::<String>::new(),
                 "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_impl_gives_every_values_methods_only_for_a_type_declared_without_parameters() {
+        // The review of 013ed07: `struct GetInvoice<R = PgInvoices>` makes
+        // `impl GetInvoice` an `impl GetInvoice<PgInvoices>`, whose methods a
+        // `GetInvoice<R>` lacks. In `impl<R> GetInvoice<R>`, `self.check(…)`
+        // and `Self::check(…)` then call the `check` that a trait gives every
+        // type, through `impl<T> Check for T`, and rustc 1.97.0 warns that
+        // the inherent one is never used; so with a default const parameter.
+        // An `impl` that names its type without type arguments gives every
+        // value's methods only where the check has read the type's
+        // declaration, a struct, an enum or a union of the crate, and none
+        // that a build may compile has type or const parameters.
+        let text = |declaration: &str, generic: &str, plain: &str, call: &str| {
+            format!(
+                "\
+use std::{{future::Ready, sync::Arc}};
+
+use kernel::{{Actor, AppError, Authorizer}};
+
+{declaration}
+
+{generic} {{
+    /// The invoice.
+    pub async fn execute(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        {call}
+    }}
+}}
+
+{plain} {{
+    async fn check(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        {ASK}
+    }}
+}}
+
+/// A `check` that every type has, which asks nothing.
+pub trait Check {{
+    fn check(&self, actor: &Actor, id: u64) -> Ready<Result<(), AppError>>;
+}}
+
+impl<T> Check for T {{
+    fn check(&self, _: &Actor, _: u64) -> Ready<Result<(), AppError>> {{
+        std::future::ready(Ok(()))
+    }}
+}}
+"
+            )
+        };
+        let fields = "{\n    authorizer: Arc<dyn Authorizer>,\n    invoices: R,\n}";
+        let held =
+            "{\n    authorizer: Arc<dyn Authorizer>,\n    invoices: Arc<dyn InvoiceRepository>,\n}";
+        let borrowed =
+            "{\n    authorizer: &'a dyn Authorizer,\n    invoices: &'a dyn InvoiceRepository,\n}";
+        for (declaration, generic, plain, refused) in [
+            // A default type parameter.
+            (
+                format!("pub struct GetInvoice<R: InvoiceRepository = PgInvoices> {fields}"),
+                "impl<R: InvoiceRepository> GetInvoice<R>",
+                "impl GetInvoice",
+                true,
+            ),
+            // A default const parameter.
+            (
+                format!("pub struct GetInvoice<const PAGE: usize = 50> {held}"),
+                "impl<const PAGE: usize> GetInvoice<PAGE>",
+                "impl GetInvoice",
+                true,
+            ),
+            // Declarations that a `cfg` chooses between: in a build with
+            // `pg`, `impl GetInvoice` is `impl GetInvoice<PgInvoices>`.
+            (
+                format!(
+                    "#[cfg(feature = \"pg\")]\npub struct GetInvoice<R: InvoiceRepository = \
+                     PgInvoices> {fields}\n\n#[cfg(not(feature = \"pg\"))]\npub struct \
+                     GetInvoice {held}"
+                ),
+                "#[cfg(feature = \"pg\")]\nimpl<R: InvoiceRepository> GetInvoice<R>",
+                "impl GetInvoice",
+                true,
+            ),
+            // One that a macro declares, which the check does not read.
+            (
+                "use_case!(GetInvoice);".to_owned(),
+                "impl GetInvoice",
+                "impl GetInvoice",
+                true,
+            ),
+            // A type without type or const parameters, lifetimes aside, has
+            // the methods of each `impl` that names it without type
+            // arguments, before any trait's.
+            (
+                format!("pub struct GetInvoice {held}"),
+                "impl GetInvoice",
+                "impl GetInvoice",
+                false,
+            ),
+            (
+                format!("pub struct GetInvoice<'a> {borrowed}"),
+                "impl<'a> GetInvoice<'a>",
+                "impl GetInvoice<'_>",
+                false,
+            ),
+            (
+                "pub enum GetInvoice {\n    Live { authorizer: Arc<dyn Authorizer> },\n}"
+                    .to_owned(),
+                "impl GetInvoice",
+                "impl GetInvoice",
+                false,
+            ),
+            (
+                "pub union GetInvoice {\n    id: u64,\n}".to_owned(),
+                "impl GetInvoice",
+                "impl GetInvoice",
+                false,
+            ),
+        ] {
+            for call in [
+                "self.check(actor, id).await",
+                "Self::check(self, actor, id).await",
+            ] {
+                let text = text(&declaration, generic, plain, call);
+                let found = problems(&[("get_invoice", &text)]);
+                assert_eq!(found.len(), usize::from(refused), "{text}{found:#?}");
+                if refused {
+                    let line = line_of(&text, "pub async fn execute");
+                    assert!(
+                        found[0].starts_with(&format!(
+                            "{SRC}/get_invoice.rs:{line}: `GetInvoice::execute` takes"
+                        )),
+                        "{}",
+                        found[0]
+                    );
+                    for advice in [
+                        "nor `impl GetOrder`'s, where `struct GetOrder<R = PgOrders>` makes it \
+                         `impl GetOrder<PgOrders>`",
+                        "where the type is a struct, an enum or a union declared without type or \
+                         const parameters, lifetimes aside",
+                        "A generic use case, even one whose parameters all have defaults, asks in \
+                         itself",
+                    ] {
+                        assert!(found[0].contains(advice), "{advice}: {}", found[0]);
+                    }
+                }
+            }
+        }
+        // So through a field: `struct Checked<const N: usize = 1>` makes
+        // `impl Checked` an `impl Checked<1>`, whose methods a `Checked<2>`
+        // lacks. The check does not compare type arguments, so it refuses a
+        // `Checked` too, as it does a `Wrapper<u8>`.
+        for (declaration, field, refused) in [
+            (
+                "pub struct Checked<const N: usize = 1> {",
+                "Checked<2>",
+                true,
+            ),
+            ("pub struct Checked<const N: usize = 1> {", "Checked", true),
+            (
+                "pub struct Checked<R = PgInvoices> {\n    invoices: R,",
+                "Checked<MemoryInvoices>",
+                true,
+            ),
+            ("pub struct Checked {", "Checked", false),
+        ] {
+            let checked = checked("").replace("pub struct Checked {", declaration);
+            assert!(checked.contains(declaration), "{checked}");
+            let text = reorder_checking(
+                "use crate::checked::Checked;\n",
+                &format!("    worker: {field},"),
+            );
+            let found = problems(&[("checked", &checked), ("reorder", &text)]);
+            assert_eq!(
+                found.len(),
+                usize::from(refused),
+                "{checked}{text}{found:#?}"
             );
         }
     }
