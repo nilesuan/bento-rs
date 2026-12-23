@@ -3293,6 +3293,13 @@
             ],
             "format": "uuid",
             "description": "Who set it: a user's or a service account's id. Null if no one has,\nor if the system did."
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The version of its rollout. Send it back unchanged, as\n`expectedVersion`, with a change decided on this answer, so that the\nchange is refused if the rollout changed since. Opaque: never read\nor build one. Null if its rollout was never set: a change decided on\nthis answer then has none to send, and replaces whatever is set by\nthe time it is saved."
           }
         }
       },
@@ -4140,7 +4147,7 @@
       },
       "RolloutRequest": {
         "type": "object",
-        "description": "Body of `PUT /api/v1/features/{name}`, input of the `updateFeature`\nmutation: who the feature is on for, replacing what it was. Fields left\nout are empty, so `{}` turns the feature off.\n\nUnknown fields are refused: since this replaces the whole rollout, a\nmisspelt `everyone` would otherwise turn the feature off.",
+        "description": "Body of `PUT /api/v1/features/{name}`, input of the `updateFeature`\nmutation: who the feature is on for, replacing what it was. Fields left\nout are empty, so `{}` turns the feature off.\n\nUnknown fields are refused: since this replaces the whole rollout, a\nmisspelt `everyone` would otherwise turn the feature off.\n\nWith `expectedVersion`, the change is saved only while the rollout is\nstill at that version, so that it undoes no change made since\n(ADR 0083).",
         "properties": {
           "everyone": {
             "type": "boolean",
@@ -4159,6 +4166,13 @@
               "format": "uuid"
             },
             "description": "These signed-in users, at most 1000."
+          },
+          "expectedVersion": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `version` of the feature that this change was decided on, as an\nanswer gave it. The change is then saved only while the rollout is\nstill at that version. Once anyone has changed it since, an admin or\nthe erasure of a deleted user, it is refused with\n`features.changed_concurrently` (409; `CONFLICT` over GraphQL), and\nnothing changes: read the feature again, and decide again. Left\nout or null, the change replaces the rollout, whatever it is now."
           }
         },
         "additionalProperties": false

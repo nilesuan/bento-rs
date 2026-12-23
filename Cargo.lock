@@ -1806,6 +1806,7 @@ dependencies = [
  "async-graphql",
  "axum",
  "features-application",
+ "kernel",
  "serde",
  "utoipa",
  "utoipa-axum",
@@ -1832,6 +1833,7 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "kernel",
+ "proptest",
  "sha2 0.11.3",
  "thiserror",
  "uuid",
