@@ -42,10 +42,10 @@ use platform::{
     telemetry::{self, Service},
 };
 use server::{
-    App, ClientIp, Health, Heartbeat, Modules, RequestLimits, Settings, Sweeper, Worker,
-    check_attempt_script, check_eviction_policy, check_request_script, check_revocation_script,
-    deliver_notifications, migrations, module_names, notification_heartbeat, request_limiter,
-    route_limits,
+    App, ClientIp, ConnectionLimits, Health, Heartbeat, Modules, RequestLimits, Settings, Sweeper,
+    Worker, check_attempt_script, check_eviction_policy, check_request_script,
+    check_revocation_script, deliver_notifications, migrations, module_names,
+    notification_heartbeat, request_limiter, route_limits,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
@@ -641,12 +641,15 @@ async fn serve(
     tracing::info!(%addr, "listening");
 
     let delay = config.http.shutdown_delay;
-    axum::serve(
-        listener,
-        app.router()
-            .into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
+    let limits = ConnectionLimits {
+        header_read_timeout: config.http.header_read_timeout,
+        max_connections: config.http.max_connections,
+    };
+    // Unlike `axum::serve`, this gives hyper a timer and a header-read
+    // timeout, so a connection that sends its headers slowly or not at all is
+    // dropped, and caps how many connections are served at once
+    // (GHSA-xqv5-5mvh-x7qw). The shutdown future keeps the same drain.
+    server::serve(listener, app.router(), limits, async move {
         shutdown.await;
         // The workers need no delay: they take no more work from now on,
         // and end what they have in hand while it runs.

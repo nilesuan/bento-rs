@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     net::{IpAddr, SocketAddr},
-    num::{NonZeroU16, NonZeroU32},
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     path::PathBuf,
     str::FromStr,
     time::Duration,
@@ -111,6 +111,25 @@ pub struct HttpConfig {
     pub port: u16,
     /// Requests running longer than this get a 503.
     pub request_timeout: Duration,
+    /// How long `bento serve` waits for a client to send a request's
+    /// headers, in full, before it closes the connection
+    /// (`APP_HEADER_READ_TIMEOUT_SECS`, 30 by default; `0` turns it off).
+    /// It bounds a connection that sends its headers slowly, or not at all,
+    /// which the per-request [`request_timeout`](Self::request_timeout) does
+    /// not, since that starts only once a request has been read
+    /// ([GHSA-xqv5-5mvh-x7qw]). It also bounds how long a kept-alive
+    /// connection may sit idle between requests, so a value that is too
+    /// small closes idle connections that clients would reuse.
+    ///
+    /// [GHSA-xqv5-5mvh-x7qw]: https://github.com/nilesuan/bento-rs/security/advisories/GHSA-xqv5-5mvh-x7qw
+    pub header_read_timeout: Option<Duration>,
+    /// The most connections `bento serve` serves at once
+    /// (`APP_MAX_CONNECTIONS`, 1024 by default): once it holds this many, it
+    /// stops accepting new ones until one ends, so a flood of slow or idle
+    /// connections cannot exhaust the process's memory or file descriptors.
+    /// A deployment facing the internet without a proxy that limits
+    /// connections may need a higher value.
+    pub max_connections: NonZeroUsize,
     /// How long `bento serve` goes on serving after it is told to stop,
     /// while `/health/ready` answers 503, so that load balancers stop
     /// sending it requests before it stops accepting them
@@ -886,6 +905,26 @@ impl Config {
                 request_timeout: Duration::from_secs(
                     env.parse_or("APP_REQUEST_TIMEOUT_SECS", "30")?,
                 ),
+                header_read_timeout: match env
+                    .parse_or::<u64>("APP_HEADER_READ_TIMEOUT_SECS", "30")?
+                {
+                    0 => None,
+                    secs => Some(Duration::from_secs(secs)),
+                },
+                max_connections: {
+                    let value: NonZeroUsize = env.parse_or("APP_MAX_CONNECTIONS", "1024")?;
+                    // `server` caps connections with a `tokio::sync::Semaphore`,
+                    // which panics above its `MAX_PERMITS` (`usize::MAX >> 3`).
+                    // Refuse such a value with a clear error, not a startup panic.
+                    if value.get() > usize::MAX >> 3 {
+                        return Err(ConfigError::Invalid {
+                            name: "APP_MAX_CONNECTIONS",
+                            value: value.to_string(),
+                            reason: format!("must be at most {}", usize::MAX >> 3),
+                        });
+                    }
+                    value
+                },
                 shutdown_delay: Duration::from_secs(env.parse_or("APP_SHUTDOWN_DELAY_SECS", "0")?),
                 web_url: env.parse_or("APP_WEB_URL", "http://localhost:3000")?,
                 client_ip_header: env.optional("APP_CLIENT_IP_HEADER"),
@@ -1845,6 +1884,11 @@ mod tests {
 
         assert_eq!(config.http.addr().to_string(), "127.0.0.1:8080");
         assert_eq!(config.http.request_timeout, Duration::from_secs(30));
+        assert_eq!(
+            config.http.header_read_timeout,
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(config.http.max_connections.get(), 1024);
         assert_eq!(config.http.web_url, "http://localhost:3000");
         assert_eq!(config.http.client_ip_header, None);
         assert!(config.http.cors_allowed_origins.is_empty(), "CORS is off");
@@ -2065,6 +2109,50 @@ mod tests {
                 .to_string()
                 .starts_with("invalid value \"-1\" for APP_SHUTDOWN_DELAY_SECS"),
             "{bad_delay}"
+        );
+    }
+
+    #[test]
+    fn the_header_read_timeout_and_connection_cap_are_set_or_turned_off() {
+        let set = config(&[
+            DATABASE,
+            SECRET,
+            ("APP_HEADER_READ_TIMEOUT_SECS", "5"),
+            ("APP_MAX_CONNECTIONS", "64"),
+        ])
+        .unwrap();
+        assert_eq!(set.http.header_read_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(set.http.max_connections.get(), 64);
+
+        // 0 turns the header-read timeout off.
+        let off = config(&[DATABASE, SECRET, ("APP_HEADER_READ_TIMEOUT_SECS", "0")]).unwrap();
+        assert_eq!(off.http.header_read_timeout, None);
+
+        // The connection cap must be a positive number: 0 and other
+        // non-positive values are refused rather than blocking every
+        // connection.
+        for value in ["0", "-1", "bad"] {
+            let error = config(&[DATABASE, SECRET, ("APP_MAX_CONNECTIONS", value)]).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Invalid { name: "APP_MAX_CONNECTIONS", value: ref invalid, .. } if invalid == value),
+                "{error}"
+            );
+        }
+
+        // A value above the connection semaphore's limit is refused here,
+        // rather than left to panic as the server starts.
+        let too_many = ((usize::MAX >> 3) + 1).to_string();
+        let error =
+            config(&[DATABASE, SECRET, ("APP_MAX_CONNECTIONS", too_many.as_str())]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                ConfigError::Invalid {
+                    name: "APP_MAX_CONNECTIONS",
+                    ..
+                }
+            ),
+            "{error}"
         );
     }
 

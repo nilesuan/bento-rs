@@ -24,6 +24,7 @@ mod observability;
 mod openapi;
 mod rate_limits;
 mod retention;
+mod serve;
 mod worker;
 
 pub use app::{App, route_limits};
@@ -42,4 +43,5 @@ pub use rate_limits::{
     request_limiter,
 };
 pub use retention::{SWEEP_INTERVAL, Sweeper, Swept};
+pub use serve::{ConnectionLimits, serve};
 pub use worker::{POLL_INTERVAL, deliver_notifications, notification_heartbeat};
