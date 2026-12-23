@@ -4904,6 +4904,7 @@ dependencies = [
  "files-domain",
  "files-infrastructure",
  "http-body-util",
+ "hyper-util",
  "identity-api",
  "identity-application",
  "identity-contracts",
