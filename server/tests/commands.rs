@@ -25,7 +25,8 @@
 //! `migrate` started together all succeed and leave no index invalid, and
 //! one that waits for its turn says so once. `grant-role` gives the role to
 //! the user with the id it is given, and names their address; it refuses an
-//! address, which anyone may have signed up with, before it reaches anything.
+//! address, which anyone may have signed up with, before it reaches anything,
+//! and does not print what it refuses.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -196,22 +197,28 @@ mod binary {
         // Nothing answers there: the id is read before anything connects.
         let nowhere = "postgres://nobody@127.0.0.1:1/none";
 
-        let output = bento(
-            &["grant-role", "ada@example.com", "admin"],
-            nowhere,
-            dir.path(),
-            dir.path(),
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        // The second stands for an access token, given by mistake.
+        for given in ["ada@example.com", "header.payload.signature"] {
+            let output = bento(
+                &["grant-role", given, "admin"],
+                nowhere,
+                dir.path(),
+                dir.path(),
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
 
-        assert_eq!(output.status.code(), Some(1), "{stderr}");
-        // What to give instead, and where the person reads it.
-        assert!(
-            stderr.contains(r#""ada@example.com" is not a user's id"#)
-                && stderr.contains("GET /api/v1/users/me"),
-            "{stderr}"
-        );
-        assert!(!stderr.contains("connecting to the databases"), "{stderr}");
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            // What to give instead, and where the person reads it.
+            assert!(
+                stderr.contains("the first argument is not a user's id")
+                    && stderr.contains("GET /api/v1/users/me"),
+                "{stderr}"
+            );
+            // Not what was given, which a log may keep.
+            assert!(!stderr.contains(given), "{stderr}");
+            assert!(output.stdout.is_empty(), "{given}");
+            assert!(!stderr.contains("connecting to the databases"), "{stderr}");
+        }
     }
 
     #[test]

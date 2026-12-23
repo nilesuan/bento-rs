@@ -69,7 +69,7 @@ Upload a file, and download it. Its content goes to `data/files`, the default `F
 curl -s 'localhost:8080/api/v1/files?name=notes.txt' -H "authorization: Bearer $TOKEN" \
   -H 'content-type: text/plain' --data-binary 'Hello, Ada'
 # {"id":"01a23e7d-1a4f-7c4e-9a0e-5b3c2f8d4e61","ownerId":"01a23e7c-fcbf-77c7-b536-cd57d9f17e3f","name":"notes.txt","contentType":"text/plain","sizeBytes":10,...}
-FILE_ID=01a23e7d-1a4f-7c4e-9a0e-5b3c2f8d4e61  # use the id returned by your upload
+FILE_ID=<the id>
 curl -s "localhost:8080/api/v1/files/$FILE_ID/content" -H "authorization: Bearer $TOKEN"
 # Hello, Ada
 ```
@@ -87,7 +87,7 @@ Give Ada the `admin` role from the command line, by the user id that Ada reads w
 ```sh
 curl -s localhost:8080/api/v1/users/me -H "authorization: Bearer $TOKEN"
 # {"id":"01a23e7c-fcbf-77c7-b536-cd57d9f17e3f","email":"ada@example.com","name":"Ada Lovelace",...}
-ADA_ID=01a23e7c-fcbf-77c7-b536-cd57d9f17e3f  # use the id returned by your call
+ADA_ID=<the id>
 cargo run -p server -- grant-role "$ADA_ID" admin
 # ada@example.com has the admin role, from their next request.
 ```

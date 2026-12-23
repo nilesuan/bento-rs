@@ -147,15 +147,15 @@ impl Command {
 
 /// The user that `text` names, by id. An address is refused, and the user
 /// who has it is never looked up: anyone can sign up with an address before
-/// its owner does, so it does not say whose account it is (ADR 0100).
+/// its owner does, so it does not say whose account it is (ADR 0100). The
+/// error does not quote `text`, which a log may keep: it could be the
+/// person's access token, given by mistake.
 fn user_id(text: &str) -> anyhow::Result<Uuid> {
-    Uuid::parse_str(text).ok().with_context(|| {
-        format!(
-            "{text:?} is not a user's id. Roles are given by id, never by address, since \
-             anyone can sign up with an address before its owner does. The person reads \
-             their id with their own token, from GET /api/v1/users/me"
-        )
-    })
+    Uuid::parse_str(text).ok().context(
+        "the first argument is not a user's id. Roles are given by id, never by address, \
+         since anyone can sign up with an address before its owner does. The person reads \
+         their id with their own token, from GET /api/v1/users/me",
+    )
 }
 
 fn main() -> anyhow::Result<()> {
