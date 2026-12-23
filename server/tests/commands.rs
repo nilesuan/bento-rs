@@ -16,7 +16,7 @@
 //! built-in role and policy once. A pool of
 //! no connections is refused as every command starts, with an error rather
 //! than a panic. While `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each
-//! start but `migrate`'s warns so, once. With a cache server for the
+//! start that wires the modules warns so, once. With a cache server for the
 //! identity module, `serve` and `work`, which use its list of revoked
 //! tokens, warn once as they start when the server may evict keys, or does
 //! not say whether it does, as ElastiCache and MemoryDB, which refuse
@@ -43,7 +43,11 @@
 //! and one that waits for its turn says so once. `grant-role` gives the role
 //! to the user with the id it is given, and names their address; it refuses
 //! an address, which anyone may have signed up with, before it reaches
-//! anything, and does not print what it refuses.
+//! anything, and does not print what it refuses. `migrations` lists every
+//! module's migrations, and which have run, whatever `DATABASE_RUN_MIGRATIONS`
+//! says, runs none, needs no JWT secret, and fails where `migrate` would.
+//! `routes` runs with no configuration at all. Both, and `migrate`, refuse an
+//! argument before they reach anything.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -241,6 +245,135 @@ mod binary {
             assert!(output.stdout.is_empty(), "nothing is printed");
             assert!(!stderr.contains("connecting to the databases"), "{stderr}");
         }
+    }
+
+    #[test]
+    fn a_command_that_takes_no_argument_refuses_one_before_it_reaches_anything() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: arguments are read before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        // `migrate --status` is what Laravel calls `migrations`: it must
+        // not migrate.
+        for command in ["migrate", "migrations", "routes"] {
+            let output = run_binary(&[command, "--status"], nowhere, dir.path(), dir.path());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            assert_eq!(output.status.code(), Some(1), "{command}: {stderr}");
+            let usage = format!("usage: bento {command}");
+            assert!(stderr.contains(&usage), "{command}: {stderr}");
+            assert!(output.stdout.is_empty(), "{command} printed something");
+        }
+    }
+
+    #[test]
+    fn routes_runs_with_no_configuration() {
+        let dir = tempfile::tempdir().expect("a new directory");
+
+        let output = Command::new(env!("CARGO_BIN_EXE_bento"))
+            .env_clear()
+            .current_dir(dir.path())
+            .arg("routes")
+            .output()
+            .expect("the binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert!(output.status.success(), "{stderr}");
+        // The list alone, without the log that other commands print too.
+        let lines = stdout_lines(&output);
+        for line in ["GET\t/api/v1/users/me", "query\tme", "mutation\tsignUp"] {
+            assert!(lines.iter().any(|listed| listed == line), "{lines:#?}");
+        }
+        assert!(
+            lines.iter().all(|line| line.split('\t').count() == 2),
+            "{lines:#?}"
+        );
+    }
+
+    /// The migrations that `output` lists, each as its module, its version,
+    /// where it stands and what it does.
+    fn listed(output: &Output) -> Vec<[String; 4]> {
+        stdout_lines(output)
+            .iter()
+            .filter_map(|line| {
+                let columns: Vec<String> = line.split('\t').map(str::to_owned).collect();
+                columns.try_into().ok()
+            })
+            .collect()
+    }
+
+    /// Every module's migrations, as `migrations` lists them where all of
+    /// them stand at `state`.
+    fn all_at(state: &str) -> Vec<[String; 4]> {
+        server::migrations()
+            .iter()
+            .flat_map(|(module, migrator)| {
+                migrator.iter().map(|migration| {
+                    [
+                        (*module).to_owned(),
+                        migration.version.to_string(),
+                        state.to_owned(),
+                        migration.description.to_string(),
+                    ]
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn migrations_lists_which_have_run_and_runs_none() {
+        let database = Database::create(
+            "migrations",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        // No AUTH_JWT_SECRET, as for `migrate`.
+        let env = [("DATABASE_RUN_MIGRATIONS", "true")];
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
+
+        let new = run(&["migrations"]);
+        let stderr = String::from_utf8_lossy(&new.stderr);
+        assert!(new.status.success(), "{stderr}");
+        assert_eq!(listed(&new), all_at("pending"));
+        let made = "SELECT count(*) FROM pg_namespace
+             WHERE nspname NOT LIKE 'pg\\_%' AND nspname NOT IN ('public', 'information_schema')";
+        assert_eq!(count(&database, made), 0, "it made a schema");
+
+        let migrate = run(&["migrate"]);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        let migrated = run(&["migrations"]);
+        let stderr = String::from_utf8_lossy(&migrated.stderr);
+        assert!(migrated.status.success(), "{stderr}");
+        assert_eq!(listed(&migrated), all_at("applied"));
+
+        // As the build before an upgrade finds it: `files` holds a
+        // migration of a later one.
+        execute(
+            &database,
+            "INSERT INTO files._sqlx_migrations
+                 (version, description, success, checksum, execution_time)
+             VALUES (99990101000000, 'of a later build', true, 'a checksum', 1)",
+        );
+        let upgraded = run(&["migrations"]);
+        let stderr = String::from_utf8_lossy(&upgraded.stderr);
+        assert_eq!(upgraded.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("`bento migrate` would refuse the migrations of files:"),
+            "{stderr}"
+        );
+        // It lists every module's all the same.
+        let lists = listed(&upgraded);
+        assert_eq!(lists.len(), all_at("applied").len() + 1);
+        let later = ["files", "99990101000000", "not in this build", ""].map(str::to_owned);
+        assert!(lists.contains(&later), "{lists:#?}");
+        // And `migrate` does refuse them.
+        let migrate = run(&["migrate"]);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert_eq!(migrate.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("the files module's migrations"), "{stderr}");
     }
 
     #[test]
