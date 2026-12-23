@@ -502,6 +502,38 @@ impl Default for AttemptLimitsConfig {
     }
 }
 
+impl AttemptLimitsConfig {
+    /// Whether any limit is on, so that some flow counts attempts on the
+    /// identity module's cache server. With every count at `0`, none does,
+    /// and nothing runs the script that counts them.
+    pub fn counts_attempts(&self) -> bool {
+        // Every field named, so that a new limit is counted here too.
+        let Self {
+            window: _,
+            sign_in_per_address,
+            sign_in_per_email,
+            sign_up_per_address,
+            password_reset_per_address,
+            password_reset_per_email,
+            verification_per_address,
+            verification_per_user,
+            token_per_address,
+        } = *self;
+        [
+            sign_in_per_address,
+            sign_in_per_email,
+            sign_up_per_address,
+            password_reset_per_address,
+            password_reset_per_email,
+            verification_per_address,
+            verification_per_user,
+            token_per_address,
+        ]
+        .into_iter()
+        .any(|count| count > 0)
+    }
+}
+
 /// The identity provider, and which claims of its tokens to read. Nothing
 /// here is secret: the provider's keys are public.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1649,6 +1681,39 @@ mod tests {
 
     fn module<'a>(config: &'a Config, name: &str) -> &'a ModuleConfig {
         &config.modules[name]
+    }
+
+    #[test]
+    fn attempts_are_counted_while_any_limit_is_on() {
+        let off = AttemptLimitsConfig {
+            sign_in_per_address: 0,
+            sign_in_per_email: 0,
+            sign_up_per_address: 0,
+            password_reset_per_address: 0,
+            password_reset_per_email: 0,
+            verification_per_address: 0,
+            verification_per_user: 0,
+            token_per_address: 0,
+            ..AttemptLimitsConfig::default()
+        };
+        let one_on: [fn(&mut AttemptLimitsConfig); 8] = [
+            |limits| limits.sign_in_per_address = 1,
+            |limits| limits.sign_in_per_email = 1,
+            |limits| limits.sign_up_per_address = 1,
+            |limits| limits.password_reset_per_address = 1,
+            |limits| limits.password_reset_per_email = 1,
+            |limits| limits.verification_per_address = 1,
+            |limits| limits.verification_per_user = 1,
+            |limits| limits.token_per_address = 1,
+        ];
+
+        assert!(AttemptLimitsConfig::default().counts_attempts());
+        assert!(!off.counts_attempts());
+        for (on, set) in one_on.iter().enumerate() {
+            let mut limits = off;
+            set(&mut limits);
+            assert!(limits.counts_attempts(), "limit {on}");
+        }
     }
 
     #[test]

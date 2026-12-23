@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use identity_domain::{
@@ -7,7 +7,7 @@ use identity_domain::{
 };
 use kernel::{AppError, ErasedUser, TimeDelta, UserEraser};
 
-use crate::sessions::REVOCATION_TTL;
+use crate::sessions::deleted_user_revocation;
 
 /// Every store in which the identity module keeps something about a user,
 /// whoever keeps the accounts: a project that moved from passwords to an
@@ -25,8 +25,16 @@ pub struct IdentityStores {
 /// The identity module's [`UserEraser`]: stops a deleted user's access
 /// tokens, then deletes their sessions, the tokens of their email links,
 /// their password and the links to their identity at a provider. It runs
-/// first, so that nothing the user does with a token they still hold
-/// outlasts the erasure of the rest (ADR 0042).
+/// first, so that their tokens are refused before the rest is erased, even
+/// where the request that deleted them could not stop them (ADR 0042,
+/// ADR 0074).
+///
+/// Every step runs, even after one fails; then the pass fails, naming the
+/// steps that failed, and the job takes every step again. So a list of
+/// revoked tokens that does not answer, or refuses its script, as a Redis
+/// server whose ACL changed under a running worker may, still lets the
+/// rest go: the user's tokens are then refused only once the list answers
+/// again.
 ///
 /// A request that was past its check of the account when the user was
 /// deleted may still save a session or an email link afterwards, and a
@@ -35,12 +43,14 @@ pub struct IdentityStores {
 /// passwords, so that a reset that runs while this does either finds its
 /// link gone or sets a password that is then deleted.
 ///
-/// The access tokens stop at once, as a deleted service account's do
-/// (ADR 0026): they name the user, and are refused until they expire,
-/// including the one that a refresh past its check of the account may
-/// still issue. Behind an identity provider, the provider keeps the
-/// account: a token it issues makes the account here again, so delete the
-/// user there first.
+/// The access tokens stopped already, as the user was deleted
+/// ([`TokenRevocationService`](crate::TokenRevocationService)), unless the
+/// list of revoked tokens could not answer then. Each pass lists the user
+/// again, for as long (ADR 0074): their tokens name them, and are refused
+/// until they expire, including the one that a refresh past its check of
+/// the account may still issue. Behind an identity provider, the provider
+/// keeps the account: a token it issues makes the account here again, so
+/// delete the user there first.
 #[derive(Clone)]
 pub struct EraseUserIdentity {
     stores: IdentityStores,
@@ -50,35 +60,83 @@ pub struct EraseUserIdentity {
 
 impl EraseUserIdentity {
     /// `request_timeout` is the longest a request may run
-    /// (`APP_REQUEST_TIMEOUT_SECS`). A refresh that was past its check of
-    /// the account when the account went issues its access token within
-    /// that time, and the token lives as long as any may. So the user stays
-    /// on the list for that much longer than the longest an access token
-    /// may live: each pass's entry alone refuses that token until it has
-    /// expired, however late the next pass runs (ADR 0042).
+    /// (`APP_REQUEST_TIMEOUT_SECS`). Each pass lists the user for as long
+    /// as the request that deleted them did: long enough that the entry
+    /// alone refuses a token that a refresh past its check of the account
+    /// issues until it has expired, however late the next pass runs. A pass
+    /// on a worker whose timeout is longer lists them for longer, and no
+    /// later listing shortens that (ADR 0074).
     pub fn new(stores: IdentityStores, request_timeout: Duration) -> Self {
-        let revocation = TimeDelta::from_std(request_timeout)
-            .ok()
-            .and_then(|timeout| REVOCATION_TTL.checked_add(timeout))
-            .unwrap_or(TimeDelta::MAX);
-        Self { stores, revocation }
+        Self {
+            stores,
+            revocation: deleted_user_revocation(request_timeout),
+        }
+    }
+}
+
+/// The steps of a pass that failed, as its error names them: what each
+/// step does, never what a store answered, which may quote what it holds.
+struct Unerased(Vec<&'static str>);
+
+impl fmt::Display for Unerased {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "failed for the deleted user: {}; the next try takes every step again",
+            self.0.join(", ")
+        )
     }
 }
 
 #[async_trait]
 impl UserEraser for EraseUserIdentity {
     async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
-        // The list first, so that the user's tokens stop even if a store
-        // fails afterwards; the next try deletes the rest.
-        self.stores
-            .revoked_tokens
-            .revoke_principal(user.id, self.revocation)
-            .await?;
-        self.stores.refresh_tokens.delete_all(user.id).await?;
-        self.stores.one_time_tokens.delete_all(user.id).await?;
-        self.stores.credentials.delete(user.id).await?;
-        self.stores.external_identities.unlink_all(user.id).await?;
-        Ok(())
+        let stores = &self.stores;
+        let mut failed = Vec::new();
+        let mut note = |step: &'static str, done: Result<(), AppError>| {
+            if let Err(err) = done {
+                tracing::warn!(
+                    user.id = %user.id,
+                    step,
+                    error = ?err,
+                    "could not erase part of what identity kept about a deleted user; \
+                     the job tries again"
+                );
+                failed.push(step);
+            }
+        };
+        // Every step, even after one fails, so that a store that does not
+        // answer holds up no other, as the job does across modules: a list
+        // that refuses its script still lets the rest go. The list first,
+        // so that the user's tokens stop as early as they can.
+        note(
+            "listing their tokens as revoked",
+            stores
+                .revoked_tokens
+                .revoke_principal(user.id, self.revocation)
+                .await,
+        );
+        note(
+            "deleting their sessions",
+            stores.refresh_tokens.delete_all(user.id).await,
+        );
+        note(
+            "deleting their email links",
+            stores.one_time_tokens.delete_all(user.id).await,
+        );
+        note(
+            "deleting their password",
+            stores.credentials.delete(user.id).await,
+        );
+        note(
+            "unlinking their provider identities",
+            stores.external_identities.unlink_all(user.id).await,
+        );
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(AppError::internal(Unerased(failed).to_string()))
+        }
     }
 }
 
@@ -98,7 +156,10 @@ mod tests {
     use crate::{
         AccountUseCases, IdentityPorts, MAX_ACCESS_TOKEN_TTL, ResetPassword, ResetPasswordInput,
         SessionSettings,
-        testing::{Accounts, Harness, PASSWORD, UnreachableRevokedTokens, provider_claims},
+        testing::{
+            Accounts, Harness, NotedRevocations, PASSWORD, UnreachableRevokedTokens,
+            provider_claims,
+        },
     };
 
     /// The longest a request may run, by default.
@@ -174,14 +235,128 @@ mod tests {
         assert!(harness.sign_in("bob@example.com", PASSWORD).await.is_ok());
     }
 
+    /// A list of revoked tokens that refuses to write, as a Redis server
+    /// whose ACL stopped allowing the list's script under running
+    /// instances, and still answers reads.
+    struct RefusingWrites(Arc<dyn RevokedTokens>);
+
+    fn refused() -> AppError {
+        AppError::internal("NOPERM this user has no permissions to run the 'eval' command")
+    }
+
+    #[async_trait]
+    impl RevokedTokens for RefusingWrites {
+        async fn revoke_sessions(&self, _: &[SessionId], _: TimeDelta) -> Result<(), AppError> {
+            Err(refused())
+        }
+
+        async fn revoke_principal(&self, _: Uuid, _: TimeDelta) -> Result<(), AppError> {
+            Err(refused())
+        }
+
+        async fn is_revoked(
+            &self,
+            principal: Uuid,
+            session: Option<SessionId>,
+            issued_at: Timestamp,
+        ) -> Result<bool, AppError> {
+            self.0.is_revoked(principal, session, issued_at).await
+        }
+    }
+
     #[tokio::test]
-    async fn changes_nothing_while_the_list_of_revoked_tokens_cannot_answer() {
+    async fn erases_the_rest_while_the_list_of_revoked_tokens_refuses_and_fails_to_be_tried_again()
+    {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        let link = harness
+            .mailer
+            .last_link("verify-email", "ada@example.com")
+            .expect("a verification link");
+        let identities = Arc::new(InMemoryExternalIdentityRepository::default());
+        let at_the_provider = provider_claims("ada").identity;
+        identities
+            .link(&at_the_provider, ada.user_id, harness.now())
+            .await
+            .unwrap();
+        let ports = harness.ports();
+        let refusing = EraseUserIdentity::new(
+            IdentityStores {
+                revoked_tokens: Arc::new(RefusingWrites(ports.revoked_tokens.clone())),
+                ..stores(&harness, &identities)
+            },
+            REQUEST_TIMEOUT,
+        );
+
+        let err = refusing.erase_user(&erased(ada.user_id)).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal, "tried again");
+        assert_eq!(
+            ports.credentials.find(ada.user_id).await.unwrap(),
+            None,
+            "her password goes all the same"
+        );
+        assert_eq!(
+            ports
+                .refresh_tokens
+                .find(&TokenHash::of(&ada.refresh_token))
+                .await
+                .unwrap(),
+            None,
+            "and her sessions"
+        );
+        assert_eq!(
+            ports
+                .one_time_tokens
+                .find(&TokenHash::of(&link))
+                .await
+                .unwrap(),
+            None,
+            "and her email links"
+        );
+        assert_eq!(
+            identities.find(&at_the_provider).await.unwrap(),
+            None,
+            "and her link to the provider"
+        );
+        assert!(
+            harness.works(&ada.access_token).await,
+            "her access token works until the list answers"
+        );
+        let failed = std::error::Error::source(&err)
+            .expect("what failed")
+            .to_string();
+        assert!(
+            failed.contains("listing their tokens as revoked"),
+            "{failed}"
+        );
+        assert!(
+            !failed.contains("NOPERM"),
+            "not what a store said: {failed}"
+        );
+
+        // The next try, once the list answers again.
+        EraseUserIdentity::new(stores(&harness, &identities), REQUEST_TIMEOUT)
+            .erase_user(&erased(ada.user_id))
+            .await
+            .unwrap();
+
+        assert!(
+            !harness.works(&ada.access_token).await,
+            "refused from now on"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_that_fails_holds_up_none_of_the_others() {
         let harness = Harness::new();
         let ada = harness.sign_up("ada@example.com").await;
         let identities = Arc::new(InMemoryExternalIdentityRepository::default());
+        let ports = harness.ports();
         let eraser = EraseUserIdentity::new(
             IdentityStores {
                 revoked_tokens: Arc::new(UnreachableRevokedTokens),
+                credentials: Arc::new(CredentialsDown),
                 ..stores(&harness, &identities)
             },
             REQUEST_TIMEOUT,
@@ -189,17 +364,45 @@ mod tests {
 
         let err = eraser.erase_user(&erased(ada.user_id)).await.unwrap_err();
 
-        assert_eq!(err.kind(), ErrorKind::Internal, "tried again");
-        assert!(
-            harness
-                .ports()
-                .credentials
-                .find(ada.user_id)
+        assert_eq!(
+            ports
+                .refresh_tokens
+                .find(&TokenHash::of(&ada.refresh_token))
                 .await
-                .unwrap()
-                .is_some(),
-            "nothing is deleted before the tokens stop"
+                .unwrap(),
+            None,
+            "the steps between them ran"
         );
+        let failed = std::error::Error::source(&err)
+            .expect("what failed")
+            .to_string();
+        assert!(
+            failed.contains("listing their tokens as revoked")
+                && failed.contains("deleting their password"),
+            "every step that failed: {failed}"
+        );
+    }
+
+    /// Passwords whose store does not answer.
+    struct CredentialsDown;
+
+    #[async_trait]
+    impl CredentialRepository for CredentialsDown {
+        async fn find(&self, _: Uuid) -> Result<Option<Credential>, AppError> {
+            Err(AppError::internal("the identity database does not answer"))
+        }
+
+        async fn verify_email(&self, _: Uuid, _: Timestamp) -> Result<(), AppError> {
+            Err(AppError::internal("the identity database does not answer"))
+        }
+
+        async fn insert(&self, _: &Credential) -> Result<bool, AppError> {
+            Err(AppError::internal("the identity database does not answer"))
+        }
+
+        async fn delete(&self, _: Uuid) -> Result<(), AppError> {
+            Err(AppError::internal("the identity database does not answer"))
+        }
     }
 
     /// The users module and the erasure's first pass, deleting a user while
@@ -325,38 +528,6 @@ mod tests {
         assert_eq!(ports.refresh_tokens.find(&saved).await.unwrap(), None);
     }
 
-    /// The list of revoked tokens, noting how long it is asked to keep each
-    /// principal on it.
-    struct NotedRevocations {
-        inner: Arc<dyn RevokedTokens>,
-        principals: Mutex<Vec<(Uuid, TimeDelta)>>,
-    }
-
-    #[async_trait]
-    impl RevokedTokens for NotedRevocations {
-        async fn revoke_sessions(
-            &self,
-            sessions: &[SessionId],
-            ttl: TimeDelta,
-        ) -> Result<(), AppError> {
-            self.inner.revoke_sessions(sessions, ttl).await
-        }
-
-        async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError> {
-            self.principals.lock().unwrap().push((principal, ttl));
-            self.inner.revoke_principal(principal, ttl).await
-        }
-
-        async fn is_revoked(
-            &self,
-            principal: Uuid,
-            session: Option<SessionId>,
-            issued_at: Timestamp,
-        ) -> Result<bool, AppError> {
-            self.inner.is_revoked(principal, session, issued_at).await
-        }
-    }
-
     #[tokio::test]
     async fn a_token_that_a_refresh_under_way_issues_is_refused_until_it_expires() {
         // Two minutes: longer than the minute the list keeps past a token's
@@ -365,10 +536,7 @@ mod tests {
         let harness = Harness::new();
         let ada = harness.sign_up("ada@example.com").await;
         let ports = harness.ports();
-        let revocations = Arc::new(NotedRevocations {
-            inner: ports.revoked_tokens.clone(),
-            principals: Mutex::default(),
-        });
+        let revocations = Arc::new(NotedRevocations::new(ports.revoked_tokens.clone()));
         let identities = Arc::new(InMemoryExternalIdentityRepository::default());
         let meanwhile = DeletedMeanwhile {
             users: harness.users.clone(),
@@ -409,7 +577,7 @@ mod tests {
             .read(&late.access_token)
             .expect("a token the server signed")
             .expires_at;
-        let noted = revocations.principals.lock().unwrap().clone();
+        let noted = revocations.principals();
         let [(principal, kept_for)] = noted[..] else {
             panic!("one revocation, the first pass's: {noted:?}");
         };

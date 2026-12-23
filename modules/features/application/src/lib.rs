@@ -19,6 +19,9 @@ use kernel::{Authorizer, ChangeRecords, Clock, UserEraser};
 use crate::change_records::Records;
 
 pub use erase_user::RemoveFromRollouts;
+/// Re-exported so that transports give out and read a rollout's version
+/// without depending on the domain (ADR 0083).
+pub use features_domain::RolloutVersion;
 pub use flags::RolloutFlags;
 pub use list_enabled_features::ListEnabledFeatures;
 pub use list_features::ListFeatures;
@@ -127,6 +130,7 @@ mod testing {
                     updated_at: clock().0,
                     updated_by: Some(admin),
                 },
+                None,
                 &change,
             )
             .await

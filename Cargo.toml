@@ -50,11 +50,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-# The floor set by the AWS SDK crates; sqlx 0.9 needs 1.94. CI checks the
-# workspace still builds with it, reading the version from here (ADR 0023).
-rust-version = "1.94.1"
+# The floor set by object_store 0.14.3; the AWS SDK crates need 1.94.1. CI
+# checks the workspace still builds with it, reading it from here (ADR 0079).
+rust-version = "1.95.0"
 license = "MIT"
 repository = "https://github.com/nilesuan/bento-rs"
 publish = false
@@ -167,7 +167,7 @@ lettre = { version = "0.11.26", default-features = false, features = [
 ] }
 # S3, and any service with the same API. `aws` brings reqwest with rustls
 # and the aws-lc-rs crypto provider.
-object_store = { version = "0.14.2", default-features = false, features = ["aws"] }
+object_store = { version = "0.14.3", default-features = false, features = ["aws"] }
 # Traces, metrics and logs, exported over OTLP/HTTP with protobuf: no gRPC,
 # and the same TLS as the rest. See shared/platform/src/telemetry.rs.
 opentelemetry = { version = "0.33.1", default-features = false, features = ["logs", "metrics", "trace"] }
@@ -188,6 +188,9 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
     "metrics",
     "trace",
 ] }
+# Where syn found what it parsed, for xtask's messages: `span-locations`
+# gives each span its line, outside a procedural macro too.
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 # Property tests of the parsers of untrusted text: a dev-dependency only.
 # `std` alone runs each case in the test's process, without forking.
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
@@ -230,8 +233,9 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "uuid",
 ] }
 # Rust's syntax, for xtask: the tests a file ignores and why, read so that a
-# comment or a string that shows the attribute is no test.
-syn = { version = "2.0.119", default-features = false, features = ["full", "parsing"] }
+# comment or a string that shows the attribute is no test, and what a use
+# case calls (`visit`), to check that it asks its authorizer.
+syn = { version = "2.0.119", default-features = false, features = ["full", "parsing", "visit"] }
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 # The kernel's Timestamp and TimeDelta wrap its types, and platform's
@@ -253,6 +257,23 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 utoipa = { version = "6.0.0", features = ["axum_extras", "uuid", "preserve_order"] }
 utoipa-axum = "0.3.0"
 uuid = { version = "1.29.3", features = ["serde", "v7"] }
+# Verus's library, which contracts and proofs are written with (ADR 0091).
+# It is the one made for the Verus of `[workspace.metadata.prove]`, below:
+# move the two together.
+vstd = "=0.0.0-2026-12-20-0236"
+
+# The Verus release that `cargo xtask prove` fetches (ADR 0091): the version
+# of Rust it runs on, and the SHA-256 of its archive for each platform. How
+# to move to a new one: docs/guides/prove-a-function.md.
+[workspace.metadata.prove]
+verus = "0.2026.12.20.7c69201"
+rust = "1.100.1"
+
+[workspace.metadata.prove.sha256]
+arm64-linux = "56a7e8e065e86b8fb0532f5543c7290061f8c86b0788d15df8b6a8b1f22bb8aa"
+arm64-macos = "2b4d17369c8e8e19d20455cda8ac057685c0f0735483ea964f99f4c7ba56627c"
+x86-linux = "eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365"
+x86-macos = "0b9bceedafd35b5965216d9f4fa5e488e4e2fa2c9048e2c5293add2d9e68843a"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
