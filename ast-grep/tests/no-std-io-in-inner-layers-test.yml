@@ -1,0 +1,140 @@
+id: no-std-io-in-inner-layers
+# What the rule reports in a file that it reads. `ast-grep test` reads no
+# `files`: that the outer layers may do I/O shows in `ast-grep scan`, which
+# passes them.
+valid:
+  # Addresses are plain data, by whichever path.
+  - use std::net::IpAddr;
+  - use std::{fmt, net::{IpAddr, Ipv4Addr, SocketAddr}, time::Duration};
+  - |
+    use std::net;
+    fn is_local(address: net::IpAddr) -> bool {
+        address == std::net::IpAddr::V4(net::Ipv4Addr::LOCALHOST)
+    }
+  # So are I/O's errors, and its traits work on what they are given.
+  - use std::io::{self, prelude::*, Cursor, Read, Write};
+  - let error = std::io::Error::other("the store does not answer");
+  # The module's own names, which are not std's.
+  - |
+    use crate::{env::Environment, fs, process::Process};
+    fn run(process: &Process, env: &Environment, stdout: &str) {
+        process.start(env.var("HOME"));
+        crate::process::stop();
+        fs::read(stdout);
+        self.output.stdout().print(stdout);
+    }
+  # Read as the crate compiles, not as it runs.
+  - 'const VERSION: &str = concat!("v", std::env!("CARGO_PKG_VERSION"));'
+  # A path is a value.
+  - |
+    use std::path::Path;
+    fn extension(name: &str) -> Option<&str> {
+        Path::new(name).extension()?.to_str()
+    }
+  # These ask a port or the module's own code, not the file system.
+  - |
+    use std::path::Path;
+    async fn check(&self, key: &Key) -> bool {
+        self.files.exists(key).await && metadata().is_some()
+    }
+  - |
+    fn is_new(row: &Row) -> bool {
+        !row.exists()
+    }
+    #[cfg(test)]
+    mod tests {
+        use std::path::Path;
+    }
+  # Text and comments.
+  - |
+    /// Never `std::fs::read` here.
+    const RULE: &str = "std::fs::read"; // nor println!("…")
+  # In tests.
+  - |
+    #[cfg(test)]
+    mod tests {
+        use std::{fs, path::Path};
+        #[test]
+        fn reads_the_fixture() {
+            println!("{}", std::env::var("FIXTURES").unwrap());
+            assert!(Path::new("fixture").exists());
+        }
+    }
+invalid:
+  # Files.
+  - let text = std::fs::read_to_string("settings.toml")?;
+  - 'fn save(file: &mut std::fs::File) {}'
+  - use std::fs;
+  - use ::std::fs::File;
+  - pub use std::fs::{self as files, File};
+  - use std::{fmt, fs};
+  - use std::{collections::HashMap, fs::File, sync::Arc};
+  - use std::{fmt, fs::{self, File}};
+  - use std::{fmt, fs as files};
+  - use std::{fmt, fs::*};
+  # Processes.
+  - use std::process::Command;
+  - std::process::exit(1);
+  # The environment.
+  - let secret = std::env::var("AUTH_JWT_SECRET")?;
+  - use std::env::{self, VarError};
+  # What one operating system alone has.
+  - use std::os::unix::net::UnixStream;
+  # Sockets, and the lookup of a host's addresses.
+  - let stream = std::net::TcpStream::connect("127.0.0.1:5432")?;
+  - use std::net::{IpAddr, TcpListener};
+  - use std::{fmt, net::UdpSocket};
+  - |
+    use std::net;
+    fn send(stream: &net::TcpStream) {}
+  - use std::net::ToSocketAddrs;
+  # The standard streams, and pipes.
+  - std::io::stdout().write_all(b"placed")?;
+  - |
+    use std::io;
+    let mut lines = io::stdin().lines();
+  - use std::io::{self, stderr, Write};
+  - use std::io::Stdin;
+  - use std::io::StdinLock;
+  - use std::io::Stdout;
+  - use std::io::StdoutLock;
+  - use std::io::Stderr;
+  - use std::io::StderrLock;
+  - let (reader, writer) = std::io::pipe()?;
+  - use std::io::PipeReader;
+  - use std::io::PipeWriter;
+  - print!("{id}");
+  - println!("placed {id}");
+  - eprint!("{id}");
+  - std::eprintln!("could not place {id}");
+  # In a macro's arguments, and in what a macro writes.
+  - tracing::info!(home = ?std::env::var("HOME"), "started");
+  - writeln!(io::stdout(), "placed {id}")?;
+  - |
+    macro_rules! read {
+        ($path:expr) => {{
+            use std::{fmt, fs::File};
+            File::open($path)
+        }};
+    }
+  # `Path`'s methods that ask the file system.
+  - |
+    use std::path::Path;
+    fn is_there(path: &Path) -> bool {
+        path.exists()
+    }
+  - |
+    use std::{fmt, path::PathBuf};
+    fn check(dir: &PathBuf) {
+        assert!(dir.join("orders").is_dir());
+    }
+  - 'fn ask(path: &std::path::Path) { path.canonicalize(); }'
+  - 'fn ask(path: &std::path::Path) { path.is_file(); }'
+  - 'fn ask(path: &std::path::Path) { path.is_symlink(); }'
+  - 'fn ask(path: &std::path::Path) { path.metadata(); }'
+  - 'fn ask(path: &std::path::Path) { path.read_dir(); }'
+  - 'fn ask(path: &std::path::Path) { path.read_link(); }'
+  - 'fn ask(path: &std::path::Path) { path.symlink_metadata(); }'
+  - 'fn ask(path: &std::path::Path) { path.try_exists(); }'
+  # The current directory.
+  - let path = std::path::absolute("orders")?;
