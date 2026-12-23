@@ -146,8 +146,16 @@ impl Cache for MemoryCache {
     }
 }
 
-/// A [`Cache`] in Redis, or in a service that speaks its protocol: Valkey,
-/// ElastiCache, MemoryDB. Every instance of the server shares it.
+/// A [`Cache`] in Redis, or in a server that speaks its protocol and runs
+/// without cluster mode: Valkey, or an ElastiCache node-based cluster with
+/// cluster mode disabled. Every instance of the server shares it.
+///
+/// The client does not speak the Cluster protocol: in a cluster of several
+/// shards, a key whose hash slot another shard holds is refused, with
+/// `MOVED`, and never cached, and a replica in cluster mode refuses every
+/// key. So MemoryDB, ElastiCache Serverless and such a cluster are not
+/// supported (ADR 0104). A cluster of one shard works through its primary
+/// alone, and not for the identity module.
 ///
 /// The identity module's cache server, `IDENTITY_CACHE_URL`'s or else
 /// `CACHE_URL`'s, must run without cluster mode. Through
@@ -159,7 +167,7 @@ impl Cache for MemoryCache {
 /// without replicas, or an ElastiCache node-based cluster with cluster mode
 /// disabled, can keep them, set to `noeviction`; MemoryDB, ElastiCache
 /// Serverless and ElastiCache with cluster mode enabled run in cluster
-/// mode, and are not supported for it (ADR 0038).
+/// mode, and are not supported for it (ADR 0038, KI-30).
 ///
 /// Reads go to the reader, writes to the writer; they are the same
 /// connection unless a replica is configured (`CACHE_READ_URL`). A read

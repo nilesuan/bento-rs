@@ -198,10 +198,11 @@ proc-macro2 = { version = "1.0.107", default-features = false, features = ["span
 # Property tests of the parsers of untrusted text: a dev-dependency only.
 # `std` alone runs each case in the test's process, without forking.
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-# Redis, Valkey and services with the same protocol (ElastiCache, MemoryDB),
-# over TLS too (`rediss://`).
 # Fetches an identity provider's keys. The same TLS as the S3 client.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+# Redis, Valkey and other servers with the same protocol, over TLS too
+# (`rediss://`), and without cluster mode: the client is built without its
+# `cluster` features (ADR 0104).
 redis = { version = "1.8.3", default-features = false, features = [
     "connection-manager",
     "tokio-comp",

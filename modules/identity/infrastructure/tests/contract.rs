@@ -16,7 +16,8 @@ use identity_infrastructure::{
     PgRefreshTokenRepository, PgServiceAccountStore,
 };
 use kernel::{
-    Action, Actor, Change, ChangeFilter, Clock, PageRequest, SystemClock, TimeDelta, Timestamp,
+    Action, Actor, AppError, Change, ChangeFilter, Clock, CursorKey as _, PageRequest, SystemClock,
+    TimeAndId, TimeDelta, Timestamp,
 };
 use platform::testing::with_read_only_reader;
 use sqlx::PgPool;
@@ -609,6 +610,41 @@ async fn service_accounts_are_kept_listed_and_deleted(store: &dyn ServiceAccount
     assert_eq!(store.find(middle.id()).await.expect("find"), None);
 }
 
+/// A client can make up a cursor, with a time that Postgres refuses: one
+/// from before 4714 BC. No service account is older than it.
+async fn a_cursor_from_before_4714_bc_is_older_than_every_service_account(
+    store: &dyn ServiceAccountStore,
+) {
+    let now = SystemClock.now();
+    let account = |name: &str, seconds| {
+        ServiceAccount::create(name, "", now + TimeDelta::seconds(seconds))
+            .expect("a valid account")
+    };
+    let (oldest, middle, newest) = (
+        account("etl", 0),
+        account("billing-worker", 1),
+        account("crm_sync", 2),
+    );
+    for created in [&oldest, &middle, &newest] {
+        ServiceAccountRepository::insert(store, created, &change())
+            .await
+            .expect("insert");
+    }
+    let cursor = TimeAndId::new(Timestamp::MIN, Uuid::nil()).to_cursor();
+    let page = |request: Result<PageRequest, AppError>| async {
+        ServiceAccountRepository::list(store, request.expect("a valid page"))
+            .await
+            .expect("list")
+    };
+
+    let after = page(PageRequest::after(cursor.clone(), 2)).await;
+    assert!(after.items().is_empty() && !after.has_next());
+
+    let before = page(PageRequest::before(cursor, 2)).await;
+    assert_eq!(before.items(), [middle, oldest], "the oldest");
+    assert!(before.has_previous(), "a newer one comes before them");
+}
+
 async fn client_secrets_work_until_revoked_two_at_a_time(store: &dyn ServiceAccountStore) {
     let now = SystemClock.now();
     let account = ServiceAccount::create("billing-worker", "", now).expect("a valid account");
@@ -990,6 +1026,7 @@ mod service_accounts {
     kernel::contract_tests! {
         checks: [
             service_accounts_are_kept_listed_and_deleted,
+            a_cursor_from_before_4714_bc_is_older_than_every_service_account,
             a_write_and_its_record_are_saved_together,
             client_secrets_work_until_revoked_two_at_a_time,
             client_secrets_that_stopped_working_are_deleted_a_batch_at_a_time,
