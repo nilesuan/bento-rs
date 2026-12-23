@@ -184,13 +184,13 @@ mod tests {
         }
     }
 
-    /// Hashes as `inner` does, but takes two minutes on the reset's clock,
-    /// as a reset may on an instance whose requests may run that long.
-    /// Meanwhile the session of `refresh_token` refreshes, on the same
-    /// clock, as a client may while the reset runs. A reset only hashes,
-    /// so it checks no password.
+    /// A hash that takes two minutes on the reset's clock, as a reset may
+    /// on an instance whose requests may run that long. Meanwhile the
+    /// session of `refresh_token` refreshes, on the same clock, as a client
+    /// may while the reset runs. The test reads the times and the job, not
+    /// the hash, so it hashes nothing; a reset only hashes, so it checks no
+    /// password.
     struct RefreshedWhileHashing {
-        inner: Arc<dyn PasswordHasher>,
         clock: Arc<MovingClock>,
         refresh: RefreshSession,
         refresh_token: String,
@@ -199,11 +199,11 @@ mod tests {
 
     #[async_trait]
     impl PasswordHasher for RefreshedWhileHashing {
-        async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError> {
+        async fn hash(&self, _: &Password) -> Result<PasswordHash, AppError> {
             self.clock.advance(TimeDelta::minutes(2));
             let refreshed = self.refresh.execute(&self.refresh_token).await?;
             *self.refreshed.lock().unwrap() = Some(refreshed);
-            self.inner.hash(password).await
+            Ok(PasswordHash::from_phc("$argon2id$new"))
         }
 
         async fn verify(&self, _: &str, _: &PasswordHash) -> Result<bool, AppError> {
@@ -438,7 +438,6 @@ mod tests {
         let ports = harness.ports();
         let clock = Arc::new(MovingClock::at(harness.now()));
         let hashing = Arc::new(RefreshedWhileHashing {
-            inner: ports.passwords.clone(),
             clock: clock.clone(),
             refresh: RefreshSession::new(
                 &IdentityPorts {
