@@ -46,7 +46,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | superseded by 0079 |
 | [0024](0024-groups-and-policies-on-users.md) | Let groups hold users, and attach policies to groups and to users | accepted; widened by 0025, amended by 0028 |
 | [0025](0025-service-accounts.md) | Let programs sign in as service accounts, with client secrets that expire, over OAuth's client credentials grant | accepted; amended by 0026, 0028, 0038 and 0039 |
-| [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted; amended by 0042, 0074, 0085 and 0093 |
+| [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted; amended by 0042, 0074, 0085, 0093 and 0099 |
 | [0027](0027-merged-means-on-the-default-branch.md) | A migration is merged once it is on the default branch: until then, a pull request may rewrite it | accepted |
 | [0028](0028-uuid-primary-keys.md) | Every table's primary key is made of UUIDs | accepted |
 | [0029](0029-urn-resource-names.md) | Name resources with URNs | accepted |
@@ -66,7 +66,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0043](0043-only-confirmed-provider-addresses.md) | Use only the addresses a provider says it has confirmed, unless the operator vouches for every address it sends | accepted |
 | [0044](0044-drain-probe-workers-and-name-the-commit.md) | Drain before stopping, probe the workers on a port of their own, and name the build's commit | accepted |
 | [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted; amended by 0057 |
-| [0046](0046-refuse-edits-to-records-of-changes.md) | Refuse, in the database, to edit or remove a record of changes | accepted |
+| [0046](0046-refuse-edits-to-records-of-changes.md) | Refuse, in the database, to edit or remove a record of changes | accepted; amended by 0105 |
 | [0047](0047-one-list-of-every-modules-changes.md) | Give admins every module's records of changes in one list | accepted; amended by 0049 |
 | [0048](0048-amazon-ses-api.md) | Send email through Amazon SES's API, signed with the AWS SDK's credentials | accepted; amended by 0050 and 0101 |
 | [0049](0049-record-every-admin-action.md) | Record every admin action, in the module that does it | accepted; amended by 0051 and 0054 |
@@ -94,7 +94,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0071](0071-ask-about-each-item-a-list-returns.md) | Ask about each item a list returns, and refuse the page when one is refused | accepted; amended by 0077 |
 | [0072](0072-pin-buildkit-and-the-sbom-generator-and-give-the-releases-scan-its-own-settings.md) | Pin BuildKit and the SBOM generator by digest, and give the release's scan its own settings | accepted |
 | [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md) | Pin `dtolnay/rust-toolchain` by a commit of its master branch, in every job | accepted |
-| [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md) | Stop a deleted user's access tokens in the request that deletes the account | accepted; amended by 0093 and 0096 |
+| [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md) | Stop a deleted user's access tokens in the request that deletes the account | accepted; amended by 0093, 0096 and 0099 |
 | [0075](0075-check-that-workflows-pin-what-they-run.md) | Check in `cargo test` that the workflows pin what they run | accepted; amended by 0081 |
 | [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) | Leave GraphiQL and introspection off unless set, and pin GraphiQL's scripts | accepted |
 | [0077](0077-ask-about-each-user-policy-and-service-account-a-list-returns.md) | Ask about each user, policy and service account a list returns | accepted |
@@ -114,8 +114,13 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md) | Pause the cache only when its server does not answer, and run the attempts' script as `serve` and `work` start | accepted |
 | [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) | Refuse an upload with no user behind it before its body is read, with a `web::CurrentUser` extractor | accepted |
 | [0098](0098-time-out-and-cap-connections-when-serving.md) | Time out a slow or idle connection and cap how many are served at once, serving through a hyper-util builder with a timer | accepted |
+| [0099](0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md) | Begin the list of revoked tokens again when another run of its server answers | accepted |
 | [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md) | Give a role by the user's id, which the person reads with their own token, and never by an address | accepted |
 | [0101](0101-make-the-email-sender-only-where-email-is-sent.md) | Make the configured email sender only in a process that sends email | accepted |
 | [0104](0104-run-every-modules-cache-server-without-cluster-mode.md) | Run every module's cache server without cluster mode | accepted |
+| [0105](0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md) | Keep the server's login from turning off the refusal to edit records of changes, with a migration role | accepted |
 | [0107](0107-refuse-stds-own-io-in-inner-layers.md) | Refuse std's own I/O in inner layers, with an ast-grep rule | accepted |
-| [0117](0117-ship-bento-as-packages.md) | Ship Bento as packages that a project installs and upgrades, instead of a template that it copies | accepted |
+| [0117](0117-ship-bento-as-packages.md) | Ship Bento as packages that a project installs and upgrades, instead of a template that it copies | accepted; amended by 0121 |
+| [0119](0119-lock-one-existing-table-against-reads-in-each-migration.md) | Lock one existing table against reads in each migration, and list the merged migrations that break a rule newer than they are | accepted |
+| [0121](0121-let-no-package-upgrade-lose-anything-in-silence.md) | Let no upgrade of Bento's packages lose anything in silence, and try it before publishing | accepted |
+| [0123](0123-serve-http1-only.md) | Serve HTTP/1 only, so that an idle HTTP/2 connection cannot hold a connection-cap slot (amends 0098) | accepted |

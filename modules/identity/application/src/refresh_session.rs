@@ -29,10 +29,9 @@ use crate::{
 ///
 /// A session ends with its account: once the user is deleted, their refresh
 /// tokens are refused, even before the erasure of their data deletes them.
-/// The new access token is issued as of when the refresh began, before it
-/// checked the account, so that one issued as the user is deleted expires
-/// before the entry that the deletion wrote, however long the refresh runs
-/// (ADR 0074).
+/// The new tokens are issued as of just before it checked the account, so
+/// that an access token issued as the user is deleted expires before the
+/// entry that the deletion wrote, however long the refresh runs (ADR 0074).
 #[derive(Clone)]
 pub struct RefreshSession {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
@@ -100,6 +99,9 @@ impl RefreshSession {
                 return Err(IdentityError::InvalidRefreshToken.into());
             }
         }
+        // Before the check of the account: the new tokens are issued as of
+        // then, however long the reads since take (ADR 0074).
+        let issued_at = self.sessions.issue_time().await;
         // The user was deleted: their session went with their account.
         if self.accounts.find(token.user_id()).await?.is_none() {
             return Err(IdentityError::InvalidRefreshToken.into());
@@ -116,10 +118,13 @@ impl RefreshSession {
             .find(token.user_id())
             .await?
             .is_some_and(|credential| credential.is_email_verified());
-        // Issued at `now`, read before the check of the account, however
-        // long the reads since have taken (ADR 0074).
         self.sessions
-            .issue(token.user_id(), token.session_id(), email_verified, now)
+            .issue(
+                token.user_id(),
+                token.session_id(),
+                email_verified,
+                issued_at,
+            )
             .await
     }
 }
@@ -129,8 +134,8 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use async_trait::async_trait;
-    use identity_domain::{Credential, CredentialRepository, jobs::RevocationToList};
-    use kernel::{AppError, ErrorKind, TimeDelta, Timestamp};
+    use identity_domain::{Account, UserAccounts, jobs::RevocationToList};
+    use kernel::{AppError, ErrorKind, TimeDelta};
     use uuid::Uuid;
 
     use super::RefreshSession;
@@ -179,28 +184,33 @@ mod tests {
         assert_eq!(err.code(), "identity.invalid_refresh_token");
     }
 
-    /// Credentials that are read only once the user has been deleted, by a
-    /// refresh that was past its check of the account, and that then takes
-    /// long.
-    struct CredentialsReadAfterDeletion(Arc<dyn CredentialRepository>, Arc<DeletedWhileUnderWay>);
+    /// Accounts whose user is deleted as soon as a refresh has found them,
+    /// and that then takes long.
+    struct FoundThenDeleted(Arc<dyn UserAccounts>, Arc<DeletedWhileUnderWay>);
 
     #[async_trait]
-    impl CredentialRepository for CredentialsReadAfterDeletion {
-        async fn find(&self, user_id: Uuid) -> Result<Option<Credential>, AppError> {
-            self.1.delete(user_id).await?;
-            self.0.find(user_id).await
+    impl UserAccounts for FoundThenDeleted {
+        async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError> {
+            let found = self.0.find(id).await?;
+            self.1.delete(id).await?;
+            Ok(found)
         }
 
-        async fn verify_email(&self, user_id: Uuid, at: Timestamp) -> Result<(), AppError> {
-            self.0.verify_email(user_id, at).await
+        async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
+            self.0.find_by_email(email).await
         }
 
-        async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
-            self.0.insert(credential).await
+        async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
+            self.0.register(email, name).await
         }
 
-        async fn delete(&self, user_id: Uuid) -> Result<(), AppError> {
-            self.0.delete(user_id).await
+        async fn register_with_id(
+            &self,
+            id: Uuid,
+            email: &str,
+            name: &str,
+        ) -> Result<Account, AppError> {
+            self.0.register_with_id(id, email, name).await
         }
     }
 
@@ -220,10 +230,7 @@ mod tests {
         let ports = harness.ports();
         let refresh = RefreshSession::new(
             &IdentityPorts {
-                credentials: Arc::new(CredentialsReadAfterDeletion(
-                    ports.credentials.clone(),
-                    deletion.clone(),
-                )),
+                accounts: Arc::new(FoundThenDeleted(ports.accounts.clone(), deletion.clone())),
                 clock: deletion.clock.clone(),
                 ..ports.clone()
             },

@@ -168,6 +168,10 @@ impl RefusedWhileTold {
 
 #[async_trait]
 impl RevokedTokens for RefusedWhileTold {
+    async fn begin(&self) -> Result<(), AppError> {
+        self.list.begin().await
+    }
+
     async fn revoke_sessions(
         &self,
         sessions: &[SessionId],

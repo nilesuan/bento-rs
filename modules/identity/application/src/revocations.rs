@@ -214,6 +214,10 @@ mod tests {
 
     #[async_trait]
     impl RevokedTokens for SlowList {
+        async fn begin(&self) -> Result<(), AppError> {
+            self.inner.begin().await
+        }
+
         async fn revoke_sessions(
             &self,
             sessions: &[SessionId],
