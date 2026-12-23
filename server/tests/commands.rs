@@ -50,7 +50,11 @@
 //! module's migrations, and which have run, whatever `DATABASE_RUN_MIGRATIONS`
 //! says, runs none, needs no JWT secret, and fails where `migrate` would.
 //! `routes` runs with no configuration at all. Both, and `migrate`, refuse an
-//! argument before they reach anything.
+//! argument before they reach anything. `dead-jobs` never migrates, whatever
+//! `DATABASE_RUN_MIGRATIONS` says, and runs while the identity provider and
+//! RabbitMQ are down, but for `retry`, which queues a job and says that it
+//! cannot. Its errors start with their code, and a call that is not whole gets
+//! its usage before it reaches anything.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -311,7 +315,7 @@ mod binary {
         let stderr = String::from_utf8_lossy(&output.stderr);
 
         assert!(output.status.success(), "{stderr}");
-        // The list alone, without the log that other commands print too.
+        // The list alone: it does not even log that it starts.
         let lines = stdout_lines(&output);
         for line in ["GET\t/api/v1/users/me", "query\tme", "mutation\tsignUp"] {
             assert!(lines.iter().any(|listed| listed == line), "{lines:#?}");
@@ -322,14 +326,19 @@ mod binary {
         );
     }
 
+    /// How many schemas a database holds beyond Postgres's own: none before
+    /// it is migrated.
+    const SCHEMAS: &str = "SELECT count(*) FROM pg_namespace
+         WHERE nspname NOT LIKE 'pg\\_%' AND nspname NOT IN ('public', 'information_schema')";
+
     /// The migrations that `output` lists, each as its module, its version,
-    /// where it stands and what it does.
+    /// where it stands and what it does, and nothing else beside them.
     fn listed(output: &Output) -> Vec<[String; 4]> {
         stdout_lines(output)
             .iter()
-            .filter_map(|line| {
+            .map(|line| {
                 let columns: Vec<String> = line.split('\t').map(str::to_owned).collect();
-                columns.try_into().ok()
+                columns.try_into().expect("four columns")
             })
             .collect()
     }
@@ -369,9 +378,7 @@ mod binary {
         let stderr = String::from_utf8_lossy(&new.stderr);
         assert!(new.status.success(), "{stderr}");
         assert_eq!(listed(&new), all_at("pending"));
-        let made = "SELECT count(*) FROM pg_namespace
-             WHERE nspname NOT LIKE 'pg\\_%' AND nspname NOT IN ('public', 'information_schema')";
-        assert_eq!(count(&database, made), 0, "it made a schema");
+        assert_eq!(count(&database, SCHEMAS), 0, "it made a schema");
 
         let migrate = run(&["migrate"]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
@@ -495,14 +502,14 @@ mod binary {
         let migrate = run(&["migrate"], "hunter2");
         let stderr = String::from_utf8_lossy(&migrate.stderr);
         assert!(migrate.status.success(), "{stderr}");
-        assert_eq!(warnings(&stdout_lines(&migrate), says), 0);
+        assert_eq!(warnings(&stderr_lines(&migrate), says), 0);
 
         // Through startup, with every module wired, to its own error.
         for (previous, listed) in [(one.as_str(), 1), (two.as_str(), 2), ("", 0)] {
             let grant = run(&grant_role, previous);
             let stderr = String::from_utf8_lossy(&grant.stderr);
             assert!(stderr.contains(NO_USER), "{stderr}");
-            let lines = stdout_lines(&grant);
+            let lines = stderr_lines(&grant);
             let warned = usize::from(listed > 0);
             assert_eq!(warnings(&lines, says), warned, "{lines:#?}");
             let how_many = format!(r#""listed":{listed}"#);
@@ -790,6 +797,106 @@ mod binary {
         let grant = run(&["grant-role", NOBODY, "admin"]);
         let stderr = String::from_utf8_lossy(&grant.stderr);
         assert!(stderr.contains(NO_USER), "{stderr}");
+    }
+
+    #[test]
+    fn dead_jobs_prints_its_usage_for_a_call_that_is_not_whole() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: arguments are read before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        for args in [
+            &["dead-jobs"][..],
+            &["dead-jobs", "retry"],
+            &["dead-jobs", "retry", NOBODY, NOBODY],
+        ] {
+            let output = run_binary(args, nowhere, dir.path(), dir.path());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("usage: bento dead-jobs list"),
+                "{args:?}: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn dead_jobs_never_migrates_and_needs_the_job_queue_only_to_retry() {
+        let database = Database::create(
+            "dead_jobs",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let down = Down::new();
+        let outage: Vec<_> = down
+            .provider()
+            .into_iter()
+            .chain(down.broker())
+            .chain([("DATABASE_RUN_MIGRATIONS", "true")])
+            .collect();
+        let run = |args: &[&str], env: &[(&str, &str)]| {
+            run_binary_with(args, &database.url, dir.path(), &files, env)
+        };
+
+        // On a new database it has nothing to read, and makes nothing.
+        let new = run(&["dead-jobs", "list"], &outage);
+        assert_eq!(new.status.code(), Some(1));
+        assert_eq!(count(&database, SCHEMAS), 0, "it migrated");
+
+        let migrate = run(&["migrate"], &outage);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        assert!(stderr.contains("migrations applied"), "{stderr}");
+        execute(
+            &database,
+            "INSERT INTO jobs.dead_jobs
+                 (id, kind, payload, attempts, enqueued_at, died_at, error)
+             VALUES ('01a23e7c-fcbf-77c7-b536-cd57d9f17e3f', 'files:DeleteContent',
+                 '{\"key\":\"../etc\"}', 1, now(), '2026-12-09T09:48:11Z',
+                 'job.invalid_payload: \"../etc\" is not the key of a file''s content')",
+        );
+
+        let list = run(&["dead-jobs", "list"], &outage);
+        let stderr = String::from_utf8_lossy(&list.stderr);
+        assert!(list.status.success(), "{stderr}");
+        assert!(!stderr.contains("migrations applied"), "{stderr}");
+        // A script reads the answer alone, and the log is beside it.
+        assert!(stderr.contains("starting"), "{stderr}");
+        assert_eq!(
+            stdout_lines(&list),
+            [format!(
+                "{NOBODY}\tfiles:DeleteContent\t1\t2026-12-09T09:48:11Z\tjob.invalid_payload"
+            )]
+        );
+
+        let retry = run(&["dead-jobs", "retry", NOBODY], &outage);
+        let stderr = String::from_utf8_lossy(&retry.stderr);
+        assert_eq!(retry.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("Error: internal: "), "{stderr}");
+        assert!(stderr.contains("Connection refused"), "{stderr}");
+        let dead = "SELECT count(*) FROM jobs.dead_jobs";
+        assert_eq!(count(&database, dead), 1, "still dead");
+
+        // Where jobs wait in Postgres, and this server keeps the accounts.
+        let here = [JWT_SECRET, ("DATABASE_RUN_MIGRATIONS", "false")];
+        let retry = run(&["dead-jobs", "retry", NOBODY], &here);
+        let stderr = String::from_utf8_lossy(&retry.stderr);
+        assert!(retry.status.success(), "{stderr}");
+        assert_eq!(count(&database, dead), 0, "queued again");
+        assert_eq!(count(&database, "SELECT count(*) FROM jobs.jobs"), 1);
+
+        // It is no longer dead.
+        for call in ["show", "retry", "delete"] {
+            let gone = run(&["dead-jobs", call, NOBODY], &here);
+            let stderr = String::from_utf8_lossy(&gone.stderr);
+            assert_eq!(gone.status.code(), Some(1), "{call}: {stderr}");
+            assert!(
+                stderr.contains("Error: jobs.not_found: no dead job has that id"),
+                "{call}: {stderr}"
+            );
+        }
     }
 
     #[test]
@@ -1286,9 +1393,18 @@ mod binary {
             .count()
     }
 
-    /// What `output` logged, line by line.
+    /// What a command that ended with `output` answered, line by line.
     fn stdout_lines(output: &Output) -> Vec<String> {
-        String::from_utf8_lossy(&output.stdout)
+        lines(&output.stdout)
+    }
+
+    /// What it logged, line by line, and the error it ended with.
+    fn stderr_lines(output: &Output) -> Vec<String> {
+        lines(&output.stderr)
+    }
+
+    fn lines(printed: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(printed)
             .lines()
             .map(str::to_owned)
             .collect()
@@ -1861,7 +1977,7 @@ mod binary {
         let grant = run(&["grant-role", NOBODY, "admin"]);
         let stderr = String::from_utf8_lossy(&grant.stderr);
         assert!(stderr.contains(NO_USER), "{stderr}");
-        let mut logs = vec![stdout_lines(&migrate), stdout_lines(&grant)];
+        let mut logs = vec![stderr_lines(&migrate), stderr_lines(&grant)];
         for args in [
             ["detach-policy", "admin", "AdministratorAccess"],
             ["attach-policy", "admin", "AdministratorAccess"],
@@ -1869,7 +1985,7 @@ mod binary {
             let output = run(&args);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success(), "{args:?}: {stderr}");
-            logs.push(stdout_lines(&output));
+            logs.push(stderr_lines(&output));
         }
 
         for lines in &logs {
@@ -2103,14 +2219,14 @@ mod binary {
             &files,
             &[JWT_SECRET, ("LOG_FORMAT", "json")],
         )
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .expect("the binary runs");
         let (lines, read) = mpsc::channel();
-        let stdout = child.stdout.take().expect("its stdout");
+        let stderr = child.stderr.take().expect("its stderr");
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if lines.send(line).is_err() {
                     return;
                 }
@@ -2123,8 +2239,8 @@ mod binary {
                 Ok(line) => logged.push(line),
                 Err(_) => {
                     let _ = child.kill();
-                    let (_, stderr) = ended(child);
-                    panic!("it never said that it waits: {logged:?} {stderr}");
+                    ended(child);
+                    panic!("it never said that it waits: {logged:?}");
                 }
             }
         }
@@ -2138,9 +2254,9 @@ mod binary {
         runtime
             .block_on(other.close())
             .expect("the other process ends");
-        let (migrated, stderr) = ended(child);
-        assert!(migrated, "{stderr}");
+        let (migrated, _) = ended(child);
         logged.extend(read.iter());
+        assert!(migrated, "{logged:?}");
         let waiting = logged.iter().filter(|line| line.contains(WAITING)).count();
         assert_eq!(waiting, 1, "{logged:?}");
         assert!(

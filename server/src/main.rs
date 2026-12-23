@@ -20,12 +20,19 @@
 //! - `bento attach-policy <role> <policy>` and `bento detach-policy <role>
 //!   <policy>`: the way back when admins have locked themselves out, by
 //!   detaching `AdministratorAccess` from `admin` or attaching a `Deny`.
+//! - `bento dead-jobs` lists the jobs that died, and shows, retries or
+//!   deletes one ([`DeadJobs`]). It never migrates.
 //!
 //! The wiring lives in the `server` library, so that tests build the same
 //! app. This file reads configuration, builds the adapters that it chooses
 //! (`blob_store`, `email_sender`, `job_queue`: rule 5), and runs the process.
 
-use std::{error::Error as _, net::SocketAddr, sync::Arc};
+use std::{
+    error::Error as _,
+    fmt::{self, Display},
+    net::SocketAddr,
+    sync::Arc,
+};
 
 use access_application::Principal;
 use access_domain::RoleName;
@@ -36,7 +43,7 @@ use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
 use identity_domain::AttemptKeys;
 use jobs_domain::JobQueue;
 use jobs_infrastructure::{PgJobQueue, RabbitJobQueue, SqsJobQueue};
-use kernel::{Actor, Clock, SystemClock};
+use kernel::{Actor, AppError, Clock, SystemClock};
 use notifications_domain::EmailSender;
 use notifications_infrastructure::{
     ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, RefusingEmailSender,
@@ -46,13 +53,13 @@ use platform::{
     config::{AuthConfig, Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
     database,
     resources::Resources,
-    telemetry::{self, Service},
+    telemetry::{self, LogOutput, Service},
 };
 use server::{
-    App, ClientIp, ConnectionLimits, Health, Heartbeat, Modules, RequestCounters, RequestLimits,
-    Settings, Sweeper, Worker, check_attempt_script, check_eviction_policy, check_request_script,
-    check_revocation_reads, check_revocation_script, migrations, module_names, route_limits,
-    routes,
+    App, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, Modules, RequestCounters,
+    RequestLimits, Settings, Sweeper, Worker, check_attempt_script, check_eviction_policy,
+    check_request_script, check_revocation_reads, check_revocation_script, migrations,
+    module_names, route_limits, routes,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use uuid::Uuid;
@@ -84,16 +91,27 @@ enum Command {
     GrantRole { user: Uuid, role: RoleName },
     AttachPolicy { role: String, policy: String },
     DetachPolicy { role: String, policy: String },
+    DeadJobs(DeadJobs),
 }
 
 impl Command {
+    /// Where it logs: `serve` and `work` on standard output, and the others,
+    /// which print what they answer there, on standard error.
+    fn log_output(&self) -> LogOutput {
+        match self {
+            Self::Serve | Self::Work => LogOutput::Stdout,
+            _ => LogOutput::Stderr,
+        }
+    }
+
     /// Whether it applies the pending migrations as it starts: `migrate`,
     /// and, while `DATABASE_RUN_MIGRATIONS` is true, the others, but for
-    /// `migrations`, which only reads.
+    /// `migrations`, which only reads, and `dead-jobs`, which a script may
+    /// run while a deployment migrates.
     fn migrates(&self, config: &Config) -> bool {
         match self {
             Self::Migrate => true,
-            Self::Migrations => false,
+            Self::Migrations | Self::DeadJobs(_) => false,
             _ => config.database.run_migrations,
         }
     }
@@ -105,7 +123,8 @@ impl Command {
     }
 
     /// Whether it queues or claims jobs: `serve` and `work`. The others
-    /// start while the job queue cannot be reached.
+    /// start while the job queue cannot be reached, and `dead-jobs retry`
+    /// reaches it only once it has a job to queue.
     fn uses_job_queue(&self) -> bool {
         matches!(self, Self::Serve | Self::Work)
     }
@@ -172,10 +191,14 @@ impl Command {
                 (Some(role), Some(policy)) => Self::DetachPolicy { role, policy },
                 _ => bail!("usage: bento detach-policy <role> <policy>"),
             },
+            Some("dead-jobs") => {
+                Self::DeadJobs(DeadJobs::from_args(args).context(DeadJobs::USAGE)?)
+            }
             Some(other) => bail!(
                 "unknown command {other:?}; expected `serve` (default), `work`, `migrate`, \
                  `migrations`, `routes`, `grant-role <user-id> <role>`, \
-                 `attach-policy <role> <policy>` or `detach-policy <role> <policy>`"
+                 `attach-policy <role> <policy>`, `detach-policy <role> <policy>` or \
+                 `dead-jobs list|show|retry|delete`"
             ),
         })
     }
@@ -216,8 +239,13 @@ fn main() -> anyhow::Result<()> {
     // Telemetry starts before the async runtime, so that every thread of it
     // reports errors, and stops after it, so that what was recorded until
     // the end is sent.
-    let telemetry =
-        telemetry::init(&config.log, &config.telemetry, SERVICE).context("setting up telemetry")?;
+    let telemetry = telemetry::init(
+        &config.log,
+        command.log_output(),
+        &config.telemetry,
+        SERVICE,
+    )
+    .context("setting up telemetry")?;
     tracing::info!(
         version = SERVICE.version,
         commit = SERVICE.commit.unwrap_or("unknown"),
@@ -306,6 +334,12 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
         }
         Command::DetachPolicy { role, policy } => {
             detach_policy(&modules(config, &resources, &command).await?, role, policy).await
+        }
+        Command::DeadJobs(call) => {
+            let modules = modules(config, &resources, &command).await?;
+            let answer = call.run(&modules.jobs, config.http.request_timeout).await;
+            print!("{}", answer.map_err(Failure)?);
+            Ok(())
         }
         Command::Serve => {
             // First, so that limits it refuses, such as a window out of
@@ -886,6 +920,23 @@ async fn detach_policy(modules: &Modules, role: &str, policy: &str) -> anyhow::R
         .with_context(|| format!("detaching {policy:?} from {role:?}"))?;
     println!("{policy} is detached from {role}, from its holders' next request.");
     Ok(())
+}
+
+/// A use case's error as a command prints it: its code first, which a script
+/// can tell it by, then its message, and below them what caused it.
+#[derive(Debug)]
+struct Failure(AppError);
+
+impl Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.0.code(), self.0)
+    }
+}
+
+impl std::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
 }
 
 /// Resolves on Ctrl-C or SIGTERM, so in-flight requests and tries can
