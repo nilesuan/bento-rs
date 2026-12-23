@@ -3,9 +3,10 @@
 //! and the `RateLimit` headers over REST, and the same status with a
 //! `TOO_MANY_REQUESTS` error that carries `retryAfter` over GraphQL. A
 //! signed-in caller counts by its id, an anonymous one, or one whose token
-//! is refused, by its address; a route may count apart; the probes, an
-//! unknown path and a method that a route does not take are never counted;
-//! and the limits on attempts (`attempts.rs`) count as before.
+//! is refused, by its address; a route may count apart, and each limit of
+//! a route's own names a route there is; the probes, an unknown path and a
+//! method that a route does not take are never counted; and the limits on
+//! attempts (`attempts.rs`) count as before.
 
 use std::{sync::Arc, time::Duration};
 
@@ -13,9 +14,12 @@ use axum::http::{HeaderName, Method, StatusCode, header};
 use identity_infrastructure::InMemoryAttemptLimiter;
 use platform::config::RequestLimitsConfig;
 use serde_json::{Value, json};
-use server::{RouteLimit, TOO_MANY_REQUESTS};
+use server::{OPENAPI_PATH, RouteLimit, TOO_MANY_REQUESTS, route_limits};
 
-use crate::support::{CLIENT_IP_HEADER, PASSWORD, TestApp, TestResponse, TestUser};
+use crate::{
+    openapi,
+    support::{CLIENT_IP_HEADER, PASSWORD, TestApp, TestResponse, TestUser},
+};
 
 const ADDRESS: &str = "203.0.113.7";
 const ANOTHER_ADDRESS: &str = "203.0.113.8";
@@ -247,6 +251,81 @@ async fn the_health_probes_are_never_limited() {
     }
     let first = get_from(&app, "/api/v1/features/enabled", ADDRESS).await;
     assert_eq!(first.status, StatusCode::OK, "the probes counted nothing");
+}
+
+/// The limits in `limits` whose method and route are no route's, as the
+/// OpenAPI document `document` lists them, or GraphQL's or the document's
+/// own: no request ever counts against those. A route's `GET` answers
+/// `HEAD` too.
+fn without_a_route(document: &Value, limits: &[RouteLimit]) -> Vec<String> {
+    let mut routes: Vec<(String, String)> = openapi::operations(document)
+        .into_iter()
+        .map(|(path, method, _)| (method.to_uppercase(), path))
+        .collect();
+    for (method, path) in [
+        ("GET", "/graphql"),
+        ("POST", "/graphql"),
+        ("GET", OPENAPI_PATH),
+    ] {
+        routes.push((method.to_owned(), path.to_owned()));
+    }
+    limits
+        .iter()
+        .filter(|limit| {
+            let method = match limit.method.as_str() {
+                "HEAD" => "GET",
+                method => method,
+            };
+            !routes
+                .iter()
+                .any(|(own, path)| own == method && path == limit.route)
+        })
+        .map(|limit| format!("{} {}", limit.method, limit.route))
+        .collect()
+}
+
+#[tokio::test]
+async fn each_limit_of_a_routes_own_names_a_route() {
+    let document = openapi::document().await;
+    let limit = |method: Method, route: &'static str| RouteLimit {
+        method,
+        route,
+        per_principal: 1,
+        per_address: 1,
+        window: Duration::from_secs(60),
+    };
+
+    let none = Vec::<String>::new();
+    assert_eq!(
+        without_a_route(&document, &route_limits()),
+        none,
+        "`route_limits()` in server/src/app.rs names no route here, so nothing would count \
+         against its limits: write the method and the route as the router declares them"
+    );
+    let named = [
+        limit(Method::POST, "/api/v1/files"),
+        limit(Method::GET, "/api/v1/orders/{id}"),
+        limit(Method::HEAD, "/api/v1/orders/{id}"),
+        limit(Method::POST, "/graphql"),
+        limit(Method::GET, OPENAPI_PATH),
+    ];
+    assert_eq!(without_a_route(&document, &named), none);
+    let mistaken = [
+        limit(Method::POST, "/api/v1/files/"),
+        limit(Method::PATCH, "/api/v1/files"),
+        limit(Method::GET, "/api/v1/orders/{order}"),
+        limit(
+            Method::GET,
+            "/api/v1/orders/01a29dc2-0000-7000-8000-000000000000",
+        ),
+        limit(Method::GET, "/health/live"),
+    ];
+    assert_eq!(
+        without_a_route(&document, &mistaken).len(),
+        mistaken.len(),
+        "a slash too many, another method, another name of the parameter, a request's own \
+         path, and a probe, which is never counted"
+    );
 }
 
 #[tokio::test]

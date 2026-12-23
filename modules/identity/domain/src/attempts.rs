@@ -148,8 +148,9 @@ impl AttemptKeys {
 
     /// Requests in `bucket` by the user or service account `id`: the
     /// server's count of a signed-in caller's requests to the API, or to a
-    /// route that counts apart, which `bucket` names (ADR 0084). Apart from
-    /// every flow's own attempts, and from every other bucket's.
+    /// route that counts apart, which `bucket` names, with the window they
+    /// count in (ADR 0084). Apart from every flow's own attempts, and from
+    /// every other bucket's.
     pub fn requests_by(&self, bucket: &str, id: Uuid) -> AttemptKey {
         self.request_key(b"principal", bucket, id.as_bytes())
     }

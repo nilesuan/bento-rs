@@ -9,7 +9,11 @@
 //! `APP_RATE_LIMIT_PER_ADDRESS` set the default for every route, and a
 //! route may declare limits of its own in code (`app::route_limits`).
 
-use std::{fmt::Write as _, sync::Arc, time::Duration};
+use std::{
+    fmt::Write as _,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 use anyhow::Context;
 use axum::{
@@ -45,6 +49,11 @@ const MAX_WINDOW: TimeDelta = TimeDelta::days(1);
 /// `identity:attempts:<hex>`.
 const KEY_PREFIX: &str = "server:requests";
 
+/// How often a bucket's refusals are logged, at most. The refused caller
+/// decides how often it is refused, so it must not decide how much is
+/// logged: `http.server.request.duration` counts every 429.
+const LOG_EVERY: Duration = Duration::from_secs(5);
+
 /// The draft standard's headers, as its version 12 writes them
 /// (draft-ietf-httpapi-ratelimit-headers-12): the limit that refused the
 /// request, and what is left of it. A later version may change them, so
@@ -76,13 +85,21 @@ pub struct RouteLimit {
 }
 
 /// A bucket: its name, and the limits its requests are held to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct Quota {
     /// `default`, or a route's own, `POST /api/v1/files`: it names the
-    /// count in its keys and in the `RateLimit` headers.
+    /// bucket in the `RateLimit` headers and in the logs.
     name: String,
+    /// What names the bucket in its counts' keys: its name and its window,
+    /// `default;w=60`. A count ends with the window it began in, so under
+    /// the name alone, a window made shorter would release no caller before
+    /// the old one ended, up to a day later. Under both, it starts counts
+    /// of its own, as each setting of the window does.
+    count: String,
     per_principal: Option<Limit>,
     per_address: Option<Limit>,
+    /// When a refusal of its was last logged.
+    logged: Arc<LastLogged>,
 }
 
 impl Quota {
@@ -104,14 +121,33 @@ impl Quota {
             })?;
         let limit = |max| std::num::NonZeroU32::new(max).map(|max| Limit { max, window });
         Ok(Self {
+            count: format!("{name};w={}", window.num_seconds()),
             name,
             per_principal: limit(per_principal),
             per_address: limit(per_address),
+            logged: Arc::default(),
         })
     }
 
     fn is_off(&self) -> bool {
         self.per_principal.is_none() && self.per_address.is_none()
+    }
+}
+
+/// When a bucket's refusal was last logged, if one was: see [`LOG_EVERY`].
+#[derive(Debug, Default)]
+struct LastLogged(Mutex<Option<Instant>>);
+
+impl LastLogged {
+    /// Whether to log a refusal made at `now`: unless one was logged less
+    /// than [`LOG_EVERY`] before.
+    fn is_due(&self, now: Instant) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = last.is_none_or(|last| now.saturating_duration_since(last) >= LOG_EVERY);
+        if due {
+            *last = Some(now);
+        }
+        due
     }
 }
 
@@ -213,14 +249,14 @@ impl RequestLimits {
     fn counted(&self, quota: &Quota, actor: &Actor) -> Option<AttemptLimit> {
         match actor.principal_id() {
             Some(id) => quota.per_principal.map(|limit| AttemptLimit {
-                key: self.keys.requests_by(&quota.name, id),
+                key: self.keys.requests_by(&quota.count, id),
                 limit,
             }),
             None => quota
                 .per_address
                 .zip(actor.source_ip())
                 .map(|(limit, ip)| AttemptLimit {
-                    key: self.keys.requests_from(&quota.name, ip),
+                    key: self.keys.requests_from(&quota.count, ip),
                     limit,
                 }),
         }
@@ -312,8 +348,13 @@ pub async fn limit_requests(
     {
         Ok(Attempt::Allowed) => next.run(request).await,
         Ok(Attempt::Refused { retry_after }) => {
-            // The bucket only, which names a route: never the caller.
-            tracing::info!(bucket = %quota.name, "too many requests: refused");
+            if quota.logged.is_due(Instant::now()) {
+                // The bucket only, which names a route: never the caller.
+                tracing::info!(
+                    bucket = %quota.name,
+                    "too many requests: refused; refusals in this bucket in the next {LOG_EVERY:?} are not logged"
+                );
+            }
             refusal(quota, counted.limit, retry_after, form)
         }
         Err(err) if form == Form::OAuth => {
@@ -420,15 +461,14 @@ fn structured_string(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        net::{IpAddr, Ipv4Addr},
-        sync::Mutex,
-    };
+    use std::net::{IpAddr, Ipv4Addr};
 
     use async_trait::async_trait;
     use axum::{Router, body::Body, middleware, routing::get};
     use identity_domain::AttemptKey;
     use tower::ServiceExt;
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
     use uuid::Uuid;
 
     use super::*;
@@ -546,6 +586,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_window_made_shorter_releases_the_callers_that_the_old_one_refused() {
+        let store = Arc::new(Recording::default());
+        let of = |per_address, window| {
+            let config = RequestLimitsConfig {
+                window: Duration::from_secs(window),
+                ..config(0, per_address)
+            };
+            router(limits(&config, store.clone()))
+        };
+        let status = async |router: Router| {
+            let anonymous = Actor::anonymous().with_source_ip(IP);
+            send(&router, Method::GET, "/things", anonymous)
+                .await
+                .status()
+        };
+        let (a_day, a_minute) = (24 * 60 * 60, 60);
+        assert_eq!(status(of(1, a_day)).await, StatusCode::OK);
+        assert_eq!(status(of(1, a_day)).await, StatusCode::TOO_MANY_REQUESTS);
+
+        // As `serve` started again with another window, on the same store.
+        assert_eq!(status(of(1, a_minute)).await, StatusCode::OK);
+        assert_eq!(status(of(1, a_minute)).await, StatusCode::TOO_MANY_REQUESTS);
+        // Another most in the same window goes on from its count.
+        assert_eq!(status(of(2, a_minute)).await, StatusCode::OK);
+        assert_eq!(status(of(2, a_minute)).await, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[test]
+    fn a_buckets_refusals_are_logged_once_in_a_while() {
+        let logged = LastLogged::default();
+        let first = Instant::now();
+
+        assert!(logged.is_due(first));
+        assert!(!logged.is_due(first));
+        assert!(!logged.is_due(first + LOG_EVERY - Duration::from_millis(1)));
+        assert!(logged.is_due(first + LOG_EVERY));
+        assert!(!logged.is_due(first + LOG_EVERY));
+        assert!(LastLogged::default().is_due(first), "another bucket's");
+    }
+
+    /// The events of this module that a subscriber sees, by their fields.
+    #[derive(Clone, Default)]
+    struct Events(Arc<Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Events {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    let _ = write!(self.0, " {field}={value:?}");
+                }
+            }
+            if event.metadata().target() == "server::rate_limits" {
+                let mut fields = Fields(event.metadata().level().to_string());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_refusals_is_logged_once_for_each_bucket_and_never_names_the_caller() {
+        let uploads = RouteLimit {
+            method: Method::POST,
+            route: "/things",
+            per_principal: 0,
+            per_address: 1,
+            window: Duration::from_secs(60),
+        };
+        let flood = async || {
+            let limits = limits(&config(0, 1), Arc::default())
+                .with_routes([uploads.clone()])
+                .unwrap();
+            let router = router(limits);
+            for method in [Method::GET, Method::POST] {
+                for _ in 0..20 {
+                    let anonymous = Actor::anonymous().with_source_ip(IP);
+                    send(&router, method.clone(), "/things", anonymous).await;
+                }
+            }
+        };
+        let events = Events::default();
+        async {
+            // `tracing` asks whether anyone listens at a call site as a
+            // thread first reaches it, and keeps that thread's answer for
+            // all of them. Another test, which listens to nothing, may be
+            // first: so reach it here, then have it ask again.
+            flood().await;
+            tracing::callsite::rebuild_interest_cache();
+            events.0.lock().unwrap().clear();
+            flood().await;
+        }
+        .with_subscriber(tracing_subscriber::registry().with(events.clone()))
+        .await;
+
+        let events = events.0.lock().unwrap().clone();
+        let [default, own] = events.as_slice() else {
+            panic!("one event for each bucket: {events:#?}");
+        };
+        assert!(
+            default.starts_with("INFO") && default.contains("bucket=default"),
+            "{default}"
+        );
+        assert!(own.contains("bucket=POST /things"), "{own}");
+        for event in [default, own] {
+            assert!(event.contains("too many requests: refused"), "{event}");
+            assert!(!event.contains("203.0.113.7"), "{event}");
+        }
+    }
+
+    #[tokio::test]
     async fn graphql_is_refused_with_graphql_errors() {
         let router = router(limits(&config(0, 1), Arc::default()));
         let anonymous = || Actor::anonymous().with_source_ip(IP);
@@ -631,9 +790,10 @@ mod tests {
 
         let keys = keys();
         let asked = limiter.asked.lock().unwrap().clone();
-        assert_eq!(asked[0], keys.requests_by(DEFAULT_BUCKET, ada));
-        assert_eq!(asked[3], keys.requests_by(DEFAULT_BUCKET, bob));
-        assert_eq!(asked[5], keys.requests_from(DEFAULT_BUCKET, IP));
+        // By the bucket's name and window, and the caller.
+        assert_eq!(asked[0], keys.requests_by("default;w=60", ada));
+        assert_eq!(asked[3], keys.requests_by("default;w=60", bob));
+        assert_eq!(asked[5], keys.requests_from("default;w=60", IP));
     }
 
     #[tokio::test]
@@ -723,7 +883,7 @@ mod tests {
         }
         assert_eq!(
             limiter.asked.lock().unwrap()[0],
-            keys().requests_from("POST /things", IP)
+            keys().requests_from("POST /things;w=10", IP)
         );
     }
 
@@ -756,7 +916,7 @@ mod tests {
         assert_eq!(get.status(), StatusCode::TOO_MANY_REQUESTS, "one count");
         assert_eq!(
             limiter.asked.lock().unwrap()[0],
-            keys().requests_from("GET /things", IP)
+            keys().requests_from("GET /things;w=10", IP)
         );
     }
 

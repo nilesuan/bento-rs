@@ -56,7 +56,9 @@ pub const MAX_BODY_BYTES: usize = 64 * 1024;
 /// },
 /// ```
 ///
-/// It applies whatever the settings say: declaring it turns it on.
+/// It applies whatever the settings say: declaring it turns it on. One
+/// whose method or route is no route's would apply to no request, so
+/// `tests/api/rate_limits.rs` fails on it.
 pub fn route_limits() -> Vec<RouteLimit> {
     Vec::new()
 }
