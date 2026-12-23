@@ -122,10 +122,17 @@
 //! trait's only where it takes `self` as the call passes it: `self.check(…)`
 //! in a `&self` method, a `check(&self)`, and `self.get_order.execute(…)`, an
 //! `execute(self)` or `execute(&self)` of `get_order: GetOrder`, whatever the
-//! caller takes. Through a field, a trait's method in scope that takes it by
-//! value comes first even so: each such method of the crate's traits that any
-//! type may have, of those that the check reads, must ask too, and other
-//! crates' traits the check does not read. The check compares only the
+//! caller takes. There, as for a path and through a reference to the type,
+//! Rust runs it, whatever trait's method of its name the type has, and none
+//! of those is a version of the call: a trait's `execute` that calls the
+//! type's own, `self.execute(…)`, asks as that one does. Through a field
+//! typed `GetOrder` whose own method takes `&self`, a trait's method in scope
+//! that takes the field by value comes first even so: each such method of the
+//! type's, and of the crate's traits that any type may have, of those that
+//! the check reads, must ask too, and other crates' traits the check does not
+//! read. Through an `Arc`, a `Box` or an `Rc`, a trait's method that the
+//! pointer has comes first, and each method of that name of the type's, of a
+//! pointer to it or of any type must ask. The check compares only the
 //! receivers `self`, `&self` and `&mut self`: in a method that takes `self:
 //! Arc<Self>`, `self: Box<Self>` or another type, no method call on `self`
 //! counts, even to a method of the type's own that takes `self` so too, which
@@ -153,7 +160,12 @@
 //! the name's NFC, which the check does not do. Which builds read a module
 //! from a place it tells from the `cfg`s and `cfg_attr`s of the `mod` and of
 //! the modules and files around it, as it tells which versions of a function
-//! a build has, below, and past ten options it takes the place as read.
+//! a build has, below, and past ten options it takes the place as read. Each
+//! inline module around a `mod` multiplies the places that it may be read
+//! from by the directories that the inline module's `cfg_attr`s may give it:
+//! past 1024 places, as many as ten `cfg_attr`s on their own options give,
+//! the check tries none, and refuses the `mod`, as it cannot tell which file
+//! a build reads.
 //!
 //! It reads the items of each module that a build without `test` compiles,
 //! at the module's top level and in the modules declared inline there:
@@ -369,8 +381,10 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              `self`, `&self` or `&mut self` as the caller does, for a call on `self`, or as the \
              field passes it, for a call through a field: `self` or `&self` on a field typed \
              `GetOrder`, even where the caller takes `&mut self`, `&self` on a `&GetOrder` or an \
-             `Arc<GetOrder>`, and `&mut self` on a `&mut GetOrder`; or ask in the use case \
-             itself. An `Arc`, a `Box` or an `Rc` counts only as std's, written from the root, \
+             `Arc<GetOrder>`, and `&mut self` on a `&mut GetOrder`, which Rust runs whatever \
+             trait's method of its name the type has, but for one that takes a field typed \
+             `GetOrder` by value, before its `&self`, and one that an `Arc` has; or ask in the \
+             use case itself. An `Arc`, a `Box` or an `Rc` counts only as std's, written from the root, \
              `::std::sync::Arc<GetOrder>`, or after a `use` of it that every build has, as \
              `use std::sync::Arc;`, the prelude's `Box` too: `use std::boxed::Box;`. \
              A generic use case, even one whose parameters all have defaults, asks in itself, \
