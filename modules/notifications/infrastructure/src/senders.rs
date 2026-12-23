@@ -1,9 +1,12 @@
+#[cfg(test)]
+mod fake;
+
 use async_trait::async_trait;
 use lettre::{
     Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
     message::{Mailbox, header::ContentType},
 };
-use notifications_domain::{DeliveryError, Email, EmailSender};
+use notifications_domain::{DeliveryError, Email, EmailSender, SenderRefusal};
 
 /// A mail setting that cannot work. Reported at startup.
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +38,11 @@ pub enum MailSetupError {
 
 /// Sends email through an SMTP server, such as Mailpit in development or
 /// your provider's relay in production.
+///
+/// A reply that refuses the login, or asks for one, refuses the sender,
+/// whatever the email: the email waits until the server accepts the sender
+/// again. Any other 5yz reply is permanent, so the email fails at once.
+/// Anything else is temporary, and the email is tried again.
 #[derive(Clone)]
 pub struct SmtpEmailSender {
     transport: AsyncSmtpTransport<Tokio1Executor>,
@@ -89,13 +97,24 @@ impl EmailSender for SmtpEmailSender {
             outcome = self.transport.send(message) => outcome,
         }
             .map(drop)
-            .map_err(|err| {
-                if err.is_permanent() {
-                    DeliveryError::permanent(err.to_string())
-                } else {
-                    DeliveryError::temporary(err.to_string())
-                }
-            })
+            .map_err(|err| failure(&err))
+    }
+}
+
+/// What a send that failed with `err` says of the email. Four replies
+/// refuse the sender, whatever the email (RFC 4954, section 6): 530, sign
+/// in, or start TLS, first; 534, not with this mechanism, or, from Gmail,
+/// not with this password; 535, the user name or the password is wrong; and
+/// 538, not without encryption.
+fn failure(err: &lettre::transport::smtp::Error) -> DeliveryError {
+    let reason = err.to_string();
+    match err.status().map(u16::from) {
+        Some(status @ (530 | 534 | 535 | 538)) => {
+            let provider = "smtp";
+            DeliveryError::sender_refused(SenderRefusal { provider, status }, reason)
+        }
+        _ if err.is_permanent() => DeliveryError::permanent(reason),
+        _ => DeliveryError::temporary(reason),
     }
 }
 
@@ -146,11 +165,93 @@ impl EmailSender for RefusingEmailSender {
 
 #[cfg(test)]
 mod tests {
-    use notifications_domain::{EmailAddress, Subject};
+    use std::time::{Duration, Instant};
 
-    use super::*;
+    use notifications_domain::{
+        DeliveryErrorKind::{Permanent, SenderRefused, Temporary},
+        EmailAddress, Subject,
+    };
+
+    use super::{fake::FakeSmtp, *};
 
     const FROM: &str = "Shop <no-reply@shop.example>";
+
+    /// A deadline that a test never reaches.
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    fn email() -> Email {
+        Email::new(
+            EmailAddress::parse("ada@example.com").unwrap(),
+            Subject::parse("Confirm your address").unwrap(),
+            "Follow the link.",
+        )
+    }
+
+    #[tokio::test]
+    async fn an_smtp_server_that_refuses_the_login_refuses_no_email() {
+        let server = FakeSmtp::start().await;
+        let url = format!("smtp://user:password@{}", server.address());
+        let sender = SmtpEmailSender::new(&url, FROM).unwrap();
+        for (status, reply) in [
+            (530, "530 5.7.0 Must issue a STARTTLS command first"),
+            (534, "534 5.7.9 Application-specific password required"),
+            (535, "535 5.7.8 Username and Password not accepted"),
+            (538, "538 5.7.11 Encryption required for this mechanism"),
+        ] {
+            server.answer("AUTH", reply);
+
+            let err = sender.send(&email(), later()).await.unwrap_err();
+
+            let provider = "smtp";
+            let refusal = SenderRefusal { provider, status };
+            assert_eq!(err.kind, SenderRefused(refusal), "{err:?}");
+            assert!(err.reason.contains(&reply[4..]), "{}", err.reason);
+        }
+        server.answer("AUTH", "454 4.7.0 Temporary authentication failure");
+        let err = sender.send(&email(), later()).await.unwrap_err();
+        assert_eq!(err.kind, Temporary, "{err:?}");
+        assert!(server.taken().is_empty());
+
+        server.answer("AUTH", "235 2.7.0 Accepted");
+        sender.send(&email(), later()).await.unwrap();
+        assert_eq!(server.taken().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_smtp_server_that_asks_for_a_login_refuses_no_email() {
+        let server = FakeSmtp::start().await;
+        let url = format!("smtp://{}", server.address());
+        let sender = SmtpEmailSender::new(&url, FROM).unwrap();
+        server.answer("MAIL", "530 5.7.0 Authentication required");
+
+        let err = sender.send(&email(), later()).await.unwrap_err();
+
+        let refusal = SenderRefusal {
+            provider: "smtp",
+            status: 530,
+        };
+        assert_eq!(err.kind, SenderRefused(refusal), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_smtp_server_that_refuses_the_recipient_refuses_the_email() {
+        let server = FakeSmtp::start().await;
+        let url = format!("smtp://user:password@{}", server.address());
+        let sender = SmtpEmailSender::new(&url, FROM).unwrap();
+        for (reply, kind) in [
+            ("550 5.1.1 No such user", Permanent),
+            ("450 4.2.1 Try again later", Temporary),
+        ] {
+            server.answer("RCPT", reply);
+
+            let err = sender.send(&email(), later()).await.unwrap_err();
+
+            assert_eq!(err.kind, kind, "{err:?}");
+        }
+        assert!(server.taken().is_empty());
+    }
 
     /// The forms that the doc comment of `SmtpEmailSender::new` and the
     /// guide to sending email give.
@@ -188,15 +289,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_sender_of_a_process_that_sends_no_email_refuses_each_for_now() {
-        let email = Email::new(
-            EmailAddress::parse("ada@example.com").unwrap(),
-            Subject::parse("Confirm your address").unwrap(),
-            "Follow the link.",
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-
         let err = RefusingEmailSender
-            .send(&email, deadline)
+            .send(&email(), later())
             .await
             .unwrap_err();
 

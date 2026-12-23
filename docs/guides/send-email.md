@@ -137,7 +137,7 @@ With `JOBS_QUEUE=sqs`, the SQS adapter still loads its own AWS SDK settings at s
   }
   ```
 
-  Without it, SES answers 403 `AccessDeniedException`, and emails fail at once.
+  Without it, SES answers 403 `AccessDeniedException`, and emails [wait](#when-the-provider-refuses-the-sender) until you allow it. Do not limit the recipients here (`ses:Recipients`) where strangers can sign up: SES gives their addresses the same 403, which holds up every email.
 - **Verify the sender** in that region: its domain, with the DKIM records that SES gives you, or the address itself. SES refuses an email from an identity it has not verified (`MessageRejected`), and the email fails at once.
 - **Leave the sandbox** before you go live. A new account is in SES's sandbox, in each region: it sends only to verified addresses and domains, at most 200 messages in 24 hours, and one a second. An email to anyone else fails at once (`MessageRejected`); one over the rate is tried again. Ask AWS for [production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html).
 - **Its limits are waited out.** Over the account's sending rate or its daily quota, SES answers `ThrottlingException` with a 400, and the email is tried again, as [SES asks](https://docs.aws.amazon.com/ses/latest/dg/manage-sending-quotas-errors.html). The retries last about 15 minutes, while a daily quota counts 24 hours: raise it before you need it.
@@ -145,7 +145,7 @@ With `JOBS_QUEUE=sqs`, the SQS adapter still loads its own AWS SDK settings at s
 - **Another service with SES's API**, such as an emulator, is reached with `AWS_ENDPOINT_URL_SESV2=http://localhost:4566`, which every AWS SDK reads. It must be `https`, or `http` on this machine: an email to any other `http` endpoint is not sent, and is tried again, with a reason that says so.
 - **The AWS SDK logs nothing past `DEBUG`.** At `TRACE`, it would log each request it sends whole, and for SES that is the email, its link included, so the server holds its crates at `DEBUG`, whatever `RUST_LOG` says ([ADR 0050](../adr/0050-hold-the-aws-sdk-at-debug.md)).
 
-**API or relay?** Both reach the same account, with the same identities and quota. The API needs no SMTP credentials, which SES derives from an IAM user's access key for one region: with a role, there is no password to store or rotate. Its refusals carry SES's error and message, such as `SES answered 400 Bad Request: MessageRejected: Email address is not verified. …`. The relay is [below](#smtp-relays).
+**API or relay?** Both reach the same account, with the same identities and quota. The API needs no SMTP credentials, which SES derives from an IAM user's access key for one region: with a role, there is no password to store or rotate. Its refusals carry SES's error and message, such as `SES answered 400 Bad Request: MessageRejected: Email address is not verified. …`. And while the role may not send, its 403 has emails wait, where the relay's 554 fails each at once. The relay is [below](#smtp-relays).
 
 ## SMTP relays
 
@@ -182,27 +182,39 @@ Every transport sorts failures the same way.
 | It could not be reached, or did not answer in time (an API gets 5 seconds to connect, 15 in all) | | | Tried again after 15 seconds, then twice as long after each failure, each wait cut by up to half. After the eighth attempt, 16 to 32 minutes after the first, it is marked failed |
 | It asked to be asked later | 408, 420 (Mailgun's limit), 425, 429, or SES's `ThrottlingException`, a 400 | 4xx | Tried again |
 | It failed | 5xx | | Tried again |
-| It refused the email | Any other 4xx, or a recipient that Mailchimp rejects | 5xx | Failed at once |
+| It refused the sender, whatever the email | 401, 403 | 530, 534, 535, 538 | Kept until the provider accepts the sender, for up to 24 hours: [below](#when-the-provider-refuses-the-sender) |
+| It refused the email | Any other 4xx, or a recipient that Mailchimp rejects | Any other 5xx | Failed at once |
 
-An email is refused for its recipient, such as an invalid or suppressed address, or for the message. It is also refused when the key, the account or the sender is not accepted: a wrong or revoked key, an unverified domain, or a plan that has run out. Emails then fail at once until you fix the cause, and the server does not send them again later. A user can ask for another link.
+An email is refused for its recipient, such as an invalid or suppressed address, or for the message. The server does not send it again: a user can ask for another link.
 
-Each failure's reason is kept with the notification, such as `SendGrid answered 403 Forbidden: The from address does not match a verified Sender Identity.` Sent and failed emails are deleted, with their addresses, `MAIL_RETENTION_DAYS` after their last try (30 days by default; [ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). To see the latest:
+Each failure's reason is kept with the notification, such as `SendGrid answered 403 Forbidden: The from address does not match a verified Sender Identity.` Sent and failed emails are deleted, with their addresses, `MAIL_RETENTION_DAYS` after their last try (30 days by default; [ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). To see the latest that failed, or that are still `pending` and wait to be tried again:
 
 ```sql
-SELECT recipient, subject, attempts, last_error, created_at
+SELECT status, recipient, subject, attempts, last_error, created_at
 FROM notifications.notifications
-WHERE status = 'failed'
+WHERE last_error IS NOT NULL
 ORDER BY created_at DESC
 LIMIT 20;
 ```
 
 Delivery is at least once. An email can go out twice if the server stops between sending it and recording that it did, or if the outbox's database fails just then, which the log warns of. Over HTTP, once the adapter receives a 2xx status, a body cut short, or one that never ends, does not cause a resend. Over SMTP, or if no HTTP status arrives, a cut-short reply can leave the server unsure whether the provider took the email, so a retry can send it twice.
 
+### When the provider refuses the sender
+
+A provider that does not accept your key, password, account or address refuses every email until you put that right. So the server keeps the emails, and sends them once it does ([ADR 0102](../adr/0102-keep-emails-while-the-provider-refuses-the-sender.md)):
+
+- **The log says so**, in an error with the `provider` and the `status`: `the email provider refuses the sender: emails wait in the outbox until its key, its password or what it may do is put right`. The provider's own words are in `last_error`, with the email that it refused: the query above shows them.
+- **After a refusal, a process sends nothing for a minute**, then tries again with the first email that is due. Each email waits for as long as it has waited already, from 1 minute to 15, and no attempt counts.
+- **Put the cause right.** For a new key or password, change the setting and restart the processes that run the workers. A permission, a domain or a plan is put right at the provider, and needs no restart. The emails then go within about 15 minutes.
+- **An email waits for 24 hours at most**, then fails as a refused one does. A password reset's link works for an hour, so after a longer wait it has expired when it arrives, and the user asks for another.
+
+Some providers refuse the sender with a status that says only that the email was refused. Each email then fails at once: with SES's API, from an identity that it has not verified; with its relay, also while a policy forbids the send; with Postmark, while your account is not approved; and with Mailchimp, until your domain is verified.
+
 ## Try it
 
 - In development, keep `smtp` and Mailpit: `docker compose up -d`, then read what the server sent at <http://localhost:8025>.
 - Before you go live, send one real email through the provider, from a staging server: sign up with your own address.
-- The adapters' tests check each provider's request and answers, SES's included, against a fake API on 127.0.0.1, with no network: `cargo test -p notifications-infrastructure`.
+- The adapters' tests check each provider's request and answers, SES's included, against a fake API on 127.0.0.1, and an SMTP server's replies against a fake one, with no network: `cargo test -p notifications-infrastructure`.
 
 ## Add a provider
 
