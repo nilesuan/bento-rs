@@ -1018,8 +1018,10 @@ mod unique {
 
     async fn an_expired_key_is_free(jobs: &Unique) {
         let first = jobs.dispatch(SWEEP, "reports/1").await;
+        let before = jobs.at(KEY_HOLD - TimeDelta::minutes(1));
         let later = jobs.at(KEY_HOLD);
 
+        assert_eq!(dispatch(&before, SWEEP, "reports/1").await, first, "held");
         let next = dispatch(&later, SWEEP, "reports/1").await;
 
         assert_ne!(next, first, "due an hour before, and never claimed");

@@ -56,9 +56,8 @@ impl JobsUseCases {
     /// `changes` reads the records that `dead` saves when an admin retries
     /// or deletes one. `keys` holds the keys of the jobs unique by one,
     /// whatever the queue. `catalog` holds every kind of job the modules
-    /// declare, and
-    /// `dead_retention` is how long a dead job waits for an admin before it
-    /// is forgotten.
+    /// declare, and `dead_retention` is how long a dead job waits for an
+    /// admin before it is forgotten.
     #[allow(clippy::too_many_arguments)] // one argument per store, then the settings
     pub fn new(
         authorizer: Arc<dyn Authorizer>,

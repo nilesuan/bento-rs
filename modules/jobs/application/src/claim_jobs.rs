@@ -63,8 +63,8 @@ impl ClaimJobs {
     /// the jobs of the one before took. The first claim that holds a job to
     /// run is the last: a later one would make that job wait, and could
     /// claim it again once its lease ran out. Its lease covers its try while
-    /// setting aside the rest of its own claim takes less than
-    /// [`LEASE_GRACE`].
+    /// keeping the unique keys of its own claim, and setting aside the rest
+    /// of it, takes less than [`LEASE_GRACE`].
     ///
     /// A job unique by a key keeps it until [`KEY_HOLD`](jobs_domain::KEY_HOLD)
     /// after its lease ends, and releases it if it is kept as a dead job.
@@ -75,15 +75,16 @@ impl ClaimJobs {
         if limit == 0 {
             return Ok(claims);
         }
+        // Once it could not keep a key, no later claim of this round tries.
+        let mut keys_answer = true;
         for _ in 0..MOST_CLAIMS {
             let now = self.clock.now();
             let claimed = self.queue.claim(now, now + lease, limit).await?;
             if claimed.is_empty() {
                 break;
             }
+            keys_answer = keys_answer && self.keep_keys(&claimed).await;
             for job in claimed {
-                // Due again when its lease ends, unless its try ends first.
-                refresh(&*self.keys, job.job(), job.job().run_at()).await;
                 match self.catalog.find(job.job().kind()) {
                     Some(kind) if job.job().attempts() <= kind.max_attempts() => {
                         claims.push(Claim { job, kind });
@@ -97,6 +98,21 @@ impl ClaimJobs {
             }
         }
         Ok(claims)
+    }
+
+    /// Keeps the unique keys of the jobs just `claimed` while they run: each
+    /// is due again when its lease ends, unless its try ends first. Stops at
+    /// the first that fails, and returns `false`: each may wait 5 seconds for
+    /// a database connection, while the claims' leases run and their worker
+    /// waits. The keys it leaves expire when they would have, an hour after
+    /// their jobs were due.
+    async fn keep_keys(&self, claimed: &[ClaimedJob]) -> bool {
+        for job in claimed.iter().map(ClaimedJob::job) {
+            if !refresh(&*self.keys, job, job.run_at()).await {
+                return false;
+            }
+        }
+        true
     }
 
     /// Keeps `job` as a dead job: it was claimed again after the last try
@@ -214,11 +230,11 @@ impl Claim {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use async_trait::async_trait;
-    use jobs_domain::{DeadJob, JobId, QueuedJob};
-    use kernel::{Change, FixedClock, Page, PageRequest, testing::TracedErrors};
+    use jobs_domain::{DeadJob, JobId, QueuedJob, UniqueKey};
+    use kernel::{Change, FixedClock, NewJob, Page, PageRequest, testing::TracedErrors};
 
     use super::*;
     use crate::testing::{DELETE_CONTENT, Jobs, SEND_RECEIPT, at, enqueue, internal};
@@ -292,6 +308,42 @@ mod tests {
             _: &[&str],
             _: u32,
         ) -> Result<u64, AppError> {
+            Err(internal("the store did not answer"))
+        }
+    }
+
+    /// A store of unique keys that does not answer, and how often it was
+    /// asked to keep one.
+    #[derive(Default)]
+    struct KeysDown {
+        refreshes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl UniqueKeys for KeysDown {
+        async fn take(
+            &self,
+            _: &str,
+            _: UniqueKey,
+            _: JobId,
+            _: Timestamp,
+            _: Timestamp,
+        ) -> Result<JobId, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
+        async fn refresh(
+            &self,
+            _: &str,
+            _: UniqueKey,
+            _: JobId,
+            _: Timestamp,
+        ) -> Result<(), AppError> {
+            self.refreshes.fetch_add(1, Ordering::SeqCst);
+            Err(internal("the store did not answer"))
+        }
+
+        async fn release(&self, _: &str, _: UniqueKey, _: JobId) -> Result<(), AppError> {
             Err(internal("the store did not answer"))
         }
     }
@@ -399,6 +451,36 @@ mod tests {
             details.contains("Internal") && details.contains("the store did not answer"),
             "{details}"
         );
+    }
+
+    /// Each try to keep a key may wait 5 seconds for a database connection,
+    /// while the leases run and the worker's round lasts: one that fails is
+    /// enough for all the claims of a round, and the jobs run all the same.
+    #[tokio::test]
+    async fn a_round_asks_a_store_of_keys_that_does_not_answer_only_once() {
+        let jobs = Jobs::new();
+        for key in ["files/1", "files/2"] {
+            // Due the longest, and set aside: the first claim's.
+            let id = JobId::generate();
+            let unknown = QueuedJob::new(id, "files:Unknown", "{}", at(0), at(0), None)
+                .with_unique_key(Some(UniqueKey::of(key)));
+            jobs.queue.push(&unknown).await.unwrap();
+            let job = NewJob::new(DELETE_CONTENT, &key).unwrap().unique_by(key);
+            jobs.at(at(1)).enqueue_job.execute(job, None).await.unwrap();
+        }
+        let keys = Arc::new(KeysDown::default());
+        let claim = ClaimJobs::new(
+            jobs.queue.clone(),
+            jobs.dead.clone(),
+            keys.clone(),
+            Arc::new(JobCatalog::new([DELETE_CONTENT]).unwrap()),
+            Arc::new(FixedClock(at(1))),
+        );
+
+        let claims = claim.execute(2).await.unwrap();
+
+        assert_eq!(claims.len(), 2, "claimed to run, by the second claim");
+        assert_eq!(keys.refreshes.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

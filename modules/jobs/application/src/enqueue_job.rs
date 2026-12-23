@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use jobs_domain::{
-    JobCatalog, JobId, JobQueue, JobsError, KEY_HOLD, MAX_PAYLOAD_BYTES, QueuedJob, UniqueKey,
-    UniqueKeys,
+    JobCatalog, JobId, JobQueue, JobsError, MAX_PAYLOAD_BYTES, QUEUING_HOLD, QueuedJob, UniqueKey,
+    UniqueKeys, key_expiry,
 };
 use kernel::{AppError, Clock, NewJob};
 use uuid::Uuid;
@@ -40,11 +40,13 @@ impl EnqueueJob {
     /// if no module declares the job's kind, or if its payload is larger
     /// than [`MAX_PAYLOAD_BYTES`]: both are bugs.
     ///
-    /// A job unique by a key takes the key first, to expire [`KEY_HOLD`]
-    /// after the job is due. While another job of its kind holds the key,
-    /// this queues nothing and returns that job's id. If queuing fails
-    /// once the key is taken, the key is released again, so that a failed
-    /// dispatch never holds it.
+    /// A job unique by a key takes the key first. While another job of its
+    /// kind holds the key, this queues nothing and returns that job's id,
+    /// even while that job is still being queued, which may yet fail. The
+    /// key is taken for [`QUEUING_HOLD`], and kept until its [`key_expiry`]
+    /// once the job is queued: if queuing fails, the key is released again,
+    /// and if this is dropped before it ends, as with a request whose client
+    /// goes away, the key frees itself soon.
     pub async fn execute(&self, job: NewJob, trace: Option<String>) -> Result<Uuid, AppError> {
         let kind = job.kind().name();
         if self.catalog.find(kind).is_none() {
@@ -70,27 +72,28 @@ impl EnqueueJob {
             trace,
         )
         .with_unique_key(key);
-        if let Some(key) = key {
-            let holder = self
-                .keys
-                .take(kind, key, id, now, queued.run_at() + KEY_HOLD)
-                .await?;
-            if holder != id {
-                tracing::debug!(
-                    job.id = %holder,
-                    job.kind = kind,
-                    "a job with the same key waits or runs; nothing queued"
-                );
-                return Ok(holder.as_uuid());
-            }
+        let Some(key) = key else {
+            // A new id, so the queue adds it: no job there has that id.
+            self.queue.push(&queued).await?;
+            return Ok(id.as_uuid());
+        };
+        let holder = self
+            .keys
+            .take(kind, key, id, now, now + QUEUING_HOLD)
+            .await?;
+        if holder != id {
+            tracing::debug!(
+                job.id = %holder,
+                job.kind = kind,
+                "a job with the same key waits or runs; nothing queued"
+            );
+            return Ok(holder.as_uuid());
         }
-        // A new id, so the queue adds it: no job there has that id.
         if let Err(err) = self.queue.push(&queued).await {
-            if let Some(key) = key {
-                release(&*self.keys, &queued, key).await;
-            }
+            release(&*self.keys, &queued, key).await;
             return Err(err);
         }
+        refresh(&*self.keys, &queued, queued.run_at()).await;
         Ok(id.as_uuid())
     }
 }
@@ -104,23 +107,28 @@ pub(crate) async fn release(keys: &dyn UniqueKeys, job: &QueuedJob, key: UniqueK
             error = ?err,
             job.id = %job.id(),
             job.kind = job.kind(),
-            "could not release a job's unique key; it frees itself when it expires, \
-             within an hour"
+            "could not release a job's unique key; until it expires, a job with the same key \
+             is not queued"
         );
     }
 }
 
-/// Keeps the key of `job`, if it holds one, until [`KEY_HOLD`] after
-/// `due`, when the job is next due. A failure is logged: the key may then
-/// expire while the job waits or runs, and a dispatch queue another.
-pub(crate) async fn refresh(keys: &dyn UniqueKeys, job: &QueuedJob, due: kernel::Timestamp) {
+/// Keeps the key of `job`, if it holds one, until the [`key_expiry`] of
+/// `due`, when the job is next due. Returns whether the store of keys
+/// answered. A failure is logged: the key may then expire while the job
+/// waits or runs, and a dispatch queue another.
+pub(crate) async fn refresh(
+    keys: &dyn UniqueKeys,
+    job: &QueuedJob,
+    due: kernel::Timestamp,
+) -> bool {
     let Some(key) = job.unique_key() else {
-        return;
+        return true;
     };
-    if let Err(err) = keys
-        .refresh(job.kind(), key, job.id(), due + KEY_HOLD)
-        .await
-    {
+    let kept = keys
+        .refresh(job.kind(), key, job.id(), key_expiry(due))
+        .await;
+    if let Err(err) = &kept {
         tracing::warn!(
             error = ?err,
             job.id = %job.id(),
@@ -129,12 +137,14 @@ pub(crate) async fn refresh(keys: &dyn UniqueKeys, job: &QueuedJob, due: kernel:
              can be queued beside it"
         );
     }
+    kept.is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;
 
+    use jobs_domain::KEY_HOLD;
     use kernel::{ErrorKind, TimeDelta};
 
     use super::*;
@@ -322,13 +332,28 @@ mod tests {
         assert_eq!(dispatch(&jobs, at(1) + KEY_HOLD, "files/1").await, expired);
     }
 
-    /// A queue that does not answer.
-    struct Down;
+    /// A queue that takes no job.
+    enum Broken {
+        /// Every call fails.
+        Down,
+        /// No call ends, as when a broker short of memory holds back those
+        /// who publish to it.
+        Stuck,
+    }
+
+    impl Broken {
+        async fn answer<T>(&self) -> Result<T, AppError> {
+            match self {
+                Self::Down => Err(internal("the queue did not answer")),
+                Self::Stuck => std::future::pending().await,
+            }
+        }
+    }
 
     #[async_trait::async_trait]
-    impl JobQueue for Down {
+    impl JobQueue for Broken {
         async fn push(&self, _: &QueuedJob) -> Result<bool, AppError> {
-            Err(internal("the queue did not answer"))
+            self.answer().await
         }
 
         async fn claim(
@@ -337,11 +362,11 @@ mod tests {
             _: kernel::Timestamp,
             _: u32,
         ) -> Result<Vec<jobs_domain::ClaimedJob>, AppError> {
-            Err(internal("the queue did not answer"))
+            self.answer().await
         }
 
         async fn complete(&self, _: &jobs_domain::ClaimedJob) -> Result<bool, AppError> {
-            Err(internal("the queue did not answer"))
+            self.answer().await
         }
 
         async fn retry(
@@ -350,7 +375,7 @@ mod tests {
             _: kernel::Timestamp,
             _: &str,
         ) -> Result<(), AppError> {
-            Err(internal("the queue did not answer"))
+            self.answer().await
         }
 
         async fn pass_over(
@@ -359,19 +384,24 @@ mod tests {
             _: kernel::Timestamp,
             _: kernel::Timestamp,
         ) -> Result<(), AppError> {
-            Err(internal("the queue did not answer"))
+            self.answer().await
         }
+    }
+
+    /// Queues to `queue`, with the clock at 0 and `jobs`' keys.
+    fn broken(jobs: &Jobs, queue: Broken) -> EnqueueJob {
+        EnqueueJob::new(
+            Arc::new(queue),
+            jobs.keys.clone(),
+            Arc::new(JobCatalog::new([DELETE_CONTENT]).unwrap()),
+            Arc::new(kernel::FixedClock(at(0))),
+        )
     }
 
     #[tokio::test]
     async fn a_dispatch_that_fails_to_queue_frees_the_key_it_took() {
         let jobs = Jobs::new();
-        let down = EnqueueJob::new(
-            Arc::new(Down),
-            jobs.keys.clone(),
-            Arc::new(JobCatalog::new([DELETE_CONTENT]).unwrap()),
-            Arc::new(kernel::FixedClock(at(0))),
-        );
+        let down = broken(&jobs, Broken::Down);
 
         let err = down.execute(unique("files/1"), None).await.unwrap_err();
         let id = dispatch(&jobs, at(1), "files/1").await;
@@ -379,6 +409,59 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Internal);
         let claimed = jobs.at(at(1)).claim_jobs.execute(10).await.unwrap();
         assert_eq!(claimed[0].job().id(), id, "queued: the key was free");
+    }
+
+    /// The server drops a request whose client goes away, and with it a
+    /// dispatch that waits for the queue. Nothing is left to free its key,
+    /// so it must not hold back the next dispatches for long.
+    #[tokio::test]
+    async fn a_dispatch_cut_short_before_it_queues_its_job_holds_the_key_a_minute_at_most() {
+        let jobs = Jobs::new();
+        let stuck = broken(&jobs, Broken::Stuck);
+        let tomorrow = unique("files/1").at(at(86_400));
+
+        let cut_short = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            stuck.execute(tomorrow, None),
+        )
+        .await;
+        assert!(cut_short.is_err(), "dropped while it queues the job");
+        let id = dispatch(&jobs, at(60), "files/1").await;
+
+        let claimed = jobs.at(at(60)).claim_jobs.execute(10).await.unwrap();
+        assert_eq!(claimed.len(), 1, "queued: the key was free");
+        assert_eq!(claimed[0].job().id(), id);
+    }
+
+    #[tokio::test]
+    async fn a_job_for_later_keeps_its_key_until_an_hour_after_its_time() {
+        let jobs = Jobs::new();
+        let due = at(86_400);
+        let first = jobs
+            .at(at(0))
+            .enqueue_job
+            .execute(unique("files/1").at(due), None)
+            .await
+            .unwrap();
+        let hold = due + KEY_HOLD;
+
+        let held = dispatch(&jobs, hold - TimeDelta::seconds(1), "files/1").await;
+        let free = dispatch(&jobs, hold, "files/1").await;
+
+        assert_eq!(held, first, "it still waits for a worker");
+        assert_ne!(free, first);
+    }
+
+    /// A module may take a job's time from a request.
+    #[tokio::test]
+    async fn a_job_for_the_last_moment_there_is_can_be_unique() {
+        let jobs = Jobs::new();
+        let never = || unique("files/1").at(kernel::Timestamp::MAX);
+
+        let first = jobs.at(at(0)).enqueue_job.execute(never(), None).await;
+        let second = jobs.at(at(1)).enqueue_job.execute(never(), None).await;
+
+        assert_eq!(second.unwrap(), first.unwrap());
     }
 
     #[tokio::test]

@@ -68,10 +68,26 @@ impl fmt::Debug for UniqueKey {
 /// It bounds two things. A due job that waits longer than this for a
 /// worker, in a backlog, loses its key, and a dispatch with that key then
 /// queues another job. A key that nothing releases, because a broker lost
-/// the job's message or an instance stopped between two steps, holds back
-/// the dispatches with that key for this long after its job was last due
-/// or leased, and no longer.
+/// the job's message or an instance stopped before it released the key,
+/// holds back the dispatches with that key for this long after its job was
+/// last due or leased, and no longer.
 pub const KEY_HOLD: TimeDelta = TimeDelta::hours(1);
+
+/// How long a dispatch holds a job's unique key while it queues the job.
+/// Once the job is queued, the key is kept until its [`key_expiry`].
+///
+/// A dispatch may stop in between, as when the client of its request goes
+/// away or its instance stops. No job then releases the key, which holds
+/// back the dispatches with it for this long and no longer, however far
+/// ahead the job was due. A queue that takes longer than this to take the
+/// job lets another dispatch with the key queue one too.
+pub const QUEUING_HOLD: TimeDelta = TimeDelta::minutes(1);
+
+/// When the unique key of a job next due at `due` expires: [`KEY_HOLD`]
+/// later, or at the last moment there is for a job due close to it.
+pub fn key_expiry(due: Timestamp) -> Timestamp {
+    due.checked_add_signed(KEY_HOLD).unwrap_or(Timestamp::MAX)
+}
 
 /// A job in the queue: waiting for its time, for a worker, or for its
 /// current try to end.
@@ -549,6 +565,14 @@ mod tests {
             .with_unique_key(Some(key));
         assert_eq!(job.unique_key(), Some(key));
         assert!(!format!("{job:?}").contains("ada"));
+    }
+
+    #[test]
+    fn a_key_expires_an_hour_after_its_job_is_due_or_at_the_last_moment_there_is() {
+        assert_eq!(key_expiry(at(60)), at(60 + 3_600));
+        assert_eq!(key_expiry(Timestamp::MAX), Timestamp::MAX);
+        let near = Timestamp::MAX - TimeDelta::minutes(1);
+        assert_eq!(key_expiry(near), Timestamp::MAX);
     }
 
     #[test]

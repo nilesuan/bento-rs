@@ -122,15 +122,13 @@ fn hex(bytes: &[u8]) -> String {
 
 /// The bytes that `text` holds in hex, if it does.
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) || !text.is_ascii() {
+    // Checked first: from_str_radix takes a sign, as in "+f".
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     (0..text.len())
         .step_by(2)
-        .map(|at| {
-            text.get(at..at + 2)
-                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-        })
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
         .collect()
 }
 
@@ -303,6 +301,7 @@ mod tests {
         assert_eq!(read.into_job(at, 1).unique_key(), None, "left out");
         assert_eq!(unhex("0aFf"), Some(vec![10, 255]));
         assert_eq!(unhex("0a0"), None);
+        assert_eq!(unhex("+f"), None);
         assert_eq!(unhex("é0"), None);
     }
 

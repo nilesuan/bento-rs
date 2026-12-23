@@ -15,8 +15,10 @@ ALTER TABLE jobs.jobs ADD COLUMN unique_key bytea;
 -- Which job holds each key, whatever queue the jobs wait in. Taking a key
 -- is one INSERT ... ON CONFLICT on the unique index, so that two instances
 -- never both take it. A key is deleted when its job succeeds, fails for
--- good or dies, and expires once its job has been due, or its lease over,
--- for an hour (jobs_domain::KEY_HOLD): a dispatch then takes it over.
+-- good or dies. It expires a minute after a dispatch takes it
+-- (jobs_domain::QUEUING_HOLD), or, once its job is queued, when the job
+-- has been due, or its lease over, for an hour (KEY_HOLD): a dispatch then
+-- takes it over.
 CREATE TABLE jobs.unique_keys (
     -- Made by the adapter: a version 7 UUID (ADR 0028). Callers look a key
     -- up by its kind and hash.

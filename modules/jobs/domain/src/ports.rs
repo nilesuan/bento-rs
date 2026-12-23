@@ -35,7 +35,9 @@ pub trait JobQueue: Send + Sync {
     /// Takes up to `limit` jobs that are due at `now`, and leases each until
     /// `lease_until`, when it is due again unless its try has ended. Each
     /// claim counts as a try, so a job claimed again because its worker
-    /// stopped counts that try too.
+    /// stopped counts that try too. Each job comes with all that it was
+    /// pushed with, its [unique key](QueuedJob::unique_key) included, which
+    /// is released only by the claim that ends the job.
     ///
     /// A lease keeps other claims away as a rule, not a promise. Postgres
     /// and memory never hand a leased job to another claim, but a standard
