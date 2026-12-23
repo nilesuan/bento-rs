@@ -52,11 +52,18 @@ pub struct File {
 /// an agent reads. A folder or a file it cannot read is one more problem,
 /// and the others are still reported.
 pub fn check(root: &Path) -> Vec<String> {
+    let (files, mut problems) = read(root);
+    problems.extend(self::problems(&files));
+    problems
+}
+
+/// The instruction files under `root`, and a message for each folder or file
+/// that could not be read.
+pub(crate) fn read(root: &Path) -> (Vec<File>, Vec<String>) {
     let mut files = Vec::new();
     let mut unreadable = Vec::new();
     collect(root, Path::new(""), &mut files, &mut unreadable);
-    unreadable.extend(problems(&files));
-    unreadable
+    (files, unreadable)
 }
 
 /// Adds the instruction files in `dir`, relative to `root`, and in the

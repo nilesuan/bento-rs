@@ -55,6 +55,46 @@ cargo mutants --in-diff mutants.diff --test-workspace=true --timeout 300 --gitig
                                             # cargo install --locked cargo-mutants@27.1.0
 ```
 
+### Checks with other tools
+
+CI checks the workflows, the code, the history and the REST API with tools that Cargo does not bring. Each command here runs one at the version that CI runs, from the root of your checkout.
+
+**The workflows' security**, as Workflow security checks it, but offline:
+
+```sh
+docker run --rm -v "$PWD":/repo:ro -w /repo \
+  ghcr.io/zizmorcore/zizmor:1.33.1@sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516 \
+  --min-severity low .
+```
+
+Without a token, zizmor skips the online audits, which CI runs with its read-only token. Don't hand it yours, which may reach more than this repository.
+
+**The patterns that the rules forbid in the code**, as Code patterns looks for them. The rules are in `ast-grep/rules`, and their tests in `ast-grep/tests` ([ADR 0067](adr/0067-check-the-code-for-forbidden-patterns-with-ast-grep.md)):
+
+```sh
+cargo install ast-grep --version 0.51.3 --locked   # once
+ast-grep test --skip-snapshot-tests && ast-grep scan
+```
+
+**Secrets in every commit**, as Secrets looks for them. The command mounts the clone's git directory too, which a worktree keeps outside it:
+
+```sh
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+docker run --rm -v "$PWD":"$PWD":ro -v "$common":"$common":ro -w "$PWD" \
+  ghcr.io/betterleaks/betterleaks:v1.10.1@sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3 \
+  git . --config .github/betterleaks.toml --log-opts=HEAD --redact --no-banner --verbose
+```
+
+**What breaks a REST client**, as REST compatibility checks it, with oasdiff 1.46.0, from its release, as `pull-request.yml` downloads and checks it. A break you mean declares each finding in [`server/openapi-breaking.md`](../server/openapi-breaking.md):
+
+```sh
+base=$(mktemp -d) &&
+  git show "$(git merge-base origin/main HEAD):server/openapi.json" > "$base/base.json" &&
+  (cd "$base" && oasdiff breaking base.json "$OLDPWD/server/openapi.json" --fail-on ERR \
+    --severity-levels "$OLDPWD/server/openapi-levels.txt" \
+    --err-ignore "$OLDPWD/server/openapi-breaking.md" --allow-external-refs=false)
+```
+
 ## What CI runs
 
 CI checks in three tiers, one workflow each, and each checks only what a change can affect ([ADR 0045](adr/0045-test-in-tiers.md), which amends [ADR 0022](adr/0022-check-what-a-change-affects.md)):
@@ -70,7 +110,7 @@ On the same pushes as Commit, [Secrets](../.github/workflows/secrets.yml) scans 
 
 **REST compatibility**, in Pull request, compares the base's `server/openapi.json` with the change's, with oasdiff 1.46.0, and fails on each breaking change of oasdiff's level ERR, such as a route removed or an input made required, that [`server/openapi-breaking.md`](../server/openapi-breaking.md) does not declare. A pull request is compared with the base it merges into, and a push to `main` with the commit before it, never a branch with its own previous commit; with no document in the base, it passes ([ADR 0090](adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)). It does not catch all that [ADR 0037](adr/0037-what-the-api-promises-its-clients.md) calls breaking, such as a deprecated route removed too soon, so review still reads the document's diff; an optional field removed from a response, and a request's parameter or field removed without deprecation, fail, as [`server/openapi-levels.txt`](../server/openapi-levels.txt) raises them to ERR. It is not a required check until the maintainer adds it to the ruleset.
 
-**A renamed copy.** A new project starts with `cargo xtask rename` ([guide](guides/new-project.md#2-rename)), which puts its name wherever the template's stands. Code that counts on the length of that name, or holds it in an identifier, where a project's may have a dash, compiles here and not there. So, in the template's own repository, which GitHub marks as a template, Format and lint ends by renaming its checkout to `my-api`, and runs `cargo check` on the affected packages, tests included (#312). It also checks that the rename left the migrations as they were, since the template's are merged already, and one that changed would fail Migrations on the project's first push, and runs the architecture check (#324). It runs none of the copy's tests: one that makes a secret of the name, say, fails only for a short name. To run them, on what you have committed, for a name of your choice:
+**A renamed copy.** A new project starts with `cargo xtask rename` ([guide](guides/new-project.md#2-rename)), which puts its name wherever the template's stands. Code that counts on the length of that name, or holds it in an identifier, where a project's may have a dash, compiles here and not there. So, in the template's own repository, which GitHub marks as a template, Format and lint ends by renaming its checkout to `my-api`, and runs `cargo check` on the affected packages, tests included (#312). It also checks that the rename left the migrations as they were, since the template's are merged already, and one that changed would fail Migrations on the project's first push, and runs the architecture check (#324). A test of xtask checks that the AGENTS.md files fit in what Codex reads with a name of 64 characters too, the most that `rename` takes (#338). The step runs none of the copy's tests: one that makes a secret of the name, say, fails only for a short name. To run them, on what you have committed, for a name of your choice:
 
 ```sh
 git worktree add --detach ../renamed &&
@@ -172,7 +212,7 @@ A crash leaves its input in `fuzz/artifacts/`, which git ignores, or in the run'
 - A parser of untrusted text, such as a value object's `parse` or a policy document's, also gets property tests, with `proptest` (a dev-dependency), in a `properties` module inside the file's tests, as in `modules/files/domain/src/file.rs`: reading any text never panics, what it accepts keeps each promise that its docs make, and what the code writes or stores reads back the same. Test only what the docs promise. Generate mostly text near the type's own, with any characters among it: `any::<String>()` holds no control characters. Keep the default 256 cases; `PROPTEST_CASES=20000 cargo test -p <crate> properties` searches harder. A failure that a request could reach, such as a panic or a value accepted against a promise, is a vulnerability: report it privately, as [SECURITY.md](../SECURITY.md) says, and keep the failing test and its `proptest-regressions` file out of commits until the fix is out.
 - Use the in-memory adapters from the infrastructure crates. For a port without one, write a small fake in the test module (see `KnownCustomers` in `orders-application`).
 - Use cases ask a `kernel::testing::FakeAuthorizer` (the kernel's `testing` feature, a dev-dependency): `allow_all()`, `deny_all()`, or `allowing(|actor, request| …)` for a rule of your own. `asked()` returns what the use case asked, so a test can check the action, the resource and the facts. What the built-in policies allow is tested in the access module and end to end.
-- Use cases behind a feature get a `kernel::testing::FakeFeatures`: `off()`, the default, or `on(&[REORDER])`. Test both sides. For a use case gated by `require`, off returns `feature.unavailable` before any other work. For a feature that changes only part of a use case, check that `is_on` selects the existing behaviour when off and the new behaviour when on. End-to-end tests turn a feature on as an admin, through the API.
+- Use cases behind a feature get a `kernel::testing::FakeFeatures`: `off()`, the default, or `on(&[REORDER])`. Test both sides. For a use case gated by `require`, off returns `feature.unavailable` before any other work. For a feature that changes only part of a use case, check that `is_on` selects the existing behaviour when off and the new behaviour when on. End-to-end tests turn a feature on as an admin, through the API (`PUT /api/v1/features/orders:Reorder`), as `server/tests/api/features.rs` does.
 - Use cases that queue jobs get a `kernel::testing::FakeJobs`, which keeps the jobs and runs none: check the kind and payload of each in `enqueued()`. It keeps one job of a kind for each key that jobs are [unique by](guides/run-work-in-the-background.md#a-job-unique-by-a-key), and gives a second the first one's id. `FakeJobs::down()` refuses them, as a queue that does not answer would. Test a job's handler on its own, with a `kernel::Job::new(…)`: what it does, that a second run does no harm, and that a payload it cannot read is not an `Internal` error, since only those are tried again.
 - A module's `kernel::UserEraser` is tested with the in-memory adapters: it erases all of the user's data and no one else's, and a second run changes nothing. `kernel::testing::FakeUserEraser` stands in for one in the users module's job, `down()` for one that fails. Likewise, `kernel::testing::FakeChangeRecords::new(changes)` stands in for a module's records of changes in the audit module's use case, and `down()` for one that fails. End to end, `server/tests/api/erasure.rs` gives a user data in every module, deletes them, runs the jobs, then moves the clock on and runs the erasure's last pass, and checks that nothing is left, file contents in the blob store included. It also writes for the user between the passes, as requests still running would, and checks that the last pass erases that too.
 - Test a port's adapters with one suite, its contract, in `infrastructure/tests/contract.rs`. Write each check once, as an `async fn` that takes the port (`async fn lists_users_newest_first(users: &dyn UserRepository)`), and list it in `kernel::contract_tests!`, which runs every check against every adapter: `in_memory::lists_users_newest_first`, `postgres::lists_users_newest_first`. Both passing is what lets one replace the other. A new adapter, such as one for another database, is one more line in the macro.

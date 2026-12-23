@@ -32,6 +32,9 @@ pub struct Renamed {
 /// Files that are left as they are.
 const KEEP: &[&str] = &["docs/guides/new-project.md"];
 
+/// The most characters that a name may have.
+const LONGEST: usize = 64;
+
 /// Names a workspace package already uses; the binary must not take one.
 const RESERVED: &[&str] = &["kernel", "platform", "server", "web", "xtask"];
 
@@ -62,6 +65,8 @@ pub fn run(root: &Path, new_name: &str) -> Result<Renamed, String> {
 
     // Files move before any text changes, so that a rename that a move
     // stopped can run again: `server/Cargo.toml` holds the old name still.
+    // Where the new name holds the old one, what had moved must go back
+    // first, or its path would be renamed twice.
     let moved = moves(root, &current, new_name)?;
     for (from, to) in &moved {
         root.join(to)
@@ -126,7 +131,7 @@ fn moves(root: &Path, current: &str, new: &str) -> Result<Vec<(PathBuf, PathBuf)
 }
 
 fn validate(name: &str) -> Result<(), String> {
-    let well_formed = name.len() <= 64
+    let well_formed = name.len() <= LONGEST
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && name.split('-').all(|part| {
             !part.is_empty()
@@ -263,7 +268,7 @@ fn read(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Fixture;
+    use crate::{Fixture, agents};
 
     /// A project called `alpha` that holds `files` too, all tracked by git.
     fn project(files: &[(&str, &str)]) -> Fixture {
@@ -299,15 +304,21 @@ mod tests {
         assert!(renamed.moved.is_empty());
     }
 
+    /// The template's name, in two parts, so that `rename` leaves it as it is.
+    const TEMPLATE: &str = concat!("ben", "to");
+
+    /// Whether `root` is the template's own checkout, not a project's.
+    fn is_the_template(root: &Path) -> bool {
+        let manifest = read(&root.join("server/Cargo.toml")).expect("a manifest");
+        binary_name(&manifest).as_deref() == Some(TEMPLATE)
+    }
+
     /// A project would keep the template's name where SQL holds it: in the
     /// `urn:…` of a policy, say, which would match none of its resources.
     #[test]
     fn the_templates_migrations_hold_its_name_in_comments_alone() {
-        // In two parts, so that `rename` leaves it as it is.
-        let template = concat!("ben", "to");
         let root = crate::workspace_root();
-        let manifest = read(&root.join("server/Cargo.toml")).expect("a manifest");
-        if binary_name(&manifest).as_deref() != Some(template) {
+        if !is_the_template(&root) {
             return; // A project's migrations may say what they like.
         }
         for migration in migrations::all(&root).expect("the migrations") {
@@ -315,7 +326,7 @@ mod tests {
             for (line, sql) in (1..).zip(sql.lines()) {
                 let code = sql.split("--").next().unwrap_or(sql);
                 assert!(
-                    !code.contains(template),
+                    !code.contains(TEMPLATE),
                     "{}:{line} holds the template's name outside a comment, and a project would \
                      keep it, since `cargo xtask rename` leaves migrations as they are: leave the \
                      name out",
@@ -323,6 +334,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The `AGENTS.md` files hold the name, and a longer one takes room that
+    /// they have here: a project's first `cargo test` would then fail.
+    #[test]
+    fn the_templates_instructions_leave_room_for_the_longest_name() {
+        let root = crate::workspace_root();
+        if !is_the_template(&root) {
+            return; // A project's hold its own name, and `agents` counts them.
+        }
+        let longest = "x".repeat(LONGEST);
+        validate(&longest).expect("a name that a project may have");
+        let (mut files, unreadable) = agents::read(&root);
+        assert_eq!(unreadable, Vec::<String>::new());
+        for file in &mut files {
+            file.text = rename_text(&file.text, TEMPLATE, &longest, None);
+        }
+
+        let problems = agents::problems(&files);
+
+        assert!(
+            problems.is_empty(),
+            "`cargo xtask architecture` would refuse a new project whose name has {LONGEST} \
+             characters, the most that `cargo xtask rename` takes: {problems:#?}"
+        );
     }
 
     #[test]
