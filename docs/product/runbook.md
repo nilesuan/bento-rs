@@ -209,7 +209,7 @@ RB-03 on every instance is the check: the probes, sign-in and the one list of ch
 - The template has no incident process: a project links its own. Record each change with its time, and after each use update the exercise record and any step that differed.
 - **Findings, open for the Maintainer:**
   - a failed email is never sent again ([`notification.rs`](../../modules/notifications/domain/src/notification.rs#L127-L137), [DEBT-01](tech-debt.md));
-  - nothing ends every session at once: a new `AUTH_JWT_SECRET` leaves refresh tokens working ([`config.rs`](../../shared/platform/src/config.rs#L422-L424)).
+  - nothing ends every session at once: a new `AUTH_JWT_SECRET` leaves refresh tokens working ([`config.rs`](../../shared/platform/src/config.rs#L440-L442)).
 
 ## Exercise record
 
