@@ -145,6 +145,10 @@ getrandom = "0.4.3"
 # that the store cannot be matched against a list of emails or addresses.
 hmac = "0.13.0"
 http-body-util = "0.1.5"
+# Serves HTTP connections with a timer, so `bento serve` can bound how long
+# it waits for a client's request headers and cap how many connections it
+# serves at once (slowloris, GHSA-xqv5-5mvh-x7qw). axum::serve sets neither.
+hyper-util = { version = "0.1.21", features = ["server-auto", "server-graceful", "service", "tokio"] }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
 # RabbitMQ (AMQP 0.9.1), for the job queue: on tokio, with rustls and the
 # aws-lc-rs crypto provider. Its `rustls` feature brings the platform
@@ -194,10 +198,11 @@ proc-macro2 = { version = "1.0.107", default-features = false, features = ["span
 # Property tests of the parsers of untrusted text: a dev-dependency only.
 # `std` alone runs each case in the test's process, without forking.
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-# Redis, Valkey and services with the same protocol (ElastiCache, MemoryDB),
-# over TLS too (`rediss://`).
 # Fetches an identity provider's keys. The same TLS as the S3 client.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+# Redis, Valkey and other servers with the same protocol, over TLS too
+# (`rediss://`), and without cluster mode: the client is built without its
+# `cluster` features (ADR 0104).
 redis = { version = "1.8.3", default-features = false, features = [
     "connection-manager",
     "tokio-comp",

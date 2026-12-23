@@ -2,7 +2,9 @@
 //! back as it was bound, Postgres takes a bound time where `holds` says it
 //! holds it, and a stored time reads as chrono read it, in the
 //! binary form of a prepared query and in the text form of the simple query
-//! protocol, in any session time zone. About `migrate`: a process that waits
+//! protocol, in any session time zone. About `push_page`: next to any cursor
+//! that a client can send, it reads the page that the in-memory adapters
+//! read. About `migrate`: a process that waits
 //! for its turn to migrate lets the process that migrates build an index
 //! concurrently, and one whose migration fails leaves no lock held; one
 //! whose session sets `lock_timeout` or `statement_timeout` gives up once
@@ -20,15 +22,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kernel::Timestamp;
-use platform::database::{MIGRATION_LOCK, MigrationError, PgTimestamp, migrate};
+use kernel::{CursorKey as _, PageRequest, TimeAndId, Timestamp};
+use platform::database::{MIGRATION_LOCK, MigrationError, PgTimestamp, migrate, push_page};
 use sqlx::{
-    PgConnection, PgPool, Row as _, SqlSafeStr as _,
+    PgConnection, PgPool, QueryBuilder, Row as _, SqlSafeStr as _,
     migrate::{Migrate as _, MigrateError, Migration, MigrationType, Migrator},
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use tracing::instrument::WithSubscriber as _;
 use tracing_subscriber::layer::SubscriberExt as _;
+use uuid::Uuid;
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -114,6 +117,75 @@ mod postgres {
             );
         }
         assert!(PgTimestamp::holds(earliest) && !PgTimestamp::holds(before));
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_page_next_to_any_cursor_is_the_one_that_is_read_in_memory(pool: PgPool) {
+        // 4714-11-24T00:00:00Z BC, the earliest that Postgres holds, and
+        // the microsecond before it.
+        let earliest = at(-210_866_803_200, 0);
+        let before = at(-210_866_803_201, 999_999_000);
+        // In the list's order, the newest first.
+        let rows = [
+            TimeAndId::new(at(1_796_809_691, 0), Uuid::from_u128(1)),
+            TimeAndId::new(Timestamp::UNIX_EPOCH, Uuid::from_u128(3)),
+            TimeAndId::new(earliest, Uuid::from_u128(1)),
+        ];
+        sqlx::raw_sql("CREATE TABLE items (at timestamptz NOT NULL, id uuid NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for row in rows {
+            sqlx::query("INSERT INTO items (at, id) VALUES ($1, $2)")
+                .bind(PgTimestamp::from(row.time))
+                .bind(row.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        // Each cursor's time, the rows after it, which are older, and those
+        // before it, which are newer: two at most, as each page asks.
+        let cases = [
+            (Timestamp::MIN, &rows[3..], &rows[1..]),
+            (before, &rows[3..], &rows[1..]),
+            (earliest, &rows[2..], &rows[..2]),
+            (Timestamp::UNIX_EPOCH, &rows[2..], &rows[..2]),
+            (Timestamp::MAX, &rows[..2], &rows[..0]),
+        ];
+        for (time, older, newer) in cases {
+            let cursor = TimeAndId::new(time, Uuid::from_u128(2)).to_cursor();
+            for (request, expected) in [
+                (PageRequest::after(cursor.clone(), 2), older),
+                (PageRequest::before(cursor, 2), newer),
+            ] {
+                let request = request.expect("a page");
+                for (sql, filtered) in [
+                    ("SELECT at, id FROM items", false),
+                    ("SELECT at, id FROM items WHERE id IS NOT NULL", true),
+                ] {
+                    let mut query = QueryBuilder::new(sql);
+                    push_page(&mut query, &request, ("at", "id"), filtered).expect("a page");
+                    let read: Vec<TimeAndId> = query
+                        .build_query_as::<(PgTimestamp, Uuid)>()
+                        .fetch_all(&pool)
+                        .await
+                        .unwrap_or_else(|error| panic!("{time:?}, {request:?}: {error}"))
+                        .into_iter()
+                        .map(|(time, id)| TimeAndId::new(time.into(), id))
+                        .collect();
+                    let page = request.page(read, |row| *row);
+
+                    assert_eq!(page.items(), expected, "{time:?}, {request:?}");
+                    assert_eq!(
+                        page,
+                        request.read(rows, |row| *row).expect("a page"),
+                        "{time:?}, {request:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[sqlx::test]
