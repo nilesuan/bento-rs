@@ -1,7 +1,17 @@
 //! Signing up, signing in, sessions, email links and access tokens.
 
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use async_trait::async_trait;
 use axum::http::{Method, StatusCode, header};
+use identity_domain::{RevokedTokens, SessionId};
+use identity_infrastructure::InMemoryRevokedTokens;
+use kernel::{AppError, TimeDelta, Timestamp};
 use serde_json::json;
+use uuid::Uuid;
 
 use crate::support::{PASSWORD, TestApp, TestUser};
 
@@ -128,6 +138,117 @@ async fn signing_out_ends_the_session_and_its_access_tokens_at_once() {
         app.get_as(&other_session, "/api/v1/users/me").await.status,
         StatusCode::OK,
         "another session goes on"
+    );
+}
+
+/// A list of revoked tokens that refuses to write while it is told to, as
+/// a Redis server whose ACL stopped allowing the list's script under
+/// running instances, and reads all along.
+#[derive(Default)]
+struct RefusedWhileTold {
+    list: InMemoryRevokedTokens,
+    refusing: AtomicBool,
+}
+
+impl RefusedWhileTold {
+    fn refuse(&self, refusing: bool) {
+        self.refusing.store(refusing, Ordering::SeqCst);
+    }
+
+    fn written(&self) -> Result<(), AppError> {
+        if self.refusing.load(Ordering::SeqCst) {
+            Err(AppError::internal(
+                "NOPERM this user has no permissions to run the 'eval' command",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[async_trait]
+impl RevokedTokens for RefusedWhileTold {
+    async fn revoke_sessions(
+        &self,
+        sessions: &[SessionId],
+        ttl: TimeDelta,
+    ) -> Result<(), AppError> {
+        self.written()?;
+        self.list.revoke_sessions(sessions, ttl).await
+    }
+
+    async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError> {
+        self.written()?;
+        self.list.revoke_principal(principal, ttl).await
+    }
+
+    async fn is_revoked(
+        &self,
+        principal: Uuid,
+        session: Option<SessionId>,
+        issued_at: Timestamp,
+    ) -> Result<bool, AppError> {
+        self.list.is_revoked(principal, session, issued_at).await
+    }
+}
+
+#[tokio::test]
+async fn a_sign_out_that_the_list_refuses_is_listed_by_a_job_once_it_answers() {
+    let list = Arc::new(RefusedWhileTold::default());
+    let app = TestApp::with_revoked_tokens(list.clone()).await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    list.refuse(true);
+
+    let rest = app
+        .post(
+            "/api/v1/auth/sign-out",
+            json!({ "refreshToken": ada.refresh_token }),
+        )
+        .await;
+    let graphql = app
+        .graphql(
+            "mutation($token: String!) { signOut(refreshToken: $token) }",
+            json!({ "token": bob.refresh_token }),
+        )
+        .await;
+
+    assert_eq!(rest.status, StatusCode::INTERNAL_SERVER_ERROR, "{rest:?}");
+    assert_eq!(rest.body["code"], "internal", "as before");
+    assert_eq!(
+        graphql["errors"][0]["extensions"]["reason"], "internal",
+        "{graphql}"
+    );
+    for user in [&ada, &bob] {
+        assert_eq!(
+            app.get_as(user, "/api/v1/users/me").await.status,
+            StatusCode::OK,
+            "not listed yet"
+        );
+    }
+    let tried = app.run_jobs().await;
+    assert_eq!(tried, 2, "a job for each, tried while the list refuses");
+    assert_eq!(
+        app.get_as(&ada, "/api/v1/users/me").await.status,
+        StatusCode::OK,
+        "still not listed"
+    );
+
+    // The list answers again. The jobs' next tries list the sessions,
+    // without a second sign-out.
+    list.refuse(false);
+    app.advance(TimeDelta::minutes(1));
+    assert_eq!(app.run_jobs().await, 2);
+
+    for user in [&ada, &bob] {
+        let me = app.get_as(user, "/api/v1/users/me").await;
+        assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{me:?}");
+    }
+    let carol = app.sign_up("carol@example.com").await;
+    assert_eq!(
+        app.get_as(&carol, "/api/v1/users/me").await.status,
+        StatusCode::OK,
+        "others go on"
     );
 }
 

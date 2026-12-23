@@ -1,25 +1,27 @@
 use std::sync::Arc;
 
 use identity_domain::{
-    ClientSecretRepository, IdentityError, Revocation, RevokedTokens, SessionId,
+    ClientSecretRepository, IdentityError, Revocation, SessionId,
     authorization::{self, REVOKE_CLIENT_SECRET},
+    jobs::RevocationFlow,
 };
 use kernel::{Actor, AppError, Authorizer, Change, Clock};
 use uuid::Uuid;
 
-use crate::{IdentityPorts, sessions::REVOCATION_TTL};
+use crate::{IdentityPorts, revocations::SessionRevocations};
 
 /// Revokes a client secret of a service account: it stops working at
 /// once, and so do the access tokens it was exchanged for (ADR 0026).
 /// Revoking it again changes nothing. Needs `identity:RevokeClientSecret`
 /// on `urn:bento::identity:service-account/<id>`: the built-in `IdentitySelfService`
 /// policy lets every service account revoke its own. Records who revoked
-/// it, and when (ADR 0041).
+/// it, and when (ADR 0041). If the list of revoked tokens cannot list its
+/// access tokens, a job lists them once it answers (ADR 0093).
 #[derive(Clone)]
 pub struct RevokeClientSecret {
     authorizer: Arc<dyn Authorizer>,
     secrets: Arc<dyn ClientSecretRepository>,
-    revoked: Arc<dyn RevokedTokens>,
+    revocations: SessionRevocations,
     clock: Arc<dyn Clock>,
 }
 
@@ -28,7 +30,7 @@ impl RevokeClientSecret {
         Self {
             authorizer: ports.authorizer.clone(),
             secrets: ports.client_secrets.clone(),
-            revoked: ports.revoked_tokens.clone(),
+            revocations: SessionRevocations::new(ports),
             clock: ports.clock.clone(),
         }
     }
@@ -43,7 +45,8 @@ impl RevokeClientSecret {
         self.authorizer
             .authorize(actor, &REVOKE_CLIENT_SECRET.on(&account))
             .await?;
-        let change = Change::new(actor, REVOKE_CLIENT_SECRET, account, self.clock.now())
+        let now = self.clock.now();
+        let change = Change::new(actor, REVOKE_CLIENT_SECRET, account, now)
             .related(authorization::client_secret(secret_id))
             .principal(service_account_id);
         match self
@@ -57,21 +60,30 @@ impl RevokeClientSecret {
             Revocation::Revoked => change.trace(),
             Revocation::AlreadyRevoked => {}
         }
-        // Once the secret is known to be the service account's: revoking
-        // it again, if this fails, does this again.
-        self.revoked
-            .revoke_sessions(&[SessionId::from_uuid(secret_id)], REVOCATION_TTL)
-            .await?;
-        Ok(())
+        // Once the secret is known to be the service account's: if this
+        // fails, a job does it once the list answers, and revoking it again
+        // does it again. Its tokens carry its id as their session.
+        self.revocations
+            .revoke(
+                RevocationFlow::ClientSecretRevocation,
+                service_account_id,
+                &[SessionId::from_uuid(secret_id)],
+                now,
+            )
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use identity_domain::jobs::RevocationToList;
     use kernel::{Actor, ErrorKind, testing::TracedChanges};
     use uuid::Uuid;
 
-    use crate::testing::Harness;
+    use crate::{
+        sessions::REVOCATION_TTL,
+        testing::{Harness, TracedWarnings, UNLISTED},
+    };
 
     #[tokio::test]
     async fn a_revoked_secret_buys_no_token() {
@@ -183,5 +195,64 @@ mod tests {
             ["identity:RevokeClientSecret"],
             "logged when it was saved, and not again"
         );
+    }
+
+    #[tokio::test]
+    async fn a_revocation_while_the_list_refuses_queues_a_job_that_lists_its_tokens_once_it_answers()
+     {
+        let harness = Harness::new();
+        let admin = harness.admin();
+        let id = harness.service_account("etl").await;
+        let (secret, other) = (harness.secret(id).await, harness.secret(id).await);
+        let buy = |value: String| {
+            let issue = harness.service_accounts.issue_service_token.clone();
+            async move {
+                issue
+                    .execute(&Actor::anonymous(), &id.to_string(), &value)
+                    .await
+                    .unwrap()
+                    .access_token
+            }
+        };
+        let (bought, kept) = (
+            buy(secret.value.clone()).await,
+            buy(other.value.clone()).await,
+        );
+        let traced = TracedWarnings::start();
+
+        let refused = harness
+            .with_revocations_refused()
+            .service_accounts()
+            .unwrap()
+            .revoke_client_secret
+            .execute(&admin, id, secret.secret.id)
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::Internal, "a 500, as before");
+        assert!(harness.works(&bought).await, "not listed yet");
+        assert_eq!(
+            harness.revocations_to_list(),
+            [RevocationToList {
+                flow: "client_secret_revocation".to_owned(),
+                principal: id,
+                sessions: vec![secret.secret.id],
+                until: harness.now() + REVOCATION_TTL,
+            }]
+        );
+        let logged = traced.saying(UNLISTED);
+        let [event] = &logged[..] else {
+            panic!("one event: {:?}", traced.events());
+        };
+        assert_eq!(event.fields["flow"], "client_secret_revocation");
+        assert_eq!(event.fields["principal"], id.to_string());
+        for secret in [secret.value.as_str(), &bought] {
+            assert!(!event.text().contains(secret), "{event:?}");
+        }
+
+        harness.run_listing_jobs().await;
+
+        assert!(!harness.works(&bought).await);
+        assert!(harness.works(&kept).await, "its other secret's go on");
     }
 }

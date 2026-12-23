@@ -180,7 +180,11 @@ pub fn feature_catalog() -> anyhow::Result<FeatureCatalog> {
 /// module with jobs: add its `jobs::JOBS` here, and its `job_handlers()` in
 /// `Modules::wire`.
 pub fn job_catalog() -> anyhow::Result<JobCatalog> {
-    let jobs = [files_domain::jobs::JOBS, users_domain::jobs::JOBS];
+    let jobs = [
+        files_domain::jobs::JOBS,
+        identity_domain::jobs::JOBS,
+        users_domain::jobs::JOBS,
+    ];
     JobCatalog::new(jobs.into_iter().flatten().copied())
         .map_err(anyhow::Error::msg)
         .context("the modules' job declarations are inconsistent")
@@ -519,6 +523,27 @@ impl Modules {
         clock: Arc<dyn Clock>,
         orders: Arc<InMemoryOrderRepository>,
     ) -> anyhow::Result<Self> {
+        Self::in_memory_with_revoked_tokens(
+            settings,
+            email,
+            blobs,
+            clock,
+            orders,
+            Arc::new(InMemoryRevokedTokens::default()),
+        )
+        .await
+    }
+
+    /// The same, with a caller-owned list of revoked access tokens, for
+    /// tests that make it fail.
+    pub async fn in_memory_with_revoked_tokens(
+        settings: &Settings,
+        email: Arc<dyn EmailSender>,
+        blobs: Arc<dyn BlobStore>,
+        clock: Arc<dyn Clock>,
+        orders: Arc<InMemoryOrderRepository>,
+        revoked_tokens: Arc<dyn RevokedTokens>,
+    ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
         let features = InMemoryFeatureStore::default();
         let users = InMemoryUserRepository::default();
@@ -554,7 +579,7 @@ impl Modules {
             service_accounts: Arc::new(service_accounts.clone()),
             identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
-            revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
+            revoked_tokens,
             attempts: Arc::new(InMemoryAttemptLimiter::default()),
             job_queue: Arc::new(InMemoryJobQueue::default()),
             dead_jobs: Arc::new(dead_jobs.clone()),
@@ -712,7 +737,7 @@ impl Modules {
             adapters.files,
             adapters.file_changes,
             adapters.blobs,
-            queue,
+            queue.clone(),
             clock.clone(),
         );
 
@@ -720,6 +745,10 @@ impl Modules {
         // go to the notifications module's outbox, and a deleted service
         // account's grants are taken away by the access module, through
         // bridges. It keeps the accounts, or an identity provider does.
+        // Its jobs list the revoked tokens that a flow could not, under
+        // either way of keeping the accounts (ADR 0093).
+        let identity_jobs =
+            identity_application::job_handlers(adapters.revoked_tokens.clone(), clock.clone());
         let access_grants = Arc::new(AccessGrantsService::new(adapters.grants, clock.clone()));
         let grants = Arc::new(AccessPrincipalGrants::new(access_grants.clone()));
         // What identity keeps about a user, under either way of keeping
@@ -764,6 +793,7 @@ impl Modules {
                         changes: adapters.identity_changes,
                         grants,
                         revoked_tokens: adapters.revoked_tokens,
+                        jobs: queue,
                         attempts: Arc::new(CountedAttempts::new(adapters.attempts)),
                         clock,
                     },
@@ -831,6 +861,7 @@ impl Modules {
         let longest_run = settings.request_timeout.max(jobs.catalog.longest_timeout());
         let mut job_handlers = Handlers::default();
         job_handlers.add(files.job_handlers())?;
+        job_handlers.add(identity_jobs)?;
         job_handlers.add(users.job_handlers(account, erasers, longest_run))?;
         job_handlers.check(&jobs.catalog)?;
 
@@ -926,7 +957,8 @@ pub async fn check_eviction_policy(cache_server: Option<&RedisCache>) {
 /// of key, does, would fail each sign-out, password reset, reuse of a
 /// refresh token, revocation of a client secret, deletion of a user or of a
 /// service account, and erasure until it is changed, and the tokens they
-/// revoke would keep working: `serve` and `work`, which use the list, call
+/// revoke would keep working until it is, and a job or a new try lists
+/// them (ADR 0093): `serve` and `work`, which use the list, call
 /// it once as they start, and stop on the error it returns, which names the
 /// variable that set the server's URL, never the URL, and what the server
 /// answered. It checks nothing else: not `MGET`, which reads the list, nor
@@ -1054,6 +1086,26 @@ mod tests {
 
         assert_eq!(err.kind(), kernel::ErrorKind::Internal);
         assert_eq!(modules.erased().len(), 1, "the modules erase all the same");
+    }
+
+    #[test]
+    fn the_listing_of_revoked_tokens_is_tried_past_the_time_its_entries_last() {
+        // A revocation is kept for a token's longest life and a minute.
+        let entries_last = MAX_ACCESS_TOKEN_TTL + TimeDelta::minutes(1);
+        let kind = identity_domain::jobs::LIST_REVOKED_TOKENS;
+        for _ in 0..1_000 {
+            let id = jobs_domain::JobId::generate();
+            // The waits after each try but the last, each as short as the
+            // job's id makes it.
+            let waited = (1..kind.max_attempts())
+                .map(|attempt| jobs_domain::retry_delay(id, attempt))
+                .fold(TimeDelta::zero(), |sum, wait| sum + wait);
+            assert!(
+                waited >= entries_last + TimeDelta::minutes(30),
+                "its last try comes {waited} after its first: half an hour past its \
+                 entries' time at least, for a worker whose clock is behind"
+            );
+        }
     }
 
     #[test]

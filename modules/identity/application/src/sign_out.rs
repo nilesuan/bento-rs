@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use identity_domain::{RefreshTokenRepository, RevokedTokens, TokenHash};
+use identity_domain::{RefreshTokenRepository, TokenHash, jobs::RevocationFlow};
 use kernel::{AppError, Clock};
 
-use crate::{IdentityPorts, sessions::REVOCATION_TTL};
+use crate::{IdentityPorts, revocations::SessionRevocations};
 
 /// Ends the session a refresh token belongs to: its refresh tokens, and
 /// its access tokens, which stop working at once (ADR 0026). Unknown tokens
@@ -13,12 +13,13 @@ use crate::{IdentityPorts, sessions::REVOCATION_TTL};
 ///
 /// The refresh tokens first, which need only the database: while the list
 /// of revoked tokens cannot answer, the session can no longer refresh, the
-/// client is told to try again (500), and signing out again, with any of
-/// the session's refresh tokens, lists its access tokens.
+/// client is told to try again (500), and a job lists its access tokens
+/// once the list answers (ADR 0093). Signing out again, with any of the
+/// session's refresh tokens, lists them at once.
 #[derive(Clone)]
 pub struct SignOut {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
-    revoked: Arc<dyn RevokedTokens>,
+    revocations: SessionRevocations,
     clock: Arc<dyn Clock>,
 }
 
@@ -26,7 +27,7 @@ impl SignOut {
     pub fn new(ports: &IdentityPorts) -> Self {
         Self {
             refresh_tokens: ports.refresh_tokens.clone(),
-            revoked: ports.revoked_tokens.clone(),
+            revocations: SessionRevocations::new(ports),
             clock: ports.clock.clone(),
         }
     }
@@ -37,11 +38,17 @@ impl SignOut {
             .find(&TokenHash::of(refresh_token))
             .await?
         {
+            let now = self.clock.now();
             self.refresh_tokens
-                .revoke_session(token.session_id(), self.clock.now())
+                .revoke_session(token.session_id(), now)
                 .await?;
-            self.revoked
-                .revoke_sessions(&[token.session_id()], REVOCATION_TTL)
+            self.revocations
+                .revoke(
+                    RevocationFlow::SignOut,
+                    token.user_id(),
+                    &[token.session_id()],
+                    now,
+                )
                 .await?;
         }
         Ok(())
@@ -50,7 +57,13 @@ impl SignOut {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{Harness, PASSWORD};
+    use identity_domain::jobs::RevocationToList;
+    use kernel::ErrorKind;
+
+    use crate::{
+        sessions::REVOCATION_TTL,
+        testing::{Harness, PASSWORD, TracedWarnings, UNLISTED},
+    };
 
     #[tokio::test]
     async fn signing_out_ends_the_session_and_can_be_repeated() {
@@ -117,5 +130,60 @@ mod tests {
             .await
             .unwrap();
         assert!(!harness.works(&session.access_token).await);
+    }
+
+    #[tokio::test]
+    async fn signing_out_while_the_list_refuses_queues_a_job_that_lists_the_session_once_it_answers()
+     {
+        let harness = Harness::new();
+        let session = harness.sign_up("ada@example.com").await;
+        let elsewhere = harness.sign_in("ada@example.com", PASSWORD).await.unwrap();
+        let traced = TracedWarnings::start();
+
+        let refused = harness
+            .with_revocations_refused()
+            .accounts()
+            .unwrap()
+            .sign_out
+            .execute(&session.refresh_token)
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::Internal, "a 500, as before");
+        assert!(harness.works(&session.access_token).await, "not listed yet");
+        assert_eq!(
+            harness.revocations_to_list(),
+            [RevocationToList {
+                flow: "sign_out".to_owned(),
+                principal: session.user_id,
+                sessions: vec![harness.session_of(&session.access_token)],
+                until: harness.now() + REVOCATION_TTL,
+            }],
+            "one job, with ids and the time its entry would have lasted until"
+        );
+        let logged = traced.saying(UNLISTED);
+        let [event] = &logged[..] else {
+            panic!("one event: {:?}", traced.events());
+        };
+        assert_eq!(event.level, tracing::Level::WARN);
+        assert_eq!(event.fields["flow"], "sign_out");
+        assert_eq!(event.fields["principal"], session.user_id.to_string());
+        assert!(event.fields.contains_key("job.id"), "{event:?}");
+        for secret in [
+            &session.refresh_token,
+            &session.access_token,
+            "ada@example.com",
+        ] {
+            assert!(!event.text().contains(secret), "{event:?}");
+        }
+
+        // Once the list answers, a worker runs the job: no second sign-out.
+        harness.run_listing_jobs().await;
+
+        assert!(!harness.works(&session.access_token).await);
+        assert!(
+            harness.works(&elsewhere.access_token).await,
+            "another session goes on"
+        );
     }
 }

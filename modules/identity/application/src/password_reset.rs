@@ -6,7 +6,7 @@ use std::{
 
 use identity_domain::{
     AttemptFlow, IdentityError, IdentityMailer, OneTimeTokenRepository, Password, PasswordHasher,
-    RefreshTokenRepository, RevokedTokens, TokenHash, TokenPurpose, UserAccounts,
+    RefreshTokenRepository, TokenHash, TokenPurpose, UserAccounts, jobs::RevocationFlow,
 };
 use kernel::{Actor, AppError, Clock};
 
@@ -14,6 +14,7 @@ use crate::{
     AttemptLimits, IdentityPorts,
     attempts::{Attempts, Target},
     links::issue_link_token,
+    revocations::SessionRevocations,
     sessions::REVOCATION_TTL,
 };
 
@@ -102,7 +103,7 @@ impl fmt::Debug for ResetPasswordInput {
 pub struct ResetPassword {
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
-    revoked: Arc<dyn RevokedTokens>,
+    revocations: SessionRevocations,
     passwords: Arc<dyn PasswordHasher>,
     clock: Arc<dyn Clock>,
     /// The links that a request is using.
@@ -114,7 +115,7 @@ impl ResetPassword {
         Self {
             one_time_tokens: ports.one_time_tokens.clone(),
             refresh_tokens: ports.refresh_tokens.clone(),
-            revoked: ports.revoked_tokens.clone(),
+            revocations: SessionRevocations::new(ports),
             passwords: ports.passwords.clone(),
             clock: ports.clock.clone(),
             in_use: Arc::default(),
@@ -138,14 +139,20 @@ impl ResetPassword {
             .await?;
         // The password, the link and the refresh tokens changed in one
         // transaction. Then the access tokens of every session that issued
-        // one that may still work, under any setting, revoked before or not,
-        // so that if listing them fails, the next reset lists them again.
+        // one that may still work, under any setting, revoked before or not.
+        // If listing them fails, a job lists them once the list answers
+        // (ADR 0093), and the next reset lists them again.
         let sessions = self
             .refresh_tokens
             .revoke_all(token.user_id(), now, now - REVOCATION_TTL)
             .await?;
-        self.revoked
-            .revoke_sessions(&sessions, REVOCATION_TTL)
+        self.revocations
+            .revoke(
+                RevocationFlow::PasswordReset,
+                token.user_id(),
+                &sessions,
+                now,
+            )
             .await
     }
 }
@@ -181,12 +188,13 @@ impl Drop for InUse {
 
 #[cfg(test)]
 mod tests {
+    use identity_domain::jobs::RevocationToList;
     use kernel::{ErrorKind, TimeDelta};
 
     use super::*;
     use crate::{
         FlowLimits,
-        testing::{ADDRESS, Harness, PASSWORD, limit},
+        testing::{ADDRESS, Harness, PASSWORD, TracedWarnings, UNLISTED, limit},
     };
 
     const NEW_PASSWORD: &str = "a brand new passphrase";
@@ -313,6 +321,86 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(reused.code(), "identity.invalid_link");
+    }
+
+    #[tokio::test]
+    async fn a_reset_while_the_list_refuses_queues_a_job_that_lists_every_session_once_it_answers()
+    {
+        let harness = Harness::new();
+        let first = harness.sign_up("ada@example.com").await;
+        let second = harness.sign_in("ada@example.com", PASSWORD).await.unwrap();
+        harness
+            .accounts
+            .request_password_reset
+            .execute(&Actor::anonymous(), "ada@example.com")
+            .await
+            .unwrap();
+        let token = harness
+            .mailer
+            .last_link("reset-password", "ada@example.com")
+            .unwrap();
+        let refusing = harness.with_revocations_refused();
+        let traced = TracedWarnings::start();
+
+        let refused = refusing
+            .accounts()
+            .unwrap()
+            .reset_password
+            .execute(input(&token, NEW_PASSWORD))
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.kind(), ErrorKind::Internal, "a 500, as before");
+        assert!(harness.works(&first.access_token).await, "not listed yet");
+        assert!(harness.works(&second.access_token).await, "not listed yet");
+        let queued = harness.revocations_to_list();
+        let [
+            RevocationToList {
+                flow,
+                principal,
+                sessions,
+                until,
+            },
+        ] = &queued[..]
+        else {
+            panic!("one job: {queued:?}");
+        };
+        assert_eq!(flow, "password_reset");
+        assert_eq!(*principal, first.user_id);
+        let mut sessions = sessions.clone();
+        sessions.sort();
+        let mut ended = vec![
+            harness.session_of(&first.access_token),
+            harness.session_of(&second.access_token),
+        ];
+        ended.sort();
+        assert_eq!(sessions, ended, "every session of hers");
+        assert_eq!(*until, harness.now() + REVOCATION_TTL);
+        let logged = traced.saying(UNLISTED);
+        let [event] = &logged[..] else {
+            panic!("one event: {:?}", traced.events());
+        };
+        assert_eq!(event.fields["flow"], "password_reset");
+        for secret in [
+            token.as_str(),
+            NEW_PASSWORD,
+            &first.access_token,
+            "ada@example.com",
+        ] {
+            assert!(!event.text().contains(secret), "{event:?}");
+        }
+
+        harness.run_listing_jobs().await;
+
+        assert!(!harness.works(&first.access_token).await);
+        assert!(!harness.works(&second.access_token).await);
+        assert!(
+            harness
+                .sign_in("ada@example.com", NEW_PASSWORD)
+                .await
+                .is_ok(),
+            "her new password stands"
+        );
     }
 
     #[tokio::test]
