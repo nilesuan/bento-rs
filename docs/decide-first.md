@@ -56,4 +56,4 @@ The guide to [adding a use case](guides/add-a-use-case.md) lets users and admins
 - **Who may:** a new action, `users:UpdateUser`, on the user. Every signed-in user may rename themselves, through `UsersSelfService`, and admins anyone. Someone who may only read the user gets a 403. Anyone else who is signed in gets the 404, and a caller without a token a 401.
 - **Records:** a rename of someone else, in `users.changes`. A user's rename of themselves leaves none.
 - **Users' data:** the name is kept already, and goes with the user. The record of a rename by someone else keeps both people's ids for good, so the change adds it to the records in the [data inventory](product/privacy.md#data-inventory).
-- **Telemetry:** nothing new. The REST route's requests are measured already, by method, route and status. No metric tells the mutation from other GraphQL requests, which will do here.
+- **Telemetry:** nothing new. The REST route's requests are measured already, by method, route and status, and GraphQL's mutations together, by the code of the error they end with. No metric tells this mutation from the others, which will do here.

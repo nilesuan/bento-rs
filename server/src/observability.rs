@@ -80,8 +80,9 @@ fn span(request: &Request) -> Span {
 }
 
 /// The buckets of `http.server.request.duration`, in seconds, as the
-/// semantic conventions advise.
-const DURATION_BUCKETS: [f64; 14] = [
+/// semantic conventions advise. A GraphQL operation's duration is part of its
+/// request's, and has the same.
+pub const DURATION_BUCKETS: [f64; 14] = [
     0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
 ];
 
