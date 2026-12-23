@@ -68,6 +68,8 @@ Deleting a user also erases each category above that holds their id or address, 
 | A cache entry | It expires after 10 minutes |
 | Logs, traces and error reports | Each backend keeps them as long as it is set to |
 
+**Behind an identity provider that brings in a company's own.** While the company's would still sign the user in, block them at yours instead of deleting them there first. Deleted, they come back with a new identity, as a new user ([guide](../guides/use-an-identity-provider.md#when-someone-leaves-a-company)).
+
 **Backups and copies.** None in the template; a project's backups and replicas copy every table, and a restore brings deleted data back. Sent emails and telemetry stay where they went. **Expectations:** account emails only; no analytics or marketing.
 
 ## Data minimization and telemetry
