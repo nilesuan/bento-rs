@@ -224,7 +224,9 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              `self` or `Self` in an `impl` for a reference or a pointer to the type, as `impl \
              Queries for Arc<GetOrder>`: `Self` is the pointer, and a trait's method that the \
              pointer has, as `impl<T> Check for T` gives one, comes before the type's own; call \
-             it there by the type's name, `GetOrder::check(self, …)`. And a method call on \
+             it there by the type's name, `GetOrder::check(self, …)`. Nor does a path, \
+             `Self::check(…)` or `GetOrder::check(…)`, where the enum `GetOrder` has a variant \
+             `check`, which the path builds instead. And a method call on \
              `self` counts only in a method that takes `self`, `&self` or `&mut self`, the \
              receivers that the check compares: in one that takes `self: Arc<Self>` or `self: \
              Box<Self>`, `self.check(…)` does not count, even where `check` takes `self` so too \
@@ -286,6 +288,10 @@ struct Code {
     /// The types, traits and type aliases that each module declares, by the
     /// module's names.
     types: BTreeMap<Vec<String>, Vec<Type>>,
+    /// The names of the variants of each enum, by its module's names then
+    /// its own: each that a build without `test` may compile, in any of its
+    /// declarations.
+    variants: BTreeMap<Vec<String>, BTreeSet<String>>,
     /// What the `use`s of each module bring in, by the module's names.
     uses: BTreeMap<Vec<String>, Vec<Use>>,
 }
@@ -640,6 +646,14 @@ impl Code {
                         declared(&enumeration.generics),
                         &enumeration.attrs,
                     );
+                    let mut named = source.module.clone();
+                    named.push(name_of(&enumeration.ident));
+                    let variants = self.variants.entry(named).or_default();
+                    for variant in &enumeration.variants {
+                        if integrations::compiled(&variant.attrs, build) {
+                            variants.insert(name_of(&variant.ident));
+                        }
+                    }
                 }
                 syn::Item::Union(union) if integrations::compiled(&union.attrs, build) => {
                     self.declare(
@@ -905,13 +919,18 @@ impl Code {
         match qualifier {
             [] => self.bare(module, name, 0),
             // A path takes the type's own function first, however it takes
-            // `self`. In an `impl` for a pointer to the type, `Self` is the
+            // `self`, but for an enum's variant of that name, which it
+            // builds. In an `impl` for a pointer to the type, `Self` is the
             // pointer, which has none of the type's.
             [only] if only == "Self" => {
                 if matches!(caller.owner, Some(Of::Pointer(_))) {
                     return None;
                 }
-                self.methods(owner?, name, module, None, owners)
+                let owner = owner?;
+                if self.variant(owner, name) {
+                    return None;
+                }
+                self.methods(owner, name, module, None, owners)
             }
             _ => match self.absolute(module, qualifier, 0) {
                 // A function of a module of the crate, as a call of its name
@@ -919,8 +938,11 @@ impl Code {
                 Some(target) if self.modules.contains(&target) => self.bare(&target, name, 0),
                 // A method of a type of the crate.
                 _ => {
-                    let types = self.types_at(module, qualifier, 0)?;
-                    self.methods(&Owner::Known(types), name, module, None, owners)
+                    let owner = Owner::Known(self.types_at(module, qualifier, 0)?);
+                    if self.variant(&owner, name) {
+                        return None;
+                    }
+                    self.methods(&owner, name, module, None, owners)
                 }
             },
         }
@@ -1209,6 +1231,20 @@ impl Code {
             .peekable();
         declarations.peek().is_some()
             && declarations.all(|declaration| declaration.declared == Declared::Plain)
+    }
+
+    /// Whether `owner` may be an enum with a variant named `name`, which a
+    /// path to it, `Self::name(…)` or `GetOrder::name(…)`, builds before any
+    /// method of that name.
+    fn variant(&self, owner: &Owner, name: &str) -> bool {
+        let Owner::Known(types) = owner else {
+            return false;
+        };
+        types.iter().any(|named| {
+            self.variants
+                .get(named)
+                .is_some_and(|variants| variants.contains(name))
+        })
     }
 
     /// The function named `name` of `module` that is no method.
@@ -3843,6 +3879,76 @@ pub(crate) async fn check(authorizer: &dyn Authorizer, actor: &Actor, id: u64) -
             ),
         ]);
         assert_eq!(found.len(), 1, "{found:#?}");
+    }
+
+    #[test]
+    fn a_path_that_names_a_variant_builds_it() {
+        // The review of d23964f: where the enum `GetInvoice` has a variant
+        // `check`, `Self::check(…)` and `GetInvoice::check(…)` build it, before
+        // any method of that name, as rustc 1.97.0 did, without a warning.
+        let text = |variant: &str, call: &str| {
+            format!(
+                "\
+use std::sync::Arc;
+
+use kernel::{{Actor, AppError, Authorizer}};
+
+#[allow(non_camel_case_types)]
+pub enum GetInvoice<'a> {{
+    Live {{ authorizer: Arc<dyn Authorizer> }},
+    {variant}(&'a GetInvoice<'a>, &'a Actor),
+}}
+
+impl<'a> GetInvoice<'a> {{
+    async fn check(&self, actor: &Actor) -> Result<(), AppError> {{
+        match self {{
+            Self::Live {{ authorizer }} => {{
+                authorizer.authorize(actor, &GET_INVOICE.on(invoice(0))).await
+            }}
+            _ => Ok(()),
+        }}
+    }}
+
+    /// The invoice.
+    pub async fn execute(&'a self, actor: &'a Actor) -> Result<(), AppError> {{
+        {call}
+    }}
+}}
+"
+            )
+        };
+        let calls = [
+            "let _made = Self::check(self, actor);\n        Ok(())",
+            "let _made = GetInvoice::check(self, actor);\n        Ok(())",
+        ];
+        // Even one that only some builds have.
+        for variant in ["check", "#[cfg(unix)]\n    check"] {
+            for call in calls {
+                let text = text(variant, call);
+                let found = problems(&[("get_invoice", &text)]);
+                assert_eq!(found.len(), 1, "{text}{found:#?}");
+                assert!(
+                    found[0].contains(
+                        "Nor does a path, `Self::check(…)` or `GetOrder::check(…)`, where the \
+                         enum `GetOrder` has a variant `check`, which the path builds instead."
+                    ),
+                    "{}",
+                    found[0]
+                );
+            }
+        }
+        // A variant of another name leaves the path to the method.
+        for call in [
+            "Self::check(self, actor).await",
+            "GetInvoice::check(self, actor).await",
+        ] {
+            let text = text("Pending", call);
+            assert_eq!(
+                problems(&[("get_invoice", &text)]),
+                Vec::<String>::new(),
+                "{text}"
+            );
+        }
     }
 
     #[test]
