@@ -145,8 +145,8 @@ mod tests {
     use std::sync::Mutex;
 
     use identity_domain::{
-        Account, Credential, ExternalIdentityRepository, OneTimeToken, PasswordHash, SessionId,
-        TokenHash, TokenPurpose, UserAccounts,
+        Account, Credential, ExternalIdentityRepository, OneTimeToken, PasswordHash, TokenHash,
+        TokenPurpose, UserAccounts,
     };
     use identity_infrastructure::InMemoryExternalIdentityRepository;
     use kernel::{Actor, ErrorKind, Timestamp};
@@ -157,8 +157,8 @@ mod tests {
         AccountUseCases, IdentityPorts, MAX_ACCESS_TOKEN_TTL, ResetPassword, ResetPasswordInput,
         SessionSettings,
         testing::{
-            Accounts, Harness, NotedRevocations, PASSWORD, UnreachableRevokedTokens,
-            provider_claims,
+            Accounts, Harness, NotedRevocations, PASSWORD, RefusingWrites,
+            UnreachableRevokedTokens, provider_claims,
         },
     };
 
@@ -233,39 +233,6 @@ mod tests {
             "others are left alone"
         );
         assert!(harness.sign_in("bob@example.com", PASSWORD).await.is_ok());
-    }
-
-    /// A list of revoked tokens that refuses to write, as a Redis server
-    /// whose ACL stopped allowing the list's script under running
-    /// instances, and still answers reads.
-    struct RefusingWrites(Arc<dyn RevokedTokens>);
-
-    fn refused() -> AppError {
-        AppError::internal("NOPERM this user has no permissions to run the 'eval' command")
-    }
-
-    #[async_trait]
-    impl RevokedTokens for RefusingWrites {
-        async fn begin(&self) -> Result<(), AppError> {
-            self.0.begin().await
-        }
-
-        async fn revoke_sessions(&self, _: &[SessionId], _: TimeDelta) -> Result<(), AppError> {
-            Err(refused())
-        }
-
-        async fn revoke_principal(&self, _: Uuid, _: TimeDelta) -> Result<(), AppError> {
-            Err(refused())
-        }
-
-        async fn is_revoked(
-            &self,
-            principal: Uuid,
-            session: Option<SessionId>,
-            issued_at: Timestamp,
-        ) -> Result<bool, AppError> {
-            self.0.is_revoked(principal, session, issued_at).await
-        }
     }
 
     #[tokio::test]
