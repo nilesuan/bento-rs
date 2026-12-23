@@ -1,4 +1,4 @@
-use kernel::{APP, BuiltInPolicy, ModuleAccess};
+use kernel::{APP, Action, BuiltInPolicy, ModuleAccess};
 
 use crate::{
     AccessError, PolicyDocument,
@@ -112,6 +112,14 @@ impl Catalog {
     /// The names that [`Catalog::retiring`] was given.
     pub fn retired_policies(&self) -> &[&'static str] {
         &self.retired_policies
+    }
+
+    /// Every action that the modules declare.
+    pub fn actions(&self) -> impl Iterator<Item = Action> {
+        self.modules
+            .iter()
+            .flat_map(|module| module.actions)
+            .copied()
     }
 
     /// The policies that ship with the modules.

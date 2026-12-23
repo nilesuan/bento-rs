@@ -5,7 +5,8 @@
 //!   server (Mailpit locally, or a provider's relay), [`SesEmailSender`]
 //!   for Amazon SES's API, [`ApiEmailSender`] for another provider's HTTP
 //!   API (Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend),
-//!   [`LogEmailSender`] for development without a mail server, and
+//!   [`LogEmailSender`] for development without a mail server,
+//!   [`RefusingEmailSender`] for a process that sends none, and
 //!   [`InMemoryMailbox`] for tests.
 
 mod api;
@@ -19,7 +20,7 @@ pub use api::{ApiEmailSender, EmailApi, EmailApiSettings};
 pub use mailbox::InMemoryMailbox;
 pub use memory::InMemoryNotificationRepository;
 pub use postgres::PgNotificationRepository;
-pub use senders::{LogEmailSender, MailSetupError, SmtpEmailSender};
+pub use senders::{LogEmailSender, MailSetupError, RefusingEmailSender, SmtpEmailSender};
 pub use ses::{SesEmailSender, SesSettings};
 
 use sqlx::migrate::Migrator;

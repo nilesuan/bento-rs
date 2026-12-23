@@ -1,15 +1,21 @@
 use std::{error::Error as _, sync::Arc};
 
-use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobQueue, clip_error, retry_delay};
+use jobs_domain::{
+    ClaimedJob, DeadJob, DeadJobRepository, JobQueue, UniqueKeys, clip_error, retry_delay,
+};
 use kernel::{AppError, Clock, ErrorKind, Timestamp};
 
-use crate::Claim;
+use crate::{
+    Claim,
+    enqueue_job::{refresh, release},
+};
 
 /// Ends a try with what its handler returned.
 #[derive(Clone)]
 pub struct FinishJob {
     queue: Arc<dyn JobQueue>,
     dead: Arc<dyn DeadJobRepository>,
+    keys: Arc<dyn UniqueKeys>,
     clock: Arc<dyn Clock>,
 }
 
@@ -40,9 +46,15 @@ impl FinishJob {
     pub fn new(
         queue: Arc<dyn JobQueue>,
         dead: Arc<dyn DeadJobRepository>,
+        keys: Arc<dyn UniqueKeys>,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        Self { queue, dead, clock }
+        Self {
+            queue,
+            dead,
+            keys,
+            clock,
+        }
     }
 
     /// Ends `claim`'s try with what its handler returned:
@@ -51,8 +63,10 @@ impl FinishJob {
     ///   [`retry_delay`], while its kind allows more tries;
     /// - any other error, or one on the last try, keeps it as a dead job.
     ///
-    /// If the claim's lease has run out and another worker has claimed the
-    /// job since, this changes nothing.
+    /// A job unique by a key releases it once it is done or dead, and keeps
+    /// it while it waits to be tried again. If the claim's lease has run out
+    /// and another worker has claimed the job since, this changes nothing,
+    /// the key included.
     pub async fn execute(
         &self,
         claim: &Claim,
@@ -61,8 +75,10 @@ impl FinishJob {
         let err = match outcome {
             Ok(()) => {
                 // Another claim may hold it, its lease having run out: then
-                // that claim's try ends it.
-                self.queue.complete(&claim.job).await?;
+                // that claim's try ends it, and releases its key.
+                if self.queue.complete(&claim.job).await? {
+                    release(&*self.keys, [claim.job.job()]).await;
+                }
                 return Ok(Outcome::Done);
             }
             Err(err) => err,
@@ -75,10 +91,11 @@ impl FinishJob {
             self.queue
                 .retry(&claim.job, at, &clip_error(&error))
                 .await?;
+            refresh(&*self.keys, [job], at).await;
             tracing::warn!(error = %error, retry_at = %at, "the job failed; it will be tried again");
             return Ok(Outcome::Retried { at });
         }
-        bury(
+        let ended = bury(
             &*self.queue,
             &*self.dead,
             &claim.job,
@@ -87,6 +104,9 @@ impl FinishJob {
             now,
         )
         .await?;
+        if ended {
+            release(&*self.keys, [job]).await;
+        }
         tracing::error!(
             error = err.source().unwrap_or(&err),
             details = %error,
@@ -97,9 +117,11 @@ impl FinishJob {
 }
 
 /// Keeps `job` as a dead job, dead at `now` after `tries` tries because of
-/// `error`, then takes it out of the queue. If its lease has run out and
+/// `error`, then takes it out of the queue. Returns whether it did: the
+/// caller then releases the job's unique key. If its lease has run out and
 /// another claim holds it, the dead job is forgotten again: the job is not
-/// dead, and the other claim's try decides what becomes of it.
+/// dead, and the other claim's try decides what becomes of it, and of its
+/// key.
 pub(crate) async fn bury(
     queue: &dyn JobQueue,
     dead: &dyn DeadJobRepository,
@@ -107,7 +129,7 @@ pub(crate) async fn bury(
     tries: u32,
     error: &str,
     now: Timestamp,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     // Kept before it leaves the queue: if taking it out fails, it is
     // claimed and dies again, but it is never lost.
     let record = DeadJob::new(job.job(), tries, error, now);
@@ -117,8 +139,9 @@ pub(crate) async fn bury(
         // kept a dead job of its own in place of this one, which stays.
         dead.forget(&record).await?;
         tracing::warn!("the job's lease ran out before it died; another worker holds it");
+        return Ok(false);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Why a try failed, for admins and the logs: the error's code and
