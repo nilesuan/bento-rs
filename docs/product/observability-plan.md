@@ -22,7 +22,8 @@ This plan lists what the template's code records, where it can send it, and what
 4. **Do background jobs finish?** The `job <kind>` span, `jobs.try.duration` and the job events.
 5. **Do uploads and downloads work?** The request signals for the files routes.
 6. **Do the dependencies answer?** Only indirectly: readiness, cache, flag and broker warnings, slow SQL.
-7. **Is telemetry arriving?** Nothing in the template checks.
+7. **How often is a feature asked for, and on, before its flag goes?** `features.checks`, by feature and answer, also of a caller who is then refused. Whether it is on for everyone, its rollout says (`GET /api/v1/features`).
+8. **Is telemetry arriving?** Nothing in the template checks.
 
 Requirements: [PRD](prd.md), [non-functional requirements](nonfunctional-requirements.md). No objectives are set; see the [candidate indicators](#candidate-service-level-indicators).
 
@@ -55,6 +56,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | `http.server.request.duration` | histogram, `s` | `http.request.method`, `url.scheme`, `http.response.status_code`, `http.route`, `error.type` | each request that returns, the timeout's 503s included; not one whose handler panics, nor the probes that `bento work` answers. Buckets from 0.005 to 10 | [HTTP server metrics]: Stable | [observability.rs] |
 | `api.graphql.operation.duration` | histogram, `s` | `graphql.operation.type`, `error.type` | each GraphQL operation, whether or not it fails; not one cut short, by its request's timeout or by a caller that leaves, nor one whose resolver panics. Buckets from 0.005 to 10 | None | [graphql_telemetry.rs] |
 | `jobs.try.duration` | histogram, `s` | `job.kind`, `outcome` | each try whose end is recorded; not a job that dies when claimed. Buckets from 0.005 to 300 | None | [jobs.rs] |
+| `features.checks` | counter, `{check}` | `feature_flag.key`, `feature_flag.result.variant` | each time a use case asks whether a feature is on and gets an answer; not a check cut short, by its request's or its job's timeout or by a caller that leaves, nor a client that lists what is on for it | None | [features.rs] |
 | `identity.attempts.refused` | counter, `{attempt}` | `flow` | each attempt refused past a limit; not one that failed because the counts could not be had, which is a 500 | None | [attempts.rs] |
 
 #### Attributes
@@ -69,6 +71,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | `error.type` | why it failed, and only then: a request's 5xx status, such as `503`, or the code of the error of a GraphQL operation or of a job's try, such as `internal`. It is `_OTHER` for an operation that GraphQL itself refuses, such as one whose query does not parse | | [error attributes]: Stable |
 | `graphql.operation.type` | the operation's type; left out where the span is a `GraphQL Operation` | `query`, `mutation`, `subscription` | [GraphQL attributes]: Development |
 | `graphql.operation.name` | the name that the client gave the operation, if any | | [GraphQL attributes]: Development |
+| `feature_flag.key` | the feature, such as `orders:Reorder` | | [feature flag attributes]: Release Candidate |
+| `feature_flag.result.variant` | whether the feature was on for the caller: `off` too for a feature that no module declares, or whose rollout cannot be read, each of which a `WARN` says | `on`, `off` | [feature flag attributes]: Release Candidate |
 | `request_id` | the request's `x-request-id` | | None |
 | `trace_id` | the span's trace, for the lines on stdout | | None |
 | `job.id` | the job, the same in each of its tries | | None |
@@ -176,7 +180,7 @@ Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: amon
 
 ## Instrumentation contract
 
-- **Naming, units, labels, and schema ownership:** HTTP signals and the attributes of GraphQL operations follow OpenTelemetry's conventions; durations are in seconds; metric attributes take few values, never ids or paths ([conventions](../conventions.md)). The maintainer owns the names, which are [promised](#stable-names).
+- **Naming, units, labels, and schema ownership:** HTTP signals and the attributes of GraphQL operations and feature checks follow OpenTelemetry's conventions; durations are in seconds; metric attributes take few values, never ids or paths ([conventions](../conventions.md)). The maintainer owns the names, which are [promised](#stable-names).
 - **Request, job, and trace correlation:** `request_id` on the span, its stdout lines and the Sentry tag; trace and span IDs on OTLP log records; callers' traces continued; job tries linked to the trace that queued them. Emails and outgoing calls carry no trace.
 - **Environment, release, and deployment identifiers:** the [resource's attributes](#resource-attributes), where the image's build names its commit, and `OTEL_RESOURCE_ATTRIBUTES`; `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` (`bento@<version>+<commit>` by default from such a build) and the host's name; the log's `starting` line, with `version` and `commit`. The project adds the environment.
 - **Sampling and high-cardinality limits:** all traces kept by default (`parentbased_always_on`), job tries sampled apart from their requests; logs filtered, not sampled ([limits](../guides/observability.md#limits)).
@@ -226,6 +230,7 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 |---|---|---|---|---|---|
 | Request span and metric | named after the route, continuing the caller's trace, without the query; a 5xx is an error; series by route | unit tests ([observability.rs], [telemetry.rs]) | CI | PASS | CI run |
 | GraphQL operations' spans and metric | each operation a span inside its request's, a batch's too; why it failed, by code; an error, as its request's is, when the server failed it; what its resolvers log inside it; no password or address of a sign-in | unit tests ([graphql_telemetry.rs]) | local | Local PASS | Local: 2026-12-23, for #61 |
+| Feature checks | each counted, by feature and answer, and never by caller, with a caller who is then refused; the flags that the modules are given count | unit tests ([features.rs]) and [telemetry_names.rs] | local | Local PASS | Local: 2026-12-23, for #85 |
 | Jobs, those that send emails included | each try a trace linked to the one that queued it; tries counted by outcome | unit tests ([jobs.rs], [enqueue_job.rs]) | CI | PASS | CI run |
 | Logs and Sentry | log records in their trace; the exporters' crates on stdout only; `ERROR` events as issues | unit tests ([telemetry.rs]) | CI | PASS | CI run |
 | The AWS SDK's logs | nothing of its crates' past `DEBUG`, whatever `RUST_LOG` says | `the_aws_sdk_records_nothing_past_debug_whatever_rust_log_says` ([telemetry.rs]) | local; CI | Local PASS reported in #78; CI PASS | Local: `1740422`, 2026-12-07. CI run [47944756415](https://github.com/nilesuan/bento-rs/actions/runs/47944756415/job/147067800600) on `0c1c029` (#78), 2026-12-07 |
@@ -298,6 +303,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [error attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/error/
 [GraphQL spans]: https://opentelemetry.io/docs/specs/semconv/graphql/graphql-spans/
 [GraphQL attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/graphql/
+[feature flag attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/feature-flag/
 [service attributes]: https://opentelemetry.io/docs/specs/semconv/resource/service/
 [VCS attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/vcs/
 [guide]: ../guides/observability.md
@@ -329,6 +335,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [rabbitmq.rs]: ../../modules/jobs/infrastructure/src/rabbitmq.rs
 [upload_file.rs]: ../../modules/files/application/src/upload_file.rs
 [delete_file.rs]: ../../modules/files/application/src/delete_file.rs
+[features.rs]: ../../server/src/features.rs
 [flags.rs]: ../../modules/features/application/src/flags.rs
 [update_feature.rs]: ../../modules/features/application/src/update_feature.rs
 [audit.rs]: ../../shared/kernel/src/audit.rs
