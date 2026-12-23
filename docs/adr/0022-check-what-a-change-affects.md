@@ -4,6 +4,7 @@
 - Date: 2026-12-05
 - Amended by [0045](0045-test-in-tiers.md): each push checks what needs no service, a pull request adds the integration tests its change calls for, and the image is built on a pull request only when the dependencies, the toolchain or its recipe change
 - Amended by [0089](0089-check-that-markdown-links-resolve.md): a change to a Markdown file outside every package affects `xtask`, whose architecture test checks its links, and nothing else
+- Amended by [0106](0106-generate-modules-and-use-cases-from-templates.md): a change to `shared/`, to `server/`, or to the commands that write a module and a use case tries again what they write
 
 ## Context
 

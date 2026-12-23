@@ -1,0 +1,153 @@
+use std::sync::Arc;
+
+use kernel::{AccessRequest, Actor, AppError, Authorizer, Page, PageRequest};
+use uuid::Uuid;
+use warehouse_domain::{
+    OwnerId, TinyWidgetRepository,
+    authorization::{
+        ALL_TINY_WIDGETS, GET_TINY_WIDGET, LIST_TINY_WIDGETS, OWNER_ID, on_listed_tiny_widget,
+    },
+};
+
+use crate::TinyWidgetView;
+
+/// Lists an owner's tiny widgets, a page at a time, newest first: the
+/// signed-in user's own when no owner is given. Needs
+/// `warehouse:ListTinyWidgets` on `urn:<app>::warehouse:tiny-widget/*`,
+/// with the owner as `warehouse:OwnerId`. Then, since the page shows each
+/// tiny widget whole, as reading it does, it asks
+/// `warehouse:ListTinyWidgets` and `warehouse:GetTinyWidget` on the same
+/// for each tiny widget on the page, with its facts, and refuses the whole
+/// page if one is refused: a policy that hides a tiny widget from a read
+/// hides it here too (ADR 0071).
+#[derive(Clone)]
+pub struct ListTinyWidgets {
+    authorizer: Arc<dyn Authorizer>,
+    tiny_widgets: Arc<dyn TinyWidgetRepository>,
+}
+
+impl ListTinyWidgets {
+    pub fn new(
+        authorizer: Arc<dyn Authorizer>,
+        tiny_widgets: Arc<dyn TinyWidgetRepository>,
+    ) -> Self {
+        Self {
+            authorizer,
+            tiny_widgets,
+        }
+    }
+
+    pub async fn execute(
+        &self,
+        actor: &Actor,
+        owner_id: Option<Uuid>,
+        page: PageRequest,
+    ) -> Result<Page<TinyWidgetView>, AppError> {
+        let owner_id = owner_id.or(actor.user_id());
+        let mut request = LIST_TINY_WIDGETS.on(ALL_TINY_WIDGETS);
+        if let Some(id) = owner_id {
+            request = request.with(OWNER_ID, id);
+        }
+        self.authorizer.authorize(actor, &request).await?;
+        let owner_id = match owner_id {
+            Some(id) => id,
+            None => actor.require_user()?,
+        };
+        let tiny_widgets = self
+            .tiny_widgets
+            .list_by_owner(OwnerId::from_uuid(owner_id), page)
+            .await?;
+        let each: Vec<AccessRequest> = tiny_widgets
+            .items()
+            .iter()
+            .flat_map(|tiny_widget| {
+                [LIST_TINY_WIDGETS, GET_TINY_WIDGET]
+                    .map(|action| on_listed_tiny_widget(action, tiny_widget))
+            })
+            .collect();
+        self.authorizer.authorize_each(actor, &each).await?;
+        Ok(tiny_widgets.map(|tiny_widget| TinyWidgetView::from(&tiny_widget)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kernel::testing::FakeAuthorizer;
+    use warehouse_infrastructure::InMemoryTinyWidgetRepository;
+
+    use super::*;
+    use crate::testing::{stored_tiny_widget, user};
+
+    #[tokio::test]
+    async fn lists_the_callers_own_tiny_widgets_by_default() {
+        let tiny_widgets = Arc::new(InMemoryTinyWidgetRepository::default());
+        let ada = Uuid::now_v7();
+        let hers = stored_tiny_widget(&tiny_widgets, ada).await;
+        stored_tiny_widget(&tiny_widgets, Uuid::now_v7()).await;
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+
+        let listed = ListTinyWidgets::new(authorizer.clone(), tiny_widgets)
+            .execute(&user(ada), None, PageRequest::default())
+            .await
+            .unwrap();
+
+        assert_eq!(listed.items(), [TinyWidgetView::from(&hers)]);
+        assert_eq!(
+            authorizer.asked(),
+            [
+                LIST_TINY_WIDGETS.on(ALL_TINY_WIDGETS).with(OWNER_ID, ada),
+                on_listed_tiny_widget(LIST_TINY_WIDGETS, &hers),
+                on_listed_tiny_widget(GET_TINY_WIDGET, &hers),
+            ],
+            "the list, then each tiny widget on the page with its facts"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tiny_widget_the_caller_may_not_read_refuses_the_page_that_holds_it() {
+        let tiny_widgets = Arc::new(InMemoryTinyWidgetRepository::default());
+        let ada = Uuid::now_v7();
+        let hers = stored_tiny_widget(&tiny_widgets, ada).await;
+        let use_case = ListTinyWidgets::new(
+            Arc::new(FakeAuthorizer::allowing(|_, request| {
+                request.action() != GET_TINY_WIDGET
+            })),
+            tiny_widgets,
+        );
+
+        let err = use_case
+            .execute(&user(Uuid::now_v7()), Some(ada), PageRequest::default())
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), "authorization.denied");
+        assert!(
+            !err.message().contains(&hers.id().to_string()),
+            "it names no tiny widget: {}",
+            err.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn another_owners_tiny_widgets_need_a_policy() {
+        let bob = Uuid::now_v7();
+        let use_case = ListTinyWidgets::new(
+            Arc::new(FakeAuthorizer::allowing(move |actor, _| {
+                actor.user_id() == Some(bob)
+            })),
+            Arc::new(InMemoryTinyWidgetRepository::default()),
+        );
+
+        let stranger = use_case
+            .execute(&user(Uuid::now_v7()), Some(bob), PageRequest::default())
+            .await
+            .unwrap_err();
+        let anonymous = use_case
+            .execute(&Actor::anonymous(), None, PageRequest::default())
+            .await
+            .unwrap_err();
+
+        assert_eq!(stranger.code(), "authorization.denied");
+        assert_eq!(anonymous.code(), "authentication.required");
+    }
+}

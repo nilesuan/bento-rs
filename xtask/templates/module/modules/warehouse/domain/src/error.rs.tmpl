@@ -1,0 +1,24 @@
+use kernel::AppError;
+
+use crate::MAX_NAME_CHARS;
+
+/// Everything that can go wrong in the warehouse domain.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TinyWidgetError {
+    #[error("name must have 1 to {MAX_NAME_CHARS} characters, none of them a control character")]
+    InvalidName,
+    #[error("tiny widget not found")]
+    NotFound,
+}
+
+/// Where the module's error codes are defined. Codes are part of the API:
+/// never change one that has shipped.
+impl From<TinyWidgetError> for AppError {
+    fn from(err: TinyWidgetError) -> Self {
+        let message = err.to_string();
+        match err {
+            TinyWidgetError::InvalidName => AppError::validation("warehouse.invalid_name", message),
+            TinyWidgetError::NotFound => AppError::not_found("warehouse.not_found", message),
+        }
+    }
+}

@@ -22,7 +22,7 @@ modules/<module>/
 
 ## Add a use case
 
-First settle, in the issue, what [docs/decide-first.md](../docs/decide-first.md) asks. Then:
+First settle, in the issue, what [docs/decide-first.md](../docs/decide-first.md) asks. `cargo xtask new-use-case <module> <GetThing>` writes one that acts on one thing. For the rest:
 
 1. **Domain**: add the behaviour to the entity. Add any new error variant together with its code in the `From<…Error> for AppError` impl. Add a port method if you need new data. Declare the use case's action in `authorization.rs` (see "Add an action or a policy").
 2. **Infrastructure**: implement new port methods in every adapter of the port (rule 12). Add a migration if the schema changes.
@@ -85,7 +85,7 @@ Follow [the guide](../docs/guides/cache-what-a-module-reads.md): wrap the port i
 
 ## Add a module
 
-Follow [the guide](../docs/guides/add-a-module.md): copy `modules/orders`, give it a schema of its own, register its crates, and wire it into `server`, as [its step 4](../docs/guides/add-a-module.md#4-wire-it-into-the-server) lists. If it needs another module, give it a port and a bridge (rule 3).
+`cargo xtask new-module <module>` writes one, tested and wired into `server`. Make it yours as [the guide](../docs/guides/add-a-module.md) says. If it needs another module, give it a port and a bridge (rule 3).
 
 ## Record what happens
 
