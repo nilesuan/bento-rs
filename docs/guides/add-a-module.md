@@ -145,7 +145,7 @@ When an admin deletes a user (`DELETE /api/v1/users/{id}`), a `users:EraseUserDa
 Admins read, in one list, who did what to whom. A use case that succeeds leaves a record there, kept for good, in two cases:
 
 - **It changes something that only admins may change until a policy says otherwise**, or who may do what: each time, whoever the caller is ([ADR 0049](../adr/0049-record-every-admin-action.md), [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). `UpdateFeature` does, in the features module.
-- **It changes a user's data in any other way**: only when someone else does it ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). `CancelOrder` does, and the copy brings it.
+- **It changes a user's data in any other way**: only when someone else does it ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). `CancelOrder` does, and the copy brings it. What an erasure (step 6) or the `Sweeper` deletes leaves none ([ADR 0049](../adr/0049-record-every-admin-action.md), [ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)).
 
 If billing has a use case of either kind:
 
@@ -208,8 +208,8 @@ DATABASE_URL=postgres://bento:bento@localhost:5432/bento cargo test --workspace 
 
 Then update what describes the modules:
 
-- [architecture.md](../architecture.md): its tables of [modules](../architecture.md#modules), of [actions, condition keys and built-in policies](../architecture.md#what-they-may-do), of [bridges](../architecture.md#talking-to-another-module), if billing has one, and of [what each module erases](../architecture.md#erasing-a-user), and the [HTTP surface](../architecture.md#http-surface);
-- `README.md`: its diagram, its list and its count of modules;
-- the root's `AGENTS.md`: "What this is" and "Where things are". Keep it short, and run `cargo xtask architecture` again, which holds it and each folder's, together, to 32,768 bytes;
+- [architecture.md](../architecture.md): its tables of [modules](../architecture.md#modules), of [actions, condition keys and built-in policies](../architecture.md#what-they-may-do), of [bridges](../architecture.md#talking-to-another-module), if billing has one, of [what is deleted after a retention period](../architecture.md#data), if the `Sweeper` deletes rows of billing's, and of [what each module erases](../architecture.md#erasing-a-user), and the [HTTP surface](../architecture.md#http-surface);
+- `README.md`: its diagram, its list and its counts of modules;
+- the root's `AGENTS.md`: "What this is" and "Where things are". Keep it short, and run `cargo xtask architecture` again, which holds the root's and those on the way to any one folder, together, to 32,768 bytes;
 - `docs/product/`, if your project keeps it: the [data inventory](../product/privacy.md#data-inventory), for what billing keeps about users and what it records, the [data model](../product/data-model.md), the [API contract](../product/api-contract.md), the [C4 views](../product/c4.md) and the [threat model](../product/threat-model.md);
 - `CHANGELOG.md`: an entry in its Unreleased section.
