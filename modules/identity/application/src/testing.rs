@@ -2,7 +2,8 @@
 //! that wires the use cases to the in-memory adapters.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
+    fmt,
     net::{IpAddr, Ipv4Addr},
     num::NonZeroU32,
     sync::{
@@ -19,6 +20,7 @@ use identity_domain::{
     ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, Limit, Password,
     PasswordHash, PasswordHasher, PrincipalGrants, RefreshToken, RefreshTokenRepository,
     RevokedTokens, SecretToken, SessionId, TokenHash, UserAccounts,
+    jobs::{LIST_REVOKED_TOKENS, RevocationToList},
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, InMemoryAttemptLimiter, InMemoryCredentialRepository,
@@ -27,15 +29,15 @@ use identity_infrastructure::{
     JwtAccessTokens,
 };
 use kernel::{
-    Actor, AppError, Change, Clock, FixedClock, SystemClock, TimeDelta, Timestamp,
-    testing::FakeAuthorizer,
+    Actor, AppError, Change, Clock, FixedClock, Job, JobHandler, SystemClock, TimeDelta, Timestamp,
+    testing::{FakeAuthorizer, FakeJobs},
 };
 use uuid::Uuid;
 
 use crate::{
-    AccountUseCases, AttemptLimits, IdentityPorts, IdentityUseCases, NewClientSecret,
-    ProviderPorts, ProviderSettings, ServiceAccountUseCases, Session, SessionSettings, SignInInput,
-    SignUpInput, TokenRevocationService,
+    AccountUseCases, AttemptLimits, IdentityPorts, IdentityUseCases, ListRevokedTokens,
+    NewClientSecret, ProviderPorts, ProviderSettings, ServiceAccountUseCases, Session,
+    SessionSettings, SignInInput, SignUpInput, TokenRevocationService,
 };
 
 /// The password every test user signs up with.
@@ -409,11 +411,175 @@ impl RevokedTokens for RestartedRevocations {
     }
 }
 
+/// What a flow logs when the list of revoked tokens cannot list what it
+/// revoked, and a job will.
+pub const UNLISTED: &str =
+    "a revocation could not be listed; its access tokens work until a job lists it";
+
+/// A list of revoked tokens that refuses to write, as a Redis server whose
+/// ACL stopped allowing the list's script under running instances, and
+/// still answers reads from `inner`.
+pub struct RefusingWrites(pub Arc<dyn RevokedTokens>);
+
+fn refused() -> AppError {
+    AppError::internal("NOPERM this user has no permissions to run the 'eval' command")
+}
+
+#[async_trait]
+impl RevokedTokens for RefusingWrites {
+    async fn begin(&self) -> Result<(), AppError> {
+        self.0.begin().await
+    }
+
+    async fn revoke_sessions(&self, _: &[SessionId], _: TimeDelta) -> Result<(), AppError> {
+        Err(refused())
+    }
+
+    async fn revoke_principal(&self, _: Uuid, _: TimeDelta) -> Result<(), AppError> {
+        Err(refused())
+    }
+
+    async fn is_revoked(
+        &self,
+        principal: Uuid,
+        session: Option<SessionId>,
+        issued_at: Timestamp,
+    ) -> Result<bool, AppError> {
+        self.0.is_revoked(principal, session, issued_at).await
+    }
+}
+
+/// A `WARN` or `ERROR` event that [`TracedWarnings`] caught.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Logged {
+    pub level: tracing::Level,
+    pub message: String,
+    /// Each other field, by name: a string as it is, any other value as
+    /// its `Debug` or `Display` writes it.
+    pub fields: BTreeMap<String, String>,
+}
+
+impl Logged {
+    /// Everything it says, fields included, for a test that checks what
+    /// it leaves out.
+    pub fn text(&self) -> String {
+        format!("{} {:?}", self.message, self.fields)
+    }
+}
+
+/// Catches the `WARN` and `ERROR` events that this crate logs on this
+/// thread while it is held. A `#[tokio::test]` runs on one thread, so it
+/// catches what the use cases it awaits log, and nothing from the tests
+/// beside it. It is the thread's own subscriber, which takes the thread's
+/// events from `kernel::testing`'s global one while it is held.
+pub struct TracedWarnings {
+    caught: Arc<Mutex<Vec<Logged>>>,
+    _default: tracing::subscriber::DefaultGuard,
+}
+
+impl TracedWarnings {
+    #[must_use]
+    pub fn start() -> Self {
+        // `kernel::testing`'s global subscriber first, unless a test set it
+        // already: while tracing-core knows of one subscriber only, it asks
+        // a call site that a thread reaches first only that thread's
+        // default, and keeps the answer. A test on another thread that
+        // logs this crate's warning first would then turn it off for good,
+        // for this one too.
+        drop(kernel::testing::TracedErrors::start());
+        let caught = Arc::new(Mutex::default());
+        let default = tracing::subscriber::set_default(Warnings(caught.clone()));
+        Self {
+            caught,
+            _default: default,
+        }
+    }
+
+    /// Each event caught so far, oldest first.
+    pub fn events(&self) -> Vec<Logged> {
+        self.caught.lock().unwrap().clone()
+    }
+
+    /// The events caught so far that say `message`.
+    pub fn saying(&self, message: &str) -> Vec<Logged> {
+        self.events()
+            .into_iter()
+            .filter(|event| event.message == message)
+            .collect()
+    }
+}
+
+struct Warnings(Arc<Mutex<Vec<Logged>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn register_callsite(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if self.enabled(metadata) {
+            tracing::subscriber::Interest::always()
+        } else {
+            tracing::subscriber::Interest::never()
+        }
+    }
+
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event()
+            && *metadata.level() <= tracing::Level::WARN
+            && metadata.target().starts_with("identity_application")
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(Logged {
+            level: *event.metadata().level(),
+            message: fields.message,
+            fields: fields.others,
+        });
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[derive(Default)]
+struct Fields {
+    message: String,
+    others: BTreeMap<String, String>,
+}
+
+impl tracing::field::Visit for Fields {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.others
+            .insert(field.name().to_owned(), value.to_owned());
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        let value = format!("{value:?}");
+        if field.name() == "message" {
+            self.message = value;
+        } else {
+            self.others.insert(field.name().to_owned(), value);
+        }
+    }
+}
+
 /// A list of revoked tokens that notes how long it is asked to keep each
-/// principal on it, and passes every call on to `inner`.
+/// principal and session on it, and passes every call on to `inner`.
 pub struct NotedRevocations {
     inner: Arc<dyn RevokedTokens>,
     principals: Mutex<Vec<(Uuid, TimeDelta)>>,
+    sessions: Mutex<Vec<(Vec<SessionId>, TimeDelta)>>,
 }
 
 impl NotedRevocations {
@@ -421,6 +587,7 @@ impl NotedRevocations {
         Self {
             inner,
             principals: Mutex::default(),
+            sessions: Mutex::default(),
         }
     }
 
@@ -428,6 +595,12 @@ impl NotedRevocations {
     /// in order.
     pub fn principals(&self) -> Vec<(Uuid, TimeDelta)> {
         self.principals.lock().unwrap().clone()
+    }
+
+    /// The sessions of each call that asked it to keep sessions on the
+    /// list, with for how long, in order.
+    pub fn sessions(&self) -> Vec<(Vec<SessionId>, TimeDelta)> {
+        self.sessions.lock().unwrap().clone()
     }
 }
 
@@ -442,6 +615,7 @@ impl RevokedTokens for NotedRevocations {
         sessions: &[SessionId],
         ttl: TimeDelta,
     ) -> Result<(), AppError> {
+        self.sessions.lock().unwrap().push((sessions.to_vec(), ttl));
         self.inner.revoke_sessions(sessions, ttl).await
     }
 
@@ -541,6 +715,8 @@ pub struct Harness {
     /// The service accounts and their secrets.
     pub store: InMemoryServiceAccountStore,
     pub grants: Arc<Grants>,
+    /// The jobs that the use cases queued.
+    pub jobs: Arc<FakeJobs>,
     passwords: Arc<CountingPasswords>,
     /// No limit at all, so that a test may try a flow as often as it
     /// likes: [`Harness::accounts_limited`] and
@@ -558,6 +734,7 @@ impl Harness {
         let authorizer = Arc::new(FakeAuthorizer::allow_all());
         let store = InMemoryServiceAccountStore::default();
         let grants = Arc::new(Grants::default());
+        let jobs = Arc::new(FakeJobs::new());
         let passwords = Arc::new(CountingPasswords::new());
         let credentials = InMemoryCredentialRepository::default();
         let refresh = InMemoryRefreshTokenRepository::default();
@@ -577,6 +754,7 @@ impl Harness {
             changes: Arc::new(store.clone()),
             grants: grants.clone(),
             revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
+            jobs: jobs.clone(),
             attempts: Arc::new(InMemoryAttemptLimiter::default()),
             clock: Arc::new(FixedClock(now)),
         };
@@ -591,6 +769,7 @@ impl Harness {
             authorizer,
             store,
             grants,
+            jobs,
             passwords,
             limits,
             ports,
@@ -702,14 +881,84 @@ impl Harness {
             .unwrap()
     }
 
-    /// The same use cases and stores, with a list of revoked tokens that
-    /// cannot be reached.
-    pub fn with_revocations_unreachable(&self) -> IdentityUseCases {
+    /// The same use cases and stores, with `revoked` as their list of
+    /// revoked tokens.
+    pub fn with_revoked_tokens(&self, revoked: Arc<dyn RevokedTokens>) -> IdentityUseCases {
         let ports = IdentityPorts {
-            revoked_tokens: Arc::new(UnreachableRevokedTokens),
+            revoked_tokens: revoked,
             ..self.ports.clone()
         };
         IdentityUseCases::new(&ports, SessionSettings::default(), &self.limits)
+    }
+
+    /// The same use cases and stores, with a list of revoked tokens that
+    /// cannot be reached.
+    pub fn with_revocations_unreachable(&self) -> IdentityUseCases {
+        self.with_revoked_tokens(Arc::new(UnreachableRevokedTokens))
+    }
+
+    /// The same use cases and stores, with a list of revoked tokens that
+    /// refuses to write, as a Redis server whose ACL stopped allowing the
+    /// list's script, and still reads.
+    pub fn with_revocations_refused(&self) -> IdentityUseCases {
+        self.with_revoked_tokens(self.refusing_writes())
+    }
+
+    /// A list of revoked tokens that refuses to write, as
+    /// [`with_revocations_refused`](Self::with_revocations_refused)'s does,
+    /// and notes each write it is asked for, so that a test can count the
+    /// tries: give it to [`with_revoked_tokens`](Self::with_revoked_tokens).
+    pub fn refusing_writes(&self) -> Arc<NotedRevocations> {
+        Arc::new(NotedRevocations::new(Arc::new(RefusingWrites(
+            self.ports.revoked_tokens.clone(),
+        ))))
+    }
+
+    /// What each `identity:ListRevokedTokens` job queued so far carries,
+    /// oldest first. Fails if any other job was queued.
+    pub fn revocations_to_list(&self) -> Vec<RevocationToList> {
+        self.jobs
+            .enqueued()
+            .into_iter()
+            .map(|job| {
+                assert_eq!(job.kind(), LIST_REVOKED_TOKENS);
+                Job::new(Uuid::nil(), job.kind(), job.payload(), 1, self.now)
+                    .payload()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// Runs each `identity:ListRevokedTokens` job queued so far, once, at
+    /// the harness's time, on its list of revoked tokens, as a worker does
+    /// once the list answers.
+    pub async fn run_listing_jobs(&self) {
+        let handler =
+            ListRevokedTokens::new(self.ports.revoked_tokens.clone(), self.ports.clock.clone());
+        for job in self.jobs.enqueued() {
+            assert_eq!(job.kind(), LIST_REVOKED_TOKENS);
+            handler
+                .handle(&Job::new(
+                    Uuid::now_v7(),
+                    job.kind(),
+                    job.payload(),
+                    1,
+                    self.now,
+                ))
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The session of a token that the use cases signed.
+    pub fn session_of(&self, access_token: &str) -> Uuid {
+        self.ports
+            .access_tokens
+            .read(access_token)
+            .expect("a token the use cases signed")
+            .session
+            .expect("a session's token")
+            .as_uuid()
     }
 
     /// The same use cases and stores, with a list of revoked tokens whose
