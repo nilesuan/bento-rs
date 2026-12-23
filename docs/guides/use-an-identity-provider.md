@@ -188,7 +188,7 @@ The API does not hear of it. To shut them out:
 
    - Give it each of their subjects that you know of. A subject is their ID at the provider, as the claim that `AUTH_OIDC_SUBJECT_CLAIM` names gives it: with the settings above, `oid` for Entra ID, `uid` for Okta, and `sub` for the others. With any other ID of theirs, the query finds nobody, though they have a user here.
    - It lists every identity that leads to those users, so perhaps one that you did not know of: block that one too, in step 2. One of another issuer, such as a former provider's, lets nobody in any more.
-   - Where people may also come as themselves, not for their company, leave out an account that is theirs to keep: these steps end it, and what it owns with it. Take away the roles, groups and policies that it has for the company instead. If signing in through the company leads to it too, stop that at the provider, not here, where that identity's next call can link it again. Where their own identity has another subject from then on, as one that Auth0 [unlinks](https://auth0.com/docs/manage-users/user-accounts/user-account-linking/unlink-user-accounts) from a primary identity does, link that subject here before they use it ([Bring existing users along](#bring-existing-users-along)).
+   - Leave out an account that is theirs to keep, where people may also come as themselves, not for their company. It has [steps of its own](#when-they-keep-an-account-of-their-own).
 
    ```sh
    # Once, with an admin's token: the policy.
@@ -204,7 +204,7 @@ The API does not hear of it. To shut them out:
 
    An identity that the query does not find has no user here yet, but a token it already has can still make one, which may do what every signed-in user may. So run the query again as soon as step 2 is done, and again until that token has expired, which takes as long as your provider lets a token live, a day by default at Auth0, and give each user it finds the policy.
 
-   If they could change who may do what here, as an admin can, read what they changed too: `GET /api/v1/audit/changes?actor=<user_id>&limit=100`, then each next page with `&after=<nextCursor>`. Their changes stay until you undo them, such as a role they gave another account, or a policy they widened. If one of them let someone else change who may do what, read what that account changed, the same way.
+   If they could change who may do what here, as an admin can, read what they changed too: `GET /api/v1/audit/changes?actor=<user_id>&limit=100`, then each next page with `&after=<nextCursor>`. Their changes stay until you undo them, such as a role they gave another account, or a policy they widened. If one of them let someone else change who may do what, read what that account changed, the same way. Where its record names no `principalId`, as for a widened policy, read every change since then instead, without `actor`.
 
 2. **Block each of their identities at the provider in `AUTH_OIDC_ISSUER`**: the one that comes through their company, and any other, such as one with Google, or one that the query listed. Where blocking does not end its sessions and refresh tokens there, end those too. Where that provider is not the company's own, do so even if the company has removed them: the company's provider no longer signs them in, but yours may go on renewing the tokens of a sign-in it already has. While the company's provider would still sign them in, block them rather than delete them, or yours lets them in again.
 
@@ -212,7 +212,16 @@ The API does not hear of it. To shut them out:
 
 3. **Delete their users here**, if what they own should go too, once the last token they were given has expired ([Delete a user](#delete-a-user)). Nothing undoes this step, and it takes away the policy of step 1 as well. So while the company's provider would still sign them in, leave their identities blocked at the provider, rather than delete them there first. As long as a user is here, its address stays taken: the next person to whom the company gives it is refused here, with `users.email_taken`.
 
-What this section says of Keycloak was tried on 2026-12-23, with Keycloak 26.8.4 and a second realm in the company's place, and so were the three steps above, for someone with two users here, and a third identity that only the query named. Once the company had disabled them, Keycloak went on renewing their token, and this server took it, until they had the policy of step 1: then the same token was refused. What this section says of the other providers comes from their own pages, and was not tried.
+### When they keep an account of their own
+
+Where people may also come as themselves, not for their company, one of the users that the query finds may be theirs to keep. The steps above would end it, and what it owns with it. So leave it, and their own identity, out of them. Instead:
+
+1. **Take away what it has for the company**: its roles, groups and policies. If it could change who may do what here, read what it changed, as step 1 above says.
+2. **Stop the company's way in at the provider**, if it leads to this account too. Where the company's identity and their own are one user there, unlink them first, then block the company's alone: blocking the user they share shuts out both. In Keycloak, the company's then has no user until it signs in again, and the steps above are for that one. Deleting its link here does not stop it: its next call can link it again.
+3. **Link their own identity here, if its subject has changed**, as Auth0 changes that of one that it [unlinks](https://auth0.com/docs/manage-users/user-accounts/user-account-linking/unlink-user-accounts) from a primary identity ([Bring existing users along](#bring-existing-users-along)). Do it before they use it: its first call could make another user, and then it cannot be linked.
+4. **Change its address here, if that is the company's**, to one of their own, in lower case, in `users.users`: no call of this API does. While this account has it, the next person to whom the company gives it is refused here, with `users.email_taken`.
+
+What this section says of Keycloak was tried on 2026-12-23, with Keycloak 26.8.4 and a second realm in the company's place, and so were the steps above: for someone with two users here, and a third identity that only the query named, and for two people who keep an account. Once the company had disabled the first of them, Keycloak went on renewing their token, and this server took it, until they had the policy that denies everything: then the same token was refused. What this section says of the other providers comes from their own pages, and was not tried.
 
 ## Users and their identities
 
