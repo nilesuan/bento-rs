@@ -102,12 +102,13 @@
 //! `use` or a re-export of another crate's, or a module that a build may leave
 //! out or read from another file, but for the module that the path is written
 //! in and those around it, which each build that compiles the path has; a
-//! method that the caller's module cannot name, which Rust passes over; and
-//! one that only a trait gives, or an `impl` that names its type with type
-//! arguments, even a generic use case's own `impl<R: Repository> GetOrder<R>`,
-//! though each value of `Self` has its methods: the check does not compare the
-//! type arguments of `impl`s. Nor does an `impl` that names its type without
-//! them, `impl GetOrder`, give methods that every value of it has, unless the
+//! field or a method that the caller's module cannot name, which Rust passes
+//! over for one that `Deref` or a trait gives; and a method that only a trait
+//! gives, or one of an `impl` that names its type with type arguments, even a
+//! generic use case's own `impl<R: Repository> GetOrder<R>`, though each value
+//! of `Self` has its methods: the check does not compare the type arguments of
+//! `impl`s. Nor does an `impl` that names its type without them, `impl
+//! GetOrder`, give methods that every value of it has, unless the
 //! check has read the type's declaration, a struct, an enum or a union of the
 //! crate, and it has no type or const parameters, lifetimes aside, and unless
 //! the `impl` has no `where` clause and no bounds: with `struct GetOrder<R =
@@ -153,19 +154,30 @@
 //! from Kelvin.rs: the first `#[path]` that it is given, in the order they are
 //! written after `cfg_attr`s gave theirs, or its usual place, `x.rs` or
 //! `x/mod.rs`, and in any build without `test`, each file that some such build
-//! may read it from. Where such a build reads it from a file that is not
-//! there, the check refuses its `mod`, as rustc fails that build (E0583), and
-//! so it does where its name, or that of an inline module whose directory
-//! holds it, is not all ASCII: rustc names the file, or the directory, after
-//! the name's NFC, which the check does not do. Which builds read a module
-//! from a place it tells from the `cfg`s and `cfg_attr`s of the `mod` and of
-//! the modules and files around it, as it tells which versions of a function
-//! a build has, below, and past ten options it takes the place as read. Each
-//! inline module around a `mod` multiplies the places that it may be read
-//! from by the directories that the inline module's `cfg_attr`s may give it:
-//! past 1024 places, as many as ten `cfg_attr`s on their own options give,
-//! the check tries none, and refuses the `mod`, as it cannot tell which file
-//! a build reads.
+//! may read it from, and no other: not the stub for tests at the usual place
+//! of `#[cfg_attr(not(test), path = "real.rs")] mod m;`. As rustc 1.97.0 and
+//! 1.100.1 do, it joins a `#[path]` to the directory of the file that declares
+//! the `mod`, or of the inline module around it, and an inline module's own
+//! `#[path]` too: in a/b.rs, which rustc reads for the `mod b;` of a.rs, the
+//! `mod inner;` of `#[path = "x"] mod inline { … }` is in a/x/inner.rs, and
+//! that of `mod inline { … }` in a/b/inline/inner.rs, as b/ comes in only
+//! before the first inline module without a `#[path]`, or a `mod` outside
+//! them. Where such a build reads a module from a file that is not there, the
+//! check refuses its `mod`, as rustc fails that build (E0583), and so it does
+//! where its name, or that of an inline module whose directory holds it, is
+//! not all ASCII: rustc names the file, or the directory, after the name's
+//! NFC, which the check does not do. Which builds read a module from a place
+//! it tells from the `cfg`s and `cfg_attr`s of the `mod` and of the modules
+//! and files around it, as it tells which versions of a function a build has,
+//! below, and past ten options it takes the place as read. Each inline module
+//! around a `mod` multiplies the places that it may be read from by the
+//! directories that the inline module's `cfg_attr`s may give it, and each
+//! `mod` on its way from the crate's root by the places that its own may give
+//! it: past 1024 places, as many as ten `cfg_attr`s on their own options give,
+//! the check tries none, and refuses the `mod`, as it cannot tell which file a
+//! build reads. A chain of files that each choose the next with two
+//! `cfg_attr`s, and so three places, the usual one too, is refused at its
+//! seventh `mod`, at once.
 //!
 //! It reads the items of each module that a build without `test` compiles,
 //! at the module's top level and in the modules declared inline there:
@@ -381,10 +393,11 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              arguments, a `where` clause or bounds, where the type is a struct, an enum or a \
              union declared without type or const parameters, lifetimes aside, and that takes \
              `self`, `&self` or `&mut self` as the caller does, for a call on `self`, or as the \
-             field passes it, for a call through a field: `self` or `&self` on a field typed \
-             `GetOrder`, even where the caller takes `&mut self`, `&self` on a `&GetOrder` or an \
-             `Arc<GetOrder>`, and `&mut self` on a `&mut GetOrder`, which Rust runs whatever \
-             trait's method of its name the type has, but for one that takes a field typed \
+             field passes it, for a call through a field that the caller can name: `self` or \
+             `&self` on a field typed `GetOrder`, even where the caller takes `&mut self`, \
+             `&self` on a `&GetOrder` or an `Arc<GetOrder>`, and `&mut self` on a `&mut \
+             GetOrder`, which Rust runs whatever trait's method of its name the type has, but \
+             for one that takes a field typed \
              `GetOrder` by value, before its `&self`, and one that an `Arc` has; or ask in the \
              use case itself. An `Arc`, a `Box` or an `Rc` counts only as std's, written from the root, \
              `::std::sync::Arc<GetOrder>`, or after a `use` of it that every build has, as \
@@ -4641,10 +4654,10 @@ impl<'a> GetInvoice<'a> {{
         for advice in [
             "as `check(&mut self)` for `self.check(…)` in a `&self` method, or for \
              `self.get_order.check(…)` on a field typed `GetOrder`, whatever the caller takes",
-            "for a call on `self`, or as the field passes it, for a call through a field: `self` \
-             or `&self` on a field typed `GetOrder`, even where the caller takes `&mut self`, \
-             `&self` on a `&GetOrder` or an `Arc<GetOrder>`, and `&mut self` on a `&mut \
-             GetOrder`",
+            "for a call on `self`, or as the field passes it, for a call through a field that the \
+             caller can name: `self` or `&self` on a field typed `GetOrder`, even where the caller \
+             takes `&mut self`, `&self` on a `&GetOrder` or an `Arc<GetOrder>`, and `&mut self` \
+             on a `&mut GetOrder`",
             "An `Arc`, a `Box` or an `Rc` counts only as std's, written from the root, \
              `::std::sync::Arc<GetOrder>`, or after a `use` of it that every build has, as `use \
              std::sync::Arc;`, the prelude's `Box` too: `use std::boxed::Box;`.",

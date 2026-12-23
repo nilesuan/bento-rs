@@ -443,8 +443,8 @@ pub enum Build<'a> {
     /// Any build without `test`, as `cargo build` makes one, whatever else
     /// it sets: what only a build with `test` compiles is left out, and what
     /// a `cfg` on any other option gives, such as a feature or the target's,
-    /// is read, since some build sets it. A module's files are looked for
-    /// wherever such a build can put them.
+    /// is read, since some build sets it. A module's files are looked for,
+    /// and read, only where such a build can put them.
     OutsideTests,
 }
 
@@ -806,10 +806,11 @@ const OPTIONS: usize = 10;
 /// How many places [`Walk::places`] tries for a module: those that its own
 /// attributes may give it, in each directory that the inline modules around
 /// its `mod` may be in, which each multiplies by those that its own
-/// attributes may give it. Past them it tries none, and does not tell where
-/// rustc reads the module from ([`Missing::many`]), as [`one_always`] does
-/// not tell past [`OPTIONS`] options: as many as ten `cfg_attr`s on their
-/// own options give.
+/// attributes may give it, for each place of the file that declares it,
+/// which the `mod`s on its way from the root multiply alike. Past them it
+/// tries none, and does not tell where rustc reads the module from
+/// ([`Missing::many`]), as [`one_always`] does not tell past [`OPTIONS`]
+/// options: as many as ten `cfg_attr`s on their own options give.
 pub(crate) const PLACES: usize = 1 << OPTIONS;
 
 /// Whether every build without `test` keeps one of the items whose
