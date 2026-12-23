@@ -32,7 +32,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033 and 0100 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039 |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted |
-| [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0096 and 0104 |
+| [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0096, 0104 and 0113 |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted |
 | [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043 and 0053 |
@@ -119,6 +119,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0104](0104-run-every-modules-cache-server-without-cluster-mode.md) | Run every module's cache server without cluster mode | accepted |
 | [0105](0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md) | Keep the server's login from turning off the refusal to edit records of changes, with a migration role | accepted |
 | [0107](0107-refuse-stds-own-io-in-inner-layers.md) | Refuse std's own I/O in inner layers, with an ast-grep rule | accepted |
+| [0113](0113-size-each-database-pool-and-run-behind-a-pooler.md) | Size each database pool by its own variable, and let a connection pooler stand in front of Postgres | accepted |
 | [0117](0117-ship-bento-as-packages.md) | Ship Bento as packages that a project installs and upgrades, instead of a template that it copies | accepted; amended by 0121 |
 | [0119](0119-lock-one-existing-table-against-reads-in-each-migration.md) | Lock one existing table against reads in each migration, and list the merged migrations that break a rule newer than they are | accepted |
 | [0121](0121-let-no-package-upgrade-lose-anything-in-silence.md) | Let no upgrade of Bento's packages lose anything in silence, and try it before publishing | accepted |

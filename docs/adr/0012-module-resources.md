@@ -5,6 +5,7 @@
 - Amended by [0042](0042-erase-a-user-in-every-module.md): users can be deleted, so the cache of customers that exist, the example below, can keep a deleted user as a customer until the entry expires, within ten minutes
 - Amended by [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md): only a command that gets no answer pauses a cache server; one that the server refuses, such as an ACL's `NOPERM`, fails alone, and is logged at WARN once every 5 seconds at most
 - Amended by [0104](0104-run-every-modules-cache-server-without-cluster-mode.md): every module's cache server runs without cluster mode, so MemoryDB, which the alternatives below name, is not supported, nor is ElastiCache Serverless or a cluster of several shards
+- Amended by [0113](0113-size-each-database-pool-and-run-behind-a-pooler.md): each variable that names a database gets one that sizes its pool, where the consequences below give every pool one size
 
 ## Context
 

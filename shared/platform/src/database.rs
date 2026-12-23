@@ -1,6 +1,6 @@
 //! Postgres: a module's database, pools, and the migration runner.
 
-use std::{mem, num::NonZeroU32, time::Duration};
+use std::{mem, num::NonZeroU32, str::FromStr as _, time::Duration};
 
 use kernel::{
     AppError, Author, Change, ChangeFilter, Direction, Page, PageRequest, TimeAndId, Timestamp,
@@ -10,7 +10,9 @@ use sqlx::{
     encode::IsNull,
     error::BoxDynError,
     migrate::{MigrateError, Migrator},
-    postgres::{PgArgumentBuffer, PgPoolOptions, PgTypeInfo, PgValueFormat, PgValueRef},
+    postgres::{
+        PgArgumentBuffer, PgConnectOptions, PgPoolOptions, PgTypeInfo, PgValueFormat, PgValueRef,
+    },
     types::Uuid,
 };
 use time::{OffsetDateTime, macros::format_description};
@@ -60,11 +62,18 @@ impl From<PgPool> for Database {
 
 /// A pool for `url` that connects on first use. Fails only if the URL is
 /// not a valid connection string; [`ping`] it to know that it answers.
+///
+/// A connection pooler, such as PgBouncer, may stand between the pool and
+/// Postgres (ADR 0113). So connections start without `extra_float_digits`,
+/// which sqlx sets by default and PgBouncer refuses unless it is told to
+/// ignore it. Since Postgres 12, a float is written with every digit it
+/// needs without it.
 pub fn pool(url: &str, max_connections: NonZeroU32) -> Result<PgPool, sqlx::Error> {
-    PgPoolOptions::new()
+    let options = PgConnectOptions::from_str(url)?.extra_float_digits(None);
+    Ok(PgPoolOptions::new()
         .max_connections(max_connections.get())
         .acquire_timeout(Duration::from_secs(5))
-        .connect_lazy(url)
+        .connect_lazy_with(options))
 }
 
 /// The advisory lock that a process holds while it migrates a database, so
@@ -601,9 +610,49 @@ pub async fn list_changes(
 #[cfg(test)]
 mod tests {
     use kernel::CursorKey as _;
+    use tokio::{io::AsyncReadExt as _, net::TcpListener};
     use uuid::Uuid;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_connection_starts_with_only_what_a_pooler_takes() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let url = format!("postgres://bento@{address}/app?sslmode=disable");
+        let pool = pool(&url, NonZeroU32::MIN).unwrap();
+        let connecting = tokio::spawn(async move { pool.acquire().await.map(drop) });
+
+        // The first message: its length, itself included, the protocol's
+        // version, then each parameter's name and value. A zero ends each
+        // of these, and the list.
+        let (mut connection, _) = server.accept().await.unwrap();
+        let length = connection.read_u32().await.unwrap();
+        assert_eq!(connection.read_u32().await.unwrap(), 0x0003_0000);
+        let mut parameters = vec![0; usize::try_from(length).unwrap() - 8];
+        connection.read_exact(&mut parameters).await.unwrap();
+        connecting.abort();
+        let words: Vec<&str> = str::from_utf8(&parameters)
+            .unwrap()
+            .split_terminator('\0')
+            .collect();
+        let mut names: Vec<&str> = words.as_chunks().0.iter().map(|[name, _]| *name).collect();
+        names.sort_unstable();
+
+        // PgBouncer keeps track of these, and refuses a connection that
+        // sets another, such as extra_float_digits, unless
+        // `ignore_startup_parameters` names it: check a new one there.
+        assert_eq!(
+            names,
+            [
+                "DateStyle",
+                "TimeZone",
+                "client_encoding",
+                "database",
+                "user"
+            ]
+        );
+    }
 
     fn sql(page: &PageRequest, filtered: bool) -> String {
         let mut query = QueryBuilder::new("SELECT * FROM orders");

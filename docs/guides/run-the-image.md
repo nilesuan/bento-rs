@@ -118,6 +118,10 @@ spec:
           readinessProbe:
             httpGet: { path: /health/ready, port: 8080 }
             periodSeconds: 5
+            # The server waits up to 5 seconds for its databases, then logs
+            # which one did not answer. By default, Kubernetes gives up
+            # after 1 second, and nothing says why.
+            timeoutSeconds: 6
           livenessProbe:
             httpGet: { path: /health/live, port: 8080 }
           resources:
@@ -136,7 +140,7 @@ spec:
   - **MemoryDB** cannot keep it either, though it uses `noeviction` by default ([parameters](https://docs.aws.amazon.com/memorydb/latest/devguide/parametergroups.redis.html)): every MemoryDB cluster is split into shards, and its endpoint speaks the cluster protocol ([components](https://docs.aws.amazon.com/memorydb/latest/devguide/components.html), [connecting](https://docs.aws.amazon.com/memorydb/latest/devguide/nodes-connecting.html)). Give the identity module a node-based ElastiCache cluster, as above, through `IDENTITY_CACHE_URL`.
   - **A restart, a failover or a restore** of that server, whatever it kept, begins the list again by itself: each access token issued before gets one 401, and its client refreshes ([ADR 0099](../adr/0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md)). So the list needs no persistence, and nothing has to be deleted afterwards, but where the server never stopped and still lacks what was revoked last: a virtual machine that was put back to a snapshot of its memory, or a primary that was cut off and replaced, and takes over again without having copied its replacement's data. Delete `identity:revoked:began` there, as when moving the list ([RB-07](../product/runbook.md#rb-07-a-dependency-is-down)). After a failover, the URL must lead to the new primary, as a primary endpoint or a proxy does: each instance connects again once a replica answers it. While the new primary refuses writes, as with fewer replicas than its `min-replicas-to-write`, a client may refresh once for each instance, and signing in and out fail; on one that has no list yet, such as a new server, every request with an access token fails too. The server's `run_id` shows which run of it answers. Redis and Valkey draw it at random as they start; a service that keeps the same one through a restart or a failover cannot keep the list. Redis says that the `INFO` of Redis Software has [other fields](https://redis.io/docs/latest/commands/info/) than its own: before you rely on such a server, start `serve` against it, and see that the `run_id` changes when it fails over.
   - **Moving the list** to another server, through `IDENTITY_CACHE_URL`, or back: stop every instance of `serve` and `work`, wait a minute, delete `identity:revoked:began` on the server they move to, then start them on it. Supply any password through `REDISCLI_AUTH` so others on the machine cannot read it in the command arguments; unset it if there is no password. For a TCP destination, set `URL` to its cache URL without its username, password and `@` separator, and without its query string, from the `?` on: `redis-cli` would read a query left after a host as part of the host's name. Change `valkey://` to `redis://` and `valkeys://` to `rediss://`, keeping the host, port and database. Over TLS (`rediss://`), use the `redis-cli` of Redis 8.12 or later, which checks that the server's certificate names the host it connects to. An earlier one checks only that an authority it trusts signed the certificate, so a machine between you and the server that holds such a certificate for any other name could take the password: run an earlier one only from a machine on the server's own private network. Run `redis-cli -u "$URL" --user "$CACHE_USER" DEL identity:revoked:began` with the configured ACL username in `CACHE_USER`; omit `--user "$CACHE_USER"` if no username is configured. For a Unix socket URL (`unix://`, `redis+unix://` or `valkey+unix://`), on a machine that can access the destination socket, set `SOCKET` to its decoded socket path and `CACHE_DB` to its decoded `db` query parameter, or `0` if absent. Use the decoded `user` and `pass` query parameters for `CACHE_USER` and `REDISCLI_AUTH` when configured, and run `redis-cli -s "$SOCKET" -n "$CACHE_DB" --user "$CACHE_USER" DEL identity:revoked:began`; omit `--user "$CACHE_USER"` if no username is configured. The first instance to start then writes the key again, with the time on its clock, and every token issued before is refused once, and clients refresh. That holds only while the instances' clocks agree to within the minute you waited, as the list already assumes: a token that an instance whose clock ran ahead signed before the stop could carry a later time than the key, and if it was signed out only on the server they left, it would work until it expires. Keep their clocks in sync, as with NTP. Before restarting, run the same command on the writer with `EXISTS` in place of `DEL`. It must print `0`: anything else means that the key is still there, so don't start them, but check `URL` and delete it again. After startup, run the same command with `GET` to check that the value is the Unix timestamp, in seconds, when the first instance began the list again. A failover to a replica that the deletion had not reached needs no more: another run of the server answers there, so the list begins again. If you delete it while instances are running, tokens issued within the relative clock skew before deletion may still work until they expire. Don't roll the change out while instances still run: instances on the two servers would serve at once, and a token signed out through one would still work through the other until it expires ([RB-07](../product/runbook.md#rb-07-a-dependency-is-down)). Deleting the key is what keeps a server that held the list before, and has run since, as on a move back, from missing what was signed out meanwhile: on any other, the list begins again anyway. Deleting `identity:revoked:began` does not reset attempt counts. On a previously used destination, existing `identity:attempts:<hex>` keys remain until their windows expire, and callers who have reached a limit may still be refused until then. `AUTH_LIMIT_WINDOW_SECS` defaults to 900 seconds (15 minutes).
-- **Migrations.** Run `migrate` as a Job, with the same image, digest and security context, before each rollout. Where it connects as a role of its own, the Job takes that role's database URLs from a Secret of its own ([two database roles](../product/build-and-deployment.md#two-database-roles)).
+- **Migrations.** Run `migrate` as a Job, with the same image, digest and security context, before each rollout, and on Postgres itself where a [connection pooler](#5-put-a-connection-pooler-in-front-of-postgres) stands in front of it. Where it connects as a role of its own, the Job takes that role's database URLs from a Secret of its own ([two database roles](../product/build-and-deployment.md#two-database-roles)).
 - **Workers.** A Deployment for `bento work` takes the same spec, with `args: ["work"]`, and the probes on a port of its own, which no Service exposes. Liveness fails when the job worker or the notification worker is stuck or has stopped. Readiness fails when a database does not answer, until the job worker's first claim reaches the queue, and whenever its last claim failed, so a rollout of workers that cannot reach the queue stops. While every slot runs a job, the worker claims nothing, and readiness keeps the answer of its last claim until a slot frees, within the longest job's timeout:
 
   ```yaml
@@ -154,6 +158,7 @@ spec:
                 value: "8081"
             readinessProbe:
               httpGet: { path: /health/ready, port: 8081 }
+              timeoutSeconds: 6
             livenessProbe:
               httpGet: { path: /health/live, port: 8081 }
               periodSeconds: 10
@@ -161,6 +166,90 @@ spec:
 - **Checked** on 2026-12-06 with Docker, not in Kubernetes, on an image of this guide's branch: `docker stop` on `serve` got 503 from `/health/ready`, and 200 from `/health/live` and `/graphql`, for 5 seconds, then exit 0; `work` with `APP_HEALTH_PORT=8081` answered 200 on both probes and 404 on the API, and exited 0 on `docker stop`.
 - **Unsigned images.** To have the cluster refuse images this workflow did not sign, use an admission policy, such as Sigstore's policy-controller or Kyverno, with the identity from step 1.
 
-## 4. Build it yourself
+## 4. Count the database's connections
+
+Each `serve` or `work` process keeps one pool of connections for each distinct database URL in its settings. A pool opens connections as queries need them, up to `DATABASE_MAX_CONNECTIONS`, 10 by default, and closes one that has been idle for 10 minutes. `DATABASE_URL` alone makes one pool. `DATABASE_READ_URL`, each `<MODULE>_DATABASE_URL` and each `<MODULE>_DATABASE_READ_URL` makes another when its URL differs from the others.
+
+For each Postgres server, add up the most that may be open at once:
+
+| Who connects | Connections |
+|---|---|
+| `serve` and `work`, of the old release and the new one | processes × their URLs on this server × `DATABASE_MAX_CONNECTIONS` |
+| `migrate` | 1 for each of its URLs on this server |
+| One-off commands, people, backups, monitoring | what you allow them, such as 5 |
+
+The sum must fit in what Postgres takes: `max_connections`, 100 by default, less `superuser_reserved_connections`, 3 by default, and `reserved_connections`, 0 by default ([Postgres](https://www.postgresql.org/docs/current/runtime-config-connection.html)). A managed service may set others: ask it with `SHOW max_connections;`.
+
+- **A rollout counts twice.** A rolling update starts new pods without waiting for the old ones to end ([Kubernetes](https://www.kubernetes.dev/resources/keps/5882/)), and an old one keeps its connections until it exits, within `terminationGracePeriodSeconds`. With an autoscaler, count the most replicas it may start.
+- **For example,** the two pods of section 3, on one database: (2 old + 2 new) × 1 × 10, then 1 and 5, is 46 of 97. With two pods of `work` as well, it is 86 of 97; with four of each, 166, which does not fit.
+- **When it does not fit, make the pools smaller first.** Queries here are short, and requests take turns: 180 requests, 60 at once, took at most 0.71 s with a pool of 1, and 0.48 s with a pool of 10. A pool larger than what Postgres takes is worse than a small one: with 9 connections to be had, 12 of 60 requests failed after 5 seconds with a pool of 20, and none with a pool of 5. When many processes still do not fit, put a [connection pooler](#5-put-a-connection-pooler-in-front-of-postgres) in front.
+- **Workers share the pools of `serve`,** unless `APP_RUN_WORKERS=false`. Each job holds a connection while its statement runs or waits for a lock, so up to `JOBS_CONCURRENCY` of them, 8 by default, and the email being sent holds one more. Keep `DATABASE_MAX_CONNECTIONS` above their sum by what requests need: while 8 jobs waited for a lock, 40 of 200 requests failed in a pool of 8, and none in a pool of 10. Or run `work` in a Deployment of its own, as in section 3, with `APP_RUN_WORKERS=false` on `serve`: its jobs then take no connection from requests.
+
+[RB-07](../product/runbook.md#rb-07-a-dependency-is-down) says how to tell that a pool is full, and what to do. [ADR 0113](../adr/0113-size-each-database-pool-and-run-behind-a-pooler.md) says how these numbers were measured, and why there is no other setting.
+
+## 5. Put a connection pooler in front of Postgres
+
+A pooler takes the connections of every process, and lends them fewer connections of its own to Postgres. Use one when section 4's sum does not fit. Whichever you use:
+
+- **`migrate` connects to Postgres itself,** never through the pooler. Its Job takes its database URLs from a Secret of its own, as with [two database roles](../product/build-and-deployment.md#two-database-roles). It holds locks in its session, which a pooler gives to others: run through PgBouncer while others used it, `migrate` waited for a lock that it had left on another connection, and the next one waited for it too, even straight to Postgres ([RB-01](../product/runbook.md#rb-01-deploy-a-new-version-and-apply-migrations) says how to free it).
+- **Everything else connects to the pooler:** `serve`, `work` and the other one-off commands, with `DATABASE_RUN_MIGRATIONS=false`.
+
+### PgBouncer
+
+Use 1.26.2 or later: before it, in transaction mode, one user could run SQL as another (CVE-2026-145683, [changelog](https://www.pgbouncer.org/changelog.html)). Support for the prepared statements that the server sends came in 1.21.
+
+```ini
+[databases]
+* = host=postgres.internal port=5432
+
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = 6432
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+; Who may use its console: `psql -h <host> -p 6432 -U operator pgbouncer`.
+admin_users = operator
+; Lends a connection for one transaction at a time.
+pool_mode = transaction
+; At least section 4's sum for `serve` and `work`: a client past it is
+; refused at once.
+max_client_conn = 500
+; Connections to Postgres, for each pair of user and database. They count
+; toward its max_connections, in place of those of `serve` and `work`.
+default_pool_size = 20
+; The server prepares its statements, so never 0. This is the default.
+max_prepared_statements = 200
+; By default, connections to PgBouncer are in clear, and its own to
+; Postgres may be, or may reach another server.
+client_tls_sslmode = require
+client_tls_cert_file = /etc/pgbouncer/server.pem
+client_tls_key_file = /etc/pgbouncer/server.key
+server_tls_sslmode = verify-full
+server_tls_ca_file = /etc/pgbouncer/postgres-ca.pem
+```
+
+- **The URLs** name PgBouncer, with `?sslmode=verify-full`, and with `&sslrootcert=<file>` where an authority of your own signed its certificate, and need nothing else for PgBouncer. Without `sslmode`, the server connects in clear when PgBouncer offers no TLS.
+- **What a session needs goes on the role,** not in the URL: PgBouncer refuses a URL with `options=-c%20statement_timeout%3D5s`, while `ALTER ROLE <role> SET statement_timeout = '5s'` works through it. It then holds for every session of the role. So where `migrate` connects as the same one, give `migrate`'s own URL, which goes to Postgres itself, `options=-c%20statement_timeout%3D0`: else a long index build, or a wait for another `migrate`, stops there.
+- **A replica** takes a line of its own in `[databases]`, which `DATABASE_READ_URL` names, or its URL names it directly.
+- **After a migration that changes the columns that a statement returns,** run `RECONNECT;` on PgBouncer's console, as its [configuration page](https://www.pgbouncer.org/config.html) says. The template's own migrations only add, and its statements name their columns, so they need none.
+- **Session mode,** PgBouncer's default, works too, but saves little: it lends a connection for as long as a pool keeps its own open. Statement mode does not work, since the server uses transactions.
+
+`/health/ready` still says whether Postgres answers, since it asks through PgBouncer. A PgBouncer whose own connections are all busy looks to the server like a full pool ([RB-07](../product/runbook.md#rb-07-a-dependency-is-down)).
+
+### RDS Proxy
+
+NOT RUN: this is what AWS's pages, read on 2026-12-23, ask for.
+
+- **It lends each connection for a transaction,** unless the client leaves state in its session, which [pins](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html) the connection to that client. `serve` and `work` send nothing on AWS's list of what pins, but that list does not mention how the jobs module begins some transactions, with `BEGIN; SET LOCAL …` in one message. A project's own statement pins when its text is over 16 KB. Watch the CloudWatch metric `DatabaseConnectionsCurrentlySessionPinned`: when most connections are pinned, the proxy saves little.
+- **A replica:** for RDS DB instances with read replicas, a proxy serves the writer alone ([limits](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy.html)), so `DATABASE_READ_URL` names the replica's own endpoint.
+- **Its share of `max_connections`** is a setting of its target group, `MaxConnectionsPercent`: leave room beside it for `migrate` and for people.
+
+**Checked** on 2026-12-23, by hand, not in CI, on a debug build of this guide's branch, with PostgreSQL 18.7 and PgBouncer 1.26.2 in Docker:
+
+- **With PgBouncer's settings as above,** but for its names, 200 clients and 5 connections to Postgres: `migrate` ran straight to Postgres. Through PgBouncer, `serve` signed a user up, placed and listed orders over REST and GraphQL, then answered 300 such requests, 60 at once, and ran the jobs that send an email and erase a user.
+- **With Postgres paused behind PgBouncer,** `/health/ready` answered 503 after 5 seconds, and 200 once Postgres ran again.
+- **Not checked:** RDS Proxy, an earlier PgBouncer, and Kubernetes.
+
+## 6. Build it yourself
 
 `docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t bento .` builds from the same pinned base images as a release, and names the commit in the binary's telemetry and Sentry release, as CI and a release do ([name the commit](observability.md#name-the-commit)). Without the argument, the binary names no commit. CI builds and scans the image on every change that can change it. A release, run by a version tag (`git tag v0.1.0 && git push origin v0.1.0`), builds from nothing, scans, publishes and signs ([`release.yml`](../../.github/workflows/release.yml)). The first release of a private repository needs a signing key first, kept in the `release` environment alone: section 7 of the [new project guide](new-project.md#7-protect-the-repository) sets it, and says what a private repository on GitHub Free does instead.
