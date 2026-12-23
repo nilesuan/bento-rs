@@ -115,12 +115,17 @@ pub struct InMemoryBlobStore {
 }
 
 impl InMemoryBlobStore {
-    /// Whether it holds no content at all.
-    pub fn is_empty(&self) -> bool {
+    /// How many contents it holds.
+    pub fn len(&self) -> usize {
         self.blobs
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
+            .len()
+    }
+
+    /// Whether it holds no content at all.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

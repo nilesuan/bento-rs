@@ -26,7 +26,7 @@ modules/<module>/
 2. **Infrastructure**: implement new port methods in every adapter of the port (`postgres.rs`, `memory.rs`, and for contents also `local.rs` and `s3.rs`). Add a migration if the schema changes.
 3. **Application**: add `src/<verb_noun>.rs` with a `VerbNoun` struct, `new(…)` and `async fn execute(&self, actor: &Actor, …) -> Result<_, AppError>` that checks the actor first (rule 13), plus unit tests that use the in-memory adapters and `kernel::testing::FakeAuthorizer`: what the use case asks (`asked()`), and what a caller gets when the answer is no (403, or the 404 of someone's data; 401 when anonymous). Register it in `<Module>UseCases`.
 4. **API**: add a handler in `rest.rs` (take `CurrentActor`, or `CurrentUser` before the `Bytes` body extractor for a handler that reads a large body, so a caller who is not a user is refused before the body is read, as the file upload handler does ([ADR 0097](../docs/adr/0097-refuse-an-upload-with-no-user-before-reading-its-body.md)); `#[utoipa::path]`, `routes!`), a field in `graphql.rs` (use `graphql_actor(ctx)`) and wire types in `dto.rs` (`ToSchema`).
-5. **Tests**: end to end in `server/tests/api/`. A new port method gets checks in the port's contract, `infrastructure/tests/contract.rs`, which runs them against every adapter, Postgres included.
+5. **Tests**: end to end in `server/tests/api/`, with a row in its `refusals.rs` for each action that the new route and field ask for. A new port method gets checks in the port's contract, `infrastructure/tests/contract.rs`, which runs them against every adapter, Postgres included.
 6. If the API changed, run `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` and commit what it rewrites.
 
 Walkthrough with code: [docs/guides/add-a-use-case.md](../docs/guides/add-a-use-case.md).
@@ -50,7 +50,7 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 
 ## Add an action or a policy
 
-1. Declare the action in the checking module's `domain/src/authorization.rs` (`pub const EXPORT_ORDERS: Action = Action::new("orders:ExportOrders");`), add it to `MODULE_ACCESS.actions`, and ask for it in the use case. A new kind of resource goes in `resource_types`, with a function that names one with `kernel::urn`; a new fact that policies may test goes in `condition_keys`.
+1. Declare the action in the checking module's `domain/src/authorization.rs` (`pub const EXPORT_ORDERS: Action = Action::new("orders:ExportOrders");`), add it to `MODULE_ACCESS.actions`, ask for it in the use case, and add its row to `server/tests/api/refusals.rs`: CI fails without one. A new kind of resource goes in `resource_types`, with a function that names one with `kernel::urn`; a new fact that policies may test goes in `condition_keys`.
 2. To let users do it by default, allow it in a built-in policy: a JSON file in `domain/policies/`, listed in `MODULE_ACCESS.policies` with the roles it is attached to (`attach_to`). Every signed-in user holds `authenticated`, every service account `service`, and callers without a token `anonymous`. The next startup installs the change. Admins hold `AdministratorAccess`, which allows everything.
 3. The rest is run-time data. Admins write policies, roles and groups, attach policies to them and to principals, give roles, and fill groups, through the API ([its routes](../docs/architecture.md#http-surface)) or `bento grant-role`. Changes apply from the caller's next request.
 
