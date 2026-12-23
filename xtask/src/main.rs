@@ -36,8 +36,9 @@ commands:
                   `cargo test`
   copy-dependencies <checkout>
                   copy the dependencies that this checkout has compiled to
-                  the build folder of another, such as a new worktree, which
-                  then compiles only the workspace's own crates (ADR 0114)
+                  the empty build folder of another, such as a new worktree,
+                  which then compiles only the workspace's own crates
+                  (ADR 0114)
   integrations    list the integrations: the services that some tests need,
                   and the files whose change calls for their tests
     --check [<cargo test options>]
@@ -144,13 +145,6 @@ fn usage() -> ExitCode {
 /// not `workspace_root`'s: that is the one where xtask itself was compiled.
 fn copy_dependencies(checkout: &str) -> ExitCode {
     match xtask::dependencies::copy(Path::new("."), Path::new(checkout)) {
-        Ok(copied) if copied.packages == 0 => {
-            println!(
-                "dependencies: none to copy, {} has all that this checkout compiled",
-                copied.to.display()
-            );
-            ExitCode::SUCCESS
-        }
         Ok(copied) => {
             println!(
                 "dependencies: {} copied to {} ({:.1} GB)",

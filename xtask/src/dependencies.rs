@@ -5,27 +5,26 @@
 //!
 //! Each checkout keeps a build folder of its own. In one that two share,
 //! Cargo takes what it compiled of the first's code for the second's, and a
-//! test passes on code that it never read: Cargo names the workspace's own
-//! crates alike in every checkout, and compiles one again only when a file of
-//! it is newer than the build. So a package is copied only when its code is
-//! the same in both: a registry or git serves it, and everything that it
-//! depends on.
+//! test passes on code that it never read: Cargo knows a package in a folder
+//! of the checkout by its path from the workspace's root, which is the same in
+//! both, and compiles it again only when a file of it is newer than the build.
+//! So what was compiled from a file of the checkout is not copied. Everything
+//! else, Cargo knows by its full path, where both find the same files.
 //!
-//! Two builds of the same code can differ too, by the path of a file that a
+//! What was compiled with a package that is not copied, Cargo compiles again:
+//! in the other checkout, that package's build is missing, or newer.
+//!
+//! Two builds of the same files can differ too, by the path of a file that a
 //! build script wrote, and rustc refuses to use one where a crate was
-//! compiled with the other. So nothing is copied beside a dependency that the
-//! other checkout compiled itself.
+//! compiled with the other. So a copy is made only where nothing is compiled
+//! yet, and nothing is added to it later.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
     fs::{self, File, TryLockError},
-    io,
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
-use crate::metadata::cargo_metadata;
+use crate::metadata::{Metadata, cargo_metadata};
 
 /// Where Cargo keeps what it compiles with the dev profile, which `build`,
 /// `test`, `clippy` and `run` use: in a build folder, a folder for each
@@ -36,8 +35,8 @@ const COMPILED: &str = "debug/build";
 /// The file that Cargo locks while it builds there.
 const LOCK: &str = "debug/.cargo-build-lock";
 
-/// Where a copy is made, before it moves to its place whole: Cargo then
-/// never finds half of one, even after a run that was stopped.
+/// Where the copy is made, before it moves to its place whole: Cargo then
+/// never finds half of it, even after a run that was stopped.
 const COPYING: &str = "debug/copying";
 
 /// What [`copy`] copied.
@@ -45,190 +44,215 @@ const COPYING: &str = "debug/copying";
 pub struct Copied {
     /// The build folder that it copied to.
     pub to: PathBuf,
-    /// How many packages it copied something of.
+    /// How many packages it copied.
     pub packages: usize,
     /// How many bytes their files hold.
     pub bytes: u64,
 }
 
 /// Copies what the checkout that holds `from` has compiled of its
-/// dependencies to the build folder of the one that holds `to`, but what an
-/// earlier copy put there.
+/// dependencies to the build folder of the one that holds `to`.
 ///
 /// Fails when both build in one folder, while something builds in either, and
-/// when the other compiled one of the dependencies itself.
+/// when something is compiled in the other already.
 pub fn copy(from: &Path, to: &Path) -> Result<Copied, String> {
-    let from = Checkout::read(from)?;
-    let to = Checkout::read(to)?;
-    if real(&from.build) == real(&to.build) {
+    let from = cargo_metadata(from)?;
+    let to = cargo_metadata(to)?;
+    if real(&from.build_directory) == real(&to.build_directory) {
         return Err(format!(
             "{} and {} build in one folder, {}, where Cargo takes what it compiled of one's \
              code for the other's, and a test can pass on code that it never read. Give each \
              its own: unset CARGO_TARGET_DIR, and `target-dir` and `build-dir` in Cargo's \
              configuration files.",
-            from.root.display(),
-            to.root.display(),
-            from.build.display()
+            from.workspace_root.display(),
+            to.workspace_root.display(),
+            from.build_directory.display()
         ));
     }
 
-    let compiled = from.build.join(COMPILED);
-    let packages: Vec<&String> = from
-        .same_everywhere
-        .intersection(&to.same_everywhere)
-        .filter(|name| compiled.join(name).is_dir())
-        .collect();
+    let compiled = from.build_directory.join(COMPILED);
+    let nothing_compiled = format!(
+        "nothing that another checkout can use is compiled in {}: run `cargo build --workspace` \
+         in {} first, with Cargo 1.100 or later",
+        compiled.display(),
+        from.workspace_root.display()
+    );
+    if !compiled.is_dir() {
+        return Err(nothing_compiled);
+    }
+    let _reading = lock(&from.build_directory, File::try_lock_shared)?;
+    let mut packages = Vec::new();
+    for package in entries(&compiled)? {
+        let folder = compiled.join(&package);
+        if folder.is_dir() && is_the_same_elsewhere(&folder, &from)? {
+            packages.push(package);
+        }
+    }
     if packages.is_empty() {
+        return Err(nothing_compiled);
+    }
+
+    create_build_folder(&to.build_directory)?;
+    let _writing = lock(&to.build_directory, File::try_lock)?;
+    let there = to.build_directory.join(COMPILED);
+    if there.is_dir() && !entries(&there)?.is_empty() {
         return Err(format!(
-            "no dependency of {} is compiled in {}: run `cargo build --workspace` in {} first, \
-             with Cargo 1.100 or later",
-            to.root.display(),
-            compiled.display(),
-            from.root.display()
+            "something is compiled in {} already, and a copy from {} may not fit beside it: run \
+             `cargo clean` in {} first",
+            there.display(),
+            from.workspace_root.display(),
+            to.workspace_root.display()
         ));
     }
 
-    let _reading = lock(&from.build, File::try_lock_shared)?;
-    create_build_folder(&to.build)?;
-    let _writing = lock(&to.build, File::try_lock)?;
-    let copying = to.build.join(COPYING);
+    let copying = to.build_directory.join(COPYING);
     // What a run that was stopped left.
     let _ = fs::remove_dir_all(&copying);
-
-    let there = to.build.join(COMPILED);
-    let compared = compare(&packages, &compiled, &there).map_err(|err| {
-        let (from, to) = (compiled.display(), there.display());
-        format!("could not compare {from} with {to}: {err}")
-    })?;
-    if let Some(example) = compared.compiled_by_both.first()
-        && !compared.missing.is_empty()
-    {
-        return Err(format!(
-            "{to} compiled dependencies itself that {from} compiled too: {count}, such as \
-             {example}. What {from} compiled with its own may not fit those. Run `cargo clean` in \
-             {to} first, to copy every dependency, or build there without a copy.",
-            count = compared.compiled_by_both.len(),
-            from = from.root.display(),
-            to = to.root.display()
-        ));
-    }
-
-    let mut copied = Copied {
-        to: to.build,
-        packages: compared.missing.len(),
-        bytes: 0,
-    };
-    for (package, folders) in compared.missing {
-        for folder in folders {
-            let path = Path::new(package).join(folder);
-            copied.bytes += copy_folder(&compiled.join(&path), &there.join(&path), &copying)
-                .map_err(|err| {
-                    let _ = fs::remove_dir_all(&copying);
-                    format!("could not copy {package} to {}: {err}", there.display())
-                })?;
-        }
-    }
-    Ok(copied)
-}
-
-/// A checkout, and where it builds.
-struct Checkout {
-    root: PathBuf,
-    /// `target`, unless a setting of Cargo's names another folder.
-    build: PathBuf,
-    /// The packages of its `Cargo.lock` that [`same_everywhere`] names.
-    same_everywhere: BTreeSet<String>,
-}
-
-impl Checkout {
-    /// The checkout that holds `dir`.
-    fn read(dir: &Path) -> Result<Self, String> {
-        let metadata = cargo_metadata(dir)?;
-        let lockfile = metadata.workspace_root.join("Cargo.lock");
-        let text = fs::read_to_string(&lockfile)
-            .map_err(|err| format!("could not read {}: {err}", lockfile.display()))?;
-        Ok(Self {
-            root: metadata.workspace_root,
-            build: metadata.build_directory,
-            same_everywhere: same_everywhere(&text),
-        })
-    }
-}
-
-/// The names of the packages in `lockfile`, a `Cargo.lock`, whose code is the
-/// same in every checkout: a registry or git serves them, and everything that
-/// they depend on.
-///
-/// The others are in a folder, as the workspace's own are, or are built with
-/// one that is, as a `[patch]` can make them. Where several packages share a
-/// name, one of them in a folder is enough to leave the name out.
-fn same_everywhere(lockfile: &str) -> BTreeSet<String> {
-    let packages = packages(lockfile);
-    let mut in_a_folder: BTreeSet<&str> = packages
+    let bytes = packages
         .iter()
-        .filter(|package| !package.fetched)
-        .map(|package| package.name)
-        .collect();
-    loop {
-        let before = in_a_folder.len();
-        for package in &packages {
-            if package
-                .dependencies
-                .iter()
-                .any(|name| in_a_folder.contains(name))
+        .map(|package| copy_folder(&compiled.join(package), &copying.join(package)))
+        .sum::<Result<u64, String>>()
+        .and_then(|bytes| {
+            fs::rename(&copying, &there)
+                .map(|()| bytes)
+                .map_err(|err| format!("could not move the copy to {}: {err}", there.display()))
+        })
+        .inspect_err(|_| {
+            let _ = fs::remove_dir_all(&copying);
+        })?;
+    Ok(Copied {
+        to: to.build_directory,
+        packages: packages.len(),
+        bytes,
+    })
+}
+
+/// Whether another checkout can use what is in `package`, the folder of one
+/// package in [`COMPILED`], as if it had compiled that itself.
+///
+/// It can't when the package was compiled from a file of `checkout`. Rustc and
+/// the build scripts tell: each package in a folder of the checkout is, one of
+/// the workspace's own or one that stands in for a dependency, by a `[patch]`
+/// or a `paths` override, and so is a dependency that looks for a file of the
+/// workspace that uses it. `Cargo.lock` does not tell: it never names an
+/// override, nor a patch that is gone since the build.
+///
+/// Nor when a build script wrote where the checkout is, which would lead back
+/// to it.
+fn is_the_same_elsewhere(package: &Path, checkout: &Metadata) -> Result<bool, String> {
+    let is_of_the_checkout = |file: &str| {
+        let file = Path::new(file);
+        file.starts_with(&checkout.workspace_root) && !file.starts_with(&checkout.build_directory)
+    };
+    let mut has_sources = false;
+    for way in entries(package)? {
+        let way = package.join(way);
+        let (run, out) = (way.join("run"), way.join("out"));
+        if run.is_dir() {
+            // What the script told Cargo: `cargo::rerun-if-changed=<path>`, or
+            // `cargo::rustc-link-search=native=<path>`. There is no such file
+            // when it failed, or when the build stopped before it ran.
+            let told = run.join("stdout");
+            let told = if told.is_file() {
+                read(&told)?
+            } else {
+                String::new()
+            };
+            if told.split(['=', '\n']).any(is_of_the_checkout)
+                || names_the_checkout(&out, checkout)?
             {
-                in_a_folder.insert(package.name);
+                return Ok(false);
+            }
+        } else if out.is_dir() {
+            for file in entries(&out)?.iter().filter(|name| name.ends_with(".d")) {
+                // Rustc writes it for `make`: each file that it read has a
+                // line of its own, which ends in a colon, with a `\` before
+                // each space. Cargo has it name a package in a folder of the
+                // checkout from there.
+                let text = read(&out.join(file))?.replace("\\ ", " ");
+                let lines = text.lines().filter(|line| !line.starts_with('#'));
+                for source in lines.filter_map(|line| line.strip_suffix(':')) {
+                    if Path::new(source).is_relative() || is_of_the_checkout(source) {
+                        return Ok(false);
+                    }
+                    has_sources = true;
+                }
             }
         }
-        if in_a_folder.len() == before {
-            break;
+    }
+    Ok(has_sources)
+}
+
+/// Whether what a build script wrote to `folder`, at any depth, holds the path
+/// of `checkout` or of its build folder, or a link, which may lead there.
+fn names_the_checkout(folder: &Path, checkout: &Metadata) -> Result<bool, String> {
+    let paths = [&checkout.workspace_root, &checkout.build_directory];
+    for entry in entries(folder)? {
+        let entry = folder.join(entry);
+        let found = if entry.is_symlink() {
+            true
+        } else if entry.is_dir() {
+            names_the_checkout(&entry, checkout)?
+        } else {
+            let text = read(&entry)?;
+            paths
+                .iter()
+                .any(|path| text.contains(&*path.to_string_lossy()))
+        };
+        if found {
+            return Ok(true);
         }
     }
-    packages
-        .iter()
-        .map(|package| package.name)
-        .filter(|name| !in_a_folder.contains(name))
-        .map(str::to_owned)
+    Ok(false)
+}
+
+/// Copies the folder `from` to `to`, and returns how many bytes its files
+/// hold. Each file keeps the time that it was last changed: Cargo compiles
+/// again what is older than what it was built from.
+fn copy_folder(from: &Path, to: &Path) -> Result<u64, String> {
+    fs::create_dir_all(to).map_err(|err| format!("could not create {}: {err}", to.display()))?;
+    let mut bytes = 0;
+    for entry in entries(from)? {
+        let (from, to) = (from.join(&entry), to.join(&entry));
+        if from.is_dir() {
+            bytes += copy_folder(&from, &to)?;
+            continue;
+        }
+        let copy = || {
+            let changed = fs::metadata(&from)?.modified()?;
+            let bytes = fs::copy(&from, &to)?;
+            File::open(&to)?.set_modified(changed)?;
+            Ok(bytes)
+        };
+        bytes += copy().map_err(|err: std::io::Error| {
+            format!(
+                "could not copy {} to {}: {err}",
+                from.display(),
+                to.display()
+            )
+        })?;
+    }
+    Ok(bytes)
+}
+
+/// The names of what is in `folder`.
+fn entries(folder: &Path) -> Result<Vec<String>, String> {
+    let error = |err| format!("could not list {}: {err}", folder.display());
+    fs::read_dir(folder)
+        .map_err(error)?
+        .map(|entry| {
+            let name = entry.map_err(error)?.file_name();
+            name.into_string()
+                .map_err(|name| format!("{} in {} is not UTF-8", name.display(), folder.display()))
+        })
         .collect()
 }
 
-/// A package of a `Cargo.lock`.
-struct Package<'a> {
-    name: &'a str,
-    /// Whether a registry or git serves it. One in a folder has no `source`.
-    fetched: bool,
-    /// The names of the packages that it is built with.
-    dependencies: Vec<&'a str>,
-}
-
-/// Reads the packages of `lockfile`, where Cargo writes each value on a line
-/// of its own, a package's name first.
-fn packages(lockfile: &str) -> Vec<Package<'_>> {
-    let mut packages: Vec<Package<'_>> = Vec::new();
-    // `[[patch.unused]]` lists packages too, but ones that nothing uses.
-    let mut listed = false;
-    for line in lockfile.lines() {
-        if line.starts_with('[') {
-            listed = line == "[[package]]";
-        } else if !listed {
-            continue;
-        } else if let Some(name) = line.strip_prefix("name = ") {
-            packages.push(Package {
-                name: name.trim_matches('"'),
-                fetched: false,
-                dependencies: Vec::new(),
-            });
-        } else if let Some(package) = packages.last_mut() {
-            if line.starts_with("source = ") {
-                package.fetched = true;
-            } else if let Some(dependency) = line.strip_prefix(" \"") {
-                // `"name",`, or `"name version",` where several share it.
-                let name = dependency.split(['"', ' ']).next();
-                package.dependencies.extend(name);
-            }
-        }
-    }
-    packages
+/// The text of `file`, which need not be UTF-8.
+fn read(file: &Path) -> Result<String, String> {
+    fs::read(file)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .map_err(|err| format!("could not read {}: {err}", file.display()))
 }
 
 /// `path` without the links on its way, or as it is while nothing is there.
@@ -238,7 +262,7 @@ fn real(path: &Path) -> PathBuf {
 
 /// Creates `build`, a build folder, unless it is there, with the tag that
 /// Cargo gives one, which says to leave it out of backups
-/// (<https://bford.info/cachedir/>), and the folder of what is compiled.
+/// (<https://bford.info/cachedir/>), and the folder of the dev profile.
 fn create_build_folder(build: &Path) -> Result<(), String> {
     let create = || {
         if !build.exists() {
@@ -248,9 +272,9 @@ fn create_build_folder(build: &Path) -> Result<(), String> {
                 "Signature: 8a477f597d28d172789f06886806bc55\n",
             )?;
         }
-        fs::create_dir_all(build.join(COMPILED))
+        fs::create_dir_all(build.join("debug"))
     };
-    create().map_err(|err| format!("could not create {}: {err}", build.display()))
+    create().map_err(|err: std::io::Error| format!("could not create {}: {err}", build.display()))
 }
 
 /// Takes Cargo's lock on `build`, a build folder, until the file is dropped,
@@ -271,174 +295,5 @@ fn lock(build: &Path, take: fn(&File) -> Result<(), TryLockError>) -> Result<Fil
             build.display()
         )),
         Err(TryLockError::Error(err)) => Err(format!("could not lock {}: {err}", path.display())),
-    }
-}
-
-/// What one checkout has compiled of some packages, beside what another has.
-struct Compared<'a> {
-    /// What only the first has, by package: the names of its folders.
-    missing: BTreeMap<&'a str, Vec<OsString>>,
-    /// The packages that each compiled for itself in the same way, so that
-    /// their files were written at other times. A copy keeps the times.
-    compiled_by_both: BTreeSet<&'a str>,
-}
-
-/// Compares what `from` and `to`, two checkouts' [`COMPILED`], hold of
-/// `packages`.
-fn compare<'a>(packages: &[&'a String], from: &Path, to: &Path) -> io::Result<Compared<'a>> {
-    let mut compared = Compared {
-        missing: BTreeMap::new(),
-        compiled_by_both: BTreeSet::new(),
-    };
-    for &package in packages {
-        for folder in fs::read_dir(from.join(package))? {
-            let folder = folder?.file_name();
-            let path = Path::new(package).join(&folder);
-            if !to.join(&path).exists() {
-                compared.missing.entry(package).or_default().push(folder);
-            } else if contents(&from.join(&path))? != contents(&to.join(&path))? {
-                compared.compiled_by_both.insert(package);
-            }
-        }
-    }
-    Ok(compared)
-}
-
-/// What `folder` holds, at any depth, by its path from there: for a file, the
-/// time that it was last changed.
-fn contents(folder: &Path) -> io::Result<BTreeMap<PathBuf, Option<SystemTime>>> {
-    let mut contents = BTreeMap::new();
-    let mut folders = vec![PathBuf::new()];
-    while let Some(parent) = folders.pop() {
-        for entry in fs::read_dir(folder.join(&parent))? {
-            let path = parent.join(entry?.file_name());
-            let metadata = fs::metadata(folder.join(&path))?;
-            let changed = if metadata.is_dir() {
-                folders.push(path.clone());
-                None
-            } else {
-                Some(metadata.modified()?)
-            };
-            contents.insert(path, changed);
-        }
-    }
-    Ok(contents)
-}
-
-/// Copies the folder `from` to `to`, by way of `copying`, and returns how many
-/// bytes its files hold. Each file keeps the time that it was last changed:
-/// Cargo compiles again what is older than what it was built from.
-fn copy_folder(from: &Path, to: &Path, copying: &Path) -> io::Result<u64> {
-    fs::create_dir_all(copying)?;
-    let mut bytes = 0;
-    // A folder comes before what it holds.
-    for (path, changed) in contents(from)? {
-        let copy = copying.join(&path);
-        let Some(changed) = changed else {
-            fs::create_dir(copy)?;
-            continue;
-        };
-        bytes += fs::copy(from.join(path), &copy)?;
-        File::open(copy)?.set_modified(changed)?;
-    }
-    if let Some(package) = to.parent() {
-        fs::create_dir_all(package)?;
-    }
-    fs::rename(copying, to)?;
-    Ok(bytes)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::same_everywhere;
-
-    /// A `Cargo.lock` as Cargo writes it: `app` is the workspace's own, and
-    /// `patched` in a folder too, by a `[patch]` of the one from the registry
-    /// that `uses-it` depends on.
-    const LOCKFILE: &str = r#"# This file is automatically @generated by Cargo.
-# It is not intended for manual editing.
-version = 4
-
-[[package]]
-name = "above-that"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-dependencies = [
- "from-git",
- "uses-it",
-]
-
-[[package]]
-name = "app"
-version = "0.1.0"
-dependencies = [
- "above-that",
- "from-git",
- "twice 1.0.0",
- "twice 2.0.0",
-]
-
-[[package]]
-name = "from-git"
-version = "0.3.0"
-source = "git+https://example.com/from-git?tag=v0.3.0#0123456789abcdef0123456789abcdef01234567"
-
-[[package]]
-name = "from-registry"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-dependencies = [
- "from-git",
-]
-
-[[package]]
-name = "patched"
-version = "1.0.0"
-
-[[package]]
-name = "twice"
-version = "1.0.0"
-
-[[package]]
-name = "twice"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-
-[[package]]
-name = "uses-it"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-dependencies = [
- "patched",
-]
-
-[[package]]
-name = "uses-one-of-two"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-dependencies = [
- "twice 1.0.0",
-]
-
-[[patch.unused]]
-name = "from-registry"
-version = "2.0.0"
-"#;
-
-    #[test]
-    fn only_what_is_fetched_with_all_it_depends_on_is_the_same_everywhere() {
-        let expected = ["from-git", "from-registry"].map(str::to_owned);
-        assert_eq!(same_everywhere(LOCKFILE), expected.into());
-    }
-
-    #[test]
-    fn reads_a_lock_file_with_the_line_breaks_of_windows() {
-        let lockfile = LOCKFILE.replace('\n', "\r\n");
-        assert_eq!(same_everywhere(&lockfile), same_everywhere(LOCKFILE));
     }
 }

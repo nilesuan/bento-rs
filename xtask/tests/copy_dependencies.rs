@@ -1,6 +1,6 @@
 //! `cargo xtask copy-dependencies`, on real checkouts of a small project: the
 //! second compiles no dependency again, and never takes what the first
-//! compiled of its own code for its own.
+//! compiled of its own files for its own.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,6 +9,10 @@ use std::{
     process::Command,
     time::{Duration, SystemTime},
 };
+
+/// The registry's packages in the test's project that hold nothing of the
+/// checkout that compiled them. `keeps-its-path` and `reads-its-user` do.
+const COPIED: [&str; 4] = ["fetched", "replaced", "uses-fetched", "uses-patched"];
 
 /// A folder of a test's own: `crates-io/`, whose crates stand for those of
 /// crates.io, and checkouts of one project beside it. It stays after the
@@ -28,36 +32,59 @@ impl Checkouts {
             directory = "crates-io"
             "#,
         );
-        for (name, dependencies, code) in [
-            // It compiles in what its build script writes, by its path.
-            (
-                "fetched",
-                "",
-                r#"include!(concat!(env!("OUT_DIR"), "/text.rs"));"#,
-            ),
-            // Rustc refuses it beside another build of `fetched` than its own.
-            (
-                "uses-fetched",
-                r#"fetched = "1.0.0""#,
-                "pub fn text() -> &'static str { fetched::TEXT }",
-            ),
-            // What it says is in `patched`, which each checkout has a copy of.
-            (
-                "uses-patched",
-                r#"patched = "1.0.0""#,
-                "pub fn text() -> &'static str { patched::TEXT }",
-            ),
-            ("for-another-platform", "", ""),
-        ] {
-            let path = format!("crates-io/{name}");
-            this.package(&path, "1.0.0", dependencies, code);
-            this.write(&format!("{path}/.cargo-checksum.json"), r#"{"files":{}}"#);
-        }
-        this.write(
-            "crates-io/fetched/build.rs",
-            r#"fn main() {
-                let path = std::env::var("OUT_DIR").unwrap() + "/text.rs";
-                std::fs::write(path, "pub const TEXT: &str = \"fetched\";").unwrap();
+        // Its code is in what its build script writes, so its build differs
+        // by the checkout, and rustc refuses `uses-fetched` beside another
+        // build of it than its own.
+        this.crates_io(
+            "fetched",
+            "",
+            r#"include!(concat!(env!("OUT_DIR"), "/text.rs"));"#,
+        );
+        this.build_script("fetched", r#""pub const TEXT: &str = \"fetched\";""#);
+        this.crates_io(
+            "uses-fetched",
+            r#"fetched = "1.0.0""#,
+            "pub fn text() -> &'static str { fetched::TEXT }",
+        );
+        // Each checkout has a `patched` of its own.
+        this.crates_io(
+            "uses-patched",
+            r#"patched = "1.0.0""#,
+            "pub fn text() -> &'static str { patched::text() }",
+        );
+        // Each checkout has another of these too, which is used when a test
+        // asks for it.
+        this.crates_io(
+            "replaced",
+            "",
+            r#"pub fn text() -> &'static str { "registry" }"#,
+        );
+        // It looks for its build script's folder when it runs.
+        this.crates_io(
+            "keeps-its-path",
+            "",
+            r#"include!(concat!(env!("OUT_DIR"), "/text.rs"));
+            pub fn is_there() -> bool { std::path::Path::new(PATH).is_dir() }"#,
+        );
+        this.build_script(
+            "keeps-its-path",
+            r#"format!("const PATH: &str = {:?};", std::env::var("OUT_DIR").unwrap())"#,
+        );
+        // It looks for a file of the workspace that uses it.
+        this.crates_io(
+            "reads-its-user",
+            "",
+            r#"include!(concat!(env!("OUT_DIR"), "/text.rs"));"#,
+        );
+        this.build_script(
+            "reads-its-user",
+            r#"{
+                let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
+                let root = out.ancestors().find(|path| path.join("name.txt").exists());
+                let file = root.unwrap().join("name.txt");
+                println!("cargo::rerun-if-changed={}", file.display());
+                let name = std::fs::read_to_string(file).unwrap();
+                format!("pub const NAME: &str = {name:?};")
             }"#,
         );
         for checkout in checkouts {
@@ -66,77 +93,40 @@ impl Checkouts {
         this
     }
 
-    /// Writes a checkout whose own code, `app` and `patched`, says its name.
+    /// Writes a checkout whose own code, `app`, `patched` and `replaced`, says
+    /// its name.
     fn checkout(&self, name: &str) {
+        // Where Cargo builds by default, whatever this computer's own
+        // configuration says.
+        self.build_in(name, "target");
         self.write(
             &format!("{name}/Cargo.toml"),
             r#"
             [workspace]
             members = ["app"]
-            exclude = ["patched"]
+            exclude = ["patched", "replaced"]
+            resolver = "3"
             [patch.crates-io]
             patched = { path = "patched" }
             "#,
         );
-        self.write(
-            &format!("{name}/Cargo.lock"),
-            r#"version = 4
-
-[[package]]
-name = "app"
-version = "0.1.0"
-dependencies = [
- "fetched",
- "for-another-platform",
- "uses-fetched",
- "uses-patched",
-]
-
-[[package]]
-name = "fetched"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-
-[[package]]
-name = "for-another-platform"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-
-[[package]]
-name = "patched"
-version = "1.0.0"
-
-[[package]]
-name = "uses-fetched"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-dependencies = [
- "fetched",
-]
-
-[[package]]
-name = "uses-patched"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-dependencies = [
- "patched",
-]
-"#,
-        );
+        self.write(&format!("{name}/name.txt"), name);
         self.package(
             &format!("{name}/app"),
-            "0.1.0",
             r#"
             fetched = "1.0.0"
+            keeps-its-path = "1.0.0"
+            reads-its-user = "1.0.0"
+            replaced = "1.0.0"
             uses-fetched = "1.0.0"
             uses-patched = "1.0.0"
-            [target.'cfg(any())'.dependencies]
-            for-another-platform = "1.0.0"
             "#,
             &format!(
                 r#"pub fn text() -> String {{
+                    assert!(keeps_its_path::is_there());
+                    assert_eq!(reads_its_user::NAME, "{name}");
                     assert_eq!(uses_fetched::text(), fetched::TEXT);
-                    format!("{name} {{}} {{}}", uses_patched::text(), fetched::TEXT)
+                    format!("{name} {{}} {{}}", uses_patched::text(), replaced::text())
                 }}"#
             ),
         );
@@ -144,16 +134,51 @@ dependencies = [
             &format!("{name}/app/src/main.rs"),
             r#"fn main() { println!("{}", app::text()); }"#,
         );
-        self.package(
-            &format!("{name}/patched"),
-            "1.0.0",
-            "",
-            &format!("pub const TEXT: &str = {name:?};"),
+        for own in ["patched", "replaced"] {
+            self.package(
+                &format!("{name}/{own}"),
+                "",
+                &format!("pub fn text() -> &'static str {{ {name:?} }}"),
+            );
+        }
+    }
+
+    /// Has `checkout` build in `folder`.
+    fn build_in(&self, checkout: &str, folder: &str) {
+        self.write(
+            &format!("{checkout}/.cargo/config.toml"),
+            &format!(
+                r#"
+                [build]
+                target-dir = "target"
+                build-dir = "{folder}"
+                "#
+            ),
+        );
+    }
+
+    fn crates_io(&self, name: &str, dependencies: &str, code: &str) {
+        let path = format!("crates-io/{name}");
+        self.package(&path, dependencies, code);
+        self.write(&format!("{path}/.cargo-checksum.json"), r#"{"files":{}}"#);
+    }
+
+    /// Gives a crate of `crates-io` a build script that writes `text`, an
+    /// expression, to `text.rs`.
+    fn build_script(&self, name: &str, text: &str) {
+        self.write(
+            &format!("crates-io/{name}/build.rs"),
+            &format!(
+                r#"fn main() {{
+                    let path = std::env::var("OUT_DIR").unwrap() + "/text.rs";
+                    std::fs::write(path, {text}).unwrap();
+                }}"#
+            ),
         );
     }
 
     /// Writes a package that is named after its folder.
-    fn package(&self, path: &str, version: &str, dependencies: &str, code: &str) {
+    fn package(&self, path: &str, dependencies: &str, code: &str) {
         let name = path.rsplit('/').next().expect("a folder");
         self.write(
             &format!("{path}/Cargo.toml"),
@@ -161,7 +186,7 @@ dependencies = [
                 r#"
                 [package]
                 name = "{name}"
-                version = "{version}"
+                version = "1.0.0"
                 edition = "2024"
                 [dependencies]
                 {dependencies}
@@ -203,7 +228,7 @@ dependencies = [
     fn cargo(&self, checkout: &str, args: &[&str]) -> (String, BTreeSet<String>) {
         let output = self
             .command(checkout, env!("CARGO"), args)
-            .args(["--locked", "--offline"])
+            .arg("--offline")
             .output()
             .expect("cargo runs");
         let log = String::from_utf8(output.stderr).expect("UTF-8");
@@ -226,8 +251,8 @@ dependencies = [
         )
     }
 
-    /// The files that `checkout` has compiled of `package`, with their dates.
-    fn compiled(&self, checkout: &str, package: &str) -> BTreeMap<PathBuf, SystemTime> {
+    /// The files that `checkout` has compiled, by package, with their dates.
+    fn compiled(&self, checkout: &str) -> BTreeMap<String, BTreeMap<PathBuf, SystemTime>> {
         fn add(folder: &Path, root: &Path, files: &mut BTreeMap<PathBuf, SystemTime>) {
             for entry in fs::read_dir(folder).expect("a folder") {
                 let path = entry.expect("an entry").path();
@@ -240,10 +265,15 @@ dependencies = [
             }
         }
         let root = self.0.join(checkout).join("target/debug/build");
-        let root = root.join(package);
-        let mut files = BTreeMap::new();
-        add(&root, &root, &mut files);
-        files
+        let mut packages = BTreeMap::new();
+        for package in fs::read_dir(&root).expect("the build folder") {
+            let package = package.expect("an entry");
+            let mut files = BTreeMap::new();
+            add(&package.path(), &package.path(), &mut files);
+            let name = package.file_name().into_string().expect("UTF-8");
+            packages.insert(name, files);
+        }
+        packages
     }
 }
 
@@ -257,13 +287,22 @@ fn printed(mut command: Command) -> Result<String, String> {
     }
 }
 
+/// Fails unless `command` does, with an error that holds each text of
+/// `expected`.
+fn assert_refused(command: Command, expected: &[&str]) {
+    let error = printed(command).expect_err("a refusal");
+    for expected in expected {
+        assert!(error.contains(expected), "no {expected:?} in {error}");
+    }
+}
+
 fn set<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
     names.map(str::to_owned).into()
 }
 
 /// Whether the Cargo that runs this test lays its build folder out as 1.100
 /// does, which the command reads. A later one that no longer does fails the
-/// test: change the paths in `xtask/src/dependencies.rs`, or drop the command
+/// tests: change the paths in `xtask/src/dependencies.rs`, or drop the command
 /// (ADR 0114).
 fn cargo_is_1_100_or_later() -> bool {
     let version = Command::new(env!("CARGO")).arg("--version").output();
@@ -278,40 +317,33 @@ fn cargo_is_1_100_or_later() -> bool {
 #[test]
 fn another_checkout_compiles_only_its_own_code() {
     let checkouts = Checkouts::new("another-checkout", &["first", "second", "third"]);
-    // `third` compiles its `patched` before `first` compiles what uses its
-    // own, which so looks as if it had been compiled with the third's.
-    checkouts.cargo("third", &["build", "-p", "patched"]);
-    // What a copy that was stopped leaves.
-    checkouts.write("third/target/debug/copying/half", "");
     assert_eq!(
-        checkouts.cargo("first", &["run"]),
-        (
-            "first first fetched\n".to_owned(),
-            set(["app", "fetched", "patched", "uses-fetched", "uses-patched"])
-        )
+        checkouts.cargo("first", &["run"]).0,
+        "first first registry\n"
     );
     if !cargo_is_1_100_or_later() {
-        let error = printed(checkouts.copy("first", "second")).expect_err("a refusal");
-        assert!(error.contains("with Cargo 1.100 or later"), "{error}");
+        assert_refused(
+            checkouts.copy("first", "second"),
+            &["with Cargo 1.100 or later"],
+        );
         return;
     }
     // The command takes this lock, so it must be Cargo's own.
     let lock = checkouts.0.join("first/target/debug/.cargo-build-lock");
     assert!(lock.exists(), "Cargo locks another file while it builds");
 
+    // What a copy that was stopped leaves, and a build that compiled nothing.
+    checkouts.write("second/target/debug/copying/half", "");
+    fs::create_dir(checkouts.0.join("second/target/debug/build")).expect("a folder");
+    let mut expected = checkouts.compiled("first");
+    expected.retain(|package, _| COPIED.contains(&package.as_str()));
+    assert_eq!(expected.len(), COPIED.len());
     for to in ["second", "third"] {
         let copied = printed(checkouts.copy("first", to)).expect("a copy");
-        assert!(copied.starts_with("dependencies: 2 copied to "), "{copied}");
-        for package in ["fetched", "uses-fetched"] {
-            assert_eq!(
-                checkouts.compiled(to, package),
-                checkouts.compiled("first", package)
-            );
-        }
-        let again = printed(checkouts.copy("first", to)).expect("nothing to do");
-        assert!(again.starts_with("dependencies: none to copy"), "{again}");
+        assert!(copied.starts_with("dependencies: 4 copied to "), "{copied}");
+        assert_eq!(checkouts.compiled(to), expected);
     }
-    let tag = fs::read_to_string(checkouts.0.join("second/target/CACHEDIR.TAG"));
+    let tag = fs::read_to_string(checkouts.0.join("third/target/CACHEDIR.TAG"));
     let tag = tag.expect("the tag that Cargo gives a build folder");
     assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
 
@@ -320,94 +352,203 @@ fn another_checkout_compiles_only_its_own_code() {
     assert_eq!(
         checkouts.cargo("second", &["run"]),
         (
-            "second second fetched\n".to_owned(),
-            set(["app", "patched", "uses-patched"])
+            "second second registry\n".to_owned(),
+            set([
+                "app",
+                "keeps-its-path",
+                "patched",
+                "reads-its-user",
+                "uses-patched"
+            ])
         )
     );
+    // Nor does it matter that `patched` is there before what uses it.
+    checkouts.cargo("third", &["build", "-p", "patched"]);
     assert_eq!(
         checkouts.cargo("third", &["run"]),
         (
-            "third third fetched\n".to_owned(),
-            set(["app", "uses-patched"])
+            "third third registry\n".to_owned(),
+            set(["app", "keeps-its-path", "reads-its-user", "uses-patched"])
         )
     );
 }
 
+/// `Cargo.lock` never names an override, nor a patch that is gone, but what
+/// was compiled with one stays in the build folder.
 #[test]
-fn copies_nothing_beside_a_dependency_that_the_other_compiled_itself() {
+fn takes_no_dependency_that_a_folder_of_the_checkout_replaced() {
     if !cargo_is_1_100_or_later() {
         return;
     }
-    let checkouts = Checkouts::new("compiled-by-both", &["first", "second", "third"]);
+    for (test, replace) in [
+        ("override", r#"paths=["replaced"]"#),
+        ("patch", r#"patch.crates-io.replaced.path="replaced""#),
+    ] {
+        let checkouts = Checkouts::new(test, &["first", "second"]);
+        if test == "patch" {
+            checkouts.build_in("first", "../builds/first");
+            checkouts.build_in("second", "../builds/second");
+        }
+        for (checkout, replaced, not_replaced) in [
+            ("first", "first first first\n", "first first registry\n"),
+            (
+                "second",
+                "second second second\n",
+                "second second registry\n",
+            ),
+        ] {
+            let run = ["run", "--config", replace];
+            assert_eq!(checkouts.cargo(checkout, &run).0, replaced, "{test}");
+            assert_eq!(checkouts.cargo(checkout, &["run"]).0, not_replaced);
+            if checkout == "first" {
+                let copied = printed(checkouts.copy("first", "second")).expect("a copy");
+                assert!(copied.starts_with("dependencies: 3 copied to "), "{copied}");
+            }
+        }
+    }
+}
+
+#[test]
+fn copies_only_where_nothing_is_compiled() {
+    if !cargo_is_1_100_or_later() {
+        return;
+    }
+    let checkouts = Checkouts::new("compiled-already", &["first", "second"]);
     checkouts.cargo("second", &["build", "-p", "fetched"]);
     checkouts.cargo("first", &["build"]);
-    checkouts.cargo("third", &["build"]);
-
-    let error = printed(checkouts.copy("first", "second")).expect_err("a refusal");
-    for expected in [
-        "/second compiled dependencies itself",
-        ": 1, such as fetched. ",
-        "Run `cargo clean` in ",
-    ] {
-        assert!(error.contains(expected), "no {expected:?} in {error}");
-    }
-    let compiled = checkouts.0.join("second/target/debug/build");
-    assert!(!compiled.join("uses-fetched").exists());
+    let before = checkouts.compiled("second");
+    let compiled_already = [
+        "something is compiled in ",
+        "/second/target/debug/build already",
+        "run `cargo clean` in ",
+    ];
+    assert_refused(checkouts.copy("first", "second"), &compiled_already);
+    assert_eq!(checkouts.compiled("second"), before);
 
     checkouts.cargo("second", &["clean"]);
-    let copied = printed(checkouts.copy("first", "second")).expect("a copy");
-    assert!(copied.starts_with("dependencies: 2 copied to "), "{copied}");
+    printed(checkouts.copy("first", "second")).expect("a copy");
+    assert_refused(checkouts.copy("first", "second"), &compiled_already);
     assert_eq!(
-        checkouts.cargo("second", &["run"]),
-        (
-            "second second fetched\n".to_owned(),
-            set(["app", "patched", "uses-patched"])
-        )
+        checkouts.cargo("second", &["run"]).0,
+        "second second registry\n"
     );
+}
 
-    // It has all that a copy would bring.
-    let nothing = printed(checkouts.copy("first", "third")).expect("nothing to do");
-    assert!(
-        nothing.starts_with("dependencies: none to copy"),
-        "{nothing}"
-    );
+/// The texts are as rustc and the build scripts of real packages write them.
+#[test]
+fn leaves_out_what_leads_back_to_the_checkout() {
+    let checkouts = Checkouts::new("leads back", &["first", "second"]);
+    let full = |path: &str| checkouts.0.join(path).display().to_string();
+    // It builds outside, where the path of what it compiled is not its own.
+    checkouts.build_in("first", &full("build"));
+    let fetched = "build/debug/build/fetched";
+    let (first, out) = (full("first"), full(fetched) + "/4567/out");
+    let refused = || {
+        assert_refused(
+            checkouts.copy("first", "second"),
+            &["nothing that another checkout can use is compiled in "],
+        );
+    };
+    for (file, leads_back, does_not) in [
+        // The files that rustc read.
+        (
+            "0123/out/fetched.d",
+            "patched/src/lib.rs:\n".to_owned(),
+            "/crates-io/fetched/src/lib.rs:\n".to_owned(),
+        ),
+        (
+            "0123/out/fetched.d",
+            format!(
+                "/crates-io/fetched/src/lib.rs:\n{}/name.txt:\n",
+                first.replace(' ', "\\ ")
+            ),
+            format!("/crates-io/fetched/src/lib.rs:\n{out}/text.rs:\n\n# env-dep:OUT_DIR={out}:\n"),
+        ),
+        // What a build script told Cargo.
+        (
+            "4567/run/stdout",
+            format!("cargo:rerun-if-changed={first}/name.txt\n"),
+            "cargo:rerun-if-changed=build.rs\n".to_owned(),
+        ),
+        (
+            "4567/run/stdout",
+            format!("cargo::rustc-link-search=native={first}/lib\n"),
+            format!("cargo::rustc-link-search=native={out}/lib\n"),
+        ),
+        // What it wrote.
+        (
+            "4567/out/cmake/cache.txt",
+            format!("FOLDER={first}/lib\n"),
+            "FOLDER=build\n".to_owned(),
+        ),
+        (
+            "4567/out/pages.rs",
+            format!("#[folder = \"{out}/pages\"]\n"),
+            "#[folder = \"pages\"]\n".to_owned(),
+        ),
+    ] {
+        let file = format!("{fetched}/{file}");
+        checkouts.write(&file, &leads_back);
+        refused();
+        checkouts.write(&file, &does_not);
+    }
+    #[cfg(unix)]
+    {
+        let link = out + "/link";
+        std::os::unix::fs::symlink("cmake", &link).expect("a link");
+        refused();
+        fs::remove_file(link).expect("remove the link");
+    }
+    // Neither a script that a build stopped before, nor what another program
+    // left, is in the way.
+    fs::create_dir_all(checkouts.0.join(fetched).join("89ab/run")).expect("a folder");
+    fs::create_dir(checkouts.0.join(fetched).join("89ab/out")).expect("a folder");
+    checkouts.write("build/debug/build/.DS_Store", "");
+    let copied = printed(checkouts.copy("first", "second")).expect("a copy");
+    assert!(copied.starts_with("dependencies: 1 copied to "), "{copied}");
 }
 
 #[test]
 fn says_why_it_copies_nothing() {
     let checkouts = Checkouts::new("nothing-copied", &["first", "second"]);
-    let refused = |command, expected: &[&str]| {
-        let error = printed(command).expect_err("a refusal");
-        for expected in expected {
-            assert!(error.contains(expected), "no {expected:?} in {error}");
-        }
-    };
     let to_second = || checkouts.copy("first", "second");
-    let uncompiled = [
-        "no dependency of ",
+    let nothing_compiled = [
+        "nothing that another checkout can use is compiled in ",
         "run `cargo build --workspace` in ",
         "/first first",
     ];
-    refused(to_second(), &uncompiled);
+    assert_refused(to_second(), &nothing_compiled);
+    // As Cargo laid it out before 1.100.
+    checkouts.write("first/target/debug/build/fetched-0123/out/text.rs", "");
+    assert_refused(to_second(), &nothing_compiled);
     assert!(!checkouts.0.join("second/target").exists());
 
     let one_folder = ["build in one folder", "unset CARGO_TARGET_DIR"];
     let mut command = to_second();
-    command.env("CARGO_TARGET_DIR", checkouts.0.join("shared"));
-    refused(command, &one_folder);
+    for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+        command.env(name, checkouts.0.join("shared"));
+    }
+    assert_refused(command, &one_folder);
 
-    // A dependency that the first has compiled, and the other project has not.
-    checkouts.write("first/target/debug/build/fetched/0123/out/a", "a");
-    checkouts.package("other", "0.1.0", "[workspace]", "");
-    checkouts.write("other/Cargo.lock", "[[package]]\nname = \"other\"\n");
-    refused(checkouts.copy("first", "other"), &uncompiled);
-
+    let compiled = "first/target/debug/build/fetched/0123/out";
+    checkouts.write(&format!("{compiled}/fetched.d"), "/fetched/lib.rs:\n");
     #[cfg(unix)]
     {
-        let link = checkouts.0.join("second/target");
-        std::os::unix::fs::symlink("../first/target", &link).expect("a link");
-        refused(to_second(), &one_folder);
-        fs::remove_file(link).expect("remove the link");
+        let link = |to: &str, path: &str| {
+            let path = checkouts.0.join(path);
+            std::os::unix::fs::symlink(to, &path).expect("a link");
+            path
+        };
+        let target = link("../first/target", "second/target");
+        assert_refused(to_second(), &one_folder);
+        fs::remove_file(target).expect("remove the link");
+
+        // A copy that fails names the file, and leaves nothing.
+        let gone = link("gone", &format!("{compiled}/link"));
+        assert_refused(to_second(), &["could not copy ", "/0123/out/link to "]);
+        let left = fs::read_dir(checkouts.0.join("second/target/debug")).expect("the folder");
+        assert_eq!(left.count(), 1, "more than Cargo's lock");
+        fs::remove_file(gone).expect("remove the link");
     }
 
     let lock_of = |checkout: &str| {
@@ -418,22 +559,16 @@ fn says_why_it_copies_nothing() {
     let building_in = format!("something builds in {}", checkouts.0.display());
     let build = lock_of("first");
     build.lock().expect("a lock that nothing has");
-    refused(to_second(), &[&building_in, "/first/target: "]);
+    assert_refused(to_second(), &[&building_in, "/first/target: "]);
     drop(build);
     let copy = lock_of("second");
     copy.lock_shared().expect("a lock that nothing has");
-    refused(to_second(), &[&building_in, "/second/target: "]);
+    assert_refused(to_second(), &[&building_in, "/second/target: "]);
     drop(copy);
-    assert!(
-        !checkouts
-            .0
-            .join("second/target/debug/build/fetched")
-            .exists()
-    );
+    assert!(!checkouts.0.join("second/target/debug/build").exists());
 
     // Two copies from one checkout may run at once.
     let another = lock_of("first");
     another.lock_shared().expect("a lock that nothing has");
-    let copied = printed(to_second()).expect("a copy");
-    assert!(copied.starts_with("dependencies: 1 copied to "), "{copied}");
+    printed(to_second()).expect("a copy");
 }
