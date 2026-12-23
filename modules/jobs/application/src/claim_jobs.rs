@@ -68,8 +68,11 @@ impl ClaimJobs {
     ///
     /// A job unique by a key keeps it until [`KEY_HOLD`](jobs_domain::KEY_HOLD)
     /// after its lease ends, and releases it if it is kept as a dead job. If
-    /// the store of keys fails, its key expires when it would have, an hour
-    /// after the job was due.
+    /// the store of keys fails, it goes on trying for a few minutes, and a
+    /// key that it still could not keep expires when it would have, an hour
+    /// after its job was due. That claim is then the last, whatever it
+    /// holds: the store may take 5 seconds to fail, and a worker whose claims
+    /// take a minute counts as stuck.
     pub async fn execute(&self, limit: u32) -> Result<Vec<Claim>, AppError> {
         let lease = TimeDelta::from_std(self.catalog.longest_timeout() + LEASE_GRACE)
             .map_err(AppError::internal)?;
@@ -77,7 +80,6 @@ impl ClaimJobs {
         if limit == 0 {
             return Ok(claims);
         }
-        let mut keys_answer = true;
         for _ in 0..MOST_CLAIMS {
             let now = self.clock.now();
             let lease_until = now + lease;
@@ -85,15 +87,12 @@ impl ClaimJobs {
             if claimed.is_empty() {
                 break;
             }
-            // Once the store of keys fails, the claims that follow ask it
-            // nothing: each call may wait 5 seconds for an answer.
-            keys_answer = keys_answer
-                && refresh(
-                    &*self.keys,
-                    claimed.iter().map(ClaimedJob::job),
-                    lease_until,
-                )
-                .await;
+            let keys_answered = refresh(
+                &*self.keys,
+                claimed.iter().map(ClaimedJob::job),
+                lease_until,
+            )
+            .await;
             for job in claimed {
                 match self.catalog.find(job.job().kind()) {
                     Some(kind) if job.job().attempts() <= kind.max_attempts() => {
@@ -103,7 +102,7 @@ impl ClaimJobs {
                     None => self.pass_over(&job, now).await,
                 }
             }
-            if !claims.is_empty() {
+            if !claims.is_empty() || !keys_answered {
                 break;
             }
         }
@@ -474,10 +473,11 @@ mod tests {
         assert_eq!(again, first, "held for longer than before the claim");
     }
 
-    /// Each call to keep keys may wait 5 seconds for a database connection,
-    /// while the leases run and the worker's round lasts: one is enough for
-    /// all the jobs of a claim, and one that fails, for all the claims of a
-    /// round. The jobs run all the same.
+    /// Each call to keep keys may wait 5 seconds for an answer, while the
+    /// leases run and the worker's round lasts: a claim makes one for all its
+    /// jobs, and one that fails ends the round. The next round claims the
+    /// rest, and hands their keys to the store too, which goes on trying to
+    /// keep them. The jobs run all the same.
     #[tokio::test]
     async fn a_round_asks_a_store_of_keys_that_does_not_answer_only_once() {
         let jobs = Jobs::new();
@@ -499,14 +499,17 @@ mod tests {
             Arc::new(FixedClock(at(1))),
         );
 
-        let claims = claim.execute(2).await.unwrap();
-
-        assert_eq!(claims.len(), 2, "claimed to run, by the second claim");
+        let round = claim.execute(2).await.unwrap();
+        assert!(round.is_empty(), "both set aside: {round:?}");
         assert_eq!(
             *keys.refreshes.lock().unwrap(),
             [2],
-            "for the two of the first claim, together"
+            "for the two of the claim, together"
         );
+
+        let next = claim.execute(2).await.unwrap();
+        assert_eq!(next.len(), 2, "claimed to run");
+        assert_eq!(*keys.refreshes.lock().unwrap(), [2, 2], "for these too");
     }
 
     #[tokio::test]
