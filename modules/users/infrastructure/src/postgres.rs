@@ -150,8 +150,10 @@ impl Erasures for PgUserRepository {
         // On a conflict, the update locks the row and returns it, though a
         // deletion that began at once committed it after this statement
         // began, where DO NOTHING would return none. It leaves an erasure
-        // that has not ended as it is, but for `pass`, and replaces one that
-        // has: each expression reads the row as it was.
+        // that has not ended as it is, but for `pass`, which takes the place
+        // of a latest last pass only once a first pass has succeeded, and
+        // replaces one that has ended: each expression reads the row as it
+        // was.
         let (begun,): (Uuid,) = sqlx::query_as(
             "INSERT INTO users.erasures (user_id, erasure_id, begun_at, latest_pass) \
              VALUES ($1, $2, $3, $4) \
@@ -160,9 +162,11 @@ impl Erasures for PgUserRepository {
              THEN users.erasures.erasure_id ELSE EXCLUDED.erasure_id END, \
              first_pass_done = users.erasures.first_pass_done \
              AND users.erasures.ended_at IS NULL, \
-             latest_pass = CASE WHEN users.erasures.ended_at IS NULL \
+             latest_pass = CASE WHEN users.erasures.ended_at IS NOT NULL \
+             THEN EXCLUDED.latest_pass \
+             WHEN users.erasures.latest_pass IS NULL OR users.erasures.first_pass_done \
              THEN COALESCE(EXCLUDED.latest_pass, users.erasures.latest_pass) \
-             ELSE EXCLUDED.latest_pass END, \
+             ELSE users.erasures.latest_pass END, \
              begun_at = CASE WHEN users.erasures.ended_at IS NULL \
              THEN users.erasures.begun_at ELSE EXCLUDED.begun_at END, \
              ended_at = NULL \

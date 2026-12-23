@@ -39,9 +39,8 @@ pub struct Erasure {
     pub first_pass_done: bool,
     /// The last pass queued the latest, the only one that erases: none
     /// until the first pass queues one, or, for an erasure that a first
-    /// pass of an earlier release noted, one that no job carries, until a
-    /// run of that first pass succeeds and queues its own
-    /// ([`Erasures::begin_erasure`]).
+    /// pass of an earlier release noted, one that no job carries until a
+    /// run of that first pass queues its own ([`Erasures::begin_erasure`]).
     pub latest_pass: Option<Uuid>,
     /// Whether the erasure has ended: its latest last pass has succeeded
     /// after a first pass that has, or a last pass that an earlier release
@@ -78,11 +77,14 @@ pub trait Erasures: Send + Sync {
     /// caller's clock, as `erasure`, a new id, unless one has begun and not
     /// ended, which it leaves as it is, when it began included: one that
     /// has ended, it replaces. With `pass`, it also makes `pass` the latest
-    /// last pass of the erasure that has begun, in the same write: for a
-    /// first pass that an earlier release queued, a pass that no job
+    /// last pass of the erasure that has begun, in the same write, unless
+    /// that erasure has one already and its first pass has not succeeded:
+    /// for a first pass that an earlier release queued, a pass that no job
     /// carries, so that no last pass that names none ends the erasure
     /// ([`end_erasure`](Self::end_erasure)) until a run of that first pass
-    /// has succeeded and queued its own. Returns the id of the erasure that
+    /// has succeeded and queued its own. The one that it keeps ends nothing
+    /// before then either, and, if a failed first try queued it, erases
+    /// what lands after the first pass. Returns the id of the erasure that
     /// has begun: `erasure`, or that of the one that had, so that a
     /// deletion tried again, or two at once, share it.
     async fn begin_erasure(

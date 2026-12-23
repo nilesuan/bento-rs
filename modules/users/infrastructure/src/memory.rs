@@ -175,7 +175,9 @@ impl Erasures for InMemoryUserRepository {
             // One that has ended gives way to the new one.
             *kept = begun;
         }
-        if pass.is_some() {
+        // Not in the place of one that a first try queued, or that another
+        // run set, before any first pass has succeeded.
+        if pass.is_some() && (kept.erasure.latest_pass.is_none() || kept.erasure.first_pass_done) {
             kept.erasure.latest_pass = pass;
         }
         Ok(kept.erasure.id)

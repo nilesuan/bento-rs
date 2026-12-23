@@ -45,7 +45,7 @@ kernel::contract_tests! {
         no_pass_makes_an_erasure_that_has_ended_or_another_go_on,
         an_earlier_releases_last_pass_ends_only_an_erasure_without_a_latest_pass,
         an_earlier_releases_last_pass_ends_only_an_erasure_that_began_before_it_was_due,
-        a_pass_given_as_an_erasure_begins_becomes_its_latest_last_pass,
+        a_pass_given_as_an_erasure_begins_holds_it_against_a_last_pass_that_names_none,
         an_ended_erasure_holds_its_id_for_the_window_after_it_ended,
         only_erasures_that_ended_the_window_ago_are_forgotten,
     ];
@@ -753,10 +753,16 @@ async fn an_earlier_releases_last_pass_ends_only_an_erasure_without_a_latest_pas
 /// takes up the one that has begun, with a latest last pass that no job
 /// carries, in the same write: a last pass that names none ends neither
 /// until a last pass of this release, which a run of that first pass
-/// queues as it succeeds, takes over, and ends it. Without one, begin
-/// leaves the latest last pass as it is.
-async fn a_pass_given_as_an_erasure_begins_becomes_its_latest_last_pass(erasures: &dyn Store) {
-    let (ada, bob) = (
+/// queues as it succeeds, takes over, and ends it. The pass given takes the
+/// place of a latest last pass only once a first pass has succeeded:
+/// before, the one that a failed first try queued stays the latest, and
+/// ends nothing either. Without one, begin leaves the latest last pass as
+/// it is.
+async fn a_pass_given_as_an_erasure_begins_holds_it_against_a_last_pass_that_names_none(
+    erasures: &dyn Store,
+) {
+    let (ada, bob, cy) = (
+        UserId::from_uuid(Uuid::now_v7()),
         UserId::from_uuid(Uuid::now_v7()),
         UserId::from_uuid(Uuid::now_v7()),
     );
@@ -765,6 +771,7 @@ async fn a_pass_given_as_an_erasure_begins_becomes_its_latest_last_pass(erasures
         .begin_erasure(ada, Uuid::now_v7(), at(BEGUN), Some(held))
         .await
         .expect("begin");
+    // Bob's: a first try that failed queued a last pass.
     let his = begin(erasures, bob, Uuid::now_v7()).await;
     let named = Uuid::now_v7();
     assert!(
@@ -773,22 +780,37 @@ async fn a_pass_given_as_an_erasure_begins_becomes_its_latest_last_pass(erasures
             .await
             .expect("a last pass of this release")
     );
-    let taken_up = erasures
-        .begin_erasure(bob, Uuid::now_v7(), at(BEGUN), Some(again))
-        .await
-        .expect("take it up");
+    // Cy's: the first pass succeeded, and queued its last pass.
+    let theirs = begin(erasures, cy, Uuid::now_v7()).await;
+    let done = Uuid::now_v7();
+    assert!(
+        erasures
+            .set_latest_pass(cy, theirs, done, true)
+            .await
+            .expect("the last pass that the first queues as it succeeds")
+    );
+    for (id, erasure) in [(bob, his), (cy, theirs)] {
+        let taken_up = erasures
+            .begin_erasure(id, Uuid::now_v7(), at(BEGUN), Some(again))
+            .await
+            .expect("take it up");
+        assert_eq!(taken_up, erasure, "the erasure that has begun");
+    }
 
-    assert_eq!(taken_up, his, "the erasure that has begun");
-    for (id, erasure, pass) in [(ada, hers, held), (bob, his, again)] {
+    for (id, erasure, first_pass_done, pass) in [
+        (ada, hers, false, held),
+        (bob, his, false, named),
+        (cy, theirs, true, again),
+    ] {
         assert_eq!(
             erasure_of(erasures, id).await,
             Some(Erasure {
                 id: erasure,
-                first_pass_done: false,
+                first_pass_done,
                 latest_pass: Some(pass),
                 ended: false,
             }),
-            "the pass given, in the place of any other"
+            "the pass given, unless a first try that failed queued the latest"
         );
         assert!(
             !erasures
@@ -798,6 +820,13 @@ async fn a_pass_given_as_an_erasure_begins_becomes_its_latest_last_pass(erasures
             "a last pass that names none does not end it"
         );
     }
+    assert!(
+        !erasures
+            .end_erasure(cy, LastPass::Named(done))
+            .await
+            .expect("end"),
+        "nor does the one that the pass given took the place of"
+    );
     begin(erasures, ada, Uuid::now_v7()).await;
     assert_eq!(
         erasure_of(erasures, ada)
@@ -830,10 +859,13 @@ async fn a_pass_given_as_an_erasure_begins_becomes_its_latest_last_pass(erasures
         "a new erasure in the place of the one that ended"
     );
     assert_eq!(
-        erasure_of(erasures, ada)
-            .await
-            .and_then(|erasure| erasure.latest_pass),
-        Some(held),
+        erasure_of(erasures, ada).await,
+        Some(Erasure {
+            id: next,
+            first_pass_done: false,
+            latest_pass: Some(held),
+            ended: false,
+        }),
         "with the pass given"
     );
 }
