@@ -122,8 +122,9 @@ pub async fn resolve_actor(State(auth): State<Auth>, mut request: Request, next:
 /// It runs on the routes alone, inside the limits on requests
 /// (`rate_limits::limit_requests`), which so count these requests against
 /// their address, and refuse those past its limit with 429: whoever may
-/// sign up with an identity provider can get such a token, and each request
-/// with one costs a look at the database.
+/// sign up with an identity provider can get such a token. The look for
+/// the account comes before the count, as for any caller, so no limit here
+/// spares the database that.
 pub async fn refuse_without_account(request: Request, next: Next) -> Response {
     let Some(WithoutAccount(err)) = request.extensions().get::<WithoutAccount>() else {
         return next.run(request).await;
