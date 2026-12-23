@@ -44,8 +44,22 @@ pub enum AccessError {
     PolicyInUse,
     /// Another request created a role, a policy or a group of this name
     /// between this one's lookup and its write: its id is not this one's.
+    /// Or another server, as it started, wrote a built-in between the two.
     #[error("another request created one of this name at the same moment; try again")]
     ChangedConcurrently,
+}
+
+const CHANGED_CONCURRENTLY: &str = "access.changed_concurrently";
+const UNKNOWN_POLICY: &str = "access.unknown_policy";
+
+impl AccessError {
+    /// Whether `error`, from the write of a role or a policy that was read
+    /// just before it, says that another writer came first, so that what the
+    /// write was decided on no longer holds: its name or its id is taken, or
+    /// it has changed, or a policy to attach to it is gone.
+    pub fn another_came_first(error: &AppError) -> bool {
+        [CHANGED_CONCURRENTLY, UNKNOWN_POLICY].contains(&error.code())
+    }
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -68,7 +82,7 @@ impl From<AccessError> for AppError {
                 AppError::validation("access.invalid_description", message)
             }
             AccessError::UnknownRole => AppError::not_found("access.unknown_role", message),
-            AccessError::UnknownPolicy => AppError::not_found("access.unknown_policy", message),
+            AccessError::UnknownPolicy => AppError::not_found(UNKNOWN_POLICY, message),
             AccessError::UnknownUser => AppError::not_found("access.unknown_user", message),
             AccessError::UnknownServiceAccount => {
                 AppError::not_found("access.unknown_service_account", message)
@@ -81,9 +95,7 @@ impl From<AccessError> for AppError {
             AccessError::BuiltInPolicy => AppError::conflict("access.built_in_policy", message),
             AccessError::ImplicitRole => AppError::validation("access.implicit_role", message),
             AccessError::PolicyInUse => AppError::conflict("access.policy_in_use", message),
-            AccessError::ChangedConcurrently => {
-                AppError::conflict("access.changed_concurrently", message)
-            }
+            AccessError::ChangedConcurrently => AppError::conflict(CHANGED_CONCURRENTLY, message),
         }
     }
 }

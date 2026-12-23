@@ -2,6 +2,8 @@
 
 This walkthrough adds **renaming a user** to the users module and exposes it as `PATCH /api/v1/users/{id}` and as the `renameUser` mutation. It is a new action, `users:UpdateUser`: a built-in policy lets users rename themselves, and admins may rename anyone. A rename of someone else is recorded, as [ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md) says. Every step names a file and shows the code. Other use cases follow the same path.
 
+Settle first, in the issue, what a use case needs: [Decide before you build](../decide-first.md) asks the questions, and [answers them](../decide-first.md#an-example) for this one.
+
 ## 1. Domain: the behaviour and the action
 
 `modules/users/domain/src/user.rs`, in `impl User`:
@@ -222,6 +224,8 @@ No migration is needed because the `name` column exists. A schema change would b
 The use case takes the caller, `&Actor`, as its first argument and asks the authorizer before anything else: may this caller perform `users:UpdateUser` on `urn:bento::users:user/<id>`? A user is someone's data, so it asks with `authorize_or_hide_unless_readable`, as `DeleteUser` does ([What they may do](../architecture.md#what-they-may-do)). Anonymous callers get a 401, and callers who may read the user but not rename them, such as support staff, a 403. To everyone else the user does not exist: they get its 404, `users.not_found`, as `GetUser` gives them. The question needs nothing from the stored user, so it comes before the lookup.
 
 A rename of someone else is recorded ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)). When the caller is not the user they rename, `!actor.is(input.id)`, the use case makes a record of it, a `kernel::Change`, as `DeleteUser` does, and the repository saves it with the rename. A user's rename of themselves is not recorded, so the records do not grow with users' own requests. This is not a check of the caller's roles, which rule 13 forbids: the policies have already decided who may rename whom, and this asks only whose name it is. The record's time comes from a `Clock`.
+
+Every signed-in user can rename themselves as soon as this is deployed. A use case that should reach users gradually, or that an admin should be able to switch off, goes behind a feature, and asks for it before it asks the authorizer: [Put a feature behind a flag](../../modules/AGENTS.md#put-a-feature-behind-a-flag) has the steps.
 
 New file `modules/users/application/src/rename_user.rs`:
 
