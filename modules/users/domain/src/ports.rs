@@ -45,9 +45,8 @@ pub struct Erasure {
     /// Whether the erasure has ended: its latest last pass has succeeded
     /// after a first pass that has, or a last pass that an earlier release
     /// queued has, as [`Erasures::end_erasure`] says. No pass of it erases
-    /// any more, and its
-    /// record is kept only to refuse the id a while longer
-    /// ([`Erasures::holds`]).
+    /// any more, and its record is kept only to refuse the id a while
+    /// longer ([`Erasures::holds`]).
     pub ended: bool,
 }
 
