@@ -44,7 +44,7 @@ impl RefreshSession {
             refresh_tokens: ports.refresh_tokens.clone(),
             credentials: ports.credentials.clone(),
             accounts: ports.accounts.clone(),
-            presented: PresentedTokens::new(ports),
+            presented: PresentedTokens::new(ports, "refresh"),
             clock: ports.clock.clone(),
             sessions: SessionIssuer::new(ports, settings),
         }
@@ -63,7 +63,9 @@ impl RefreshSession {
         // Two requests with the same token: only one may win. The loser is
         // treated as a reuse.
         if !self.refresh_tokens.mark_used(token.hash(), now).await? {
-            self.presented.end_reused(&token, now).await?;
+            self.presented
+                .end_reused(&token, now, "another request used it at the same moment")
+                .await?;
             return Err(IdentityError::InvalidRefreshToken.into());
         }
 

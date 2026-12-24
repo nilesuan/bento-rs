@@ -237,7 +237,7 @@ impl RefreshTokenRepository for IssuedRefreshTokens {
         self.inner.mark_used(hash, at).await
     }
 
-    async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<(), AppError> {
+    async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<bool, AppError> {
         self.inner.revoke_session(session_id, at).await
     }
 

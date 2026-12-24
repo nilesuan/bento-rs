@@ -5,7 +5,7 @@ use access_domain::{
     PRINCIPAL_ROLE, PolicySource, Principal, RoleName, SOURCE_IP, Verdict, evaluate,
 };
 use async_trait::async_trait;
-use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision, SecondsFormat, denied};
+use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision, SecondsFormat};
 
 /// The access module's [`Authorizer`], which `server` gives to every module.
 ///
@@ -125,22 +125,19 @@ impl Authorizer for PolicyAuthorizer {
     /// about the items on its page cost one read, not one each.
     // authorization: the Authorizer itself, which use cases ask: it answers,
     // and has no one to ask (ADR 0080).
-    async fn authorize_each(
+    async fn first_denied<'a>(
         &self,
         actor: &Actor,
-        requests: &[AccessRequest],
-    ) -> Result<(), AppError> {
+        requests: &'a [AccessRequest],
+    ) -> Result<Option<(&'a AccessRequest, Decision)>, AppError> {
         if actor.is_system() || requests.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let caller = self.caller(actor).await?;
-        for request in requests {
-            match self.decision(actor, request, &caller) {
-                Decision::Allow => {}
-                decision => return Err(denied(actor, request, decision)),
-            }
-        }
-        Ok(())
+        Ok(requests
+            .iter()
+            .map(|request| (request, self.decision(actor, request, &caller)))
+            .find(|(_, decision)| !decision.is_allowed()))
     }
 }
 

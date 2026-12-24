@@ -10,6 +10,7 @@ use crate::{
     AttemptLimits, IdentityPorts, Session, SessionSettings,
     attempts::{Attempts, Target},
     credentials::find_if_still_opened_by,
+    quiet::{LOG_EVERY, QuietPeriods},
     sessions::SessionIssuer,
 };
 
@@ -34,7 +35,8 @@ impl fmt::Debug for SignInInput {
 ///
 /// Every failure is the same `identity.invalid_credentials`, and an unknown
 /// email takes as long to reject as a wrong password, so that nobody can
-/// find out which emails have accounts.
+/// find out which emails have accounts. Only the log is told the reason,
+/// and never whose sign-in it was.
 ///
 /// Attempts are counted first, from the caller's address and at the email,
 /// known or not, and those past the limits get `identity.too_many_attempts`
@@ -54,6 +56,7 @@ pub struct SignIn {
     passwords: Arc<dyn PasswordHasher>,
     clock: Arc<dyn Clock>,
     attempts: Attempts,
+    refusals: QuietPeriods,
     sessions: SessionIssuer,
 }
 
@@ -65,6 +68,7 @@ impl SignIn {
             passwords: ports.passwords.clone(),
             clock: ports.clock.clone(),
             attempts: Attempts::new(ports.attempts.clone(), limits),
+            refusals: QuietPeriods::new(ports.clock.clone()),
             sessions: SessionIssuer::new(ports, settings),
         }
     }
@@ -86,14 +90,14 @@ impl SignIn {
         };
         let Some(credential) = credential else {
             self.passwords.verify_decoy(&input.password).await?;
-            return Err(IdentityError::InvalidCredentials.into());
+            return Err(self.refusal("no account signs in with this email"));
         };
         if !self
             .passwords
             .verify(&input.password, credential.password_hash())
             .await?
         {
-            return Err(IdentityError::InvalidCredentials.into());
+            return Err(self.refusal("wrong password"));
         }
 
         let session_id = SessionId::new();
@@ -119,10 +123,27 @@ impl SignIn {
         .await?;
         let Some(stored) = stored else {
             self.sessions.revoke(session_id).await?;
-            return Err(IdentityError::InvalidCredentials.into());
+            return Err(self.refusal("the password was replaced, or its account erased, meanwhile"));
         };
         self.rehash_if_needed(&input.password, &stored).await;
         Ok(session)
+    }
+
+    /// The one error of every refusal. It logs the reason, once in
+    /// [`LOG_EVERY`] at most for each: whoever tries to sign in decides how
+    /// often they are refused, but not how much is logged (ADR 0133). The
+    /// flow and the reason only: never the email, the account or the
+    /// address.
+    fn refusal(&self, reason: &'static str) -> AppError {
+        if self.refusals.is_due(reason) {
+            tracing::warn!(
+                flow = AttemptFlow::SignIn.name(),
+                reason,
+                "a sign-in was refused; refusals for this reason in the next {}s are not logged",
+                LOG_EVERY.num_seconds()
+            );
+        }
+        IdentityError::InvalidCredentials.into()
     }
 
     /// Replaces the hash of `stored`, which `password` opens, if it was made
@@ -182,11 +203,17 @@ mod tests {
     use crate::{
         AttemptLimits, FlowLimits, IdentityPorts, MAX_ACCESS_TOKEN_TTL, ResetPasswordInput,
         SessionSettings, SignIn, SignInInput,
+        quiet::LOG_EVERY,
         testing::{
             ADDRESS, DeletedWhileUnderWay, HASH_WITH_OTHER_SETTINGS, Harness, InterruptedPasswords,
-            IssuedRefreshTokens, OTHER_ADDRESS, PASSWORD, TracedWarnings, limit,
+            IssuedRefreshTokens, Logged, MovingClock, OTHER_ADDRESS, PASSWORD, TracedWarnings,
+            limit,
         },
     };
+
+    /// What the log says of a refused sign-in.
+    const REFUSED: &str =
+        "a sign-in was refused; refusals for this reason in the next 5s are not logged";
 
     fn input(email: &str, password: &str) -> SignInInput {
         SignInInput {
@@ -222,6 +249,87 @@ mod tests {
         };
         let reset = harness.accounts.reset_password.clone();
         (async move { reset.execute(input).await.unwrap() }, password)
+    }
+
+    /// The reason of each refusal logged so far, and nothing else was.
+    fn reasons(traced: &TracedWarnings) -> Vec<String> {
+        let events = traced.events();
+        assert_eq!(events, traced.saying(REFUSED));
+        let reason = |event: &Logged| event.fields["reason"].clone();
+        events.iter().map(reason).collect()
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_logged_with_its_reason_and_nothing_of_whose_it_was() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await.user_id;
+        let from = Actor::anonymous().with_source_ip(ADDRESS);
+        let sign_in = &harness.accounts.sign_in;
+        let guess = Uuid::now_v7().to_string();
+        let traced = TracedWarnings::start();
+
+        for email in ["ada@example.com", "nobody@example.com"] {
+            let refused = sign_in.execute(&from, input(email, &guess)).await;
+            assert_eq!(refused.unwrap_err().code(), "identity.invalid_credentials");
+        }
+        let session = harness.sign_in("ada@example.com", PASSWORD).await;
+        assert!(session.is_ok());
+
+        let events = traced.events();
+        let logged = |reason: &str| Logged {
+            level: tracing::Level::WARN,
+            message: REFUSED.to_owned(),
+            fields: [("flow", "sign_in"), ("reason", reason)]
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .into(),
+        };
+        assert_eq!(
+            events,
+            [
+                logged("wrong password"),
+                logged("no account signs in with this email")
+            ]
+        );
+        let (ada, address) = (ada.to_string(), ADDRESS.to_string());
+        for secret in ["example.com", &guess, PASSWORD, &ada, &address] {
+            assert!(events.iter().all(|event| !event.text().contains(secret)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_refusals_is_logged_once_in_a_while_for_each_reason() {
+        let harness = Harness::new();
+        harness.sign_up("ada@example.com").await;
+        let clock = Arc::new(MovingClock::at(harness.now()));
+        let ports = IdentityPorts {
+            clock: clock.clone(),
+            ..harness.ports()
+        };
+        let sign_in = SignIn::new(&ports, SessionSettings::default(), &harness.limits());
+        // As many clones as transports have one.
+        let refuse = async |email| {
+            let refused = sign_in
+                .clone()
+                .execute(&Actor::anonymous(), input(email, "a wrong guess"))
+                .await;
+            assert_eq!(refused.unwrap_err().code(), "identity.invalid_credentials");
+        };
+        let (wrong, unknown) = ("wrong password", "no account signs in with this email");
+        let traced = TracedWarnings::start();
+
+        for _ in 0..3 {
+            refuse("ada@example.com").await;
+        }
+        assert_eq!(reasons(&traced), [wrong]);
+        for email in ["bob@example.com", "eve@example.com"] {
+            refuse(email).await;
+        }
+        assert_eq!(reasons(&traced), [wrong, unknown], "each reason apart");
+        clock.advance(LOG_EVERY);
+        for _ in 0..3 {
+            refuse("ada@example.com").await;
+        }
+        assert_eq!(reasons(&traced), [wrong, unknown, wrong]);
     }
 
     #[tokio::test]
@@ -347,12 +455,18 @@ mod tests {
             &harness.limits(),
         );
 
+        let traced = TracedWarnings::start();
+
         let err = sign_in
             .execute(&Actor::anonymous(), input("ada@example.com", PASSWORD))
             .await
             .unwrap_err();
 
         assert_eq!(err.code(), "identity.invalid_credentials");
+        assert_eq!(
+            reasons(&traced),
+            ["the password was replaced, or its account erased, meanwhile"]
+        );
         assert!(issued.all_revoked().await, "the session was revoked");
         assert!(
             harness

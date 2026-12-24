@@ -308,7 +308,7 @@ mod tests {
             Err(down())
         }
 
-        async fn revoke_session(&self, _: SessionId, _: Timestamp) -> Result<(), AppError> {
+        async fn revoke_session(&self, _: SessionId, _: Timestamp) -> Result<bool, AppError> {
             Err(down())
         }
 

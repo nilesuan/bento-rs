@@ -133,10 +133,10 @@ async fn refresh_tokens_rotate_and_revoke(store: &dyn RefreshTokenRepository) {
         .expect("stored");
     assert_eq!(used.state(now), RefreshTokenState::Used);
 
-    store
-        .revoke_session(session, now)
-        .await
-        .expect("revoke session");
+    let end = async |session| store.revoke_session(session, now).await.expect("revoke");
+    assert!(end(session).await, "this call ended it");
+    assert!(!end(session).await, "it had ended");
+    assert!(!end(SessionId::new()).await, "a session that is not known");
     assert!(store.insert(&issue(session)).await.is_err());
     let revoked = store
         .find(second.hash())
@@ -258,6 +258,26 @@ async fn signing_out_elsewhere_needs_a_session_of_the_user_that_goes_on(
 
     for token in [&goes_on, &someone_elses] {
         assert_eq!(state(store, token, now).await, RefreshTokenState::Active);
+    }
+}
+
+async fn of_the_calls_that_end_a_session_at_once_one_says_that_it_did(
+    store: &dyn RefreshTokenRepository,
+) {
+    let now = SystemClock.now();
+    for _ in 0..20 {
+        let session = SessionId::new();
+        let user = Uuid::now_v7();
+        for _ in 0..2 {
+            let token = refresh_token(user, session, now);
+            store.insert(&token).await.expect("insert");
+        }
+
+        let end = || store.revoke_session(session, now);
+        let (first, second, third) = tokio::join!(end(), end(), end());
+
+        let ended = [first, second, third].map(|ended| ended.expect("end it"));
+        assert_eq!(ended.iter().filter(|ended| **ended).count(), 1);
     }
 }
 
@@ -1489,6 +1509,7 @@ mod refresh_tokens {
             refresh_tokens_rotate_and_revoke,
             signing_out_elsewhere_ends_every_session_but_one,
             signing_out_elsewhere_needs_a_session_of_the_user_that_goes_on,
+            of_the_calls_that_end_a_session_at_once_one_says_that_it_did,
             of_two_sessions_that_sign_out_elsewhere_at_once_one_goes_on,
             deleting_a_users_refresh_tokens_ends_every_session,
             expired_refresh_tokens_are_deleted_a_batch_at_a_time,

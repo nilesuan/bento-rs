@@ -20,7 +20,7 @@ pub use actor::Actor;
 pub use audit::{Author, Change, ChangeFilter, ChangeRecords};
 pub use authorization::{
     APP, AccessRequest, Action, Authorizer, BuiltInPolicy, ConditionKey, Decision, ModuleAccess,
-    denied, urn,
+    urn,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use erasure::{ErasedUser, UserEraser};

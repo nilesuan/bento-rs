@@ -1,6 +1,6 @@
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
-use access_application::{AccessGrantsService, AccessPorts, AccessUseCases};
+use access_application::{AccessGrantsService, AccessPorts, AccessUseCases, PolicyAuthorizer};
 use access_domain::{
     Catalog, ChangeLog as AccessChangeLog, GrantRepository, GroupRepository, PolicyRepository,
     PolicySource, RoleRepository,
@@ -60,6 +60,7 @@ use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 
 use crate::{
     attempts::{CountedAttempts, attempt_limiter, attempt_limits, attempts_key},
+    authorizer::CountedAuthorizer,
     bridges::{
         access::UsersAndServiceAccounts,
         identity::{AccessPrincipalGrants, NotificationsEmailOutbox, UsersAccounts},
@@ -667,17 +668,19 @@ impl Modules {
             Arc::new(UserDirectoryService::new(adapters.users.clone()));
 
         // access: its authorizer decides what callers may do, in every
-        // module. Roles, groups and policies go to the users module's users
-        // and the identity module's service accounts, through a bridge.
+        // module, its own included, and what it denies is counted. Roles,
+        // groups and policies go to the users module's users and the
+        // identity module's service accounts, through a bridge.
         let service_account_directory = Arc::new(ServiceAccountDirectoryService::new(
             adapters.service_accounts.clone(),
         ));
+        let policies = PolicyAuthorizer::new(adapters.policy_source, clock.clone());
         let access = AccessUseCases::new(
+            Arc::new(CountedAuthorizer::new(Arc::new(policies))),
             AccessPorts {
                 policies: adapters.policies,
                 roles: adapters.roles,
                 groups: adapters.groups,
-                source: adapters.policy_source,
                 changes: adapters.access_changes,
                 principals: Arc::new(UsersAndServiceAccounts::new(
                     user_directory.clone(),

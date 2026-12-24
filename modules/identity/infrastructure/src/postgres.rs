@@ -304,7 +304,7 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         Ok(result.rows_affected() == 1)
     }
 
-    async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<(), AppError> {
+    async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<bool, AppError> {
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         let owner: Option<Uuid> = sqlx::query_scalar(
             "SELECT user_id FROM identity.refresh_tokens WHERE session_id=$1 LIMIT 1",
@@ -314,10 +314,10 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         .await
         .map_err(AppError::internal)?;
         let Some(owner) = owner else {
-            return Ok(());
+            return Ok(false);
         };
         lock_user(&mut tx, owner).await?;
-        sqlx::query(
+        let revoked = sqlx::query(
             "UPDATE identity.refresh_tokens SET revoked_at = $2 \
              WHERE session_id = $1 AND revoked_at IS NULL",
         )
@@ -326,7 +326,8 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         .execute(&mut *tx)
         .await
         .map_err(AppError::internal)?;
-        tx.commit().await.map_err(AppError::internal)
+        tx.commit().await.map_err(AppError::internal)?;
+        Ok(revoked.rows_affected() > 0)
     }
 
     async fn revoke_others(

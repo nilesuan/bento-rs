@@ -11,7 +11,7 @@ src/modules.rs         which adapter implements each port (Modules::postgres, Mo
                        and the ChangeSources of the audit module's one list of changes (changes in wire)
 src/bridges/           one module's port, answered with another module's contract
 src/app.rs             HTTP router, middleware, and GET /api/openapi.json
-src/serve.rs           serving HTTP/1 only: the accept loop, each connection's timeouts and the connection cap, and the graceful drain (ADR 0098, ADR 0123)
+src/serve.rs           HTTP/1 only: the accept loop, each connection's timeouts, the connection cap and the graceful drain (ADR 0098, ADR 0123)
 src/openapi.rs         the REST API's OpenAPI document, from every module's routes (ADR 0078)
 src/routes.rs          what `routes` lists: the document's operations and the GraphQL schema's root fields
 src/dead_jobs.rs       what `dead-jobs` reads from its arguments, does with the jobs module's use cases, and prints
@@ -28,21 +28,22 @@ src/attempts.rs        the identity module's limits on attempts: settings -> Att
 src/rate_limits.rs     middleware: the limits on requests to every route but the probes (APP_RATE_LIMIT_*, ADR 0084),
                        per principal or per address, counted in the attempts' store, each kind apart; a route's own in app.rs's route_limits();
                        and the check that they can be counted, as serve starts
-src/features.rs        CountedFlags, the kernel::FeatureFlags that modules ask: counts each check, the features.checks metric
+src/features.rs        CountedFlags, the kernel::FeatureFlags that modules ask: counts each check (features.checks)
+src/authorizer.rs      CountedAuthorizer, the kernel::Authorizer that modules ask: counts each denial (access.denials, ADR 0133)
 src/observability.rs   middleware: each request's span, its duration metric and its Sentry scope
 src/read_your_writes.rs  middleware: a signed-in caller's reads go to the writers for a window after they write (ADR 0087)
 src/graphql.rs         the GraphQL schema, merged from every module
 src/graphql_telemetry.rs  each GraphQL operation's span and duration (ADR 0111)
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
 src/backlogs.rs        the gauges of the jobs and emails that wait and of dead jobs, read as the metrics go out (ADR 0112)
-src/retention.rs       the Sweeper: every hour, runs each module's use case that deletes what it keeps past its retention period; every minute, queues a job for each email that is overdue
+src/retention.rs       the Sweeper: every hour, has each module delete what it keeps past its retention period; every minute, queues a job for each overdue email
 src/testing.rs         what several modules' tests here use
 schema.graphql         GraphQL schema snapshot (generated, committed)
 openapi.json           the REST API's OpenAPI document (generated, committed)
 built-ins.json         the built-in roles and policies, and their revision, BUILT_INS_REVISION (generated, committed)
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be, as serve and as work
-tests/telemetry_names.rs  the spans, metrics and attributes that its requests and jobs export are those that docs/product/observability-plan.md promises, both ways (ADR 0110). Have it do what records a new one
+tests/telemetry_names.rs  the names that its requests and jobs export are those that docs/product/observability-plan.md promises, both ways (ADR 0110). Have it do what records a new one
 tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or make the email sender they send with; the other commands still run; a listed previous JWT secret is warned of; servers that start at once on a new database all start;
                        serve and work warn once that MAIL_TRANSPORT=log sends no email, and when the identity module's cache server may evict keys or does not say, and stop when it refuses the revocation script, or, unless an identity provider keeps the accounts or every AUTH_LIMIT_* count is 0, the attempts' script; the others neither ask it nor run either script; serve alone, with a limit on requests on, stops when it refuses that script on the requests' keys, unless a provider keeps the accounts;
                        it stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION, and before its workers start with APP_RATE_LIMIT_WINDOW_SECS out of range;
@@ -71,7 +72,7 @@ tests/support/         what the tests that run the binary share: a database of t
 
 ## Rules
 
-- **No business rule lives here.** `server` chooses, wires and translates. A rule belongs in a module's domain or use cases.
+- **No business rule lives here.** `server` chooses, wires and translates.
 - **A bridge translates and delegates, nothing more.** It is tested in its own file, against the module it calls.
 - **A new module, feature, kind of job or migration** is registered here: follow "Add a module" in [modules/AGENTS.md](../modules/AGENTS.md#add-a-module). The server does not start while a kind of job has no handler. A handler that holds a database connection while it calls something slow, as the one that sends emails does, is added with `add_at_most`, so that its jobs leave connections to requests, and slots to other jobs.
 - **Every module that keeps users' data has its `UserEraser` in `erasers`**, and identity's comes first, so that a deleted user's tokens stop before the rest is erased ([ADR 0042](../docs/adr/0042-erase-a-user-in-every-module.md)). Only `tests/api/erasure.rs` would notice a module left out, and only for the data it creates: add yours to it.
@@ -94,6 +95,6 @@ tests/support/         what the tests that run the binary share: a database of t
 - **GraphiQL's page loads only the files it names by exact version and `integrity` hash**, which `POLICY`, in `src/graphiql.rs`, names too, with the hash of the page's own script. A change to the page, a version or a hash changes both, as [ADR 0076](../docs/adr/0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) says; `tests/api/graphiql.rs` checks that they agree.
 - **A route's own limits on requests** are declared in `route_limits()` in `src/app.rs`, beside the routes, by method and route as the router declares it: its requests then count apart, in place of the default, and a test fails on a limit that names no route ([ADR 0084](../docs/adr/0084-limit-requests-to-every-route.md)). The probes are merged after the limiter's `route_layer`, and stay so: they are never counted.
 - **GraphiQL reads the schema with the page's own query**: graphql-js's, with its fragment `TypeRef` cut to 4 `ofType`, 10 fields deep, since GraphiQL's own is 15 deep and every operation is held to 10. `tests/api/graphiql.rs` sends it, and fails when a type in the schema is wrapped in more than 4 lists and non-nulls, such as `[[String!]!]!`, as GraphiQL would then build no schema from what the query reads.
-- **`schema.graphql`** is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` when the GraphQL schema changes. Never edit it by hand.
-- **Every REST route is in the OpenAPI document** ([ADR 0078](../docs/adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md)). A module's `router` returns an `OpenApiRouter`, and registers each route with `.routes(routes!(handler, …))`, from the handler's `#[utoipa::path]`, never with `.route(…)`, which serves a route the document lacks; its wire types derive `ToSchema`, its query structs `IntoParams`. `openapi()` builds the document from the routers that `App::router` serves, with `web::ApiConventions`. `openapi.json` is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi`; never edit it by hand. `tests/api/openapi.rs` sends every operation, and counts the paths, operations and paged lists: change `PATHS`, `OPERATIONS` and `LISTS` with a route.
+- **`schema.graphql`** is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api schema` when the GraphQL schema changes.
+- **Every REST route is in the OpenAPI document** ([ADR 0078](../docs/adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md)). A module's `router` returns an `OpenApiRouter`, and registers each route with `.routes(routes!(handler, …))`, from the handler's `#[utoipa::path]`, never with `.route(…)`, which serves a route the document lacks; its wire types derive `ToSchema`, its query structs `IntoParams`. `openapi()` builds the document from the routers that `App::router` serves, with `web::ApiConventions`. `openapi.json` is rewritten by `UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi`. `tests/api/openapi.rs` sends every operation, and counts the paths, operations and paged lists: change `PATHS`, `OPERATIONS` and `LISTS` with a route.
 - **`BUILT_INS_REVISION`** (`src/modules.rs`) goes up by one in any pull request that changes a built-in role or policy, in any module: an older build leaves what a later revision wrote ([ADR 0040](../docs/adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)). The test `built_ins` refuses built-ins that changed under the same revision, and then writes `built-ins.json` with `UPDATE_SNAPSHOTS=1`. Never edit that file by hand.

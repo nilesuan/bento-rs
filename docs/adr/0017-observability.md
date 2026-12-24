@@ -7,6 +7,7 @@
 - Amended by [0111](0111-give-each-graphql-operation-a-span-and-a-duration.md): each GraphQL operation has a span inside its request's, and a duration, which say why a failed one failed
 - Amended by [0112](0112-measure-the-backlogs-of-jobs-and-of-email.md): gauges say how many jobs and emails wait, for how long, and how many dead jobs are kept
 - Amended by [0124](0124-keep-a-jobs-trace-without-its-callers-baggage.md): `baggage` stays a default propagator, and a job keeps none of it
+- Amended by [0133](0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md): a refresh token used twice and a refused sign-in are logged, and denials are counted, never saying whose
 
 ## Context
 
