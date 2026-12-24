@@ -156,21 +156,41 @@ mod tests {
 
     use super::*;
 
+    /// Whether `command` starts without this variable of its caller's.
+    fn removes(command: &Command, name: &str) -> bool {
+        let name = OsStr::new(name);
+        command.get_envs().any(|set| set == (name, None))
+    }
+
     /// Cargo sets the same variables for a test as for `cargo xtask`.
     #[test]
     fn cargo_is_not_told_of_xtasks_own_package() {
         let command = cargo(&workspace_root());
-        let removed = |name: &str| {
-            let name = OsStr::new(name);
-            command.get_envs().any(|set| set == (name, None))
-        };
         for name in [
             "CARGO_MANIFEST_DIR",
             "CARGO_PKG_NAME",
             "CARGO_PKG_VERSION_MAJOR",
         ] {
-            assert!(removed(name), "{name}");
+            assert!(removes(&command, name), "{name}");
         }
-        assert!(!removed("CARGO"), "nor any other");
+        assert!(!removes(&command, "CARGO"), "nor any other");
+    }
+
+    #[test]
+    fn git_is_told_of_its_settings_but_of_no_repository() {
+        let command = git_command(&workspace_root());
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            assert!(removes(&command, name), "{name}");
+        }
+        for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+            assert!(!removes(&command, name), "{name}");
+        }
     }
 }

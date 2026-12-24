@@ -756,7 +756,7 @@ mod tests {
     #[test]
     fn a_program_that_fails_is_an_error() {
         let git = |arg: &str| {
-            let mut git = Command::new("git");
+            let mut git = crate::git_command(&crate::workspace_root());
             git.arg(arg).stdout(Stdio::null()).stderr(Stdio::null());
             git
         };
