@@ -15,6 +15,7 @@ use lapin::{
         BasicRejectOptions, ConfirmSelectOptions, QueueDeclareOptions,
     },
     types::{AMQPValue, FieldTable},
+    uri::AMQPUri,
 };
 use tokio::task::AbortHandle;
 use uuid::Uuid;
@@ -35,6 +36,14 @@ const ACQUIRED_COUNT: &str = "x-acquired-count";
 const DRIFT: TimeDelta = TimeDelta::seconds(1);
 /// How long connecting to the broker may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The heartbeat of a connection, in seconds, unless the URL sets one. lapin
+/// gives up on a broker that has said nothing for twice as long, and looks
+/// every half of it, so within 25 seconds. Until then, whatever waits for a
+/// broker that hangs, or that the network cut off, waits on: with the 60 that
+/// RabbitMQ suggests, for over two minutes, in which a worker counts as stuck,
+/// and a server that stops outlasts the time it has. RabbitMQ calls 5 to 20
+/// optimal: with less, a peer that is there may be given up on.
+const HEARTBEAT_SECS: u16 = 10;
 
 /// A job queue on RabbitMQ 4.4 or later: a durable quorum queue, which this
 /// declares when it connects, unless it exists.
@@ -525,8 +534,9 @@ impl Session {
     async fn open(url: &str, queue: &str, role: Role) -> Result<Self, AppError> {
         let properties = ConnectionProperties::default()
             .with_connection_name(format!("bento jobs ({})", role.name()).into());
+        let broker = broker(url)?;
         let connection =
-            tokio::time::timeout(CONNECT_TIMEOUT, Connection::connect(url, properties))
+            tokio::time::timeout(CONNECT_TIMEOUT, Connection::connect_uri(broker, properties))
                 .await
                 .map_err(|_| {
                     AppError::internal(format!(
@@ -573,6 +583,13 @@ impl Session {
             .await?;
         Ok(channel)
     }
+}
+
+/// The broker at `url`, with [`HEARTBEAT_SECS`] unless `url` sets another.
+fn broker(url: &str) -> Result<AMQPUri, AppError> {
+    let mut uri = url.parse::<AMQPUri>().map_err(AppError::internal)?;
+    uri.query.heartbeat.get_or_insert(HEARTBEAT_SECS);
+    Ok(uri)
 }
 
 /// Gives back the delivery that `token` leases once `left` has passed,
@@ -708,6 +725,16 @@ mod tests {
                 .is_err(),
             "connect reaches it at once"
         );
+    }
+
+    #[test]
+    fn a_broker_that_says_nothing_is_given_up_on_within_25_seconds_unless_the_url_says_otherwise() {
+        let heartbeat = |url| broker(url).expect("a URL").query.heartbeat;
+
+        // Of which lapin waits for two and a half.
+        assert_eq!(heartbeat("amqp://localhost"), Some(10));
+        assert_eq!(heartbeat("amqps://localhost/jobs?heartbeat=20"), Some(20));
+        assert_eq!(heartbeat("amqp://localhost?heartbeat=0"), Some(0));
     }
 
     fn body(run_at: Timestamp) -> Body {

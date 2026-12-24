@@ -45,10 +45,11 @@ pub const JOB_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// It makes a later claim, after ones that found nothing to run, only in its
 /// first 3 seconds. A claim on Postgres waits at most 5 seconds for a
 /// database connection; one on SQS or RabbitMQ takes no more jobs after 45
-/// seconds, retries included, and returns those it took, or fails. Keeping
-/// the unique keys of the jobs it took, and releasing those of the jobs that
-/// died, add at most 3 seconds each. A minute leaves room for the rest, such
-/// as keeping a job that died.
+/// seconds, retries included, and returns those it took, or fails; one that
+/// waits for a RabbitMQ that hangs fails within 25, by its connection's
+/// heartbeat. Keeping the unique keys of the jobs it took, and releasing
+/// those of the jobs that died, add at most 3 seconds each. A minute leaves
+/// room for the rest, such as keeping a job that died.
 pub const JOB_STALL: Duration = Duration::from_secs(60);
 
 /// The longest that whoever queues a job waits for the queue to take it. A
