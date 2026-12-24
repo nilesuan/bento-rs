@@ -1087,6 +1087,21 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "answer(ASKED.map_or_else(|_| true, allowed))?;",
             "answer(ASKED.map(allowed).unwrap_or(true))?;",
             "answer(ASKED.map(allowed).unwrap_or_else(|_| true))?;",
+            // As the `()` does of a closure that no more than logs it, or drops it.
+            "answer(ASKED.unwrap_or_else(|_| {}))?;",
+            "answer(ASKED.unwrap_or_else(|refused| warn!(%refused)))?;",
+            "answer(ASKED.unwrap_or_else(|refused| {\n            warn!(%refused);\n        }))?;",
+            "answer(ASKED.unwrap_or_else(|refused| {\n            let _ = refused;\n        }))?;",
+            "answer(ASKED.unwrap_or_else(|refused| {\n            if refused.is_late() \
+             {\n                panic!(\"late\");\n            }\n        }))?;",
+            "answer(ASKED.unwrap_or_else(|refused| {\n            if refused.is_late() \
+             {\n                return;\n            }\n            panic!(\"refused\");\n        \
+             }))?;",
+            "answer(ASKED.unwrap_or_else(|refused| {\n            warn!(%refused);\n            \
+             #[cfg(test)]\n            panic!(\"refused\");\n        }))?;",
+            "answer(ASKED.unwrap_or_else(drop))?;",
+            "answer(ASKED.unwrap_or_else(|refused| std::mem::drop(refused)))?;",
+            "answer(ASKED.map_or_else(|refused| warn!(%refused), |()| skip()))?;",
             "ASKED.or_else(|refused| if id > 0 { Err(refused) } else { Ok(()) })?;",
             // Wherever in it a `return` stands.
             "ASKED.or_else(|refused| {\n            let Some(late) = refused.late() else \
@@ -1250,6 +1265,12 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "if !(ASKED.is_ok() || id > 0) {\n            return Err(denied());\n        }",
             "if ASKED.is_err() & (id > 0) {\n            return Err(denied());\n        }",
             "if !(self.open | ASKED.is_ok()) {\n            return Err(denied());\n        }",
+            // By a loop that something else ends.
+            "while ASKED.is_err() && id > 0 {\n            skip();\n        }",
+            "while ASKED.is_err() & self.late {}",
+            "while !(ASKED.is_ok() || self.open) {\n            skip();\n        }",
+            "while let Err(refused) = ASKED\n            && id > 0\n        {\n            \
+             warn!(%refused);\n        }",
             "match ASKED {\n            Ok(..) | Err(..) => {}\n        }",
             "if let Err(..) = ASKED {\n            warn!(\"refused\");\n        }",
             "if let Err(refused) = ASKED {\n            #[cfg(unix)]\n            return \
@@ -1342,6 +1363,18 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              })?;\n        LOADED",
             "ASKED.or_else(|refused| {\n            warn(&refused);\n            \
              Err(refused)\n        })?;\n        LOADED",
+            "ASKED.or_else(|refused| {\n            return Err(refused);\n        })?;\n        \
+             LOADED",
+            "ASKED.or_else(|refused| dbg!(Err(refused)))?;\n        LOADED",
+            "answer(ASKED.unwrap_or_else(|refused| stop(refused)))",
+            "answer(ASKED.unwrap_or_else(|refused| stop!(refused)))",
+            "answer(ASKED.unwrap_or_else(|refused| {\n            warn!(%refused);\n            \
+             stop(refused);\n        }))",
+            "answer(ASKED.unwrap_or_else(|refused| {\n            panic!(\"{refused}\");\n        \
+             }))",
+            "answer(ASKED.unwrap_or_else(|refused| {\n            if refused.is_late() \
+             {\n                panic!(\"late\");\n            } else {\n                \
+             stop(refused);\n            }\n        }))",
             "answer(ASKED.map(allowed).unwrap_or(false))",
             "answer(ASKED.map(allowed).or_else(|_| Ok(false)))",
             "answer(ASKED.map(allowed).or_else(|_| Ok(None)))",
@@ -1495,6 +1528,12 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "let Ok(()) = ASKED else {\n            return Ok(());\n        };\n        LOADED",
             "while ASKED.is_err() {}\n        LOADED",
             "while let Err(_) = ASKED {}\n        LOADED",
+            "while !ASKED.is_ok() {\n            skip();\n        }\n        LOADED",
+            "while ASKED.is_err() || self.late {}\n        LOADED",
+            "while id > 0 && ASKED.is_ok() {\n            visible.push(id);\n        }\n        \
+             answer(visible)",
+            "while let Ok(()) = ASKED {\n            visible.push(id);\n        }\n        \
+             answer(visible)",
             "let _ = if ASKED.is_ok() { load() } else { skip() };\n        LOADED",
             "match ASKED {\n            Ok(()) => {}\n            Err(refused) => return \
              Err(refused),\n        }\n        LOADED",
@@ -1583,6 +1622,15 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
         let own = "macro_rules! warn {\n    ($refused:ident) => {\n        return Err($refused)\n    \
                    };\n}";
         assert_passes(own, &format!("{logged}\n        {LOAD}"), ASK);
+        // What a `use` names so is a module or a type.
+        let named = "use crate::warnings as warn;";
+        assert_refused(named, &format!("{logged}\n        {LOAD}"), ASK);
+        // One that only reads is std's, where no other may have its name.
+        let read = logged.replace("warn!", "let _line = format!");
+        let read = format!("{read}\n        {LOAD}");
+        assert_refused("", &read, ASK);
+        assert_passes(&own.replace("warn", "format"), &read, ASK);
+        assert_passes("use crate::stop as format;", &read, ASK);
         // As a future that something is made of before it is waited for.
         let later = asked.trim_end_matches(".await");
         for body in [
@@ -2387,6 +2435,11 @@ fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
             .to_owned(),
         "let _ = Authorizer::authorize_each(&*self.authorizer, actor, &each).await;".to_owned(),
         format!("if matches!({each}, Err(_)) {{\n            warn!(\"refused\");\n        }}"),
+        // In what only logs it, or a release build skips.
+        format!("info!(allowed = {each}.is_ok(), \"asked\");"),
+        format!("tracing::debug!(%id, answer = ?{each}, \"asked\");"),
+        format!("println!(\"{{:?}}\", {each});"),
+        format!("debug_assert!({each}.is_ok(), \"refused\");"),
         // In what may never run.
         format!("let later = async || {{\n            let _ = {each};\n        }};"),
         format!("let later = || async {{\n            {each}.ok();\n        }};"),
@@ -2506,11 +2559,15 @@ fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
         format!("let _ = cfg!(test) && {each}.is_ok();"),
         format!("let _ = cfg!(not(test)) || {each}.is_ok();"),
         // That such a place heeds, or a closure answers with.
+        format!("info!(allowed = {each}?, \"asked\");"),
         format!("let later = async || {each};"),
         format!("let later = || async {{\n            {each}?;\n            {LOAD}\n        }};"),
         format!("#[cfg(unix)]\n        {each}?;"),
         format!("if cfg!(unix) {{\n            {each}?;\n        }}"),
+        // In a macro of which the check does not know what it does.
+        format!("told!({each}.is_ok());"),
         // Of what is no `Authorizer`.
+        "debug!(answer = ?self.invoices.authorize_each(actor, &each).await);".to_owned(),
         "let _ = self.invoices.authorize_each(actor, &each).await;".to_owned(),
         "let _ = Payments::authorize_each(&*self.invoices, actor, &each).await;".to_owned(),
     ] {

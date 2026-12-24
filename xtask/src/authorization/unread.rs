@@ -11,8 +11,8 @@ use std::{
 use syn::visit::Visit;
 
 use super::{
-    AUTHORIZER, Receiver, Source, excepted, expr_attributes, first_line, item_attributes, label,
-    library, line,
+    AUTHORIZER, Macros, Receiver, Source, excepted, expr_attributes, first_line, item_attributes,
+    label, library, line,
     names::{self, Names},
     receiver, statement_attributes,
 };
@@ -68,7 +68,7 @@ pub(super) struct Unseen<'a> {
     pub(super) names: &'a Names,
     pub(super) taken: &'a integrations::Taken,
     /// The names of the macros that the crate declares, or renames.
-    pub(super) macros: &'a BTreeSet<String>,
+    pub(super) macros: &'a Macros,
     pub(super) traits: &'a Traits,
     /// Whether the walk is in the body of a function or of a closure.
     pub(super) in_a_body: bool,
@@ -151,7 +151,7 @@ impl Unseen<'_> {
         let first = attrs.first().map_or(at, |attr| line(attr.pound_token.span));
         if self.compiled(attrs)
             && !names.last().is_some_and(|name| {
-                WRITES_NONE.contains(&name.as_str()) && !self.macros.contains(name)
+                WRITES_NONE.contains(&name.as_str()) && !self.macros.may_have(name)
             })
             && !self.excepted(first, at)
         {

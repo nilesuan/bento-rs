@@ -72,9 +72,9 @@
 //! a call of one that drops that, as `self.may_read(id).await?;` does, does not
 //! ask either ([`Asks`]). An answer of the `Authorizer` that a function plainly
 //! drops is a problem of its own, even beside one that it heeds, and in a
-//! closure or under a `cfg` too ([`Code::dropped`]). The check does not see
-//! what else a use case does with the answer, what it asks, nor whether each
-//! caller comes to the ask: its tests show that.
+//! closure, in a log or under a `cfg` too ([`Code::dropped`]). The check does
+//! not see what else a use case does with the answer, what it asks, nor
+//! whether each caller comes to the ask: its tests show that.
 //!
 //! It counts only what every build without `test` asks, and an ask only
 //! through a call whose target it can show is the same in each of them. In a
@@ -110,9 +110,10 @@
 //! as for an item without the attribute, since any of them may have it; so for
 //! the methods of an `impl` that such an attribute marks. It reads the
 //! arguments of a macro of std's or the futures crates' that runs them in
-//! every build ([`RUNS`]), where they parse as expressions, and those of no
-//! other: an ask in `debug_assert!(…)`, which a release build skips, does not
-//! count, and nor does one in a macro of the crate's own. Nor does one in what
+//! every build ([`RUNS`]), where they parse as expressions. An ask in those of
+//! another does not count: one in `debug_assert!(…)`, which a release build
+//! skips, or in a log ([`LOGS`]), is dropped, and those of any other, as one
+//! of the crate's own, the check does not read. Nor does one count in what
 //! a `cfg!(…)` chooses, unless it chooses alike in every build without `test`,
 //! one whose answer only some builds heed, as in `….is_err() && cfg!(…)`,
 //! nor one in a closure, which runs only where something calls it.
@@ -469,7 +470,7 @@ fn check_crate(root: &Path, lib: &Path, beside: &[syn::File], kernel: &[syn::Fil
     let mut traits = unread::traits(beside.iter().chain(kernel), &names, &taken);
     let mut code = Code {
         names,
-        macros: macros(parsed.iter().map(|(_, _, syntax)| syntax)),
+        macros: Macros::of(parsed.iter().map(|(_, _, syntax)| syntax)),
         first: traits.to_any.iter().map(|(name, _)| name.clone()).collect(),
         given: std::mem::take(&mut traits.to_any),
         traits,
@@ -694,8 +695,8 @@ struct Code {
     /// The names that lead to the caller's `Actor`, to the kernel's
     /// `Authorizer` and to a future.
     names: Names,
-    /// The names of the macros that the crate declares ([`macros`]).
-    macros: BTreeSet<String>,
+    /// The names of the macros that the crate declares, or renames.
+    macros: Macros,
     /// The traits of the other crates of the workspace that the crate may
     /// use.
     traits: unread::Traits,
@@ -3155,25 +3156,39 @@ fn named<'a>(
     found
 }
 
-/// The names of the macros that the crate whose files' syntax is `files`
-/// declares by `macro_rules!`, or brings in by a name that a `use` changes,
-/// anywhere: none of them is known to be std's of that name.
-fn macros<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> BTreeSet<String> {
-    struct Declared(BTreeSet<String>);
-    impl<'ast> Visit<'ast> for Declared {
-        fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
-            self.0.extend(item.ident.as_ref().map(name_of));
-        }
+/// The names of a crate's macros, and of what may be one.
+#[derive(Debug, Default)]
+struct Macros {
+    /// Those that it declares by `macro_rules!`, anywhere.
+    declared: BTreeSet<String>,
+    /// Those that a `use … as` gives, anywhere, which may be another item's.
+    renamed: BTreeSet<String>,
+}
 
-        fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
-            self.0.insert(name_of(&rename.rename));
+impl Macros {
+    /// Of the crate whose files' syntax is `files`.
+    fn of<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> Self {
+        let mut macros = Self::default();
+        for file in files {
+            macros.visit_file(file);
         }
+        macros
     }
-    let mut declared = Declared(BTreeSet::new());
-    for file in files {
-        declared.visit_file(file);
+
+    /// Whether one by `name` may be the crate's own, and not std's.
+    fn may_have(&self, name: &str) -> bool {
+        self.declared.contains(name) || self.renamed.contains(name)
     }
-    declared.0
+}
+
+impl<'ast> Visit<'ast> for Macros {
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        self.declared.extend(item.ident.as_ref().map(name_of));
+    }
+
+    fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        self.renamed.insert(name_of(&rename.rename));
+    }
 }
 
 /// Whether a line of its own, above a function's `fn` on line `fn_line`,
@@ -3437,8 +3452,7 @@ const DROPS: [&str; 2] = ["drop", "forget"];
 
 /// The macros of std, `tracing` and `log` that write a line and let the body go
 /// on, as those do that a release build leaves out.
-const LOGS: [&str; 15] = [
-    "dbg",
+const LOGS: [&str; 14] = [
     "debug",
     "debug_assert",
     "debug_assert_eq",
@@ -3455,8 +3469,9 @@ const LOGS: [&str; 15] = [
     "warn",
 ];
 
-/// The macros of std that only read what they are given.
-const READS: [&str; 5] = ["cfg", "format", "format_args", "matches", "vec"];
+/// The macros of std that only read what they are given, or log it, and give
+/// something.
+const READS: [&str; 6] = ["cfg", "dbg", "format", "format_args", "matches", "vec"];
 
 /// The methods whose answer is what they are called on, later or with another
 /// error, as std, the futures crates and `tracing` have them.
@@ -3479,7 +3494,7 @@ struct Calls<'a> {
     /// crate declares, and which of the names that lead to the built-in
     /// `#[test]` it takes for its own, as [`Code`] holds them.
     names: &'a Names,
-    macros: &'a BTreeSet<String>,
+    macros: &'a Macros,
     taken: &'a integrations::Taken,
     /// The type parameters that are in scope of the body.
     parameters: names::Parameters,
@@ -3933,7 +3948,7 @@ fn allows(expr: &syn::Expr) -> bool {
     struct Returned(bool);
     impl<'ast> Visit<'ast> for Returned {
         fn visit_expr_return(&mut self, returned: &'ast syn::ExprReturn) {
-            self.0 |= returned.expr.as_deref().is_some_and(allows);
+            self.0 |= returned.expr.as_deref().is_none_or(allows);
         }
 
         // What these return is their own answer.
@@ -3964,6 +3979,9 @@ fn allows(expr: &syn::Expr) -> bool {
         syn::Expr::Match(matched) => matched.arms.iter().any(|arm| allows(&arm.body)),
         syn::Expr::Tuple(nothing) => nothing.elems.is_empty(),
         syn::Expr::Lit(literal) => matches!(&literal.lit, syn::Lit::Bool(it) if it.value),
+        // `drop` gives `()`, named or called.
+        syn::Expr::Path(_) => is_a_drop(expr),
+        syn::Expr::Call(call) if is_a_drop(&call.func) => true,
         // `ready(…)` and `ok(…)` are the futures crates'.
         _ => ["Ok", "ok", "ready"]
             .iter()
@@ -3997,6 +4015,15 @@ fn given_to<'a>(name: &str, expr: &'a syn::Expr) -> Option<&'a syn::Expr> {
     };
     let last = path.path.segments.last()?;
     call.args.first().filter(|_| name_of(&last.ident) == name)
+}
+
+/// Whether `expr` names one of [`DROPS`], as `std::mem::drop` does.
+fn is_a_drop(expr: &syn::Expr) -> bool {
+    let syn::Expr::Path(path) = expr else {
+        return false;
+    };
+    let last = path.path.segments.last();
+    last.is_some_and(|last| DROPS.contains(&name_of(&last.ident).as_str()))
 }
 
 /// Whether `expr` is plainly an error: `Err(…)`.
@@ -4212,6 +4239,38 @@ fn is_a_future(expr: &syn::Expr) -> bool {
         syn::Expr::Async(_) | syn::Expr::Call(_) | syn::Expr::Path(_) => true,
         _ => false,
     }
+}
+
+/// The last name of the path of `mac`: `warn`, of `tracing::warn!(…)`.
+fn called(mac: &syn::Macro) -> Option<String> {
+    mac.path.segments.last().map(|last| name_of(&last.ident))
+}
+
+/// What `mac`, one of [`LOGS`], is given, where that is an expression, itself
+/// or as a field's value: `asked.is_ok()` in `info!(allowed = asked.is_ok(),
+/// "asked")`, whose arguments are only tokens.
+fn logged(mac: &syn::Macro) -> Vec<syn::Expr> {
+    use proc_macro2::TokenTree;
+    let is_one_of = |token: &TokenTree, marks: &str| match token {
+        TokenTree::Punct(mark) => marks.contains(mark.as_char()),
+        _ => false,
+    };
+    let read = |part: &[TokenTree]| syn::parse2(part.iter().cloned().collect()).ok();
+    let tokens: Vec<TokenTree> = mac.tokens.clone().into_iter().collect();
+    tokens
+        .split(|token| is_one_of(token, ","))
+        .filter_map(|part| {
+            read(part).or_else(|| {
+                // `answer = ?asked` says how `tracing` writes it.
+                let how = part.iter().position(|token| is_one_of(token, "?%"))?;
+                read(part.get(how + 1..)?)
+            })
+        })
+        .map(|part| match part {
+            syn::Expr::Assign(field) => *field.right,
+            part => part,
+        })
+        .collect()
 }
 
 /// The futures that `expr` gives to one of the futures crates' functions
@@ -4664,24 +4723,29 @@ impl Calls<'_> {
         }
     }
 
+    /// Whether `given`, what a method puts in the place of an error or a closure
+    /// that answers it, may plainly be no refusal: it [`allows`], or the closure
+    /// comes to its end, and so to a `()`, after no more than a log.
+    fn stands_in(&self, given: &syn::Expr) -> bool {
+        let syn::Expr::Closure(closure) = given else {
+            return allows(given);
+        };
+        let ways = self.ways(&closure.body, Place::of(Fate::ANSWERED));
+        ways.goes_on.contains(&Vec::new()) || allows(given)
+    }
+
     /// What the body does with what `call`, a method's, is called on.
     fn of_the_receiver(&self, call: &syn::ExprMethodCall) -> Fate {
         let Fate { error, other } = self.fate;
         // What the function that the method is given does with what it takes.
-        let taken = match call.args.first() {
-            Some(syn::Expr::Closure(closure)) => {
-                closure.inputs.first().map(|input| drops(input, false))
+        let drops = call.args.first().is_some_and(|given| match given {
+            syn::Expr::Closure(closure) => {
+                let input = closure.inputs.first();
+                input.is_some_and(|input| drops(input, false))
             }
-            Some(syn::Expr::Path(path)) => {
-                let last = path.path.segments.last();
-                last.map(|last| DROPS.contains(&name_of(&last.ident).as_str()))
-            }
-            _ => None,
-        };
-        let taken = match taken {
-            Some(true) => Heed::Drops,
-            _ => Heed::Heeds,
-        };
+            given => is_a_drop(given),
+        });
+        let taken = if drops { Heed::Drops } else { Heed::Heeds };
         match name_of(&call.method).as_str() {
             // These two panic where it is an error, and give what it holds
             // otherwise.
@@ -4710,7 +4774,10 @@ impl Calls<'_> {
             // with nothing, the default of all that the `Authorizer`'s holds.
             "map_or" | "map_or_else" | "or" | "or_else" | "unwrap_or" | "unwrap_or_else"
             | "unwrap_or_default"
-                if call.args.first().map_or(asks(&call.receiver), allows) =>
+                if call
+                    .args
+                    .first()
+                    .map_or_else(|| asks(&call.receiver), |given| self.stands_in(given)) =>
             {
                 Fate {
                     error: Heed::Drops,
@@ -4948,7 +5015,7 @@ impl Calls<'_> {
                 // The last expression is what the block gives.
                 syn::Stmt::Expr(expr, None) if stmts.peek().is_none() => self.ways(expr, place),
                 syn::Stmt::Expr(expr, _) => self.ways(expr, dropped),
-                syn::Stmt::Macro(mac) if self.logs(&mac.mac) => Ways::on(),
+                syn::Stmt::Macro(mac) if self.logs(&mac.mac) || self.reads(&mac.mac) => Ways::on(),
                 syn::Stmt::Macro(mac) => self.where_kept(&mac.attrs, Ways::acting()),
             });
         }
@@ -5060,30 +5127,26 @@ impl Calls<'_> {
         self.bind(&binding.pat, origin.as_ref());
     }
 
-    /// Whether `mac` is one of [`LOGS`], and none of the crate's own.
+    /// Whether `mac` is one of [`LOGS`], and none that the crate declares. What
+    /// a `use … as error` names so is a module or a type, or logs too.
     fn logs(&self, mac: &syn::Macro) -> bool {
-        self.is_one_of(mac, &LOGS)
+        called(mac).is_some_and(|name| {
+            LOGS.contains(&name.as_str()) && !self.macros.declared.contains(&name)
+        })
     }
 
     /// Whether `mac` is one of [`READS`], and none of the crate's own.
     fn reads(&self, mac: &syn::Macro) -> bool {
-        self.is_one_of(mac, &READS)
-    }
-
-    /// Whether `mac` has one of `names`, which no macro of the crate's has.
-    fn is_one_of(&self, mac: &syn::Macro, names: &[&str]) -> bool {
-        mac.path.segments.last().is_some_and(|last| {
-            let name = name_of(&last.ident);
-            names.contains(&name.as_str()) && !self.macros.contains(&name)
-        })
+        called(mac)
+            .is_some_and(|name| READS.contains(&name.as_str()) && !self.macros.may_have(&name))
     }
 
     /// The name and the arguments of `mac`, where it runs them in every build
     /// ([`RUNS`]) and they are expressions, as in `try_join!(a, b)`: they are
     /// only tokens.
     fn run_by(&self, mac: &syn::Macro) -> Option<(String, Vec<syn::Expr>)> {
-        let name = name_of(&mac.path.segments.last()?.ident);
-        if !RUNS.contains(&name.as_str()) || self.macros.contains(&name) {
+        let name = called(mac)?;
+        if !RUNS.contains(&name.as_str()) || self.macros.may_have(&name) {
             return None;
         }
         let arguments = mac
@@ -5246,7 +5309,12 @@ impl<'ast> Visit<'ast> for Calls<'_> {
 
     fn visit_expr_while(&mut self, looped: &'ast syn::ExprWhile) {
         self.scopes.push(Scope::default());
-        self.value(&looped.cond, Fate::HEEDED);
+        // Where it holds, the loop comes to it again, and past it where not.
+        let again = Ways {
+            leaves: true,
+            ..Ways::default()
+        };
+        self.tested(&looped.cond, &again, &Ways::on());
         self.where_led(led_to(chosen(&looped.cond), true), |calls| {
             calls.within(Fate::DROPPED, |calls| calls.visit_block(&looped.body));
         });
@@ -5450,6 +5518,15 @@ impl<'ast> Visit<'ast> for Calls<'_> {
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         let Some((name, arguments)) = self.run_by(mac) else {
+            // Of an ask that is only logged, or that a release build skips, the
+            // body learns nothing.
+            if self.logs(mac) {
+                self.where_led(Some(false), |calls| {
+                    for argument in &logged(mac) {
+                        calls.value(argument, Fate::DROPPED);
+                    }
+                });
+            }
             return;
         };
         let (tested, fate) = match name.as_str() {
