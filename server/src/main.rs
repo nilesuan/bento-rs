@@ -64,7 +64,7 @@ use server::{
     App, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, Modules, RequestCounters,
     RequestLimits, SetRollout, Settings, Sweeper, Worker, check_attempt_script,
     check_eviction_policy, check_request_script, check_revocation_reads, check_revocation_script,
-    migrations, module_names, route_limits, routes, seed,
+    migrations, module_names, report_backlogs, route_limits, routes, seed,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use uuid::Uuid;
@@ -615,6 +615,7 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
         }
         None => None,
     };
+    report_backlogs(modules);
     // Before the workers start, so that a signal from then on stops them.
     let shutdown = shutdown_signal();
     let (stop, stopped) = watch::channel(false);
@@ -741,6 +742,9 @@ async fn serve(
         );
     }
 
+    // Whether or not this process runs jobs: more and more wait just when
+    // none does.
+    report_backlogs(&modules);
     // Before the workers start, so that a signal from then on stops them.
     let shutdown = shutdown_signal();
     let (stop, stopped) = watch::channel(false);

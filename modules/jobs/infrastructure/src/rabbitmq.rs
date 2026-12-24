@@ -5,7 +5,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use jobs_domain::{ClaimedJob, JobQueue, Lease, QueuedJob};
+use jobs_domain::{Backlog, ClaimedJob, JobQueue, Lease, QueuedJob};
 use kernel::{AppError, Clock, TimeDelta, Timestamp};
 use lapin::{
     Acker, BasicProperties, Channel, Confirmation, Connection, ConnectionProperties,
@@ -80,8 +80,9 @@ pub struct RabbitJobQueue {
 }
 
 /// One connection to the broker, for one role, opened again when it
-/// closes. The consumer's is opened at the first claim, so a server that
-/// only queues jobs holds one connection.
+/// closes. The consumer's is opened at the first claim, or the first count
+/// of what waits, so a server that only queues jobs holds one connection,
+/// unless it exports metrics.
 struct Link {
     role: Role,
     session: tokio::sync::Mutex<Option<Arc<Session>>>,
@@ -443,6 +444,35 @@ impl JobQueue for RabbitJobQueue {
         // this claim counted.
         self.send_back(job, &Body::passed_over(job.job(), run_at, since))
             .await
+    }
+
+    async fn backlog(&self, _: Timestamp) -> Result<Backlog, AppError> {
+        // On the connection that takes jobs, which the broker still answers
+        // while it is short of memory or disk; and on a channel of its own,
+        // which closes when it is dropped: the broker closes the channel of a
+        // declaration that fails, and puts back the jobs that it held.
+        let session = self.session(&self.consumer).await?;
+        let channel = session
+            .connection
+            .create_channel()
+            .await
+            .map_err(AppError::internal)?;
+        let queue = channel
+            .queue_declare(
+                self.queue.as_str().into(),
+                // Passive: it asks about the queue, and never makes one.
+                QueueDeclareOptions {
+                    passive: true,
+                    ..QueueDeclareOptions::default()
+                },
+                FieldTable::default(),
+            )
+            .await
+            .map_err(AppError::internal)?;
+        Ok(Backlog {
+            due: queue.message_count().into(),
+            longest_wait: None,
+        })
     }
 }
 

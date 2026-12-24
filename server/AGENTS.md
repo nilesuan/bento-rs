@@ -34,24 +34,20 @@ src/read_your_writes.rs  middleware: a signed-in caller's reads go to the writer
 src/graphql.rs         the GraphQL schema, merged from every module
 src/graphql_telemetry.rs  each GraphQL operation's span and duration (ADR 0111)
 src/jobs.rs            the Worker that runs every module's background jobs, and TracedJobs, the kernel::Jobs that modules queue them with
+src/backlogs.rs        the gauges of the jobs and emails that wait and of dead jobs, read as the metrics go out (ADR 0112)
 src/retention.rs       the Sweeper: every hour, runs each module's use case that deletes what it keeps past its retention period;
                        every minute, queues a job for each email that is overdue
+src/testing.rs         what several modules' tests here use
 schema.graphql         GraphQL schema snapshot (generated, committed)
 openapi.json           the REST API's OpenAPI document (generated, committed)
 built-ins.json         the built-in roles and policies, and their revision, BUILT_INS_REVISION (generated, committed)
 tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
-tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be
-tests/telemetry_names.rs  the spans, metrics and attributes that its requests and jobs export are those that
-                       docs/product/observability-plan.md promises, both ways (ADR 0110). Have it do what records a new one
+tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be, as serve and as work
+tests/telemetry_names.rs  the spans, metrics and attributes that its requests and jobs export are those that docs/product/observability-plan.md promises, both ways (ADR 0110). Have it do what records a new one
 tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or make the email sender they send with; the other commands still run; a listed previous JWT secret is warned of; servers that start at once on a new database all start;
-                       serve and work warn once that MAIL_TRANSPORT=log sends no email, and when the identity module's cache server may evict keys or does not say, and stop when it refuses
-                       the revocation script, or, unless an identity provider keeps the accounts or every AUTH_LIMIT_* count is 0, the attempts' script; the others neither ask it
-                       nor run either script; serve alone, with a limit on requests on, stops when it refuses that script on the requests' keys, unless a provider keeps the accounts;
-                       serve stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION,
-                       and before its workers start with APP_RATE_LIMIT_WINDOW_SECS out of range;
-                       processes that migrate at once take turns; grant-role takes an id, and refuses an address;
-                       migrations lists what has run; it, dead-jobs and set-rollout never migrate, and only dead-jobs retry needs RabbitMQ;
-                       seed fills a new database once, and prints no password
+                       serve and work warn once that MAIL_TRANSPORT=log sends no email, and when the identity module's cache server may evict keys or does not say, and stop when it refuses the revocation script, or, unless an identity provider keeps the accounts or every AUTH_LIMIT_* count is 0, the attempts' script; the others neither ask it nor run either script; serve alone, with a limit on requests on, stops when it refuses that script on the requests' keys, unless a provider keeps the accounts;
+                       it stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION, and before its workers start with APP_RATE_LIMIT_WINDOW_SECS out of range;
+                       processes that migrate at once take turns; grant-role takes an id, and refuses an address; migrations lists what has run; it, dead-jobs and set-rollout never migrate, and only dead-jobs retry needs RabbitMQ; seed fills a new database once, and prints no password
 tests/mail_transport.rs  a start that sends no email does not warn of MAIL_TRANSPORT=log; each but migrate warns, once,
                        of an http APP_WEB_URL off this machine
 tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue;
