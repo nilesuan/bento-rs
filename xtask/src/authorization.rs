@@ -1,32 +1,39 @@
 //! Use cases authorize ([AGENTS.md rule 13](../../AGENTS.md#rules),
 //! [ADR 0080](../../docs/adr/0080-check-that-use-cases-authorize.md)).
 //!
-//! An entry point of a use case is an `async fn` of a module's application
-//! crate that takes the caller's `Actor` and that other crates can call: one
-//! that is `pub`, a method of a trait that the crate implements, or a
-//! default method of a `pub` trait of the crate. Each must ask its
-//! `Authorizer` with one of [`ASKS`], itself or through a function of its
-//! crate that it calls, such as a method of its own type or another use case
-//! that it holds in a field. Otherwise it is one of the exceptions of
-//! [ADR 0033](../../docs/adr/0033-who-authorizes.md), and says which in a
-//! comment on a line of its own above it: `// authorization: <reason>`.
+//! An entry point of a use case is a function of a module's application crate
+//! that takes the caller's `Actor`, that does its work later, as an `async fn`
+//! and one that returns a future or a stream do, and that other crates can
+//! call: one that is `pub`, a method of a trait that the crate implements, or
+//! a default method of a `pub` trait of the crate. It takes the `Actor` where
+//! the type of a parameter, or of its `self`, names it, as `Option<&Actor>`,
+//! `impl AsRef<Actor>`, a type alias, a name that `use … as` gives it, a
+//! struct with a field of it, and a trait or a type whose method gives it do
+//! ([`Names`]). Each must ask its `Authorizer` with one of [`ASKS`], itself or
+//! through a function of its crate that it calls, such as a method of its own
+//! type or another use case that it holds in a field. Otherwise it is one of
+//! the exceptions of [ADR 0033](../../docs/adr/0033-who-authorizes.md), and
+//! says which in a comment on a line of its own above it: `// authorization:
+//! <reason>`.
 //!
 //! The check reads syntax, as any build without `test` compiles the crate,
-//! whatever features and target it has: it sees what a function calls, not
-//! what a value is. A call asks when its method is named as one of [`ASKS`],
-//! whatever its receiver, or when it is a function of the `Authorizer` trait,
-//! `Authorizer::authorize(…)`: the check reads the method's name, not its
-//! receiver's type, so a method of one of those names counts whatever type has
-//! it, even one of the crate's own that asks nothing, as
-//! [ADR 0080](../../docs/adr/0080-check-that-use-cases-authorize.md) decided,
-//! and review holds that. A call to a function of the crate is followed where
-//! its path leads: `self.check(…)` and `Self::check(…)` to the method of the
-//! caller's type, `self.get_order.execute(…)` to the method of the type of
-//! that field, `GetOrder::execute(…)` to the method of that type, and
-//! `readable_file(…)` or `get_file::readable_file(…)` to the function of the
-//! module that the path names, through `crate`, `self`, `super` and the names
-//! that the caller's module brings in with `use`. Names are compared as Rust
-//! compares them, an attribute's and a `cfg` option's too: `r#check` is
+//! whatever features and target it has: it sees what a function calls, and of
+//! a value only the type that is written for it. A call of one of [`ASKS`]
+//! asks where its receiver is plainly the kernel's `Authorizer`
+//! ([ADR 0120](../../docs/adr/0120-count-an-ask-only-when-its-answer-is-heeded.md)): a
+//! parameter, a `let`, what a method of the caller's own gives, or a field
+//! that the crate's types lead to from `self`, as `self.ports.authorizer`,
+//! typed `Arc<dyn Authorizer>` or by another name of it; or where it is a
+//! function of the trait, `Authorizer::authorize(…)`. On any other value, such
+//! as a payment gateway, it is a call as any is: a method of the crate's own
+//! that is named so asks if it does. A call to a function of the crate is
+//! followed where its path leads: `self.check(…)` and `Self::check(…)` to the
+//! method of the caller's type, `self.get_order.execute(…)` to the method of
+//! the type of that field, `GetOrder::execute(…)` to the method of that type,
+//! and `readable_file(…)` or `get_file::readable_file(…)` to the function of
+//! the module that the path names, through `crate`, `self`, `super` and the
+//! names that the caller's module brings in with `use`. Names are compared as
+//! Rust compares them, an attribute's and a `cfg` option's too: `r#check` is
 //! `check`, `#[r#cfg(test)]` is `#[cfg(test)]`, and `#[cfg(not(r#test))]` is
 //! `#[cfg(not(test))]`. rustc compares names after Unicode's normalization,
 //! NFC, which the check does not do: it takes the Kelvin sign, `\u{212a}`, for
@@ -34,8 +41,9 @@
 //! follows no call by a name that is not all ASCII, nor through one, as
 //! `che\u{301}ck(…)`, written with a combining accent, which calls what `let
 //! ch\u{e9}ck = …;` binds. A type is known by its module as well as its name,
-//! wherever its `impl` is and however a path or a `use` names it. A field or
-//! an `impl` typed by std's `Arc`, `Box` or `Rc` is taken
+//! wherever its `impl` is and however a path or a `use` names it. Where a
+//! call leads through it, a field or an `impl` typed by std's `Arc`, `Box` or
+//! `Rc` is taken
 //! for the type that it points to only where its path names std's: from the
 //! root, `::std::sync::Arc<GetOrder>`, or by a name that a `use` of its module
 //! brings in from `std::sync::Arc`, `std::rc::Rc` or `std::boxed::Box`, or
@@ -50,8 +58,24 @@
 //! `std`, `core` and `alloc` for Rust's own crates, as it reads the crate's
 //! source and not its manifest, where a dependency may be given one of those
 //! names. A call it cannot follow, such as one through a local variable or
-//! into another crate, does not ask. It sees that a use case asks, not what it
-//! asks nor what it does with the answer: its tests show that.
+//! into another crate, does not ask. Nor does one whose answer the caller
+//! plainly drops, as `let _ = …;`, a statement, `drop(…)` and `.ok();` do, or
+//! drops with that of the `async` block around it, as `spawn(async move { …
+//! });` does, a call of a function that returns nothing with more after it
+//! too, and as a branch does from which a refusal may go on after no more than
+//! a log, just as an allowed call does ([`Ways`]): `if let Err(refused) = … {
+//! warn!(%refused); }`, and `if ….is_err() && !order.public { return Err(…);
+//! }`, though not `if !order.public { …?; }`, which asks where the answer
+//! decides. A function that ends with the refusal, as `?` does, is heeded by a
+//! `?` in turn; one that does something else with it may answer a refusal that
+//! is no error, such as the `false` of a `Result<bool, AppError>`, or, as `if
+//! ….is_err() { return Ok(()); }` does, whatever else it asks, an `Ok(())`, and
+//! a call of one that drops that, as `self.may_read(id).await?;` does, does not
+//! ask either ([`Asks`]). An answer of the `Authorizer` that a function plainly
+//! drops is a problem of its own, even beside one that it heeds, and in a
+//! closure, in a log or under a `cfg` too ([`Code::dropped`]). The check does
+//! not see what else a use case does with the answer, what it asks, nor
+//! whether each caller comes to the ask: its tests show that.
 //!
 //! It counts only what every build without `test` asks, and an ask only
 //! through a call whose target it can show is the same in each of them. In a
@@ -85,10 +109,15 @@
 //! point too, but no call to it counts, since no such build is known to have
 //! it, and what it calls must be in each such build that compiles its module,
 //! as for an item without the attribute, since any of them may have it; so for
-//! the methods of an `impl` that such an attribute marks. It reads a macro's
-//! arguments as written, as expressions where they parse as some, not what the
-//! macro expands them to: an ask there counts, though the expansion may put it
-//! under such a `cfg`, or run it only in some builds, as `debug_assert!` does.
+//! the methods of an `impl` that such an attribute marks. It reads the
+//! arguments of a macro of std's or the futures crates' that runs them in
+//! every build ([`RUNS`]), where they parse as expressions. An ask in those of
+//! another does not count: one in `debug_assert!(…)`, which a release build
+//! skips, or in a log ([`LOGS`]), is dropped, and those of any other, as one
+//! of the crate's own, the check does not read. Nor does one count in what
+//! a `cfg!(…)` chooses, unless it chooses alike in every build without `test`,
+//! one whose answer only some builds heed, as in `….is_err() && cfg!(…)`,
+//! nor one in a closure, which runs only where something calls it.
 //! A name that a local binding or an item of the body takes there, as a closure
 //! does, is not followed to the module's function of that name, and after a
 //! macro in a pattern, as `let bind!(check) = …;` or a parameter `bind!(check):
@@ -142,10 +171,14 @@
 //! typed `GetOrder` whose own method takes `&self`, a trait's method in scope
 //! that takes the field by value comes first even so: each such method of the
 //! type's, and of the crate's traits that any type may have, of those that
-//! the check reads, must ask too, and other crates' traits the check does not
-//! read. Through an `Arc`, a `Box` or an `Rc`, a trait's method that the
-//! pointer has comes first, and each method of that name of the type's, of a
-//! pointer to it or of any type must ask. The check compares only the
+//! the check reads, must ask too. Through an `Arc`, a `Box` or an `Rc`, a
+//! trait's method that the pointer has comes first, and each method of that
+//! name of the type's, of a pointer to it or of any type must ask. Where one
+//! that comes first so may be that of a trait which the crate declares or
+//! implements in a block, or which the kernel or the module's own `domain` or
+//! `contracts` gives any type, or gives a body that an `impl` of the crate
+//! leaves to it, the call does not ask; the traits of a crate outside the
+//! workspace the check does not read. The check compares only the
 //! receivers `self`, `&self` and `&mut self`: in a method that takes `self:
 //! Arc<Self>`, `self: Box<Self>` or another type, no method call on `self`
 //! counts, even to a method of the type's own that takes `self` so too, which
@@ -207,13 +240,15 @@
 //! It reads the items of each module that a build without `test` compiles,
 //! at the module's top level and in the modules declared inline there:
 //! functions, `impl`s, traits, structs, enums, unions, type aliases, `use`s
-//! and `mod`s. It reads no other item: not one declared in a block, such as
-//! a function's body or the value of a `const` or a `static`, as in
-//! `const _: () = { … };`, nor one that a macro writes, by a call such as
-//! `m!(…)`, a derive or an attribute. An entry point declared there is not
-//! checked, and the methods of an `impl` declared there are not among the
-//! versions of a call that must each ask. Issue #264 extends the check to
-//! them.
+//! and `mod`s. Where another item may hold an entry point, the check refuses
+//! it, unless a comment above it gives the reason as an exception's does
+//! ([`unread`]): an `impl` or a trait declared in a block, such as a
+//! function's body or the value of a `const`, as in `const _: () = { … };`,
+//! with a method that would be one at the top level, and a call of a macro,
+//! `m!(…)`, in a module, an `impl` or a trait, or as a statement of what a
+//! `const` or a `static` is made with, which may write any item. It does not
+//! see what a derive or an attribute writes, nor what a macro called in a
+//! function's body or as an expression does.
 
 use std::{
     cell::RefCell,
@@ -228,6 +263,12 @@ use crate::{
     architecture::{entries, file_name},
     integrations::{self, Build, Condition, name_of, one_always, one_always_within},
 };
+
+mod names;
+mod unread;
+
+use names::Names;
+use unread::{Unread, Unseen, What};
 
 /// The methods of `kernel::Authorizer` that refuse a caller whom no policy
 /// allows. `decide` only answers, and so does not count.
@@ -251,26 +292,67 @@ const USES: usize = 16;
 
 /// Checks the application crate of each module under `root`. Returns one
 /// message for each entry point of a use case that neither asks its
-/// `Authorizer` nor names its exception, for each file of the crate that
-/// does not parse, and for each module that a build without `test`
-/// compiles from a file that is not there, or that the check cannot name;
-/// each says how to fix it.
+/// `Authorizer` nor names its exception, for each ask whose answer a function
+/// drops, for each file of the crate that does not parse, and for each module
+/// that a build without `test` compiles from a file that is not there, or that
+/// the check cannot name; each says how to fix it.
 pub fn check(root: &Path) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
+    let kernel = unread::kernel(root);
     for module in entries(&root.join("modules"))? {
-        let lib = Path::new("modules")
-            .join(file_name(&module))
-            .join("application/src/lib.rs");
+        let module = Path::new("modules").join(file_name(&module));
+        let application = module.join("application");
+        let (lib, manifest) = (library(root, &application), application.join("Cargo.toml"));
         if root.join(&lib).is_file() {
-            problems.extend(check_crate(root, &lib));
+            let beside = unread::beside(root, &module);
+            problems.extend(check_crate(root, &lib, &beside, &kernel));
+        } else if root.join(&manifest).is_file() {
+            problems.push(format!(
+                "{manifest}: the crate's library, {lib}, is not there, so the check that use \
+                 cases ask their Authorizer cannot read it (AGENTS.md rule 13). Add the file, or \
+                 give `[lib]` the `path` of the one that is the library.",
+                manifest = manifest.display(),
+                lib = lib.display(),
+            ));
         }
     }
     Ok(problems)
 }
 
+/// Where the library of the crate in the folder `krate`, relative to `root`,
+/// is: where its Cargo.toml says, or its usual place.
+fn library(root: &Path, krate: &Path) -> PathBuf {
+    let manifest = fs::read_to_string(root.join(krate).join("Cargo.toml")).unwrap_or_default();
+    krate.join(library_path(&manifest).unwrap_or("src/lib.rs"))
+}
+
+/// The `path` that the `[lib]` of `manifest`, a crate's Cargo.toml, gives
+/// its library, if it gives one.
+fn library_path(manifest: &str) -> Option<&str> {
+    let mut lines = manifest
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| line.split('#').next().map(str::trim) != Some("[lib]"))
+        .skip(1)
+        .take_while(|line| !line.starts_with('['));
+    lines.find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        let value = value.trim();
+        let quote = value
+            .chars()
+            .next()
+            .filter(|quote| "\"'".contains(*quote))?;
+        (key.trim() == "path")
+            .then(|| value.trim_start_matches(quote).split(quote).next())
+            .flatten()
+    })
+}
+
 /// The problems of the crate whose library starts at `lib`, relative to
-/// `root`, read as any build without `test` compiles it.
-fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
+/// `root`, read as any build without `test` compiles it, with `beside` and
+/// `kernel` the syntax of the files of the crates of the workspace that it
+/// may use: those of its module, and the kernel.
+fn check_crate(root: &Path, lib: &Path, beside: &[syn::File], kernel: &[syn::File]) -> Vec<String> {
     let build = Build::OutsideTests;
     let read = |path: &Path| fs::read_to_string(root.join(path)).ok();
     let declared = integrations::declared(lib, build, integrations::Disk(root));
@@ -374,12 +456,26 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
         parsed.push((file, text, syntax));
     }
     let own = taken(parsed.iter().map(|(_, _, syntax)| syntax));
+    let taken = integrations::Taken {
+        test: own.contains("test"),
+        prelude: own.contains("core") || own.contains("std"),
+        tests: tests(parsed.iter().map(|(_, _, syntax)| syntax)),
+    };
+    let names = Names::of(
+        parsed.iter().map(|(_, _, syntax)| syntax),
+        beside,
+        kernel,
+        &taken,
+        &own,
+    );
+    let mut traits = unread::traits(beside.iter().chain(kernel), &names, &taken);
     let mut code = Code {
-        taken: integrations::Taken {
-            test: own.contains("test"),
-            prelude: own.contains("core") || own.contains("std"),
-            tests: tests(parsed.iter().map(|(_, _, syntax)| syntax)),
-        },
+        names,
+        macros: Macros::of(parsed.iter().map(|(_, _, syntax)| syntax)),
+        first: traits.to_any.iter().map(|(name, _)| name.clone()).collect(),
+        given: std::mem::take(&mut traits.to_any),
+        traits,
+        taken,
         own,
         ..Code::default()
     };
@@ -409,7 +505,57 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
             code.read(&source, &syntax.items, build);
         }
     }
+    for unread in &code.unread {
+        let place = format!("{}:{}", unread.file.display(), unread.line);
+        let problem = match &unread.what {
+            What::InABlock(name) => format!(
+                "{place}: `{name}` takes the caller's `Actor` in a block, such as a function's \
+                 body or the value of a `const`, where the check that use cases ask their \
+                 Authorizer reads no item, so it cannot tell whether this one does (AGENTS.md \
+                 rule 13). Declare it at the top level of its module, or, if it is one of the \
+                 exceptions of ADR 0033, say which in a comment on a line of its own above it: \
+                 `{EXCEPTION} <reason>`."
+            ),
+            What::ByAMacro(name) => format!(
+                "{place}: `{name}!` may write an entry point of a use case, which the check that \
+                 use cases ask their Authorizer cannot read, as it does not expand macros \
+                 (AGENTS.md rule 13). Write out what it writes, or, if that holds no function \
+                 that takes the caller's `Actor`, say so in a comment on a line of its own above \
+                 it: `{EXCEPTION} <reason>`."
+            ),
+            What::InAFile(name) => format!(
+                "{place}: the module `{name}` is declared in a block, such as a function's body \
+                 or the value of a `const`, where the check that use cases ask their Authorizer \
+                 reads no module's file, so it cannot tell whether one there does (AGENTS.md rule \
+                 13). Declare it at the top level of its module, or, if its file holds no \
+                 function that takes the caller's `Actor`, say so in a comment on a line of its \
+                 own above it: `{EXCEPTION} <reason>`."
+            ),
+        };
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
+    let dropped = code.dropped();
+    for (function, line) in &dropped {
+        let problem = format!(
+            "{file}:{line}: `{name}` drops what its `Authorizer` answers, so that it may go on \
+             where the caller is refused, whatever else it asks (AGENTS.md rule 13). Return the \
+             refusal, with `?`: `self.authorizer.authorize(actor, &ACTION.on(resource)).await?`. \
+             Ask only where the answer decides: `if !order.public {{ ….await?; }}`, not `if \
+             ….await.is_err() && !order.public {{ return Err(…); }}`.",
+            file = function.file.display(),
+            name = function.name(),
+        );
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
     for function in code.unauthorized() {
+        // One that asks and drops the answer is told so above.
+        if dropped.iter().any(|(by, _)| std::ptr::eq(*by, function)) {
+            continue;
+        }
         let problem = format!(
             "{file}:{line}: `{name}` takes the caller's `Actor` but never asks its `Authorizer`. \
              A use case that reads or changes data asks before it returns or changes anything \
@@ -417,17 +563,26 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              &ACTION.on(resource)).await?`, or `authorize_or_hide`, \
              `authorize_or_hide_unless_readable` or `authorize_each`, in it or in a function of \
              its crate that it calls, such as a method of its own or another use case that it \
-             holds. Write that call plainly, where every build without `test` makes it: one \
+             holds. Ask on what is plainly the kernel's `Authorizer`, a field or a parameter \
+             typed `Arc<dyn Authorizer>` or `&dyn Authorizer` in a crate that gives that name to \
+             nothing else, and pass its answer on, with `?`: `let _ = …;` and `.ok();` drop it, \
+             `self.may_read(id).await?;` drops the `false` of a function that answers \
+             `Result<bool, AppError>`, and `self.check(id).await?;` lets a refused caller on where \
+             `check` answers one with an `Ok(())`. \
+             Write that call plainly, where every build without `test` makes it: one in a \
+             closure, in a macro such as `debug_assert!` or in what a `cfg!(…)` chooses, one \
              under a `cfg` or `cfg_attr` that a feature or the target decides, in a function \
              declared inside the use case, or through a name that a local binding takes, such \
              as a closure's, does not count, and nor does a call that may lead to a version \
              that does not ask, or that something else may answer in some build, as another \
              crate's function or a trait's method may: through a name that only a glob brings \
              in, a type alias, a `use` or a re-export of another crate's, a module that some \
-             builds leave out or move, a function or a method that some builds of the caller lack, a field \
-             that the caller cannot name, which Rust passes over for one that `Deref` gives, a \
-             method that the caller cannot name, that only a trait gives, or whose `self` the \
-             call does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
+             builds leave out or move, a function or a method that some builds of the caller \
+             lack, a field that the caller cannot name, which Rust passes over for one that \
+             `Deref` gives, a method that the caller cannot name, that only a trait gives, that \
+             a trait of the kernel or of the module's `domain` or `contracts` may answer first, \
+             as one does `self.authorizer.authorize(…)` where it gives every type an `authorize`, \
+             or whose `self` the call does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
              method, or for `self.get_order.check(…)` on a field typed `GetOrder`, whatever the \
              caller takes, or a type that the check cannot name. A caller that an attribute \
              named `test` marks, other than the built-in `#[test]`, as `#[tokio::test]` does, or \
@@ -501,10 +656,11 @@ struct Source<'a> {
 #[derive(Debug, Default)]
 struct Code {
     functions: Vec<Function>,
-    /// Each declaration of each field of a struct that a build without
-    /// `test` may compile, by the struct, its module's names then its own,
-    /// and by the field's name, as `#[cfg(not(test))]` and `#[cfg(test)]`
-    /// give two.
+    /// Each declaration of each field of a struct, a union or an enum's
+    /// variant that a build without `test` may compile, by the type, its
+    /// module's names then its own, and by the field's name, after its
+    /// variant's if it has one, `Live::authorizer`, as `#[cfg(not(test))]`
+    /// and `#[cfg(test)]` give two.
     fields: BTreeMap<(Vec<String>, String), Vec<Field>>,
     /// Each module of the crate, by the names of the modules from its root:
     /// `[]` for `lib.rs`, `["get_file"]` for `get_file.rs`.
@@ -530,13 +686,34 @@ struct Code {
     /// takes for its own, so that an attribute of that name may leave its
     /// item in every build.
     taken: integrations::Taken,
-    /// Which of `test`, `core`, `std` and `alloc` the crate takes for its
-    /// own ([`taken`]), so that a path through one may lead elsewhere than
-    /// to Rust's own.
+    /// Which of `test`, `core`, `std`, `alloc` and `kernel` the crate takes
+    /// for its own ([`taken`]), so that a path through one may lead elsewhere
+    /// than to Rust's own, or the kernel's.
     own: BTreeSet<&'static str>,
     /// What [`Self::bare`] and [`Self::type_in`] found, once the crate is
     /// read.
     followed: RefCell<Followed>,
+    /// The names that lead to the caller's `Actor`, to the kernel's
+    /// `Authorizer` and to a future.
+    names: Names,
+    /// The names of the macros that the crate declares, or renames.
+    macros: Macros,
+    /// The traits of the other crates of the workspace that the crate may
+    /// use.
+    traits: unread::Traits,
+    /// The methods that one of those, or a trait that a block declares or
+    /// implements, may give a type of the crate, before the type's own.
+    given: BTreeSet<unread::OfATrait>,
+    /// The names of the methods that an `impl` of a trait may give a pointer
+    /// to the kernel's `Authorizer`, as an `Arc<dyn Authorizer>` is, which
+    /// come before the `Authorizer`'s own.
+    first: BTreeSet<String>,
+    /// The traits, by their names, that such an `impl` of the crate gives, of
+    /// which the pointer has the methods with a body of the trait's too.
+    over: BTreeSet<String>,
+    /// The places that may hold an entry point that the check does not
+    /// read.
+    unread: Vec<Unread>,
 }
 
 /// What [`Code::bare`] and [`Code::type_in`] found for a module, a name and
@@ -573,6 +750,10 @@ struct Field {
     /// type that the check does not follow, such as a trait object or a
     /// generic parameter of the struct.
     written: Option<Written>,
+    /// The same, behind std's pointers by any name that the crate gives them,
+    /// as `Box<Ports>` and `std::sync::Arc<Ports>`: where the field leads to
+    /// the `Authorizer` by one of that type.
+    behind: Option<Written>,
     /// How a method call on the field passes it to a method of that type,
     /// as [`passed`] gives it.
     passed: Passed,
@@ -588,6 +769,9 @@ struct Field {
     /// caller's module cannot name, and takes one of that name through
     /// `Deref`.
     seen: Vec<String>,
+    /// Whether it is the kernel's `Authorizer`, as its type says
+    /// ([`Names::is_the_authorizer`]).
+    authorizer: bool,
 }
 
 /// A type, a trait or a type alias that a module declares.
@@ -650,6 +834,16 @@ enum Of {
     /// By no path of the crate, as [`Owner::Unnamed`]; with the name that a
     /// message gives it.
     Unnamed(String),
+}
+
+impl Of {
+    /// Its last name.
+    fn name(&self) -> Option<&str> {
+        match self {
+            Self::Path(path) | Self::Pointer(path) => path.last().map(String::as_str),
+            Self::Unnamed(name) => Some(name),
+        }
+    }
 }
 
 /// A name that a `use` brings into its module, and the path it stands for,
@@ -751,10 +945,12 @@ enum Kind {
     /// A trait's default method, which an `impl` may replace, and which
     /// each type that implements the trait without replacing it has.
     Provided,
+    /// A method that a trait declares without a body.
+    Required,
 }
 
 /// How a method takes `self`, as its first parameter says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Receiver {
     /// `self`, `mut self` or `self: Self`.
     Value,
@@ -828,15 +1024,15 @@ struct Function {
     module: Vec<String>,
     /// The line of its `fn`, counted from 1.
     line: usize,
-    /// The type whose method it is, or the trait whose default method it
-    /// is, if it is either.
+    /// The type or the trait whose method it is, if it is one.
     owner: Option<Of>,
     name: String,
     kind: Kind,
     receiver: Receiver,
-    /// Whether it is an entry point of a use case: an `async fn` that takes
-    /// the caller's `Actor`, `pub`, a method of a trait, or a default method
-    /// of a `pub` trait.
+    /// Whether it is an entry point of a use case: a function that takes the
+    /// caller's `Actor` ([`Names::takes_the_actor`]) and is `async` or
+    /// returns a future ([`Names::answers_later`]), `pub`, a method of a
+    /// trait, or a default method of a `pub` trait.
     entry: bool,
     /// The builds without `test` that keep it, where they compile its
     /// module: those that a call may reach it in. An attribute that may mark
@@ -854,21 +1050,24 @@ struct Function {
     seen: Vec<String>,
     /// Whether a comment names its exception.
     excepted: bool,
-    /// Whether it asks the `Authorizer` itself.
-    asks: bool,
-    /// The functions of its crate that it may call.
-    calls: Vec<Call>,
+    /// Whether what it returns is the kernel's `Authorizer`.
+    gives: bool,
+    /// Whether what it returns holds nothing but the error that it may be
+    /// ([`only_an_error`]).
+    only_an_error: bool,
+    /// Whether it returns nothing ([`answers_nothing`]).
+    nothing: bool,
+    /// The functions of its crate that it may call, and what else it asks
+    /// on, with what it does with the answer.
+    calls: Vec<(Call, Fate)>,
+    /// Those whose answer it plainly drops, with the line of each.
+    dropped: Vec<(Call, usize)>,
 }
 
 impl Function {
     /// Its name, after its type's if it is a method: `GetOrder::execute`.
     fn name(&self) -> String {
-        let owner = match &self.owner {
-            Some(Of::Path(path) | Of::Pointer(path)) => path.last(),
-            Some(Of::Unnamed(name)) => Some(name),
-            None => None,
-        };
-        match owner {
+        match self.owner.as_ref().and_then(Of::name) {
             Some(owner) => format!("{owner}::{}", self.name),
             None => self.name.clone(),
         }
@@ -885,6 +1084,400 @@ enum Call {
     /// `name(…)`, or `path::name(…)`, where the path is `Self`, a type or a
     /// module: each of its names, the function's last.
     Path(Vec<String>),
+    /// One of [`ASKS`] on a value of this origin, which asks where that is
+    /// the kernel's `Authorizer`: a method call of this name, before which a
+    /// trait's method of its name may come, or, where it is `None`, a call of
+    /// the trait's own function, `Authorizer::authorize(…)`.
+    Ask(Origin, Option<String>),
+}
+
+/// What a body does with a value that may be a refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fate {
+    /// With the error that it may be.
+    error: Heed,
+    /// With what it holds otherwise, which may be a refusal too: `false`, as
+    /// `self.may_read(id).await?;` drops it.
+    other: Heed,
+}
+
+impl Fate {
+    const DROPPED: Self = Self::of(Heed::Drops);
+    const HEEDED: Self = Self::of(Heed::Heeds);
+    /// The value is the body's own answer.
+    const ANSWERED: Self = Self::of(Heed::Ends);
+    /// The value is dropped at the end of a body that answers nothing, which
+    /// is all the same where what is called answers nothing either.
+    const DONE: Self = Self {
+        error: Heed::Drops,
+        other: Heed::Ends,
+    };
+
+    const fn of(heed: Heed) -> Self {
+        Self {
+            error: heed,
+            other: heed,
+        }
+    }
+
+    /// What it does with the value whatever it is.
+    fn whole(self) -> Heed {
+        self.error.min(self.other)
+    }
+
+    /// How a body asks that does this with the answer of a call which asks as
+    /// `called` says. One whose own answer holds [`only_an_error`] has no other
+    /// way to tell of a refusal, but where it plainly hides that.
+    fn asks(self, called: Asks, only_an_error: bool) -> Asks {
+        let heed = match called {
+            Asks::Never => return Asks::Never,
+            Asks::AndAnswers => self.whole(),
+            Asks::AndFails => self.error,
+        };
+        match heed {
+            Heed::Drops => Asks::Never,
+            Heed::Ends => called,
+            Heed::Heeds if only_an_error => Asks::AndFails,
+            Heed::Heeds | Heed::Hides => Asks::AndAnswers,
+        }
+    }
+}
+
+/// What a body does with a part of such a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Heed {
+    /// It drops it, so that it goes on where that is a refusal.
+    Drops,
+    /// It ends with an `Ok(…)` where that is a refusal, of which its caller
+    /// then learns nothing.
+    Hides,
+    /// It looks at it, or gives it to a function.
+    Heeds,
+    /// It ends with it: its own answer is that, or it panics.
+    Ends,
+}
+
+/// A name, a literal or an operator of what a branch of a body gives, by which
+/// the check tells whether another gives the same.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Word {
+    /// A name alone, which a pattern there may bind.
+    Name(String),
+    /// What a pattern gives such a name: the part of its value at this place.
+    Part(String),
+    /// Another, such as a field's or a method's name.
+    Other(String),
+}
+
+/// Where the ways through a branch of a body come out: each that is so for
+/// some way, whatever decides which of them the body takes.
+#[derive(Debug, Clone, Default)]
+struct Ways {
+    /// It ends with an error, with which the body does this.
+    fails: Option<Heed>,
+    /// It comes to the branch's end after no more than a log, and gives this
+    /// there, as [`spelled`] says: nothing, where the body drops what it gives.
+    goes_on: BTreeSet<Vec<Word>>,
+    /// It comes there after anything else.
+    acts: bool,
+    /// It goes elsewhere, as `return Ok(None)` and `continue` do.
+    leaves: bool,
+    /// It ends with an `Ok(…)`, of which nothing in the body learns.
+    allows: bool,
+}
+
+impl Ways {
+    /// One to the branch's end, after no more than a log.
+    fn on() -> Self {
+        Self {
+            goes_on: BTreeSet::from([Vec::new()]),
+            ..Self::default()
+        }
+    }
+
+    /// One there after anything else.
+    fn acting() -> Self {
+        Self {
+            acts: true,
+            ..Self::default()
+        }
+    }
+
+    /// One that ends with an error, with which the body does what `heed` says.
+    fn failing(heed: Heed) -> Self {
+        Self {
+            fails: Some(heed),
+            ..Self::default()
+        }
+    }
+
+    /// Those of either of two branches.
+    fn or(mut self, other: Self) -> Self {
+        self.goes_on.extend(other.goes_on);
+        Self {
+            fails: self.fails.into_iter().chain(other.fails).min(),
+            goes_on: self.goes_on,
+            acts: self.acts || other.acts,
+            leaves: self.leaves || other.leaves,
+            allows: self.allows || other.allows,
+        }
+    }
+
+    /// Those of this branch and, from its end, of `next`.
+    fn then(self, next: Self) -> Self {
+        let (goes_on, acts) = (!self.goes_on.is_empty(), self.acts);
+        if !goes_on && !acts {
+            return self;
+        }
+        // What does something that may fail may be what stops a refusal, as
+        // `deny(refused)?; Ok(())` does.
+        let stops = !goes_on && self.fails.is_some();
+        let next = Self {
+            acts: next.acts || acts && !next.goes_on.is_empty(),
+            goes_on: if goes_on {
+                next.goes_on
+            } else {
+                BTreeSet::new()
+            },
+            allows: next.allows && !stops,
+            ..next
+        };
+        let before = Self {
+            goes_on: BTreeSet::new(),
+            acts: false,
+            ..self
+        };
+        before.or(next)
+    }
+
+    /// These, to which the body comes only once it has asked again, where
+    /// `asked` says so: an `Ok(…)` there answers that ask, not the refusal
+    /// before it, as in `if a.is_ok() || b.is_ok() { return Ok(()); }`.
+    fn after(self, asked: bool) -> Self {
+        Self {
+            allows: self.allows && !asked,
+            ..self
+        }
+    }
+
+    /// Those that a `return` takes with what these give.
+    fn out(self) -> Self {
+        Self {
+            leaves: self.leaves || self.acts || !self.goes_on.is_empty(),
+            goes_on: BTreeSet::new(),
+            acts: false,
+            ..self
+        }
+    }
+
+    /// These, of a branch of a body that binds `names`: what one of those is
+    /// in, no other branch gives.
+    fn apart(mut self, names: &Scope) -> Self {
+        let before = self.goes_on.len();
+        self.goes_on.retain(|given| {
+            !given.iter().any(|word| {
+                matches!(word, Word::Name(name)
+                    if names.takes(name) && !name.starts_with(char::is_uppercase))
+            })
+        });
+        self.acts |= self.goes_on.len() < before;
+        self
+    }
+
+    /// These, of `arm` of a `match`: a name that its pattern binds stands for
+    /// the part of the value that it is at, which each arm may give, as
+    /// `order` in `(_, order)`; what one that it binds elsewhere is in, no
+    /// other arm gives.
+    fn of(self, arm: &syn::Arm) -> Self {
+        let mut places = BTreeMap::new();
+        places_in(&arm.pat, "", &mut places);
+        let mut own = bound_in(|bound| {
+            if let Some((_, guard)) = &arm.guard {
+                bound.visit_expr(guard);
+            }
+            bound.visit_expr(&arm.body);
+        });
+        own.bound_by_macro |= bound_in(|bound| bound.visit_pat(&arm.pat)).bound_by_macro;
+        // One that a `|` binds in more than one place may be any of them.
+        let several = places.iter().filter(|(_, places)| places.len() > 1);
+        own.values.extend(several.map(|(name, _)| name.clone()));
+        let mut ways = self.apart(&own);
+        let stands_for = |word: Word| {
+            let place = match &word {
+                Word::Name(name) => places.get(name).and_then(BTreeSet::first),
+                Word::Part(_) | Word::Other(_) => None,
+            };
+            place.cloned().map_or(word, Word::Part)
+        };
+        let given = ways.goes_on.into_iter();
+        ways.goes_on = given
+            .map(|words| words.into_iter().map(stands_for).collect())
+            .collect();
+        ways
+    }
+
+    /// What the body does with the error, where each way ends with one.
+    fn only_fails(&self) -> Option<Heed> {
+        self.fails
+            .filter(|_| self.goes_on.is_empty() && !self.acts && !self.leaves)
+    }
+
+    /// Whether each comes to the branch's end after no more than a log, and
+    /// gives there what the others do.
+    fn alike(&self) -> bool {
+        self.goes_on.len() == 1 && self.fails.is_none() && !self.acts && !self.leaves
+    }
+
+    /// Whether a value that takes these may go on after no more than a log,
+    /// and give there what one that takes `others` does, which does no more
+    /// either, unless it fails.
+    fn goes_on_as(&self, others: &Self) -> bool {
+        let given = |given| others.goes_on.iter().all(|other| other == given);
+        !others.acts && !others.leaves && self.goes_on.iter().any(given)
+    }
+
+    /// What the body does with a value that takes these, where one that is no
+    /// refusal takes `allowed`, if the check can tell the two apart, and if it
+    /// `looks` at it.
+    fn heed(&self, allowed: Option<&Self>, looks: bool) -> Heed {
+        match (self.only_fails(), allowed) {
+            (Some(heed), _) => heed,
+            (None, Some(allowed)) if self.goes_on_as(allowed) => Heed::Drops,
+            (None, _) if !looks => Heed::Drops,
+            (None, Some(_)) if self.allows => Heed::Hides,
+            (None, _) => Heed::Heeds,
+        }
+    }
+}
+
+/// Where a part of a branch of a body stands.
+#[derive(Debug, Clone, Copy)]
+struct Place<'a> {
+    /// What the body does with what is given there, or `None` where what is
+    /// around it in the branch looks at that.
+    fate: Option<Fate>,
+    /// Whether it is in a loop of the branch's own, in which a `break` and a
+    /// `continue` stay.
+    looped: bool,
+    /// The name of the answer that the branch takes the whole of, `other` in
+    /// `other => other?`, and whether that is an error.
+    answer: Option<(&'a str, bool)>,
+}
+
+impl Place<'_> {
+    /// Of what the branch looks at.
+    const READ: Self = Self {
+        fate: None,
+        looped: false,
+        answer: None,
+    };
+
+    /// Of a branch with whose value the body does `fate`.
+    const fn of(fate: Fate) -> Self {
+        Self {
+            fate: Some(fate),
+            ..Self::READ
+        }
+    }
+
+    /// Of a part there with whose value the body does `fate`, if the branch
+    /// does not look at it itself.
+    const fn with(self, fate: Option<Fate>) -> Self {
+        Self { fate, ..self }
+    }
+
+    /// Of the body of a loop there, which is the branch's own.
+    const fn in_a_loop(self) -> Self {
+        Self {
+            fate: Some(Fate::DROPPED),
+            looped: true,
+            ..self
+        }
+    }
+
+    /// Whether `expr`, if it is the answer that has a name there, itself or as
+    /// a method hands it on, `other.map_err(hide)`, is an error.
+    fn answers(self, expr: &syn::Expr) -> Option<bool> {
+        match expr {
+            syn::Expr::Paren(inner) => self.answers(&inner.expr),
+            syn::Expr::MethodCall(call) if HANDS_ON.contains(&name_of(&call.method).as_str()) => {
+                self.answers(&call.receiver)
+            }
+            syn::Expr::Path(path) => {
+                let (name, error) = self.answer?;
+                (name_of(path.path.get_ident()?) == name).then_some(error)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the body drops what is given there.
+    fn drops(self) -> bool {
+        self.fate.is_some_and(|fate| fate.whole() == Heed::Drops)
+    }
+}
+
+/// Whether a function asks, and what its caller learns of a refusal by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Asks {
+    /// It does not, as far as the check can tell.
+    Never,
+    /// It does something with the answer, so that its own may be anything
+    /// where that is a refusal: `false`.
+    AndAnswers,
+    /// It ends with the refusal, as `?` does, so that its own is an error.
+    AndFails,
+}
+
+/// Which builds without `test`, of those that compile a function, must have the
+/// field that an ask of it goes through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Builds {
+    /// Each, for one that counts.
+    Each,
+    /// Some, for one whose answer the function drops: that may be under the
+    /// field's own `cfg`.
+    Some,
+}
+
+impl Builds {
+    /// Whether they have one of the fields whose conditions are `each`, where
+    /// `within` gives those that compile the function.
+    fn have<'a>(self, each: impl Iterator<Item = &'a Condition>, within: &Condition) -> bool {
+        match self {
+            Self::Each => one_always_within(each, within),
+            Self::Some => each.count() > 0,
+        }
+    }
+}
+
+/// Where a value that may be the kernel's `Authorizer` comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Origin {
+    /// A parameter, or a `let`, of a type that is it, or what a function of
+    /// the trait takes, `Authorizer::authorize(…)`.
+    Typed,
+    /// `self`, or the field that these names lead to from it, one after
+    /// another, as `self.ports.authorizer` does, and `authorizer` after `let
+    /// Self { authorizer, .. } = self;`.
+    Own(Vec<String>),
+    /// What that field gives a reference to, by `*`, `as_ref` and the like
+    /// ([`SEES_THROUGH`]): itself, where it is the authorizer, but maybe a
+    /// value of another type, whose fields the check does not tell.
+    Behind(Vec<String>),
+    /// What the method of this name gives, called on `self`:
+    /// `self.authorizer()`.
+    Given(String),
+}
+
+impl Origin {
+    /// Where what a reference to it gives comes from.
+    fn behind(self) -> Self {
+        match self {
+            Self::Own(fields) => Self::Behind(fields),
+            other => other,
+        }
+    }
 }
 
 impl Code {
@@ -899,6 +1492,32 @@ impl Code {
             .or_default()
             .insert(source.file.to_path_buf());
         for item in items {
+            if !matches!(item, syn::Item::Mod(_))
+                && integrations::compiled(item_attributes(item), build, &self.taken)
+            {
+                let mut unseen = Unseen {
+                    source,
+                    names: &self.names,
+                    taken: &self.taken,
+                    macros: &self.macros,
+                    traits: &self.traits,
+                    in_a_body: false,
+                    found: Vec::new(),
+                    given: BTreeSet::new(),
+                    first: BTreeSet::new(),
+                    over: BTreeSet::new(),
+                    declared: BTreeMap::new(),
+                };
+                unseen.visit_item(item);
+                self.unread.extend(unseen.found);
+                self.given.extend(unseen.given);
+                self.first.extend(unseen.first);
+                for name in unseen.over {
+                    let of_a_block = unseen.declared.remove(&name);
+                    self.first.extend(of_a_block.into_iter().flatten());
+                    self.over.insert(name);
+                }
+            }
             match item {
                 syn::Item::Fn(function)
                     if integrations::compiled(&function.attrs, build, &self.taken) =>
@@ -914,7 +1533,7 @@ impl Code {
                         seen: seen(&function.vis, &source.module),
                         kind: Kind::Free,
                     };
-                    self.add(source, None, public, &head, &function.block);
+                    self.add(source, None, public, &head, Some(&function.block));
                 }
                 syn::Item::Impl(block)
                     if integrations::compiled(&block.attrs, build, &self.taken) =>
@@ -940,6 +1559,23 @@ impl Code {
                     } else {
                         Kind::Other
                     };
+                    // Of those that another crate's trait gives a body, one
+                    // that takes a value of the type, or whose type may be a
+                    // pointer to it, may come before the type's own.
+                    let points = self.may_point(&owner);
+                    let left = self.traits.left_by(block, &self.taken);
+                    if let Some(name) = unread::over_the_authorizer(block, &self.names) {
+                        let methods = unread::of_an_impl(block, |attrs| {
+                            integrations::compiled(attrs, build, &self.taken)
+                        });
+                        let names = methods.chain(left.iter().cloned()).map(|(name, _)| name);
+                        self.first.extend(names);
+                        self.over.insert(name);
+                    }
+                    self.given.extend(left.into_iter().filter(|(_, receiver)| {
+                        points || matches!(receiver, Receiver::Value | Receiver::Other)
+                    }));
+                    let named = names::of_type(&block.self_ty);
                     let around = Condition::of(&block.attrs, &self.taken);
                     let around_within = Condition::within(&block.attrs, &self.taken);
                     for inner in &block.items {
@@ -957,7 +1593,7 @@ impl Code {
                             attrs: &method.attrs,
                             vis: &method.vis,
                             sig: &method.sig,
-                            around: Some(&block.generics),
+                            around: Some((&block.generics, &named)),
                             condition: around.and(&Condition::of(&method.attrs, &self.taken)),
                             within: around_within
                                 .and(&Condition::within(&method.attrs, &self.taken)),
@@ -968,7 +1604,13 @@ impl Code {
                             },
                             kind,
                         };
-                        self.add(source, Some(owner.clone()), public, &head, &method.block);
+                        self.add(
+                            source,
+                            Some(owner.clone()),
+                            public,
+                            &head,
+                            Some(&method.block),
+                        );
                     }
                 }
                 syn::Item::Trait(definition)
@@ -984,31 +1626,34 @@ impl Code {
                     // each type that implements it and does not replace it.
                     let public = matches!(definition.vis, syn::Visibility::Public(_));
                     let inherited = syn::Visibility::Inherited;
+                    let named = BTreeSet::from([name_of(&definition.ident)]);
                     let around = Condition::of(&definition.attrs, &self.taken);
                     let around_within = Condition::within(&definition.attrs, &self.taken);
                     for inner in &definition.items {
                         let syn::TraitItem::Fn(method) = inner else {
                             continue;
                         };
-                        let Some(block) = &method.default else {
-                            continue;
-                        };
                         if !integrations::compiled(&method.attrs, build, &self.taken) {
                             continue;
                         }
+                        let block = method.default.as_ref();
                         let head = Head {
                             attrs: &method.attrs,
                             vis: &inherited,
                             sig: &method.sig,
-                            around: Some(&definition.generics),
+                            around: Some((&definition.generics, &named)),
                             condition: around.and(&Condition::of(&method.attrs, &self.taken)),
                             within: around_within
                                 .and(&Condition::within(&method.attrs, &self.taken)),
                             seen: Vec::new(),
-                            kind: Kind::Provided,
+                            kind: if block.is_some() {
+                                Kind::Provided
+                            } else {
+                                Kind::Required
+                            },
                         };
                         let owner = Some(Of::Path(vec![name_of(&definition.ident)]));
-                        self.add(source, owner, public, &head, block);
+                        self.add(source, owner, public && block.is_some(), &head, block);
                     }
                 }
                 syn::Item::Struct(structure)
@@ -1020,34 +1665,13 @@ impl Code {
                         declared(&structure.generics),
                         &structure.attrs,
                     );
-                    let mut owner = source.module.clone();
-                    owner.push(name_of(&structure.ident));
-                    let around = Condition::of(&structure.attrs, &self.taken);
-                    let around_within = Condition::within(&structure.attrs, &self.taken);
-                    for field in &structure.fields {
-                        if let Some(name) = &field.ident
-                            && integrations::compiled(&field.attrs, build, &self.taken)
-                        {
-                            let written = type_path(&field.ty, &pointers)
-                                .filter(|path| !generic(&structure.generics, path))
-                                .map(|path| Written {
-                                    module: source.module.clone(),
-                                    path,
-                                });
-                            self.fields
-                                .entry((owner.clone(), name_of(name)))
-                                .or_default()
-                                .push(Field {
-                                    written,
-                                    passed: passed(&field.ty, &pointers),
-                                    condition: around
-                                        .and(&Condition::of(&field.attrs, &self.taken)),
-                                    within: around_within
-                                        .and(&Condition::within(&field.attrs, &self.taken)),
-                                    seen: seen(&field.vis, &source.module),
-                                });
-                        }
-                    }
+                    let held = Held {
+                        fields: structure.fields.iter().collect(),
+                        vis: None,
+                        generics: &structure.generics,
+                        around: vec![&structure.attrs],
+                    };
+                    self.hold(source, &structure.ident, "", &held, &pointers, build);
                 }
                 syn::Item::Enum(enumeration)
                     if integrations::compiled(&enumeration.attrs, build, &self.taken) =>
@@ -1060,10 +1684,20 @@ impl Code {
                     );
                     let mut named = source.module.clone();
                     named.push(name_of(&enumeration.ident));
-                    let variants = self.variants.entry(named).or_default();
                     for variant in &enumeration.variants {
                         if integrations::compiled(&variant.attrs, build, &self.taken) {
-                            variants.insert(name_of(&variant.ident));
+                            self.variants
+                                .entry(named.clone())
+                                .or_default()
+                                .insert(name_of(&variant.ident));
+                            let held = Held {
+                                fields: variant.fields.iter().collect(),
+                                vis: Some(&enumeration.vis),
+                                generics: &enumeration.generics,
+                                around: vec![&enumeration.attrs, &variant.attrs],
+                            };
+                            let of = format!("{}::", name_of(&variant.ident));
+                            self.hold(source, &enumeration.ident, &of, &held, &pointers, build);
                         }
                     }
                 }
@@ -1076,6 +1710,13 @@ impl Code {
                         declared(&union.generics),
                         &union.attrs,
                     );
+                    let held = Held {
+                        fields: union.fields.named.iter().collect(),
+                        vis: None,
+                        generics: &union.generics,
+                        around: vec![&union.attrs],
+                    };
+                    self.hold(source, &union.ident, "", &held, &pointers, build);
                 }
                 syn::Item::Type(alias)
                     if integrations::compiled(&alias.attrs, build, &self.taken) =>
@@ -1180,25 +1821,81 @@ impl Code {
             });
     }
 
-    /// Adds the function whose head is `head` and whose body is `block`, a
-    /// method of `owner` if it has one.
+    /// Adds the fields that `held` holds, of the type `name` that the module
+    /// of `source` declares, or of its variant whose name, before `::`, is
+    /// `of`.
+    fn hold(
+        &mut self,
+        source: &Source<'_>,
+        name: &syn::Ident,
+        of: &str,
+        held: &Held<'_>,
+        pointers: &Pointers,
+        build: Build<'_>,
+    ) {
+        let owner = [source.module.as_slice(), &[name_of(name)]].concat();
+        let parameters = self.names.parameters([held.generics]);
+        for (name, field) in named(&held.fields, build, &self.taken) {
+            let written = |ty: &syn::Type| {
+                type_path(ty, pointers)
+                    .filter(|path| !generic(held.generics, path))
+                    .map(|path| Written {
+                        module: source.module.clone(),
+                        path,
+                    })
+            };
+            let mut condition = Condition::of(&field.attrs, &self.taken);
+            let mut within = Condition::within(&field.attrs, &self.taken);
+            for attrs in &held.around {
+                condition = condition.and(&Condition::of(attrs, &self.taken));
+                within = within.and(&Condition::within(attrs, &self.taken));
+            }
+            self.fields
+                .entry((owner.clone(), format!("{of}{name}")))
+                .or_default()
+                .push(Field {
+                    written: written(&field.ty),
+                    behind: written(self.names.pointee(&field.ty)),
+                    passed: passed(&field.ty, pointers),
+                    condition,
+                    within,
+                    seen: seen(held.vis.unwrap_or(&field.vis), &source.module),
+                    authorizer: self.names.is_the_authorizer(&field.ty, &parameters),
+                });
+        }
+    }
+
+    /// Adds the function whose head is `head` and whose body is `block`, if
+    /// it has one, a method of `owner` if it has one.
     fn add(
         &mut self,
         source: &Source<'_>,
         owner: Option<Of>,
         public: bool,
         head: &Head<'_>,
-        block: &syn::Block,
+        block: Option<&syn::Block>,
     ) {
-        let takes_actor = head.sig.inputs.iter().any(|input| {
-            matches!(input, syn::FnArg::Typed(typed) if type_name(&typed.ty).as_deref() == Some("Actor"))
-        });
         let mut calls = Calls {
-            taken: self.taken.clone(),
-            ..Calls::default()
+            names: &self.names,
+            macros: &self.macros,
+            taken: &self.taken,
+            parameters: names::Parameters::default(),
+            calls: Vec::new(),
+            dropped: Vec::new(),
+            counted: true,
+            scopes: Vec::new(),
+            fate: Fate::ANSWERED,
+            block: Fate::ANSWERED,
+            broken: Fate::DROPPED,
         };
         calls.enter(head);
-        calls.visit_block(block);
+        if let Some(block) = block {
+            calls.visit_block(block);
+        }
+        let (parameters, dropped, calls) = (calls.parameters, calls.dropped, calls.calls);
+        let entry = public
+            && self.names.answers_later(head.sig)
+            && self.names.takes_the_actor(head.sig, head.around);
         self.functions.push(Function {
             file: source.file.to_path_buf(),
             module: source.module.clone(),
@@ -1207,18 +1904,23 @@ impl Code {
             name: name_of(&head.sig.ident),
             kind: head.kind,
             receiver: receiver(head.sig),
-            entry: public && head.sig.asyncness.is_some() && takes_actor,
+            entry,
             condition: head.condition.clone(),
             within: head.within.clone(),
             seen: head.seen.clone(),
             excepted: excepted(
                 source.comments,
                 source.lines,
-                head.first_line(),
+                first_line(head.attrs, head.vis, head.sig),
                 line(head.sig.fn_token.span),
             ),
-            asks: calls.asks,
-            calls: calls.calls,
+            gives: matches!(&head.sig.output, syn::ReturnType::Type(_, ty)
+                if self.names.is_the_authorizer(ty, &parameters)),
+            only_an_error: matches!(&head.sig.output, syn::ReturnType::Type(_, ty)
+                if only_an_error(ty)),
+            nothing: answers_nothing(head.sig),
+            calls,
+            dropped,
         });
     }
 
@@ -1228,60 +1930,276 @@ impl Code {
         self.functions
             .iter()
             .zip(asking)
-            .filter(|(function, asks)| function.entry && !function.excepted && !asks)
+            .filter(|(function, asks)| function.entry && !function.excepted && *asks == Asks::Never)
             .map(|(function, _)| function)
+            .collect()
+    }
+
+    /// Each ask whose answer a function plainly drops, by the function and the
+    /// line of the ask, but in one whose exception a comment names. What
+    /// becomes of the answer of a function that asks is its caller's choice:
+    /// another use case's may be work that the caller can do without.
+    fn dropped(&self) -> Vec<(&Function, usize)> {
+        let owners = self.owners();
+        let mut found = Vec::new();
+        for (function, owner) in self.functions.iter().zip(&owners) {
+            for (call, line) in &function.dropped {
+                let asks = self.asks(function, owner.as_ref(), call, &owners, Builds::Some);
+                if asks && !function.excepted {
+                    found.push((function, *line));
+                }
+            }
+        }
+        found
+    }
+
+    /// The owner of each function, by its index.
+    fn owners(&self) -> Vec<Option<Owner>> {
+        self.functions
+            .iter()
+            .map(|function| self.owner(function))
             .collect()
     }
 
     /// Whether each function asks, itself or through a call whose every
     /// function asks, by the index of the function. A loop of calls that
     /// never reaches an ask does not ask.
-    fn asking(&self) -> Vec<bool> {
-        let owners: Vec<Option<Owner>> = self
-            .functions
-            .iter()
-            .map(|function| self.owner(function))
-            .collect();
-        let callees: Vec<Vec<Option<Vec<usize>>>> = self
+    fn asking(&self) -> Vec<Asks> {
+        let owners = self.owners();
+        // The functions that each call may be, or `None` for an ask.
+        let calls: Vec<Vec<(Option<Vec<usize>>, Fate)>> = self
             .functions
             .iter()
             .zip(&owners)
             .map(|(function, owner)| {
+                let owner = owner.as_ref();
+                let leads_to = |call: &Call| {
+                    (!self.asks(function, owner, call, &owners, Builds::Each)).then(|| {
+                        self.callees(function, owner, call, &owners)
+                            .unwrap_or_default()
+                    })
+                };
                 function
                     .calls
                     .iter()
-                    .map(|call| self.callees(function, owner.as_ref(), call, &owners))
+                    .map(|(call, fate)| (leads_to(call), *fate))
                     .collect()
             })
             .collect();
-        let mut asking: Vec<bool> = self
-            .functions
-            .iter()
-            .map(|function| function.asks)
-            .collect();
+        let mut asking = vec![Asks::Never; self.functions.len()];
         loop {
-            let mut changed = false;
-            for (index, calls) in callees.iter().enumerate() {
-                if asking.get(index) == Some(&true) {
-                    continue;
-                }
-                let asks = calls.iter().any(|callees| {
-                    callees.as_ref().is_some_and(|callees| {
-                        !callees.is_empty()
-                            && callees
-                                .iter()
-                                .all(|callee| asking.get(*callee) == Some(&true))
-                    })
-                });
-                if asks && let Some(found) = asking.get_mut(index) {
-                    *found = true;
-                    changed = true;
+            let before = asking.clone();
+            for (index, (function, calls)) in self.functions.iter().zip(&calls).enumerate() {
+                let through = |(callees, fate): &(Option<Vec<usize>>, Fate)| {
+                    let Some(callees) = callees else {
+                        return fate.asks(Asks::AndFails, function.only_an_error);
+                    };
+                    let called = callees.iter().filter_map(|callee| asking.get(*callee));
+                    let called = called.min().copied().unwrap_or(Asks::Never);
+                    let mut functions = callees.iter().filter_map(|at| self.functions.get(*at));
+                    if *fate == Fate::DONE && functions.all(|function| function.nothing) {
+                        return called;
+                    }
+                    fate.asks(called, function.only_an_error)
+                };
+                let asks = calls.iter().map(through).max().unwrap_or(Asks::Never);
+                // A refusal that it answers with an `Ok(…)` it keeps from its
+                // caller, whatever else it ends with.
+                let hides = calls
+                    .iter()
+                    .any(|(callees, fate)| callees.is_none() && fate.error == Heed::Hides);
+                if let Some(found) = asking.get_mut(index) {
+                    *found = if hides {
+                        asks.min(Asks::AndAnswers)
+                    } else {
+                        asks
+                    };
                 }
             }
-            if !changed {
+            if asking == before {
                 return asking;
             }
         }
+    }
+
+    /// Whether `call`, in `caller`, a method of `owner` if it is one, asks
+    /// the kernel's `Authorizer`: one of [`ASKS`] on a value that is it, in
+    /// the builds that `builds` says. `owners` gives the owner of each
+    /// function, by its index.
+    fn asks(
+        &self,
+        caller: &Function,
+        owner: Option<&Owner>,
+        call: &Call,
+        owners: &[Option<Owner>],
+        builds: Builds,
+    ) -> bool {
+        match call {
+            Call::OnField { field, name } if ASKS.contains(&name.as_str()) => {
+                !self.comes_first(name)
+                    && self.own_authorizer(caller, owner, std::slice::from_ref(field), builds)
+            }
+            Call::Ask(_, Some(name)) if self.comes_first(name) => false,
+            Call::Ask(Origin::Typed, _) => true,
+            Call::Ask(Origin::Own(fields) | Origin::Behind(fields), _) => {
+                self.own_authorizer(caller, owner, fields, builds)
+            }
+            Call::Ask(Origin::Given(method), _) => self.gives_it(caller, owner, method, owners),
+            _ => false,
+        }
+    }
+
+    /// Whether a trait's method of the name `ask` may come before the
+    /// kernel's `Authorizer`'s on a pointer to it, an `Arc<dyn Authorizer>`,
+    /// as that of `impl<T> Quiet for T` does, itself or by the body that the
+    /// trait gives it.
+    fn comes_first(&self, ask: &str) -> bool {
+        self.first.contains(ask)
+            || self.functions.iter().any(|function| {
+                let of = function.owner.as_ref().and_then(Of::name);
+                function.name == ask && of.is_some_and(|of| self.over.contains(of))
+            })
+    }
+
+    /// Whether `of`, the type of an `impl`, may be a pointer to another: one
+    /// that the check cannot name, or whose name no type of the crate's has,
+    /// as `Box<dyn Authorizer>` or an alias of it.
+    fn may_point(&self, of: &Of) -> bool {
+        match of {
+            Of::Path(path) => !path.last().is_some_and(|name| self.names.declares(name)),
+            Of::Pointer(_) | Of::Unnamed(_) => true,
+        }
+    }
+
+    /// Whether `self.name()`, in `caller`, a method of `owner`, is the
+    /// kernel's `Authorizer` in every build without `test` that compiles the
+    /// caller: what each method of its type's own that the call may be
+    /// returns, as [`Self::callees`] gives them, or, in a trait's default
+    /// method, what each that the trait declares by that name does.
+    fn gives_it(
+        &self,
+        caller: &Function,
+        owner: Option<&Owner>,
+        name: &str,
+        owners: &[Option<Owner>],
+    ) -> bool {
+        let methods = if caller.kind == Kind::Provided {
+            let of = caller.owner.as_ref().and_then(Of::name);
+            let declared = self.matching(|_, function| {
+                function.module == caller.module
+                    && function.owner.as_ref().and_then(Of::name) == of
+                    && function.receiver == caller.receiver
+                    && function.name == name
+            });
+            let conditions = declared
+                .iter()
+                .filter_map(|index| self.functions.get(*index))
+                .map(|function| &function.condition);
+            one_always_within(conditions, &caller.within).then_some(declared)
+        } else {
+            self.callees(caller, owner, &Call::OnSelf(name.to_owned()), owners)
+        };
+        methods.is_some_and(|methods| {
+            methods.iter().all(|index| {
+                self.functions
+                    .get(*index)
+                    .is_some_and(|function| function.gives)
+            })
+        })
+    }
+
+    /// Whether what `fields` lead to from the `self` of `caller`, a method of
+    /// `owner`, each a field of the one before, is the kernel's `Authorizer`
+    /// in the builds that `builds` says of those that compile the caller, as
+    /// the types of the crate that have them declare them. One that another
+    /// type has, another crate's or what `Deref` gives, the check does not
+    /// tell.
+    fn own_authorizer(
+        &self,
+        caller: &Function,
+        owner: Option<&Owner>,
+        fields: &[String],
+        builds: Builds,
+    ) -> bool {
+        match (owner, &caller.owner) {
+            (Some(Owner::Known(types)), _) => self.leads_to_it(caller, types, fields, builds),
+            (Some(Owner::Unknown(_)), Some(Of::Path(path) | Of::Pointer(path))) => self
+                .unfollowed(&caller.module, path)
+                .is_some_and(|types| self.leads_to_it(caller, &types, fields, builds)),
+            _ => false,
+        }
+    }
+
+    /// The types that `path`, as module `module` writes it, may name where
+    /// [`Self::types_at`] cannot tell: the module's own of that name, which
+    /// one that builds read from different files declares in each, or, where
+    /// only a glob may bring it in, each of the crate's of that name. `None`
+    /// where a `use` or an alias may give the name, or none of them has it.
+    fn unfollowed(&self, module: &[String], path: &[String]) -> Option<Vec<Vec<String>>> {
+        let [name] = path else { return None };
+        let brings_in = |name: &str| {
+            let mut uses = self.uses.get(module).into_iter().flatten();
+            uses.any(|used| used.name == name)
+        };
+        let mut types: Vec<(&[String], &Type)> = Vec::new();
+        for (home, declared) in &self.types {
+            let named = declared.iter().filter(|ty| ty.name == *name);
+            types.extend(named.map(|ty| (home.as_slice(), ty)));
+        }
+        let own = types.iter().any(|(home, _)| *home == module);
+        let glob = brings_in("*");
+        if own == glob || brings_in(name) {
+            return None;
+        }
+        types.retain(|(home, _)| glob || *home == module);
+        let aliased = |(_, ty): &(&[String], &Type)| ty.declared == Declared::Alias;
+        let types = (!types.iter().any(aliased)).then_some(types)?;
+        let paths = types.iter().map(|(home, _)| [*home, path].concat());
+        Some(paths.collect()).filter(|types: &Vec<_>| !types.is_empty())
+    }
+
+    /// Whether `fields` lead to the kernel's `Authorizer`, as
+    /// [`Self::own_authorizer`] says, from a value of any of `types`, by
+    /// their paths from the crate's root.
+    fn leads_to_it(
+        &self,
+        caller: &Function,
+        types: &[Vec<String>],
+        fields: &[String],
+        builds: Builds,
+    ) -> bool {
+        let Some((field, rest)) = fields.split_first() else {
+            return false;
+        };
+        types.iter().all(|named| {
+            // `Live::authorizer` is a variant's, or that of a struct whose
+            // path, `ports::Live`, a pattern writes.
+            let declarations = [field.as_str(), field.rsplit("::").next().unwrap_or(field)]
+                .iter()
+                .find_map(|field| self.fields.get(&(named.clone(), (*field).to_owned())))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            builds.have(
+                declarations.iter().map(|declared| &declared.condition),
+                &caller.within,
+            ) && declarations.iter().all(|declared| {
+                // Rust passes over a field that the caller cannot name.
+                caller.module.starts_with(&declared.seen)
+                    && if rest.is_empty() {
+                        declared.authorizer
+                    } else {
+                        // Its type is there wherever the field may be.
+                        declared
+                            .behind
+                            .as_ref()
+                            .and_then(|Written { module, path }| {
+                                self.types_at(module, path, 0, &declared.within)
+                                    .or_else(|| self.unfollowed(module, path))
+                            })
+                            .is_some_and(|types| self.leads_to_it(caller, &types, rest, builds))
+                    }
+            })
+        })
     }
 
     /// The type or the trait whose method `function` is, if it is one: the
@@ -1408,16 +2326,37 @@ impl Code {
                             Passed::Pointer => false,
                         };
                         found.extend(methods.own);
+                        // One that a trait of another crate of the
+                        // workspace, or one that a block declares, gives the
+                        // type, or any, the check does not follow.
+                        if !first
+                            && self.given.iter().any(|(given, receiver)| {
+                                given == name
+                                    && match declared.passed {
+                                        Passed::Value => {
+                                            matches!(receiver, Receiver::Value | Receiver::Other)
+                                        }
+                                        Passed::Reference(_) => false,
+                                        Passed::Pointer => *receiver != Receiver::Absent,
+                                    }
+                            })
+                        {
+                            return None;
+                        }
                         if !first {
                             found.extend(methods.others.into_iter().filter(before));
                             found.extend(
                                 self.matching(|index, function| {
                                     function.name == *name
-                                        && (function.kind == Kind::Provided
-                                            || matches!(
+                                        && match function.kind {
+                                            Kind::Provided => true,
+                                            // Each `impl` gives it a body.
+                                            Kind::Required => false,
+                                            _ => matches!(
                                                 owners.get(index),
                                                 Some(Some(Owner::Unknown(_) | Owner::Unnamed))
-                                            ))
+                                            ),
+                                        }
                                 })
                                 .into_iter()
                                 .filter(before),
@@ -1430,6 +2369,8 @@ impl Code {
                 Some(found)
             }
             Call::Path(path) => self.along(caller, owner, path, owners),
+            // What it asks on is no function of the crate.
+            Call::Ask(..) => None,
         }
     }
 
@@ -1786,6 +2727,7 @@ impl Code {
             let every = self.every_value(named);
             let methods = self.matching(|index, function| {
                 function.name == name
+                    && function.kind != Kind::Required
                     && from.starts_with(&function.seen)
                     && owners
                         .get(index)
@@ -2050,13 +2992,14 @@ fn used(prefix: &[String], item: &syn::Ident, name: &syn::Ident) -> Use {
     }
 }
 
-/// Which of the names that rustc reads as Rust's own, where the crate does
-/// not take them for its own, the crate whose files' syntax is `files`
-/// takes, anywhere, in a module, an `impl` or a block, whatever `cfg` gates
-/// it: `test`, for a `test` that a `use` brings in, or for `#[macro_use]
-/// extern crate`, which loads its crate's macros into every module, so that
-/// `#[test]` may be another attribute ([`integrations::Taken`]); and `core`,
-/// `std` or `alloc`, for one that an item declares, a `use` brings in, or
+/// Which of the names that rustc reads as Rust's own, or as the kernel's,
+/// where the crate does not take them for its own, the crate whose files'
+/// syntax is `files` takes, anywhere, in a module, an `impl` or a block,
+/// whatever `cfg` gates it: `test`, for a `test` that a `use` brings in, or
+/// for `#[macro_use] extern crate`, which loads its crate's macros into every
+/// module, so that `#[test]` may be another attribute
+/// ([`integrations::Taken`]); and `core`, `std`, `alloc` or `kernel`, for one
+/// that an item declares, a `use` brings in, but for `use kernel::{self};`, or
 /// `extern crate … as` names, so that a path through it may lead elsewhere.
 /// A glob that may bring in one does not count: rustc refuses as ambiguous
 /// an attribute, or a `use`, that starts with a name that a glob may give,
@@ -2066,7 +3009,7 @@ fn taken<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> BTreeSet<&'stati
     struct Names(BTreeSet<&'static str>);
     impl Names {
         fn name(&mut self, name: &str) {
-            if let Some(own) = ["test", "core", "std", "alloc"]
+            if let Some(own) = ["test", "core", "std", "alloc", "kernel"]
                 .into_iter()
                 .find(|own| *own == name)
             {
@@ -2099,7 +3042,9 @@ fn taken<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> BTreeSet<&'stati
             let mut uses = Vec::new();
             brought_in(&used.tree, &mut Vec::new(), &mut uses);
             for used in uses {
-                self.name(&used.name);
+                if used.path != ["kernel"] {
+                    self.name(&used.name);
+                }
             }
         }
 
@@ -2173,8 +3118,9 @@ struct Head<'a> {
     attrs: &'a [syn::Attribute],
     vis: &'a syn::Visibility,
     sig: &'a syn::Signature,
-    /// The generics of the `impl` or the trait that it is in.
-    around: Option<&'a syn::Generics>,
+    /// The generics of the `impl` or the trait that it is in, and the names
+    /// that the type of its `self` mentions.
+    around: Option<(&'a syn::Generics, &'a BTreeSet<String>)>,
     /// The builds without `test` that keep it, where they compile its
     /// module.
     condition: Condition,
@@ -2186,25 +3132,94 @@ struct Head<'a> {
     kind: Kind,
 }
 
-impl Head<'_> {
-    /// The line it starts on: that of its first attribute, a doc comment
-    /// included, or of its first word.
-    fn first_line(&self) -> usize {
-        let first = self
-            .attrs
-            .first()
-            .map(|attr| attr.pound_token.span)
-            .or(match self.vis {
-                syn::Visibility::Public(token) => Some(token.span),
-                syn::Visibility::Restricted(restricted) => Some(restricted.pub_token.span),
-                syn::Visibility::Inherited => None,
-            })
-            .or(self.sig.constness.as_ref().map(|token| token.span))
-            .or(self.sig.asyncness.as_ref().map(|token| token.span))
-            .or(self.sig.unsafety.as_ref().map(|token| token.span))
-            .or(self.sig.abi.as_ref().map(|abi| abi.extern_token.span))
-            .unwrap_or(self.sig.fn_token.span);
-        line(first)
+/// The fields of a type, or of an enum's variant.
+struct Held<'a> {
+    fields: Vec<&'a syn::Field>,
+    /// The visibility of an enum, which each field of its variants has.
+    vis: Option<&'a syn::Visibility>,
+    /// The generics of the type.
+    generics: &'a syn::Generics,
+    /// The attributes of what is around them: the type, and its variant.
+    around: Vec<&'a [syn::Attribute]>,
+}
+
+/// The line that a function starts on: that of its first attribute, a doc
+/// comment included, or of its first word. Its `attrs` hold those inside its
+/// body too, `#![…]`, which come after.
+fn first_line(attrs: &[syn::Attribute], vis: &syn::Visibility, sig: &syn::Signature) -> usize {
+    let first = attrs
+        .iter()
+        .find(|attr| matches!(attr.style, syn::AttrStyle::Outer))
+        .map(|attr| attr.pound_token.span)
+        .or(match vis {
+            syn::Visibility::Public(token) => Some(token.span),
+            syn::Visibility::Restricted(restricted) => Some(restricted.pub_token.span),
+            syn::Visibility::Inherited => None,
+        })
+        .or(sig.constness.as_ref().map(|token| token.span))
+        .or(sig.asyncness.as_ref().map(|token| token.span))
+        .or(sig.unsafety.as_ref().map(|token| token.span))
+        .or(sig.abi.as_ref().map(|abi| abi.extern_token.span))
+        .unwrap_or(sig.fn_token.span);
+    line(first)
+}
+
+/// Each of `fields` that `build` compiles, by its name: its place, as `0`,
+/// where it has none, among those that the build has. None after one that
+/// `build` may leave out, whose places depend on the build.
+fn named<'a>(
+    fields: &[&'a syn::Field],
+    build: Build<'_>,
+    taken: &integrations::Taken,
+) -> Vec<(String, &'a syn::Field)> {
+    let mut found = Vec::new();
+    let mut known = true;
+    let compiled = fields
+        .iter()
+        .filter(|field| integrations::compiled(&field.attrs, build, taken));
+    for (place, field) in compiled.enumerate() {
+        match &field.ident {
+            Some(name) => found.push((name_of(name), *field)),
+            None if known => found.push((place.to_string(), *field)),
+            None => {}
+        }
+        known &= integrations::always_compiled(&field.attrs, taken);
+    }
+    found
+}
+
+/// The names of a crate's macros, and of what may be one.
+#[derive(Debug, Default)]
+struct Macros {
+    /// Those that it declares by `macro_rules!`, anywhere.
+    declared: BTreeSet<String>,
+    /// Those that a `use … as` gives, anywhere, which may be another item's.
+    renamed: BTreeSet<String>,
+}
+
+impl Macros {
+    /// Of the crate whose files' syntax is `files`.
+    fn of<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> Self {
+        let mut macros = Self::default();
+        for file in files {
+            macros.visit_file(file);
+        }
+        macros
+    }
+
+    /// Whether one by `name` may be the crate's own, and not std's.
+    fn may_have(&self, name: &str) -> bool {
+        self.declared.contains(name) || self.renamed.contains(name)
+    }
+}
+
+impl<'ast> Visit<'ast> for Macros {
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        self.declared.extend(item.ident.as_ref().map(name_of));
+    }
+
+    fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        self.renamed.insert(name_of(&rename.rename));
     }
 }
 
@@ -2363,28 +3378,6 @@ fn line(span: proc_macro2::Span) -> usize {
     span.start().line
 }
 
-/// The type that `ty` names, without the references and the pointers around
-/// it: `GetOrder` for `GetOrder`, `&GetOrder` or `Arc<GetOrder>`. `None` for
-/// a trait object, a tuple and the like.
-fn type_name(ty: &syn::Type) -> Option<String> {
-    match ty {
-        syn::Type::Reference(reference) => type_name(&reference.elem),
-        syn::Type::Paren(inner) => type_name(&inner.elem),
-        syn::Type::Group(inner) => type_name(&inner.elem),
-        syn::Type::Path(path) => {
-            let last = path.path.segments.last()?;
-            if ["Arc", "Box", "Rc"].contains(&name_of(&last.ident).as_str())
-                && let syn::PathArguments::AngleBracketed(arguments) = &last.arguments
-                && let Some(syn::GenericArgument::Type(inner)) = arguments.args.first()
-            {
-                return type_name(inner);
-            }
-            Some(name_of(&last.ident))
-        }
-        _ => None,
-    }
-}
-
 /// The path that `ty`, in a module whose pointers are `pointers`, names,
 /// without the references around it and std's pointers ([`Pointers`]), with
 /// all its names: `["GetOrder"]` for `&GetOrder`, or for `Arc<GetOrder>`
@@ -2458,19 +3451,279 @@ fn passed(ty: &syn::Type, pointers: &Pointers) -> Passed {
     }
 }
 
+/// The methods that give a copy of what they are called on.
+const COPIES: [&str; 2] = ["clone", "to_owned"];
+
+/// The methods that give a reference to what they are called on, or to what
+/// that points to.
+const SEES_THROUGH: [&str; 3] = ["as_ref", "borrow", "deref"];
+
+/// The types and the traits of which a path calls one of them, as
+/// `Arc::clone(&self.authorizer)` does.
+const OF: [&str; 7] = ["Arc", "AsRef", "Borrow", "Box", "Clone", "Deref", "Rc"];
+
+/// The macros whose arguments run wherever they do, in every build, as std's
+/// and the futures crates' of these names, but not `debug_assert!`, which
+/// drops them in some builds, nor a macro whose expansion the check would
+/// have to read to tell, such as one of the crate's own.
+const RUNS: [&str; 10] = [
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "dbg",
+    "join",
+    "matches",
+    "pin",
+    "ready",
+    "try_join",
+    "vec",
+];
+
+/// The functions of std that drop what they are given.
+const DROPS: [&str; 2] = ["drop", "forget"];
+
+/// The macros of std, `tracing` and `log` that write a line and let the body go
+/// on, as those do that a release build leaves out.
+const LOGS: [&str; 14] = [
+    "debug",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "eprint",
+    "eprintln",
+    "error",
+    "event",
+    "info",
+    "log",
+    "print",
+    "println",
+    "trace",
+    "warn",
+];
+
+/// The macros of std, `tracing` and `log` that only read what they are given, or
+/// log it, and give something.
+const READS: [&str; 16] = [
+    "cfg",
+    "dbg",
+    "debug_span",
+    "enabled",
+    "error_span",
+    "event_enabled",
+    "format",
+    "format_args",
+    "info_span",
+    "log_enabled",
+    "matches",
+    "span",
+    "span_enabled",
+    "trace_span",
+    "vec",
+    "warn_span",
+];
+
+/// The methods whose answer is what they are called on, later or with another
+/// error, as std, the futures crates and `tracing` have them.
+const HANDS_ON: [&str; 9] = [
+    "boxed",
+    "boxed_local",
+    "in_current_span",
+    "inspect",
+    "inspect_err",
+    "inspect_ok",
+    "instrument",
+    "map_err",
+    "ok",
+];
+
 /// What a function's body calls, as its syntax shows it, in every build
 /// without `test`.
-#[derive(Debug, Default)]
-struct Calls {
-    /// Whether it asks the `Authorizer`.
-    asks: bool,
-    calls: Vec<Call>,
+struct Calls<'a> {
+    /// The names that lead to the kernel's `Authorizer`, the macros that the
+    /// crate declares, and which of the names that lead to the built-in
+    /// `#[test]` it takes for its own, as [`Code`] holds them.
+    names: &'a Names,
+    macros: &'a Macros,
+    taken: &'a integrations::Taken,
+    /// The type parameters that are in scope of the body.
+    parameters: names::Parameters,
+    /// What it calls and asks on in each build, with what the body does with
+    /// the answer, but where [`Self::counted`] says not to.
+    calls: Vec<(Call, Fate)>,
+    /// Those whose answer it plainly drops, each with its line, wherever they
+    /// are.
+    dropped: Vec<(Call, usize)>,
+    /// Whether the body itself does, in each build without `test`, what the
+    /// walk is in. A closure does it only where something calls it, if anything
+    /// does, and an `async` block whose own answer is dropped is work that the
+    /// body can do without.
+    counted: bool,
     /// The names that bindings and the items of blocks take where the
     /// walk is, innermost last.
     scopes: Vec<Scope>,
-    /// Which of the names that lead to the built-in `#[test]` the crate
-    /// takes for its own, as [`Code`] holds them.
-    taken: integrations::Taken,
+    /// What the body does with the value of what the walk is in.
+    fate: Fate,
+    /// What it does with what a `?` or a `return` there gives: the value of
+    /// an `async` block, where they are in one, and its own answer elsewhere.
+    block: Fate,
+    /// What it does with what a `break` there gives, the value of a `loop`.
+    broken: Fate,
+}
+
+/// A pattern that may take a value, as each arm of a `match` has one.
+#[derive(Clone)]
+struct Case<'a> {
+    /// The pattern of the value, or of a part of a tuple that it is, which a
+    /// `..` may leave out, as an `else` does all of it.
+    pattern: Option<&'a syn::Pat>,
+    /// Whether it may not match the value.
+    refutable: bool,
+    /// Whether each build has it.
+    always: bool,
+    /// Whether a guard may keep it from what it matches.
+    guarded: bool,
+    /// Whether another part of a tuple may.
+    partly: bool,
+    /// The ways through what the body does from there, where the value is no
+    /// error if the check tells that apart.
+    ways: Ways,
+    /// Those where it is one, if so.
+    refused: Option<Ways>,
+    /// The arm that it is, if it is one, and where that stands.
+    arm: Option<(&'a syn::Arm, Place<'a>)>,
+}
+
+impl<'a> Case<'a> {
+    /// One of a condition, from which the body takes `ways` where `pattern`
+    /// matches, or where another does not.
+    fn of(pattern: Option<&'a syn::Pat>, ways: &Ways) -> Self {
+        Self {
+            pattern,
+            refutable: true,
+            always: true,
+            guarded: false,
+            partly: false,
+            ways: ways.clone(),
+            refused: None,
+            arm: None,
+        }
+    }
+
+    /// The ways through what the body does from there with an error, or else
+    /// with what is none.
+    fn ways(&self, error: bool) -> &Ways {
+        let refused = self.refused.as_ref().filter(|_| error);
+        refused.unwrap_or(&self.ways)
+    }
+
+    /// What its pattern gives what a `Result` holds, as [`held`] says.
+    fn held(&self) -> Option<(bool, &'a syn::Pat)> {
+        self.pattern.and_then(held)
+    }
+
+    /// Whether its guard, or what the body does from there, may look at what
+    /// `pattern` is given.
+    fn looks(&self, pattern: Option<&syn::Pat>) -> bool {
+        self.guarded || pattern.is_some_and(|pattern| !drops(pattern, self.refutable))
+    }
+
+    /// Whether it tells the value by something else than whether it is an
+    /// error, as `Some(…)` and `true` do.
+    fn tells(&self) -> bool {
+        let other = self.pattern.filter(|pattern| held(pattern).is_none());
+        other.is_some_and(|other| !takes_any(other) && !drops(other, self.refutable))
+    }
+
+    /// Of a case that is not for an `Err(…)`: whether the body serves there
+    /// what an `Ok(…)` holds, but for a `false` and a `None`, so that `_`
+    /// beside it tells an error from that.
+    fn serves(&self) -> bool {
+        let served = self.always && self.ways.only_fails().is_none();
+        served && self.held().is_some_and(|(_, held)| !says_no(held))
+    }
+
+    /// Of a case that is not for an `Err(…)`: whether it takes some of what an
+    /// `Ok(…)` holds, as `Ok(true)` does, so that `_` after it tells the rest
+    /// from that.
+    fn parts(&self) -> bool {
+        let parted = self.always && (self.serves() || !self.guarded);
+        parted && self.held().is_some_and(|(_, held)| !takes_any(held))
+    }
+}
+
+/// What a `matches!` is given: `matches!(ask, Err(refused) if refused.is_late())`.
+struct Matched {
+    value: syn::Expr,
+    pattern: syn::Pat,
+    /// Whether an `if` after the pattern may keep it from what it matches.
+    guarded: bool,
+}
+
+/// Those of `cases` that may take an error, or else what is none, in turn, to
+/// the first that takes every one: `Err(Late(_))` leaves the others to the
+/// next.
+fn taking<'a, 'b>(cases: &'b [Case<'a>], error: bool) -> Vec<&'b Case<'a>> {
+    let mut taking = Vec::new();
+    for case in cases {
+        let held = case.held();
+        if held.is_some_and(|(ok, _)| ok == error) {
+            continue;
+        }
+        taking.push(case);
+        let pattern = held.map(|(_, held)| held).or(case.pattern);
+        let every = pattern.is_none_or(takes_any);
+        if every && case.always && !case.guarded && !case.partly {
+            break;
+        }
+    }
+    taking
+}
+
+/// What a body does with a value that `cases` take in turn: with an error that
+/// it may be, which those take that are not for an `Ok(…)`, and with what it
+/// holds otherwise, which those take that are not for an `Err(…)`.
+///
+/// It drops one that a case takes without a look, as `_` does, unless it ends
+/// with an error there: what no case looks at is lost, as a `false` is in `if
+/// let Err(refused) = self.may_read(id).await { … }`. Beside a case for an
+/// `Ok(…)` that the body serves, `_` tells an error from that, as `Err(_)`
+/// does. And it drops an error from which it may go on, after no more than a
+/// log, just as it does from an `Ok(…)`. Where a case tells the value by
+/// something else, the check does not know which of them takes a refusal.
+fn taken_by(cases: &[Case<'_>]) -> Fate {
+    let (errors, others) = (taking(cases, true), taking(cases, false));
+    let ways = |cases: &[&Case<'_>], error: bool| {
+        let ways = cases.iter().map(|case| case.ways(error).clone());
+        ways.fold(Ways::default(), Ways::or)
+    };
+    let allowed = ways(&others, false);
+    if allowed.clone().or(ways(&errors, true)).alike() {
+        return Fate::DROPPED;
+    }
+    if cases.iter().any(Case::tells) {
+        return Fate::HEEDED;
+    }
+    let (serves, parts) = (
+        others.iter().any(|case| case.serves()),
+        others.iter().any(|case| case.parts()),
+    );
+    let error = errors.iter().map(|case| {
+        let looks = serves || case.looks(case.pattern);
+        case.ways(true).heed(Some(&allowed), looks)
+    });
+    let other = others.iter().map(|case| {
+        let held = case.held().map(|(_, held)| held);
+        let looks = parts || case.looks(held.or(case.pattern));
+        case.ways(false).heed(None, looks)
+    });
+    Fate {
+        error: error.min().unwrap_or(Heed::Drops),
+        other: if allowed.alike() {
+            Heed::Drops
+        } else {
+            other.min().unwrap_or(Heed::Drops)
+        },
+    }
 }
 
 /// The names that a scope of a body takes, which a path there does not
@@ -2489,21 +3742,40 @@ struct Scope {
     /// from there on: `let bind!(check) = …;` binds `check`, and the check
     /// does not read what the macro expands to.
     bound_by_macro: bool,
+    /// Those of `values` that may be the kernel's `Authorizer`, with where
+    /// they come from.
+    origins: BTreeMap<String, Origin>,
 }
 
-impl Calls {
+impl Scope {
+    /// Whether it takes `name` as a value, or may.
+    fn takes(&self, name: &str) -> bool {
+        self.glob || self.bound_by_macro || self.values.contains(name)
+    }
+}
+
+impl Calls<'_> {
     /// Starts the walk of the body of the function whose head is `head`,
     /// where its parameters and its generics are bound.
     fn enter(&mut self, head: &Head<'_>) {
-        let mut scope = Scope::default();
-        for generics in head.around.into_iter().chain([&head.sig.generics]) {
-            for parameter in generics.type_params() {
-                scope.types.insert(name_of(&parameter.ident));
-            }
-        }
+        let around = head.around.iter().map(|(generics, _)| *generics);
+        self.parameters = self.names.parameters(around.chain([&head.sig.generics]));
+        let mut scope = Scope {
+            types: self.parameters.all.clone(),
+            ..Scope::default()
+        };
         for input in &head.sig.inputs {
-            if let syn::FnArg::Typed(typed) = input {
-                bindings(&typed.pat, &mut scope);
+            if let syn::FnArg::Typed(typed) = input
+                && integrations::compiled(&typed.attrs, Build::OutsideTests, self.taken)
+            {
+                Bound(&mut scope).visit_pat(&typed.pat);
+                // Another parameter of its name may take its place in a
+                // build that leaves it out.
+                if self.names.is_the_authorizer(&typed.ty, &self.parameters)
+                    && self.always(&typed.attrs)
+                {
+                    leads(&typed.pat, &Origin::Typed, &mut scope);
+                }
             }
         }
         self.scopes.push(scope);
@@ -2521,9 +3793,7 @@ impl Calls {
 
     /// Whether a scope of the walk takes `name` as a value, or may.
     fn value_taken(&self, name: &str) -> bool {
-        self.scopes
-            .iter()
-            .any(|scope| scope.glob || scope.bound_by_macro || scope.values.contains(name))
+        self.scopes.iter().any(|scope| scope.takes(name))
     }
 
     /// Whether a scope of the walk takes `name` as a path's start, or may.
@@ -2535,31 +3805,709 @@ impl Calls {
                 .any(|scope| scope.glob || scope.types.contains(name))
     }
 
-    /// Walks `pattern`, then binds its names in the innermost scope.
-    fn bind(&mut self, pattern: &syn::Pat) {
-        bindings(pattern, self.scope());
+    /// Binds the names of `pattern` in the innermost scope, to what `origin`
+    /// gives them.
+    fn bind(&mut self, pattern: &syn::Pat, origin: Option<&Origin>) {
+        let scope = self.scope();
+        Bound(scope).visit_pat(pattern);
+        if let Some(origin) = origin {
+            leads(pattern, origin, scope);
+        }
+    }
+
+    /// Where the value of `expr` comes from, if it may be the kernel's
+    /// `Authorizer`: `self` or a field that it leads to, what a method of
+    /// `self` gives, or a name that a parameter, a `let` or a pattern gives
+    /// one of them, or a reference to it or a copy of it, as
+    /// `self.authorizer.as_ref()` gives.
+    fn origin(&self, expr: &syn::Expr) -> Option<Origin> {
+        match expr {
+            _ if is_self(expr) => Some(Origin::Own(Vec::new())),
+            syn::Expr::Paren(inner) => self.origin(&inner.expr),
+            syn::Expr::Reference(inner) => self.origin(&inner.expr),
+            // `*self` is `Self`, as `self` is.
+            syn::Expr::Unary(inner) if matches!(inner.op, syn::UnOp::Deref(_)) => {
+                let origin = self.origin(&inner.expr)?;
+                Some(if is_self(&inner.expr) {
+                    origin
+                } else {
+                    origin.behind()
+                })
+            }
+            syn::Expr::Path(path) => {
+                let name = name_of(path.path.get_ident()?);
+                // The innermost scope that takes the name, in which a `let`
+                // or a pattern comes before the block's items.
+                self.scopes
+                    .iter()
+                    .rev()
+                    .find(|scope| scope.takes(&name))?
+                    .origins
+                    .get(&name)
+                    .cloned()
+            }
+            syn::Expr::Field(field) => match self.origin(&field.base)? {
+                Origin::Own(fields) => {
+                    let field = [member(&field.member)];
+                    Some(Origin::Own([fields.as_slice(), &field].concat()))
+                }
+                _ => None,
+            },
+            syn::Expr::MethodCall(call) => {
+                let name = name_of(&call.method);
+                if COPIES.contains(&name.as_str()) {
+                    self.origin(&call.receiver)
+                } else if is_self(&call.receiver) {
+                    Some(Origin::Given(name))
+                } else if SEES_THROUGH.contains(&name.as_str()) {
+                    self.origin(&call.receiver).map(Origin::behind)
+                } else {
+                    None
+                }
+            }
+            syn::Expr::Call(call) => {
+                let syn::Expr::Path(path) = &*call.func else {
+                    return None;
+                };
+                let (of, name) = last_two(&path.path)?;
+                let origin = self.origin(call.args.first()?)?;
+                if !OF.contains(&of.as_str()) {
+                    None
+                } else if COPIES.contains(&name.as_str()) {
+                    Some(origin)
+                } else {
+                    SEES_THROUGH
+                        .contains(&name.as_str())
+                        .then(|| origin.behind())
+                }
+            }
+            _ => None,
+        }
     }
 }
 
-/// Adds to `scope` the names that `pattern` binds, and those it may: a name
-/// alone, such as `None`, may be a constant's instead, and a macro, as in
-/// `let bind!(check) = …;`, may bind any.
-fn bindings(pattern: &syn::Pat, scope: &mut Scope) {
-    struct Names<'a>(&'a mut Scope);
-    impl<'ast> Visit<'ast> for Names<'_> {
-        fn visit_pat(&mut self, pattern: &'ast syn::Pat) {
-            if let syn::Pat::Macro(_) = pattern {
-                self.0.bound_by_macro = true;
+/// Adds to `scope` where the names that `pattern` binds come from, where its
+/// value comes from `origin`: `authorizer` from `self.authorizer`, in `let
+/// Self { authorizer, .. } = self;`.
+fn leads(pattern: &syn::Pat, origin: &Origin, scope: &mut Scope) {
+    match (pattern, origin) {
+        (syn::Pat::Ident(ident), _) => {
+            scope.origins.insert(name_of(&ident.ident), origin.clone());
+        }
+        (syn::Pat::Type(typed), _) => leads(&typed.pat, origin, scope),
+        (syn::Pat::Struct(parts), Origin::Own(fields)) => {
+            // `Self::Live { authorizer }` is a variant's.
+            let of = last_two(&parts.path).map_or(String::new(), |(_, name)| name + "::");
+            // One under a `cfg` may be another's in some build.
+            for part in parts.fields.iter().filter(|part| part.attrs.is_empty()) {
+                let field = format!("{of}{}", member(&part.member));
+                let origin = Origin::Own([fields.as_slice(), &[field]].concat());
+                leads(&part.pat, &origin, scope);
             }
-            syn::visit::visit_pat(self, pattern);
+        }
+        _ => {}
+    }
+}
+
+/// Whether `pattern`, where a value that may be a refusal is given to it,
+/// drops it: `_`, `()`, or a name that says that it is not used, `_answer`;
+/// or drops a part of it, as `(_, order)` and `Asked { order, .. }` do, but
+/// for one that may not match, as `refutable` says, and heeds what it tests,
+/// `Ok(_)`. Of a tuple, the check does not tell which part may be a refusal.
+fn drops(pattern: &syn::Pat, refutable: bool) -> bool {
+    let part = |part: &syn::Pat| drops(part, refutable);
+    match stripped(pattern) {
+        syn::Pat::Wild(_) | syn::Pat::Rest(_) | syn::Pat::Macro(_) => true,
+        syn::Pat::Ident(ident) => {
+            name_of(&ident.ident).starts_with('_')
+                && ident.subpat.as_ref().is_none_or(|(_, inner)| part(inner))
+        }
+        syn::Pat::Tuple(parts) => parts.elems.is_empty() || parts.elems.iter().any(part),
+        _ if refutable => false,
+        syn::Pat::TupleStruct(parts) => parts.elems.iter().any(part),
+        syn::Pat::Slice(parts) => parts.elems.iter().any(part),
+        syn::Pat::Or(cases) => cases.cases.iter().any(part),
+        syn::Pat::Struct(parts) => {
+            parts.rest.is_some() || parts.fields.iter().any(|field| part(&field.pat))
+        }
+        _ => false,
+    }
+}
+
+/// What `pattern` gives what a `Result` holds, and whether that is `Ok`, not
+/// `Err`, where it is for one of the two: `_` and `true` for `Ok(_)`.
+fn held(pattern: &syn::Pat) -> Option<(bool, &syn::Pat)> {
+    match stripped(pattern) {
+        syn::Pat::Ident(ident) => held(&ident.subpat.as_ref()?.1),
+        syn::Pat::TupleStruct(of) => {
+            let ok = match name_of(&of.path.segments.last()?.ident).as_str() {
+                "Ok" => true,
+                "Err" => false,
+                _ => return None,
+            };
+            Some((ok, of.elems.first()?))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `pattern` takes whatever it is given: `_`, `..`, `()`, or a name,
+/// but for a constant's, `LATE`, and a variant's, `None`.
+fn takes_any(pattern: &syn::Pat) -> bool {
+    match stripped(pattern) {
+        syn::Pat::Wild(_) | syn::Pat::Rest(_) => true,
+        syn::Pat::Tuple(nothing) => nothing.elems.is_empty(),
+        syn::Pat::Ident(ident) => match &ident.subpat {
+            Some((_, inner)) => takes_any(inner),
+            None => !name_of(&ident.ident).starts_with(char::is_uppercase),
+        },
+        _ => false,
+    }
+}
+
+/// Whether `pattern` is `false` or `None`.
+fn says_no(pattern: &syn::Pat) -> bool {
+    match pattern {
+        syn::Pat::Lit(literal) => matches!(&literal.lit, syn::Lit::Bool(it) if !it.value),
+        syn::Pat::Ident(ident) => name_of(&ident.ident) == "None",
+        _ => false,
+    }
+}
+
+/// `pattern` without the parentheses, the `&` and the type around it.
+fn stripped(pattern: &syn::Pat) -> &syn::Pat {
+    match pattern {
+        syn::Pat::Paren(inner) => stripped(&inner.pat),
+        syn::Pat::Reference(inner) => stripped(&inner.pat),
+        syn::Pat::Type(typed) => stripped(&typed.pat),
+        _ => pattern,
+    }
+}
+
+/// The patterns that a `|` in `pattern` joins: itself, where none does.
+fn alternatives(pattern: &syn::Pat) -> Vec<&syn::Pat> {
+    match stripped(pattern) {
+        syn::Pat::Or(cases) => cases.cases.iter().flat_map(alternatives).collect(),
+        pattern => vec![pattern],
+    }
+}
+
+/// What `pattern`, one of [`alternatives`] for a tuple of `count` parts,
+/// gives the one at `place`: itself, where it is not a tuple's, or `None`,
+/// where its `..` leaves the part out.
+fn part(pattern: &syn::Pat, place: usize, count: usize) -> Option<&syn::Pat> {
+    let syn::Pat::Tuple(tuple) = pattern else {
+        return Some(pattern);
+    };
+    let mut parts = tuple.elems.iter();
+    let rest = parts
+        .clone()
+        .position(|part| matches!(part, syn::Pat::Rest(_)))
+        .unwrap_or(count);
+    if place < rest {
+        parts.nth(place)
+    } else {
+        // Those after the `..` count from the last.
+        parts.skip(rest + 1).rev().nth(count - 1 - place)
+    }
+}
+
+/// Whether what `expr` gives may plainly be no refusal: `Ok(())`, `Ok(true)`,
+/// `Some(())`, `()` or `true`. A method gives it where its value is an error,
+/// itself or as what a closure answers, at once or later.
+fn allows(expr: &syn::Expr) -> bool {
+    /// Whether a `return` gives such a one.
+    struct Returned(bool);
+    impl<'ast> Visit<'ast> for Returned {
+        fn visit_expr_return(&mut self, returned: &'ast syn::ExprReturn) {
+            self.0 |= returned.expr.as_deref().is_none_or(allows);
         }
 
-        fn visit_pat_ident(&mut self, ident: &'ast syn::PatIdent) {
-            self.0.values.insert(name_of(&ident.ident));
-            syn::visit::visit_pat_ident(self, ident);
+        // What these return is their own answer.
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+    }
+    let mut returned = Returned(false);
+    let within = |block: &syn::Block| match block.stmts.last() {
+        Some(syn::Stmt::Expr(last, None)) => allows(last),
+        _ => false,
+    };
+    match expr {
+        syn::Expr::Paren(inner) => allows(&inner.expr),
+        syn::Expr::Closure(closure) => {
+            returned.visit_expr(&closure.body);
+            returned.0 || allows(&closure.body)
+        }
+        syn::Expr::Async(later) => {
+            returned.visit_block(&later.block);
+            returned.0 || within(&later.block)
+        }
+        syn::Expr::Block(block) => within(&block.block),
+        syn::Expr::If(branch) => {
+            let otherwise = branch.else_branch.as_ref();
+            within(&branch.then_branch) || otherwise.is_some_and(|(_, otherwise)| allows(otherwise))
+        }
+        syn::Expr::Match(matched) => matched.arms.iter().any(|arm| allows(&arm.body)),
+        syn::Expr::Tuple(nothing) => nothing.elems.is_empty(),
+        syn::Expr::Lit(literal) => matches!(&literal.lit, syn::Lit::Bool(it) if it.value),
+        // `drop` gives `()`, named or called.
+        syn::Expr::Path(_) => is_a_drop(expr),
+        syn::Expr::Call(call) if is_a_drop(&call.func) => true,
+        // `ready(…)` and `ok(…)` are the futures crates'.
+        _ => ["Ok", "Some", "ok", "ready"]
+            .iter()
+            .any(|name| given_to(name, expr).is_some_and(allows)),
+    }
+}
+
+/// Whether `expr` is what the `Authorizer` answers, itself or as a method hands
+/// it on: `self.authorizer.authorize(…).await.map_err(hide)`.
+fn asks(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Paren(inner) => asks(&inner.expr),
+        syn::Expr::Await(later) => asks(&later.base),
+        syn::Expr::MethodCall(call) => {
+            let name = name_of(&call.method);
+            ASKS.contains(&name.as_str())
+                || HANDS_ON.contains(&name.as_str()) && asks(&call.receiver)
+        }
+        _ => ASKS.iter().any(|name| given_to(name, expr).is_some()),
+    }
+}
+
+/// What `expr` gives the function or the variant whose last name is `name`,
+/// `Err(…)`, if it is a call of it: its first argument.
+fn given_to<'a>(name: &str, expr: &'a syn::Expr) -> Option<&'a syn::Expr> {
+    let syn::Expr::Call(call) = expr else {
+        return None;
+    };
+    let syn::Expr::Path(path) = &*call.func else {
+        return None;
+    };
+    let last = path.path.segments.last()?;
+    call.args.first().filter(|_| name_of(&last.ident) == name)
+}
+
+/// What the function that `call`, a method's, is given does with what it takes.
+fn of_what_it_takes(call: &syn::ExprMethodCall) -> Heed {
+    let drops = call.args.first().is_some_and(|given| match given {
+        syn::Expr::Closure(closure) => {
+            let input = closure.inputs.first();
+            input.is_some_and(|input| drops(input, false))
+        }
+        given => is_a_drop(given),
+    });
+    if drops { Heed::Drops } else { Heed::Heeds }
+}
+
+/// Whether `expr` names one of [`DROPS`], as `std::mem::drop` does.
+fn is_a_drop(expr: &syn::Expr) -> bool {
+    let syn::Expr::Path(path) = expr else {
+        return false;
+    };
+    let last = path.path.segments.last();
+    last.is_some_and(|last| DROPS.contains(&name_of(&last.ident).as_str()))
+}
+
+/// Whether `expr` is plainly an error: `Err(…)`.
+fn is_an_error(expr: &syn::Expr) -> bool {
+    given_to("Err", expr).is_some()
+}
+
+/// The parts of `expr`, where it plainly does no more than read them or make a
+/// value of them, as `self.strict && refused.kind() == ErrorKind::Internal` and
+/// `Some(refused)` do: no function there is given an argument, which it may
+/// change, nor called for what it does, as one is whose answer is `dropped`.
+/// `None` where it may do something else.
+fn read_by(expr: &syn::Expr, dropped: bool) -> Option<Vec<&syn::Expr>> {
+    use syn::Expr;
+    Some(match expr {
+        // What an `async` block and a closure do, they do later.
+        Expr::Async(_) | Expr::Closure(_) | Expr::Lit(_) | Expr::Path(_) => Vec::new(),
+        Expr::Array(array) => array.elems.iter().collect(),
+        // A future that has a name may do what gave it that.
+        Expr::Await(later)
+            if !dropped && matches!(*later.base, Expr::Call(_) | Expr::MethodCall(_)) =>
+        {
+            vec![&later.base]
+        }
+        Expr::Binary(both) if !assigns(&both.op) => vec![&both.left, &both.right],
+        Expr::Call(call) => {
+            let Expr::Path(path) = &*call.func else {
+                return None;
+            };
+            // A variant's or a struct's name makes one of it.
+            let name = name_of(&path.path.segments.last()?.ident);
+            let makes = name.starts_with(char::is_uppercase) || DROPS.contains(&name.as_str());
+            if !makes && (dropped || !call.args.is_empty()) {
+                return None;
+            }
+            call.args.iter().collect()
+        }
+        Expr::Cast(cast) => vec![&cast.expr],
+        Expr::Field(field) => vec![&field.base],
+        Expr::Index(index) => vec![&index.expr, &index.index],
+        Expr::Let(binding) => vec![&binding.expr],
+        Expr::MethodCall(call) if !dropped && call.args.is_empty() => vec![&call.receiver],
+        Expr::Range(range) => {
+            let ends = range.start.iter().chain(&range.end);
+            ends.map(|end| &**end).collect()
+        }
+        Expr::Reference(inner) => vec![&inner.expr],
+        Expr::Repeat(repeated) => vec![&repeated.expr, &repeated.len],
+        Expr::Struct(made) => {
+            let fields = made.fields.iter().map(|field| &field.expr);
+            fields.chain(made.rest.as_deref()).collect()
+        }
+        Expr::Tuple(tuple) => tuple.elems.iter().collect(),
+        Expr::Unary(inner) => vec![&inner.expr],
+        _ => return None,
+    })
+}
+
+/// The names, the literals and the operators of `expr`, in turn, by which the
+/// check tells whether two branches of a body give the same. Those of `()` are
+/// none.
+fn spelled(expr: &syn::Expr) -> Vec<Word> {
+    use proc_macro2::{TokenStream, TokenTree};
+    struct Words(Vec<Word>);
+    impl Words {
+        fn other(&mut self, word: impl ToString) {
+            self.0.push(Word::Other(word.to_string()));
+        }
+
+        /// Those of what a macro is given, which may name what the branch binds.
+        fn given(&mut self, tokens: TokenStream) {
+            for token in tokens {
+                match token {
+                    TokenTree::Group(group) => {
+                        self.other(format!("{:?}", group.delimiter()));
+                        self.given(group.stream());
+                        self.other("end");
+                    }
+                    TokenTree::Ident(ident) => self.0.push(Word::Name(name_of(&ident))),
+                    TokenTree::Punct(_) | TokenTree::Literal(_) => self.other(token),
+                }
+            }
         }
     }
-    Names(scope).visit_pat(pattern);
+    impl<'ast> Visit<'ast> for Words {
+        fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+            match path.path.get_ident() {
+                Some(name) => self.0.push(Word::Name(name_of(name))),
+                None => syn::visit::visit_expr_path(self, path),
+            }
+        }
+
+        fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+            self.other(name_of(ident));
+        }
+
+        fn visit_index(&mut self, place: &'ast syn::Index) {
+            self.other(place.index);
+        }
+
+        fn visit_lit(&mut self, literal: &'ast syn::Lit) {
+            match literal {
+                syn::Lit::Bool(it) => self.other(it.value),
+                syn::Lit::Int(it) => self.other(it),
+                syn::Lit::Str(it) => self.other(format!("{:?}", it.value())),
+                // Of another, where it stands, as if it were no other's.
+                other => self.other(format!("{:?}", other.span().start())),
+            }
+        }
+
+        fn visit_bin_op(&mut self, op: &'ast syn::BinOp) {
+            self.other(format!("{:?}", std::mem::discriminant(op)));
+        }
+
+        fn visit_un_op(&mut self, op: &'ast syn::UnOp) {
+            self.other(format!("{:?}", std::mem::discriminant(op)));
+        }
+
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            self.given(mac.tokens.clone());
+            syn::visit::visit_macro(self, mac);
+        }
+    }
+    let mut words = Words(Vec::new());
+    words.visit_expr(expr);
+    words.0
+}
+
+/// The ways through `expr`, which does something: on to its end, and out by a
+/// `return`, a `break` or a `continue`, if it is one or holds one, but for a
+/// `return` of an error.
+fn acts(expr: &syn::Expr) -> Ways {
+    struct Leaves(Ways);
+    impl<'ast> Visit<'ast> for Leaves {
+        fn visit_expr_return(&mut self, returned: &'ast syn::ExprReturn) {
+            let given = returned.expr.as_deref();
+            self.0.leaves |= !given.is_some_and(is_an_error);
+            self.0.allows |= given.is_some_and(|given| given_to("Ok", given).is_some());
+        }
+
+        fn visit_expr_break(&mut self, _: &'ast syn::ExprBreak) {
+            self.0.leaves = true;
+        }
+
+        fn visit_expr_continue(&mut self, _: &'ast syn::ExprContinue) {
+            self.0.leaves = true;
+        }
+
+        // What these hold comes out of them alone.
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+    }
+    let mut leaves = Leaves(Ways::acting());
+    leaves.visit_expr(expr);
+    leaves.0
+}
+
+/// Which builds without `test` come to what `cond` leads to where it is
+/// `side`, where a `cfg!` in it makes of it what [`chosen`] says: each, as
+/// `Some(true)` says, or only some, or none.
+fn led_to(chosen: Option<Option<bool>>, side: bool) -> Option<bool> {
+    match chosen {
+        None => Some(true),
+        Some(None) => Some(false),
+        Some(Some(it)) => (it == side).then_some(true),
+    }
+}
+
+/// Which builds without `test` need `side`, the left or the right of `both`,
+/// for what that gives, as [`led_to`] says: `&&` does only where the other
+/// holds, and `||` only where the other does not, as a `cfg!` there may choose.
+fn depends_on(both: &syn::ExprBinary, side: &syn::Expr) -> Option<bool> {
+    let Some(needs) = joins(&both.op) else {
+        return Some(true);
+    };
+    let other = if std::ptr::eq(side, &*both.left) {
+        &both.right
+    } else {
+        &both.left
+    };
+    led_to(chosen(other), needs)
+}
+
+/// Whether `op`, on two conditions, gives that both hold, as `&&` and `&` do,
+/// or else that either does, if it does one of the two.
+fn joins(op: &syn::BinOp) -> Option<bool> {
+    match op {
+        syn::BinOp::And(_) | syn::BinOp::BitAnd(_) => Some(true),
+        syn::BinOp::Or(_) | syn::BinOp::BitOr(_) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `op` changes its left side by its right one, as `+=` does.
+fn assigns(op: &syn::BinOp) -> bool {
+    use syn::BinOp;
+    matches!(
+        op,
+        BinOp::AddAssign(_)
+            | BinOp::SubAssign(_)
+            | BinOp::MulAssign(_)
+            | BinOp::DivAssign(_)
+            | BinOp::RemAssign(_)
+            | BinOp::BitXorAssign(_)
+            | BinOp::BitAndAssign(_)
+            | BinOp::BitOrAssign(_)
+            | BinOp::ShlAssign(_)
+            | BinOp::ShrAssign(_)
+    )
+}
+
+/// Whether `expr`, which may ask, is the future of the answer, for which
+/// nothing there waits, as `self.check(actor, id)` is.
+fn is_a_future(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Paren(inner) => is_a_future(&inner.expr),
+        syn::Expr::Reference(inner) => is_a_future(&inner.expr),
+        syn::Expr::Field(field) => is_a_future(&field.base),
+        syn::Expr::MethodCall(call) => is_a_future(&call.receiver),
+        syn::Expr::Async(_) | syn::Expr::Call(_) | syn::Expr::Path(_) => true,
+        _ => false,
+    }
+}
+
+/// The last name of the path of `mac`: `warn`, of `tracing::warn!(…)`.
+fn called(mac: &syn::Macro) -> Option<String> {
+    mac.path.segments.last().map(|last| name_of(&last.ident))
+}
+
+/// What `mac`, one of [`LOGS`], is given, where that is an expression, itself
+/// or as a field's value: `asked.is_ok()` in `info!(allowed = asked.is_ok(),
+/// "asked")`, whose arguments are only tokens.
+fn logged(mac: &syn::Macro) -> Vec<syn::Expr> {
+    use proc_macro2::TokenTree;
+    let is_one_of = |token: &TokenTree, marks: &str| match token {
+        TokenTree::Punct(mark) => marks.contains(mark.as_char()),
+        _ => false,
+    };
+    let read = |part: &[TokenTree]| syn::parse2(part.iter().cloned().collect()).ok();
+    let tokens: Vec<TokenTree> = mac.tokens.clone().into_iter().collect();
+    tokens
+        .split(|token| is_one_of(token, ","))
+        .filter_map(|part| {
+            read(part).or_else(|| {
+                // `answer = ?asked` says how `tracing` writes it.
+                let how = part.iter().position(|token| is_one_of(token, "?%"))?;
+                read(part.get(how + 1..)?)
+            })
+        })
+        .map(|part| match part {
+            syn::Expr::Assign(field) => *field.right,
+            part => part,
+        })
+        .collect()
+}
+
+/// The futures that `expr` gives to one of the futures crates' functions
+/// that run them together, `futures::future::join(a, b)`, whose answer is a
+/// tuple of theirs.
+fn joined(expr: &syn::Expr) -> Option<Vec<&syn::Expr>> {
+    let syn::Expr::Call(call) = expr else {
+        return None;
+    };
+    let syn::Expr::Path(path) = &*call.func else {
+        return None;
+    };
+    let name = name_of(&path.path.segments.last()?.ident);
+    ["join", "join3", "join4", "join5"]
+        .contains(&name.as_str())
+        .then(|| call.args.iter().collect())
+}
+
+/// Whether an assignment to `place` drops what it is given, or a part of it,
+/// as `_ = …;`, `(_, order) = …;` and `Asked { order, .. } = …;` do.
+fn drops_in(place: &syn::Expr) -> bool {
+    match place {
+        syn::Expr::Infer(_) => true,
+        syn::Expr::Range(_) => true,
+        syn::Expr::Path(path) => path
+            .path
+            .get_ident()
+            .is_some_and(|name| name_of(name).starts_with('_')),
+        syn::Expr::Paren(inner) => drops_in(&inner.expr),
+        syn::Expr::Tuple(parts) => parts.elems.is_empty() || parts.elems.iter().any(drops_in),
+        syn::Expr::Array(parts) => parts.elems.iter().any(drops_in),
+        syn::Expr::Call(parts) => parts.args.iter().any(drops_in),
+        syn::Expr::Struct(parts) => {
+            parts.dot2_token.is_some() || parts.fields.iter().any(|field| drops_in(&field.expr))
+        }
+        _ => false,
+    }
+}
+
+/// Adds to `places` each name that `pattern` binds, with the part that it takes
+/// of the value which is at `at`, as `.1` and `.1.Ok.0` for the `order` of
+/// `(_, order)` and `(_, Ok(order))`.
+fn places_in(pattern: &syn::Pat, at: &str, places: &mut BTreeMap<String, BTreeSet<String>>) {
+    let mut within = |of: &str, parts: &syn::punctuated::Punctuated<syn::Pat, syn::Token![,]>| {
+        let rest = parts
+            .iter()
+            .position(|part| matches!(part, syn::Pat::Rest(_)));
+        for (place, part) in parts.iter().enumerate() {
+            // Those after a `..` count from the last.
+            let place = match rest {
+                Some(rest) if place > rest => format!("-{}", parts.len() - place),
+                _ => place.to_string(),
+            };
+            places_in(part, &format!("{at}.{of}{place}"), places);
+        }
+    };
+    // Another variant's part is another.
+    let of = |path: &syn::Path| {
+        let last = path.segments.last();
+        last.map_or(String::new(), |last| name_of(&last.ident) + ".")
+    };
+    match stripped(pattern) {
+        syn::Pat::Ident(ident) => {
+            // A constant's name and a variant's, `None`, bind nothing.
+            let name = name_of(&ident.ident);
+            if !name.starts_with(char::is_uppercase) {
+                places.entry(name).or_default().insert(at.to_owned());
+            }
+            if let Some((_, inner)) = &ident.subpat {
+                places_in(inner, at, places);
+            }
+        }
+        syn::Pat::Tuple(parts) => within("", &parts.elems),
+        syn::Pat::Slice(parts) => within("", &parts.elems),
+        syn::Pat::TupleStruct(parts) => within(&of(&parts.path), &parts.elems),
+        syn::Pat::Struct(parts) => {
+            for field in &parts.fields {
+                let at = format!("{at}.{}{}", of(&parts.path), member(&field.member));
+                places_in(&field.pat, &at, places);
+            }
+        }
+        syn::Pat::Or(cases) => {
+            for case in &cases.cases {
+                places_in(case, at, places);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The name that `pattern` gives the whole of its value, as `other` and `other
+/// @ Err(_)` do, but for a constant's, `LATE`, and a variant's, `None`.
+fn names_all(pattern: &syn::Pat) -> Option<String> {
+    let syn::Pat::Ident(ident) = stripped(pattern) else {
+        return None;
+    };
+    Some(name_of(&ident.ident)).filter(|name| !name.starts_with(char::is_uppercase))
+}
+
+/// The name of a field: its place, as `0`, where it has none.
+fn member(member: &syn::Member) -> String {
+    match member {
+        syn::Member::Named(name) => name_of(name),
+        syn::Member::Unnamed(place) => place.index.to_string(),
+    }
+}
+
+/// The last two names of `path`, if it has two.
+fn last_two(path: &syn::Path) -> Option<(String, String)> {
+    let mut names = path
+        .segments
+        .iter()
+        .rev()
+        .map(|segment| name_of(&segment.ident));
+    let last = names.next()?;
+    Some((names.next()?, last))
+}
+
+/// Adds to a scope the names that the patterns of what it walks bind, and those
+/// that they may: a name alone, such as `None`, may be a constant's instead, and
+/// a macro, as in `let bind!(check) = …;`, may bind any.
+struct Bound<'a>(&'a mut Scope);
+
+impl<'ast> Visit<'ast> for Bound<'_> {
+    fn visit_pat(&mut self, pattern: &'ast syn::Pat) {
+        if let syn::Pat::Macro(_) = pattern {
+            self.0.bound_by_macro = true;
+            self.0.origins.clear();
+        }
+        syn::visit::visit_pat(self, pattern);
+    }
+
+    fn visit_pat_ident(&mut self, ident: &'ast syn::PatIdent) {
+        let name = name_of(&ident.ident);
+        self.0.origins.remove(&name);
+        self.0.values.insert(name);
+        syn::visit::visit_pat_ident(self, ident);
+    }
+}
+
+/// The names that what `walk` walks binds, anywhere in it.
+fn bound_in(walk: impl FnOnce(&mut Bound<'_>)) -> Scope {
+    let mut scope = Scope::default();
+    walk(&mut Bound(&mut scope));
+    scope
 }
 
 /// Adds to `scope` the names that `item`, declared in a block, takes there.
@@ -2617,9 +4565,19 @@ fn declares(item: &syn::Item, scope: &mut Scope) {
     scope.types.extend(types.into_iter().map(name_of));
 }
 
+/// The attributes of `stmt`.
+fn statement_attributes(stmt: &syn::Stmt) -> &[syn::Attribute] {
+    match stmt {
+        syn::Stmt::Local(local) => &local.attrs,
+        syn::Stmt::Item(item) => item_attributes(item),
+        syn::Stmt::Expr(expr, _) => expr_attributes(expr).unwrap_or_default(),
+        syn::Stmt::Macro(mac) => &mac.attrs,
+    }
+}
+
 /// The attributes of `expr`, inner ones included; `None` for an
 /// expression whose attributes the check does not know where to find.
-fn attributes(expr: &syn::Expr) -> Option<&[syn::Attribute]> {
+fn expr_attributes(expr: &syn::Expr) -> Option<&[syn::Attribute]> {
     use syn::Expr;
     let attrs = match expr {
         Expr::Array(e) => &e.attrs,
@@ -2668,21 +4626,736 @@ fn attributes(expr: &syn::Expr) -> Option<&[syn::Attribute]> {
     Some(attrs)
 }
 
-impl<'ast> Visit<'ast> for Calls {
+/// What a `cfg!` in `expr`, a condition, makes of it in every build without
+/// `test`: `None` where it holds none, and otherwise what `expr` is, where it
+/// is a `cfg!`, or not one, that is the same in each of them.
+fn chosen(expr: &syn::Expr) -> Option<Option<bool>> {
+    struct Held(bool);
+    impl<'ast> Visit<'ast> for Held {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            self.0 |= is_cfg(mac) || holds_cfg(mac.tokens.clone());
+        }
+    }
+    match expr {
+        syn::Expr::Paren(inner) => return chosen(&inner.expr),
+        // Of a truth value, `!` is the only one.
+        syn::Expr::Unary(inner) => {
+            return chosen(&inner.expr).map(|value| value.map(|value| !value));
+        }
+        syn::Expr::Macro(mac) if is_cfg(&mac.mac) => {
+            return Some(integrations::outside_tests(mac.mac.tokens.clone()));
+        }
+        _ => {}
+    }
+    let mut held = Held(false);
+    held.visit_expr(expr);
+    held.0.then_some(None)
+}
+
+/// Whether what a function that returns `ty` answers, at once or later,
+/// holds nothing but the error that it may be: a `Result` of `()`, as
+/// `Result<(), AppError>` and `impl Future<Output = Result<()>>` say. Any
+/// other, as `Result<bool, AppError>` and `Option<Result<(), AppError>>`,
+/// may hold a refusal that it does not end with.
+fn only_an_error(ty: &syn::Type) -> bool {
+    // The last type argument, or associated type, of what does its work
+    // later: `Output` of a future, `T` of a `BoxFuture<'_, T>`.
+    let of_the_last = |arguments: &syn::PathArguments| match arguments {
+        syn::PathArguments::AngleBracketed(arguments) => match arguments.args.last() {
+            Some(syn::GenericArgument::Type(ty)) => only_an_error(ty),
+            Some(syn::GenericArgument::AssocType(later)) => only_an_error(&later.ty),
+            _ => false,
+        },
+        _ => false,
+    };
+    let later = |bounds: &syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>| {
+        bounds.iter().any(|bound| match bound {
+            syn::TypeParamBound::Trait(bound) => bound
+                .path
+                .segments
+                .last()
+                .is_some_and(|last| of_the_last(&last.arguments)),
+            _ => false,
+        })
+    };
+    match ty {
+        syn::Type::Paren(inner) => only_an_error(&inner.elem),
+        syn::Type::ImplTrait(ty) => later(&ty.bounds),
+        syn::Type::TraitObject(ty) => later(&ty.bounds),
+        syn::Type::Path(ty) => ty.path.segments.last().is_some_and(|last| {
+            let name = name_of(&last.ident);
+            if !name.ends_with("Result") {
+                return (names::later(&name) || ["Box", "Pin"].contains(&name.as_str()))
+                    && of_the_last(&last.arguments);
+            }
+            matches!(&last.arguments, syn::PathArguments::AngleBracketed(arguments)
+                if matches!(arguments.args.first(),
+                    Some(syn::GenericArgument::Type(syn::Type::Tuple(held)))
+                        if held.elems.is_empty()))
+        }),
+        _ => false,
+    }
+}
+
+/// Whether the function whose signature is `sig` returns nothing.
+fn answers_nothing(sig: &syn::Signature) -> bool {
+    match &sig.output {
+        syn::ReturnType::Default => true,
+        syn::ReturnType::Type(_, ty) => {
+            matches!(&**ty, syn::Type::Tuple(nothing) if nothing.elems.is_empty())
+        }
+    }
+}
+
+/// Whether `mac` is `cfg!(…)`.
+fn is_cfg(mac: &syn::Macro) -> bool {
+    mac.path
+        .segments
+        .last()
+        .is_some_and(|last| name_of(&last.ident) == "cfg")
+}
+
+/// Whether `tokens`, a macro's arguments, hold a `cfg!`.
+fn holds_cfg(tokens: proc_macro2::TokenStream) -> bool {
+    use proc_macro2::TokenTree;
+
+    let mut named = false;
+    tokens.into_iter().any(|token| {
+        let names = matches!(&token, TokenTree::Ident(ident) if name_of(ident) == "cfg");
+        let after_it = std::mem::replace(&mut named, names);
+        match token {
+            TokenTree::Group(group) => holds_cfg(group.stream()),
+            TokenTree::Punct(punct) => after_it && punct.as_char() == '!',
+            TokenTree::Ident(_) | TokenTree::Literal(_) => false,
+        }
+    })
+}
+
+impl Calls<'_> {
+    /// Whether every build without `test` keeps what `attrs` are on.
+    fn always(&self, attrs: &[syn::Attribute]) -> bool {
+        integrations::always_compiled(attrs, self.taken)
+    }
+
+    /// Whether some build without `test` keeps it.
+    fn compiles(&self, attrs: &[syn::Attribute]) -> bool {
+        integrations::compiled(attrs, Build::OutsideTests, self.taken)
+    }
+
+    /// The statements of `block` that some build without `test` keeps.
+    fn compiled<'a>(&self, block: &'a syn::Block) -> Vec<&'a syn::Stmt> {
+        let stmts = block.stmts.iter();
+        stmts
+            .filter(|stmt| self.compiles(statement_attributes(stmt)))
+            .collect()
+    }
+
+    /// Which builds without `test` keep it, as [`led_to`] says.
+    fn kept(&self, attrs: &[syn::Attribute]) -> Option<bool> {
+        self.compiles(attrs).then(|| self.always(attrs))
+    }
+
+    /// Walks, with `walk`, what the builds that `led` says come to, as
+    /// [`led_to`] does: what it calls counts only where each does.
+    fn where_led(&mut self, led: Option<bool>, walk: impl FnOnce(&mut Self)) {
+        let Some(always) = led else { return };
+        let before = self.counted;
+        self.counted &= always;
+        walk(self);
+        self.counted = before;
+    }
+
+    /// Takes note of `call`, which the body makes at `span`.
+    fn make(&mut self, call: Call, span: proc_macro2::Span) {
+        if self.fate.error == Heed::Drops {
+            self.dropped.push((call.clone(), line(span)));
+        }
+        // What an `async` block hides, the body does not learn of where it
+        // drops all but the block's error.
+        let hidden = self.fate.error == Heed::Hides && self.block.other == Heed::Drops;
+        if self.counted && !hidden {
+            self.calls.push((call, self.fate));
+        }
+    }
+
+    /// Walks, with `walk`, what the body does `fate` with the value of.
+    fn within(&mut self, fate: Fate, walk: impl FnOnce(&mut Self)) {
+        let before = std::mem::replace(&mut self.fate, fate);
+        walk(self);
+        self.fate = before;
+    }
+
+    /// Walks `expr`, with whose value the body does `fate`.
+    fn value(&mut self, expr: &syn::Expr, fate: Fate) {
+        self.within(fate, |calls| calls.visit_expr(expr));
+    }
+
+    /// Walks, with `walk`, what does its work apart from the body, whose calls
+    /// do not count, and with whose own answer something does `fate`.
+    fn apart(&mut self, fate: Fate, walk: impl FnOnce(&mut Self)) {
+        let block = std::mem::replace(&mut self.block, fate);
+        self.where_led(Some(false), |calls| calls.within(fate, walk));
+        self.block = block;
+    }
+
+    /// Whether `pattern` gives what it takes the type of the kernel's
+    /// `Authorizer`.
+    fn typed(&self, pattern: &syn::Pat) -> bool {
+        matches!(pattern, syn::Pat::Type(typed)
+            if self.names.is_the_authorizer(&typed.ty, &self.parameters))
+    }
+
+    /// What the body does with an argument of a function, with whose answer
+    /// it does [`Self::fate`]: the function may put it in what it answers.
+    fn of_an_argument(&self) -> Fate {
+        if self.fate.error == Heed::Drops {
+            Fate::DROPPED
+        } else {
+            Fate::HEEDED
+        }
+    }
+
+    /// Whether `given`, what a method puts in the place of an error or a closure
+    /// that answers it, may plainly be no refusal: it [`allows`], or the closure
+    /// comes to its end, and so to a `()`, after no more than a log.
+    fn stands_in(&self, given: &syn::Expr) -> bool {
+        let syn::Expr::Closure(closure) = given else {
+            return allows(given);
+        };
+        let ways = self.ways(&closure.body, Place::of(Fate::ANSWERED));
+        ways.goes_on.contains(&Vec::new()) || allows(given)
+    }
+
+    /// What the body does with what `call`, a method's, is called on.
+    fn of_the_receiver(&self, call: &syn::ExprMethodCall) -> Fate {
+        let Fate { error, other } = self.fate;
+        let taken = of_what_it_takes(call);
+        match name_of(&call.method).as_str() {
+            // These two panic where it is an error, and give what it holds
+            // otherwise.
+            "expect" | "unwrap" => Fate {
+                error: Heed::Ends,
+                other: self.fate.whole(),
+            },
+            // A future's give the function all of its answer.
+            "map" | "then" if is_a_future(&call.receiver) => {
+                Fate::of(self.of_an_argument().error.min(taken))
+            }
+            "map" | "map_ok" => Fate {
+                error,
+                other: other.min(taken),
+            },
+            "and_then" => Fate {
+                error,
+                other: taken,
+            },
+            "is_ok_and" => Fate {
+                error: self.of_an_argument().error,
+                other: taken,
+            },
+            // What it holds otherwise is lost.
+            "err" | "is_err" | "is_err_and" | "is_ok" => Fate {
+                error: self.of_an_argument().error,
+                other: Heed::Drops,
+            },
+            // Where it is an error, the body goes on with what these give, or
+            // with nothing, the default of all that the `Authorizer`'s holds.
+            "map_or" | "map_or_else" | "or" | "or_else" | "unwrap_or" | "unwrap_or_else"
+            | "unwrap_or_default"
+                if call
+                    .args
+                    .first()
+                    .map_or_else(|| asks(&call.receiver), |given| self.stands_in(given)) =>
+            {
+                Fate {
+                    error: Heed::Drops,
+                    other,
+                }
+            }
+            name if HANDS_ON.contains(&name) => self.fate,
+            _ => self.of_an_argument(),
+        }
+    }
+
+    /// Walks `expr`, whose value the first of `cases` that matches it takes:
+    /// a tuple's, or that of a `join!`, one part after another, as in `let
+    /// (_, order) = (asked.await, loaded.await);`.
+    fn given(&mut self, cases: &[Case<'_>], expr: &syn::Expr) {
+        // Which of them takes it, a `cfg!` beside the answer may choose.
+        if cases.iter().any(|case| case.refutable) && chosen(expr).is_some() {
+            return self.value(expr, Fate::DROPPED);
+        }
+        let cases: Vec<Case<'_>> = cases
+            .iter()
+            .flat_map(|case| {
+                let patterns = case.pattern.map(alternatives).unwrap_or_default();
+                let ok = |pattern: &syn::Pat| held(pattern).is_some_and(|(ok, _)| ok);
+                // One that takes an `Ok(…)` and an error alike tells neither
+                // from the other, as `_` does not: `Ok(_) | Err(_)`.
+                let alike = patterns.iter().any(|pattern| ok(pattern))
+                    && patterns
+                        .iter()
+                        .any(|pattern| !ok(pattern) && drops(pattern, false));
+                let patterns = if alike || patterns.is_empty() {
+                    vec![None]
+                } else {
+                    patterns.into_iter().map(Some).collect()
+                };
+                let one = |pattern| Case {
+                    pattern,
+                    ..case.clone()
+                };
+                patterns.into_iter().map(one).collect::<Vec<_>>()
+            })
+            .collect();
+        let arguments: Vec<syn::Expr>;
+        let elements: Vec<&syn::Expr> = match expr {
+            syn::Expr::Paren(inner) => return self.given(&cases, &inner.expr),
+            syn::Expr::Reference(inner) => return self.given(&cases, &inner.expr),
+            syn::Expr::Tuple(tuple) => tuple.elems.iter().collect(),
+            syn::Expr::Macro(mac) => match self.run_by(&mac.mac) {
+                Some((name, given)) if name == "join" => {
+                    arguments = given;
+                    arguments.iter().collect()
+                }
+                _ => Vec::new(),
+            },
+            syn::Expr::Await(later) => joined(&later.base).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let count = elements.len();
+        for (place, element) in elements.into_iter().enumerate() {
+            let parts: Vec<Case<'_>> = cases
+                .iter()
+                .map(|case| {
+                    let of = |place| case.pattern.and_then(|pattern| part(pattern, place, count));
+                    let mut others = (0..count).filter(|other| *other != place).filter_map(of);
+                    Case {
+                        pattern: of(place),
+                        partly: case.partly || others.any(|part| !takes_any(part)),
+                        ..case.clone()
+                    }
+                })
+                .collect();
+            self.given(&parts, element);
+        }
+        if count == 0 {
+            let cases: Vec<Case<'_>> = cases.iter().map(|case| self.told(case)).collect();
+            self.value(expr, taken_by(&cases));
+        }
+    }
+
+    /// `case`, with its ways told apart by whether the value is an error, where
+    /// it is an arm that gives the whole of that a name, as `other => other?`.
+    fn told<'a>(&self, case: &Case<'a>) -> Case<'a> {
+        let named = case.pattern.and_then(names_all);
+        let (Some(name), Some((arm, place))) = (named, case.arm) else {
+            return case.clone();
+        };
+        let within = bound_in(|bound| bound.visit_expr(&arm.body));
+        if within.takes(&name) {
+            return case.clone();
+        }
+        let where_an_error = |error| {
+            let answer = Some((name.as_str(), error));
+            self.ways_of(arm, Place { answer, ..place }).of(arm)
+        };
+        Case {
+            ways: where_an_error(false),
+            refused: Some(where_an_error(true)),
+            ..case.clone()
+        }
+    }
+
+    /// The ways through `expr`, a branch of the body or a part of one, which
+    /// stands at `place`.
+    fn ways(&self, expr: &syn::Expr, place: Place<'_>) -> Ways {
+        use syn::Expr;
+        let read = |expr: &Expr| self.ways(expr, place.with(None));
+        // What the body does with an error that is given there, if it does
+        // anything.
+        let error = place.fate.map(|fate| fate.error);
+        let error = error.filter(|heed| *heed != Heed::Drops);
+        // Of the answer that has a name there, the case says which it is.
+        if let Some(refused) = place.answers(expr) {
+            return match error.filter(|_| refused) {
+                Some(heed) => Ways::failing(heed),
+                None => self.gives(expr, place),
+            };
+        }
+        let ways = match expr {
+            // The value of these is that of a part of them.
+            Expr::Paren(inner) => self.ways(&inner.expr, place),
+            Expr::Block(block) => self.ways_in(&block.block, place),
+            Expr::Unsafe(block) => self.ways_in(&block.block, place),
+            Expr::If(branch) => {
+                let then = self.ways_in(&branch.then_branch, place);
+                let otherwise = self.ways_else(branch, place);
+                read(&branch.cond).then(self.either_of(&branch.cond, then, otherwise))
+            }
+            Expr::Match(matched) => {
+                let arms = matched.arms.iter().filter(|arm| self.compiles(&arm.attrs));
+                let arms = arms.map(|arm| self.ways_of(arm, place));
+                let arms = arms.fold(Ways::default(), Ways::or);
+                read(&matched.expr).then(arms.after(asks(&matched.expr)))
+            }
+            // A loop, as if it ran.
+            Expr::ForLoop(looped) => {
+                read(&looped.expr).then(self.ways_in(&looped.body, place.in_a_loop()))
+            }
+            Expr::While(looped) => {
+                read(&looped.cond).then(self.ways_in(&looped.body, place.in_a_loop()))
+            }
+            Expr::Loop(looped) => self.ways_in(&looped.body, place.in_a_loop()),
+            Expr::Break(out) if place.looped && out.label.is_none() => {
+                out.expr.as_deref().map_or_else(Ways::on, read)
+            }
+            Expr::Continue(on) if place.looped && on.label.is_none() => Ways::on(),
+            Expr::Return(returned) => {
+                let answered = place.with(Some(self.block));
+                let given = returned.expr.as_deref();
+                given
+                    .map_or_else(Ways::on, |given| self.ways(given, answered))
+                    .out()
+            }
+            Expr::Try(tried) => match place.answers(&tried.expr) {
+                Some(true) => Ways::failing(self.block.error),
+                Some(false) => Ways::on(),
+                None => {
+                    // It goes on with what that holds otherwise.
+                    let other = if place.drops() {
+                        Heed::Drops
+                    } else {
+                        Heed::Heeds
+                    };
+                    let error = self.block.error;
+                    self.ways(&tried.expr, place.with(Some(Fate { error, other })))
+                        .or(Ways::failing(error))
+                        .then(self.gives(expr, place))
+                }
+            },
+            Expr::Macro(mac) if self.logs(&mac.mac) => Ways::on(),
+            Expr::Macro(mac) if self.reads(&mac.mac) => {
+                // What `matches!` tests may do something, as an ask does.
+                let matched = self.matched(&mac.mac);
+                matched
+                    .map_or_else(Ways::on, |matched| read(&matched.value))
+                    .then(self.gives(expr, place))
+            }
+            // `_` drops what it is given.
+            Expr::Assign(assign) if matches!(*assign.left, Expr::Infer(_)) => {
+                self.ways(&assign.right, place.with(Some(Fate::DROPPED)))
+            }
+            _ if error.is_some() && is_an_error(expr) => Ways {
+                fails: error,
+                ..Ways::default()
+            },
+            _ => match read_by(expr, place.drops()) {
+                Some(parts) => {
+                    let parts = parts.into_iter().map(read);
+                    parts
+                        .fold(Ways::on(), Ways::then)
+                        .then(self.gives(expr, place))
+                }
+                None => acts(expr),
+            },
+        };
+        self.where_kept(expr_attributes(expr).unwrap_or_default(), ways)
+    }
+
+    /// The way to the end of `expr`, which reads what it gives at `place`.
+    fn gives(&self, expr: &syn::Expr, place: Place<'_>) -> Ways {
+        let mut ways = Ways::on();
+        let Some(fate) = place.fate else { return ways };
+        // An answer that is no refusal is an `Ok(())`, whatever its name is.
+        let answered = place.answers(expr) == Some(false);
+        // Anything but an `Ok(…)` may be an error.
+        let ok = answered || given_to("Ok", expr).is_some();
+        let given = if ok { fate.other } else { fate.error };
+        if given != Heed::Drops {
+            let words = if answered {
+                vec![Word::Name("Ok".to_owned())]
+            } else {
+                spelled(expr)
+            };
+            ways.goes_on = BTreeSet::from([words]);
+        }
+        // Of an `Ok(…)` with which it ends, or of which it looks at the error
+        // alone, it learns nothing.
+        ways.allows = ok && fate.error != Heed::Drops && fate.other != Heed::Heeds;
+        ways
+    }
+
+    /// Those from the start of `block`, which stands at `place`, to its end.
+    fn ways_in(&self, block: &syn::Block, place: Place<'_>) -> Ways {
+        let dropped = place.with(Some(Fate::DROPPED));
+        let mut stmts = self.compiled(block).into_iter().peekable();
+        let mut ways = Ways::on();
+        while let Some(stmt) = stmts.next() {
+            ways = ways.then(match stmt {
+                syn::Stmt::Local(local) => {
+                    let bound = local.init.as_ref().map_or_else(Ways::on, |init| {
+                        let drops = matches!(local.pat, syn::Pat::Wild(_));
+                        let given = drops.then_some(Fate::DROPPED);
+                        let bound = self.ways(&init.expr, place.with(given));
+                        let otherwise = init.diverge.as_ref();
+                        bound.then(otherwise.map_or_else(Ways::on, |(_, otherwise)| {
+                            let otherwise = self.ways(otherwise, dropped);
+                            Ways::on().or(otherwise.after(asks(&init.expr)))
+                        }))
+                    });
+                    self.where_kept(&local.attrs, bound)
+                }
+                syn::Stmt::Item(_) => Ways::on(),
+                // The last expression is what the block gives.
+                syn::Stmt::Expr(expr, None) if stmts.peek().is_none() => self.ways(expr, place),
+                syn::Stmt::Expr(expr, _) => self.ways(expr, dropped),
+                syn::Stmt::Macro(mac) if self.logs(&mac.mac) || self.reads(&mac.mac) => Ways::on(),
+                syn::Stmt::Macro(mac) => self.where_kept(&mac.attrs, Ways::acting()),
+            });
+        }
+        ways
+    }
+
+    /// Those of `arm`, of a `match` at `place`, from its guard on.
+    fn ways_of(&self, arm: &syn::Arm, place: Place<'_>) -> Ways {
+        let body = self.ways(&arm.body, place);
+        match &arm.guard {
+            Some((_, guard)) => self
+                .ways(guard, place.with(None))
+                .then(body.after(self.asked_where(guard, true))),
+            None => body,
+        }
+    }
+
+    /// Those of what `branch`, at `place`, does where its condition does not
+    /// hold.
+    fn ways_else(&self, branch: &syn::ExprIf, place: Place<'_>) -> Ways {
+        let otherwise = branch.else_branch.as_ref();
+        otherwise.map_or_else(Ways::on, |(_, otherwise)| self.ways(otherwise, place))
+    }
+
+    /// `ways`, those of what `attrs` are on, and on past it where some build
+    /// without `test` leaves it out.
+    fn where_kept(&self, attrs: &[syn::Attribute], ways: Ways) -> Ways {
+        match self.kept(attrs) {
+            None => Ways::on(),
+            Some(false) => ways.or(Ways::on()),
+            Some(true) => ways,
+        }
+    }
+
+    /// Whether the body has plainly asked, wherever `cond`, a condition, is
+    /// `side`: where `a && b` holds, in `a` or in `b`, and where it does not,
+    /// both where `a` does not, and where that does and `b` does not.
+    fn asked_where(&self, cond: &syn::Expr, side: bool) -> bool {
+        match cond {
+            syn::Expr::Paren(inner) => self.asked_where(&inner.expr, side),
+            syn::Expr::Unary(not) => self.asked_where(&not.expr, !side),
+            syn::Expr::Let(binding) => asks(&binding.expr),
+            syn::Expr::Binary(both) if joins(&both.op).is_some() => {
+                let and = joins(&both.op) == Some(true);
+                let asked = |of, side| self.asked_where(of, side);
+                let in_either = asked(&both.left, and) || asked(&both.right, side);
+                in_either && (side == and || asked(&both.left, side))
+            }
+            // What `ask.is_err()` tells, for one.
+            syn::Expr::MethodCall(call) => asks(&call.receiver),
+            syn::Expr::Macro(mac) => self
+                .matched(&mac.mac)
+                .is_some_and(|matched| asks(&matched.value)),
+            _ => false,
+        }
+    }
+
+    /// The ways from `cond`, a condition: `then` where it holds, and
+    /// `otherwise` where it does not.
+    fn either_of(&self, cond: &syn::Expr, then: Ways, otherwise: Ways) -> Ways {
+        let then = then.after(self.asked_where(cond, true));
+        then.or(otherwise.after(self.asked_where(cond, false)))
+    }
+
+    /// Walks `cond`, a condition, from which the body takes the ways `then`
+    /// where it holds, and `otherwise` where it does not.
+    fn tested(&mut self, cond: &syn::Expr, then: &Ways, otherwise: &Ways) {
+        match cond {
+            syn::Expr::Paren(inner) => self.tested(&inner.expr, then, otherwise),
+            // Of a truth value, `!` is the only one that an ask may be under.
+            syn::Expr::Unary(not) => self.tested(&not.expr, otherwise, then),
+            syn::Expr::Let(binding) => self.binding(binding, then, otherwise),
+            syn::Expr::Binary(both) if joins(&both.op).is_some() => {
+                let and = joins(&both.op) == Some(true);
+                // `&&` and `||` come to the second only where it decides, and
+                // `&` and `|` run both.
+                let lazy = matches!(both.op, syn::BinOp::And(_) | syn::BinOp::Or(_));
+                for (side, other, leaves) in [
+                    (&both.left, &both.right, true),
+                    (&both.right, &both.left, !lazy),
+                ] {
+                    // Where one that must hold does, or one that may does not,
+                    // the other decides, unless it is the same in each build.
+                    let decides = leaves && !matches!(chosen(other), Some(Some(_)));
+                    let either = decides.then(|| {
+                        let ways = self.either_of(other, then.clone(), otherwise.clone());
+                        if lazy {
+                            self.ways(other, Place::READ).then(ways)
+                        } else {
+                            ways
+                        }
+                    });
+                    let either = either.as_ref();
+                    let holds = either.filter(|_| and).unwrap_or(then);
+                    let fails = either.filter(|_| !and).unwrap_or(otherwise);
+                    self.where_led(depends_on(both, side), |calls| {
+                        calls.tested(side, holds, fails);
+                    });
+                }
+            }
+            syn::Expr::MethodCall(call)
+                if ["is_err", "is_err_and", "is_ok", "is_ok_and"]
+                    .contains(&name_of(&call.method).as_str()) =>
+            {
+                let fate = match name_of(&call.method).as_str() {
+                    // What it holds otherwise is lost.
+                    "is_err" => Fate {
+                        error: then.heed(Some(otherwise), true),
+                        other: Heed::Drops,
+                    },
+                    "is_ok" => Fate {
+                        error: otherwise.heed(Some(then), true),
+                        other: Heed::Drops,
+                    },
+                    "is_ok_and" => Fate {
+                        error: otherwise.heed(Some(then), true),
+                        other: of_what_it_takes(call),
+                    },
+                    // A refusal that the function does not hold for goes where
+                    // an allowed call does.
+                    _ => Fate::DROPPED,
+                };
+                self.value(&call.receiver, fate);
+                for function in &call.args {
+                    self.value(function, Fate::HEEDED);
+                }
+            }
+            _ => {
+                let matched = match cond {
+                    syn::Expr::Macro(mac) => self.matched(&mac.mac),
+                    _ => None,
+                };
+                if let Some(matched) = matched {
+                    // As `if let` does.
+                    let matches = Case {
+                        guarded: matched.guarded,
+                        ..Case::of(Some(&matched.pattern), then)
+                    };
+                    self.given(&[matches, Case::of(None, otherwise)], &matched.value);
+                } else if then.goes_on_as(otherwise) && otherwise.goes_on_as(then) {
+                    // Whichever side a refusal takes, it may go on as the other
+                    // does.
+                    self.value(cond, Fate::DROPPED);
+                } else {
+                    self.value(cond, Fate::HEEDED);
+                }
+            }
+        }
+    }
+
+    /// Walks `binding`, a `let` in a condition, from which the body takes the
+    /// ways `then` where its pattern matches, and `otherwise` where it does not.
+    fn binding(&mut self, binding: &syn::ExprLet, then: &Ways, otherwise: &Ways) {
+        let origin = self.origin(&binding.expr);
+        let matches = Case::of(Some(&binding.pat), then);
+        self.given(&[matches, Case::of(None, otherwise)], &binding.expr);
+        self.bind(&binding.pat, origin.as_ref());
+    }
+
+    /// What `mac` tests, and by what, if it is std's `matches!`.
+    fn matched(&self, mac: &syn::Macro) -> Option<Matched> {
+        if called(mac)? != "matches" || self.macros.may_have("matches") {
+            return None;
+        }
+        let read = |input: syn::parse::ParseStream<'_>| {
+            let value = input.parse()?;
+            input.parse::<syn::Token![,]>()?;
+            let pattern = syn::Pat::parse_multi_with_leading_vert(input)?;
+            let guarded = input.peek(syn::Token![if]);
+            input.parse::<proc_macro2::TokenStream>()?;
+            Ok(Matched {
+                value,
+                pattern,
+                guarded,
+            })
+        };
+        mac.parse_body_with(read).ok()
+    }
+
+    /// Whether `mac` is one of [`LOGS`], and none that the crate declares. What
+    /// a `use … as error` names so is a module or a type, or logs too.
+    fn logs(&self, mac: &syn::Macro) -> bool {
+        called(mac).is_some_and(|name| {
+            LOGS.contains(&name.as_str()) && !self.macros.declared.contains(&name)
+        })
+    }
+
+    /// Whether `mac` is one of [`READS`], and none of the crate's own.
+    fn reads(&self, mac: &syn::Macro) -> bool {
+        called(mac)
+            .is_some_and(|name| READS.contains(&name.as_str()) && !self.macros.may_have(&name))
+    }
+
+    /// The name and the arguments of `mac`, where it runs them in every build
+    /// ([`RUNS`]) and they are expressions, as in `try_join!(a, b)`: they are
+    /// only tokens.
+    fn run_by(&self, mac: &syn::Macro) -> Option<(String, Vec<syn::Expr>)> {
+        let name = called(mac)?;
+        if !RUNS.contains(&name.as_str()) || self.macros.may_have(&name) {
+            return None;
+        }
+        let arguments = mac
+            .parse_body_with(
+                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+            )
+            .ok()?;
+        Some((name, arguments.into_iter().collect()))
+    }
+}
+
+/// Each expression that is not named here drops what it is made of where its
+/// own value is dropped, and heeds it otherwise, as a function that is given
+/// an answer does.
+impl<'ast> Visit<'ast> for Calls<'_> {
     fn visit_block(&mut self, block: &'ast syn::Block) {
+        let stmts = self.compiled(block);
         // The items of a block take their names in all of it, from its
         // start; a `let` takes its from the next statement.
         let mut scope = Scope::default();
-        for stmt in &block.stmts {
-            if let syn::Stmt::Item(item) = stmt
-                && integrations::compiled(item_attributes(item), Build::OutsideTests, &self.taken)
-            {
+        for stmt in &stmts {
+            if let syn::Stmt::Item(item) = stmt {
                 declares(item, &mut scope);
             }
         }
         self.scopes.push(scope);
-        for stmt in &block.stmts {
-            self.visit_stmt(stmt);
+        let mut rest = stmts.as_slice();
+        while let [stmt, after @ ..] = rest {
+            let given = match stmt {
+                syn::Stmt::Expr(_, semicolon) => semicolon.is_none(),
+                syn::Stmt::Macro(mac) => mac.semi_token.is_none(),
+                _ => false,
+            };
+            // The last expression is the value of the block, as each of those
+            // is that `cfg`s choose from; that of any other statement is
+            // dropped. A body that ends with a statement answers nothing.
+            let chosen = |stmt: &&syn::Stmt| !self.always(statement_attributes(stmt));
+            let last = after.is_empty() || rest.iter().all(chosen);
+            let fate = match self.fate {
+                fate if given && last => fate,
+                _ if !after.is_empty() => Fate::DROPPED,
+                Fate::ANSWERED | Fate::DONE => Fate::DONE,
+                _ => Fate::DROPPED,
+            };
+            self.within(fate, |calls| calls.visit_stmt(stmt));
+            rest = after;
         }
         self.scopes.pop();
     }
@@ -2690,29 +5363,47 @@ impl<'ast> Visit<'ast> for Calls {
     fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
         match stmt {
             syn::Stmt::Local(local) => {
-                if !integrations::always_compiled(&local.attrs, &self.taken) {
-                    // Its calls count in no build, but where a build
-                    // compiles it, its names are bound.
-                    if integrations::compiled(&local.attrs, Build::OutsideTests, &self.taken) {
-                        self.bind(&local.pat);
-                    }
-                    return;
-                }
+                let kept = self.kept(&local.attrs);
+                let mut origin = None;
                 if let Some(init) = &local.init {
-                    self.visit_expr(&init.expr);
-                    if let Some((_, otherwise)) = &init.diverge {
-                        self.visit_expr(otherwise);
-                    }
+                    origin = self.origin(&init.expr);
+                    let bound = Case {
+                        pattern: Some(&local.pat),
+                        refutable: init.diverge.is_some(),
+                        always: true,
+                        guarded: false,
+                        partly: false,
+                        ways: Ways::acting(),
+                        refused: None,
+                        arm: None,
+                    };
+                    let otherwise = init.diverge.as_ref().map(|(_, otherwise)| Case {
+                        pattern: None,
+                        ways: self.ways(otherwise, Place::of(Fate::DROPPED)),
+                        ..bound.clone()
+                    });
+                    let cases: Vec<Case<'_>> = [bound].into_iter().chain(otherwise).collect();
+                    self.where_led(kept, |calls| {
+                        calls.given(&cases, &init.expr);
+                        if let Some((_, otherwise)) = &init.diverge {
+                            let always = chosen(&init.expr).is_none();
+                            calls.where_led(Some(always), |calls| calls.visit_expr(otherwise));
+                        }
+                    });
                 }
-                self.bind(&local.pat);
+                if self.typed(&local.pat) {
+                    origin = Some(Origin::Typed);
+                }
+                // Where only some builds bind its names, they may be others'.
+                if let Some(always) = kept {
+                    self.bind(&local.pat, origin.as_ref().filter(|_| always));
+                }
             }
             // An item's calls are its own, whether or not the body calls it.
             syn::Stmt::Item(_) => {}
             syn::Stmt::Expr(expr, _) => self.visit_expr(expr),
             syn::Stmt::Macro(mac) => {
-                if integrations::always_compiled(&mac.attrs, &self.taken) {
-                    self.visit_macro(&mac.mac);
-                }
+                self.where_led(self.kept(&mac.attrs), |calls| calls.visit_macro(&mac.mac));
             }
         }
     }
@@ -2720,93 +5411,236 @@ impl<'ast> Visit<'ast> for Calls {
     fn visit_item(&mut self, _: &'ast syn::Item) {}
 
     fn visit_expr(&mut self, expr: &'ast syn::Expr) {
-        // What some build without `test` leaves out asks in none.
-        if attributes(expr).is_some_and(|attrs| integrations::always_compiled(attrs, &self.taken)) {
-            syn::visit::visit_expr(self, expr);
-        }
-    }
-
-    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-        if !integrations::always_compiled(&arm.attrs, &self.taken) {
-            return;
-        }
-        self.scopes.push(Scope::default());
-        self.bind(&arm.pat);
-        if let Some((_, guard)) = &arm.guard {
-            self.visit_expr(guard);
-        }
-        self.visit_expr(&arm.body);
-        self.scopes.pop();
+        let kept = expr_attributes(expr).and_then(|attrs| self.kept(attrs));
+        self.where_led(kept, |calls| syn::visit::visit_expr(calls, expr));
     }
 
     fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
-        if integrations::always_compiled(&field.attrs, &self.taken) {
-            syn::visit::visit_field_value(self, field);
-        }
+        self.where_led(self.kept(&field.attrs), |calls| {
+            syn::visit::visit_field_value(calls, field);
+        });
     }
 
+    /// What becomes of what a closure answers, what calls it decides.
     fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
         self.scopes.push(Scope::default());
         for input in &closure.inputs {
-            self.bind(input);
+            let typed = self.typed(input).then_some(Origin::Typed);
+            self.bind(input, typed.as_ref());
         }
-        self.visit_expr(&closure.body);
+        self.apart(Fate::HEEDED, |calls| calls.visit_expr(&closure.body));
         self.scopes.pop();
     }
 
-    fn visit_expr_if(&mut self, branch: &'ast syn::ExprIf) {
-        // What `if let` binds, as a chain of `let`s may, is bound in its
-        // condition's rest and its block, not after `else`.
-        self.scopes.push(Scope::default());
-        self.visit_expr(&branch.cond);
-        self.visit_block(&branch.then_branch);
-        self.scopes.pop();
-        if let Some((_, otherwise)) = &branch.else_branch {
-            self.visit_expr(otherwise);
+    fn visit_expr_try(&mut self, tried: &'ast syn::ExprTry) {
+        let fate = Fate {
+            error: self.block.error,
+            other: self.fate.whole(),
+        };
+        self.value(&tried.expr, fate);
+    }
+
+    fn visit_expr_return(&mut self, returned: &'ast syn::ExprReturn) {
+        if let Some(expr) = &returned.expr {
+            self.value(expr, self.block);
         }
+    }
+
+    fn visit_expr_async(&mut self, later: &'ast syn::ExprAsync) {
+        if self.fate.error == Heed::Drops && self.fate != Fate::DONE {
+            return self.apart(Fate::ANSWERED, |calls| calls.visit_block(&later.block));
+        }
+        let around = std::mem::replace(&mut self.block, self.fate);
+        self.visit_block(&later.block);
+        self.block = around;
+    }
+
+    /// What a `break` gives is the value of the `loop` around it; of which of
+    /// them, or of which block, one with a label is, the check does not tell.
+    fn visit_expr_break(&mut self, broken: &'ast syn::ExprBreak) {
+        if let Some(expr) = &broken.expr {
+            let labelled = broken.label.is_some();
+            self.value(expr, if labelled { Fate::DROPPED } else { self.broken });
+        }
+    }
+
+    fn visit_expr_loop(&mut self, looped: &'ast syn::ExprLoop) {
+        let broken = std::mem::replace(&mut self.broken, self.fate);
+        self.within(Fate::DROPPED, |calls| calls.visit_block(&looped.body));
+        self.broken = broken;
     }
 
     fn visit_expr_while(&mut self, looped: &'ast syn::ExprWhile) {
         self.scopes.push(Scope::default());
-        self.visit_expr(&looped.cond);
-        self.visit_block(&looped.body);
+        // Where it holds, the loop does what it does and comes to it again, so
+        // that of an `Ok(…)` there, only one that it returns is an answer.
+        let again = Ways {
+            leaves: true,
+            ..Ways::default()
+        };
+        let round = self.ways_in(&looped.body, Place::of(Fate::DROPPED));
+        let round = Ways {
+            allows: round.allows && round.leaves,
+            ..round
+        };
+        self.tested(&looped.cond, &round.then(again), &Ways::on());
+        self.where_led(led_to(chosen(&looped.cond), true), |calls| {
+            calls.within(Fate::DROPPED, |calls| calls.visit_block(&looped.body));
+        });
+        self.scopes.pop();
+    }
+
+    fn visit_expr_for_loop(&mut self, looped: &'ast syn::ExprForLoop) {
+        self.value(&looped.expr, Fate::HEEDED);
+        self.scopes.push(Scope::default());
+        self.bind(&looped.pat, None);
+        self.where_led(Some(chosen(&looped.expr).is_none()), |calls| {
+            calls.within(Fate::DROPPED, |calls| calls.visit_block(&looped.body));
+        });
         self.scopes.pop();
     }
 
     fn visit_expr_let(&mut self, binding: &'ast syn::ExprLet) {
-        self.visit_expr(&binding.expr);
-        self.bind(&binding.pat);
+        self.binding(binding, &Ways::acting(), &Ways::acting());
     }
 
-    fn visit_expr_for_loop(&mut self, looped: &'ast syn::ExprForLoop) {
-        self.visit_expr(&looped.expr);
+    fn visit_expr_if(&mut self, branch: &'ast syn::ExprIf) {
+        // Neither side of one that a `cfg!` chooses is in every build, but
+        // where it chooses alike in each of those without `test`.
+        let chosen = chosen(&branch.cond);
+        // What `if let` binds, as a chain of `let`s may, is bound in its
+        // condition's rest and its block, not after `else`.
         self.scopes.push(Scope::default());
-        self.bind(&looped.pat);
-        self.visit_block(&looped.body);
+        let place = Place::of(self.fate);
+        let bound = bound_in(|bound| bound.visit_expr_if(branch));
+        let then = self.ways_in(&branch.then_branch, place).apart(&bound);
+        let otherwise = self.ways_else(branch, place).apart(&bound);
+        self.tested(&branch.cond, &then, &otherwise);
+        self.where_led(led_to(chosen, true), |calls| {
+            calls.visit_block(&branch.then_branch);
+        });
         self.scopes.pop();
+        if let Some((_, otherwise)) = &branch.else_branch {
+            self.where_led(led_to(chosen, false), |calls| calls.visit_expr(otherwise));
+        }
+    }
+
+    fn visit_expr_match(&mut self, matched: &'ast syn::ExprMatch) {
+        // What a `cfg!` in an arm's guard makes of it, as `chosen` says: one
+        // without a guard is always taken.
+        let taken = |arm: &syn::Arm| match &arm.guard {
+            Some((_, guard)) => chosen(guard),
+            None => Some(Some(true)),
+        };
+        let arms: Vec<&syn::Arm> = matched
+            .arms
+            .iter()
+            .filter(|arm| self.compiles(&arm.attrs) && taken(arm) != Some(Some(false)))
+            .collect();
+        let origin = self.origin(&matched.expr);
+        let place = Place::of(self.fate);
+        let ways: Vec<Ways> = arms
+            .iter()
+            .map(|arm| self.ways_of(arm, place).of(arm))
+            .collect();
+        let cases: Vec<Case<'_>> = arms
+            .iter()
+            .zip(&ways)
+            .map(|(arm, ways)| Case {
+                pattern: Some(&arm.pat),
+                refutable: true,
+                always: self.always(&arm.attrs) && taken(arm) != Some(None),
+                guarded: taken(arm).is_none(),
+                partly: false,
+                ways: ways.clone(),
+                refused: None,
+                arm: Some((*arm, place)),
+            })
+            .collect();
+        self.given(&cases, &matched.expr);
+        let mut always = chosen(&matched.expr).is_none();
+        for (before, arm) in arms.iter().enumerate() {
+            self.scopes.push(Scope::default());
+            self.bind(&arm.pat, origin.as_ref());
+            self.where_led(Some(always && self.always(&arm.attrs)), |calls| {
+                if let Some((_, guard)) = &arm.guard {
+                    // Where it does not hold, one of those after it may.
+                    let after = ways.iter().skip(before + 1).cloned();
+                    let after = after.fold(Ways::default(), Ways::or);
+                    let then = calls.ways(&arm.body, place).of(arm);
+                    calls.tested(guard, &then, &after);
+                }
+                calls.where_led(Some(taken(arm) != Some(None)), |calls| {
+                    calls.visit_expr(&arm.body);
+                });
+            });
+            self.scopes.pop();
+            // Whether a build comes to those after it, a `cfg!` chooses.
+            always &= arm.guard.is_none() || taken(arm).is_none();
+        }
+    }
+
+    /// A field of a value, and an element, leave out the others.
+    fn visit_expr_field(&mut self, field: &'ast syn::ExprField) {
+        self.value(&field.base, Fate::DROPPED);
+    }
+
+    fn visit_expr_index(&mut self, index: &'ast syn::ExprIndex) {
+        self.value(&index.expr, Fate::DROPPED);
+        self.visit_expr(&index.index);
+    }
+
+    fn visit_expr_assign(&mut self, assign: &'ast syn::ExprAssign) {
+        self.visit_expr(&assign.left);
+        let dropped = drops_in(&assign.left);
+        self.value(
+            &assign.right,
+            if dropped { Fate::DROPPED } else { Fate::HEEDED },
+        );
+    }
+
+    fn visit_expr_binary(&mut self, binary: &'ast syn::ExprBinary) {
+        // `refused |= …;` keeps what it is given.
+        let fate = self.of_an_argument();
+        let given = if assigns(&binary.op) {
+            Fate::HEEDED
+        } else {
+            fate
+        };
+        self.where_led(depends_on(binary, &binary.left), |calls| {
+            calls.value(&binary.left, fate);
+        });
+        self.where_led(depends_on(binary, &binary.right), |calls| {
+            calls.value(&binary.right, given);
+        });
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         let name = name_of(&call.method);
-        if ASKS.contains(&name.as_str()) {
-            self.asks = true;
-        } else if is_self(&call.receiver) {
-            if ascii([&name]) {
-                self.calls.push(Call::OnSelf(name));
-            }
+        let made = if is_self(&call.receiver) {
+            ascii([&name]).then_some(Call::OnSelf(name))
         } else if let syn::Expr::Field(field) = &*call.receiver
             && is_self(&field.base)
-            && let syn::Member::Named(member) = &field.member
         {
-            let field = name_of(member);
-            if ascii([&field, &name]) {
-                self.calls.push(Call::OnField { field, name });
-            }
+            let field = member(&field.member);
+            ascii([&field, &name]).then_some(Call::OnField { field, name })
+        } else if ASKS.contains(&name.as_str()) {
+            self.origin(&call.receiver)
+                .map(|origin| Call::Ask(origin, Some(name)))
+        } else {
+            None
+        };
+        if let Some(made) = made {
+            self.make(made, call.method.span());
         }
-        syn::visit::visit_expr_method_call(self, call);
+        self.value(&call.receiver, self.of_the_receiver(call));
+        for argument in &call.args {
+            self.value(argument, self.of_an_argument());
+        }
     }
 
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        let mut argument_fate = self.of_an_argument();
         if let syn::Expr::Path(path) = &*call.func {
             let names: Vec<String> = path
                 .path
@@ -2814,41 +5648,67 @@ impl<'ast> Visit<'ast> for Calls {
                 .iter()
                 .map(|segment| name_of(&segment.ident))
                 .collect();
+            match names.last().map(String::as_str) {
+                Some(name) if DROPS.contains(&name) => argument_fate = Fate::DROPPED,
+                // Its answer is the error of any of them, or else what each
+                // holds.
+                Some("pin" | "try_join" | "try_join3" | "try_join4" | "try_join5") => {
+                    argument_fate = self.fate;
+                }
+                _ => {}
+            }
             // A path whose first name a binding or an item of the body may
             // take leads there, not to the module's.
             if let Some((name, qualifier)) = names.split_last()
+                && let Some(last) = path.path.segments.last()
                 && !match qualifier.first() {
                     None => self.value_taken(name),
                     Some(first) => path.qself.is_none() && self.type_taken(first),
                 }
             {
-                // `Authorizer::authorize(…)`, or `<T as Authorizer>::…`.
-                if qualifier.last().map(String::as_str) == Some(AUTHORIZER)
-                    && ASKS.contains(&name.as_str())
-                {
-                    self.asks = true;
+                let root = path.path.leading_colon.iter().map(|_| "::".to_owned());
+                let qualified: Vec<String> = root.chain(qualifier.iter().cloned()).collect();
+                // `Authorizer::authorize(…)`, or `<T as Authorizer>::…`, whose
+                // first argument Rust holds to be one.
+                if ASKS.contains(&name.as_str()) && self.names.leads_to_the_authorizer(&qualified) {
+                    self.make(Call::Ask(Origin::Typed, None), last.ident.span());
                 } else if path.qself.is_none() && path.path.leading_colon.is_none() && ascii(&names)
                 {
                     // `<T>::f(…)` and `::other::f(…)` are not followed.
-                    self.calls.push(Call::Path(names));
+                    self.make(Call::Path(names), last.ident.span());
                 }
             }
         }
-        syn::visit::visit_expr_call(self, call);
+        self.visit_expr(&call.func);
+        for argument in &call.args {
+            self.value(argument, argument_fate);
+        }
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        // A macro's arguments are only tokens: read them as expressions
-        // where they are some, as in `try_join!(a, b)`.
-        let parsed = mac.parse_body_with(
-            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
-        );
-        if let Ok(arguments) = parsed {
-            for argument in &arguments {
-                self.visit_expr(argument);
+        let Some((name, arguments)) = self.run_by(mac) else {
+            // Of an ask that is only logged, or that a release build skips, the
+            // body learns nothing.
+            if self.logs(mac) {
+                self.where_led(Some(false), |calls| {
+                    for argument in &logged(mac) {
+                        calls.value(argument, Fate::DROPPED);
+                    }
+                });
             }
+            return;
+        };
+        let (tested, fate) = match name.as_str() {
+            // These panic where what they test, before the message that they
+            // give only then, is a refusal.
+            "assert" => (1, Fate::HEEDED),
+            "assert_eq" | "assert_ne" => (2, Fate::HEEDED),
+            "dbg" | "pin" | "ready" | "try_join" => (arguments.len(), self.fate),
+            _ => (arguments.len(), self.of_an_argument()),
+        };
+        for argument in arguments.iter().take(tested) {
+            self.value(argument, fate);
         }
-        syn::visit::visit_macro(self, mac);
     }
 }
 
@@ -2912,6 +5772,9 @@ fn is_self(expr: &syn::Expr) -> bool {
 mod tests {
     use super::*;
 
+    mod asks;
+    mod entry_points;
+
     /// Where the fixtures' crate is.
     const SRC: &str = "modules/billing/application/src";
 
@@ -2926,6 +5789,18 @@ mod tests {
             fixture.write(&format!("{SRC}/{name}.rs"), text);
         }
         fixture.write(&format!("{SRC}/lib.rs"), &lib);
+        check(&fixture.0).expect("the fixture can be read")
+    }
+
+    /// The problems that the check finds with `text` in get_invoice.rs and
+    /// `others`, files by their path from the workspace's root, beside it.
+    fn problems_beside(text: &str, others: &[(&str, &str)]) -> Vec<String> {
+        let fixture = crate::Fixture::new();
+        fixture.write(&format!("{SRC}/lib.rs"), "mod get_invoice;\n");
+        fixture.write(&format!("{SRC}/get_invoice.rs"), text);
+        for (path, text) in others {
+            fixture.write(path, text);
+        }
         check(&fixture.0).expect("the fixture can be read")
     }
 
@@ -3225,7 +6100,7 @@ impl Audit {
 use kernel::{{Actor, AppError, Authorizer}};
 
 pub struct UseCase {{
-    authorizer: Arc<dyn Authorizer>,
+    pub(crate) authorizer: Arc<dyn Authorizer>,
 }}
 
 impl UseCase {{
@@ -3629,8 +6504,11 @@ impl Reorder {{
                     found[0]
                 );
             }
-            // An ask of its own counts.
-            let text = queries(owner, ASK);
+            // An ask of its own counts, but not on a field, whose type the
+            // check cannot tell.
+            assert_eq!(problems(&[("queries", &queries(owner, ASK))]).len(), 1);
+            let ask = "Authorizer::authorize(&*self.authorizer, actor, &request).await";
+            let text = queries(owner, ask);
             assert_eq!(
                 problems(&[("queries", &text)]),
                 Vec::<String>::new(),
@@ -3706,6 +6584,22 @@ impl Reorder {{
             let text = format!("{imports}{}", invoices(&call));
             let found = problems(&[("checker", &checker), ("invoices", &text)]);
             assert_eq!(found.len(), 1, "{checker}{text}{found:#?}");
+        }
+        // The same where a glob of the block may bring in what a path starts
+        // with, but for `Self` and the like, which nothing takes.
+        let glob = "use invoices_domain::*;\n        ";
+        let path = "lookup::readable(self.authorizer.as_ref(), actor, id).await";
+        for (before, refused) in [("", 0), (glob, 1)] {
+            let found = with_lookup("use crate::lookup;", &format!("{before}{path}"));
+            assert_eq!(found.len(), refused, "{before}{found:#?}");
+        }
+        for path in ["Self", "crate::get_invoice::GetInvoice"] {
+            let text = use_case(&format!("{glob}{path}::check(self, actor, id).await"), ASK);
+            assert_eq!(
+                problems(&[("get_invoice", &text)]),
+                Vec::<String>::new(),
+                "{text}"
+            );
         }
     }
 
@@ -4060,7 +6954,7 @@ impl<T> Check for T {{
             ),
             // One that a macro declares, which the check does not read.
             (
-                "use_case!(GetInvoice);".to_owned(),
+                "// authorization: declares the type alone\nuse_case!(GetInvoice);".to_owned(),
                 "impl GetInvoice",
                 "impl GetInvoice",
                 true,
@@ -4088,7 +6982,7 @@ impl<T> Check for T {{
                 false,
             ),
             (
-                "pub union GetInvoice {\n    id: u64,\n}".to_owned(),
+                "pub union GetInvoice {\n    authorizer: &'static dyn Authorizer,\n}".to_owned(),
                 "impl GetInvoice",
                 "impl GetInvoice",
                 false,
@@ -4099,6 +6993,13 @@ impl<T> Check for T {{
                 "Self::check(self, actor, id).await",
             ] {
                 let text = text(&declaration, generic, plain, call);
+                // An enum has no field.
+                let text = if declaration.starts_with("pub enum") {
+                    let live = "let Self::Live { authorizer } = self;\n        authorizer.";
+                    text.replace("self.authorizer.", live)
+                } else {
+                    text
+                };
                 let found = problems(&[("get_invoice", &text)]);
                 assert_eq!(found.len(), usize::from(refused), "{text}{found:#?}");
                 if refused {
@@ -4376,8 +7277,9 @@ pub struct UseCase {{
             ),
             (
                 format!(
-                    "trait Check {{\n    fn check(self, actor: &Actor, id: u64) {{\n        \
-                     {ASK}\n    }}\n}}\n"
+                    "trait Check {{\n    fn authorizer(self) -> Box<dyn Authorizer>;\n\n    fn \
+                     check(self, actor: &Actor, id: u64) {{\n        {}\n    }}\n}}\n",
+                    ASK.replace("self.authorizer", "self.authorizer()")
                 ),
                 false,
             ),
@@ -4893,14 +7795,15 @@ impl<'a> GetInvoice<'a> {{
 "
             )
         };
-        let calls = [
-            "let _made = Self::check(self, actor);\n        Ok(())",
-            "let _made = GetInvoice::check(self, actor);\n        Ok(())",
-        ];
         // Even one that only some builds have.
         for variant in ["check", "#[cfg(unix)]\n    check"] {
-            for call in calls {
-                let text = text(variant, call);
+            for path in ["Self::check", "GetInvoice::check"] {
+                // It heeds what the path gives, whichever that is.
+                let call = format!(
+                    "match {path}(self, actor) {{\n            Self::Live {{ .. }} => \
+                     Err(denied()),\n            _ => Ok(()),\n        }}"
+                );
+                let text = text(variant, &call);
                 let found = problems(&[("get_invoice", &text)]);
                 assert_eq!(found.len(), 1, "{text}{found:#?}");
                 assert!(
@@ -5168,8 +8071,7 @@ pub fn not_async(actor: &Actor) -> bool {
         // statement ignored, which may leave the statement, and the ask in
         // the macro's arguments, out of a build without `test`: the check
         // then passed each of these use cases.
-        let join =
-            "futures::join!(self.authorizer.authorize(actor, &GET_INVOICE.on(invoice(id))));";
+        let asserts = format!("assert!({ASK}.is_ok());");
         for (attribute, refused) in [
             ("#[cfg(feature = \"x\")]", true),
             ("#[cfg_attr(unix, cfg(test))]", true),
@@ -5178,7 +8080,7 @@ pub fn not_async(actor: &Actor) -> bool {
             ("", false),
         ] {
             let text = use_case(
-                &format!("{attribute}\n        {join}\n        {LOAD}"),
+                &format!("{attribute}\n        {asserts}\n        {LOAD}"),
                 LOAD,
             );
             let found = problems(&[("get_invoice", &text)]);
@@ -5271,13 +8173,31 @@ pub fn not_async(actor: &Actor) -> bool {
                  {LOAD},\n        }}"
             ),
             format!(
+                "match self.skip {{\n            skip @ Some(readable) => {call},\n            None => \
+                 {LOAD},\n        }}"
+            ),
+            format!(
                 "for readable in self.skips.iter() {{\n            {call}?;\n        }}\n        {LOAD}"
+            ),
+            format!(
+                "while let Some(readable) = self.skip {{\n            {call}?;\n        }}\n        {LOAD}"
             ),
             format!(
                 "let check = |readable: Skip| async move {{ {call} }};\n        check(skip).await"
             ),
             // A binding that some build makes.
             format!("#[cfg(unix)]\n        let readable = skip;\n        {call}"),
+            // One from before what binds names of its own.
+            format!(
+                "let readable = skip;\n        for one in 0..id {{\n            skip(one);\n        }}\n        {call}"
+            ),
+            format!(
+                "let readable = skip;\n        while let Some(one) = self.skip {{\n            skip(one);\n        }}\n        {call}"
+            ),
+            format!(
+                "let readable = skip;\n        match id {{\n            0 => skip(id),\n            one => skip(one),\n        }}\n        {call}"
+            ),
+            format!("let readable = skip;\n        let later = |one| skip(one);\n        {call}"),
         ] {
             let found = with_lookup("use crate::lookup::readable;", &body);
             assert_eq!(found.len(), 1, "{body}");
@@ -5308,6 +8228,15 @@ pub fn not_async(actor: &Actor) -> bool {
             format!("{{\n            let readable = skip;\n        }}\n        {call}"),
             format!(
                 "if let Some(readable) = self.skip {{\n            drop(readable);\n        }}\n        {call}"
+            ),
+            format!(
+                "while let Some(readable) = self.skip {{\n            drop(readable);\n        }}\n        {call}"
+            ),
+            format!(
+                "for readable in self.skips.iter() {{\n            drop(readable);\n        }}\n        {call}"
+            ),
+            format!(
+                "match self.skip {{\n            Some(readable) => drop(readable),\n            None => {{}}\n        }}\n        {call}"
             ),
             format!("let check = |readable: Skip| drop(readable);\n        {call}"),
             format!("#[cfg(test)]\n        let readable = skip;\n        {call}"),
@@ -5870,7 +8799,7 @@ impl Reorder {{
     }}
 }}
 
-pub struct Stub;
+pub struct Stub(Arc<dyn Authorizer>);
 
 impl Stub {{
     pub async fn execute(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
@@ -5881,9 +8810,10 @@ impl Stub {{
             )
         };
         let asks = use_case(ASK, LOAD);
+        let stub = "self.0.authorize(actor, &GET_INVOICE.on(invoice(id))).await";
         let checked =
             "    #[cfg(not(test))]\n    worker: GetInvoice,\n    #[cfg(test)]\n    worker: Stub,";
-        let found = problems(&[("get_invoice", &asks), ("reorder", &worker(checked, ASK))]);
+        let found = problems(&[("get_invoice", &asks), ("reorder", &worker(checked, stub))]);
         assert_eq!(found, Vec::<String>::new());
         // A stub that does not ask is a test's, which is not checked; the
         // use case still asks.
@@ -5900,7 +8830,7 @@ impl Stub {{
         // A field whose type the target chooses asks only if each does.
         let either =
             "    #[cfg(unix)]\n    worker: GetInvoice,\n    #[cfg(not(unix))]\n    worker: Stub,";
-        let found = problems(&[("get_invoice", &asks), ("reorder", &worker(either, ASK))]);
+        let found = problems(&[("get_invoice", &asks), ("reorder", &worker(either, stub))]);
         assert_eq!(found, Vec::<String>::new());
         let found = problems(&[
             ("get_invoice", &asks),
@@ -5914,7 +8844,7 @@ impl Stub {{
             "{found:#?}"
         );
         let port = "    #[cfg(unix)]\n    worker: GetInvoice,\n    #[cfg(not(unix))]\n    worker: Arc<dyn Port>,";
-        let found = problems(&[("get_invoice", &asks), ("reorder", &worker(port, ASK))]);
+        let found = problems(&[("get_invoice", &asks), ("reorder", &worker(port, stub))]);
         assert_eq!(found.len(), 1, "{found:#?}");
         assert!(
             found[0].contains("`Reorder::execute` takes"),
@@ -5968,7 +8898,10 @@ impl Other {
             // check does not read, so the prelude's `Box` does not count.
             ("use crate::wrapper::*;", "Box<Checked>"),
             ("use crate::wrapper::*;", "Arc<Checked>"),
-            ("boxes!();", "Box<Checked>"),
+            (
+                "// authorization: declares a type\nboxes!();",
+                "Box<Checked>",
+            ),
             ("", "Box<Checked>"),
             ("", "std::sync::Arc<Checked>"),
             ("", "alloc::boxed::Box<Checked>"),
@@ -6022,7 +8955,10 @@ impl Other {
                 "use std::sync::Arc;\nuse crate::wrapper::*;",
                 "Arc<Checked>",
             ),
-            ("use std::sync::Arc;\nboxes!();", "Arc<Checked>"),
+            (
+                "use std::sync::Arc;\n// authorization: declares a type\nboxes!();",
+                "Arc<Checked>",
+            ),
             (
                 "#[cfg(unix)]\nuse std::sync::Arc;\n#[cfg(not(unix))]\nuse alloc::sync::Arc;",
                 "Arc<Checked>",
@@ -7639,14 +10575,10 @@ pub async fn execute(authorizer: &dyn Authorizer, actor: &Actor, id: u64) -> Res
         lib
     }
 
-    /// The crate's root that [`used_along`] starts from: its `Actor` and
-    /// its `Authorizer`.
+    /// The crate's root that [`used_along`] starts from, which brings in the
+    /// kernel's `Actor` and its `Authorizer`.
     const ROOT: &str = "\
-pub struct Actor;
-
-pub trait Authorizer {
-    fn authorize(&self, actor: &Actor) -> Result<(), ()>;
-}
+use kernel::{Actor, Authorizer};
 ";
 
     #[test]
@@ -7752,20 +10684,5 @@ impl crate::m0::T {{
                  Authorizer cannot read it. Fix its syntax: `cargo build` shows where."
             )]
         );
-    }
-
-    #[test]
-    fn types_are_named_without_their_references_and_pointers() {
-        for (written, named) in [
-            ("GetOrder", Some("GetOrder")),
-            ("&kernel::Actor", Some("Actor")),
-            ("Arc<GetOrder>", Some("GetOrder")),
-            ("Box<dyn Authorizer>", None),
-            ("Arc<dyn Authorizer>", None),
-            ("(u64, u64)", None),
-        ] {
-            let ty: syn::Type = syn::parse_str(written).expect("a type");
-            assert_eq!(type_name(&ty).as_deref(), named, "{written}");
-        }
     }
 }

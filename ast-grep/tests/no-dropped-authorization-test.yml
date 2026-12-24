@@ -1,0 +1,164 @@
+id: no-dropped-authorization
+# What the rule reports in a file that it reads. `ast-grep test` reads
+# neither `files` nor `ignores`: that it reads the application crates alone
+# shows in `ast-grep scan`.
+valid:
+  # The refusal is returned.
+  - self.authorizer.authorize(actor, &PLACE_ORDER.on(orders())).await?;
+  - let _ = self.authorizer.authorize(actor, &request).await?;
+  - return self.authorizer.authorize(actor, &request).await;
+  - |
+    async fn check(&self, actor: &Actor) -> Result<(), AppError> {
+        self.authorizer.authorize(actor, &request).await
+    }
+  # Or read.
+  - let answer = self.authorizer.authorize(actor, &request).await;
+  - 'let Some(()) = self.authorizer.authorize(actor, &request).await.ok() else { return Ok(None) };'
+  - |
+    if self.authorizer.authorize(actor, &request).await.is_err() {
+        return Ok(Vec::new());
+    }
+  - |
+    match self.authorizer.authorize(actor, &request).await {
+        Ok(()) => self.orders.find(id).await,
+        Err(refusal) => Err(refusal),
+    }
+  - answer = self.authorizer.authorize(actor, &request).await;
+  - let was_refused = self.authorizer.authorize(actor, &request).await.is_err();
+  - was_refused = self.authorizer.authorize(actor, &request).await.is_err();
+  - let answer = never_drop(self.authorizer.authorize(actor, &request).await);
+  - let answer = dropped(self.authorizer.authorize(actor, &request).await);
+  - self.record(self.authorizer.authorize(actor, &request).await)?;
+  - self.orders.find(id, self.authorizer.authorize(actor, &request).await?).await;
+  # Or stops what follows, as a panic does.
+  - self.authorizer.authorize(actor, &request).await.expect("the system may do anything");
+  - self.authorizer.authorize(actor, &request).await.unwrap();
+  # What is dropped is not an authorizer's answer.
+  - let _ = something_else().await;
+  - let _ = self.authorizer.clone();
+  - let _ = Authorizer::type_id(&*self.authorizer);
+  - let _ = self.provider.authorize_url(&state);
+  - let _ = self.provider.reauthorize(&state).await;
+  - let _ = Provider::authorize_url(&state);
+  - let _ = Provider::reauthorize(&state).await;
+  - self.cache.forget(actor.authorize).await.ok();
+  - drop(guard);
+  # In tests: what `#[cfg(test)]` marks, whatever its name.
+  - |
+    #[cfg(test)]
+    mod tests {
+        async fn asks_once() {
+            let _ = authorizer.authorize(&actor, &request).await;
+        }
+    }
+  - |
+    #[cfg(test)]
+    // What the use cases' tests share.
+    /* In every module. */
+    #[allow(dead_code)]
+    mod testing {
+        pub async fn ask(authorizer: &dyn Authorizer) {
+            authorizer.authorize(&actor, &request).await.ok();
+        }
+    }
+  - |
+    #[cfg(all(test, unix))]
+    async fn ask() {
+        let _ = authorizer.authorize(&actor, &request).await;
+    }
+  - |
+    //! What the use cases' tests share.
+    #![cfg(test)]
+    async fn ask() {
+        let _ = authorizer.authorize(&actor, &request).await;
+    }
+  - |
+    #![cfg(all(test, unix))]
+    async fn ask() {
+        let _ = authorizer.authorize(&actor, &request).await;
+    }
+invalid:
+  # Each of the methods that ask.
+  - let _ = self.authorizer.authorize(actor, &request).await;
+  - let _ = self.authorizer.authorize_each(actor, &requests).await;
+  - let _ = self.authorizer.authorize_or_hide(actor, &request, NotFound).await;
+  - let _ = self.authorizer.authorize_or_hide_unless_readable(actor, &request, None, NotFound).await;
+  # By the trait's name.
+  - let _ = Authorizer::authorize(&*self.authorizer, actor, &request).await;
+  - let _ = kernel::Authorizer::authorize_each(&*self.authorizer, actor, &requests).await;
+  - let _ = Authorizer::authorize_or_hide(&*self.authorizer, actor, &request, NotFound).await;
+  - let _ = Authorizer::authorize_or_hide_unless_readable(&*self.authorizer, actor, &request, None, NotFound).await;
+  # Each way to drop the answer.
+  - let _answer = self.authorizer.authorize(actor, &request).await;
+  - 'let _: Result<(), AppError> = self.authorizer.authorize(actor, &request).await;'
+  - _ = self.authorizer.authorize(actor, &request).await;
+  - _answer = self.authorizer.authorize(actor, &request).await;
+  - drop(self.authorizer.authorize(actor, &request).await);
+  - std::mem::drop(self.authorizer.authorize(actor, &request).await);
+  - std::mem::forget(self.authorizer.authorize(actor, &request).await);
+  - self.authorizer.authorize(actor, &request).await.ok();
+  - self.authorizer.authorize(actor, &request).await.unwrap_or_default();
+  - |
+    self.authorizer
+        .authorize(actor, &request)
+        .await
+        .map_err(|refusal| tracing::warn!(%refusal, "refused"))
+        .ok();
+  - let _ = self.authorizer.authorize(actor, &request).await.is_ok();
+  - let _ = (self.authorizer.authorize(actor, &request)).await;
+  - let _ = &self.authorizer.authorize(actor, &request).await;
+  - |
+    match late {
+        true => drop(self.authorizer.authorize(actor, &request).await),
+        false => (),
+    }
+  - |
+    match late {
+        true => std::mem::forget(self.authorizer.authorize(actor, &request).await),
+        false => (),
+    }
+  # What a function that is given the answer does with it does not stop the
+  # use case, but for what it returns.
+  - self.record(self.authorizer.authorize(actor, &request).await);
+  - let _ = Some(self.authorizer.authorize(actor, &request).await);
+  - answers.push((self.authorizer.authorize(actor, &request).await).is_ok());
+  # Not even asked: nothing awaits the future.
+  - let _ = self.authorizer.authorize(actor, &request);
+  # Beside test code, or not in tests alone.
+  - |
+    #[cfg(test)]
+    use kernel::testing::FakeAuthorizer;
+    async fn execute(&self) {
+        let _ = self.authorizer.authorize(actor, &request).await;
+    }
+  - |
+    #[cfg(not(test))]
+    async fn execute(&self) {
+        let _ = self.authorizer.authorize(actor, &request).await;
+    }
+  - |
+    #[cfg(any(test, feature = "demo"))]
+    async fn execute(&self) {
+        let _ = self.authorizer.authorize(actor, &request).await;
+    }
+  - |
+    #![cfg(any(test, feature = "demo"))]
+    async fn execute(&self) {
+        let _ = self.authorizer.authorize(actor, &request).await;
+    }
+  - |
+    #[cfg(testing)]
+    async fn execute(&self) {
+        let _ = self.authorizer.authorize(actor, &request).await;
+    }
+  - |
+    #![cfg(testing)]
+    async fn execute(&self) {
+        let _ = self.authorizer.authorize(actor, &request).await;
+    }
+  - |
+    mod tests {
+        async fn execute(&self) {
+            let _ = self.authorizer.authorize(actor, &request).await;
+        }
+    }

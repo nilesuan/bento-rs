@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-13
 - Amended by [0107](0107-refuse-stds-own-io-in-inner-layers.md): an eighth rule, `no-std-io-in-inner-layers`, refuses std's own I/O in inner layers
+- Amended by [0120](0120-count-an-ask-only-when-its-answer-is-heeded.md): a tenth rule, `no-dropped-authorization`, refuses a use case that drops its authorizer's answer
 - Amended by [0125](0125-refuse-to-start-where-requests-could-run-each-others-statements.md): a ninth rule, `no-unnamed-statements`, refuses statements without a name
 
 ## Context

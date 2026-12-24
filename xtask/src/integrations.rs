@@ -647,6 +647,14 @@ impl syn::parse::Parse for Cfg {
     }
 }
 
+/// What `cfg!(tokens)` is in every build without `test`: `None` where it
+/// may depend on another option, such as a feature or the target, or where
+/// the check cannot read it.
+pub(crate) fn outside_tests(tokens: proc_macro2::TokenStream) -> Option<bool> {
+    let Cfg(predicate) = syn::parse2(tokens).ok()?;
+    predicate.outside_tests()
+}
+
 /// A `cfg_attr`: what it tests, then the attributes it gives where that
 /// holds, each with a comma after it, but the last, after which one may be:
 /// `cfg_attr(unix,)` gives none, as rustc 1.97.0 and 1.100.1 read it.
