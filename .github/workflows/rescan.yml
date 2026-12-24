@@ -104,7 +104,7 @@ jobs:
           jq -r '.runs[].results[] | "\(.level)\t\(.ruleId)\t\(.message.text)"' "$SARIF"
       - name: Upload the scan to code scanning
         if: ${{ !cancelled() && steps.scan.outputs.sarif != '' }}
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: ${{ steps.scan.outputs.sarif }}
           category: released-image
@@ -134,7 +134,7 @@ jobs:
       # As the Dependencies job installs it: the release's binary, checked
       # against the hash the action's manifest holds for that version, and
       # nothing else.
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.22.3
           fallback: none
