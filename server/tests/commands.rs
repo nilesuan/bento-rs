@@ -64,6 +64,9 @@
 //! it reaches anything. It fills one too while RabbitMQ is down, when its
 //! emails wait, and where the identity module's cache server refuses what
 //! reads the list; behind an identity provider, down or not, it makes no user.
+//! Where the database, or the role in it, runs transactions at another
+//! isolation level than `read committed`, every command that connects to it
+//! stops, and says so.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -367,6 +370,63 @@ mod binary {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn every_command_stops_at_a_database_with_another_isolation_level() {
+        let database = Database::create(
+            "isolation",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let run = |args: &[&str]| {
+            let env = [JWT_SECRET, SEED_PASSWORD];
+            run_to_the_end(command(args, &database.url, dir.path(), &files, &env))
+        };
+        let assert_stops = |args: &[&str], level: &str| {
+            let (succeeded, stderr) = run(args);
+            assert!(!succeeded, "{args:?}: {stderr}");
+            let says = format!("DATABASE_URL names a database that runs transactions at {level:?}");
+            assert!(stderr.contains(&says), "{args:?}: {stderr}");
+            assert!(!stderr.contains(&database.url), "{args:?}: {stderr}");
+        };
+
+        execute(
+            &database,
+            "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET \
+             default_transaction_isolation = \"repeatable read\"', current_database()); END $$",
+        );
+        for args in [
+            &["migrate"][..],
+            &["migrations"],
+            &["grant-role", NOBODY, "admin"],
+            &["attach-policy", "member", "OrdersSelfService"],
+            &["detach-policy", "member", "OrdersSelfService"],
+            &["dead-jobs", "list"],
+            &["set-rollout", "orders:Reorder", "{}"],
+            &["seed"],
+            &["serve"],
+            &["work"],
+        ] {
+            assert_stops(args, "repeatable read");
+        }
+
+        // What the role has there counts before what the database has.
+        execute(
+            &database,
+            "DO $$ BEGIN EXECUTE format('ALTER ROLE CURRENT_USER IN DATABASE %I SET \
+             default_transaction_isolation = serializable', current_database()); END $$",
+        );
+        assert_stops(&["migrate"], "serializable");
+        execute(
+            &database,
+            "DO $$ BEGIN EXECUTE format('ALTER ROLE CURRENT_USER IN DATABASE %I SET \
+             default_transaction_isolation = \"read committed\"', current_database()); END $$",
+        );
+        let (migrated, stderr) = run(&["migrate"]);
+        assert!(migrated, "{stderr}");
     }
 
     #[test]

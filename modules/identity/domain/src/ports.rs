@@ -23,6 +23,22 @@ pub trait CredentialRepository: Send + Sync {
     /// it while sign-up was still running, and it must not be replaced.
     async fn insert(&self, credential: &Credential) -> Result<bool, AppError>;
 
+    /// Replaces the user's password hash with `new`, made from the same
+    /// password, while it is still `current`, atomically. Returns whether
+    /// this call did. `false`, and nothing changes, once the user has
+    /// another hash, as after a password reset, whose password must stay,
+    /// or no credential: one that their account's deletion took must not
+    /// come back. `false` too while something else is changing the
+    /// credential, which this does not wait for, and an error once the
+    /// store has taken about a second: a caller can do without.
+    async fn replace_password_hash(
+        &self,
+        user_id: Uuid,
+        current: &PasswordHash,
+        new: PasswordHash,
+        at: Timestamp,
+    ) -> Result<bool, AppError>;
+
     /// Deletes the user's credential, if they have one: their account was
     /// deleted. It waits for a password reset of the user that is being
     /// completed ([`OneTimeTokenRepository::complete_reset`]), so that a
@@ -151,6 +167,18 @@ pub trait PasswordHasher: Send + Sync {
     /// Whether `password` matches `hash`. Takes any string: passwords set
     /// under an older policy still work.
     async fn verify(&self, password: &str, hash: &PasswordHash) -> Result<bool, AppError>;
+
+    /// Whether `hash` was made with other settings than
+    /// [`hash`](Self::hash) works with now, stronger or weaker: `false` for
+    /// each hash that it makes. Signing in asks it of the hash that the
+    /// password has just matched, the only time the password is at hand,
+    /// and then stores one made with the settings of now.
+    fn needs_rehash(&self, hash: &PasswordHash) -> bool;
+
+    /// As [`hash`](Self::hash), but only if it can start at once. `None`,
+    /// having done nothing, while it would have to wait for others: for a
+    /// hash that can be made another time, and must keep nobody waiting.
+    async fn try_hash(&self, password: &Password) -> Result<Option<PasswordHash>, AppError>;
 
     /// Does the work of a failed [`verify`](Self::verify) without a real
     /// hash. Signing in with an unknown email calls it, so that it takes as
