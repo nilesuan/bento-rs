@@ -118,7 +118,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) | Refuse an upload with no user behind it before its body is read, with a `web::CurrentUser` extractor | accepted |
 | [0098](0098-time-out-and-cap-connections-when-serving.md) | Time out a slow or idle connection and cap how many are served at once, serving through a hyper-util builder with a timer | accepted |
 | [0099](0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md) | Begin the list of revoked tokens again when another run of its server answers | accepted; amended by 0084 |
-| [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md) | Give a role by the user's id, which the person reads with their own token, and never by an address | accepted |
+| [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md) | Give a role by the user's id, which the person reads with their own token, and never by an address | accepted; amended by 0127 |
 | [0101](0101-make-the-email-sender-only-where-email-is-sent.md) | Make the configured email sender only in a process that sends email | accepted |
 | [0102](0102-keep-emails-while-the-provider-refuses-the-sender.md) | Keep emails while the provider refuses the sender, for up to a day, with no try counted | accepted |
 | [0103](0103-send-email-through-jobs.md) | Send email through jobs: the outbox keeps each email, a job sends it, and an overdue one gets another job. A handler may put its job off, with no try counted | accepted; amended by 0102 |
@@ -137,5 +137,6 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0124](0124-keep-a-jobs-trace-without-its-callers-baggage.md) | Keep a job's trace without its caller's baggage | accepted |
 | [0125](0125-refuse-to-start-where-requests-could-run-each-others-statements.md) | Refuse to start where a connection pooler could let requests run each other's statements (amends 0067 and 0113) | accepted |
 | [0126](0126-a-modules-migrations-go-with-the-module.md) | Let a module's migrations go with the whole module, and only then (amends 0027 and 0032) | accepted |
+| [0127](0127-refuse-invisible-characters-in-email-addresses.md) | Refuse invisible characters in email addresses, show the ones stored before, and take out of users' names what controls the direction of text | accepted |
 | [0128](0128-set-a-rollout-from-the-command-line-never-from-configuration.md) | Set a rollout from the command line, as the system, and never from configuration | accepted |
 | [0129](0129-let-seed-act-as-the-users-it-creates.md) | Let `bento seed` act as the users that it has just created | accepted |

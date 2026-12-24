@@ -52,6 +52,49 @@ async fn weak_passwords_are_refused() {
 }
 
 #[tokio::test]
+async fn nobody_signs_up_with_an_address_that_only_looks_like_someones() {
+    let app = TestApp::in_memory().await;
+    app.sign_up("ada@example.com").await;
+    // Shown the same as Ada's: it holds a zero-width space.
+    let look_alike =
+        json!({ "email": "ada\u{200b}@example.com", "name": "Ada", "password": PASSWORD });
+
+    let rest = app.post("/api/v1/auth/sign-up", look_alike.clone()).await;
+    let graphql = app
+        .graphql(
+            "mutation($input: SignUpInput!) { signUp(input: $input) { userId } }",
+            json!({ "input": look_alike }),
+        )
+        .await;
+
+    assert_eq!(rest.status, StatusCode::UNPROCESSABLE_ENTITY, "{rest:?}");
+    assert_eq!(rest.body["code"], "users.invalid_email");
+    let error = &graphql["errors"][0]["extensions"];
+    assert_eq!(error["code"], "BAD_USER_INPUT", "{graphql}");
+    assert_eq!(error["reason"], "users.invalid_email");
+}
+
+#[tokio::test]
+async fn a_name_loses_what_would_turn_the_address_after_it_around() {
+    let app = TestApp::in_memory().await;
+    // From U+202E on, a line reads from right to left: after this name, the
+    // address reads as `ada.lovelace@example.com`.
+    let disguised = json!({
+        "email": "moc.elpmaxe@ecalevol.ada",
+        "name": "Ada\u{202e}",
+        "password": PASSWORD,
+    });
+
+    let signed_up = app.post("/api/v1/auth/sign-up", disguised).await;
+    assert_eq!(signed_up.status, StatusCode::CREATED, "{signed_up:?}");
+    let token = signed_up.body["accessToken"].as_str().expect("a token");
+    let user = TestUser::with_token("moc.elpmaxe@ecalevol.ada", token.to_owned());
+    let me = app.get_as(&user, "/api/v1/users/me").await;
+
+    assert_eq!(me.body["name"], "Ada", "{me:?}");
+}
+
+#[tokio::test]
 async fn signing_in_needs_the_right_password() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
