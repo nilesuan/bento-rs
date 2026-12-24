@@ -38,14 +38,18 @@ use platform::{config::Config, resources::Resources};
 use serde_json::json;
 use server::{CountedFlags, Handlers, Worker, report_backlogs, report_pools};
 use tracing_subscriber::layer::SubscriberExt;
-use users_domain::jobs::ERASE_USER_DATA;
+use users_domain::{
+    authorization::{ALL_USERS, LIST_USERS},
+    jobs::ERASE_USER_DATA,
+};
+use uuid::Uuid;
 
 // The end-to-end tests' app: this uses a part of its helpers.
 #[allow(dead_code)]
 #[path = "api/support.rs"]
 mod support;
 
-use support::{CLIENT_IP_HEADER, PASSWORD, TestApp, TestResponse};
+use support::{CLIENT_IP_HEADER, PASSWORD, TestApp, TestResponse, TestUser};
 
 #[tokio::test]
 async fn the_server_exports_the_names_that_are_promised_and_no_other() {
@@ -140,6 +144,21 @@ async fn do_what_is_recorded() {
             "{uri}: {refused:?}"
         );
     }
+
+    // A request denied to each kind of caller: to a user by a use case of
+    // the access module's own, and to an anonymous caller by another
+    // module's. Each asks the authorizer that counts.
+    let ada = TestUser::from_session(email, &signed_up.body);
+    let policies = app.get_as(&ada, "/api/v1/policies").await;
+    assert_eq!(policies.status, StatusCode::FORBIDDEN, "{policies:?}");
+    let users = app.get("/api/v1/users").await;
+    assert_eq!(users.status, StatusCode::UNAUTHORIZED, "{users:?}");
+    let robot = Actor::service_account(Uuid::now_v7());
+    let authorizer = &app.modules().access.authorizer;
+    let denied = authorizer
+        .authorize(&robot, &LIST_USERS.on(ALL_USERS))
+        .await;
+    assert!(denied.is_err());
 
     // A GraphQL operation of each type. The schema has no subscriptions, so
     // that one fails.

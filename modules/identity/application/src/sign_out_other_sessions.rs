@@ -42,7 +42,7 @@ impl SignOutOtherSessions {
         Self {
             refresh_tokens: ports.refresh_tokens.clone(),
             accounts: ports.accounts.clone(),
-            presented: PresentedTokens::new(ports),
+            presented: PresentedTokens::new(ports, RevocationFlow::SignOutOthers.as_str()),
             revocations: SessionRevocations::new(ports),
             clock: ports.clock.clone(),
         }

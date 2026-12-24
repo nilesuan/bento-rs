@@ -37,8 +37,7 @@ mod view;
 use std::sync::Arc;
 
 use access_domain::{
-    Catalog, ChangeLog, GroupRepository, KnownPrincipals, PolicyRepository, PolicySource,
-    RoleRepository,
+    Catalog, ChangeLog, GroupRepository, KnownPrincipals, PolicyRepository, RoleRepository,
 };
 use kernel::{Authorizer, ChangeRecords, Clock};
 
@@ -84,8 +83,6 @@ pub struct AccessPorts {
     pub policies: Arc<dyn PolicyRepository>,
     pub roles: Arc<dyn RoleRepository>,
     pub groups: Arc<dyn GroupRepository>,
-    /// What the authorizer reads on every request.
-    pub source: Arc<dyn PolicySource>,
     /// Which users and service accounts exist.
     pub principals: Arc<dyn KnownPrincipals>,
     /// The records of the changes that the repositories saved.
@@ -97,7 +94,7 @@ pub struct AccessPorts {
 /// the authorizer that `server` gives to every module.
 #[derive(Clone)]
 pub struct AccessUseCases {
-    /// A [`PolicyAuthorizer`] over the ports' policy source.
+    /// The one that these use cases ask too.
     pub authorizer: Arc<dyn Authorizer>,
     pub install_built_ins: InstallBuiltIns,
     pub list_policies: ListPolicies,
@@ -136,21 +133,20 @@ impl AccessUseCases {
         self.list_changes.records()
     }
 
-    /// `catalog` holds what every module declared about itself: the names
-    /// policies may use, and the policies that ship with the code.
-    pub fn new(ports: AccessPorts, catalog: Catalog) -> Self {
+    /// `authorizer` is a [`PolicyAuthorizer`] over the policies that `ports`
+    /// change, or one that asks it, such as `server`'s, which counts what it
+    /// denies. `catalog` holds what every module declared about itself: the
+    /// names policies may use, and the policies that ship with the code.
+    pub fn new(authorizer: Arc<dyn Authorizer>, ports: AccessPorts, catalog: Catalog) -> Self {
         let AccessPorts {
             policies,
             roles,
             groups,
-            source,
             principals,
             changes,
             clock,
         } = ports;
         let catalog = Arc::new(catalog);
-        let authorizer: Arc<dyn Authorizer> =
-            Arc::new(PolicyAuthorizer::new(source, clock.clone()));
         Self {
             install_built_ins: InstallBuiltIns::new(
                 catalog.clone(),
@@ -272,7 +268,7 @@ mod testing {
     use serde_json::Value;
     use uuid::Uuid;
 
-    use crate::{AccessPorts, AccessUseCases, PolicyView, PutPolicyInput};
+    use crate::{AccessPorts, AccessUseCases, PolicyAuthorizer, PolicyView, PutPolicyInput};
 
     pub const GET_ORDER: Action = Action::new("orders:GetOrder");
     pub const CANCEL_ORDER: Action = Action::new("orders:CancelOrder");
@@ -351,17 +347,18 @@ mod testing {
             let store = InMemoryAccessStore::default();
             let principals = Arc::new(Principals::default());
             let now = Timestamp::parse_from_rfc3339("2026-12-04T09:00:00Z").expect("a valid time");
+            let clock = Arc::new(FixedClock(now));
+            let authorizer = PolicyAuthorizer::new(Arc::new(store.clone()), clock.clone());
             let ports = AccessPorts {
                 policies: Arc::new(store.clone()),
                 roles: Arc::new(store.clone()),
                 groups: Arc::new(store.clone()),
-                source: Arc::new(store.clone()),
                 principals: principals.clone(),
                 changes: Arc::new(store.clone()),
-                clock: Arc::new(FixedClock(now)),
+                clock,
             };
             let catalog = Catalog::new([MODULE_ACCESS, USERS, ORDERS]).expect("a valid catalog");
-            let use_cases = AccessUseCases::new(ports, catalog);
+            let use_cases = AccessUseCases::new(Arc::new(authorizer), ports, catalog);
             use_cases
                 .install_built_ins
                 .execute()

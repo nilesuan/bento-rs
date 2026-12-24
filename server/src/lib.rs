@@ -14,6 +14,7 @@
 mod app;
 mod attempts;
 mod auth;
+mod authorizer;
 mod backlogs;
 mod bridges;
 mod dead_jobs;

@@ -9,6 +9,7 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
 
   Changing any of these needs an ADR.
 - **The facts about the caller come from here.** `PolicyAuthorizer` sets `principal:Id`, `principal:Role`, `principal:Group`, `request:CurrentTime` and `request:SourceIp` itself, so no request can forge them. A module's own condition keys come from its use case.
+- **`server` makes the authorizer**, a `PolicyAuthorizer` inside one that counts denials, and gives it to every module, this one included ([ADR 0133](../../docs/adr/0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md)).
 - **A policy is checked when it is written** (`Catalog::validate`).
   - An action, resource type or condition key that no module declares is an error, not a statement that never applies, which matters most in a `Deny`.
   - Never loosen the catalog to accept a document. Fix the document, or declare the name in its module.

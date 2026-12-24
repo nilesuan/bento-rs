@@ -51,9 +51,12 @@ impl SessionRevocations {
     /// Only for sessions that the flow's own change ended, but for a
     /// password reset, which passes every session that issued a token in
     /// the last hour and a minute, ended before or not, as it cannot tell
-    /// which it ended, and whose link works once. Any other flow that finds
-    /// them ended already, as when a client tries again, calls
-    /// [`list_again`](Self::list_again) instead, or
+    /// which it ended, and whose link works once. A session that the flow
+    /// found still going counts as ended by it, even if another request
+    /// ended it at the same moment: that request may be dropped, as above,
+    /// before it lists the session, and a client that tries again queues no
+    /// job. Any other flow that finds them ended already, as when a client
+    /// tries again, calls [`list_again`](Self::list_again) instead, or
     /// [`revoke_and_list_again`](Self::revoke_and_list_again) if it ended
     /// some and found others, so that a client that tries again, and again,
     /// while the list refuses queues no job each time.

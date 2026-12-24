@@ -174,8 +174,41 @@ impl Decision {
 /// anything their policies do not allow.
 #[async_trait]
 pub trait Authorizer: Send + Sync {
-    /// Whether `actor` may make `request`.
+    /// Whether `actor` may make `request`. It only answers: use cases ask
+    /// with [`authorize`](Self::authorize) and the methods after it, which
+    /// refuse.
     async fn decide(&self, actor: &Actor, request: &AccessRequest) -> Result<Decision, AppError>;
+
+    /// The first of `requests` that `actor` may not make, and the decision
+    /// about it, or `None` if they may make them all. It decides nothing
+    /// after that one.
+    ///
+    /// This default decides each in turn. An implementation that reads what
+    /// it decides from, such as the caller's policies, may read it once for
+    /// them all, and must decide each request as [`decide`](Self::decide)
+    /// would.
+    async fn first_denied<'a>(
+        &self,
+        actor: &Actor,
+        requests: &'a [AccessRequest],
+    ) -> Result<Option<(&'a AccessRequest, Decision)>, AppError> {
+        for request in requests {
+            let decision = self.decide(actor, request).await?;
+            if !decision.is_allowed() {
+                return Ok(Some((request, decision)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Told of each request of `actor`'s that a method below refuses, once,
+    /// whatever the caller is told: a 401, a 403, or an error that hides
+    /// what the request acts on, or that it does not exist. It does nothing
+    /// by default; `server`'s implementation counts them (ADR 0133).
+    ///
+    /// It is not told of a question whose answer only chooses that error,
+    /// such as whether the caller may read what they may not change.
+    fn record_denial(&self, _actor: &Actor, _request: &AccessRequest) {}
 
     /// Succeeds if `actor` may make `request`. Otherwise anonymous callers
     /// get `authentication.required` (401) and anyone else
@@ -183,28 +216,32 @@ pub trait Authorizer: Send + Sync {
     async fn authorize(&self, actor: &Actor, request: &AccessRequest) -> Result<(), AppError> {
         match self.decide(actor, request).await? {
             Decision::Allow => Ok(()),
-            decision => Err(denied(actor, request, decision)),
+            decision => {
+                self.record_denial(actor, request);
+                Err(denied(actor, request, decision))
+            }
         }
     }
 
     /// Succeeds if `actor` may make every one of `requests`. Otherwise it
-    /// fails as [`authorize`](Self::authorize) does, for the first that is
-    /// refused, and asks nothing after it. Asking about none succeeds.
+    /// fails as [`authorize`](Self::authorize) does, for the
+    /// [first that is denied](Self::first_denied). Asking about none
+    /// succeeds.
     ///
     /// A list asks it about each item on the page it read, before returning
-    /// the page (ADR 0071). This default asks about each in turn; an
-    /// implementation that reads what it decides from, such as the caller's
-    /// policies, may read it once for them all, and must decide each request
-    /// as [`authorize`](Self::authorize) would.
+    /// the page (ADR 0071).
     async fn authorize_each(
         &self,
         actor: &Actor,
         requests: &[AccessRequest],
     ) -> Result<(), AppError> {
-        for request in requests {
-            self.authorize(actor, request).await?;
+        match self.first_denied(actor, requests).await? {
+            None => Ok(()),
+            Some((request, decision)) => {
+                self.record_denial(actor, request);
+                Err(denied(actor, request, decision))
+            }
         }
-        Ok(())
     }
 
     /// Like [`authorize`](Self::authorize), but a signed-in caller who is
@@ -245,6 +282,7 @@ pub trait Authorizer: Send + Sync {
         if decision.is_allowed() {
             return Ok(());
         }
+        self.record_denial(actor, request);
         let may_read = match read {
             Some(read) => self.decide(actor, read).await?.is_allowed(),
             None => false,
@@ -259,7 +297,9 @@ pub trait Authorizer: Send + Sync {
 
 /// The error for a request that was not allowed: `authentication.required`
 /// (401) for anonymous callers, `authorization.denied` (403) for others.
-pub fn denied(actor: &Actor, request: &AccessRequest, decision: Decision) -> AppError {
+/// Only the [`Authorizer`]'s methods make it, each once it has
+/// [recorded](Authorizer::record_denial) the denial.
+fn denied(actor: &Actor, request: &AccessRequest, decision: Decision) -> AppError {
     if actor.is_anonymous() {
         return authentication_required();
     }
@@ -309,6 +349,8 @@ pub struct ModuleAccess {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use uuid::Uuid;
 
     use super::*;
@@ -447,16 +489,22 @@ mod tests {
         );
     }
 
-    /// Allows reading orders and nothing else, and records what it is asked.
+    /// Allows reading orders and nothing else, and records what it is asked
+    /// and what it is told was denied, to whom.
     #[derive(Default)]
-    struct Recording(std::sync::Mutex<Vec<AccessRequest>>);
+    struct Recording {
+        asked: Mutex<Vec<AccessRequest>>,
+        denied: Mutex<Vec<(Actor, AccessRequest)>>,
+    }
 
     impl Recording {
         fn asked(&self) -> Vec<AccessRequest> {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
+            self.asked.lock().unwrap().clone()
+        }
+
+        /// The denials recorded since this was last called.
+        fn denied(&self) -> Vec<(Actor, AccessRequest)> {
+            std::mem::take(&mut *self.denied.lock().unwrap())
         }
     }
 
@@ -467,11 +515,13 @@ mod tests {
             actor: &Actor,
             request: &AccessRequest,
         ) -> Result<Decision, AppError> {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(request.clone());
+            self.asked.lock().unwrap().push(request.clone());
             ReadOnly.decide(actor, request).await
+        }
+
+        fn record_denial(&self, actor: &Actor, request: &AccessRequest) {
+            let denial = (actor.clone(), request.clone());
+            self.denied.lock().unwrap().push(denial);
         }
     }
 
@@ -518,6 +568,47 @@ mod tests {
         let none = Recording::default();
         none.authorize_each(&user, &[]).await.unwrap();
         assert!(none.asked().is_empty());
+        assert_eq!(none.denied(), []);
+    }
+
+    #[tokio::test]
+    async fn each_denial_is_recorded_once_whatever_the_caller_is_told() {
+        let order = |action: Action, id: u8| action.on(format!("urn:bento::orders:order/{id}"));
+        let (read, cancel) = (order(GET_ORDER, 1), order(CANCEL_ORDER, 1));
+        // What it denies, asked only to choose the error.
+        let hidden = order(CANCEL_ORDER, 2);
+        let orders = Recording::default();
+
+        for actor in [
+            Actor::user(Uuid::now_v7()),
+            Actor::service_account(Uuid::now_v7()),
+            Actor::anonymous(),
+        ] {
+            let once = [(actor.clone(), cancel.clone())];
+            orders.authorize(&actor, &read).await.unwrap();
+            orders.authorize(&actor, &cancel).await.unwrap_err();
+            assert_eq!(orders.denied(), once, "a 401 or a 403");
+            orders
+                .authorize_each(&actor, &[read.clone(), cancel.clone(), hidden.clone()])
+                .await
+                .unwrap_err();
+            assert_eq!(orders.denied(), once, "one item of a page");
+            orders
+                .authorize_or_hide(&actor, &cancel, not_found())
+                .await
+                .unwrap_err();
+            assert_eq!(orders.denied(), once, "someone else's");
+            for may_read in [Some(&read), Some(&hidden), None] {
+                orders
+                    .authorize_or_hide_unless_readable(&actor, &cancel, may_read, not_found())
+                    .await
+                    .unwrap_err();
+                assert_eq!(orders.denied(), once, "{may_read:?} is no denial");
+            }
+            let decision = orders.decide(&actor, &cancel).await.unwrap();
+            assert_eq!(decision, Decision::ImplicitDeny);
+            assert_eq!(orders.denied(), [], "a question refuses nothing");
+        }
     }
 
     #[tokio::test]

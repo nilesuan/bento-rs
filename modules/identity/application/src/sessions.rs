@@ -200,7 +200,8 @@ impl SessionIssuer {
     pub(crate) async fn revoke(&self, session_id: SessionId) -> Result<(), AppError> {
         self.refresh_tokens
             .revoke_session(session_id, self.clock.now())
-            .await
+            .await?;
+        Ok(())
     }
 }
 
