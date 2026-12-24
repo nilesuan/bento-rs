@@ -133,6 +133,11 @@ fn an_ask_counts_only_on_what_is_the_kernels_authorizer() {
              Policies;\n}",
             "authorizer: Arc<dyn Asked>",
         ),
+        (
+            "use crate::get_invoice::inner::ports;\nmod inner {\n    pub mod ports {\n        \
+             pub use kernel::Authorizer;\n    }\n}",
+            "authorizer: Arc<dyn ports::Authorizer>",
+        ),
     ] {
         let (found, text) = with(header, field, &on("self.authorizer"));
         assert_eq!(found, 0, "{text}");
@@ -153,6 +158,7 @@ fn an_ask_counts_only_on_what_is_the_kernels_authorizer() {
             "authorizer: Shared",
         ),
         ("", "authorizer: Arc<<Cards as crate::Ports>::Authorizer>"),
+        ("", "authorizer: Arc<<Cards as kernel::Ports>::Authorizer>"),
         ("", "authorizer: Arc<dyn payments_domain::Authorizer>"),
         ("", "authorizer: Arc<dyn ::payments_domain::Authorizer>"),
         (
@@ -167,6 +173,28 @@ fn an_ask_counts_only_on_what_is_the_kernels_authorizer() {
         (
             "use payments_domain as kernel;",
             "authorizer: Arc<dyn kernel::Authorizer>",
+        ),
+        (
+            "use payments_domain as kernel;\nuse kernel::Authorizer as Policies;",
+            "authorizer: Arc<dyn Policies>",
+        ),
+        // Of a module of another crate, where the crate has one of its name.
+        (
+            "mod payments_domain {\n    pub use kernel::Authorizer;\n}",
+            "authorizer: Arc<dyn ::payments_domain::Authorizer>",
+        ),
+        (
+            "use payments_domain::ports;\nmod inner {\n    mod ports {}\n}",
+            "authorizer: Arc<dyn ports::Authorizer>",
+        ),
+        (
+            "extern crate payments_domain as ports;\nmod inner {\n    mod ports {}\n}",
+            "authorizer: Arc<dyn ports::Authorizer>",
+        ),
+        (
+            "use payments_domain::ports;\nuse ports::cards;\nmod inner {\n    mod cards {}\n    \
+             mod ports {}\n}",
+            "authorizer: Arc<dyn cards::Authorizer>",
         ),
         (
             "extern crate payments_domain as kernel;",
@@ -533,6 +561,24 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
         ("Arc<dyn Authorizer>", "Paid", 1),
     ] {
         let text = of_a_variant(ty, pattern);
+        assert_eq!(problems(&[("get_invoice", &text)]).len(), refused, "{text}");
+    }
+    // Its fields are as visible as the enum.
+    for (vis, refused) in [("pub", 0), ("pub(crate)", 0), ("", 1)] {
+        let text = with_field(
+            &use_case(
+                &format!(
+                    "match &self.ports {{\n            Ports::Live {{ authorizer }} => \
+                     authorizer{ask},\n        }}"
+                ),
+                LOAD,
+            ),
+            "ports: Ports",
+        );
+        let text = format!(
+            "use self::inner::Ports;\nmod inner {{\n    use kernel::Authorizer;\n    {vis} enum \
+             Ports {{\n        Live {{ authorizer: Box<dyn Authorizer> }},\n    }}\n}}\n{text}"
+        );
         assert_eq!(problems(&[("get_invoice", &text)]).len(), refused, "{text}");
     }
     // A tuple's, by its place among those that a build without `test` has.
@@ -904,6 +950,11 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "let _ = Asked { answer: ASKED };",
             "let _ = [ASKED];",
             "let _ = &(ASKED, id);",
+            "let &_ = &ASKED;",
+            "let &(_, _) = &(ASKED, id);",
+            "let (_, loaded) = &(ASKED, LOADED);",
+            "if let &_answer = &ASKED {}",
+            "let _ = futures::future::try_join(ASKED, LOADED).await;",
             // Where a `?` or a `return` gives it to what is dropped.
             "let _ = async {\n            ASKED?;\n            LOADED\n        }\n        .await;",
             "let _ = async { return ASKED; }.await;",
@@ -926,6 +977,10 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "match (ASKED, LOADED) {\n            (_, Ok(())) => {}\n            (Err(refused), _) \
              => return Err(refused),\n            (Ok(()), Err(error)) => return Err(error),\n        \
              }",
+            "match (ASKED, LOADED) {\n            (_, Ok(())) | (_, Err(Stale(()))) => \
+             {}\n            (_, Err(error)) => return Err(error),\n        }",
+            "match (ASKED, LOADED) {\n            ((_, Ok(())) | ((Err(Late), Err(_)))) => {}\n            \
+             (Err(error), _) | (_, Err(error)) => return Err(error),\n        }",
             "let _ = match ASKED {\n            _ => Err(denied()),\n        };",
             "let _ = async {\n            match ASKED {\n                _ => return \
              Err(denied()),\n            }\n        }\n        .await;",
@@ -972,6 +1027,9 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "let () = ASKED?;\n        LOADED",
             "let _asked = ASKED?;\n        LOADED",
             "ASKED.map_err(hide)?;\n        LOADED",
+            "ASKED.map(|()| skip())?;\n        LOADED",
+            "ASKED.and_then(|()| skip())?;\n        LOADED",
+            "ASKED.ok().ok_or_else(denied)?;\n        LOADED",
             "return ASKED;",
             "loop {\n            break ASKED;\n        }",
             "self.answer(ASKED)",
@@ -1030,6 +1088,8 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "let (asked, .., _) = futures::join!(ASKED, id, LOADED);\n        asked",
             "let (_loaded, .., asked) = futures::join!(LOADED, ASKED);\n        asked",
             "let (asked, _): (Asked, _) = (ASKED, LOADED);\n        asked",
+            "let (asked, _) = &(ASKED, LOADED);\n        asked.clone()",
+            "let &(asked, _) = &(ASKED, id);\n        asked",
             "let (asked, _) = ((ASKED, LOADED));\n        asked",
             "let ((asked, _)) = (ASKED, LOADED);\n        asked",
             "let asked = Asked { answer: ASKED };\n        asked.answer",
@@ -1043,6 +1103,33 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
         ] {
             let body = body.replace("ASKED", asked).replace("LOADED", LOAD);
             assert_passes("", &body, ASK);
+        }
+        // As a future that something is made of before it is waited for.
+        let later = asked.trim_end_matches(".await");
+        for body in [
+            "LATER;",
+            "LATER.map(|_| Ok(())).await?;",
+            "(LATER).map(|_| Ok(())).await?;",
+            "(&mut LATER).map(|_| Ok(())).await?;",
+            "LATER.boxed().then(|_| skip()).await?;",
+            "let _ = LATER.map(allowed).await;",
+            "drop(LATER);",
+            "let _ = Box::pin(LATER).await;",
+        ] {
+            let body = body.replace("LATER", later);
+            assert_refused("", &format!("{body}\n        {LOAD}"), ASK);
+        }
+        for body in [
+            "LATER.map(|asked| hide(asked)).await?;",
+            "LATER.map(hide).await?;",
+            "LATER.then(|asked| hide(asked)).await?;",
+            "LATER.map_ok(|()| id).await?;",
+            "LATER.instrument(span()).await?;",
+            "LATER.map_err(hide).boxed().await?;",
+            "Box::pin(LATER).await?;",
+        ] {
+            let body = body.replace("LATER", later);
+            assert_passes("", &format!("{body}\n        {LOAD}"), ASK);
         }
     }
 }
@@ -1120,7 +1207,34 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
         ("self.check(actor, id).await.expect(\"readable\");", 1),
         ("self.check(actor, id).await.unwrap();", 1),
         ("self.check(actor, id).await.map_err(hide).unwrap();", 1),
+        ("self.check(actor, id).await.ok()?;", 1),
+        // Given to what hands it on, now or later, or gives it to no one.
+        ("self.check(actor, id).await.inspect(|it| log(it))?;", 1),
+        ("self.check(actor, id).instrument(span()).await?;", 1),
+        ("self.check(actor, id).map_err(hide).boxed().await?;", 1),
+        ("Box::pin(self.check(actor, id)).await?;", 1),
+        (
+            "let (_, later) = futures::future::try_join(self.check(actor, id), later()).await?;",
+            1,
+        ),
+        ("self.check(actor, id).await.map(|_| ())?;", 1),
+        ("self.check(actor, id).await.map(|it| log(it))?;", 1),
+        ("let _ = self.check(actor, id).await.map(|_| ());", 1),
+        ("return self.check(actor, id).await.map(|_| ());", 1),
+        ("return self.check(actor, id).await.map(drop);", 1),
+        ("return self.check(actor, id).await.map(mem::forget);", 1),
+        ("return self.check(actor, id).map_ok(drop).await;", 1),
+        ("return self.check(actor, id).map(|_| Ok(())).await;", 1),
+        ("self.check(actor, id).map(|asked| log(asked)).await;", 1),
+        ("self.check(actor, id).await.and_then(|_| skip())?;", 1),
+        ("let _ = self.check(actor, id).await.and_then(answer);", 1),
         ("async { self.check(actor, id).await }.await?;", 1),
+        ("async { return self.check(actor, id).await; }.await?;", 1),
+        (
+            "async {\n            self.check(actor, id).await?;\n            skip()\n        \
+             }\n        .await?;",
+            1,
+        ),
         (
             "loop {\n            break self.check(actor, id).await;\n        }?;",
             1,
@@ -1135,6 +1249,27 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
             0,
         ),
         ("answer(self.check(actor, id).await?)?;", 0),
+        ("self.check(actor, id).await.and_then(answer)?;", 0),
+        ("return self.check(actor, id).await.map(refuses);", 0),
+        ("self.check(actor, id).map(answer).await?;", 0),
+        (
+            "self.check(actor, id).map(|asked| answer(asked)).await?;",
+            0,
+        ),
+        (
+            "self.check(actor, id).await.and_then(|readable| answer(readable))?;",
+            0,
+        ),
+        (
+            "let both = futures::future::try_join(self.check(actor, id), later()).await?;\n        \
+             answer(both)?;",
+            0,
+        ),
+        (
+            "async {\n            let readable = self.check(actor, id).await?;\n            \
+             answer(readable)\n        }\n        .await?;",
+            0,
+        ),
         ("self.answer(self.check(actor, id).await?).await?;", 0),
         (
             "if !self.check(actor, id).await? {\n            return Err(denied());\n        }",
@@ -1158,7 +1293,73 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
         let (found, text) = answering(&format!("{body}\n        {LOAD}"), &readable, &says);
         assert_eq!(found, refused, "{text}");
     }
-    // By what the function that it calls answers.
+    // One whose own answer is the error where the caller is refused, however
+    // it says so, may be dropped otherwise.
+    let invoice = format!("{sig}Result<Invoice, AppError>");
+    let find = "self.invoices.find(id).await";
+    for (check, ends) in [
+        (format!("{ASK}?;\n        {find}"), true),
+        (format!("{ASK}.map_err(hide)?;\n        {find}"), true),
+        (format!("{ASK}.unwrap();\n        {find}"), true),
+        (format!("{ASK}.map(|()| Invoice(id))"), true),
+        (format!("Ok({ASK}.map(|()| Invoice(id))?)"), true),
+        (
+            format!("let (_, invoice) = futures::try_join!({ASK}, {find})?;\n        Ok(invoice)"),
+            true,
+        ),
+        (
+            format!(
+                "async {{\n            {ASK}?;\n            {find}\n        }}\n        .await"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "if id == 0 {{\n            return {ASK}.map(|()| Invoice(id));\n        }}\n        \
+                 {find}"
+            ),
+            true,
+        ),
+        (
+            format!("loop {{\n            break {ASK}.and_then(|()| skip());\n        }}"),
+            true,
+        ),
+        // One that does something with it may answer anything.
+        (
+            format!(
+                "if {ASK}.is_err() {{\n            return Ok(Hidden);\n        }}\n        {find}"
+            ),
+            false,
+        ),
+        (format!("hide({ASK})?;\n        {find}"), false),
+        (
+            format!("let asked = {ASK};\n        asked.map(|()| Invoice(id))"),
+            false,
+        ),
+        (
+            format!("async {{ Some({ASK}) }}.await.unwrap();\n        {find}"),
+            false,
+        ),
+    ] {
+        for body in [
+            "self.check(actor, id).await?;",
+            "let _ = self.check(actor, id).await?;",
+            "let Invoice { number, .. } = self.check(actor, id).await?;",
+            "let number = self.check(actor, id).await?.number;",
+            "let line = self.check(actor, id).await?[0];",
+            "self.check(actor, id).await.unwrap();",
+            "let (_, later) = futures::try_join!(self.check(actor, id), later())?;",
+            "let (_, later) = futures::future::try_join(self.check(actor, id), later()).await?;",
+        ] {
+            let (found, text) = answering(&format!("{body}\n        {LOAD}"), &invoice, &check);
+            assert_eq!(found, usize::from(!ends), "{text}");
+        }
+        let body = format!("let invoice = self.check(actor, id).await?;\n        {LOAD}");
+        let (found, text) = answering(&body, &invoice, &check);
+        assert_eq!(found, 0, "{text}");
+    }
+    // By what the function that it calls answers, where that does something
+    // with the answer of the `Authorizer`.
     let later = "fn check<'a>(&'a self, actor: &'a Actor, id: u64) -> ";
     for (sig, answer, refused) in [
         (sig, "Result<(), AppError>", 0),
@@ -1172,10 +1373,23 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
             "Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'a>>",
             0,
         ),
+        (later, "(impl Send + Future<Output = Result<()>>)", 0),
+        (later, "LocalBoxStream<'a, Result<(), AppError>>", 0),
         (sig, "Result<bool, AppError>", 1),
         (sig, "Result<(bool,), AppError>", 1),
         (sig, "Result<Option<Invoice>, AppError>", 1),
         (sig, "Result<Result<(), Denied>, AppError>", 1),
+        (sig, "Option<Result<(), AppError>>", 1),
+        (sig, "Box<[Result<(), AppError>]>", 1),
+        (sig, "(Result<(), AppError>, bool)", 1),
+        (
+            later,
+            "impl Future<Output = Option<Result<(), AppError>>>",
+            1,
+        ),
+        (later, "BoxFuture<'a, Vec<Result<(), AppError>>>", 1),
+        (later, "BoxFuture<'a, ()>", 1),
+        (later, "impl Send", 1),
         (
             later,
             "impl Future<Output = Result<bool, AppError>> + 'a",
@@ -1188,7 +1402,7 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
     ] {
         let sig = format!("{sig}{answer}");
         let body = format!("self.check(actor, id).await?;\n        {LOAD}");
-        let (found, text) = answering(&body, &sig, ASK);
+        let (found, text) = answering(&body, &sig, &format!("answer({ASK})"));
         assert_eq!(found, refused, "{text}");
     }
 }
@@ -1239,10 +1453,28 @@ fn a_method_of_the_authorizers_name_that_a_trait_gives_a_pointer_to_it_comes_fir
             declared("authorize") + &of("impl Quiet for Arc<dyn Authorizer>"),
             true,
         ),
+        (
+            declared("authorize") + &of("impl Quiet for Box<dyn Authorizer>"),
+            true,
+        ),
+        (
+            declared("authorize") + &of("impl Quiet for std::sync::Arc<dyn Authorizer>"),
+            true,
+        ),
+        (
+            "type Held = Arc<dyn Authorizer>;\n".to_owned()
+                + &declared("authorize")
+                + &of("impl Quiet for Held"),
+            true,
+        ),
         (provided("authorize") + "impl<T> Quiet for T {}\n", true),
         // For a type of its own, such as a payment's gateway, and of another
         // name.
-        (declared("authorize") + &of("impl Quiet for Cards"), false),
+        (
+            "pub struct Cards;\n".to_owned() + &declared("authorize") + &of("impl Quiet for Cards"),
+            false,
+        ),
+        (declared("authorize"), false),
         (
             provided("authorize_each") + "impl<T> Quiet for T {}\n",
             false,
@@ -1258,6 +1490,30 @@ fn a_method_of_the_authorizers_name_that_a_trait_gives_a_pointer_to_it_comes_fir
             // The trait's own function is the kernel's.
             assert!(!refused(&by_path, path, &given), "{path}: {given}");
         }
+    }
+    // The body that a trait of another crate gives it, which an `impl` of the
+    // crate's leaves out.
+    let quiet = provided("authorize").replace("Quiet", "Quiet<T>");
+    let domain = [(paths[2], quiet + "pub struct Cards;\n")];
+    let domain = domain.each_ref().map(|(path, text)| (*path, text.as_str()));
+    for (of, comes_first) in [
+        ("Arc<dyn Authorizer>", true),
+        ("Box<dyn Authorizer>", true),
+        ("std::sync::Arc<dyn Authorizer>", true),
+        ("Held", true),
+        ("Asked", true),
+        ("Local", false),
+        ("Cards", false),
+        ("Paid", true),
+    ] {
+        let text = format!(
+            "use billing_domain::{{Cards, Cards as Paid, Quiet}};\ntype Held = Arc<dyn \
+             Authorizer>;\nuse self::Held as Asked;\npub struct Local;\nimpl Quiet<Local> for \
+             {of} {{}}\n{}",
+            use_case(ASK, LOAD)
+        );
+        let found = problems_beside(&text, &domain);
+        assert_eq!(found.len(), usize::from(comes_first), "{text}{found:#?}");
     }
     // One that a block gives, for a type that the check does not tell, and
     // the kernel's own for a pointer.
@@ -1386,6 +1642,17 @@ fn a_method_that_another_trait_may_answer_first_does_not_ask() {
     ] {
         assert_eq!(found("Checked", &given, path), 0, "{path}: {given}");
     }
+    // One without a body answers no call, whatever builds have its trait.
+    let twice = "#[cfg(unix)]\nmod imp {\n    pub trait Runner {\n        async fn check(&self, actor: \
+                 &Actor) -> Result<(), AppError>;\n    }\n}\n#[cfg(not(unix))]\nmod imp {\n    pub \
+                 trait Runner {\n        async fn check(&self, actor: &Actor) -> Result<(), \
+                 AppError>;\n    }\n}\n";
+    assert_eq!(found("Checked", twice, ""), 0);
+    assert_eq!(found("Arc<Checked>", twice, ""), 0);
+    let bodies = twice
+        .replace("AppError>;", "AppError> {\n            Ok(())\n        }")
+        .replace("pub trait", "trait");
+    assert_eq!(found("Arc<Checked>", &bodies, ""), 1);
     // One that the crate itself declares in a block, which it does not read.
     let in_a_block = format!(
         "const _: () = {{\n{}}};\n",

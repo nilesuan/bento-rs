@@ -40,11 +40,17 @@ pub(super) struct Names {
     /// Those that lead to the kernel's `Authorizer`, or to a reference or a
     /// pointer to it, and to nothing else.
     authorizer: BTreeSet<String>,
+    /// Those that may lead to a trait of that name, in the crates that the
+    /// crate may use too.
+    may_be_it: BTreeSet<String>,
     /// Those of std's `Arc`, `Box` and `Rc`, and those that a `use` gives
     /// them, that nothing else has.
     pointers: BTreeSet<String>,
-    /// Those of the crate's own modules.
+    /// Those of the crate's own modules, that no `use` gives to what another
+    /// crate has.
     modules: BTreeSet<String>,
+    /// Those that only structs, enums and unions of the workspace have.
+    types: BTreeSet<String>,
     /// Those of `kernel`, `std` and `alloc` that the crate takes for its own,
     /// so that a path through one may lead elsewhere.
     own: BTreeSet<&'static str>,
@@ -113,9 +119,9 @@ impl Meaning<'_> {
 /// only a build with `test` compiles.
 struct Items<'a> {
     names: Vec<(String, Meaning<'a>)>,
-    /// What each type gives with the methods of its `impl`s, by its last
-    /// name: [`Meaning::Answers`].
-    impls: Vec<(String, Meaning<'a>)>,
+    /// What each type gives with the methods of an `impl` of it:
+    /// [`Meaning::Answers`].
+    impls: Vec<(&'a syn::TypePath, Meaning<'a>)>,
     /// What each glob `use` brings in the names of, by its path.
     globs: Vec<Vec<String>>,
     modules: BTreeSet<String>,
@@ -180,15 +186,18 @@ impl<'a> Visit<'a> for Items<'a> {
                     }
                     _ => None,
                 });
-                if let syn::Type::Path(ty) = &*block.self_ty
-                    && let Some(last) = ty.path.segments.last()
-                {
+                if let syn::Type::Path(ty) = &*block.self_ty {
                     let answers = Meaning::Answers(answers.collect());
-                    self.impls.push((name_of(&last.ident), answers));
+                    self.impls.push((ty, answers));
                 }
             }
             syn::Item::Mod(module) => {
                 self.modules.insert(name_of(&module.ident));
+            }
+            syn::Item::ExternCrate(krate) => {
+                let name = krate.rename.as_ref().map_or(&krate.ident, |(_, name)| name);
+                let path = vec!["::".to_owned(), name_of(&krate.ident)];
+                self.add(name, Meaning::Use(path));
             }
             _ => {}
         }
@@ -314,26 +323,68 @@ impl Names {
                 .iter()
                 .any(|name| name == ACTOR || holds(&actor, name))
         };
-        // A pointer is the type of an `impl` for any type that it points to.
-        let of_a_pointer = |name: &String| POINTERS.iter().any(|(_, pointer)| name == pointer);
-        let impls = items.impls.iter().filter(|(name, _)| !of_a_pointer(name));
+        // Those of the workspace's types, not `Option`, by what a `use` or an
+        // alias calls them too.
+        let declared: BTreeSet<&str> = items
+            .names
+            .iter()
+            .filter(|(_, meaning)| match meaning {
+                Meaning::Use(path) => !path
+                    .iter()
+                    .find(|name| *name != "::")
+                    .is_some_and(|first| ["alloc", "core", "std"].contains(&first.as_str())),
+                _ => true,
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
         let mut gives_it: BTreeSet<String> = items
             .names
             .iter()
-            .chain(impls)
             .filter(|(_, meaning)| answers_it(meaning))
             .map(|(name, _)| name.clone())
             .collect();
+        for (ty, _) in items
+            .impls
+            .iter()
+            .filter(|(_, meaning)| answers_it(meaning))
+        {
+            let mut types = Outermost {
+                declared: &declared,
+                found: &mut gives_it,
+            };
+            types.visit_type_path(ty);
+        }
         gives_it.extend(leading(&mentioned(false), |name| holds(&gives_it, name)));
         let mut names = Self {
             later: leading(&every, later),
             actor,
             gives_it,
+            may_be_it: leading(&mentioned(false), |name| name == AUTHORIZER),
             authorizer: BTreeSet::new(),
             pointers: BTreeSet::new(),
             modules,
+            types: BTreeSet::new(),
             own: own.clone(),
         };
+        // A `use` that gives a name another meaning may give it an alias.
+        let another: BTreeSet<&str> = items
+            .names
+            .iter()
+            .filter(|(name, meaning)| match meaning {
+                Meaning::Type(_) => false,
+                Meaning::Use(path) => path.last() != Some(name),
+                _ => true,
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        names.types = items
+            .names
+            .iter()
+            .filter(|(name, meaning)| {
+                matches!(meaning, Meaning::Type(_)) && !another.contains(name.as_str())
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
         let mut meanings: BTreeMap<&str, Vec<&Meaning<'_>>> = BTreeMap::new();
         for (name, meaning) in items.names.iter().take(named) {
             meanings.entry(name).or_default().push(meaning);
@@ -349,8 +400,43 @@ impl Names {
             })
             .map(str::to_owned)
             .collect();
+        // Each `use` may take a name from what another gives.
+        loop {
+            let elsewhere = |name: &String| {
+                let all = meanings.get(name.as_str()).map(Vec::as_slice);
+                all.unwrap_or_default().iter().any(|meaning| {
+                    matches!(meaning, Meaning::Use(path) if path.first().is_some_and(|first| {
+                        !inside(first) && !names.modules.contains(first)
+                    }))
+                })
+            };
+            let modules: BTreeSet<String> = names
+                .modules
+                .iter()
+                .filter(|name| !elsewhere(name))
+                .cloned()
+                .collect();
+            if modules.len() == names.modules.len() {
+                break;
+            }
+            names.modules = modules;
+        }
         names.authorizer = names.authorizers(&meanings);
         names
+    }
+
+    /// Whether `ty` may be the kernel's `Authorizer`, or a pointer to it, by
+    /// a name of it anywhere in it.
+    pub(super) fn may_be_the_authorizer(&self, ty: &syn::Type) -> bool {
+        of_type(ty)
+            .iter()
+            .any(|name| name == AUTHORIZER || holds(&self.may_be_it, name))
+    }
+
+    /// Whether `name` is that of a struct, an enum or a union of the crate,
+    /// or of a crate of the workspace that it may use, and of nothing else.
+    pub(super) fn declares(&self, name: &str) -> bool {
+        self.types.contains(name)
     }
 
     /// The names that lead to the kernel's `Authorizer`, of those that stand
@@ -578,7 +664,7 @@ fn leading(
 
 /// Whether `name` is a future's or a stream's, as `Future`, `BoxFuture`
 /// and `BoxStream` are.
-fn later(name: &str) -> bool {
+pub(super) fn later(name: &str) -> bool {
     name.ends_with("Future") || name.ends_with("Stream")
 }
 
@@ -670,6 +756,25 @@ fn mentioned(types: &[&syn::Type]) -> BTreeSet<String> {
 /// those of the type of an `impl`.
 pub(super) fn of_type(ty: &syn::Type) -> BTreeSet<String> {
     mentioned(&[ty])
+}
+
+/// Finds the types of the workspace, those that `declared` holds, that a type
+/// is or, where another crate has it, is of: `Session` for `Session` and for
+/// `Option<Session>`, but not `Order` for `Request<Order>`.
+struct Outermost<'a> {
+    declared: &'a BTreeSet<&'a str>,
+    found: &'a mut BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for Outermost<'_> {
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        match path.segments.last().map(|last| name_of(&last.ident)) {
+            Some(name) if self.declared.contains(name.as_str()) => {
+                self.found.insert(name);
+            }
+            _ => syn::visit::visit_path(self, path),
+        }
+    }
 }
 
 struct Mentions {

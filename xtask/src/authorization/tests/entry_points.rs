@@ -188,6 +188,26 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
         );
     }
 
+    // A type of another crate that is of one gives it by that one's name, and
+    // so does one that a `use` or an alias names.
+    for (given, ty) in [
+        ("impl Caller for Option<Session> {", "Option<Session>"),
+        ("impl Caller for std::sync::Arc<Session> {", "Arc<Session>"),
+        ("impl Caller for Vec<Option<self::Session>> {", "&[Session]"),
+        ("impl<T> Caller for Request<T> {", "&Request<u64>"),
+        ("type Held = Option<Uuid>;\nimpl Caller for Held {", "Held"),
+        (
+            "use billing_domain::Token as Held;\nimpl Caller for Held {",
+            "Held",
+        ),
+    ] {
+        let given = format!(
+            "pub struct Session(Uuid);\npub struct Request<T>(T);\n\n{given}\n    fn actor(&self) \
+             -> Actor {{\n        Actor::user(self.0)\n    }}\n}}"
+        );
+        assert_checked(own(&given, "", ty, ""), &[]);
+    }
+
     // `self` may hold it, by its type's arguments and parts too, and by what
     // a trait's method gives.
     for (types, block, takes) in [
@@ -314,9 +334,14 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
         "&str",
         "&Us\u{e9}",
         // One that finds it, or makes one, from what it is given; one that
-        // only tests give it from; and a pointer to another type.
+        // only tests give it from; and another type of a type, or a pointer to
+        // another, than that which gives it.
         "&Sessions",
         "Arc<str>",
+        "Option<u32>",
+        "DateTime<Utc>",
+        "Order",
+        "T",
     ] {
         // Nor what only tests give one, nor a type that holds a port which
         // gives one.
@@ -332,8 +357,14 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
                      }\n    pub fn new() -> Self {\n        Self\n    }\n    #[cfg(test)]\n    fn \
                      admin(&self) -> Actor {\n        Actor::user(ADMIN)\n    }\n}\npub struct \
                      Session(Uuid);\nimpl Caller for Arc<Session> {\n    fn actor(&self) -> Actor \
-                     {\n        Actor::user(self.0)\n    }\n}";
-        let text = own(types, "", ty, "")(LOAD);
+                     {\n        Actor::user(self.0)\n    }\n}\nuse std::option::Option;\nimpl \
+                     Caller for Option<Session> {\n    fn actor(&self) -> Actor {\n        \
+                     GUEST\n    }\n}\nimpl<T: AsRef<Actor>> Caller for T {\n    fn actor(&self) -> \
+                     Actor {\n        self.as_ref().clone()\n    }\n}\npub struct Order;\npub \
+                     struct Request<T>(T);\nimpl Caller for Request<Order> {\n    fn actor(&self) \
+                     -> Actor {\n        GUEST\n    }\n}";
+        let generics = if ty == "T" { "<T>" } else { "" };
+        let text = own(types, generics, ty, "")(LOAD);
         assert_eq!(problems_beside(&text, &[]), Vec::<String>::new(), "{text}");
     }
     // Nor does what a name that is not all ASCII may be, where it is another.

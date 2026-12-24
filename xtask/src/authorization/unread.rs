@@ -366,6 +366,7 @@ impl Traits {
 /// What the traits of the crates whose files' syntax is `files` give.
 pub(super) fn traits<'a>(
     files: impl IntoIterator<Item = &'a syn::File>,
+    names: &Names,
     taken: &integrations::Taken,
 ) -> Traits {
     struct Walk<'a> {
@@ -373,6 +374,7 @@ pub(super) fn traits<'a>(
         /// its type gives.
         blanket: BTreeSet<String>,
         traits: Traits,
+        names: &'a Names,
         taken: &'a integrations::Taken,
     }
     impl<'ast> Visit<'ast> for Walk<'_> {
@@ -392,7 +394,7 @@ pub(super) fn traits<'a>(
                         && let Some(last) = path.segments.last()
                         && name_of(&last.ident) != AUTHORIZER
                         && (names_a_parameter(&block.self_ty, &block.generics)
-                            || names::of_type(&block.self_ty).contains(AUTHORIZER))
+                            || self.names.may_be_the_authorizer(&block.self_ty))
                     {
                         self.blanket.insert(name_of(&last.ident));
                         self.traits.to_any.extend(of_an_impl(block));
@@ -406,6 +408,7 @@ pub(super) fn traits<'a>(
     let mut walk = Walk {
         blanket: BTreeSet::new(),
         traits: Traits::default(),
+        names,
         taken,
     };
     for file in files {
