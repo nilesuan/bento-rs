@@ -145,6 +145,37 @@ fn an_ask_counts_only_on_what_is_the_kernels_authorizer() {
              use kernel::Authorizer;\n    }\n}",
             "authorizer: Arc<dyn ports::Authorizer>",
         ),
+        // A pointer of std's that a module of the crate gives, wherever another
+        // takes it from, and either by the name of its module.
+        (
+            "mod inner {\n    use super::Arc;\n}",
+            "authorizer: Arc<dyn Authorizer>",
+        ),
+        (
+            "use self::shared::Shared;\nmod shared {\n    pub use std::sync::Arc as Shared;\n}",
+            "authorizer: Shared<dyn Authorizer>",
+        ),
+        (
+            "mod shared {\n    pub use std::sync::Arc as Shared;\n}",
+            "authorizer: shared::Shared<dyn Authorizer>",
+        ),
+        (
+            "use self::Arc as Shared;",
+            "authorizer: Shared<dyn Authorizer>",
+        ),
+        ("use std::sync;", "authorizer: sync::Arc<dyn Authorizer>"),
+        (
+            "use std::sync as shared;\nmod inner {\n    use std::sync as shared;\n}",
+            "authorizer: shared::Arc<dyn Authorizer>",
+        ),
+        (
+            "use kernel as policies;",
+            "authorizer: Arc<dyn policies::Authorizer>",
+        ),
+        (
+            "extern crate kernel as policies;",
+            "authorizer: Arc<dyn policies::Authorizer>",
+        ),
     ] {
         let (found, text) = with(header, field, &on("self.authorizer"));
         assert_eq!(found, 0, "{text}");
@@ -166,6 +197,10 @@ fn an_ask_counts_only_on_what_is_the_kernels_authorizer() {
         ),
         ("", "authorizer: Arc<<Cards as crate::Ports>::Authorizer>"),
         ("", "authorizer: Arc<<Cards as kernel::Ports>::Authorizer>"),
+        (
+            "",
+            "authorizer: <Cards as crate::Ports>::Arc<dyn Authorizer>",
+        ),
         ("", "authorizer: Arc<dyn payments_domain::Authorizer>"),
         ("", "authorizer: Arc<dyn ::payments_domain::Authorizer>"),
         (
@@ -215,6 +250,10 @@ fn an_ask_counts_only_on_what_is_the_kernels_authorizer() {
             "use payments_domain as std;",
             "authorizer: std::sync::Arc<dyn Authorizer>",
         ),
+        (
+            "use payments_domain as std;\nmod inner {\n    use cards_domain as std;\n}",
+            "authorizer: std::sync::Arc<dyn Authorizer>",
+        ),
         ("", "authorizer: payments_domain::Arc<dyn Authorizer>"),
         (
             "use payments_domain::Authorizer as Cards;",
@@ -231,6 +270,41 @@ fn an_ask_counts_only_on_what_is_the_kernels_authorizer() {
         (
             "struct Arc<T: ?Sized>(Box<T>);",
             "authorizer: Arc<dyn Authorizer>",
+        ),
+        // Another crate's pointer, whatever module of the crate gives it, or one
+        // that something else has somewhere, by its name or its module's.
+        (
+            "use self::shared::Shared;\nmod shared {\n    pub use payments_domain::Arc as \
+             Shared;\n}",
+            "authorizer: Shared<dyn Authorizer>",
+        ),
+        (
+            "use payments_domain::shared::Shared;",
+            "authorizer: Shared<dyn Authorizer>",
+        ),
+        (
+            "use self::Arc as Shared;\nmod inner {\n    use payments_domain::Arc;\n}",
+            "authorizer: Shared<dyn Authorizer>",
+        ),
+        (
+            "use payments_domain::sync;",
+            "authorizer: sync::Arc<dyn Authorizer>",
+        ),
+        (
+            "use std::sync;\nmod inner {\n    use payments_domain::sync;\n}",
+            "authorizer: sync::Arc<dyn Authorizer>",
+        ),
+        (
+            "use std::sync;\nmod inner {\n    mod sync {}\n}",
+            "authorizer: sync::Arc<dyn Authorizer>",
+        ),
+        (
+            "use std::sync;\nmod inner {\n    struct sync;\n}",
+            "authorizer: sync::Arc<dyn Authorizer>",
+        ),
+        (
+            "use payments_domain as policies;",
+            "authorizer: Arc<dyn policies::Authorizer>",
         ),
         (
             "#[cfg(unix)]\ntype Shared = Arc<dyn Authorizer>;\n#[cfg(not(unix))]\ntype Shared = \
@@ -505,6 +579,8 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
     for (field, body) in [
         ("ports: Ports", "self.ports.authorizerASK"),
         ("ports: Arc<Ports>", "self.ports.authorizerASK"),
+        ("ports: Box<Ports>", "self.ports.authorizerASK"),
+        ("ports: std::sync::Arc<Ports>", "self.ports.authorizerASK"),
         (
             "ports: Ports",
             "let ports = &self.ports;\n        (ports).authorizerASK",
@@ -543,6 +619,12 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
         // Another struct's, whatever the others have, one that another crate
         // declares, and one that the caller cannot name.
         (declared, "ports: Cards", "self.ports.authorizerASK"),
+        (declared, "ports: Box<Cards>", "self.ports.authorizerASK"),
+        (
+            declared,
+            "ports: billing_domain::Box<Ports>",
+            "self.ports.authorizerASK",
+        ),
         (
             declared,
             "ports: billing_domain::Ports",
@@ -1143,6 +1225,8 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "return Ok(drop(ASKED));",
             // What stands in for a refusal lets the caller go on.
             "ASKED.or(Ok(()))?;",
+            "ASKED.ok().or(Some(())).ok_or_else(denied)?;",
+            "ASKED.ok().or_else(|| Some(())).ok_or_else(denied)?;",
             "ASKED.or(Ok::<_, AppError>(()))?;",
             "ASKED.or_else(|_| Ok(()))?;",
             "ASKED.or_else(|refused| {\n            warn(&refused);\n            Ok(())\n        \
@@ -1343,6 +1427,17 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "if ASKED.is_err() & (id > 0) {\n            return Err(denied());\n        }",
             "if !(self.open | ASKED.is_ok()) {\n            return Err(denied());\n        }",
             "if matches!(ASKED, Err(_) if id > 0) {\n            return Err(denied());\n        }",
+            "if ASKED.is_err_and(|refused| refused.kind() == Late) {\n            return \
+             Err(denied());\n        }",
+            "return if ASKED.is_err_and(AppError::is_late) {\n            Err(denied())\n        } \
+             else {\n            LOADED\n        };",
+            "if ASKED.is_ok_and(|()| id > 0) {\n            info!(\"open\");\n        }",
+            // Whatever what decides it waits for.
+            "if ASKED.is_err() && !self.settings.public().await {\n            return \
+             Err(denied());\n        }",
+            "if ASKED.is_err() && !self.settings.load().await?.public {\n            return \
+             Err(denied());\n        }",
+            "if ASKED.is_err() && !is_public() {\n            return Err(denied());\n        }",
             // Or by one that stops an allowed call instead.
             "if matches!(ASKED, Ok(())) {\n            return Err(denied());\n        }",
             // By a loop that something else ends.
@@ -1430,6 +1525,7 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "ASKED.and_then(|()| skip())?;\n        LOADED",
             "ASKED.ok().ok_or_else(denied)?;\n        LOADED",
             "ASKED.or(Err(denied()))?;\n        LOADED",
+            "ASKED.ok().or(None).ok_or_else(denied)?;\n        LOADED",
             "ASKED.or_else(hide)?;\n        LOADED",
             "ASKED.or_else(|refused| Err(hide(refused)))?;\n        LOADED",
             "ASKED.map_or_else(|refused| Err(hide(refused)), Ok)?;\n        LOADED",
@@ -1505,6 +1601,10 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              Err(refused);\n        }\n        LOADED",
             "if let Err(..) = ASKED {\n            return Err(denied());\n        }\n        \
              LOADED",
+            "if !ASKED.is_ok_and(|()| id > 0) {\n            return Err(denied());\n        \
+             }\n        LOADED",
+            "if ASKED.is_ok_and(|()| id > 0) {\n            return LOADED;\n        }\n        \
+             Err(denied())",
             "if ASKED.is_err() | (id == 0) {\n            return Err(denied());\n        \
              }\n        LOADED",
             "if self.open & ASKED.is_ok() {\n            return LOADED;\n        }\n        \
@@ -1520,7 +1620,7 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              true;\n        }\n        answer(refused)",
             "let mut errors = Vec::new();\n        if let Err(refused) = ASKED {\n            \
              errors.push(refused);\n        }\n        answer(errors)",
-            "if ASKED.is_err() {\n            let refused = denied();\n        }\n        LOADED",
+            "if ASKED.is_err() {\n            let refused = denied(id);\n        }\n        LOADED",
             // By what does something else, whatever it logs, or where only an answer
             // that is no refusal does.
             "if let Err(refused) = ASKED {\n            visible.remove(&id);\n            \
@@ -1812,6 +1912,11 @@ fn a_refusal_goes_on_from_a_branch_that_only_reads_and_logs_however_it_does() {
         "let late = self.late && {\n                warn!(%refused);\n                \
          self.quiet\n            };",
         "let owner = self.owner()?;\n            warn!(%owner);",
+        // A function that is given nothing, and one that it waits for.
+        "let now = Utc::now();\n            warn!(%now);",
+        "let owner = self.owner().await;\n            warn!(%owner);",
+        "let owner = self.owners.first().await?;\n            warn!(%owner);",
+        "let owner = owner().await;\n            warn!(%owner);",
         "match refused.kind() {\n                Late => Ok(()),\n                _ => \
          Err(refused),\n            }?;",
         "let late = if self.late { Ok(true) } else { Err(refused) }?;\n            warn!(late);",
@@ -1883,6 +1988,19 @@ fn a_refusal_goes_on_from_a_branch_that_only_reads_and_logs_however_it_does() {
         "visible.clear();",
         "_ = visible.clear();",
         "let _ = visible.clear();",
+        // So is any other function.
+        "alert();",
+        "let _ = alert();",
+        "alert()?;",
+        "alert().await;",
+        "self.flush().await;",
+        "let _ = self.flush().await;",
+        "self.flush().await?;",
+        // What gave a future its name may be more than a read.
+        "let kind = kind.await;",
+        "let kind = async { self.kind(id) }.await;",
+        "let kind = self.kind(id).await;",
+        "let kind = kind(id).await;",
         "hide!(refused);",
         "self.record(&refused).await;",
     ] {
@@ -2547,6 +2665,7 @@ fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
         format!("println!(\"{{:?}}\", {each});"),
         format!("debug_assert!({each}.is_ok(), \"refused\");"),
         // In what may never run.
+        format!("if self.owner().is_ok_and(|_| {each}.or(Ok(())).is_ok()) {{}}"),
         format!("let later = async || {{\n            let _ = {each};\n        }};"),
         format!("let later = || async {{\n            {each}.ok();\n        }};"),
         format!("let later = async || {each}.or(Ok(()));"),
@@ -3454,6 +3573,30 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
             "if !self.check(actor, id).await.map_or(false, readable) {\n            return \
              Err(denied());\n        }",
             0,
+        ),
+        (
+            "if !self.check(actor, id).await.is_ok_and(|may| may) {\n            return \
+             Err(denied());\n        }",
+            0,
+        ),
+        (
+            "let may = self.check(actor, id).await.is_ok_and(readable);\n        answer(may)?;",
+            0,
+        ),
+        // But not where what is given it does not look at it, or is given only the
+        // error.
+        (
+            "if !self.check(actor, id).await.is_ok_and(|_| id > 0) {\n            return \
+             Err(denied());\n        }",
+            1,
+        ),
+        (
+            "let may = self.check(actor, id).await.is_ok_and(|_| id > 0);\n        answer(may)?;",
+            1,
+        ),
+        (
+            "let late = self.check(actor, id).await.is_err_and(is_late);\n        answer(late)?;",
+            1,
         ),
         (
             "let Ok(true) = self.check(actor, id).await else {\n            return \

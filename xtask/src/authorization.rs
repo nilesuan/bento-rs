@@ -41,8 +41,9 @@
 //! follows no call by a name that is not all ASCII, nor through one, as
 //! `che\u{301}ck(…)`, written with a combining accent, which calls what `let
 //! ch\u{e9}ck = …;` binds. A type is known by its module as well as its name,
-//! wherever its `impl` is and however a path or a `use` names it. A field or
-//! an `impl` typed by std's `Arc`, `Box` or `Rc` is taken
+//! wherever its `impl` is and however a path or a `use` names it. Where a
+//! call leads through it, a field or an `impl` typed by std's `Arc`, `Box` or
+//! `Rc` is taken
 //! for the type that it points to only where its path names std's: from the
 //! root, `::std::sync::Arc<GetOrder>`, or by a name that a `use` of its module
 //! brings in from `std::sync::Arc`, `std::rc::Rc` or `std::boxed::Box`, or
@@ -749,6 +750,10 @@ struct Field {
     /// type that the check does not follow, such as a trait object or a
     /// generic parameter of the struct.
     written: Option<Written>,
+    /// The same, behind std's pointers by any name that the crate gives them,
+    /// as `Box<Ports>` and `std::sync::Arc<Ports>`: where the field leads to
+    /// the `Authorizer` by one of that type.
+    behind: Option<Written>,
     /// How a method call on the field passes it to a method of that type,
     /// as [`passed`] gives it.
     passed: Passed,
@@ -1831,12 +1836,14 @@ impl Code {
         let owner = [source.module.as_slice(), &[name_of(name)]].concat();
         let parameters = self.names.parameters([held.generics]);
         for (name, field) in named(&held.fields, build, &self.taken) {
-            let written = type_path(&field.ty, pointers)
-                .filter(|path| !generic(held.generics, path))
-                .map(|path| Written {
-                    module: source.module.clone(),
-                    path,
-                });
+            let written = |ty: &syn::Type| {
+                type_path(ty, pointers)
+                    .filter(|path| !generic(held.generics, path))
+                    .map(|path| Written {
+                        module: source.module.clone(),
+                        path,
+                    })
+            };
             let mut condition = Condition::of(&field.attrs, &self.taken);
             let mut within = Condition::within(&field.attrs, &self.taken);
             for attrs in &held.around {
@@ -1847,7 +1854,8 @@ impl Code {
                 .entry((owner.clone(), format!("{of}{name}")))
                 .or_default()
                 .push(Field {
-                    written,
+                    written: written(&field.ty),
+                    behind: written(self.names.pointee(&field.ty)),
                     passed: passed(&field.ty, pointers),
                     condition,
                     within,
@@ -2182,7 +2190,7 @@ impl Code {
                     } else {
                         // Its type is there wherever the field may be.
                         declared
-                            .written
+                            .behind
                             .as_ref()
                             .and_then(|Written { module, path }| {
                                 self.types_at(module, path, 0, &declared.within)
@@ -4005,8 +4013,8 @@ fn part(pattern: &syn::Pat, place: usize, count: usize) -> Option<&syn::Pat> {
 }
 
 /// Whether what `expr` gives may plainly be no refusal: `Ok(())`, `Ok(true)`,
-/// `()` or `true`. A method gives it where its value is an error, itself or as
-/// what a closure answers, at once or later.
+/// `Some(())`, `()` or `true`. A method gives it where its value is an error,
+/// itself or as what a closure answers, at once or later.
 fn allows(expr: &syn::Expr) -> bool {
     /// Whether a `return` gives such a one.
     struct Returned(bool);
@@ -4047,7 +4055,7 @@ fn allows(expr: &syn::Expr) -> bool {
         syn::Expr::Path(_) => is_a_drop(expr),
         syn::Expr::Call(call) if is_a_drop(&call.func) => true,
         // `ready(…)` and `ok(…)` are the futures crates'.
-        _ => ["Ok", "ok", "ready"]
+        _ => ["Ok", "Some", "ok", "ready"]
             .iter()
             .any(|name| given_to(name, expr).is_some_and(allows)),
     }
@@ -4081,6 +4089,18 @@ fn given_to<'a>(name: &str, expr: &'a syn::Expr) -> Option<&'a syn::Expr> {
     call.args.first().filter(|_| name_of(&last.ident) == name)
 }
 
+/// What the function that `call`, a method's, is given does with what it takes.
+fn of_what_it_takes(call: &syn::ExprMethodCall) -> Heed {
+    let drops = call.args.first().is_some_and(|given| match given {
+        syn::Expr::Closure(closure) => {
+            let input = closure.inputs.first();
+            input.is_some_and(|input| drops(input, false))
+        }
+        given => is_a_drop(given),
+    });
+    if drops { Heed::Drops } else { Heed::Heeds }
+}
+
 /// Whether `expr` names one of [`DROPS`], as `std::mem::drop` does.
 fn is_a_drop(expr: &syn::Expr) -> bool {
     let syn::Expr::Path(path) = expr else {
@@ -4098,13 +4118,20 @@ fn is_an_error(expr: &syn::Expr) -> bool {
 /// The parts of `expr`, where it plainly does no more than read them or make a
 /// value of them, as `self.strict && refused.kind() == ErrorKind::Internal` and
 /// `Some(refused)` do: no function there is given an argument, which it may
-/// change. `None` where it may do something else.
-fn read_by(expr: &syn::Expr) -> Option<Vec<&syn::Expr>> {
+/// change, nor called for what it does, as one is whose answer is `dropped`.
+/// `None` where it may do something else.
+fn read_by(expr: &syn::Expr, dropped: bool) -> Option<Vec<&syn::Expr>> {
     use syn::Expr;
     Some(match expr {
         // What an `async` block and a closure do, they do later.
         Expr::Async(_) | Expr::Closure(_) | Expr::Lit(_) | Expr::Path(_) => Vec::new(),
         Expr::Array(array) => array.elems.iter().collect(),
+        // A future that has a name may do what gave it that.
+        Expr::Await(later)
+            if !dropped && matches!(*later.base, Expr::Call(_) | Expr::MethodCall(_)) =>
+        {
+            vec![&later.base]
+        }
         Expr::Binary(both) if !assigns(&both.op) => vec![&both.left, &both.right],
         Expr::Call(call) => {
             let Expr::Path(path) = &*call.func else {
@@ -4112,7 +4139,8 @@ fn read_by(expr: &syn::Expr) -> Option<Vec<&syn::Expr>> {
             };
             // A variant's or a struct's name makes one of it.
             let name = name_of(&path.path.segments.last()?.ident);
-            if !name.starts_with(char::is_uppercase) && !DROPS.contains(&name.as_str()) {
+            let makes = name.starts_with(char::is_uppercase) || DROPS.contains(&name.as_str());
+            if !makes && (dropped || !call.args.is_empty()) {
                 return None;
             }
             call.args.iter().collect()
@@ -4121,7 +4149,7 @@ fn read_by(expr: &syn::Expr) -> Option<Vec<&syn::Expr>> {
         Expr::Field(field) => vec![&field.base],
         Expr::Index(index) => vec![&index.expr, &index.index],
         Expr::Let(binding) => vec![&binding.expr],
-        Expr::MethodCall(call) if call.args.is_empty() => vec![&call.receiver],
+        Expr::MethodCall(call) if !dropped && call.args.is_empty() => vec![&call.receiver],
         Expr::Range(range) => {
             let ends = range.start.iter().chain(&range.end);
             ends.map(|end| &**end).collect()
@@ -4801,15 +4829,7 @@ impl Calls<'_> {
     /// What the body does with what `call`, a method's, is called on.
     fn of_the_receiver(&self, call: &syn::ExprMethodCall) -> Fate {
         let Fate { error, other } = self.fate;
-        // What the function that the method is given does with what it takes.
-        let drops = call.args.first().is_some_and(|given| match given {
-            syn::Expr::Closure(closure) => {
-                let input = closure.inputs.first();
-                input.is_some_and(|input| drops(input, false))
-            }
-            given => is_a_drop(given),
-        });
-        let taken = if drops { Heed::Drops } else { Heed::Heeds };
+        let taken = of_what_it_takes(call);
         match name_of(&call.method).as_str() {
             // These two panic where it is an error, and give what it holds
             // otherwise.
@@ -4829,8 +4849,12 @@ impl Calls<'_> {
                 error,
                 other: taken,
             },
+            "is_ok_and" => Fate {
+                error: self.of_an_argument().error,
+                other: taken,
+            },
             // What it holds otherwise is lost.
-            "err" | "is_err" | "is_ok" => Fate {
+            "err" | "is_err" | "is_err_and" | "is_ok" => Fate {
                 error: self.of_an_argument().error,
                 other: Heed::Drops,
             },
@@ -5022,13 +5046,11 @@ impl Calls<'_> {
             Expr::Assign(assign) if matches!(*assign.left, Expr::Infer(_)) => {
                 self.ways(&assign.right, place.with(Some(Fate::DROPPED)))
             }
-            // A method whose answer is dropped is called for what it does.
-            Expr::MethodCall(_) if place.drops() => acts(expr),
             _ if error.is_some() && is_an_error(expr) => Ways {
                 fails: error,
                 ..Ways::default()
             },
-            _ => match read_by(expr) {
+            _ => match read_by(expr, place.drops()) {
                 Some(parts) => {
                     let parts = parts.into_iter().map(read);
                     parts
@@ -5190,19 +5212,31 @@ impl Calls<'_> {
                 }
             }
             syn::Expr::MethodCall(call)
-                if ["is_err", "is_ok"].contains(&name_of(&call.method).as_str()) =>
+                if ["is_err", "is_err_and", "is_ok", "is_ok_and"]
+                    .contains(&name_of(&call.method).as_str()) =>
             {
-                let (error, allowed) = if name_of(&call.method) == "is_err" {
-                    (then, otherwise)
-                } else {
-                    (otherwise, then)
-                };
-                // What it holds otherwise is lost.
-                let fate = Fate {
-                    error: error.heed(Some(allowed), true),
-                    other: Heed::Drops,
+                let fate = match name_of(&call.method).as_str() {
+                    // What it holds otherwise is lost.
+                    "is_err" => Fate {
+                        error: then.heed(Some(otherwise), true),
+                        other: Heed::Drops,
+                    },
+                    "is_ok" => Fate {
+                        error: otherwise.heed(Some(then), true),
+                        other: Heed::Drops,
+                    },
+                    "is_ok_and" => Fate {
+                        error: otherwise.heed(Some(then), true),
+                        other: of_what_it_takes(call),
+                    },
+                    // A refusal that the function does not hold for goes where
+                    // an allowed call does.
+                    _ => Fate::DROPPED,
                 };
                 self.value(&call.receiver, fate);
+                for function in &call.args {
+                    self.value(function, Fate::HEEDED);
+                }
             }
             _ => {
                 let matched = match cond {

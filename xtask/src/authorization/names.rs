@@ -46,6 +46,9 @@ pub(super) struct Names {
     /// Those of std's `Arc`, `Box` and `Rc`, and those that a `use` gives
     /// them, that nothing else has.
     pointers: BTreeSet<String>,
+    /// Those that a `use` gives a module of another crate, and nothing else
+    /// has, with the path of that: `sync` after `use std::sync;`.
+    others: BTreeMap<String, Vec<String>>,
     /// Those of the crate's own modules, that no `use` gives to what another
     /// crate has.
     modules: BTreeSet<String>,
@@ -365,6 +368,7 @@ impl Names {
             may_be_it: leading(&mentioned(false), |name| name == AUTHORIZER),
             authorizer: BTreeSet::new(),
             pointers: BTreeSet::new(),
+            others: BTreeMap::new(),
             modules,
             types: BTreeSet::new(),
             own: own.clone(),
@@ -392,16 +396,19 @@ impl Names {
         for (name, meaning) in items.names.iter().take(named) {
             meanings.entry(name).or_default().push(meaning);
         }
-        names.pointers = POINTERS
+        names.others = meanings
             .iter()
-            .map(|(_, name)| *name)
-            .chain(meanings.keys().copied())
-            .filter(|name| {
-                let all = meanings.get(name).map(Vec::as_slice).unwrap_or_default();
-                all.iter()
-                    .all(|meaning| matches!(meaning, Meaning::Use(path) if names.std(path)))
+            .filter(|(name, _)| !names.modules.contains(**name))
+            .filter_map(|(name, meanings)| {
+                let mut paths = meanings.iter().map(|meaning| match meaning {
+                    Meaning::Use(path) => Some(path),
+                    _ => None,
+                });
+                let path = paths.next()??;
+                paths
+                    .all(|other| other == Some(path))
+                    .then(|| ((*name).to_owned(), path.clone()))
             })
-            .map(str::to_owned)
             .collect();
         // Each `use` may take a name from what another gives.
         loop {
@@ -424,7 +431,19 @@ impl Names {
             }
             names.modules = modules;
         }
-        names.authorizer = names.authorizers(&meanings);
+        let pointers = POINTERS.map(|(_, name)| name);
+        names.find(
+            &pointers,
+            &meanings,
+            |names| &mut names.pointers,
+            |names, meaning| matches!(meaning, Meaning::Use(path) if names.points(path)),
+        );
+        names.find(
+            &[AUTHORIZER],
+            &meanings,
+            |names| &mut names.authorizer,
+            Self::means_it,
+        );
         names
     }
 
@@ -466,46 +485,46 @@ impl Names {
         self.types.contains(name)
     }
 
-    /// The names that lead to the kernel's `Authorizer`, of those that stand
-    /// for `meanings` in the crate: its own, and each that means it, but
+    /// Keeps in `kept` the names that lead to what `own`, the names that it has
+    /// elsewhere, do, of those that stand for `meanings` in the crate: its own,
+    /// and each that means it, as `means` tells by those found before, but
     /// those that mean anything else somewhere.
-    fn authorizers(&self, meanings: &BTreeMap<&str, Vec<&Meaning<'_>>>) -> BTreeSet<String> {
+    fn find(
+        &mut self,
+        own: &[&str],
+        meanings: &BTreeMap<&str, Vec<&Meaning<'_>>>,
+        kept: fn(&mut Self) -> &mut BTreeSet<String>,
+        means: fn(&Self, &Meaning<'_>) -> bool,
+    ) {
         let mut others: BTreeSet<&str> = BTreeSet::new();
         loop {
-            let mut names = Self {
-                pointers: self.pointers.clone(),
-                modules: self.modules.clone(),
-                own: self.own.clone(),
-                ..Self::default()
-            };
-            if !others.contains(AUTHORIZER) {
-                names.authorizer.insert(AUTHORIZER.to_owned());
-            }
+            let own = own.iter().filter(|name| !others.contains(**name));
+            *kept(self) = own.map(|name| (*name).to_owned()).collect();
             loop {
                 let more: Vec<String> = meanings
                     .iter()
                     .filter(|(name, meanings)| {
                         name.is_ascii()
                             && !others.contains(*name)
-                            && !names.authorizer.contains(**name)
-                            && meanings.iter().any(|meaning| names.means_it(meaning))
+                            && meanings.iter().any(|meaning| means(self, meaning))
                     })
                     .map(|(name, _)| (*name).to_owned())
                     .collect();
-                if more.is_empty() {
+                let before = kept(self).len();
+                kept(self).extend(more);
+                if kept(self).len() == before {
                     break;
                 }
-                names.authorizer.extend(more);
             }
             let before = others.len();
             others.extend(
                 meanings
                     .iter()
-                    .filter(|(_, meanings)| !meanings.iter().all(|meaning| names.means_it(meaning)))
+                    .filter(|(_, meanings)| !meanings.iter().all(|meaning| means(self, meaning)))
                     .map(|(name, _)| *name),
             );
             if others.len() == before {
-                return names.authorizer;
+                return;
             }
         }
     }
@@ -532,17 +551,37 @@ impl Names {
     /// root, leads to the kernel's `Authorizer`: by a name of it, taken from
     /// the kernel, or from a module of the crate, not from another crate.
     pub(super) fn leads_to_the_authorizer(&self, path: &[String]) -> bool {
-        let from_the_root = path.strip_prefix(&["::".to_owned()]);
-        match from_the_root.unwrap_or(path) {
+        let path = self.in_full(path);
+        match path.strip_prefix(&["::".to_owned()]).unwrap_or(&path) {
             [krate, .., name] if krate == KERNEL && !self.own.contains(KERNEL) => {
                 name == AUTHORIZER
             }
-            _ if from_the_root.is_some() => false,
-            [first, .., name] => {
-                self.authorizer.contains(name) && (inside(first) || self.modules.contains(first))
+            _ => self
+                .in_the_crate(&path)
+                .is_some_and(|name| self.authorizer.contains(name)),
+        }
+    }
+
+    /// `path`, with the path of the other crate's module that a `use` gives its
+    /// first name, if one does: `std::sync::Arc` for `sync::Arc`, after `use
+    /// std::sync;`.
+    fn in_full(&self, path: &[String]) -> Vec<String> {
+        match path {
+            [first, rest @ ..] if !rest.is_empty() => {
+                let module = self.others.get(first).map(Vec::as_slice);
+                [module.unwrap_or(std::slice::from_ref(first)), rest].concat()
             }
-            [name] => self.authorizer.contains(name),
-            [] => false,
+            path => path.to_vec(),
+        }
+    }
+
+    /// The last name of `path`, where it is alone, or leads there from a module
+    /// of the crate.
+    fn in_the_crate<'a>(&self, path: &'a [String]) -> Option<&'a String> {
+        match path {
+            [name] => Some(name),
+            [first, .., name] if inside(first) || self.modules.contains(first) => Some(name),
+            _ => None,
         }
     }
 
@@ -553,40 +592,32 @@ impl Names {
             if self.leads_to_the_authorizer(&names_of(&bound.path)))
     }
 
-    /// Whether `path` is that of one of std's pointers.
-    fn std(&self, path: &[String]) -> bool {
-        let path = path.strip_prefix(&["::".to_owned()]).unwrap_or(path);
-        matches!(path, [krate, module, name]
-            if ["std", "alloc"].contains(&krate.as_str())
-                && !self.own.contains(krate.as_str())
-                && POINTERS.contains(&(module.as_str(), name.as_str())))
+    /// Whether `path` leads to one of std's pointers, taken from std, or from a
+    /// module of the crate, as a prelude's.
+    fn points(&self, path: &[String]) -> bool {
+        let path = self.in_full(path);
+        match path.strip_prefix(&["::".to_owned()]).unwrap_or(&path) {
+            [krate, module, name]
+                if ["std", "alloc"].contains(&krate.as_str())
+                    && !self.own.contains(krate.as_str()) =>
+            {
+                POINTERS.contains(&(module.as_str(), name.as_str()))
+            }
+            _ => self
+                .in_the_crate(&path)
+                .is_some_and(|name| self.pointers.contains(name)),
+        }
     }
 
     /// Whether `ty`, where `parameters` are in scope, is the kernel's
     /// `Authorizer`, `dyn Authorizer`, `impl Authorizer` or a parameter that
     /// it bounds, behind references and std's pointers, or an alias of one.
     pub(super) fn is_the_authorizer(&self, ty: &syn::Type, parameters: &Parameters) -> bool {
-        match ty {
-            syn::Type::Reference(ty) => self.is_the_authorizer(&ty.elem, parameters),
-            syn::Type::Paren(ty) => self.is_the_authorizer(&ty.elem, parameters),
+        match self.pointee(ty) {
             syn::Type::TraitObject(ty) => ty.bounds.iter().any(|bound| self.bounds_by_it(bound)),
             syn::Type::ImplTrait(ty) => ty.bounds.iter().any(|bound| self.bounds_by_it(bound)),
             syn::Type::Path(ty) if ty.qself.is_none() => {
                 let names = names_of(&ty.path);
-                let pointer = match names.as_slice() {
-                    [name] => self.pointers.contains(name),
-                    path => self.std(path),
-                };
-                if pointer
-                    && let Some(last) = ty.path.segments.last()
-                    && let syn::PathArguments::AngleBracketed(arguments) = &last.arguments
-                    && let Some(syn::GenericArgument::Type(inner)) = arguments
-                        .args
-                        .iter()
-                        .find(|argument| !matches!(argument, syn::GenericArgument::Lifetime(_)))
-                {
-                    return self.is_the_authorizer(inner, parameters);
-                }
                 // A parameter hides any other type of its name.
                 if let [name] = names.as_slice()
                     && parameters.all.contains(name)
@@ -597,6 +628,27 @@ impl Names {
             }
             _ => false,
         }
+    }
+
+    /// What `ty` is, behind the references and std's pointers around it.
+    pub(super) fn pointee<'a>(&self, ty: &'a syn::Type) -> &'a syn::Type {
+        let inner = match ty {
+            syn::Type::Reference(ty) => Some(&*ty.elem),
+            syn::Type::Paren(ty) => Some(&*ty.elem),
+            syn::Type::Path(ty) if ty.qself.is_none() && self.points(&names_of(&ty.path)) => {
+                ty.path.segments.last().and_then(|last| {
+                    let syn::PathArguments::AngleBracketed(arguments) = &last.arguments else {
+                        return None;
+                    };
+                    arguments.args.iter().find_map(|argument| match argument {
+                        syn::GenericArgument::Type(inner) => Some(inner),
+                        _ => None,
+                    })
+                })
+            }
+            _ => None,
+        };
+        inner.map_or(ty, |inner| self.pointee(inner))
     }
 
     /// The type parameters of `generics`, and which of them the kernel's
