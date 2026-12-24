@@ -420,11 +420,12 @@ impl NotificationRepository for PgNotificationRepository {
         // On notifications_due_idx, in its order. Only the channels this
         // build sends, as in take_overdue. From the writer: a replica that
         // lags would show emails that were sent since as emails that wait.
-        // It stops at 100,000, to stay quick however many wait: every
-        // process counts at each export of its metrics. The number is not
-        // bound: from a connection's sixth count on, Postgres would plan
-        // without knowing it, and fetch the emails one by one, which can
-        // take longer than the count may.
+        // It stops at 100,000, since every process counts at each export of
+        // its metrics. The number is not bound: from a connection's sixth
+        // count on, Postgres would plan without knowing it, and fetch the
+        // emails one by one, where it is quicker to read them all and sort
+        // them. When far more wait, it fetches them one by one either way:
+        // until they are in memory, a count may then run out of time.
         let count = sqlx::query_as::<_, (i64, Option<PgTimestamp>)>(
             "SELECT count(*), min(created_at) FROM ( \
                  SELECT created_at FROM notifications.notifications \
