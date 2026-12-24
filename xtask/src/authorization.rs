@@ -3452,21 +3452,31 @@ impl Reorder {{
     fn a_call_through_a_module_that_its_files_own_cfg_may_leave_out_does_not_ask() {
         // The review of 31306d6: no test failed with `holds` blind to a
         // file's own `#![cfg]`, which may leave its module out of a build
-        // without `test`, where another crate's or a macro's `lookup` may
-        // answer the path: the check then passed each of these calls.
+        // without `test`, where another crate's `lookup` answers the path,
+        // as the crate root brings one in here: the check then passed each
+        // of these calls.
         for (imports, function) in [
             ("", "crate::lookup::readable"),
             ("use crate::lookup::readable;", "readable"),
             ("use crate::lookup;", "lookup::readable"),
         ] {
             let text = calling(imports, function);
-            for (lookup, refused) in [
-                (format!("#![cfg(feature = \"x\")]\n{READABLE}"), true),
+            for (lookup, other, refused) in [
+                (
+                    format!("#![cfg(feature = \"x\")]\n{READABLE}"),
+                    "#[cfg(not(feature = \"x\"))]\nuse other::lookup;\n",
+                    true,
+                ),
                 // One that every build without `test` keeps holds it.
-                (format!("#![cfg(not(test))]\n{READABLE}"), false),
-                (READABLE.to_owned(), false),
+                (format!("#![cfg(not(test))]\n{READABLE}"), "", false),
+                (READABLE.to_owned(), "", false),
             ] {
-                let found = problems(&[("get_invoice", &text), ("lookup", &lookup)]);
+                let lib = format!("mod get_invoice;\nmod lookup;\n{other}");
+                let found = crate_of(&[
+                    ("lib.rs", &lib),
+                    ("get_invoice.rs", &text),
+                    ("lookup.rs", &lookup),
+                ]);
                 assert_eq!(
                     found.len(),
                     usize::from(refused),
@@ -3807,7 +3817,8 @@ impl Reorder {{
         // own. In a build that is not Unix, the `impl` is `b::Worker`'s, and
         // a trait's `check` in scope answers `self.worker.check(…)` on
         // `crate::a::Worker`: the check then passed it.
-        let worker = "pub struct Worker {\n    authorizer: Arc<dyn Authorizer>,\n}\n";
+        let worker = "use std::sync::Arc;\n\nuse kernel::Authorizer;\n\npub struct Worker {\n    \
+                      pub(crate) authorizer: Arc<dyn Authorizer>,\n}\n";
         for (imports, refused) in [
             (
                 "#[cfg(unix)]\nuse crate::a::Worker;\n#[cfg(not(unix))]\nuse crate::b::Worker;\n",
@@ -5157,7 +5168,8 @@ pub fn not_async(actor: &Actor) -> bool {
         // statement ignored, which may leave the statement, and the ask in
         // the macro's arguments, out of a build without `test`: the check
         // then passed each of these use cases.
-        let join = "futures::join!(self.authorizer.authorize(actor, &id));";
+        let join =
+            "futures::join!(self.authorizer.authorize(actor, &GET_INVOICE.on(invoice(id))));";
         for (attribute, refused) in [
             ("#[cfg(feature = \"x\")]", true),
             ("#[cfg_attr(unix, cfg(test))]", true),
