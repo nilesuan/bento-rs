@@ -902,7 +902,8 @@ pub enum ConfigError {
         other: String,
         other_size: String,
     },
-    /// [`Invalid`](Self::Invalid), for a variable named after a module.
+    /// As [`Invalid`](Self::Invalid), for a variable that a module may have
+    /// given its name.
     #[error("invalid value {value:?} for {name}: {reason}")]
     InvalidPoolSize {
         name: String,
@@ -1165,8 +1166,8 @@ impl Config {
     }
 
     /// Each database that a variable names: the central ones first, whether
-    /// or not a module uses them, then the modules', by the alphabet. One that
-    /// several variables name comes once for each.
+    /// or not a module uses them, then the modules', by the alphabet. One may
+    /// come several times.
     fn named_databases(&self) -> Vec<&DatabaseEndpoint> {
         let mut own: Vec<_> = self.used_databases().collect();
         own.sort_by(|one, other| one.endpoint.variable.cmp(&other.endpoint.variable));
