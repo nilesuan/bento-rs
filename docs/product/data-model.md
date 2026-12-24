@@ -57,7 +57,7 @@ The migrations hold every type, null rule, check and index: users ([1](../../mod
 | Entity and field | Rule or meaning beyond the SQL |
 |---|---|
 | `users.users.email` | Trimmed and lower-cased before the unique check; at most 254 bytes. A new one holds no invisible character, such as a zero-width space, since [ADR 0127](../adr/0127-refuse-invisible-characters-in-email-addresses.md); one that an earlier release stored may, and the API shows U+FFFD in place of each |
-| `users.users.name` | Trimmed; 1 to 100 characters |
+| `users.users.name` | Trimmed; 1 to 100 characters. A new one holds none of the characters that turn the text after it around, U+202A to U+202E and U+2066 to U+2069, since [ADR 0127](../adr/0127-refuse-invisible-characters-in-email-addresses.md); one that an earlier release stored may, and is read without them |
 | `identity.credentials.password_hash` | Argon2id, in PHC format |
 | `identity.credentials.email_verified_at` | Set once: by the first verification, or by a password reset |
 | `identity.refresh_tokens.expires_at` | `AUTH_REFRESH_TOKEN_TTL_SECS` (30 days by default) after the token is issued |

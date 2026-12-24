@@ -137,4 +137,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0124](0124-keep-a-jobs-trace-without-its-callers-baggage.md) | Keep a job's trace without its caller's baggage | accepted |
 | [0125](0125-refuse-to-start-where-requests-could-run-each-others-statements.md) | Refuse to start where a connection pooler could let requests run each other's statements (amends 0067 and 0113) | accepted |
 | [0126](0126-a-modules-migrations-go-with-the-module.md) | Let a module's migrations go with the whole module, and only then (amends 0027 and 0032) | accepted |
-| [0127](0127-refuse-invisible-characters-in-email-addresses.md) | Refuse invisible characters in email addresses, and show the ones stored before | accepted |
+| [0127](0127-refuse-invisible-characters-in-email-addresses.md) | Refuse invisible characters in email addresses, show the ones stored before, and take out of users' names what turns the text after them around | accepted |
