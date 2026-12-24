@@ -1081,14 +1081,27 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "ASKED.or_else(|refused| {\n            if refused.is_late() {\n                \
              return Ok(());\n            }\n            Err(refused)\n        })?;",
             "answer(ASKED.unwrap_or(()))?;",
+            "ASKED.map_or(Ok(()), Ok)?;",
+            "ASKED.map_or_else(|_| Ok(()), Ok)?;",
+            "answer(ASKED.map_or(true, allowed))?;",
+            "answer(ASKED.map_or_else(|_| true, allowed))?;",
             "answer(ASKED.map(allowed).unwrap_or(true))?;",
             "answer(ASKED.map(allowed).unwrap_or_else(|_| true))?;",
             "ASKED.or_else(|refused| if id > 0 { Err(refused) } else { Ok(()) })?;",
+            // Wherever in it a `return` stands.
+            "ASKED.or_else(|refused| {\n            let Some(late) = refused.late() else \
+             {\n                return Ok(());\n            };\n            Err(late)\n        \
+             })?;",
+            "ASKED.or_else(|refused| {\n            for owner in &self.owners {\n                \
+             if owner.late {\n                    return (Ok(()));\n                \
+             }\n            }\n            Err(refused)\n        })?;",
             // Nothing is left of a refusal.
             "ASKED.unwrap_or_default();",
             "let () = ASKED.unwrap_or_default();",
             "() = ASKED.unwrap_or_default();",
             "let (Ok(_) | Err(_)) = ASKED;",
+            "let (Ok(..) | Err(..)) = ASKED;",
+            "let Asked(..) = Asked(ASKED);",
             // Around it.
             "let _ = { ASKED };",
             "let _ = unsafe { ASKED };",
@@ -1235,6 +1248,10 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "if ASKED.map_err(hide).is_err() {\n            if id > 0 {\n                return \
              Err(denied());\n            }\n        }",
             "if !(ASKED.is_ok() || id > 0) {\n            return Err(denied());\n        }",
+            "if ASKED.is_err() & (id > 0) {\n            return Err(denied());\n        }",
+            "if !(self.open | ASKED.is_ok()) {\n            return Err(denied());\n        }",
+            "match ASKED {\n            Ok(..) | Err(..) => {}\n        }",
+            "if let Err(..) = ASKED {\n            warn!(\"refused\");\n        }",
             "if let Err(refused) = ASKED {\n            #[cfg(unix)]\n            return \
              Err(refused);\n        }",
             "if let Err(refused) = ASKED {\n            #[cfg(test)]\n            return \
@@ -1243,6 +1260,14 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              Err(refused);\n            }\n        }",
             "match ASKED {\n            Ok(()) if id > 0 => return Err(closed()),\n            _ \
              => {}\n        }",
+            "match ASKED {\n            Err(Late(refused)) => warn!(%refused),\n            other \
+             => other?,\n        }",
+            "match ASKED {\n            Err(refused) if refused.kind() == Late => \
+             warn!(%refused),\n            other => other.map_err(hide)?,\n        }",
+            "match ASKED {\n            other => {\n                let other = \
+             self.last;\n                other?;\n            }\n        }",
+            "match ASKED {\n            other => {\n                let _later = async { other? \
+             };\n            }\n        }",
             // By one that takes every answer alike, in some build too.
             "match ASKED {\n            #[cfg(unix)]\n            Ok(()) => \
              visible.push(id),\n            _ => skip(),\n        }",
@@ -1299,6 +1324,16 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "ASKED.or(Err(denied()))?;\n        LOADED",
             "ASKED.or_else(hide)?;\n        LOADED",
             "ASKED.or_else(|refused| Err(hide(refused)))?;\n        LOADED",
+            "ASKED.map_or_else(|refused| Err(hide(refused)), Ok)?;\n        LOADED",
+            "ASKED.map_or(Err(denied()), Ok)?;\n        LOADED",
+            "ASKED.map_or_else(Err, |()| LOADED)",
+            "ASKED.map_or(Ok(None), |()| LOADED)",
+            "answer(ASKED.map_or(false, allowed))",
+            "ASKED.or_else(|refused| {\n            self.later(|| {\n                return \
+             Ok(());\n            });\n            self.later(async {\n                return \
+             Ok(());\n            });\n            fn none() -> Result<(), AppError> \
+             {\n                return Ok(());\n            }\n            Err(refused)\n        \
+             })?;\n        LOADED",
             "ASKED.or_else(|refused| {\n            warn(&refused);\n            \
              Err(refused)\n        })?;\n        LOADED",
             "answer(ASKED.map(allowed).unwrap_or(false))",
@@ -1348,6 +1383,12 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "if ASKED.is_err() {\n            return Err(denied());\n        }\n        LOADED",
             "if let Err(refused) = ASKED {\n            warn!(%refused);\n            return \
              Err(refused);\n        }\n        LOADED",
+            "if let Err(..) = ASKED {\n            return Err(denied());\n        }\n        \
+             LOADED",
+            "if ASKED.is_err() | (id == 0) {\n            return Err(denied());\n        \
+             }\n        LOADED",
+            "if self.open & ASKED.is_ok() {\n            return LOADED;\n        }\n        \
+             Err(denied())",
             "if let Err(refused) = ASKED {\n            warn!(%refused);\n        } else \
              {\n            return LOADED;\n        }\n        Err(denied())",
             "match ASKED {\n            Ok(()) => return LOADED,\n            Err(refused) => \
@@ -1455,10 +1496,32 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              (_, loaded) => loaded,\n        }",
             "match futures::future::join(ASKED, LOADED).await {\n            (Err(refused), _) => \
              Err(refused),\n            (_, loaded) => loaded,\n        }",
+            "match (ASKED, LOADED) {\n            (Err(refused), ..) => return \
+             Err(refused),\n            (_, loaded) => loaded,\n        }",
+            "match (id, ASKED, LOADED) {\n            (.., Err(refused), _) => return \
+             Err(refused),\n            (.., loaded) => loaded,\n        }",
+            "match (ASKED, id, LOADED) {\n            (Err(refused), .., _) => return \
+             Err(refused),\n            (.., loaded) => loaded,\n        }",
             "match (ASKED, LOADED) {\n            (Err(error), _) | (_, Err(error)) => \
              Err(error),\n            (Ok(()), Ok(_)) => Ok(()),\n        }",
             "match (ASKED, id) {\n            ((Ok(()), 0) | (Ok(()), _)) => LOADED,\n            \
              _ => Err(denied()),\n        }",
+            // By what an arm does with the whole of it, by a name.
+            "match ASKED {\n            Err(refused) if refused.kind() == Late => return \
+             Err(hide(refused)),\n            other => other?,\n        }\n        LOADED",
+            "match ASKED {\n            Ok(()) => {}\n            refused => refused?,\n        \
+             }\n        LOADED",
+            "match ASKED {\n            Ok(()) => {}\n            refused => return \
+             refused,\n        }\n        LOADED",
+            "match ASKED {\n            asked => {\n                \
+             debug!(?asked);\n                (asked.map_err(hide))?;\n            }\n        \
+             }\n        LOADED",
+            "match ASKED {\n            asked @ (Ok(_) | Err(_)) => loop {\n                \
+             asked?;\n                break;\n            },\n        }\n        LOADED",
+            "match (ASKED, LOADED) {\n            (asked, loaded) => {\n                \
+             asked?;\n                loaded\n            }\n        }",
+            "match ASKED {\n            Err(refused) if refused.kind() == Late => \
+             Err(hide(refused)),\n            other => other,\n        }?;\n        LOADED",
             // One that gives an error serves no one, whatever it takes.
             "match futures::join!(LOADED, ASKED) {\n            (Err(error), _) => \
              Err(error),\n            (_, Err(refused)) => Err(refused),\n            (Ok(_), \
@@ -1930,6 +1993,176 @@ fn an_ask_is_dropped_where_a_refused_caller_gets_what_an_allowed_one_does() {
             true,
         ),
     ] {
+        let body = body.replace("ASKED", ASK).replace("LOADED", LOAD);
+        if alike {
+            assert_refused("", &body, LOAD);
+        } else {
+            assert_passes("", &body, LOAD);
+        }
+    }
+}
+
+#[test]
+fn what_an_arm_gives_by_a_name_of_its_pattern_is_the_part_of_the_value_that_takes_it() {
+    let two = |allowed: &str, refused: &str| {
+        format!(
+            "match (ASKED, LOADED) {{\n            (Ok(()), {allowed},\n            (Err(_), \
+             {refused},\n        }}"
+        )
+    };
+    let bodies = [
+        // The same part, whatever its name is.
+        ("order) => order", "order) => order", true),
+        ("order) => order", "hidden) => hidden", true),
+        ("order) => Ok(order?)", "hidden) => Ok(hidden?)", true),
+        ("Ok(order)) => Ok(order)", "Ok(hidden)) => Ok(hidden)", true),
+        (
+            "(order, _)) => Ok(order)",
+            "(hidden, _)) => Ok(hidden)",
+            true,
+        ),
+        (
+            "Order { price, .. }) => Ok(price)",
+            "Order { price: hidden, .. }) => Ok(hidden)",
+            true,
+        ),
+        (
+            "[.., order]) => Ok(order)",
+            "[_, .., hidden]) => Ok(hidden)",
+            true,
+        ),
+        ("order @ Ok(_)) => order", "hidden) => hidden", true),
+        (
+            "all @ (order, _)) => Ok((all, order))",
+            "all @ (hidden, _)) => Ok((all, hidden))",
+            true,
+        ),
+        (
+            "(order, 0) | (order, _)) => Ok(order)",
+            "(hidden, _)) => Ok(hidden)",
+            true,
+        ),
+        (
+            "order) => Ok(vec![[order], [id]])",
+            "hidden) => Ok(vec![[hidden], [id]])",
+            true,
+        ),
+        // Another part.
+        (
+            "(order, _)) => Ok(order)",
+            "(_, order)) => Ok(order)",
+            false,
+        ),
+        ("(order, _)) => Ok(order)", "order) => Ok(order)", false),
+        (
+            "Found(order)) => Ok(order)",
+            "Hidden(order)) => Ok(order)",
+            false,
+        ),
+        (
+            "Order { price, .. }) => Ok(price)",
+            "Order { id: price, .. }) => Ok(price)",
+            false,
+        ),
+        (
+            "[order, ..]) => Ok(order)",
+            "[.., order]) => Ok(order)",
+            false,
+        ),
+        (
+            "all @ (order, _)) => Ok((all, order))",
+            "all @ (_, order)) => Ok((all, order))",
+            false,
+        ),
+        (
+            "order) => Ok(vec![[order], id])",
+            "hidden) => Ok(vec![[hidden, id]])",
+            false,
+        ),
+        (
+            "order) => Ok(vec![order, id])",
+            "(order, _)) => Ok(vec![order, id])",
+            false,
+        ),
+        (
+            "Found { order }) => Ok(order)",
+            "Hidden { order }) => Ok(order)",
+            false,
+        ),
+        // Any of several.
+        (
+            "Found(order) | Hidden(order)) => Ok(order)",
+            "Found(order)) => Ok(order)",
+            false,
+        ),
+        // A field's name, or a method's, is no name that a pattern binds, and
+        // neither is a constant's.
+        ("id) => Ok(self.order.id)", "_) => Ok(self.order.id)", true),
+        (
+            "id) => Ok(self.order.id())",
+            "_) => Ok(self.order.id())",
+            true,
+        ),
+        ("LATE) => Ok(LATE)", "_) => Ok(LATE)", true),
+        ("order) => Ok(\"order\")", "_) => Ok(\"order\")", true),
+        // One that something else in the arm binds.
+        (
+            "_) => {\n                let order = 1;\n                Ok(order)\n            \
+          }",
+            "order) => Ok(order)",
+            false,
+        ),
+        (
+            "_) if let Some(order) = self.last => Ok(order)",
+            "order) => Ok(order)",
+            false,
+        ),
+        (
+            "hold!(order)) => Ok(order)",
+            "hold!(order)) => Ok(order)",
+            false,
+        ),
+        (
+            "order) => Ok(|id| (order, id))",
+            "order) => Ok(|id| (order, id))",
+            false,
+        ),
+    ];
+    let mut all: Vec<(String, bool)> = Vec::new();
+    for (allowed, refused, alike) in bodies {
+        all.push((two(allowed, refused), alike));
+    }
+    for (body, alike) in [
+        (
+            "match LOADED {\n            order if ASKED.is_ok() => order,\n            hidden => \
+             hidden,\n        }",
+            true,
+        ),
+        (
+            "match self.pair {\n            (order, _) if ASKED.is_ok() => \
+             Ok(order),\n            (_, order) => Ok(order),\n        }",
+            false,
+        ),
+        (
+            "match ASKED {\n            Err(refused) => {\n                \
+             warn!(%refused);\n                Ok(())\n            }\n            allowed => \
+             allowed,\n        }",
+            true,
+        ),
+        (
+            "match ASKED {\n            Err(Late(_)) => Ok(()),\n            other => \
+             other.map_err(hide),\n        }",
+            true,
+        ),
+        (
+            "match ASKED.map(allowed) {\n            Err(Late(_)) => Ok(false),\n            \
+             other => other,\n        }",
+            false,
+        ),
+    ] {
+        all.push((body.to_owned(), alike));
+    }
+    for (body, alike) in all {
         let body = body.replace("ASKED", ASK).replace("LOADED", LOAD);
         if alike {
             assert_refused("", &body, LOAD);

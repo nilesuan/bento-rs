@@ -1151,6 +1151,18 @@ enum Heed {
     Ends,
 }
 
+/// A name, a literal or an operator of what a branch of a body gives, by which
+/// the check tells whether another gives the same.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Word {
+    /// A name alone, which a pattern there may bind.
+    Name(String),
+    /// What a pattern gives such a name: the part of its value at this place.
+    Part(String),
+    /// Another, such as a field's or a method's name.
+    Other(String),
+}
+
 /// Where the ways through a branch of a body come out: each that is so for
 /// some way, whatever decides which of them the body takes.
 #[derive(Debug, Clone, Default)]
@@ -1159,7 +1171,7 @@ struct Ways {
     fails: Option<Heed>,
     /// It comes to the branch's end after no more than a log, and gives this
     /// there, as [`spelled`] says: nothing, where the body drops what it gives.
-    goes_on: BTreeSet<Vec<String>>,
+    goes_on: BTreeSet<Vec<Word>>,
     /// It comes there after anything else.
     acts: bool,
     /// It goes elsewhere, as `return Ok(None)` and `continue` do.
@@ -1242,16 +1254,50 @@ impl Ways {
         }
     }
 
-    /// These, of a branch of a body that binds `names` in some branch: what
-    /// one of those is in, no other branch gives.
+    /// These, of a branch of a body that binds `names`: what one of those is
+    /// in, no other branch gives.
     fn apart(mut self, names: &Scope) -> Self {
         let before = self.goes_on.len();
         self.goes_on.retain(|given| {
-            let mut words = given.iter();
-            !words.any(|word| names.takes(word) && !word.starts_with(char::is_uppercase))
+            !given.iter().any(|word| {
+                matches!(word, Word::Name(name)
+                    if names.takes(name) && !name.starts_with(char::is_uppercase))
+            })
         });
         self.acts |= self.goes_on.len() < before;
         self
+    }
+
+    /// These, of `arm` of a `match`: a name that its pattern binds stands for
+    /// the part of the value that it is at, which each arm may give, as
+    /// `order` in `(_, order)`; what one that it binds elsewhere is in, no
+    /// other arm gives.
+    fn of(self, arm: &syn::Arm) -> Self {
+        let mut places = BTreeMap::new();
+        places_in(&arm.pat, "", &mut places);
+        let mut own = bound_in(|bound| {
+            if let Some((_, guard)) = &arm.guard {
+                bound.visit_expr(guard);
+            }
+            bound.visit_expr(&arm.body);
+        });
+        own.bound_by_macro |= bound_in(|bound| bound.visit_pat(&arm.pat)).bound_by_macro;
+        // One that a `|` binds in more than one place may be any of them.
+        let several = places.iter().filter(|(_, places)| places.len() > 1);
+        own.values.extend(several.map(|(name, _)| name.clone()));
+        let mut ways = self.apart(&own);
+        let stands_for = |word: Word| {
+            let place = match &word {
+                Word::Name(name) => places.get(name).and_then(BTreeSet::first),
+                Word::Part(_) | Word::Other(_) => None,
+            };
+            place.cloned().map_or(word, Word::Part)
+        };
+        let given = ways.goes_on.into_iter();
+        ways.goes_on = given
+            .map(|words| words.into_iter().map(stands_for).collect())
+            .collect();
+        ways
     }
 
     /// What the body does with the error, where each way ends with one.
@@ -1290,33 +1336,31 @@ impl Ways {
 
 /// Where a part of a branch of a body stands.
 #[derive(Debug, Clone, Copy)]
-struct Place {
+struct Place<'a> {
     /// What the body does with what is given there, or `None` where what is
     /// around it in the branch looks at that.
     fate: Option<Fate>,
     /// Whether it is in a loop of the branch's own, in which a `break` and a
     /// `continue` stay.
     looped: bool,
+    /// The name of the answer that the branch takes the whole of, `other` in
+    /// `other => other?`, and whether that is an error.
+    answer: Option<(&'a str, bool)>,
 }
 
-impl Place {
+impl Place<'_> {
     /// Of what the branch looks at.
     const READ: Self = Self {
         fate: None,
         looped: false,
-    };
-
-    /// Of the body of a loop that is the branch's own.
-    const LOOPED: Self = Self {
-        fate: Some(Fate::DROPPED),
-        looped: true,
+        answer: None,
     };
 
     /// Of a branch with whose value the body does `fate`.
     const fn of(fate: Fate) -> Self {
         Self {
             fate: Some(fate),
-            looped: false,
+            ..Self::READ
         }
     }
 
@@ -1324,6 +1368,31 @@ impl Place {
     /// does not look at it itself.
     const fn with(self, fate: Option<Fate>) -> Self {
         Self { fate, ..self }
+    }
+
+    /// Of the body of a loop there, which is the branch's own.
+    const fn in_a_loop(self) -> Self {
+        Self {
+            fate: Some(Fate::DROPPED),
+            looped: true,
+            ..self
+        }
+    }
+
+    /// Whether `expr`, if it is the answer that has a name there, itself or as
+    /// a method hands it on, `other.map_err(hide)`, is an error.
+    fn answers(self, expr: &syn::Expr) -> Option<bool> {
+        match expr {
+            syn::Expr::Paren(inner) => self.answers(&inner.expr),
+            syn::Expr::MethodCall(call) if HANDS_ON.contains(&name_of(&call.method).as_str()) => {
+                self.answers(&call.receiver)
+            }
+            syn::Expr::Path(path) => {
+                let (name, error) = self.answer?;
+                (name_of(path.path.get_ident()?) == name).then_some(error)
+            }
+            _ => None,
+        }
     }
 
     /// Whether the body drops what is given there.
@@ -3392,11 +3461,23 @@ struct Case<'a> {
     guarded: bool,
     /// Whether another part of a tuple may.
     partly: bool,
-    /// The ways through what the body does from there.
+    /// The ways through what the body does from there, where the value is no
+    /// error if the check tells that apart.
     ways: Ways,
+    /// Those where it is one, if so.
+    refused: Option<Ways>,
+    /// The arm that it is, if it is one, and where that stands.
+    arm: Option<(&'a syn::Arm, Place<'a>)>,
 }
 
 impl<'a> Case<'a> {
+    /// The ways through what the body does from there with an error, or else
+    /// with what is none.
+    fn ways(&self, error: bool) -> &Ways {
+        let refused = self.refused.as_ref().filter(|_| error);
+        refused.unwrap_or(&self.ways)
+    }
+
     /// What its pattern gives what a `Result` holds, as [`held`] says.
     fn held(&self) -> Option<(bool, &'a syn::Pat)> {
         self.pattern.and_then(held)
@@ -3465,12 +3546,12 @@ fn taking<'a, 'b>(cases: &'b [Case<'a>], error: bool) -> Vec<&'b Case<'a>> {
 /// something else, the check does not know which of them takes a refusal.
 fn taken_by(cases: &[Case<'_>]) -> Fate {
     let (errors, others) = (taking(cases, true), taking(cases, false));
-    let ways = |cases: &[&Case<'_>]| {
-        let ways = cases.iter().map(|case| case.ways.clone());
+    let ways = |cases: &[&Case<'_>], error: bool| {
+        let ways = cases.iter().map(|case| case.ways(error).clone());
         ways.fold(Ways::default(), Ways::or)
     };
-    let allowed = ways(&others);
-    if allowed.clone().or(ways(&errors)).alike() {
+    let allowed = ways(&others, false);
+    if allowed.clone().or(ways(&errors, true)).alike() {
         return Fate::DROPPED;
     }
     if cases.iter().any(Case::tells) {
@@ -3482,12 +3563,12 @@ fn taken_by(cases: &[Case<'_>]) -> Fate {
     );
     let error = errors.iter().map(|case| {
         let looks = serves || case.looks(case.pattern);
-        case.ways.heed(Some(&allowed), looks)
+        case.ways(true).heed(Some(&allowed), looks)
     });
     let other = others.iter().map(|case| {
         let held = case.held().map(|(_, held)| held);
         let looks = parts || case.looks(held.or(case.pattern));
-        case.ways.heed(None, looks)
+        case.ways(false).heed(None, looks)
     });
     Fate {
         error: error.min().unwrap_or(Heed::Drops),
@@ -3724,11 +3805,11 @@ fn held(pattern: &syn::Pat) -> Option<(bool, &syn::Pat)> {
     }
 }
 
-/// Whether `pattern` takes whatever it is given: `_`, `()`, or a name, but for
-/// a constant's, `LATE`, and a variant's, `None`.
+/// Whether `pattern` takes whatever it is given: `_`, `..`, `()`, or a name,
+/// but for a constant's, `LATE`, and a variant's, `None`.
 fn takes_any(pattern: &syn::Pat) -> bool {
     match stripped(pattern) {
-        syn::Pat::Wild(_) => true,
+        syn::Pat::Wild(_) | syn::Pat::Rest(_) => true,
         syn::Pat::Tuple(nothing) => nothing.elems.is_empty(),
         syn::Pat::Ident(ident) => match &ident.subpat {
             Some((_, inner)) => takes_any(inner),
@@ -3781,44 +3862,68 @@ fn part(pattern: &syn::Pat, place: usize, count: usize) -> Option<&syn::Pat> {
         parts.nth(place)
     } else {
         // Those after the `..` count from the last.
-        parts.skip(rest).rev().nth(count - 1 - place)
+        parts.skip(rest + 1).rev().nth(count - 1 - place)
     }
 }
 
-/// Whether what `expr` gives, or else only what a `return` in it does, as
-/// `value` says, may plainly be no refusal: `Ok(())`, `Ok(true)`, `()` or
-/// `true`. A method gives it where its value is an error, itself or as what a
-/// closure answers, at once or later.
-fn allows(expr: &syn::Expr, value: bool) -> bool {
-    let within = |block: &syn::Block| {
-        let last = block.stmts.len().saturating_sub(1);
-        let mut stmts = block.stmts.iter().enumerate();
-        stmts.any(|(place, stmt)| {
-            matches!(stmt, syn::Stmt::Expr(expr, semicolon)
-                if allows(expr, value && place == last && semicolon.is_none()))
-        })
+/// Whether what `expr` gives may plainly be no refusal: `Ok(())`, `Ok(true)`,
+/// `()` or `true`. A method gives it where its value is an error, itself or as
+/// what a closure answers, at once or later.
+fn allows(expr: &syn::Expr) -> bool {
+    /// Whether a `return` gives such a one.
+    struct Returned(bool);
+    impl<'ast> Visit<'ast> for Returned {
+        fn visit_expr_return(&mut self, returned: &'ast syn::ExprReturn) {
+            self.0 |= returned.expr.as_deref().is_some_and(allows);
+        }
+
+        // What these return is their own answer.
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+    }
+    let mut returned = Returned(false);
+    let within = |block: &syn::Block| match block.stmts.last() {
+        Some(syn::Stmt::Expr(last, None)) => allows(last),
+        _ => false,
     };
     match expr {
-        syn::Expr::Closure(closure) => allows(&closure.body, true),
+        syn::Expr::Paren(inner) => allows(&inner.expr),
+        syn::Expr::Closure(closure) => {
+            returned.visit_expr(&closure.body);
+            returned.0 || allows(&closure.body)
+        }
+        syn::Expr::Async(later) => {
+            returned.visit_block(&later.block);
+            returned.0 || within(&later.block)
+        }
         syn::Expr::Block(block) => within(&block.block),
         syn::Expr::If(branch) => {
             let otherwise = branch.else_branch.as_ref();
-            within(&branch.then_branch)
-                || otherwise.is_some_and(|(_, otherwise)| allows(otherwise, value))
+            within(&branch.then_branch) || otherwise.is_some_and(|(_, otherwise)| allows(otherwise))
         }
-        syn::Expr::Match(matched) => matched.arms.iter().any(|arm| allows(&arm.body, value)),
-        syn::Expr::Return(returned) => returned
-            .expr
-            .as_deref()
-            .is_some_and(|expr| allows(expr, true)),
-        _ if !value => false,
-        syn::Expr::Async(later) => within(&later.block),
+        syn::Expr::Match(matched) => matched.arms.iter().any(|arm| allows(&arm.body)),
         syn::Expr::Tuple(nothing) => nothing.elems.is_empty(),
         syn::Expr::Lit(literal) => matches!(&literal.lit, syn::Lit::Bool(it) if it.value),
         // `ready(…)` and `ok(…)` are the futures crates'.
         _ => ["Ok", "ok", "ready"]
             .iter()
-            .any(|name| given_to(name, expr).is_some_and(|held| allows(held, true))),
+            .any(|name| given_to(name, expr).is_some_and(allows)),
+    }
+}
+
+/// Whether `expr` is what the `Authorizer` answers, itself or as a method hands
+/// it on: `self.authorizer.authorize(…).await.map_err(hide)`.
+fn asks(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Paren(inner) => asks(&inner.expr),
+        syn::Expr::Await(later) => asks(&later.base),
+        syn::Expr::MethodCall(call) => {
+            let name = name_of(&call.method);
+            ASKS.contains(&name.as_str())
+                || HANDS_ON.contains(&name.as_str()) && asks(&call.receiver)
+        }
+        _ => ASKS.iter().any(|name| given_to(name, expr).is_some()),
     }
 }
 
@@ -3886,37 +3991,65 @@ fn read_by(expr: &syn::Expr) -> Option<Vec<&syn::Expr>> {
 /// The names, the literals and the operators of `expr`, in turn, by which the
 /// check tells whether two branches of a body give the same. Those of `()` are
 /// none.
-fn spelled(expr: &syn::Expr) -> Vec<String> {
-    struct Words(Vec<String>);
+fn spelled(expr: &syn::Expr) -> Vec<Word> {
+    use proc_macro2::{TokenStream, TokenTree};
+    struct Words(Vec<Word>);
+    impl Words {
+        fn other(&mut self, word: impl ToString) {
+            self.0.push(Word::Other(word.to_string()));
+        }
+
+        /// Those of what a macro is given, which may name what the branch binds.
+        fn given(&mut self, tokens: TokenStream) {
+            for token in tokens {
+                match token {
+                    TokenTree::Group(group) => {
+                        self.other(format!("{:?}", group.delimiter()));
+                        self.given(group.stream());
+                        self.other("end");
+                    }
+                    TokenTree::Ident(ident) => self.0.push(Word::Name(name_of(&ident))),
+                    TokenTree::Punct(_) | TokenTree::Literal(_) => self.other(token),
+                }
+            }
+        }
+    }
     impl<'ast> Visit<'ast> for Words {
+        fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+            match path.path.get_ident() {
+                Some(name) => self.0.push(Word::Name(name_of(name))),
+                None => syn::visit::visit_expr_path(self, path),
+            }
+        }
+
         fn visit_ident(&mut self, ident: &'ast syn::Ident) {
-            self.0.push(name_of(ident));
+            self.other(name_of(ident));
         }
 
         fn visit_index(&mut self, place: &'ast syn::Index) {
-            self.0.push(place.index.to_string());
+            self.other(place.index);
         }
 
         fn visit_lit(&mut self, literal: &'ast syn::Lit) {
-            self.0.push(match literal {
-                syn::Lit::Bool(it) => it.value.to_string(),
-                syn::Lit::Int(it) => it.to_string(),
-                syn::Lit::Str(it) => it.value(),
+            match literal {
+                syn::Lit::Bool(it) => self.other(it.value),
+                syn::Lit::Int(it) => self.other(it),
+                syn::Lit::Str(it) => self.other(format!("{:?}", it.value())),
                 // Of another, where it stands, as if it were no other's.
-                other => format!("{:?}", other.span().start()),
-            });
+                other => self.other(format!("{:?}", other.span().start())),
+            }
         }
 
         fn visit_bin_op(&mut self, op: &'ast syn::BinOp) {
-            self.0.push(format!("{:?}", std::mem::discriminant(op)));
+            self.other(format!("{:?}", std::mem::discriminant(op)));
         }
 
         fn visit_un_op(&mut self, op: &'ast syn::UnOp) {
-            self.0.push(format!("{:?}", std::mem::discriminant(op)));
+            self.other(format!("{:?}", std::mem::discriminant(op)));
         }
 
         fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            self.0.push(mac.tokens.to_string());
+            self.given(mac.tokens.clone());
             syn::visit::visit_macro(self, mac);
         }
     }
@@ -3970,10 +4103,8 @@ fn led_to(chosen: Option<Option<bool>>, side: bool) -> Option<bool> {
 /// for what that gives, as [`led_to`] says: `&&` does only where the other
 /// holds, and `||` only where the other does not, as a `cfg!` there may choose.
 fn depends_on(both: &syn::ExprBinary, side: &syn::Expr) -> Option<bool> {
-    let needs = match both.op {
-        syn::BinOp::And(_) | syn::BinOp::BitAnd(_) => true,
-        syn::BinOp::Or(_) | syn::BinOp::BitOr(_) => false,
-        _ => return Some(true),
+    let Some(needs) = joins(&both.op) else {
+        return Some(true);
     };
     let other = if std::ptr::eq(side, &*both.left) {
         &both.right
@@ -3981,6 +4112,16 @@ fn depends_on(both: &syn::ExprBinary, side: &syn::Expr) -> Option<bool> {
         &both.left
     };
     led_to(chosen(other), needs)
+}
+
+/// Whether `op`, on two conditions, gives that both hold, as `&&` and `&` do,
+/// or else that either does, if it does one of the two.
+fn joins(op: &syn::BinOp) -> Option<bool> {
+    match op {
+        syn::BinOp::And(_) | syn::BinOp::BitAnd(_) => Some(true),
+        syn::BinOp::Or(_) | syn::BinOp::BitOr(_) => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether `op` changes its left side by its right one, as `+=` does.
@@ -4049,6 +4190,66 @@ fn drops_in(place: &syn::Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// Adds to `places` each name that `pattern` binds, with the part that it takes
+/// of the value which is at `at`, as `.1` and `.1.Ok.0` for the `order` of
+/// `(_, order)` and `(_, Ok(order))`.
+fn places_in(pattern: &syn::Pat, at: &str, places: &mut BTreeMap<String, BTreeSet<String>>) {
+    let mut within = |of: &str, parts: &syn::punctuated::Punctuated<syn::Pat, syn::Token![,]>| {
+        let rest = parts
+            .iter()
+            .position(|part| matches!(part, syn::Pat::Rest(_)));
+        for (place, part) in parts.iter().enumerate() {
+            // Those after a `..` count from the last.
+            let place = match rest {
+                Some(rest) if place > rest => format!("-{}", parts.len() - place),
+                _ => place.to_string(),
+            };
+            places_in(part, &format!("{at}.{of}{place}"), places);
+        }
+    };
+    // Another variant's part is another.
+    let of = |path: &syn::Path| {
+        let last = path.segments.last();
+        last.map_or(String::new(), |last| name_of(&last.ident) + ".")
+    };
+    match stripped(pattern) {
+        syn::Pat::Ident(ident) => {
+            // A constant's name and a variant's, `None`, bind nothing.
+            let name = name_of(&ident.ident);
+            if !name.starts_with(char::is_uppercase) {
+                places.entry(name).or_default().insert(at.to_owned());
+            }
+            if let Some((_, inner)) = &ident.subpat {
+                places_in(inner, at, places);
+            }
+        }
+        syn::Pat::Tuple(parts) => within("", &parts.elems),
+        syn::Pat::Slice(parts) => within("", &parts.elems),
+        syn::Pat::TupleStruct(parts) => within(&of(&parts.path), &parts.elems),
+        syn::Pat::Struct(parts) => {
+            for field in &parts.fields {
+                let at = format!("{at}.{}{}", of(&parts.path), member(&field.member));
+                places_in(&field.pat, &at, places);
+            }
+        }
+        syn::Pat::Or(cases) => {
+            for case in &cases.cases {
+                places_in(case, at, places);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The name that `pattern` gives the whole of its value, as `other` and `other
+/// @ Err(_)` do, but for a constant's, `LATE`, and a variant's, `None`.
+fn names_all(pattern: &syn::Pat) -> Option<String> {
+    let syn::Pat::Ident(ident) = stripped(pattern) else {
+        return None;
+    };
+    Some(name_of(&ident.ident)).filter(|name| !name.starts_with(char::is_uppercase))
 }
 
 /// The name of a field: its place, as `0`, where it has none.
@@ -4428,9 +4629,11 @@ impl Calls<'_> {
                 error: self.of_an_argument().error,
                 other: Heed::Drops,
             },
-            // Where it is an error, the body goes on with what these give.
-            "or" | "or_else" | "unwrap_or" | "unwrap_or_else"
-                if call.args.first().is_some_and(|given| allows(given, true)) =>
+            // Where it is an error, the body goes on with what these give, or
+            // with nothing, the default of all that the `Authorizer`'s holds.
+            "map_or" | "map_or_else" | "or" | "or_else" | "unwrap_or" | "unwrap_or_else"
+            | "unwrap_or_default"
+                if call.args.first().map_or(asks(&call.receiver), allows) =>
             {
                 Fate {
                     error: Heed::Drops,
@@ -4505,19 +4708,49 @@ impl Calls<'_> {
             self.given(&parts, element);
         }
         if count == 0 {
+            let cases: Vec<Case<'_>> = cases.iter().map(|case| self.told(case)).collect();
             self.value(expr, taken_by(&cases));
+        }
+    }
+
+    /// `case`, with its ways told apart by whether the value is an error, where
+    /// it is an arm that gives the whole of that a name, as `other => other?`.
+    fn told<'a>(&self, case: &Case<'a>) -> Case<'a> {
+        let named = case.pattern.and_then(names_all);
+        let (Some(name), Some((arm, place))) = (named, case.arm) else {
+            return case.clone();
+        };
+        let within = bound_in(|bound| bound.visit_expr(&arm.body));
+        if within.takes(&name) {
+            return case.clone();
+        }
+        let where_an_error = |error| {
+            let answer = Some((name.as_str(), error));
+            self.ways_of(arm, Place { answer, ..place }).of(arm)
+        };
+        Case {
+            ways: where_an_error(false),
+            refused: Some(where_an_error(true)),
+            ..case.clone()
         }
     }
 
     /// The ways through `expr`, a branch of the body or a part of one, which
     /// stands at `place`.
-    fn ways(&self, expr: &syn::Expr, place: Place) -> Ways {
+    fn ways(&self, expr: &syn::Expr, place: Place<'_>) -> Ways {
         use syn::Expr;
         let read = |expr: &Expr| self.ways(expr, place.with(None));
         // What the body does with an error that is given there, if it does
         // anything.
         let error = place.fate.map(|fate| fate.error);
         let error = error.filter(|heed| *heed != Heed::Drops);
+        // Of the answer that has a name there, the case says which it is.
+        if let Some(refused) = place.answers(expr) {
+            return match error.filter(|_| refused) {
+                Some(heed) => Ways::failing(heed),
+                None => self.gives(expr, place),
+            };
+        }
         let ways = match expr {
             // The value of these is that of a part of them.
             Expr::Paren(inner) => self.ways(&inner.expr, place),
@@ -4534,12 +4767,12 @@ impl Calls<'_> {
             }
             // A loop, as if it ran.
             Expr::ForLoop(looped) => {
-                read(&looped.expr).then(self.ways_in(&looped.body, Place::LOOPED))
+                read(&looped.expr).then(self.ways_in(&looped.body, place.in_a_loop()))
             }
             Expr::While(looped) => {
-                read(&looped.cond).then(self.ways_in(&looped.body, Place::LOOPED))
+                read(&looped.cond).then(self.ways_in(&looped.body, place.in_a_loop()))
             }
-            Expr::Loop(looped) => self.ways_in(&looped.body, Place::LOOPED),
+            Expr::Loop(looped) => self.ways_in(&looped.body, place.in_a_loop()),
             Expr::Break(out) if place.looped && out.label.is_none() => {
                 out.expr.as_deref().map_or_else(Ways::on, read)
             }
@@ -4551,18 +4784,22 @@ impl Calls<'_> {
                     .map_or_else(Ways::on, |given| self.ways(given, answered))
                     .out()
             }
-            Expr::Try(tried) => {
-                // It goes on with what that holds otherwise.
-                let other = if place.drops() {
-                    Heed::Drops
-                } else {
-                    Heed::Heeds
-                };
-                let error = self.block.error;
-                self.ways(&tried.expr, place.with(Some(Fate { error, other })))
-                    .or(Ways::failing(error))
-                    .then(self.gives(expr, place))
-            }
+            Expr::Try(tried) => match place.answers(&tried.expr) {
+                Some(true) => Ways::failing(self.block.error),
+                Some(false) => Ways::on(),
+                None => {
+                    // It goes on with what that holds otherwise.
+                    let other = if place.drops() {
+                        Heed::Drops
+                    } else {
+                        Heed::Heeds
+                    };
+                    let error = self.block.error;
+                    self.ways(&tried.expr, place.with(Some(Fate { error, other })))
+                        .or(Ways::failing(error))
+                        .then(self.gives(expr, place))
+                }
+            },
             Expr::Macro(mac) if self.logs(&mac.mac) => Ways::on(),
             Expr::Macro(mac) if self.reads(&mac.mac) => self.gives(expr, place),
             // `_` drops what it is given.
@@ -4589,14 +4826,21 @@ impl Calls<'_> {
     }
 
     /// The way to the end of `expr`, which reads what it gives at `place`.
-    fn gives(&self, expr: &syn::Expr, place: Place) -> Ways {
+    fn gives(&self, expr: &syn::Expr, place: Place<'_>) -> Ways {
         let mut ways = Ways::on();
         let Some(fate) = place.fate else { return ways };
+        // An answer that is no refusal is an `Ok(())`, whatever its name is.
+        let answered = place.answers(expr) == Some(false);
         // Anything but an `Ok(…)` may be an error.
-        let ok = given_to("Ok", expr).is_some();
+        let ok = answered || given_to("Ok", expr).is_some();
         let given = if ok { fate.other } else { fate.error };
         if given != Heed::Drops {
-            ways.goes_on = BTreeSet::from([spelled(expr)]);
+            let words = if answered {
+                vec![Word::Name("Ok".to_owned())]
+            } else {
+                spelled(expr)
+            };
+            ways.goes_on = BTreeSet::from([words]);
         }
         // Of an `Ok(…)` with which it ends, or of which it looks at the error
         // alone, it learns nothing.
@@ -4605,7 +4849,7 @@ impl Calls<'_> {
     }
 
     /// Those from the start of `block`, which stands at `place`, to its end.
-    fn ways_in(&self, block: &syn::Block, place: Place) -> Ways {
+    fn ways_in(&self, block: &syn::Block, place: Place<'_>) -> Ways {
         let dropped = place.with(Some(Fate::DROPPED));
         let mut stmts = block.stmts.iter().peekable();
         let mut ways = Ways::on();
@@ -4635,7 +4879,7 @@ impl Calls<'_> {
     }
 
     /// Those of `arm`, of a `match` at `place`, from its guard on.
-    fn ways_of(&self, arm: &syn::Arm, place: Place) -> Ways {
+    fn ways_of(&self, arm: &syn::Arm, place: Place<'_>) -> Ways {
         let guard = arm.guard.as_ref();
         guard
             .map_or_else(Ways::on, |(_, guard)| self.ways(guard, place.with(None)))
@@ -4644,7 +4888,7 @@ impl Calls<'_> {
 
     /// Those of what `branch`, at `place`, does where its condition does not
     /// hold.
-    fn ways_else(&self, branch: &syn::ExprIf, place: Place) -> Ways {
+    fn ways_else(&self, branch: &syn::ExprIf, place: Place<'_>) -> Ways {
         let otherwise = branch.else_branch.as_ref();
         otherwise.map_or_else(Ways::on, |(_, otherwise)| self.ways(otherwise, place))
     }
@@ -4667,28 +4911,33 @@ impl Calls<'_> {
             // Of a truth value, `!` is the only one that an ask may be under.
             syn::Expr::Unary(not) => self.tested(&not.expr, otherwise, then),
             syn::Expr::Let(binding) => self.binding(binding, then, otherwise),
-            syn::Expr::Binary(both)
-                if matches!(both.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) =>
-            {
-                // Where the one before `&&` holds, or that before `||` does
-                // not, the other decides, unless it is the same in each build.
-                let and = matches!(both.op, syn::BinOp::And(_));
-                let either = match chosen(&both.right) {
-                    Some(Some(_)) => None,
-                    _ => Some(
-                        self.ways(&both.right, Place::READ)
-                            .then(then.clone().or(otherwise.clone())),
-                    ),
-                };
-                let either = either.as_ref();
-                let holds = either.filter(|_| and).unwrap_or(then);
-                let fails = either.filter(|_| !and).unwrap_or(otherwise);
-                self.where_led(depends_on(both, &both.left), |calls| {
-                    calls.tested(&both.left, holds, fails);
-                });
-                self.where_led(depends_on(both, &both.right), |calls| {
-                    calls.tested(&both.right, then, otherwise);
-                });
+            syn::Expr::Binary(both) if joins(&both.op).is_some() => {
+                let and = joins(&both.op) == Some(true);
+                // `&&` and `||` come to the second only where it decides, and
+                // `&` and `|` run both.
+                let lazy = matches!(both.op, syn::BinOp::And(_) | syn::BinOp::Or(_));
+                for (side, other, leaves) in [
+                    (&both.left, &both.right, true),
+                    (&both.right, &both.left, !lazy),
+                ] {
+                    // Where one that must hold does, or one that may does not,
+                    // the other decides, unless it is the same in each build.
+                    let decides = leaves && !matches!(chosen(other), Some(Some(_)));
+                    let either = decides.then(|| {
+                        let ways = then.clone().or(otherwise.clone());
+                        if lazy {
+                            self.ways(other, Place::READ).then(ways)
+                        } else {
+                            ways
+                        }
+                    });
+                    let either = either.as_ref();
+                    let holds = either.filter(|_| and).unwrap_or(then);
+                    let fails = either.filter(|_| !and).unwrap_or(otherwise);
+                    self.where_led(depends_on(both, side), |calls| {
+                        calls.tested(side, holds, fails);
+                    });
+                }
             }
             syn::Expr::MethodCall(call)
                 if ["is_err", "is_ok"].contains(&name_of(&call.method).as_str()) =>
@@ -4724,6 +4973,8 @@ impl Calls<'_> {
             guarded: false,
             partly: false,
             ways: ways.clone(),
+            refused: None,
+            arm: None,
         };
         self.given(
             &[case(Some(&binding.pat), then), case(None, otherwise)],
@@ -4817,6 +5068,8 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                         guarded: false,
                         partly: false,
                         ways: Ways::acting(),
+                        refused: None,
+                        arm: None,
                     };
                     let otherwise = init.diverge.as_ref().map(|(_, otherwise)| Case {
                         pattern: None,
@@ -4969,10 +5222,9 @@ impl<'ast> Visit<'ast> for Calls<'_> {
             .collect();
         let origin = self.origin(&matched.expr);
         let place = Place::of(self.fate);
-        let bound = bound_in(|bound| bound.visit_expr_match(matched));
         let ways: Vec<Ways> = arms
             .iter()
-            .map(|arm| self.ways_of(arm, place).apart(&bound))
+            .map(|arm| self.ways_of(arm, place).of(arm))
             .collect();
         let cases: Vec<Case<'_>> = arms
             .iter()
@@ -4984,6 +5236,8 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                 guarded: taken(arm).is_none(),
                 partly: false,
                 ways: ways.clone(),
+                refused: None,
+                arm: Some((*arm, place)),
             })
             .collect();
         self.given(&cases, &matched.expr);
@@ -4996,7 +5250,7 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                     // Where it does not hold, one of those after it may.
                     let after = ways.iter().skip(before + 1).cloned();
                     let after = after.fold(Ways::default(), Ways::or);
-                    let then = calls.ways(&arm.body, place).apart(&bound);
+                    let then = calls.ways(&arm.body, place).of(arm);
                     calls.tested(guard, &then, &after);
                 }
                 calls.where_led(Some(taken(arm) != Some(None)), |calls| {

@@ -205,6 +205,9 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
         ("impl Caller for Option<Session> {", "Option<Session>"),
         ("impl Caller for std::sync::Arc<Session> {", "Arc<Session>"),
         ("impl Caller for Vec<Option<self::Session>> {", "&[Session]"),
+        ("impl Caller for &Session {", "&Session"),
+        ("impl<'a> Caller for &'a mut Session {", "&mut Session"),
+        ("impl Caller for [Session] {", "&[Session]"),
         ("impl<T> Caller for Request<T> {", "&Request<u64>"),
         ("type Held = Option<Uuid>;\nimpl Caller for Held {", "Held"),
         (

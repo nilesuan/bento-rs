@@ -121,7 +121,7 @@ struct Items<'a> {
     names: Vec<(String, Meaning<'a>)>,
     /// What each type gives with the methods of an `impl` of it:
     /// [`Meaning::Answers`].
-    impls: Vec<(&'a syn::TypePath, Meaning<'a>)>,
+    impls: Vec<(&'a syn::Type, Meaning<'a>)>,
     /// What each glob `use` brings in the names of, by its path.
     globs: Vec<Vec<String>>,
     modules: BTreeSet<String>,
@@ -185,10 +185,8 @@ impl<'a> Visit<'a> for Items<'a> {
                     }
                     _ => None,
                 });
-                if let syn::Type::Path(ty) = &*block.self_ty {
-                    let answers = Meaning::Answers(answers.collect());
-                    self.impls.push((ty, answers));
-                }
+                let answers = Meaning::Answers(answers.collect());
+                self.impls.push((&block.self_ty, answers));
             }
             syn::Item::Mod(module) => {
                 self.modules.insert(name_of(&module.ident));
@@ -357,7 +355,7 @@ impl Names {
                 declared: &declared,
                 found: &mut gives_it,
             };
-            types.visit_type_path(ty);
+            types.visit_type(ty);
         }
         gives_it.extend(leading(&mentioned(false), |name| holds(&gives_it, name)));
         let mut names = Self {
