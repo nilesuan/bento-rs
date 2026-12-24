@@ -179,25 +179,39 @@ mod binary {
         )
     }
 
-    /// Waits until the metrics have the gauges of what waits.
-    fn wait_for_gauges(collector: &Collector) {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        for gauge in [
+    /// Waits for metrics that say what waits, and how full the pool of
+    /// `database` is, by its variable and never by anything of its URL.
+    fn wait_for_gauges(collector: &Collector, database: &Database) {
+        let names = [
             "jobs.due.count",
             "jobs.due.longest_wait",
             "jobs.dead.count",
             "notifications.pending.count",
             "notifications.pending.longest_wait",
-        ] {
-            while !collector
-                .exports()
-                .iter()
-                .any(|export| export.path == "/v1/metrics" && contains(&export.body, gauge))
-            {
-                assert!(Instant::now() < deadline, "{gauge} never came");
-                thread::sleep(Duration::from_millis(100));
+            "db.client.connection.count",
+            "db.client.connection.limit",
+            "DATABASE_URL",
+        ];
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let export = loop {
+            let exports = collector.exports();
+            let complete = exports.iter().find(|export| {
+                export.path == "/v1/metrics"
+                    && names.iter().all(|name| contains(&export.body, name))
+            });
+            if let Some(export) = complete {
+                break export.clone();
             }
-        }
+            assert!(Instant::now() < deadline, "{names:?} never came together");
+            thread::sleep(Duration::from_millis(100));
+        };
+
+        let (_, name) = database.url.rsplit_once('/').expect("a database's name");
+        assert!(!contains(&export.body, name));
+        // The pools come first, so they are read before the gauges, which
+        // take connections of theirs.
+        let rest = after(&export.body, "db.client.connection.limit").expect("it is there");
+        assert!(contains(rest, "jobs.due.count"));
     }
 
     #[test]
@@ -267,12 +281,12 @@ mod binary {
             assert!(Instant::now() < deadline, "the request's span never came");
             thread::sleep(Duration::from_millis(100));
         }
-        wait_for_gauges(&collector);
+        wait_for_gauges(&collector, &database);
     }
 
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
-    fn a_process_that_only_runs_jobs_exports_the_gauges_of_what_waits_too() {
+    fn a_process_that_only_runs_jobs_exports_the_gauges_too() {
         let database = Database::create(
             "telemetry_work",
             &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
@@ -280,6 +294,6 @@ mod binary {
         let collector = Collector::start();
         let _worker = start("work", free_port(), &database, &collector);
 
-        wait_for_gauges(&collector);
+        wait_for_gauges(&collector, &database);
     }
 }

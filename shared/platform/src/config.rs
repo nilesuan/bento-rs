@@ -1110,6 +1110,30 @@ impl Config {
         replica && !self.database.read_your_writes.is_zero()
     }
 
+    /// Each database that a module uses, once, however many variables name
+    /// its URL: it has one pool, whatever they are. The variable given names
+    /// that pool in errors and in metrics: the central one where several
+    /// name the URL, or else the first of them by the alphabet (ADR 0113).
+    /// They come in the same order.
+    pub fn databases(&self) -> Vec<&Endpoint> {
+        let central = [&self.database.central.writer, &self.database.central.reader];
+        let mut used: Vec<_> = self
+            .modules
+            .values()
+            .flat_map(|module| [&module.database.writer, &module.database.reader])
+            .collect();
+        used.sort_by(|one, other| one.variable.cmp(&other.variable));
+
+        let mut databases: Vec<&Endpoint> = Vec::new();
+        for named in central.into_iter().chain(used.iter().copied()) {
+            let in_use = used.iter().any(|one| one.url == named.url);
+            if in_use && !databases.iter().any(|known| known.url == named.url) {
+                databases.push(named);
+            }
+        }
+        databases
+    }
+
     /// The settings that would put a secret on the network in clear, to a
     /// host off this machine, each named once, in the order of their names:
     /// the URL of each cache server that a module uses, or that keeps
@@ -2413,6 +2437,46 @@ mod tests {
                 endpoint("FILES_DATABASE_URL", "postgres://files/app"),
                 endpoint("FILES_DATABASE_READ_URL", "postgres://files-replica/app"),
             )
+        );
+    }
+
+    /// Each has one pool, which goes by the variable.
+    #[test]
+    fn a_database_goes_by_the_central_variable_or_the_first_by_the_alphabet() {
+        let databases = |vars: &[(&str, &str)]| -> Vec<Endpoint> {
+            let config = config(&[&[DATABASE, SECRET], vars].concat()).unwrap();
+            config.databases().into_iter().cloned().collect()
+        };
+        let (central, replica) = (DATABASE.1, "postgres://replica/app");
+        let own = "postgres://own/app";
+
+        assert_eq!(databases(&[]), [endpoint("DATABASE_URL", central)]);
+        assert_eq!(
+            databases(&[
+                ("DATABASE_READ_URL", replica),
+                ("FILES_DATABASE_URL", central),
+                ("FILES_DATABASE_READ_URL", replica),
+            ]),
+            [
+                endpoint("DATABASE_URL", central),
+                endpoint("DATABASE_READ_URL", replica)
+            ],
+        );
+        // No module uses the central one.
+        assert_eq!(
+            databases(&[("ORDERS_DATABASE_URL", own), ("FILES_DATABASE_URL", own)]),
+            [endpoint("FILES_DATABASE_URL", own)],
+        );
+        // None through the central variable, which names it all the same.
+        assert_eq!(
+            databases(&[
+                ("ORDERS_DATABASE_URL", own),
+                ("FILES_DATABASE_URL", central)
+            ]),
+            [
+                endpoint("DATABASE_URL", central),
+                endpoint("ORDERS_DATABASE_URL", own)
+            ],
         );
     }
 

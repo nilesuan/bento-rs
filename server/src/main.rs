@@ -64,7 +64,7 @@ use server::{
     App, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, Modules, RequestCounters,
     RequestLimits, SetRollout, Settings, Sweeper, Worker, check_attempt_script,
     check_eviction_policy, check_request_script, check_revocation_reads, check_revocation_script,
-    migrations, module_names, report_backlogs, route_limits, routes, seed,
+    migrations, module_names, report_backlogs, report_pools, route_limits, routes, seed,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use uuid::Uuid;
@@ -385,11 +385,11 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
             // `serve` before its workers, or anything else, start.
             let request_limits = request_limits(config, &resources).await?;
             let modules = modules(config, &resources, &command).await?;
-            serve(modules, resources, config, request_limits).await
+            serve(modules, Arc::new(resources), config, request_limits).await
         }
         Command::Work => {
             let modules = modules(config, &resources, &command).await?;
-            work(&modules, resources, config).await
+            work(&modules, Arc::new(resources), config).await
         }
     }
 }
@@ -602,7 +602,7 @@ async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::R
 /// answer, or the job worker has not reached its queue yet or could not the
 /// last time it tried. Readiness answers 503 from the signal on, and the
 /// probes are answered until the workers have stopped.
-async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyhow::Result<()> {
+async fn work(modules: &Modules, resources: Arc<Resources>, config: &Config) -> anyhow::Result<()> {
     // Bound before the workers start, so that a port in use stops the
     // command before it claims anything.
     let listener = match config.workers.health_port {
@@ -615,12 +615,13 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
         }
         None => None,
     };
+    report_pools(&resources);
     report_backlogs(modules);
     // Before the workers start, so that a signal from then on stops them.
     let shutdown = shutdown_signal();
     let (stop, stopped) = watch::channel(false);
     let (workers, heartbeats) = start_workers(modules, config, &stopped);
-    let health = Health::new(Some(Arc::new(resources)), heartbeats);
+    let health = Health::new(Some(resources), heartbeats);
     let (probes_done, probes_stop) = watch::channel(false);
     let probes = listener.map(|(addr, listener)| {
         tracing::info!(%addr, "answering the health probes");
@@ -729,7 +730,7 @@ async fn request_limits(config: &Config, resources: &Resources) -> anyhow::Resul
 /// SIGTERM.
 async fn serve(
     modules: Modules,
-    resources: Resources,
+    resources: Arc<Resources>,
     config: &Config,
     request_limits: RequestLimits,
 ) -> anyhow::Result<()> {
@@ -742,6 +743,7 @@ async fn serve(
         );
     }
 
+    report_pools(&resources);
     // Whether or not this process runs jobs: more and more wait just when
     // none does.
     report_backlogs(&modules);
@@ -765,7 +767,7 @@ async fn serve(
             windows.window()
         );
     }
-    let health = Health::new(Some(Arc::new(resources)), Vec::new());
+    let health = Health::new(Some(resources), Vec::new());
 
     let client_ip = match &config.http.client_ip_header {
         None => ClientIp::Peer,

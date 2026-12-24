@@ -34,8 +34,9 @@ use opentelemetry_sdk::{
     },
     trace::{InMemorySpanExporter, SdkTracerProvider, SpanData},
 };
+use platform::{config::Config, resources::Resources};
 use serde_json::json;
-use server::{CountedFlags, Handlers, Worker, report_backlogs};
+use server::{CountedFlags, Handlers, Worker, report_backlogs, report_pools};
 use tracing_subscriber::layer::SubscriberExt;
 use users_domain::{
     authorization::{ALL_USERS, LIST_USERS},
@@ -192,6 +193,15 @@ async fn do_what_is_recorded() {
     worker.run_due().await;
     // How many jobs and emails wait, and how many jobs are dead.
     report_backlogs(app.modules());
+    // How full the pool of a database is, to which nothing connects.
+    let config = Config::from_lookup(&["orders"], |name| match name {
+        "DATABASE_URL" => Some("postgres://localhost/app".to_owned()),
+        "AUTH_JWT_SECRET" => Some("a-secret-of-at-least-thirty-two-bytes".to_owned()),
+        _ => None,
+    })
+    .expect("a valid configuration");
+    let resources = Resources::new(&config).expect("a pool");
+    report_pools(&Arc::new(resources));
 
     // A request that the server fails: a readiness check while it stops.
     app.begin_stopping();
