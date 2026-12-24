@@ -14,7 +14,6 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use crate::{affected::git, migrations};
@@ -216,9 +215,8 @@ fn toml_value(line: &str, key: &str) -> Option<String> {
 
 /// The `origin` remote as an `https://` URL without credentials or `.git`.
 fn origin_url(root: &Path) -> Option<String> {
-    let output = Command::new("git")
+    let output = crate::git_command(root)
         .args(["remote", "get-url", "origin"])
-        .current_dir(root)
         .output()
         .ok()?;
     if !output.status.success() {
@@ -244,9 +242,8 @@ fn normalize_remote(url: &str) -> Option<String> {
 
 /// The files that git tracks, but for those that keep the template's name.
 fn files_to_rename(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let output = Command::new("git")
+    let output = crate::git_command(root)
         .args(["ls-files", "-z"])
-        .current_dir(root)
         .output()
         .map_err(|err| format!("could not run git: {err}"))?;
     if !output.status.success() {

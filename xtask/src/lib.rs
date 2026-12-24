@@ -58,6 +58,29 @@ pub(crate) fn cargo(root: &Path) -> Command {
     command
 }
 
+/// Git, to run in `root`, on the repository that `root` is in.
+///
+/// Git takes the repository that its environment names, wherever it runs, and
+/// that of a hook names the one the hook is for: in a linked worktree, with
+/// `GIT_DIR`. When a hook ran `cargo test`, the tests that make repositories
+/// of their own committed to the developer's. Git's settings may be in the
+/// environment too, such as that `root` is safe to read, so those stay.
+pub(crate) fn git_command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(root);
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
 /// A folder of a test's own, made afresh so that nothing else's is touched,
 /// and removed when the test ends, even when it fails. Its name is unique
 /// among the tests that run at once.
