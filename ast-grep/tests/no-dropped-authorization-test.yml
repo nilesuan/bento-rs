@@ -86,6 +86,7 @@ invalid:
   - _ = self.authorizer.authorize(actor, &request).await;
   - drop(self.authorizer.authorize(actor, &request).await);
   - std::mem::drop(self.authorizer.authorize(actor, &request).await);
+  - std::mem::forget(self.authorizer.authorize(actor, &request).await);
   - self.authorizer.authorize(actor, &request).await.ok();
   - self.authorizer.authorize(actor, &request).await.unwrap_or_default();
   - |

@@ -82,12 +82,12 @@ rule:
               regex: ^_$
           # `X.ok();`
           - kind: expression_statement
-          # `drop(X)`
+          # `drop(X)`, `std::mem::forget(X)`
           - kind: arguments
             inside:
               kind: call_expression
               has:
                 field: function
-                regex: (^|::\s*)drop$
+                regex: (^|::\s*)(drop|forget)$
     - not:
         matches: in-tests
