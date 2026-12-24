@@ -162,7 +162,10 @@ mod tests {
         let second = list.execute(&actor, next.unwrap()).await.unwrap();
 
         let emails = |page: &Page<UserView>| -> Vec<String> {
-            page.items().iter().map(|user| user.email.clone()).collect()
+            page.items()
+                .iter()
+                .map(|user| user.email.to_string())
+                .collect()
         };
         assert_eq!(emails(&first), ["newer@example.com"]);
         assert_eq!(emails(&second), ["older@example.com"]);
