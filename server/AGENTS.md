@@ -53,7 +53,8 @@ tests/commands.rs      serve and work stop at start where they cannot store file
                        and before its workers start with APP_RATE_LIMIT_WINDOW_SECS out of range;
                        processes that migrate at once take turns; grant-role takes an id, and refuses an address;
                        migrations lists what has run, and runs none; dead-jobs never migrates, and needs RabbitMQ only to retry;
-                       set-rollout never migrates, and needs neither RabbitMQ nor the provider
+                       set-rollout never migrates, and needs neither RabbitMQ nor the provider;
+                       no command starts on a database at another isolation level
 tests/mail_transport.rs  a start that sends no email does not warn of MAIL_TRANSPORT=log; each but migrate warns, once,
                        of an http APP_WEB_URL off this machine
 tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue;
