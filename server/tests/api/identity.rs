@@ -75,7 +75,7 @@ async fn nobody_signs_up_with_an_address_that_only_looks_like_someones() {
 }
 
 #[tokio::test]
-async fn a_name_never_disguises_the_address_after_it() {
+async fn a_name_loses_what_would_turn_the_address_after_it_around() {
     let app = TestApp::in_memory().await;
     // From U+202E on, a line reads from right to left: after this name, the
     // address reads as `ada.lovelace@example.com`.

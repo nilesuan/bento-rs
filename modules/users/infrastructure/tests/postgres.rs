@@ -26,7 +26,7 @@ mod postgres {
     async fn a_name_that_an_earlier_release_stored_still_loads(pool: PgPool) {
         for (stored, read) in [
             // Earlier releases accepted U+2028 and U+2029 inside a name, and
-            // kept the characters that turn the text after them around.
+            // kept the characters that control the direction of text.
             ("Ada\u{2028}Lovelace", "Ada Lovelace"),
             ("Ada\u{202e}", "Ada"),
             ("\u{202e}", "\u{fffd}"),

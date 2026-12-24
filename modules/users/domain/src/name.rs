@@ -3,11 +3,12 @@ use crate::UserError;
 /// A display name: trimmed, 1 to [`UserName::MAX_CHARS`] characters, with no
 /// control character and no line break, U+2028 and U+2029 included.
 ///
-/// None of Unicode's direction embeddings, overrides and isolates is kept in
-/// one: they are taken out. They change how the text after them reads too, up
-/// to the end of its paragraph, and an address is often shown after its
-/// user's name: after U+202E RIGHT-TO-LEFT OVERRIDE,
-/// `moc.elpmaxe@ecalevol.ada` reads as `ada.lovelace@example.com` (ADR 0127).
+/// The characters that Unicode has to control the direction of text are
+/// taken out. They do not show, but they can change how the text after them
+/// reads, and an address is often shown after its user's name: after U+202E
+/// RIGHT-TO-LEFT OVERRIDE, `moc.elpmaxe@ecalevol.ada` reads as
+/// `ada.lovelace@example.com` (ADR 0127). In a name that holds nothing else,
+/// U+FFFD REPLACEMENT CHARACTER takes the place of each.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserName(String);
 
@@ -15,7 +16,10 @@ impl UserName {
     pub const MAX_CHARS: usize = 100;
 
     pub fn parse(raw: &str) -> Result<Self, UserError> {
-        let kept = raw.replace(turns_text, "");
+        let mut kept = raw.replace(controls_direction, "");
+        if kept.trim().is_empty() {
+            kept = raw.replace(controls_direction, "\u{fffd}");
+        }
         let name = kept.trim();
         if (1..=Self::MAX_CHARS).contains(&name.chars().count())
             && !name.chars().any(is_control_or_line_break)
@@ -28,18 +32,10 @@ impl UserName {
 
     /// A name as it was stored, by this release or an earlier one. Earlier
     /// releases accepted U+2028 and U+2029 inside a name: they are read as
-    /// spaces. They also kept the characters that turn text around, and
-    /// where a name holds nothing else, each is read as U+FFFD REPLACEMENT
-    /// CHARACTER. So every name that those releases stored still loads, and
-    /// none breaks its line or changes how the text after it reads.
-    /// Otherwise as [`UserName::parse`].
+    /// spaces, so that every name those releases stored still loads, and
+    /// none holds a line break. Otherwise as [`UserName::parse`].
     pub fn from_stored(stored: &str) -> Result<Self, UserError> {
-        let name = stored.replace(['\u{2028}', '\u{2029}'], " ");
-        if name.contains(|c: char| !turns_text(c) && !c.is_whitespace()) {
-            Self::parse(&name)
-        } else {
-            Self::parse(&name.replace(turns_text, "\u{fffd}"))
-        }
+        Self::parse(&stored.replace(['\u{2028}', '\u{2029}'], " "))
     }
 
     pub fn as_str(&self) -> &str {
@@ -53,16 +49,20 @@ fn is_control_or_line_break(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
-/// One of Unicode's direction embeddings, overrides and isolates, or what
-/// ends one. Its marks, such as U+200F RIGHT-TO-LEFT MARK, are none of
-/// them: they act on what is beside them alone, as a Hebrew letter does, and
-/// names may hold both.
-fn turns_text(c: char) -> bool {
-    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+/// What Unicode has to control the direction of text, its property
+/// `Bidi_Control`: marks, embeddings, overrides and isolates. A letter of a
+/// script written from right to left has a direction too, and stays.
+fn controls_direction(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange, Hir};
+
     use super::*;
 
     #[test]
@@ -96,20 +96,15 @@ mod tests {
     }
 
     #[test]
-    fn takes_out_what_would_turn_the_text_after_the_name_around() {
+    fn takes_out_what_controls_the_direction_of_text() {
         for c in [
-            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
-            '\u{2068}', '\u{2069}',
+            '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
         ] {
             for raw in [format!("Ada{c}"), format!("{c} Ada"), format!("A{c}d{c}a")] {
                 assert_eq!(UserName::parse(&raw).unwrap().as_str(), "Ada", "{raw:?}");
                 assert_eq!(UserName::from_stored(&raw).unwrap().as_str(), "Ada");
             }
-            assert_eq!(
-                UserName::parse(&c.to_string()),
-                Err(UserError::InvalidName),
-                "nothing is left of {c:?}"
-            );
         }
         let longest = "x".repeat(UserName::MAX_CHARS);
         assert_eq!(
@@ -120,11 +115,23 @@ mod tests {
     }
 
     #[test]
+    fn what_controls_the_direction_of_text_is_what_unicode_says() {
+        let control = regex_syntax::parse(r"\p{Bidi_Control}").unwrap();
+        let ranges = ('\0'..=char::MAX)
+            .filter(|c| controls_direction(*c))
+            .map(|c| ClassUnicodeRange::new(c, c));
+
+        assert_eq!(
+            Hir::class(Class::Unicode(ClassUnicode::new(ranges))),
+            control
+        );
+    }
+
+    #[test]
     fn accepts_names_of_any_script() {
         for name in [
             "עדה לאבלייס",
             "عائشة",
-            "Ada\u{200f}",   // a mark, which acts on what is beside it alone
             "می\u{200c}ترا", // a joiner, which the spelling may need
             "এষা রায়",
         ] {
@@ -133,16 +140,21 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_name_of_nothing_else_is_read_as_replacement_characters() {
-        for (stored, read) in [
+    fn a_name_of_nothing_else_is_read_as_replacement_characters() {
+        for (raw, read) in [
             ("\u{202e}", "\u{fffd}"),
-            ("\u{2067} \u{2069}", "\u{fffd} \u{fffd}"),
-            ("\u{202e}\u{2028}\u{202c}", "\u{fffd} \u{fffd}"),
+            (" \u{2068}\u{2069} ", "\u{fffd}\u{fffd}"),
+            ("\u{200f} \u{200f}", "\u{fffd} \u{fffd}"),
         ] {
-            assert_eq!(UserName::from_stored(stored).unwrap().as_str(), read);
+            assert_eq!(UserName::parse(raw).unwrap().as_str(), read, "{raw:?}");
+            assert_eq!(UserName::from_stored(raw).unwrap().as_str(), read);
         }
-        assert_eq!(UserName::from_stored(" "), Err(UserError::InvalidName));
-        assert_eq!(UserName::from_stored(""), Err(UserError::InvalidName));
+        assert_eq!(
+            UserName::from_stored("\u{202e}\u{2028}\u{202c}")
+                .unwrap()
+                .as_str(),
+            "\u{fffd} \u{fffd}"
+        );
     }
 
     #[test]
@@ -172,7 +184,7 @@ mod tests {
             let special = prop::sample::select(
                 &[
                     'a', ' ', '\r', '\n', '\t', '\u{0}', '\u{1b}', '\u{85}', '\u{a0}', '\u{3000}',
-                    '\u{2028}', '\u{2029}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', 'é',
+                    '\u{2028}', '\u{2029}', '\u{61c}', '\u{200e}', '\u{202e}', '\u{2066}', 'é',
                 ][..],
             );
             prop_oneof![
@@ -183,10 +195,10 @@ mod tests {
         }
 
         /// Names as earlier releases may have stored them, with line breaks
-        /// and characters that turn text around among theirs.
+        /// and controls of the direction of text among their characters.
         fn stored_name_text() -> impl Strategy<Value = String> {
             string_regex(
-                "[a-zA-Z0-9 .'é報\u{2028}\u{2029}\u{202a}-\u{202e}\u{2066}-\u{2069}-]{1,100}",
+                "[a-zA-Z0-9 .'é報\u{61c}\u{200e}\u{200f}\u{2028}-\u{202e}\u{2066}-\u{2069}-]{1,100}",
             )
             .unwrap()
         }
@@ -198,12 +210,15 @@ mod tests {
             ) {
                 if let Ok(name) = UserName::parse(&raw) {
                     let text = name.as_str();
-                    let kept = raw.replace(turns_text, "");
+                    let mut kept = raw.replace(controls_direction, "");
+                    if kept.trim().is_empty() {
+                        kept = raw.replace(controls_direction, "\u{fffd}");
+                    }
                     prop_assert_eq!(text, kept.trim());
                     prop_assert!((1..=UserName::MAX_CHARS).contains(&text.chars().count()));
                     prop_assert!(!text.chars().any(char::is_control));
                     prop_assert!(!text.contains(['\u{2028}', '\u{2029}']), "a line break: {text:?}");
-                    prop_assert!(!text.contains(turns_text), "{text:?}");
+                    prop_assert!(!text.contains(controls_direction), "{text:?}");
                     prop_assert_eq!(UserName::parse(text), Ok(name.clone()));
                     prop_assert_eq!(UserName::from_stored(text), Ok(name.clone()));
                 }
@@ -221,7 +236,10 @@ mod tests {
                 {
                     let name = UserName::from_stored(stored);
                     prop_assert!(name.is_ok(), "{stored:?}");
-                    prop_assert!(!name.unwrap().as_str().contains(turns_text), "{stored:?}");
+                    // And a new user may still have it, line breaks aside.
+                    if !stored.contains(['\u{2028}', '\u{2029}']) {
+                        prop_assert_eq!(UserName::parse(stored), name);
+                    }
                 }
             }
         }
