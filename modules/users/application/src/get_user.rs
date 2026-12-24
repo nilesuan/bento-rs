@@ -72,7 +72,7 @@ mod tests {
 
         let user = get_user.execute(&Actor::user(ada), ada).await.unwrap();
 
-        assert_eq!(user.email, "ada@example.com");
+        assert_eq!(user.email.as_str(), "ada@example.com");
         assert_eq!(
             authorizer.asked(),
             [GET_USER.on(format!("urn:bento::users:user/{ada}"))]

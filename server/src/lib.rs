@@ -14,6 +14,7 @@
 mod app;
 mod attempts;
 mod auth;
+mod backlogs;
 mod bridges;
 mod dead_jobs;
 mod features;
@@ -30,10 +31,15 @@ mod read_your_writes;
 mod retention;
 mod routes;
 mod serve;
+mod set_rollout;
+#[cfg(test)]
+mod testing;
+mod time_limit;
 
 pub use app::{App, route_limits};
 pub use attempts::check_attempt_script;
 pub use auth::ClientIp;
+pub use backlogs::report_backlogs;
 pub use dead_jobs::DeadJobs;
 pub use features::CountedFlags;
 pub use graphql::{AppSchema, Mutation, Query, build_schema};
@@ -51,3 +57,4 @@ pub use rate_limits::{
 pub use retention::{REQUEUE_INTERVAL, SWEEP_INTERVAL, Sweeper, Swept};
 pub use routes::routes;
 pub use serve::{ConnectionLimits, serve};
+pub use set_rollout::SetRollout;

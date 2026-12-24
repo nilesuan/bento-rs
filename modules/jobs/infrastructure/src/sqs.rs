@@ -4,9 +4,9 @@ use async_trait::async_trait;
 use aws_sdk_sqs::{
     Client,
     operation::delete_message::DeleteMessageError,
-    types::{Message, MessageSystemAttributeName},
+    types::{Message, MessageSystemAttributeName, QueueAttributeName},
 };
-use jobs_domain::{ClaimedJob, JobQueue, Lease, QueuedJob};
+use jobs_domain::{Backlog, ClaimedJob, JobQueue, Lease, QueuedJob};
 use kernel::{AppError, Clock, TimeDelta, Timestamp};
 use tokio::time::{Instant, timeout_at};
 
@@ -268,6 +268,27 @@ impl JobQueue for SqsJobQueue {
         self.send(&Body::passed_over(job.job(), run_at, since))
             .await?;
         self.delete(job.lease().as_str()).await
+    }
+
+    async fn backlog(&self, _: Timestamp) -> Result<Backlog, AppError> {
+        // The messages that a receive could take now: SQS counts those that
+        // are delayed, and those that a claim hides, apart.
+        let answer = self
+            .client
+            .get_queue_attributes()
+            .queue_url(&self.queue_url)
+            .attribute_names(QueueAttributeName::ApproximateNumberOfMessages)
+            .send()
+            .await
+            .map_err(AppError::internal)?;
+        let due = answer
+            .attributes()
+            .and_then(|counts| counts.get(&QueueAttributeName::ApproximateNumberOfMessages))
+            .ok_or_else(|| AppError::internal("SQS did not say how many messages wait"))?;
+        Ok(Backlog {
+            due: due.parse().map_err(AppError::internal)?,
+            longest_wait: None,
+        })
     }
 }
 

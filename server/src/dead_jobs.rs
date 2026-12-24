@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use jobs_api::DeadJobDto;
 use jobs_application::JobsUseCases;
-use kernel::{Actor, AppError, ErrorKind, PageRequest, SecondsFormat};
+use kernel::{Actor, AppError, PageRequest, SecondsFormat};
 use uuid::Uuid;
+
+use crate::time_limit::within;
 
 /// What to do with the dead jobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,19 +72,7 @@ impl DeadJobs {
     /// the last line is `next`, a tab, and the cursor of the page after.
     /// One job is shown whole, as `GET /api/v1/jobs/dead/{id}` answers.
     pub async fn run(&self, jobs: &JobsUseCases, limit: Duration) -> Result<String, AppError> {
-        tokio::time::timeout(limit, self.answer(jobs))
-            .await
-            .map_err(|_| {
-                AppError::new(
-                    ErrorKind::Internal,
-                    "request.timeout",
-                    format!(
-                        "it took longer than {} seconds, and was stopped; what it wrote before \
-                         then may have been saved",
-                        limit.as_secs_f64()
-                    ),
-                )
-            })?
+        within(limit, self.answer(jobs)).await
     }
 
     async fn answer(&self, jobs: &JobsUseCases) -> Result<String, AppError> {

@@ -23,9 +23,32 @@ impl From<UserView> for UserDto {
     fn from(user: UserView) -> Self {
         Self {
             id: user.id,
-            email: user.email,
+            // As people should see it: an earlier release may have stored a
+            // character that does not show, which is U+FFFD here (ADR 0127).
+            email: user.email.to_string(),
             name: user.name,
             created_at: user.created_at.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kernel::Timestamp;
+    use users_domain::Email;
+
+    use super::*;
+
+    #[test]
+    fn a_character_of_an_address_that_does_not_show_is_shown_as_the_replacement_character() {
+        // An earlier release took this address, with its zero-width space.
+        let user = UserView {
+            id: Uuid::nil(),
+            email: Email::from_stored("ada\u{200b}@example.com").unwrap(),
+            name: "Ada".to_owned(),
+            created_at: Timestamp::UNIX_EPOCH,
+        };
+
+        assert_eq!(UserDto::from(user).email, "ada\u{fffd}@example.com");
     }
 }

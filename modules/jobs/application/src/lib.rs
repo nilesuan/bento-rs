@@ -1,17 +1,20 @@
 //! Jobs use cases, one file each. [`EnqueueJob`] is the jobs module's side
 //! of `kernel::Jobs`. [`ClaimJobs`] and [`FinishJob`] are what the server's
-//! worker runs each try with. The rest is what admins do with dead jobs,
-//! and [`DeleteOldDeadJobs`], which `server` runs to forget those that no
-//! admin acted on. What admins did is recorded, for the audit module.
+//! worker runs each try with. [`MeasureBacklog`] and [`CountDeadJobs`] are
+//! what its metrics read. The rest is what admins do with dead jobs, and
+//! [`DeleteOldDeadJobs`], which `server` runs to forget those that no admin
+//! acted on. What admins did is recorded, for the audit module.
 
 mod change_records;
 mod claim_jobs;
+mod count_dead_jobs;
 mod delete_dead_job;
 mod delete_old_dead_jobs;
 mod enqueue_job;
 mod finish_job;
 mod get_dead_job;
 mod list_dead_jobs;
+mod measure_backlog;
 mod retry_dead_job;
 mod view;
 
@@ -23,17 +26,19 @@ use kernel::{Authorizer, ChangeRecords, Clock, TimeDelta};
 use crate::change_records::Records;
 
 pub use claim_jobs::{Claim, ClaimJobs, LEASE_GRACE};
+pub use count_dead_jobs::CountDeadJobs;
 pub use delete_dead_job::DeleteDeadJob;
 pub use delete_old_dead_jobs::DeleteOldDeadJobs;
 pub use enqueue_job::EnqueueJob;
 pub use finish_job::{FinishJob, Outcome};
 pub use get_dead_job::GetDeadJob;
 pub use list_dead_jobs::ListDeadJobs;
+pub use measure_backlog::MeasureBacklog;
 pub use retry_dead_job::RetryDeadJob;
 pub use view::DeadJobView;
 
-/// Every jobs use case, cloned into each transport (REST, GraphQL) and
-/// into the server's worker.
+/// Every jobs use case, cloned into each transport (REST, GraphQL), and
+/// into the server's worker and its metrics.
 #[derive(Clone)]
 pub struct JobsUseCases {
     pub enqueue_job: EnqueueJob,
@@ -44,6 +49,8 @@ pub struct JobsUseCases {
     pub retry_dead_job: RetryDeadJob,
     pub delete_dead_job: DeleteDeadJob,
     pub delete_old_dead_jobs: DeleteOldDeadJobs,
+    pub measure_backlog: MeasureBacklog,
+    pub count_dead_jobs: CountDeadJobs,
     /// Every kind of job the modules declare.
     pub catalog: Arc<JobCatalog>,
     changes: Arc<dyn ChangeLog>,
@@ -85,6 +92,8 @@ impl JobsUseCases {
                 clock.clone(),
             ),
             finish_job: FinishJob::new(queue.clone(), dead.clone(), keys, clock.clone()),
+            measure_backlog: MeasureBacklog::new(queue.clone(), clock.clone()),
+            count_dead_jobs: CountDeadJobs::new(dead.clone()),
             list_dead_jobs: ListDeadJobs::new(authorizer.clone(), dead.clone()),
             get_dead_job: GetDeadJob::new(authorizer.clone(), dead.clone()),
             retry_dead_job: RetryDeadJob::new(

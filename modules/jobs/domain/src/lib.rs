@@ -27,4 +27,4 @@ pub use job::{
     QueuedJob, UNKNOWN_KIND_PATIENCE, UniqueKey, clip_error, key_expiry, pass_over_delay,
     put_off_delay, retry_delay,
 };
-pub use ports::{ChangeLog, DeadJobRepository, JobQueue, UniqueKeys};
+pub use ports::{Backlog, ChangeLog, DeadJobRepository, JobQueue, UniqueKeys};

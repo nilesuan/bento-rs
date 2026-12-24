@@ -401,6 +401,10 @@ mod tests {
         ) -> Result<(), AppError> {
             self.answer().await
         }
+
+        async fn backlog(&self, _: kernel::Timestamp) -> Result<jobs_domain::Backlog, AppError> {
+            self.answer().await
+        }
     }
 
     /// Queues to a [`Broken`] queue that takes `answers_after` to fail, with
