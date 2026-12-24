@@ -18,5 +18,8 @@ syn.workspace = true
 time.workspace = true
 unicode-properties.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

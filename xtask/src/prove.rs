@@ -525,6 +525,7 @@ mod tests {
         serde_json::from_value(json!({
             "workspace_root": root,
             "target_directory": root.join("target"),
+            "build_directory": root.join("target"),
             "packages": packages,
             "metadata": null,
         }))

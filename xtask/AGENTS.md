@@ -12,6 +12,7 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 | `cargo xtask affected` | `src/affected.rs`, `src/integrations.rs` | Lists the packages a change can affect, and the integration tests it calls for, and says whether the image, the minimum Rust version and the fuzz targets must be checked |
 | `cargo xtask integrations` | `src/integrations.rs` | Lists the integrations, the services that some tests need. With `--check`, checks that each ignored test is in a module named after its integration, ignored for its reason, and declared in its test binary's files, which xtask reads |
 | `cargo xtask prove` | `src/prove.rs` | Proves the contracts of the crates that depend on `vstd`, with the Verus release that the root `Cargo.toml` names, which the first run fetches ([guide](../docs/guides/prove-a-function.md)). It needs the network, so `cargo test` does not run it |
+| `cargo xtask copy-dependencies <checkout>` | `src/dependencies.rs` | Copies the dependencies that the checkout you are in has compiled to another's empty build folder, so that a new worktree compiles only its own code ([ADR 0114](../docs/adr/0114-give-each-checkout-its-own-build-folder.md)). It reads the layout of Cargo's build folder, which a new Rust release may change: its test then fails |
 | `cargo xtask rename <name>` | `src/rename.rs` | Turns the template into a project |
 
 - **A failing check teaches.** Its message says what is wrong, why, and how to fix it, with an example where one helps.

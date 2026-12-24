@@ -34,6 +34,11 @@ commands:
                   the last page (ADR 0095), and that nothing hides code that
                   has a contract from Verus (ADR 0091); also runs as part of
                   `cargo test`
+  copy-dependencies <checkout>
+                  copy the dependencies that this checkout has compiled to
+                  the empty build folder of another, such as a new worktree,
+                  which then compiles only the workspace's own crates
+                  (ADR 0114)
   integrations    list the integrations: the services that some tests need,
                   and the files whose change calls for their tests
     --check [<cargo test options>]
@@ -91,6 +96,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["integrations", "--check", options @ ..] => check_integrations(&root, options),
+        ["copy-dependencies", checkout] => copy_dependencies(&root, checkout),
         ["migrations", options @ ..] => migrations(&root, options),
         ["new-migration", module, description] => new_migration(&root, module, description, false),
         ["new-migration", module, description, "--no-transaction"] => {
@@ -150,6 +156,32 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprintln!("{USAGE}");
     ExitCode::FAILURE
+}
+
+fn copy_dependencies(root: &Path, checkout: &str) -> ExitCode {
+    match xtask::dependencies::copy(root, Path::new(checkout)) {
+        Ok(copied) => {
+            println!(
+                "dependencies: {} copied to {} ({:.1} GB)",
+                copied.packages,
+                copied.to.display(),
+                copied.bytes as f64 / 1e9
+            );
+            if copied.gone > 0 {
+                println!(
+                    "left out: {} whose source is gone, since Cargo deletes what nothing has used \
+                     for a month. If this checkout still uses them, run `cargo fetch` in it, \
+                     `cargo clean` in {checkout}, and then this again.",
+                    copied.gone
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn migrations(root: &Path, options: &[&str]) -> ExitCode {

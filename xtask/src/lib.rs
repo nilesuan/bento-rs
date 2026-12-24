@@ -9,6 +9,7 @@ pub mod affected;
 pub mod agents;
 pub mod architecture;
 pub mod authorization;
+pub mod dependencies;
 pub mod fuzzing;
 pub mod generate;
 pub mod integrations;

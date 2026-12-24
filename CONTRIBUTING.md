@@ -22,6 +22,21 @@ This repository is AI-first: most changes are expected to be written by coding a
 5. Open a pull request with the template and link the issue.
 6. CI must be green. On a pull request, it checks the packages your change can affect, and builds the image when the binary can change ([testing](docs/testing.md#what-ci-runs)). A push to `main` checks everything. A person reviews every pull request, including those written by AI.
 
+## Work in more than one checkout
+
+A git worktree holds a second change beside the first. It builds in a folder of its own, `target/`, and a new one compiles every dependency again, unless you copy them from a checkout that has:
+
+```sh
+git worktree add ../my-change -b feat/my-change origin/main
+cargo xtask copy-dependencies ../my-change
+```
+
+Run it in the checkout that is built: it copies from the one that you are in to the one that you name. That one then compiles only the workspace's own crates: its first `cargo build` takes 50 seconds with the copy, instead of 173 on 4 cores. A second project made from the template can take them the same way, and a checkout that was filled can fill the next.
+
+Copy before you build anything there, `cargo xtask` included, and from a checkout whose tests are built too, which need more dependencies. The command refuses a checkout where something is compiled, since the two builds may not fit together: run `cargo clean` in it first. If a dependency misses a file there, `cargo clean -p <crate>` has Cargo compile it again.
+
+Never let two checkouts build in one folder, as `CARGO_TARGET_DIR`, or a `target-dir` or `build-dir` in Cargo's configuration, can make them. Cargo then takes what it compiled of one's code for the other's, and a test passes on code that it never read ([ADR 0114](docs/adr/0114-give-each-checkout-its-own-build-folder.md)).
+
 ## Reviewing a pull request
 
 CI already checks formatting, lints, tests, proofs, the dependency rule, the GraphQL snapshot and the OpenAPI snapshot, and fails a REST change that oasdiff calls breaking unless `server/openapi-breaking.md` declares it. Reviewers focus on what machines can't check:
