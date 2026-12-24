@@ -301,6 +301,10 @@ mod tests {
             Err(internal("the store did not answer"))
         }
 
+        async fn count(&self) -> Result<u64, AppError> {
+            Err(internal("the store did not answer"))
+        }
+
         async fn delete(&self, _: JobId, _: &Change) -> Result<(), AppError> {
             Err(internal("the store did not answer"))
         }

@@ -7,9 +7,11 @@
 // test, as it should (ADR 0063).
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 
+use std::time::Duration;
+
 use kernel::{Clock, ErrorKind, SystemClock, TimeDelta, Timestamp};
 use notifications_domain::{
-    Claim, DeliveryError, Email, EmailAddress, Message, Notification, NotificationId,
+    Backlog, Claim, DeliveryError, Email, EmailAddress, Message, Notification, NotificationId,
     NotificationRepository, NotificationStatus, Subject,
 };
 use notifications_infrastructure::{InMemoryNotificationRepository, PgNotificationRepository};
@@ -34,6 +36,7 @@ kernel::contract_tests! {
         holds_no_claim_that_a_send_could_outlive,
         a_send_that_outlives_its_claim_keeps_other_workers_away,
         deletes_what_was_settled_first_and_nothing_pending,
+        the_backlog_is_the_emails_that_are_pending,
     ];
 
     #[tokio::test]
@@ -737,10 +740,58 @@ async fn deletes_what_was_settled_first_and_nothing_pending(outbox: &dyn Notific
     assert_eq!(pending, left);
 }
 
+/// Whatever a pending email waits for, it counts, and its wait began when it
+/// was queued.
+async fn the_backlog_is_the_emails_that_are_pending(outbox: &dyn NotificationRepository) {
+    let now = SystemClock.now();
+    let backlog = async || outbox.backlog(now).await.expect("backlog");
+    let empty = Backlog {
+        pending: 0,
+        longest_wait: TimeDelta::zero(),
+    };
+    assert_eq!(backlog().await, empty);
+
+    let lease = now + TimeDelta::minutes(5);
+    let mut held = None;
+    for (minutes, outcome) in [
+        (50, Some(Ok(()))),
+        (40, Some(Err(DeliveryError::permanent("no such mailbox")))),
+        (30, None),
+        (20, Some(Err(DeliveryError::temporary("busy")))),
+    ] {
+        let queued = email_at("ada@example.com", now - TimeDelta::minutes(minutes));
+        outbox.insert(&queued).await.expect("insert");
+        let mut claimed = claim(outbox, queued.id(), now, lease).await;
+        match outcome {
+            Some(Ok(())) => claimed.record_delivery(now),
+            Some(Err(err)) => claimed.record_failure(&err, now),
+            // Its worker is still sending it, and holds it for that.
+            None => {
+                let hold = outbox.hold_claimed(queued.id(), lease, now, NO_TIME).await;
+                held = hold.expect("hold");
+                assert!(held.is_some());
+                continue;
+            }
+        }
+        assert!(outbox.update(&claimed, lease, now).await.expect("update"));
+    }
+    // Its turn has not come: it is due, and has been for the longest.
+    let due = email_at("ada@example.com", now - TimeDelta::minutes(10));
+    outbox.insert(&due).await.expect("insert");
+
+    let counted = tokio::time::timeout(Duration::from_secs(5), backlog()).await;
+    let Backlog {
+        pending,
+        longest_wait,
+    } = counted.expect("it does not wait for the send");
+    drop(held);
+    assert_eq!(pending, 3, "neither the one sent nor the one given up on");
+    // To the minute: Postgres keeps no nanoseconds.
+    assert_eq!(longest_wait.num_minutes(), 30, "the one queued first");
+}
+
 /// How long it waits for whoever holds a notification.
 mod patience {
-    use std::time::Duration;
-
     use super::*;
 
     kernel::contract_tests! {

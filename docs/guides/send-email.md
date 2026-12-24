@@ -199,6 +199,8 @@ ORDER BY created_at DESC
 LIMIT 20;
 ```
 
+Where metrics are exported, `notifications.pending.count` says how many emails wait, whatever for, and `notifications.pending.longest_wait` for how long the first of them has ([observability](observability.md#what-is-recorded)). An email's eight tries end within 40 minutes: one that has waited for longer waits for its turn behind many others, for a job, or for the provider to accept the sender.
+
 Delivery is at least once. An email can go out twice if the server stops between sending it and recording that it did, or if the outbox's database fails just then, which the log warns of. Over HTTP, once the adapter receives a 2xx status, a body cut short, or one that never ends, does not cause a resend. Over SMTP, or if no HTTP status arrives, a cut-short reply can leave the server unsure whether the provider took the email, so a retry can send it twice.
 
 ### When the provider refuses the sender

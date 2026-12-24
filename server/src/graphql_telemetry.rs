@@ -257,11 +257,7 @@ fn extension<'a>(error: &'a ServerError, key: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        sync::{Mutex, PoisonError},
-        time::Duration,
-    };
+    use std::time::Duration;
 
     use async_graphql::{EmptySubscription, Object, Schema};
     use kernel::{Actor, AppError, SystemClock};
@@ -285,6 +281,7 @@ mod tests {
     use crate::{
         Modules,
         graphql::{build_schema_with, read_operations},
+        testing::Log,
     };
 
     /// A tracer, a meter and a log, down to `TRACE`, that keep what they
@@ -295,29 +292,6 @@ mod tests {
         meters: SdkMeterProvider,
         log: Log,
         _subscriber: tracing::subscriber::DefaultGuard,
-    }
-
-    /// The lines that would go to stdout.
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl Log {
-        fn text(&self) -> String {
-            let lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            String::from_utf8_lossy(&lines).into_owned()
-        }
-    }
-
-    impl io::Write for Log {
-        fn write(&mut self, line: &[u8]) -> io::Result<usize> {
-            let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            lines.extend_from_slice(line);
-            Ok(line.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
     }
 
     fn observed() -> Kept {
