@@ -83,6 +83,7 @@ base64.workspace = true
 http-body-util = { workspace = true, features = ["channel"] }
 identity-infrastructure = { workspace = true, features = ["testing"] }
 kernel = { workspace = true, features = ["testing"] }
+platform = { workspace = true, features = ["testing"] }
 # The hash of GraphiQL's own script, which its page's policy must name.
 sha2.workspace = true
 tempfile.workspace = true
