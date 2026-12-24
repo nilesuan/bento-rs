@@ -5309,12 +5309,18 @@ impl<'ast> Visit<'ast> for Calls<'_> {
 
     fn visit_expr_while(&mut self, looped: &'ast syn::ExprWhile) {
         self.scopes.push(Scope::default());
-        // Where it holds, the loop comes to it again, and past it where not.
+        // Where it holds, the loop does what it does and comes to it again, so
+        // that of an `Ok(…)` there, only one that it returns is an answer.
         let again = Ways {
             leaves: true,
             ..Ways::default()
         };
-        self.tested(&looped.cond, &again, &Ways::on());
+        let round = self.ways_in(&looped.body, Place::of(Fate::DROPPED));
+        let round = Ways {
+            allows: round.allows && round.leaves,
+            ..round
+        };
+        self.tested(&looped.cond, &round.then(again), &Ways::on());
         self.where_led(led_to(chosen(&looped.cond), true), |calls| {
             calls.within(Fate::DROPPED, |calls| calls.visit_block(&looped.body));
         });

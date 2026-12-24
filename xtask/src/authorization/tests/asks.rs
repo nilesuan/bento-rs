@@ -1269,6 +1269,7 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "while ASKED.is_err() && id > 0 {\n            skip();\n        }",
             "while ASKED.is_err() & self.late {}",
             "while !(ASKED.is_ok() || self.open) {\n            skip();\n        }",
+            "while ASKED.is_ok() {\n            return Err(closed());\n        }",
             "while let Err(refused) = ASKED\n            && id > 0\n        {\n            \
              warn!(%refused);\n        }",
             "match ASKED {\n            Ok(..) | Err(..) => {}\n        }",
@@ -2873,6 +2874,11 @@ fn a_call_of_a_function_that_answers_a_refusal_with_an_ok_counts_only_where_that
           }?;\n        LOADED",
             false,
         ),
+        (
+            "while ASKED.is_err() {\n            if self.late {\n                return \
+             Ok(());\n            }\n        }\n        LOADED",
+            false,
+        ),
         // After something else, and on some way.
         (
             "if let Err(refused) = ASKED {\n            self.record(&refused).await;\n            \
@@ -2949,6 +2955,16 @@ fn a_call_of_a_function_that_answers_a_refusal_with_an_ok_counts_only_where_that
         // One that ends with it, or whose caller learns of it as an error.
         ("ASKED", true),
         ("ASKED?;\n        LOADED", true),
+        (
+            "while ASKED.is_err() {\n            if self.late { Err(late()) } else { Ok(()) \
+             }?;\n        }\n        LOADED",
+            true,
+        ),
+        (
+            "while let Err(refused) = ASKED {\n            if self.late {\n                \
+             continue;\n            }\n            return Err(refused);\n        }\n        LOADED",
+            true,
+        ),
         (
             "if let Err(refused) = ASKED {\n            deny(refused)?;\n        }\n        \
           LOADED",
