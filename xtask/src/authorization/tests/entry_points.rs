@@ -159,7 +159,8 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
         assert_checked(own(&format!("{caller}\n{more}"), generics, ty, ""), &[]);
     }
     for given in [
-        "pub trait Caller {\n    fn command(&self) -> Option<Command>;\n}\npub struct Command(Actor);",
+        "pub trait Caller {\n    fn command(&self) -> Option<Command>;\n}\npub struct \
+         Command(Actor);",
         "pub trait Caller {\n    async fn actor(&self) -> Result<Actor, AppError>;\n}",
     ] {
         assert_checked(own(given, "", "&impl Caller", ""), &[]);
@@ -169,6 +170,16 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
             &domain,
         );
     }
+
+    // Where the crate names the kernel's by its path alone.
+    assert_checked(
+        |body| {
+            let text = own(caller, "", "&impl Caller", "")(body);
+            text.replace("{Actor, ", "{")
+                .replace("&Actor", "&kernel::Actor")
+        },
+        &[],
+    );
 
     // One that a method of its own, or of a trait's `impl`, gives it from.
     for given in [
@@ -345,24 +356,25 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
     ] {
         // Nor what only tests give one, nor a type that holds a port which
         // gives one.
-        let types = "pub struct Checks {\n    allowed: fn(&Actor) -> bool,\n}\npub struct Ids {\n    \
-                     #[cfg(test)]\n    actor: Actor,\n    id: u64,\n}\npub enum Command {\n    \
-                     #[cfg(test)]\n    By(Actor),\n    Get(u64),\n}\npub trait Asks {\n    fn \
-                     ask(&self, actor: &Actor) -> bool;\n    #[cfg(test)]\n    fn actor(&self) -> \
-                     Actor;\n}\npub trait Callers {\n    fn find(&self, id: u64) -> \
+        let types = "pub struct Checks {\n    allowed: fn(&Actor) -> bool,\n}\npub struct Ids \
+                     {\n    #[cfg(test)]\n    actor: Actor,\n    id: u64,\n}\npub enum Command \
+                     {\n    #[cfg(test)]\n    By(Actor),\n    Get(u64),\n}\npub trait Asks {\n    \
+                     fn ask(&self, actor: &Actor) -> bool;\n    #[cfg(test)]\n    fn actor(&self) \
+                     -> Actor;\n}\npub trait Callers {\n    fn find(&self, id: u64) -> \
                      Option<Actor>;\n}\npub struct Ports {\n    callers: Arc<dyn Callers>,\n    \
-                     find: fn(u64) -> Option<Actor>,\n}\npub struct Sessions;\nimpl Sessions {\n    \
-                     pub async fn find(&self, token: &str) -> Option<Actor> {\n        \
-                     None\n    }\n    pub fn of(id: Uuid) -> Actor {\n        Actor::user(id)\n    \
-                     }\n    pub fn new() -> Self {\n        Self\n    }\n    #[cfg(test)]\n    fn \
-                     admin(&self) -> Actor {\n        Actor::user(ADMIN)\n    }\n}\npub struct \
-                     Session(Uuid);\nimpl Caller for Arc<Session> {\n    fn actor(&self) -> Actor \
-                     {\n        Actor::user(self.0)\n    }\n}\nuse std::option::Option;\nimpl \
-                     Caller for Option<Session> {\n    fn actor(&self) -> Actor {\n        \
-                     GUEST\n    }\n}\nimpl<T: AsRef<Actor>> Caller for T {\n    fn actor(&self) -> \
-                     Actor {\n        self.as_ref().clone()\n    }\n}\npub struct Order;\npub \
-                     struct Request<T>(T);\nimpl Caller for Request<Order> {\n    fn actor(&self) \
-                     -> Actor {\n        GUEST\n    }\n}";
+                     find: fn(u64) -> Option<Actor>,\n    made: Box<dyn Fn(u64) -> Actor + \
+                     Sync>,\n}\npub struct Sessions;\nimpl Sessions {\n    pub async fn \
+                     find(&self, token: &str) -> Option<Actor> {\n        None\n    }\n    pub fn \
+                     of(id: Uuid) -> Actor {\n        Actor::user(id)\n    }\n    pub fn new() -> \
+                     Self {\n        Self\n    }\n    #[cfg(test)]\n    fn admin(&self) -> Actor \
+                     {\n        Actor::user(ADMIN)\n    }\n}\npub struct Session(Uuid);\nimpl \
+                     Caller for Arc<Session> {\n    fn actor(&self) -> Actor {\n        \
+                     Actor::user(self.0)\n    }\n}\nuse std::option::Option;\nimpl Caller for \
+                     Option<Session> {\n    fn actor(&self) -> Actor {\n        GUEST\n    \
+                     }\n}\nimpl<T: AsRef<Actor>> Caller for T {\n    fn actor(&self) -> Actor \
+                     {\n        self.as_ref().clone()\n    }\n}\npub struct Order;\npub struct \
+                     Request<T>(T);\nimpl Caller for Request<Order> {\n    fn actor(&self) -> \
+                     Actor {\n        GUEST\n    }\n}";
         let generics = if ty == "T" { "<T>" } else { "" };
         let text = own(types, generics, ty, "")(LOAD);
         assert_eq!(problems_beside(&text, &[]), Vec::<String>::new(), "{text}");
@@ -629,12 +641,23 @@ impl GetInvoice {
             "fn install() {{\n#[cfg(test)]\n{{\n{inherent}}}\n}}"
         )),
         and(&format!(
+            "fn install() -> [u64; 1] {{\n[#[cfg(test)]\n{{\n{inherent}0\n}}, 1]\n}}"
+        )),
+        and(&format!(
+            "fn install() {{\nmod inner {{\n#[cfg(test)]\n{inherent}}}\n}}"
+        )),
+        // Nor one that does its work at once.
+        in_a_const(
+            "impl GetInvoice {\n    pub fn owned_by(&self, actor: &Actor) -> bool {\n        \
+             actor.user_id() == self.owner\n    }\n}\n",
+        ),
+        and(&format!(
             "impl GetInvoice {{\n#[cfg(test)]\nfn install() {{\n{inherent}}}\n#[cfg(test)]\nconst \
              READY: () = {{\n{inherent}}};\n}}"
         )),
         and(&format!(
-            "pub trait Install {{\n#[cfg(test)]\nfn install() {{\n{inherent}}}\n#[cfg(test)]\nconst \
-             READY: () = {{\n{inherent}}};\n}}"
+            "pub trait Install {{\n#[cfg(test)]\nfn install() \
+             {{\n{inherent}}}\n#[cfg(test)]\nconst READY: () = {{\n{inherent}}};\n}}"
         )),
         and(
             "fn install() {\npub async fn preview(actor: &Actor) -> Result<(), AppError> {\n\
@@ -672,6 +695,10 @@ fn a_macro_that_may_write_an_entry_point_is_refused_with_how_to_fix_it() {
             "use_case",
         ),
         (
+            "const _: () = {\n    fn install() {}\n    use_case!(GetInvoice);\n};",
+            "use_case",
+        ),
+        (
             "impl GetInvoice {\n    const READY: bool = {\n        use_case!(preview);\n        \
              true\n    };\n}",
             "use_case",
@@ -694,6 +721,10 @@ fn a_macro_that_may_write_an_entry_point_is_refused_with_how_to_fix_it() {
         let text = and(item);
         let found = problems_beside(&text, &[]);
         assert_eq!(found.len(), 1, "{text}{found:#?}");
+        // Once, too, where its file is that of two modules.
+        let twice = "mod get_invoice;\n#[path = \"get_invoice.rs\"]\nmod again;\n";
+        let again = crate_of(&[("lib.rs", twice), ("get_invoice.rs", &text)]);
+        assert_eq!(again, found, "{text}");
         let called = format!("{name}!");
         let line = line_of(&text, &called);
         assert!(
@@ -727,6 +758,8 @@ fn a_macro_that_may_write_an_entry_point_is_refused_with_how_to_fix_it() {
         // tests call.
         "macro_rules! use_case {\n    ($name:ident) => {};\n}",
         "#[cfg(test)]\nuse_case!(GetInvoice);",
+        "impl GetInvoice {\n    #[cfg(test)]\n    use_case!(preview);\n}",
+        "pub trait Previews {\n    #[cfg(test)]\n    use_case!(preview);\n}",
         "#[cfg(test)]\nmod tests {\n    use_case!(GetInvoice);\n}",
         // std's two that write no function.
         "std::thread_local! {\n    static ASKED: Cell<bool> = const { Cell::new(false) };\n}",
@@ -735,9 +768,10 @@ fn a_macro_that_may_write_an_entry_point_is_refused_with_how_to_fix_it() {
         // a function's body, or in a closure's, the check does not see.
         "const _: () = {\n    assert!(PAGE > 0);\n    std::assert_eq!(PAGE % 2, 0);\n};",
         "fn install() {\n    tracing::info!(\"installed\");\n}",
-        "impl GetInvoice {\n    fn install(&self) {\n        tracing::info!(\"installed\");\n    }\n}",
-        "pub trait Previews {\n    fn install(&self) {\n        tracing::info!(\"installed\");\n    \
+        "impl GetInvoice {\n    fn install(&self) {\n        tracing::info!(\"installed\");\n    \
          }\n}",
+        "pub trait Previews {\n    fn install(&self) {\n        \
+         tracing::info!(\"installed\");\n    }\n}",
         "static READY: LazyLock<bool> = LazyLock::new(|| {\n    tracing::info!(\"ready\");\n    \
          true\n});",
     ] {

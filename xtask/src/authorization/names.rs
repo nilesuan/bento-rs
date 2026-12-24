@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use syn::visit::Visit;
 
-use super::{AUTHORIZER, POINTERS, brought_in, item_attributes, plain};
+use super::{AUTHORIZER, POINTERS, brought_in, item_attributes};
 use crate::integrations::{self, Build, name_of};
 
 /// The caller, as the kernel names it.
@@ -72,8 +72,8 @@ type Bounds = syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>;
 enum Meaning<'a> {
     /// What this path leads to, by a `use`.
     Use(Vec<String>),
-    /// This type, by an alias, whose parameters have these defaults.
-    Alias(&'a syn::Type, Vec<&'a syn::Type>),
+    /// This type, by an alias with these generics.
+    Alias(&'a syn::Type, &'a syn::Generics),
     /// A trait with these supertraits, or a trait's type with these bounds,
     /// and what the methods of the trait answer.
     Bounded(&'a Bounds, Vec<&'a syn::Type>),
@@ -89,10 +89,10 @@ impl Meaning<'_> {
     fn mentions(&self) -> BTreeSet<String> {
         match self {
             Self::Use(path) => path.last().cloned().into_iter().collect(),
-            Self::Alias(ty, defaults) => {
-                let mut names = mentions(|visitor| visitor.visit_type(ty));
-                names.extend(mentioned(defaults));
-                names
+            Self::Alias(ty, generics) => {
+                let mut types = defaults(generics);
+                types.push(ty);
+                mentioned(&types)
             }
             Self::Bounded(bounds, _) => mentions(|visitor| visitor.visit_bounds(bounds)),
             Self::Type(types) => mentioned(types),
@@ -148,8 +148,7 @@ impl<'a> Visit<'a> for Items<'a> {
                 }
             }
             syn::Item::Type(alias) => {
-                let meaning = Meaning::Alias(&alias.ty, defaults(&alias.generics));
-                self.add(&alias.ident, meaning);
+                self.add(&alias.ident, Meaning::Alias(&alias.ty, &alias.generics));
             }
             syn::Item::Trait(definition) => {
                 let answers = definition
@@ -205,15 +204,12 @@ impl<'a> Visit<'a> for Items<'a> {
     }
 
     fn visit_impl_item_type(&mut self, alias: &'a syn::ImplItemType) {
-        let meaning = Meaning::Alias(&alias.ty, defaults(&alias.generics));
-        self.add(&alias.ident, meaning);
-        syn::visit::visit_impl_item_type(self, alias);
+        self.add(&alias.ident, Meaning::Alias(&alias.ty, &alias.generics));
     }
 
     fn visit_trait_item_type(&mut self, associated: &'a syn::TraitItemType) {
         let meaning = Meaning::Bounded(&associated.bounds, Vec::new());
         self.add(&associated.ident, meaning);
-        syn::visit::visit_trait_item_type(self, associated);
     }
 }
 
@@ -260,6 +256,15 @@ fn answer(sig: &syn::Signature) -> Option<&syn::Type> {
         syn::ReturnType::Type(_, ty) => Some(ty),
         syn::ReturnType::Default => None,
     }
+}
+
+/// The names of the type parameters of `generics`.
+fn type_parameters<'a>(generics: impl IntoIterator<Item = &'a syn::Generics>) -> BTreeSet<String> {
+    generics
+        .into_iter()
+        .flat_map(syn::Generics::type_params)
+        .map(|parameter| name_of(&parameter.ident))
+        .collect()
 }
 
 /// The types that the type parameters of `generics` default to.
@@ -474,10 +479,7 @@ impl Names {
             others.extend(
                 meanings
                     .iter()
-                    .filter(|(name, meanings)| {
-                        names.authorizer.contains(**name)
-                            && !meanings.iter().all(|meaning| names.means_it(meaning))
-                    })
+                    .filter(|(_, meanings)| !meanings.iter().all(|meaning| names.means_it(meaning)))
                     .map(|(name, _)| *name),
             );
             if others.len() == before {
@@ -491,7 +493,14 @@ impl Names {
     fn means_it(&self, meaning: &Meaning<'_>) -> bool {
         match meaning {
             Meaning::Use(path) => self.leads_to_the_authorizer(path),
-            Meaning::Alias(ty, _) => self.is_the_authorizer(ty, &Parameters::default()),
+            Meaning::Alias(ty, generics) => {
+                // Whatever bounds them: rustc does not hold an alias to those.
+                let parameters = Parameters {
+                    all: type_parameters([*generics]),
+                    authorizers: BTreeSet::new(),
+                };
+                self.is_the_authorizer(ty, &parameters)
+            }
             Meaning::Bounded(bounds, _) => bounds.iter().any(|bound| self.bounds_by_it(bound)),
             Meaning::Type(_) | Meaning::Answers(_) => false,
         }
@@ -535,8 +544,6 @@ impl Names {
     /// `Authorizer`, `dyn Authorizer`, `impl Authorizer` or a parameter that
     /// it bounds, behind references and std's pointers, or an alias of one.
     pub(super) fn is_the_authorizer(&self, ty: &syn::Type, parameters: &Parameters) -> bool {
-        // An alias has no type arguments that the check follows.
-        let alias = plain(ty);
         match ty {
             syn::Type::Reference(ty) => self.is_the_authorizer(&ty.elem, parameters),
             syn::Type::Paren(ty) => self.is_the_authorizer(&ty.elem, parameters),
@@ -564,7 +571,7 @@ impl Names {
                 {
                     return parameters.authorizers.contains(name);
                 }
-                alias && self.leads_to_the_authorizer(&names)
+                self.leads_to_the_authorizer(&names)
             }
             _ => false,
         }
@@ -577,12 +584,7 @@ impl Names {
         generics: impl IntoIterator<Item = &'a syn::Generics> + Clone,
     ) -> Parameters {
         Parameters {
-            all: generics
-                .clone()
-                .into_iter()
-                .flat_map(syn::Generics::type_params)
-                .map(|parameter| name_of(&parameter.ident))
-                .collect(),
+            all: type_parameters(generics.clone()),
             // A parameter's alone, not that of a type that names it.
             authorizers: bounded(generics, name_alone, |bounds| {
                 bounds.iter().any(|bound| self.bounds_by_it(bound))

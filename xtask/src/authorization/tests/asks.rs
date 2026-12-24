@@ -66,9 +66,9 @@ fn a_method_of_its_own_that_is_named_as_the_authorizers_asks_only_if_it_does() {
     // So does one of the type of a field.
     let policy = |asks: &str| {
         format!(
-            "{}\npub struct Policy {{\n    authorizer: Arc<dyn Authorizer>,\n    invoices: Arc<dyn \
-             InvoiceRepository>,\n}}\n\nimpl Policy {{\n    async fn authorize(&self, actor: \
-             &Actor, id: u64) -> Result<(), AppError> {{\n        {asks}\n    }}\n}}\n",
+            "{}\npub struct Policy {{\n    authorizer: Arc<dyn Authorizer>,\n    invoices: \
+             Arc<dyn InvoiceRepository>,\n}}\n\nimpl Policy {{\n    async fn authorize(&self, \
+             actor: &Actor, id: u64) -> Result<(), AppError> {{\n        {asks}\n    }}\n}}\n",
             with_field(
                 &use_case("self.policy.authorize(actor, id).await", LOAD),
                 "policy: Policy"
@@ -141,8 +141,8 @@ fn an_ask_counts_only_on_what_is_the_kernels_authorizer() {
             "authorizer: Arc<dyn Asked>",
         ),
         (
-            "use crate::get_invoice::inner::ports;\nmod inner {\n    pub mod ports {\n        \
-             pub use kernel::Authorizer;\n    }\n}",
+            "use crate::get_invoice::inner::ports;\nmod inner {\n    pub mod ports {\n        pub \
+             use kernel::Authorizer;\n    }\n}",
             "authorizer: Arc<dyn ports::Authorizer>",
         ),
     ] {
@@ -233,9 +233,35 @@ fn an_ask_counts_only_on_what_is_the_kernels_authorizer() {
             "authorizer: Arc<dyn Authorizer>",
         ),
         (
-            "#[cfg(unix)]\ntype Shared = Arc<dyn Authorizer>;\n#[cfg(not(unix))]\n\
-          type Shared = Arc<dyn PaymentGateway>;",
+            "#[cfg(unix)]\ntype Shared = Arc<dyn Authorizer>;\n#[cfg(not(unix))]\ntype Shared = \
+             Arc<dyn PaymentGateway>;",
             "authorizer: Shared",
+        ),
+        // An alias of what it is given, or its parameter defaults to, whatever
+        // that parameter's name is and what bounds it: rustc does not check
+        // those bounds.
+        (
+            "struct Open;\ntype Held<Authorizer> = Arc<Authorizer>;",
+            "authorizer: Held<Open>",
+        ),
+        (
+            "struct Open;\ntype Held<Authorizer = Open> = Arc<Authorizer>;",
+            "authorizer: Held",
+        ),
+        (
+            "struct Open;\ntype Held<T: Authorizer = Open> = Arc<T>;",
+            "authorizer: Held",
+        ),
+        // One of two names that lead to each other alone, as where a macro
+        // writes `Cards`, and one that rustc may take for another.
+        (
+            "mod a {\n    pub use self::Cards as Policies;\n}\nmod b {\n    pub use \
+             super::a::Policies as Cards;\n}",
+            "authorizer: Arc<a::Policies>",
+        ),
+        (
+            "use kernel::Authorizer as R\u{e8}gles;",
+            "authorizer: Arc<dyn R\u{e8}gles>",
         ),
     ] {
         let (found, text) = with(header, field, &on("self.authorizer"));
@@ -335,14 +361,14 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
              policies{ask}"
         ),
         format!(
-            "let bind!(policies) = Skip;\n        let policies = self.authorizer.clone();\n        \
-             policies{ask}"
+            "let bind!(policies) = Skip;\n        let policies = \
+             self.authorizer.clone();\n        policies{ask}"
         ),
         format!("let Self {{ authorizer, .. }} = self;\n        authorizer{ask}"),
         format!("let GetInvoice {{ authorizer: policies, .. }} = self;\n        policies{ask}"),
         format!(
-            "let authorizer = self.authorizer.clone();\n        \
-             async move {{ authorizer{ask} }}.await"
+            "let authorizer = self.authorizer.clone();\n        async move {{ authorizer{ask} \
+             }}.await"
         ),
         format!("Authorizer::authorize(&*self.authorizer, actor, {REQUEST}).await"),
         format!("kernel::Authorizer::authorize(&*self.authorizer, actor, {REQUEST}).await"),
@@ -364,8 +390,8 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
              Skip;\n            policies{ask}\n        }}"
         ),
         format!(
-            "let policies = self.authorizer.clone();\n        match id {{\n            policies => \
-             policies{ask},\n        }}"
+            "let policies = self.authorizer.clone();\n        match id {{\n            policies \
+             => policies{ask},\n        }}"
         ),
         // One that a glob of its block, or a macro in a pattern, may give.
         format!(
@@ -373,14 +399,23 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
              billing_domain::*;\n            policies{ask}\n        }}"
         ),
         format!(
-            "let policies = self.authorizer.clone();\n        let bind!(policies) = Skip;\n        \
-             policies{ask}"
+            "let policies = self.authorizer.clone();\n        let bind!(policies) = \
+             Skip;\n        policies{ask}"
         ),
         format!("(!self.authorizer){ask}"),
+        // What any other method or function makes of it.
+        format!("self.authorizer.loosely(){ask}"),
+        format!("Open::borrow(&self.authorizer){ask}"),
         format!("let Self {{ invoices, .. }} = self;\n        invoices{ask}"),
         format!("let Self {{ authorizer: Skip(policies), .. }} = self;\n        policies{ask}"),
         format!("self.gateway(){ask}"),
         format!("gateway{ask}"),
+        // One of its methods that only answers.
+        format!(
+            "let policies = &self.authorizer;\n        policies.decide(actor, \
+             {REQUEST}).await.map(|_| ())"
+        ),
+        format!("Authorizer::decide(&*self.authorizer, actor, {REQUEST}).await.map(|_| ())"),
         format!("Gateway::authorize(&self.gateway, actor, {REQUEST}).await"),
         format!("payments_domain::Authorizer::authorize(&self.gateway, actor, {REQUEST}).await"),
     ] {
@@ -413,8 +448,8 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
         // As a parameter, and as what a `let` says that a value is.
         for body in [
             "authorizer: TYPE, actor: &Actor, id: u64) -> Result<(), AppError>CLAUSE {",
-            "ports: &Ports, actor: &Actor, id: u64) -> Result<(), AppError>CLAUSE {\n    \
-             let authorizer: TYPE = ports.find();",
+            "ports: &Ports, actor: &Actor, id: u64) -> Result<(), AppError>CLAUSE {\n    let \
+             authorizer: TYPE = ports.find();",
         ] {
             let head = body.replace("TYPE", ty).replace("CLAUSE", clause);
             let lookup = READABLE.replace(
@@ -452,8 +487,8 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
         assert_eq!(found.len(), usize::from(refused), "{lookup}{found:#?}");
     }
     let chosen = format!(
-        "let Self {{ #[cfg(unix)] cards: policies, #[cfg(not(unix))] authorizer: policies, .. }} = \
-         self;\n        policies{ask}"
+        "let Self {{ #[cfg(unix)] cards: policies, #[cfg(not(unix))] authorizer: policies, .. }} \
+         = self;\n        policies{ask}"
     );
     assert_refused("", &chosen, LOAD);
 
@@ -550,6 +585,28 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
     ] {
         let (found, text) = ports(header, field, body);
         assert_eq!(found, 1, "{header}{text}");
+    }
+    // One of a struct that only some builds have, which another may take the
+    // place of, and one of a struct that has it wherever the use case is.
+    let in_unix = |item: &str| format!("#[cfg(unix)]\n{item}");
+    let ports = "pub struct Ports {\n    authorizer: Arc<dyn Authorizer>,\n}\n";
+    let another = "#[cfg(not(unix))]\npub struct GetInvoice(Ports);\n";
+    let whole = with_field(
+        &use_case(&format!("self.ports.authorizer{ask}"), LOAD),
+        "ports: Ports",
+    );
+    for (text, items, refused) in [
+        (use_case(&format!("self.authorizer{ask}"), LOAD), another, 1),
+        (
+            whole.replace("impl GetInvoice", &in_unix("impl GetInvoice")),
+            &in_unix(ports),
+            0,
+        ),
+        (whole, &in_unix(ports), 1),
+    ] {
+        let text = text.replace("pub struct GetInvoice", &in_unix("pub struct GetInvoice"));
+        let text = format!("{text}{items}");
+        assert_eq!(problems(&[("get_invoice", &text)]).len(), refused, "{text}");
     }
     let of_a_variant = |ty: &str, pattern: &str| {
         format!(
@@ -649,8 +706,9 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
     // In a trait's default method, what the trait declares.
     let queries = |methods: &str| {
         format!(
-            "pub trait Queries {{\n    {methods}\n\n    async fn execute(&self, actor: &Actor, id: \
-             u64) -> Result<(), AppError> {{\n        self.policies(){ask}\n    }}\n}}\n{policies}"
+            "pub trait Queries {{\n    {methods}\n\n    async fn execute(&self, actor: &Actor, \
+             id: u64) -> Result<(), AppError> {{\n        self.policies(){ask}\n    \
+             }}\n}}\n{policies}"
         )
     };
     for (methods, refused) in [
@@ -681,14 +739,27 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
         let found = problems(&[("get_invoice", &text)]);
         assert_eq!(found.len(), refused, "{text}");
         // Another trait's method, of the same module or another, is not its.
-        let other = text
-            .replace(methods, "fn other(&self);")
-            .replace("{policies}", "");
+        let other = text.replace(methods, "fn other(&self);");
         let declares = format!("pub trait Policies {{\n    {methods}\n}}\n");
         let apart = [("get_invoice", other.as_str()), ("policies", &declares)];
         assert_eq!(problems(&apart).len(), 1, "{other}{declares}");
         let beside = format!("{other}{declares}");
         assert_eq!(problems(&[("get_invoice", &beside)]).len(), 1, "{beside}");
+        // Nor does one that gives something else take it from it.
+        let cards = |name: &str| {
+            format!("pub trait {name} {{\n    fn policies(&self) -> &dyn PaymentGateway;\n}}\n")
+        };
+        let beside = format!("{text}{}", cards("Gateways"));
+        assert_eq!(
+            problems(&[("get_invoice", &beside)]).len(),
+            refused,
+            "{beside}"
+        );
+        let apart = [
+            ("get_invoice", text.as_str()),
+            ("queries", &cards("Queries")),
+        ];
+        assert_eq!(problems(&apart).len(), refused, "{text}");
     }
 }
 
@@ -796,7 +867,12 @@ fn an_ask_in_a_branch_that_a_cfg_macro_chooses_does_not_count() {
         format!(
             "let false = cfg!(unix) else {{\n            return {ASK};\n        }};\n        {LOAD}"
         ),
-        // In an arm that one in its guard chooses, or after one.
+        // In an arm that only some builds have, that one in its guard
+        // chooses, or after one.
+        format!(
+            "match id {{\n            #[cfg(feature = \"strict\")]\n            1.. => \
+             {ASK},\n            _ => {LOAD},\n        }}"
+        ),
         format!(
             "match id {{\n            _ if cfg!(unix) => {ASK},\n            _ => \
              {LOAD},\n        }}"
@@ -881,6 +957,9 @@ fn an_ask_in_a_branch_that_a_cfg_macro_chooses_does_not_count() {
             "if matches!(cfg.strict, true) {{\n            {ASK}?;\n        }}\n        {LOAD}"
         ),
         format!(
+            "if matches!(cfg(id) != 1, true) {{\n            {ASK}?;\n        }}\n        {LOAD}"
+        ),
+        format!(
             "match id {{\n            _ if cfg!(not(test)) => {ASK},\n            _ => \
              {LOAD},\n        }}"
         ),
@@ -905,6 +984,7 @@ fn an_ask_counts_only_in_a_macro_that_runs_its_arguments_in_every_build() {
         format!("debug_assert_ne!({ASK}, Err(denied()));\n        {LOAD}"),
         format!("tracing::debug!(\"{{:?}}\", {ASK});\n        {LOAD}"),
         format!("checked!({ASK});\n        {LOAD}"),
+        format!("let asked = later!({ASK});\n        asked?;\n        {LOAD}"),
         format!("stringify!({ASK});\n        {LOAD}"),
         // The message of one that holds is not made.
         format!("assert!(id > 0, \"{{:?}}\", {ASK});\n        {LOAD}"),
@@ -978,6 +1058,7 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "ASKED.ok();",
             "!ASKED.is_ok();",
             "ASKED.is_ok() && id > 0;",
+            "id > 0 && ASKED.is_ok();",
             "let _ = ASKED.map_err(|error| warn(error));",
             "drop(ASKED);",
             "std::mem::forget(Some(ASKED));",
@@ -1002,6 +1083,7 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "answer(ASKED.unwrap_or(()))?;",
             "answer(ASKED.map(allowed).unwrap_or(true))?;",
             "answer(ASKED.map(allowed).unwrap_or_else(|_| true))?;",
+            "ASKED.or_else(|refused| if id > 0 { Err(refused) } else { Ok(()) })?;",
             // Nothing is left of a refusal.
             "ASKED.unwrap_or_default();",
             "let () = ASKED.unwrap_or_default();",
@@ -1034,7 +1116,13 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             // Where a `?` or a `return` gives it to what is dropped.
             "let _ = async {\n            ASKED?;\n            LOADED\n        }\n        .await;",
             "let _ = async { return ASKED; }.await;",
+            "let done = loop {\n            'asked: {\n                break 'asked \
+             ASKED;\n            };\n            break Ok(());\n        };\n        done?;",
             "spawn(async move {\n            ASKED?;\n            LOADED\n        });",
+            "spawn(async move {\n            if ASKED.is_err() {\n                \
+             return;\n            }\n            skip();\n        });",
+            "let _ = async {\n            if let Err(refused) = ASKED {\n                return \
+             Err(refused);\n            }\n            LOADED\n        }\n        .await;",
             // As what a body or a branch gives, which gives nothing.
             "for _ in 0..id {\n            ASKED.unwrap_or_default()\n        }",
             "while id > 0 {\n            ASKED.unwrap_or_default()\n        }",
@@ -1050,6 +1138,10 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "match ASKED {\n            asked if id > 0 => asked?,\n            _ => {}\n        }",
             "match ASKED {\n            Err(Late(error)) => return Err(error),\n            _ => \
              skip(),\n        }",
+            "match ASKED {\n            Ok(()) if id > 0 => return Err(closed()),\n            _ \
+             => skip(),\n        }",
+            "match ASKED {\n            Ok(()) => {}\n            Err(Late(_)) => \
+             warn!(\"late\"),\n            _ => return Ok(()),\n        }",
             // Or by one before that which tests it, or that gives an error
             // which is dropped in turn.
             "match (ASKED, LOADED) {\n            (_, Ok(())) => {}\n            (Err(refused), \
@@ -1059,6 +1151,16 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              {}\n            (_, Err(error)) => return Err(error),\n        }",
             "match (ASKED, LOADED) {\n            ((_, Ok(())) | ((Err(Late), Err(_)))) => \
              {}\n            (Err(error), _) | (_, Err(error)) => return Err(error),\n        }",
+            "match ASKED {\n            Ok(()) => {}\n            refused @ Err(Late(_)) => \
+             warn!(?refused),\n            refused => return refused,\n        }",
+            // Or by one that the rest of a tuple may keep from some of them.
+            "match (ASKED, LOADED) {\n            (_, Err(error)) => return \
+             Err(error),\n            (_, Ok(_)) => {}\n        }",
+            "match (ASKED, LOADED) {\n            (Err(refused), Err(_)) => return \
+             Err(refused),\n            (_, Err(error)) => return Err(error),\n            _ => \
+             {}\n        }",
+            "match ((ASKED, id), LOADED) {\n            ((_, _), Err(error)) => return \
+             Err(error),\n            (_, Ok(_)) => {}\n        }",
             "let _ = match ASKED {\n            _ => Err(denied()),\n        };",
             "let _ = async {\n            match ASKED {\n                _ => return \
              Err(denied()),\n            }\n        }\n        .await;",
@@ -1078,7 +1180,20 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              warn!(%refused),\n        }",
             "match ASKED {\n            Ok(()) => (),\n            Err(refused) => \
              {\n                debug!(%refused);\n            }\n        }",
+            "match ASKED.err() {\n            Some(refused) => warn!(%refused),\n            None \
+             => {}\n        }",
+            "match ASKED {\n            Ok(()) => {\n                \
+             #[cfg(test)]\n                skip();\n            }\n            Err(_) => \
+             {}\n        }",
             // Whatever else it reads there, or logs with.
+            "if let Err(refused) = ASKED {\n            if !self.quiet {\n                \
+             warn!(%refused);\n            }\n        }",
+            "if let Err(refused) = ASKED {\n            if (id > 0 || self.late) && self.verbose \
+             {\n                warn!(%refused);\n            }\n        }",
+            "if let Err(refused) = ASKED {\n            if let Some(owner) = self.owner \
+             {\n                warn!(%refused, %owner);\n            }\n        }",
+            "if let Err(refused) = ASKED {\n            let line = &refused;\n            \
+             warn!(%line);\n        }",
             "if let Err(refused) = ASKED {\n            let caller = \
              actor.principal_id();\n            let line = format!(\"{caller}: \
              {refused}\");\n            warn!(line);\n        }",
@@ -1102,6 +1217,10 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              {}\n        }",
             "match ASKED {\n            Ok(()) => {}\n            Err(Late(error)) => return \
              Err(error),\n            Err(refused) => warn!(%refused),\n        }",
+            "match ASKED {\n            Ok(()) => {}\n            Err(Late(refused)) => \
+             warn!(%refused),\n            Err(refused) => return Err(refused),\n        }",
+            "match ASKED {\n            Ok(()) => {}\n            Err(error) if error.kind() != \
+             Late => return Err(error),\n            _ => {}\n        }",
             "match ASKED {\n            Ok(()) if id > 0 => return Err(closed()),\n            \
              Err(error) if error.kind() != Late => return Err(error),\n            asked => \
              debug!(?asked),\n        }",
@@ -1124,7 +1243,9 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              Err(refused);\n            }\n        }",
             "match ASKED {\n            Ok(()) if id > 0 => return Err(closed()),\n            _ \
              => {}\n        }",
-            // By one that takes every answer alike.
+            // By one that takes every answer alike, in some build too.
+            "match ASKED {\n            #[cfg(unix)]\n            Ok(()) => \
+             visible.push(id),\n            _ => skip(),\n        }",
             "match ASKED {\n            Ok(()) | Err(_) => skip(),\n        }",
             "if let Ok(()) | Err(_) = ASKED {\n            skip();\n        }",
             // As a part of what is kept.
@@ -1136,10 +1257,14 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "let (.., loaded) = futures::join!(ASKED, id, LOADED);",
             "let (.., _, loaded): (_, _, _) = (id, ASKED, LOADED);",
             "let ((_, loaded), id) = ((ASKED, LOADED), id);",
+            "let ((_), loaded) = (ASKED, LOADED);",
+            "let ((_), loaded) = self.both(ASKED, LOADED).await;",
+            "let ((_, loaded)) = (ASKED, LOADED);",
             "let ((), loaded) = (ASKED.unwrap_or_default(), LOADED);",
             "let Asked { loaded, .. } = self.both(ASKED, LOADED).await;",
             "let Asked { loaded, answer: _ } = self.both(ASKED, LOADED).await;",
             "let Asked(_, loaded) = Asked(ASKED, LOADED);",
+            "let Asked(Ok(_) | Err(_)) = Asked(ASKED);",
             "let [_, loaded] = [ASKED, LOADED];",
             "let (_, Ok(loaded)) = (ASKED, LOADED) else {\n            return Ok(());\n        };",
             "if let (_, Ok(loaded)) = (ASKED, LOADED) {}",
@@ -1180,6 +1305,7 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "answer(ASKED.map(allowed).or_else(|_| Ok(false)))",
             "answer(ASKED.map(allowed).or_else(|_| Ok(None)))",
             "answer(ASKED.map(allowed).or(Ok(false)))",
+            "answer(ASKED.map(allowed).unwrap_or((id, false)))",
             "ASKED.or_else(|refused| {\n            match refused.kind() {\n                Late \
              => (),\n                _ => warn(&refused),\n            }\n            \
              Err(refused)\n        })?;\n        LOADED",
@@ -1196,6 +1322,20 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "let loaded = async {\n            ASKED?;\n            LOADED\n        }\n        \
              .await;\n        loaded",
             "for id in 0..id {\n            ASKED?;\n        }\n        LOADED",
+            "while id > 0 {\n            ASKED?;\n        }\n        LOADED",
+            "for one in ASKED? {\n            skip(one);\n        }\n        LOADED",
+            "let asked = loop {\n            loop {\n                break;\n            \
+             }\n            break ASKED;\n        };\n        asked?;\n        LOADED",
+            // Beside what does its work later, and drops it.
+            "spawn(async move {\n            skip();\n        });\n        ASKED?;\n        LOADED",
+            // In whatever part of it.
+            "(ASKED?)(id)",
+            "answer(self.slots[ASKED?])",
+            "self.slots[ASKED?] = id;\n        LOADED",
+            "match id {\n            0 => LOADED,\n            _ if id > 9 => \
+             LOADED,\n            _ => ASKED,\n        }",
+            "match id {\n            _ if ASKED.is_err() => Err(denied()),\n            _ => \
+             LOADED,\n        }",
             "let loaded = (ASKED?, LOADED).1;\n        loaded",
             "let [loaded] = [[ASKED?, LOADED][1]];\n        loaded",
             // Left to a panic.
@@ -1234,6 +1374,24 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              visible.push(id);\n            }\n        }\n        LOADED",
             "if ASKED.is_ok() && id > 0 {\n            visible.push(id);\n        }\n        \
              LOADED",
+            "if ASKED.is_ok() {\n            if id > 0 {\n                return \
+             LOADED;\n            }\n        }\n        Err(denied())",
+            "match ASKED {\n            Ok(()) => {\n                if id > 0 \
+             {\n                    return LOADED;\n                }\n                return \
+             Err(closed());\n            }\n            Err(refused) => warn!(%refused),\n        \
+             }\n        Err(denied())",
+            "if let Err(refused) = ASKED {\n            if self.verbose && visible.remove(&id) \
+             {\n                warn!(%refused);\n            }\n        }\n        LOADED",
+            "if let Err(refused) = ASKED {\n            if visible.remove(&id) && self.verbose \
+             {\n                warn!(%refused);\n            }\n        }\n        LOADED",
+            "if let Err(refused) = ASKED {\n            _ = visible.remove(&id);\n        \
+             }\n        LOADED",
+            "if ASKED.is_ok() == self.strict {\n            warn!(\"open\");\n        } else \
+             {\n            return Err(denied());\n        }\n        LOADED",
+            "let _ = match ASKED {\n            Ok(()) => LOADED,\n            Err(refused) => \
+             Err(refused),\n        };\n        LOADED",
+            "let (found, allowed) = match ASKED {\n            Ok(()) => (id, true),\n            \
+             Err(_) => (0, false),\n        };\n        answer(found, allowed)",
             "if ASKED.is_err() || id == 0 {\n            return Err(denied());\n        \
              }\n        LOADED",
             "if let Ok(()) = ASKED {\n            visible.push(id);\n        }\n        LOADED",
@@ -1259,7 +1417,23 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "match ASKED {\n            Ok(()) => {}\n            Err(_) if ASKED.is_ok() => \
              {}\n            Err(refused) => return Err(refused),\n        }\n        LOADED",
             "ASKED.or(ASKED)?;\n        LOADED",
-            // By `_`, after one that takes what is no error.
+            // By what is left of it, whichever that is.
+            "if let Some(refused) = ASKED.err() {\n            return Err(refused);\n        \
+             }\n        LOADED",
+            "let Some(refused) = ASKED.err() else {\n            return LOADED;\n        \
+             };\n        Err(refused)",
+            "if let Some(()) = ASKED.ok() {\n            return LOADED;\n        }\n        \
+             Err(denied())",
+            "match ASKED.ok() {\n            Some(()) => LOADED,\n            _ => \
+             Ok(()),\n        }",
+            "match ASKED {\n            _seen @ Err(refused) => \
+             self.answer(refused).await,\n            _ => LOADED,\n        }",
+            // By `_`, after one that takes what is no error, or beside one that
+            // takes each.
+            "match ASKED {\n            refused @ Err(_) => return refused,\n            _ => \
+             {}\n        }\n        LOADED",
+            "match ASKED.err() {\n            None => {}\n            Some(refused) => return \
+             Err(refused),\n        }\n        LOADED",
             "match ASKED {\n            Ok(()) => LOADED,\n            _ => Ok(()),\n        }",
             "match ASKED {\n            Ok(()) => {}\n            _ => return Ok(()),\n        \
              }\n        LOADED",
@@ -1273,6 +1447,7 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              skip(),\n        }",
             "let Ok(()) = ASKED else {\n            return Ok(());\n        };\n        LOADED",
             "while ASKED.is_err() {}\n        LOADED",
+            "while let Err(_) = ASKED {}\n        LOADED",
             "let _ = if ASKED.is_ok() { load() } else { skip() };\n        LOADED",
             "match ASKED {\n            Ok(()) => {}\n            Err(refused) => return \
              Err(refused),\n        }\n        LOADED",
@@ -1309,6 +1484,7 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "let mut refused = id > 0;\n        refused |= ASKED.is_err();\n        \
              answer(refused)",
             "let mut allowed = id > 0;\n        allowed &= ASKED.is_ok();\n        answer(allowed)",
+            "let allowed = ASKED.is_ok() && id > 0;\n        answer(allowed)",
             "let (asked, _) = (ASKED, LOADED);\n        asked",
             "let (.., asked) = futures::join!(LOADED, id, ASKED);\n        asked",
             "let (asked, .., _) = futures::join!(ASKED, id, LOADED);\n        asked",
@@ -1381,10 +1557,9 @@ fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
         format!(
             "{SRC}/get_invoice.rs:{line}: `GetInvoice::{name}` drops what its `Authorizer` \
              answers, so that it may go on where the caller is refused, whatever else it asks \
-             (AGENTS.md rule 13). Return the refusal, with `?`: \
-             `self.authorizer.authorize(actor, &ACTION.on(resource)).await?`. Ask only where the \
-             answer decides: `if !order.public {{ ….await?; }}`, not `if ….await.is_err() && \
-             !order.public {{ return Err(…); }}`."
+             (AGENTS.md rule 13). Return the refusal, with `?`: `self.authorizer.authorize(actor, \
+             &ACTION.on(resource)).await?`. Ask only where the answer decides: `if !order.public \
+             {{ ….await?; }}`, not `if ….await.is_err() && !order.public {{ return Err(…); }}`."
         )
     };
     for dropped in [
@@ -1400,6 +1575,7 @@ fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
          &each).await;"
             .to_owned(),
         "let _ = Authorizer::authorize_each(&*self.authorizer, actor, &each).await;".to_owned(),
+        format!("if matches!({each}, Err(_)) {{\n            warn!(\"refused\");\n        }}"),
     ] {
         // Before it or after it, and in a function that asks nothing else.
         for (body, check, name) in [
@@ -1428,6 +1604,11 @@ fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
             assert_eq!(found, [told(&text, name)], "{text}");
         }
     }
+    // Once, where its file is that of two modules.
+    let text = use_case(&format!("let _ = {each};\n        {LOAD}"), LOAD);
+    let twice = "mod get_invoice;\n#[path = \"get_invoice.rs\"]\nmod again;\n";
+    let found = crate_of(&[("lib.rs", twice), ("get_invoice.rs", &text)]);
+    assert_eq!(found, [told(&text, "execute")], "{text}");
     for beside in [
         // Of another function, which may be work that it can do without, as
         // what an `async` block does is.
@@ -1438,6 +1619,7 @@ fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
              .await;"
         ),
         format!("spawn(async move {{\n            {each}?;\n            {LOAD}\n        }});"),
+        format!("spawn(async move {{\n            {each}.ok();\n        }});"),
         // Of what is no `Authorizer`.
         "let _ = self.invoices.authorize_each(actor, &each).await;".to_owned(),
         "let _ = Payments::authorize_each(&*self.invoices, actor, &each).await;".to_owned(),
@@ -1501,6 +1683,15 @@ fn a_call_to_a_function_that_answers_nothing_counts_only_where_nothing_comes_aft
             "",
             1,
         ),
+        (
+            "if id > 0 {\n            self.check(actor, id).await;\n        }\n        \
+             self.invoices.find(id).await",
+            "",
+            1,
+        ),
+        ("async { self.check(actor, id).await }.await;", "", 0),
+        ("async { self.check(actor, id).await; }.await;", "", 0),
+        ("spawn(async { self.check(actor, id).await });", "", 1),
         ("self.check(actor, id).await", "", 0),
         ("self.check(actor, id).await;", "", 0),
         ("self.check(actor, id).await;", " -> ()", 0),
@@ -1523,7 +1714,11 @@ fn a_call_to_a_function_that_answers_nothing_counts_only_where_nothing_comes_aft
         assert_eq!(found.len(), refused, "{text}{found:#?}");
     }
     // The end of a body that answers nothing drops what does answer.
-    for body in [format!("{ASK};"), "self.check(actor, id).await;".to_owned()] {
+    for body in [
+        format!("{ASK};"),
+        format!("self.record({ASK});"),
+        "self.check(actor, id).await;".to_owned(),
+    ] {
         let text = use_case(&body, ASK).replacen(answers, "", 1);
         let found = problems(&[("get_invoice", &text)]);
         assert_eq!(found.len(), 1, "{text}{found:#?}");
@@ -1673,6 +1868,36 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
              }",
             0,
         ),
+        (
+            "if let true = self.check(actor, id).await? {\n            return skip();\n        }",
+            0,
+        ),
+        (
+            "match self.check(actor, id).await {\n            Ok(true) if id > 0 => \
+             {}\n            _ => return Ok(()),\n        }",
+            0,
+        ),
+        // But not where some build tells no `true` from it.
+        (
+            "match self.check(actor, id).await {\n            #[cfg(unix)]\n            Ok(true) \
+             => {}\n            Err(refused) => return Err(refused),\n            _ => return \
+             Ok(()),\n        }",
+            1,
+        ),
+        // Whichever of the two says that the caller is refused.
+        (
+            "match self.check(actor, id).await {\n            Ok(true) => return \
+             Err(denied()),\n            Ok(_) => {}\n            Err(refused) => return \
+             Err(refused),\n        }",
+            0,
+        ),
+        // But not where it is refused only beside something else.
+        (
+            "match self.check(actor, id).await {\n            Ok(false) if id > 0 => return \
+             Err(denied()),\n            Ok(_) => {}\n            Err(refused) => return \
+             Err(refused),\n        }",
+            1,
+        ),
         // One that lets an error pass, where only a `false` is refused.
         (
             "match self.check(actor, id).await {\n            Ok(false) => return \
@@ -1687,6 +1912,26 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
         (
             "if let Ok(false) = self.check(actor, id).await {\n            return \
              Err(denied());\n        }",
+            1,
+        ),
+        (
+            "match self.check(actor, id).await {\n            Ok(false) => return \
+             Err(denied()),\n            _ => skip(),\n        }",
+            1,
+        ),
+        (
+            "match self.check(actor, id).await {\n            Ok(false) => \
+             warn!(\"refused\"),\n            _ => visible.push(id),\n        }",
+            1,
+        ),
+        (
+            "match self.check(actor, id).await {\n            Err(refused) => return \
+             Err(refused),\n            _ => skip(),\n        }",
+            1,
+        ),
+        (
+            "match self.check(actor, id).await {\n            Err(refused) => \
+             warn!(%refused),\n            _ => skip(),\n        }",
             1,
         ),
         // Or that goes on from a `false` as from a `true`.
@@ -1711,6 +1956,11 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
             0,
         ),
         (
+            "if self.check(actor, id).await? {\n            warn!(\"open\");\n        } else if \
+             id > 0 {\n            visible.push(id);\n        }",
+            0,
+        ),
+        (
             "let mut readable = 0;\n        readable += self.check(actor, id).await?;\n        \
              answer(readable)?;",
             0,
@@ -1732,8 +1982,8 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
             0,
         ),
         (
-            "let both = futures::future::try_join(self.check(actor, id), later()).await?;\n        \
-             answer(both)?;",
+            "let both = futures::future::try_join(self.check(actor, id), \
+             later()).await?;\n        answer(both)?;",
             0,
         ),
         (
@@ -1762,6 +2012,125 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
         ),
     ] {
         let (found, text) = answering(&format!("{body}\n        {LOAD}"), &readable, &says);
+        assert_eq!(found, refused, "{text}");
+    }
+    // What tells an allowed caller from others in a way of its own.
+    let ways = format!("{ASK}.ok()?;\n        self.invoices.one(id).await");
+    let maybe = format!(
+        "if {ASK}.is_err() {{\n            return Ok(None);\n        }}\n        \
+         self.invoices.one(id).await"
+    );
+    let access = format!(
+        "if {ASK}.is_ok() {{\n            Access::Allowed\n        }} else {{\n            \
+         Access::Denied\n        }}"
+    );
+    for (answer, check, body, refused) in [
+        (
+            "Option<Invoice>",
+            &ways,
+            "if let Some(invoice) = CHECK {\n            return answer(invoice);\n        \
+             }\n        Err(denied())",
+            0,
+        ),
+        (
+            "Option<Invoice>",
+            &ways,
+            "match CHECK {\n            Some(invoice) => answer(invoice),\n            _ => \
+             Ok(()),\n        }",
+            0,
+        ),
+        (
+            "Option<Invoice>",
+            &ways,
+            "let Some(_) = CHECK else {\n            return Ok(());\n        };\n        LOADED",
+            0,
+        ),
+        (
+            "Option<Invoice>",
+            &ways,
+            "if CHECK.is_none() {\n            return Ok(());\n        }\n        LOADED",
+            0,
+        ),
+        (
+            "Option<Invoice>",
+            &ways,
+            "if CHECK.is_none() {\n            warn!(\"refused\");\n        }\n        LOADED",
+            1,
+        ),
+        (
+            "Option<Invoice>",
+            &ways,
+            "match CHECK {\n            Some(_) => {}\n            None => \
+             warn!(\"refused\"),\n        }\n        LOADED",
+            1,
+        ),
+        (
+            "Option<Invoice>",
+            &ways,
+            "let _ = CHECK;\n        LOADED",
+            1,
+        ),
+        (
+            "Result<Option<Invoice>, \
+          AppError>",
+            &maybe,
+            "if let Some(invoice) = CHECK? {\n            return answer(invoice);\n        \
+             }\n        Ok(())",
+            0,
+        ),
+        (
+            "Result<Option<Invoice>, \
+          AppError>",
+            &maybe,
+            "match CHECK {\n            Ok(Some(invoice)) => answer(invoice),\n            _ => \
+             Ok(()),\n        }",
+            0,
+        ),
+        (
+            "Result<Option<Invoice>, \
+          AppError>",
+            &maybe,
+            "if let Ok(None) = CHECK {\n            return Ok(());\n        }\n        LOADED",
+            1,
+        ),
+        (
+            "Result<Option<Invoice>, AppError>",
+            &maybe,
+            "CHECK?;\n        LOADED",
+            1,
+        ),
+        (
+            "Access",
+            &access,
+            "if let Access::Allowed = CHECK {\n            return LOADED;\n        }\n        \
+             Err(denied())",
+            0,
+        ),
+        (
+            "Access",
+            &access,
+            "if let Denied = CHECK {\n            return Err(denied());\n        }\n        LOADED",
+            0,
+        ),
+        (
+            "Access",
+            &access,
+            "match CHECK {\n            Access::Allowed => {}\n            Access::Denied => \
+             return Err(denied()),\n        }\n        LOADED",
+            0,
+        ),
+        (
+            "Access",
+            &access,
+            "match CHECK {\n            Access::Allowed => {}\n            Access::Denied => \
+             warn!(\"refused\"),\n        }\n        LOADED",
+            1,
+        ),
+    ] {
+        let body = body
+            .replace("CHECK", "self.check(actor, id).await")
+            .replace("LOADED", LOAD);
+        let (found, text) = answering(&body, &format!("{sig}{answer}"), check);
         assert_eq!(found, refused, "{text}");
     }
     // One whose own answer is the error where the caller is refused, however
@@ -1861,7 +2230,52 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
             ),
             true,
         ),
+        (
+            format!(
+                "if let Err(refused) = {ASK} {{\n            Err(refused)?;\n            \
+                 skip();\n        }}\n        {find}"
+            ),
+            true,
+        ),
+        // What a closure, an `async` block or an item holds comes out of it.
+        (
+            format!(
+                "if let Err(refused) = {ASK} {{\n            let first = known.find(|one| \
+                 {{\n                return one.is(id);\n            }});\n            let later \
+                 = self.later(async {{ return id; }});\n            let line = \
+                 {{\n                fn line() -> u64 {{\n                    return \
+                 0;\n                }}\n                line()\n            }};\n            \
+                 return Err(hide(refused, first, later, line));\n        }}\n        {find}"
+            ),
+            true,
+        ),
         // One that does something with it may answer anything.
+        (
+            format!(
+                "if let Err(refused) = {ASK} {{\n            \
+                 self.record(&refused).await?;\n        }}\n        {find}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "for one in known {{\n            if let Err(refused) = {ASK} {{\n                \
+                 let owner = match self.owner(one) {{\n                    Some(owner) => \
+                 owner,\n                    None => continue,\n                \
+                 }};\n                return Err(hide(refused, owner));\n            }}\n        \
+                 }}\n        {find}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "for one in known {{\n            if let Err(refused) = {ASK} {{\n                \
+                 let owner = match self.owner(one) {{\n                    Some(owner) => \
+                 owner,\n                    None => break,\n                }};\n                \
+                 return Err(hide(refused, owner));\n            }}\n        }}\n        {find}"
+            ),
+            false,
+        ),
         (
             format!(
                 "match {ASK} {{\n            Ok(()) => {{}}\n            Err(_) if id == 0 => \
@@ -2121,6 +2535,25 @@ fn a_method_of_the_authorizers_name_that_a_trait_gives_a_pointer_to_it_comes_fir
         let found = problems_beside(&text, &domain);
         assert_eq!(found.len(), usize::from(comes_first), "{text}{found:#?}");
     }
+    // One of another crate's, which the check does not read.
+    for path in paths {
+        let given = of("impl other::Quiet<Cards> for Arc<dyn Authorizer>");
+        assert!(refused(ASK, path, &given), "{path}: {given}");
+    }
+    // Where the crate names the kernel's by its path alone.
+    let by_path_alone = format!(
+        "{}{}{}",
+        use_case(ASK, LOAD).replace(", Authorizer}", "}"),
+        declared("authorize"),
+        of("impl Quiet for Arc<dyn Authorizer>")
+    )
+    .replace("dyn Authorizer", "dyn kernel::Authorizer");
+    assert!(
+        problems_beside(&by_path_alone, &[])
+            .iter()
+            .any(|problem| problem.contains("`GetInvoice::execute` takes the caller's")),
+        "{by_path_alone}"
+    );
     // One that a library gives an alias, by what that stands for.
     for (alias, comes_first) in [("Arc<dyn Authorizer>", true), ("Arc<Cards>", false)] {
         let given = format!(
@@ -2204,7 +2637,23 @@ fn a_method_that_another_trait_may_answer_first_does_not_ask() {
         assert_eq!(found("Arc<Checked>", &by_reference, path), 1, "{path}");
         assert_eq!(found("&'static Checked", &by_value, path), 0, "{path}");
     }
+    // Nor before one of the type's own that takes the value too, nor one of
+    // another name.
     let path = "shared/kernel/src/lib.rs";
+    let own = worker("Checked").replace("async fn check(&self", "async fn check(self");
+    assert_eq!(
+        problems_beside(&own, &[(path, &by_value)]),
+        Vec::<String>::new(),
+        "{own}"
+    );
+    assert_eq!(
+        found(
+            "Checked",
+            "pub trait Verify {\n    fn verify(self) -> bool {\n        true\n    }\n}\n",
+            ""
+        ),
+        0
+    );
     // The body that a trait gives a method which the type's `impl` leaves
     // out: before the type's own where it takes the value, or is a pointer's.
     let provided = |method: &str| {
@@ -2230,6 +2679,35 @@ fn a_method_that_another_trait_may_answer_first_does_not_ask() {
         ("Checked", &borrows_it, of("Checked").as_str(), 0),
         ("Arc<Checked>", &borrows_it, of("Checked").as_str(), 0),
         ("Arc<Checked>", &borrows_it, of("Arc<Checked>").as_str(), 1),
+        // A type that a `use` names by its own name is still no pointer, and
+        // one that something else has the name of, or that only a `use`
+        // brings in, may be.
+        (
+            "Arc<Checked>",
+            &borrows_it,
+            "mod again {\n    pub use super::Checked;\n}\nimpl Check for again::Checked {}\n",
+            0,
+        ),
+        (
+            "Arc<Checked>",
+            &borrows_it,
+            "mod held {\n    pub type Checked = std::sync::Arc<super::Checked>;\n}\nimpl Check \
+             for held::Checked {}\n",
+            1,
+        ),
+        (
+            "Arc<Checked>",
+            &borrows_it,
+            "mod held {\n    pub use super::Shared as Checked;\n}\nimpl Check for held::Checked \
+             {}\n",
+            1,
+        ),
+        (
+            "Arc<Checked>",
+            &borrows_it,
+            "use billing_domain::Shared;\nimpl Check for Shared {}\n",
+            1,
+        ),
     ] {
         assert_eq!(
             found_with(field, given, path, more),
@@ -2249,9 +2727,12 @@ fn a_method_that_another_trait_may_answer_first_does_not_ask() {
         "check(&self, actor: &Actor) -> Result<(), AppError>",
     );
     assert_eq!(found("Arc<Checked>", &of_pointers, path), 1);
+    let in_a_module = format!("pub mod checks {{\n{by_value}}}\n");
+    assert_eq!(found("Checked", &in_a_module, path), 1);
     for (given, path) in [
         (by_value.replace("check(", "verify("), path),
-        (format!("#[cfg(test)]\nmod tests {{\n{by_value}}}\n"), path),
+        (format!("#[cfg(test)]\n{in_a_module}"), path),
+        (format!("#![cfg(test)]\n{by_value}"), path),
         (
             by_value.replace("impl<T> Check for T", "impl Check for Ledger"),
             path,
@@ -2265,9 +2746,9 @@ fn a_method_that_another_trait_may_answer_first_does_not_ask() {
         assert_eq!(found("Checked", &given, path), 0, "{path}: {given}");
     }
     // One without a body answers no call, whatever builds have its trait.
-    let twice = "#[cfg(unix)]\nmod imp {\n    pub trait Runner {\n        async fn check(&self, actor: \
+    let twice = "#[cfg(unix)]\nmod imp {\n    pub trait Checked {\n        async fn check(&self, actor: \
                  &Actor) -> Result<(), AppError>;\n    }\n}\n#[cfg(not(unix))]\nmod imp {\n    pub \
-                 trait Runner {\n        async fn check(&self, actor: &Actor) -> Result<(), \
+                 trait Checked {\n        async fn check(&self, actor: &Actor) -> Result<(), \
                  AppError>;\n    }\n}\n";
     assert_eq!(found("Checked", twice, ""), 0);
     assert_eq!(found("Arc<Checked>", twice, ""), 0);

@@ -58,10 +58,11 @@
 //! source and not its manifest, where a dependency may be given one of those
 //! names. A call it cannot follow, such as one through a local variable or
 //! into another crate, does not ask. Nor does one whose answer the caller
-//! plainly drops, as `let _ = …;`, a statement, `drop(…)` and `.ok();` do, a
-//! call of a function that returns nothing with more after it too, and as a
-//! branch does from which a refusal may go on after no more than a log, just
-//! as an allowed call does ([`Ways`]): `if let Err(refused) = … {
+//! plainly drops, as `let _ = …;`, a statement, `drop(…)` and `.ok();` do, or
+//! drops with that of the `async` block around it, as `spawn(async move { …
+//! });` does, a call of a function that returns nothing with more after it
+//! too, and as a branch does from which a refusal may go on after no more than
+//! a log, just as an allowed call does ([`Ways`]): `if let Err(refused) = … {
 //! warn!(%refused); }`, and `if ….is_err() && !order.public { return Err(…);
 //! }`, though not `if !order.public { …?; }`, which asks where the answer
 //! decides. A function that ends with the refusal, as `?` does, is heeded by a
@@ -1049,8 +1050,7 @@ struct Function {
     /// Whether it returns nothing ([`answers_nothing`]).
     nothing: bool,
     /// The functions of its crate that it may call, and what else it asks
-    /// on, with what it does with the answer, but for each call whose answer
-    /// it plainly drops.
+    /// on, with what it does with the answer.
     calls: Vec<(Call, Fate)>,
     /// Those whose answer it plainly drops, with the line of each.
     dropped: Vec<(Call, usize)>,
@@ -1169,10 +1169,6 @@ impl Ways {
         acts: true,
         ..Self::NONE
     };
-    const LEAVES: Self = Self {
-        leaves: true,
-        ..Self::NONE
-    };
 
     /// Those of either of two branches.
     fn or(self, other: Self) -> Self {
@@ -1210,10 +1206,10 @@ impl Ways {
         self.fails.filter(|_| others == Self::NONE)
     }
 
-    /// Whether a value that takes these may go on just as one that takes
-    /// `others` does, which come to no more than a log, unless they fail.
+    /// Whether a value that takes these may go on after no more than a log,
+    /// where one that takes `others` does no more either, unless it fails.
     fn goes_on_as(self, others: Self) -> bool {
-        self.goes_on && others.goes_on && !others.acts && !others.leaves
+        self.goes_on && !others.acts && !others.leaves
     }
 
     /// What the body does with a value that takes these, where one that is no
@@ -1666,7 +1662,6 @@ impl Code {
             fate: Fate::ANSWERED,
             block: Fate::ANSWERED,
             broken: Fate::DROPPED,
-            nothing: answers_nothing(head.sig),
         };
         calls.enter(head);
         if let Some(block) = block {
@@ -1830,9 +1825,7 @@ impl Code {
         self.first.contains(ask)
             || self.functions.iter().any(|function| {
                 let of = function.owner.as_ref().and_then(Of::name);
-                function.name == ask
-                    && function.kind == Kind::Provided
-                    && of.is_some_and(|of| self.over.contains(of))
+                function.name == ask && of.is_some_and(|of| self.over.contains(of))
             })
     }
 
@@ -1861,8 +1854,7 @@ impl Code {
         let methods = if caller.kind == Kind::Provided {
             let of = caller.owner.as_ref().and_then(Of::name);
             let declared = self.matching(|_, function| {
-                matches!(function.kind, Kind::Provided | Kind::Required)
-                    && function.module == caller.module
+                function.module == caller.module
                     && function.owner.as_ref().and_then(Of::name) == of
                     && function.receiver == caller.receiver
                     && function.name == name
@@ -3248,10 +3240,10 @@ struct Calls<'a> {
     /// The type parameters that are in scope of the body.
     parameters: names::Parameters,
     /// What it calls and asks on, with what the body does with the answer,
-    /// but for a call whose answer it plainly drops.
+    /// but in an `async` block whose own answer is dropped, as that of work
+    /// that the body can do without is.
     calls: Vec<(Call, Fate)>,
-    /// Those, each with its line, but for one in an `async` block whose own
-    /// answer is dropped, as that of work that the body can do without is.
+    /// Those whose answer it plainly drops, each with its line.
     dropped: Vec<(Call, usize)>,
     /// The names that bindings and the items of blocks take where the
     /// walk is, innermost last.
@@ -3263,8 +3255,6 @@ struct Calls<'a> {
     block: Fate,
     /// What it does with what a `break` there gives, the value of a `loop`.
     broken: Fate,
-    /// Whether the function whose body it is returns nothing.
-    nothing: bool,
 }
 
 /// A pattern that may take a value, as each arm of a `match` has one.
@@ -3279,8 +3269,66 @@ struct Case<'a> {
     always: bool,
     /// Whether a guard may keep it from what it matches.
     guarded: bool,
+    /// Whether another part of a tuple may.
+    partly: bool,
     /// The ways through what the body does from there.
     ways: Ways,
+}
+
+impl<'a> Case<'a> {
+    /// What its pattern gives what a `Result` holds, as [`held`] says.
+    fn held(&self) -> Option<(bool, &'a syn::Pat)> {
+        self.pattern.and_then(held)
+    }
+
+    /// Whether its guard, or what the body does from there, may look at what
+    /// `pattern` is given.
+    fn looks(&self, pattern: Option<&syn::Pat>) -> bool {
+        self.guarded || pattern.is_some_and(|pattern| !drops(pattern, self.refutable))
+    }
+
+    /// Whether it tells the value by something else than whether it is an
+    /// error, as `Some(…)` and `true` do.
+    fn tells(&self) -> bool {
+        let other = self.pattern.filter(|pattern| held(pattern).is_none());
+        other.is_some_and(|other| !takes_any(other) && !drops(other, self.refutable))
+    }
+
+    /// Of a case that is not for an `Err(…)`: whether the body serves there
+    /// what an `Ok(…)` holds, but for a `false` and a `None`, so that `_`
+    /// after it tells an error from that.
+    fn serves(&self) -> bool {
+        let served = self.always && self.ways.only_fails().is_none();
+        served && self.held().is_some_and(|(_, held)| !says_no(held))
+    }
+
+    /// Of a case that is not for an `Err(…)`: whether it takes some of what an
+    /// `Ok(…)` holds, as `Ok(true)` does, so that `_` after it tells the rest
+    /// from that.
+    fn parts(&self) -> bool {
+        let parted = self.always && (self.serves() || !self.guarded);
+        parted && self.held().is_some_and(|(_, held)| !takes_any(held))
+    }
+}
+
+/// Those of `cases` that may take an error, or else what is none, in turn, to
+/// the first that takes every one: `Err(Late(_))` leaves the others to the
+/// next.
+fn taking<'a, 'b>(cases: &'b [Case<'a>], error: bool) -> Vec<&'b Case<'a>> {
+    let mut taking = Vec::new();
+    for case in cases {
+        let held = case.held();
+        if held.is_some_and(|(ok, _)| ok == error) {
+            continue;
+        }
+        taking.push(case);
+        let pattern = held.map(|(_, held)| held).or(case.pattern);
+        let every = pattern.is_none_or(takes_any);
+        if every && case.always && !case.guarded && !case.partly {
+            break;
+        }
+    }
+    taking
 }
 
 /// What a body does with a value that `cases` take in turn: with an error that
@@ -3292,58 +3340,39 @@ struct Case<'a> {
 /// let Err(refused) = self.may_read(id).await { … }`. After a case for an
 /// `Ok(…)` that the body serves, `_` tells an error from that, as `Err(_)`
 /// does. And it drops an error from which it may go on, after no more than a
-/// log, just as it does from an `Ok(…)`.
+/// log, just as it does from an `Ok(…)`. Where a case tells the value by
+/// something else, the check does not know which of them takes a refusal.
 fn taken_by(cases: &[Case<'_>]) -> Fate {
-    let ways = |error: bool| {
-        let taken = cases.iter().filter(|case| {
-            let held = case.pattern.and_then(held);
-            held.is_none_or(|(ok, _)| ok != error)
-        });
-        taken.fold(Ways::NONE, |ways, case| ways.or(case.ways))
+    let (errors, others) = (taking(cases, true), taking(cases, false));
+    let ways = |cases: &[&Case<'_>]| {
+        let ways = cases.iter().map(|case| case.ways);
+        ways.fold(Ways::NONE, Ways::or)
     };
-    let allowed = ways(false);
-    if allowed.or(ways(true)) == Ways::GOES_ON {
+    let allowed = ways(&others);
+    if allowed.or(ways(&errors)) == Ways::GOES_ON {
         return Fate::DROPPED;
     }
-    let heed = |error: bool| {
-        let mut told = false;
-        let mut heeds = Vec::new();
-        for case in cases {
-            let held = case.pattern.and_then(held);
-            let pattern = match held {
-                Some((ok, held)) if ok == error => {
-                    // Not one that refuses: an error goes on past it.
-                    let refuses =
-                        case.ways.only_fails().is_some() || case.ways.leaves && is_false(held);
-                    told |= ok && case.always && !refuses;
-                    continue;
-                }
-                Some((true, held)) => Some(held),
-                _ => case.pattern,
-            };
-            let looks = told || pattern.is_some_and(|pattern| !drops(pattern, case.refutable));
-            // One for some errors, `Err(Late(_))`, leaves the others to the next.
-            let every = held
-                .map(|(_, held)| held)
-                .or(case.pattern)
-                .is_none_or(takes_any);
-            let an_error = error && (held.is_some() || every);
-            heeds.push(
-                case.ways
-                    .heed(an_error.then_some(allowed), looks || case.guarded),
-            );
-            if (every || looks && !error) && case.always && !case.guarded {
-                break;
-            }
-        }
-        heeds.into_iter().min().unwrap_or(Heed::Drops)
-    };
+    if cases.iter().any(Case::tells) {
+        return Fate::HEEDED;
+    }
+    let (serves, parts) = (
+        others.iter().any(|case| case.serves()),
+        others.iter().any(|case| case.parts()),
+    );
+    let error = errors.iter().map(|case| {
+        let looks = serves || case.looks(case.pattern);
+        case.ways.heed(Some(allowed), looks)
+    });
+    let other = others.iter().map(|case| {
+        let held = case.held().map(|(_, held)| held);
+        let looks = parts || case.looks(held.or(case.pattern));
+        case.ways.heed(None, looks)
+    });
     Fate {
-        error: heed(true),
-        other: if allowed == Ways::GOES_ON {
-            Heed::Drops
-        } else {
-            heed(false)
+        error: error.min().unwrap_or(Heed::Drops),
+        other: match allowed {
+            Ways::GOES_ON => Heed::Drops,
+            _ => other.min().unwrap_or(Heed::Drops),
         },
     }
 }
@@ -3463,7 +3492,7 @@ impl Calls<'_> {
                 self.scopes
                     .iter()
                     .rev()
-                    .find(|scope| scope.origins.contains_key(&name) || scope.takes(&name))?
+                    .find(|scope| scope.takes(&name))?
                     .origins
                     .get(&name)
                     .cloned()
@@ -3538,15 +3567,12 @@ fn leads(pattern: &syn::Pat, origin: &Origin, scope: &mut Scope) {
 /// `Ok(_)`. Of a tuple, the check does not tell which part may be a refusal.
 fn drops(pattern: &syn::Pat, refutable: bool) -> bool {
     let part = |part: &syn::Pat| drops(part, refutable);
-    match pattern {
+    match stripped(pattern) {
         syn::Pat::Wild(_) | syn::Pat::Rest(_) | syn::Pat::Macro(_) => true,
         syn::Pat::Ident(ident) => {
             name_of(&ident.ident).starts_with('_')
                 && ident.subpat.as_ref().is_none_or(|(_, inner)| part(inner))
         }
-        syn::Pat::Type(typed) => part(&typed.pat),
-        syn::Pat::Paren(inner) => part(&inner.pat),
-        syn::Pat::Reference(inner) => part(&inner.pat),
         syn::Pat::Tuple(parts) => parts.elems.is_empty() || parts.elems.iter().any(part),
         _ if refutable => false,
         syn::Pat::TupleStruct(parts) => parts.elems.iter().any(part),
@@ -3562,8 +3588,8 @@ fn drops(pattern: &syn::Pat, refutable: bool) -> bool {
 /// What `pattern` gives what a `Result` holds, and whether that is `Ok`, not
 /// `Err`, where it is for one of the two: `_` and `true` for `Ok(_)`.
 fn held(pattern: &syn::Pat) -> Option<(bool, &syn::Pat)> {
-    match pattern {
-        syn::Pat::Reference(inner) => held(&inner.pat),
+    match stripped(pattern) {
+        syn::Pat::Ident(ident) => held(&ident.subpat.as_ref()?.1),
         syn::Pat::TupleStruct(of) => {
             let ok = match name_of(&of.path.segments.last()?.ident).as_str() {
                 "Ok" => true,
@@ -3576,55 +3602,64 @@ fn held(pattern: &syn::Pat) -> Option<(bool, &syn::Pat)> {
     }
 }
 
-/// Whether `pattern` takes whatever it is given: `_`, or a name, but for a
-/// constant's, `LATE`, and a variant's, `None`.
+/// Whether `pattern` takes whatever it is given: `_`, `()`, or a name, but for
+/// a constant's, `LATE`, and a variant's, `None`.
 fn takes_any(pattern: &syn::Pat) -> bool {
-    match pattern {
+    match stripped(pattern) {
         syn::Pat::Wild(_) => true,
-        syn::Pat::Ident(ident) => {
-            ident.subpat.is_none() && !name_of(&ident.ident).starts_with(char::is_uppercase)
-        }
+        syn::Pat::Tuple(nothing) => nothing.elems.is_empty(),
+        syn::Pat::Ident(ident) => match &ident.subpat {
+            Some((_, inner)) => takes_any(inner),
+            None => !name_of(&ident.ident).starts_with(char::is_uppercase),
+        },
         _ => false,
     }
 }
 
-/// Whether `pattern` is `false`.
-fn is_false(pattern: &syn::Pat) -> bool {
-    matches!(pattern, syn::Pat::Lit(literal)
-        if matches!(&literal.lit, syn::Lit::Bool(it) if !it.value))
+/// Whether `pattern` is `false` or `None`.
+fn says_no(pattern: &syn::Pat) -> bool {
+    match pattern {
+        syn::Pat::Lit(literal) => matches!(&literal.lit, syn::Lit::Bool(it) if !it.value),
+        syn::Pat::Ident(ident) => name_of(&ident.ident) == "None",
+        _ => false,
+    }
+}
+
+/// `pattern` without the parentheses, the `&` and the type around it.
+fn stripped(pattern: &syn::Pat) -> &syn::Pat {
+    match pattern {
+        syn::Pat::Paren(inner) => stripped(&inner.pat),
+        syn::Pat::Reference(inner) => stripped(&inner.pat),
+        syn::Pat::Type(typed) => stripped(&typed.pat),
+        _ => pattern,
+    }
 }
 
 /// The patterns that a `|` in `pattern` joins: itself, where none does.
 fn alternatives(pattern: &syn::Pat) -> Vec<&syn::Pat> {
-    match pattern {
-        syn::Pat::Paren(inner) => alternatives(&inner.pat),
+    match stripped(pattern) {
         syn::Pat::Or(cases) => cases.cases.iter().flat_map(alternatives).collect(),
-        _ => vec![pattern],
+        pattern => vec![pattern],
     }
 }
 
-/// What `pattern`, for a tuple of `count` parts, gives the one at `place`:
-/// itself, where it is not a tuple's, or `None`, where its `..` leaves the
-/// part out.
+/// What `pattern`, one of [`alternatives`] for a tuple of `count` parts,
+/// gives the one at `place`: itself, where it is not a tuple's, or `None`,
+/// where its `..` leaves the part out.
 fn part(pattern: &syn::Pat, place: usize, count: usize) -> Option<&syn::Pat> {
-    match pattern {
-        syn::Pat::Type(typed) => part(&typed.pat, place, count),
-        syn::Pat::Paren(inner) => part(&inner.pat, place, count),
-        syn::Pat::Reference(inner) => part(&inner.pat, place, count),
-        syn::Pat::Tuple(tuple) => {
-            let mut parts = tuple.elems.iter();
-            let rest = parts
-                .clone()
-                .position(|part| matches!(part, syn::Pat::Rest(_)))
-                .unwrap_or(count);
-            if place < rest {
-                parts.nth(place)
-            } else {
-                // Those after the `..` count from the last.
-                parts.skip(rest).rev().nth(count - 1 - place)
-            }
-        }
-        _ => Some(pattern),
+    let syn::Pat::Tuple(tuple) = pattern else {
+        return Some(pattern);
+    };
+    let mut parts = tuple.elems.iter();
+    let rest = parts
+        .clone()
+        .position(|part| matches!(part, syn::Pat::Rest(_)))
+        .unwrap_or(count);
+    if place < rest {
+        parts.nth(place)
+    } else {
+        // Those after the `..` count from the last.
+        parts.skip(rest).rev().nth(count - 1 - place)
     }
 }
 
@@ -3643,8 +3678,6 @@ fn allows(expr: &syn::Expr, value: bool) -> bool {
     };
     match expr {
         syn::Expr::Closure(closure) => allows(&closure.body, true),
-        syn::Expr::Paren(inner) => allows(&inner.expr, value),
-        syn::Expr::Async(later) => value && within(&later.block),
         syn::Expr::Block(block) => within(&block.block),
         syn::Expr::If(branch) => {
             let otherwise = branch.else_branch.as_ref();
@@ -3656,17 +3689,19 @@ fn allows(expr: &syn::Expr, value: bool) -> bool {
             .expr
             .as_deref()
             .is_some_and(|expr| allows(expr, true)),
-        syn::Expr::Tuple(nothing) => value && nothing.elems.is_empty(),
-        syn::Expr::Lit(literal) => value && matches!(&literal.lit, syn::Lit::Bool(it) if it.value),
+        _ if !value => false,
+        syn::Expr::Async(later) => within(&later.block),
+        syn::Expr::Tuple(nothing) => nothing.elems.is_empty(),
+        syn::Expr::Lit(literal) => matches!(&literal.lit, syn::Lit::Bool(it) if it.value),
         // `ready(…)` and `ok(…)` are the futures crates'.
         _ => ["Ok", "ok", "ready"]
             .iter()
-            .any(|name| given_to(name, expr).is_some_and(|held| allows(held, value))),
+            .any(|name| given_to(name, expr).is_some_and(|held| allows(held, true))),
     }
 }
 
 /// What `expr` gives the function or the variant whose last name is `name`,
-/// `Err(…)`, if it is a call of it with one argument.
+/// `Err(…)`, if it is a call of it: its first argument.
 fn given_to<'a>(name: &str, expr: &'a syn::Expr) -> Option<&'a syn::Expr> {
     let syn::Expr::Call(call) = expr else {
         return None;
@@ -3675,9 +3710,7 @@ fn given_to<'a>(name: &str, expr: &'a syn::Expr) -> Option<&'a syn::Expr> {
         return None;
     };
     let last = path.path.segments.last()?;
-    (name_of(&last.ident) == name && call.args.len() == 1)
-        .then(|| call.args.first())
-        .flatten()
+    call.args.first().filter(|_| name_of(&last.ident) == name)
 }
 
 /// Whether `expr` is plainly an error: `Err(…)`.
@@ -3717,8 +3750,9 @@ fn evaluates(expr: &syn::Expr) -> Ways {
     }
 }
 
-/// The ways through `expr`, which does something: on to its end, or out by a
-/// `return`, a `break` or a `continue` in it, but for a `return` of an error.
+/// The ways through `expr`, which does something: on to its end, and out by a
+/// `return`, a `break` or a `continue`, if it is one or holds one, but for a
+/// `return` of an error.
 fn acts(expr: &syn::Expr) -> Ways {
     struct Leaves(bool);
     impl<'ast> Visit<'ast> for Leaves {
@@ -4072,22 +4106,16 @@ fn is_cfg(mac: &syn::Macro) -> bool {
 
 /// Whether `tokens`, a macro's arguments, hold a `cfg!`.
 fn holds_cfg(tokens: proc_macro2::TokenStream) -> bool {
-    let mut before = false;
-    tokens.into_iter().any(|token| match token {
-        proc_macro2::TokenTree::Group(group) => {
-            before = false;
-            holds_cfg(group.stream())
-        }
-        proc_macro2::TokenTree::Ident(ident) => {
-            before = name_of(&ident) == "cfg";
-            false
-        }
-        proc_macro2::TokenTree::Punct(punct) => {
-            std::mem::take(&mut before) && punct.as_char() == '!'
-        }
-        proc_macro2::TokenTree::Literal(_) => {
-            before = false;
-            false
+    use proc_macro2::TokenTree;
+
+    let mut named = false;
+    tokens.into_iter().any(|token| {
+        let names = matches!(&token, TokenTree::Ident(ident) if name_of(ident) == "cfg");
+        let after_it = std::mem::replace(&mut named, names);
+        match token {
+            TokenTree::Group(group) => holds_cfg(group.stream()),
+            TokenTree::Punct(punct) => after_it && punct.as_char() == '!',
+            TokenTree::Ident(_) | TokenTree::Literal(_) => false,
         }
     })
 }
@@ -4105,12 +4133,13 @@ impl Calls<'_> {
 
     /// Takes note of `call`, which the body makes at `span`.
     fn make(&mut self, call: Call, span: proc_macro2::Span) {
-        if self.fate.error == Heed::Drops && self.block.error != Heed::Drops {
+        if self.block.error == Heed::Drops && self.block != Fate::DONE {
+            return;
+        }
+        if self.fate.error == Heed::Drops {
             self.dropped.push((call.clone(), line(span)));
         }
-        if self.fate.error != Heed::Drops || self.fate == Fate::DONE {
-            self.calls.push((call, self.fate));
-        }
+        self.calls.push((call, self.fate));
     }
 
     /// Walks, with `walk`, what the body does `fate` with the value of.
@@ -4128,7 +4157,7 @@ impl Calls<'_> {
     /// What the body does with an argument of a function, with whose answer
     /// it does [`Self::fate`]: the function may put it in what it answers.
     fn of_an_argument(&self) -> Fate {
-        if self.fate == Fate::DROPPED {
+        if self.fate.error == Heed::Drops {
             Fate::DROPPED
         } else {
             Fate::HEEDED
@@ -4168,7 +4197,7 @@ impl Calls<'_> {
                 error,
                 other: other.min(taken),
             },
-            "and_then" if self.fate != Fate::DROPPED => Fate {
+            "and_then" => Fate {
                 error,
                 other: taken,
             },
@@ -4240,9 +4269,14 @@ impl Calls<'_> {
         for (place, element) in elements.into_iter().enumerate() {
             let parts: Vec<Case<'_>> = cases
                 .iter()
-                .map(|case| Case {
-                    pattern: case.pattern.and_then(|pattern| part(pattern, place, count)),
-                    ..*case
+                .map(|case| {
+                    let of = |place| case.pattern.and_then(|pattern| part(pattern, place, count));
+                    let mut others = (0..count).filter(|other| *other != place).filter_map(of);
+                    Case {
+                        pattern: of(place),
+                        partly: case.partly || others.any(|part| !takes_any(part)),
+                        ..*case
+                    }
                 })
                 .collect();
             self.given(&parts, element);
@@ -4254,16 +4288,11 @@ impl Calls<'_> {
 
     /// The ways through `expr`, a branch of the body, or a statement of one.
     fn ways(&self, expr: &syn::Expr) -> Ways {
-        // With an error, where the body does something with it.
-        let fails = |fate: Fate, dropped: Ways| match fate.error {
-            Heed::Drops => dropped,
-            heed => Ways {
-                fails: Some(heed),
-                ..Ways::NONE
-            },
+        let fails = |fate: Fate| Ways {
+            fails: Some(fate.error),
+            ..Ways::NONE
         };
         let ways = match expr {
-            syn::Expr::Paren(inner) => self.ways(&inner.expr),
             syn::Expr::Block(block) => self.ways_in(&block.block),
             syn::Expr::If(branch) => evaluates(&branch.cond)
                 .then(self.ways_in(&branch.then_branch).or(self.ways_else(branch))),
@@ -4273,10 +4302,9 @@ impl Calls<'_> {
                 evaluates(&matched.expr).then(arms.fold(Ways::NONE, Ways::or))
             }
             syn::Expr::Return(returned) if returned.expr.as_deref().is_some_and(is_an_error) => {
-                fails(self.block, Ways::LEAVES)
+                fails(self.block)
             }
-            syn::Expr::Try(tried) if is_an_error(&tried.expr) => fails(self.block, Ways::LEAVES),
-            syn::Expr::Return(_) | syn::Expr::Break(_) | syn::Expr::Continue(_) => Ways::LEAVES,
+            syn::Expr::Try(tried) if is_an_error(&tried.expr) => fails(self.block),
             syn::Expr::Macro(mac) if self.logs(&mac.mac) => Ways::GOES_ON,
             syn::Expr::Tuple(nothing) if nothing.elems.is_empty() => Ways::GOES_ON,
             syn::Expr::Assign(dropped)
@@ -4290,7 +4318,8 @@ impl Calls<'_> {
             {
                 Ways::GOES_ON
             }
-            _ if is_an_error(expr) => fails(self.fate, Ways::ACTS),
+            // One that the body drops is as good as anything else.
+            _ if is_an_error(expr) && self.fate.error != Heed::Drops => fails(self.fate),
             _ => acts(expr),
         };
         self.where_kept(expr_attributes(expr).unwrap_or_default(), ways)
@@ -4350,9 +4379,8 @@ impl Calls<'_> {
     fn tested(&mut self, cond: &syn::Expr, then: Ways, otherwise: Ways) {
         match cond {
             syn::Expr::Paren(inner) => self.tested(&inner.expr, then, otherwise),
-            syn::Expr::Unary(not) if matches!(not.op, syn::UnOp::Not(_)) => {
-                self.tested(&not.expr, otherwise, then);
-            }
+            // Of a truth value, `!` is the only one that an ask may be under.
+            syn::Expr::Unary(not) => self.tested(&not.expr, otherwise, then),
             syn::Expr::Let(binding) => self.binding(binding, then, otherwise),
             syn::Expr::Binary(both)
                 if matches!(both.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) =>
@@ -4361,7 +4389,7 @@ impl Calls<'_> {
                 // not, the other decides, unless it is the same in each build.
                 let and = matches!(both.op, syn::BinOp::And(_));
                 let either = match chosen(&both.right) {
-                    Some(Some(chosen)) if chosen == and => None,
+                    Some(Some(_)) => None,
                     _ => Some(evaluates(&both.right).then(then.or(otherwise))),
                 };
                 if depends_on(both, &both.left) {
@@ -4374,8 +4402,7 @@ impl Calls<'_> {
                 }
             }
             syn::Expr::MethodCall(call)
-                if !matches!(*call.receiver, syn::Expr::Path(_) | syn::Expr::Field(_))
-                    && ["is_err", "is_ok"].contains(&name_of(&call.method).as_str()) =>
+                if ["is_err", "is_ok"].contains(&name_of(&call.method).as_str()) =>
             {
                 let (error, allowed) = if name_of(&call.method) == "is_err" {
                     (then, otherwise)
@@ -4406,6 +4433,7 @@ impl Calls<'_> {
             refutable: true,
             always: true,
             guarded: false,
+            partly: false,
             ways,
         };
         self.given(
@@ -4457,13 +4485,18 @@ impl<'ast> Visit<'ast> for Calls<'_> {
         }
         self.scopes.push(scope);
         for (place, stmt) in block.stmts.iter().enumerate() {
+            let given = match stmt {
+                syn::Stmt::Expr(_, semicolon) => semicolon.is_none(),
+                syn::Stmt::Macro(mac) => mac.semi_token.is_none(),
+                _ => false,
+            };
             // The last expression is the value of the block; that of any
-            // other statement is dropped.
-            let fate = match stmt {
+            // other statement is dropped. A body that ends with a statement
+            // answers nothing.
+            let fate = match self.fate {
                 _ if place + 1 != block.stmts.len() => Fate::DROPPED,
-                syn::Stmt::Expr(_, None) => self.fate,
-                syn::Stmt::Macro(mac) if mac.semi_token.is_none() => self.fate,
-                syn::Stmt::Expr(..) if self.nothing && self.fate == Fate::ANSWERED => Fate::DONE,
+                fate if given => fate,
+                Fate::ANSWERED | Fate::DONE => Fate::DONE,
                 _ => Fate::DROPPED,
             };
             self.within(fate, |calls| calls.visit_stmt(stmt));
@@ -4490,6 +4523,7 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                         refutable: init.diverge.is_some(),
                         always: true,
                         guarded: false,
+                        partly: false,
                         ways: Ways::ACTS,
                     };
                     let otherwise = init.diverge.as_ref().map(|(_, otherwise)| Case {
@@ -4640,6 +4674,7 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                 refutable: true,
                 always: self.always(&arm.attrs) && guard(arm) != Some(None),
                 guarded: guard(arm).is_none(),
+                partly: false,
                 ways: self.ways_of(arm),
             })
             .collect();
@@ -5661,6 +5696,22 @@ impl Reorder {{
             let text = format!("{imports}{}", invoices(&call));
             let found = problems(&[("checker", &checker), ("invoices", &text)]);
             assert_eq!(found.len(), 1, "{checker}{text}{found:#?}");
+        }
+        // The same where a glob of the block may bring in what a path starts
+        // with, but for `Self` and the like, which nothing takes.
+        let glob = "use invoices_domain::*;\n        ";
+        let path = "lookup::readable(self.authorizer.as_ref(), actor, id).await";
+        for (before, refused) in [("", 0), (glob, 1)] {
+            let found = with_lookup("use crate::lookup;", &format!("{before}{path}"));
+            assert_eq!(found.len(), refused, "{before}{found:#?}");
+        }
+        for path in ["Self", "crate::get_invoice::GetInvoice"] {
+            let text = use_case(&format!("{glob}{path}::check(self, actor, id).await"), ASK);
+            assert_eq!(
+                problems(&[("get_invoice", &text)]),
+                Vec::<String>::new(),
+                "{text}"
+            );
         }
     }
 
@@ -6856,14 +6907,15 @@ impl<'a> GetInvoice<'a> {{
 "
             )
         };
-        let calls = [
-            "let _made = Self::check(self, actor);\n        Ok(())",
-            "let _made = GetInvoice::check(self, actor);\n        Ok(())",
-        ];
         // Even one that only some builds have.
         for variant in ["check", "#[cfg(unix)]\n    check"] {
-            for call in calls {
-                let text = text(variant, call);
+            for path in ["Self::check", "GetInvoice::check"] {
+                // It heeds what the path gives, whichever that is.
+                let call = format!(
+                    "match {path}(self, actor) {{\n            Self::Live {{ .. }} => \
+                     Err(denied()),\n            _ => Ok(()),\n        }}"
+                );
+                let text = text(variant, &call);
                 let found = problems(&[("get_invoice", &text)]);
                 assert_eq!(found.len(), 1, "{text}{found:#?}");
                 assert!(
@@ -7236,10 +7288,23 @@ pub fn not_async(actor: &Actor) -> bool {
                 "for readable in self.skips.iter() {{\n            {call}?;\n        }}\n        {LOAD}"
             ),
             format!(
+                "while let Some(readable) = self.skip {{\n            {call}?;\n        }}\n        {LOAD}"
+            ),
+            format!(
                 "let check = |readable: Skip| async move {{ {call} }};\n        check(skip).await"
             ),
             // A binding that some build makes.
             format!("#[cfg(unix)]\n        let readable = skip;\n        {call}"),
+            // One from before what binds names of its own.
+            format!(
+                "let readable = skip;\n        for one in 0..id {{\n            skip(one);\n        }}\n        {call}"
+            ),
+            format!(
+                "let readable = skip;\n        while let Some(one) = self.skip {{\n            skip(one);\n        }}\n        {call}"
+            ),
+            format!(
+                "let readable = skip;\n        match id {{\n            0 => skip(id),\n            one => skip(one),\n        }}\n        {call}"
+            ),
         ] {
             let found = with_lookup("use crate::lookup::readable;", &body);
             assert_eq!(found.len(), 1, "{body}");
@@ -7270,6 +7335,15 @@ pub fn not_async(actor: &Actor) -> bool {
             format!("{{\n            let readable = skip;\n        }}\n        {call}"),
             format!(
                 "if let Some(readable) = self.skip {{\n            drop(readable);\n        }}\n        {call}"
+            ),
+            format!(
+                "while let Some(readable) = self.skip {{\n            drop(readable);\n        }}\n        {call}"
+            ),
+            format!(
+                "for readable in self.skips.iter() {{\n            drop(readable);\n        }}\n        {call}"
+            ),
+            format!(
+                "match self.skip {{\n            Some(readable) => drop(readable),\n            None => {{}}\n        }}\n        {call}"
             ),
             format!("let check = |readable: Skip| drop(readable);\n        {call}"),
             format!("#[cfg(test)]\n        let readable = skip;\n        {call}"),
