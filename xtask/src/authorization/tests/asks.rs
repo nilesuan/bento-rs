@@ -1032,6 +1032,18 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              Err(denied()),\n            }\n        }\n        .await;",
             "match ASKED {\n            #[cfg(unix)]\n            _ => {}\n            asked => \
              asked?,\n        }",
+            // Or by a branch that goes on.
+            "if let Err(_) = ASKED {}",
+            "if let Err(refused) = ASKED {\n            tracing::warn!(%refused, \"refused\");\n        }",
+            "if let Err(refused) = ASKED {\n            {\n                warn!(%refused)\n            \
+             }\n        }",
+            "if ASKED.is_err() {\n            eprintln!(\"refused\");\n        }",
+            "if id > 0 && let Err(refused) = ASKED {\n            info!(%refused);\n        }",
+            "if ASKED.is_ok() {\n        } else {\n            log::error!(\"refused\");\n        }",
+            "match ASKED {\n            Ok(()) => {}\n            Err(refused) => warn!(%refused),\n        \
+             }",
+            "match ASKED {\n            Ok(()) => (),\n            Err(refused) => {\n                \
+             debug!(%refused);\n            }\n        }",
             // As a part of what is kept.
             "let (_, loaded) = (ASKED, LOADED);",
             "let (_, loaded) = futures::join!(ASKED, LOADED);",
@@ -1105,6 +1117,20 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "if let Err(refused) = ASKED {\n            return Err(refused);\n        }\n        \
              LOADED",
             "if ASKED.is_err() {\n            return Err(denied());\n        }\n        LOADED",
+            "if let Err(refused) = ASKED {\n            warn!(%refused);\n            return \
+             Err(refused);\n        }\n        LOADED",
+            "if let Err(refused) = ASKED {\n            warn!(%refused);\n        } else {\n            \
+             return LOADED;\n        }\n        Err(denied())",
+            "match ASKED {\n            Ok(()) => return LOADED,\n            Err(refused) => \
+             warn!(%refused),\n        }\n        Err(denied())",
+            // By another macro, which may stop it, or anything that may tell
+            // what comes after it.
+            "if let Err(refused) = ASKED {\n            bail!(refused);\n        }\n        LOADED",
+            "let mut refused = false;\n        if ASKED.is_err() {\n            refused = true;\n        \
+             }\n        answer(refused)",
+            "let mut errors = Vec::new();\n        if let Err(refused) = ASKED {\n            \
+             errors.push(refused);\n        }\n        answer(errors)",
+            "if ASKED.is_err() {\n            let refused = denied();\n        }\n        LOADED",
             "while ASKED.is_err() {}\n        LOADED",
             "let _ = if ASKED.is_ok() { load() } else { skip() };\n        LOADED",
             "match ASKED {\n            Ok(()) => {}\n            Err(refused) => return \
@@ -1159,6 +1185,12 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             let body = body.replace("ASKED", asked).replace("LOADED", LOAD);
             assert_passes("", &body, ASK);
         }
+        // One of the crate's own macros of the name may stop it.
+        let logged =
+            format!("if let Err(refused) = {asked} {{\n            warn!(refused);\n        }}");
+        let own = "macro_rules! warn {\n    ($refused:ident) => {\n        return Err($refused)\n    \
+                   };\n}";
+        assert_passes(own, &format!("{logged}\n        {LOAD}"), ASK);
         // As a future that something is made of before it is waited for.
         let later = asked.trim_end_matches(".await");
         for body in [

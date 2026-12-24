@@ -3083,6 +3083,12 @@ const RUNS: [&str; 10] = [
 /// The functions of std that drop what they are given.
 const DROPS: [&str; 2] = ["drop", "forget"];
 
+/// The macros of std, `tracing` and `log` that write a line and let the body go
+/// on.
+const LOGS: [&str; 10] = [
+    "debug", "eprint", "eprintln", "error", "event", "info", "print", "println", "trace", "warn",
+];
+
 /// The methods whose answer is what they are called on, later or with another
 /// error, as std, the futures crates and `tracing` have them.
 const HANDS_ON: [&str; 9] = [
@@ -3893,6 +3899,33 @@ impl Calls<'_> {
         }
     }
 
+    /// Whether `expr`, a branch, does nothing but log, so that the body goes on
+    /// from it as from any other.
+    fn only_logs(&self, expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Block(block) => self.only_logs_in(&block.block),
+            syn::Expr::Macro(mac) => self.logs(&mac.mac),
+            syn::Expr::Tuple(nothing) => nothing.elems.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn only_logs_in(&self, block: &syn::Block) -> bool {
+        block.stmts.iter().all(|stmt| match stmt {
+            syn::Stmt::Expr(expr, _) => self.only_logs(expr),
+            syn::Stmt::Macro(mac) => self.logs(&mac.mac),
+            _ => false,
+        })
+    }
+
+    /// Whether `mac` is one of [`LOGS`], and none of the crate's own.
+    fn logs(&self, mac: &syn::Macro) -> bool {
+        mac.path.segments.last().is_some_and(|last| {
+            let name = name_of(&last.ident);
+            LOGS.contains(&name.as_str()) && !self.macros.contains(&name)
+        })
+    }
+
     /// Whether the body goes no further with `expr`, what an arm of a `match`
     /// gives, which is plainly an error: `Err(…)`, where it does something
     /// with what the `match` gives, or `return Err(…)`.
@@ -4085,7 +4118,11 @@ impl<'ast> Visit<'ast> for Calls<'_> {
             sure: true,
             serves: true,
         };
-        self.given(&[only], &binding.expr);
+        if self.fate == Fate::DROPPED {
+            self.visit_expr(&binding.expr);
+        } else {
+            self.given(&[only], &binding.expr);
+        }
         self.bind(&binding.pat, origin.as_ref());
     }
 
@@ -4096,7 +4133,15 @@ impl<'ast> Visit<'ast> for Calls<'_> {
         // What `if let` binds, as a chain of `let`s may, is bound in its
         // condition's rest and its block, not after `else`.
         self.scopes.push(Scope::default());
-        self.value(&branch.cond, Fate::HEEDED);
+        // Nothing depends on one whose every side goes on, as `if let
+        // Err(refused) = … { warn!(%refused); }` does.
+        let goes_on = self.only_logs_in(&branch.then_branch)
+            && match &branch.else_branch {
+                Some((_, otherwise)) => self.only_logs(otherwise),
+                None => true,
+            };
+        let fate = if goes_on { Fate::DROPPED } else { Fate::HEEDED };
+        self.value(&branch.cond, fate);
         if chosen.is_none_or(|chosen| chosen == Some(true)) {
             self.visit_block(&branch.then_branch);
         }
@@ -4137,7 +4182,11 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                 })
             })
             .collect();
-        self.given(&cases, &matched.expr);
+        if arms.iter().all(|arm| self.only_logs(&arm.body)) {
+            self.value(&matched.expr, Fate::DROPPED);
+        } else {
+            self.given(&cases, &matched.expr);
+        }
         if chosen(&matched.expr).is_some() {
             return;
         }
