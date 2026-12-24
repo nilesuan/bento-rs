@@ -106,6 +106,7 @@ invalid:
         .ok();
   - let _ = self.authorizer.authorize(actor, &request).await.is_ok();
   - let _ = (self.authorizer.authorize(actor, &request)).await;
+  - let _ = &self.authorizer.authorize(actor, &request).await;
   - |
     match late {
         true => drop(self.authorizer.authorize(actor, &request).await),

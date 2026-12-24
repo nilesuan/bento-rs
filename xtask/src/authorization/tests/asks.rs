@@ -14,12 +14,18 @@ fn found(header: &str, body: &str, check: &str) -> (String, Vec<String>) {
     (text, found)
 }
 
+/// What a problem says of a use case that asks nothing which counts, and of
+/// one that drops what its authorizer answers.
+const NEVER: &str = "`GetInvoice::execute` takes the caller's `Actor` but never asks";
+const DROPS: &str = "`GetInvoice::execute` drops what its `Authorizer` answers";
+
+/// That there is one problem, which says that `execute` never asks, or that
+/// it drops the answer.
 #[track_caller]
 fn assert_refused(header: &str, body: &str, check: &str) {
     let (text, found) = found(header, body, check);
     assert!(
-        found.len() == 1
-            && found[0].contains("`GetInvoice::execute` takes the caller's `Actor` but never"),
+        found.len() == 1 && [NEVER, DROPS].iter().any(|says| found[0].contains(says)),
         "{text}{found:#?}"
     );
 }
@@ -743,6 +749,27 @@ fn an_ask_in_a_branch_that_a_cfg_macro_chooses_does_not_count() {
             "match {ASK} {{\n            Err(refused) if cfg!(unix) => return \
              Err(refused),\n            _ => {{}}\n        }}\n        {LOAD}"
         ),
+        // Beside it, in what a pattern takes.
+        format!(
+            "match ({ASK}, cfg!(unix)) {{\n            (Err(refused), true) => return \
+             Err(refused),\n            _ => {{}}\n        }}\n        {LOAD}"
+        ),
+        format!(
+            "if let (Err(refused), true) = ({ASK}, cfg!(unix)) {{\n            return \
+             Err(refused);\n        }}\n        {LOAD}"
+        ),
+        format!(
+            "let ((Ok(()), _) | (_, false)) = ({ASK}, cfg!(unix)) else {{\n            return \
+             Err(denied());\n        }};\n        {LOAD}"
+        ),
+        format!(
+            "if let Some(asked) = cfg!(unix).then_some({ASK}) {{\n            asked?;\n        }}\n        \
+             {LOAD}"
+        ),
+        format!(
+            "if let Some(refused) = {ASK}.err().filter(|_| cfg!(unix)) {{\n            return \
+             Err(refused);\n        }}\n        {LOAD}"
+        ),
         // In what a macro takes.
         format!(
             "if matches!(cfg!(unix), true) {{\n            {ASK}?;\n        }}\n        {LOAD}"
@@ -819,6 +846,13 @@ fn an_ask_in_a_branch_that_a_cfg_macro_chooses_does_not_count() {
         format!(
             "match {ASK} {{\n            #[cfg(not(test))]\n            Err(refused) => return \
              Err(refused),\n            _ => {{}}\n        }}\n        {LOAD}"
+        ),
+        format!(
+            "match ({ASK}?, cfg!(unix)) {{\n            ((), true) => {LOAD},\n            _ => \
+             Ok(()),\n        }}"
+        ),
+        format!(
+            "let (asked, strict) = ({ASK}, cfg!(unix));\n        asked?;\n        load(strict)"
         ),
         // A macro that takes none.
         format!("if matches!(id, 1..) {{\n            {ASK}?;\n        }}\n        {LOAD}"),
@@ -926,6 +960,18 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "let _ = ASKED.map_err(|error| warn(error));",
             "drop(ASKED);",
             "std::mem::forget(Some(ASKED));",
+            "let _ = hide(ASKED).and_then(answer);",
+            "return Ok(drop(ASKED));",
+            // What stands in for a refusal lets the caller go on.
+            "ASKED.or(Ok(()))?;",
+            "ASKED.or(Ok::<_, AppError>(()))?;",
+            "ASKED.or_else(|_| Ok(()))?;",
+            "ASKED.or_else(|refused| {\n            warn(&refused);\n            Ok(())\n        \
+             })?;",
+            "return ASKED.or_else(|_| Ok(()));",
+            "answer(ASKED.unwrap_or(()))?;",
+            "answer(ASKED.map(allowed).unwrap_or(true))?;",
+            "answer(ASKED.map(allowed).unwrap_or_else(|_| true))?;",
             // Nothing is left of a refusal.
             "ASKED.unwrap_or_default();",
             "let () = ASKED.unwrap_or_default();",
@@ -1030,6 +1076,13 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "ASKED.map(|()| skip())?;\n        LOADED",
             "ASKED.and_then(|()| skip())?;\n        LOADED",
             "ASKED.ok().ok_or_else(denied)?;\n        LOADED",
+            "ASKED.or(Err(denied()))?;\n        LOADED",
+            "ASKED.or_else(hide)?;\n        LOADED",
+            "ASKED.or_else(|refused| Err(hide(refused)))?;\n        LOADED",
+            "ASKED.or_else(|refused| {\n            warn(&refused);\n            Err(refused)\n        \
+             })?;\n        LOADED",
+            "answer(ASKED.map(allowed).unwrap_or(false))",
+            "answer(ASKED.map(allowed).unwrap_or_else(|_| false))",
             "return ASKED;",
             "loop {\n            break ASKED;\n        }",
             "self.answer(ASKED)",
@@ -1062,6 +1115,8 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              Err(refused),\n            (_, loaded) => loaded,\n        }",
             "match (ASKED, LOADED) {\n            (Err(error), _) | (_, Err(error)) => \
              Err(error),\n            (Ok(()), Ok(_)) => Ok(()),\n        }",
+            "match (ASKED, id) {\n            ((Ok(()), 0) | (Ok(()), _)) => LOADED,\n            _ => \
+             Err(denied()),\n        }",
             // One that gives an error serves no one, whatever it takes.
             "match futures::join!(LOADED, ASKED) {\n            (Err(error), _) => \
              Err(error),\n            (_, Err(refused)) => Err(refused),\n            (Ok(_), \
@@ -1131,6 +1186,97 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             let body = body.replace("LATER", later);
             assert_passes("", &format!("{body}\n        {LOAD}"), ASK);
         }
+    }
+}
+
+#[test]
+fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
+    let each = "self.authorizer.authorize_each(actor, &each).await";
+    let told = |text: &str, name: &str| {
+        // On the line of the ask, wherever the statement starts.
+        let line = line_of(text, "authorize_each");
+        format!(
+            "{SRC}/get_invoice.rs:{line}: `GetInvoice::{name}` drops what its `Authorizer` \
+             answers, so that it may go on where the caller is refused, whatever else it asks \
+             (AGENTS.md rule 13). Return the refusal, with `?`: \
+             `self.authorizer.authorize(actor, &ACTION.on(resource)).await?`."
+        )
+    };
+    for dropped in [
+        format!("let _ = {each};"),
+        format!("let _ = &{each};"),
+        format!("{each}.ok();"),
+        format!("{each}.or(Ok(()))?;"),
+        format!("let (_, _loaded) = futures::join!({each}, {LOAD});"),
+        format!(
+            "let (_, _loaded) =\n            futures::join!(\n                {each}, {LOAD});"
+        ),
+        "let policies = self.authorizer.clone();\n        let _ = policies.authorize_each(actor, \
+         &each).await;"
+            .to_owned(),
+        "let _ = Authorizer::authorize_each(&*self.authorizer, actor, &each).await;".to_owned(),
+    ] {
+        // Before it or after it, and in a function that asks nothing else.
+        for (body, check, name) in [
+            (
+                format!("{ASK}?;\n        {dropped}\n        {LOAD}"),
+                LOAD.to_owned(),
+                "execute",
+            ),
+            (
+                format!("{dropped}\n        {ASK}"),
+                LOAD.to_owned(),
+                "execute",
+            ),
+            (
+                format!("{dropped}\n        {LOAD}"),
+                LOAD.to_owned(),
+                "execute",
+            ),
+            (
+                ASK.to_owned(),
+                format!("{dropped}\n        {LOAD}"),
+                "check",
+            ),
+        ] {
+            let (text, found) = found("", &body, &check);
+            assert_eq!(found, [told(&text, name)], "{text}");
+        }
+    }
+    for beside in [
+        // Of another function, which may be work that it can do without, as
+        // what an `async` block does is.
+        "let _ = self.check(actor, id).await;".to_owned(),
+        "let _ = Self::check(self, actor, id).await;".to_owned(),
+        format!(
+            "let _ = async {{\n            {each}?;\n            {LOAD}\n        }}\n        .await;"
+        ),
+        format!("spawn(async move {{\n            {each}?;\n            {LOAD}\n        }});"),
+        // Of what is no `Authorizer`.
+        "let _ = self.invoices.authorize_each(actor, &each).await;".to_owned(),
+        "let _ = Payments::authorize_each(&*self.invoices, actor, &each).await;".to_owned(),
+    ] {
+        assert_passes(
+            "",
+            &format!("{ASK}?;\n        {beside}\n        {LOAD}"),
+            ASK,
+        );
+    }
+    // One that a comment gives the reason of, and one of tests.
+    let dropped = format!("let _ = {each};\n        {LOAD}");
+    let text = use_case(&dropped, LOAD);
+    let excepted = text.replace(
+        "    /// The invoice.\n",
+        "    /// The invoice.\n    // authorization: only the system calls it.\n",
+    );
+    assert_ne!(excepted, text);
+    let tests = format!(
+        "#[cfg(test)]\nmod tests {{\n{text}}}\n{}",
+        use_case(ASK, LOAD)
+    );
+    for text in [excepted, tests] {
+        let found = problems(&[("get_invoice", &text)]);
+        assert_eq!(found, Vec::<String>::new(), "{text}");
     }
 }
 
@@ -1244,6 +1390,77 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
             1,
         ),
         ("futures::try_join!(self.check(actor, id), later())?;", 1),
+        // Left out by what tells only whether it is an error.
+        (
+            "let Ok(_) = self.check(actor, id).await else {\n            return \
+             Err(denied());\n        };",
+            1,
+        ),
+        (
+            "let &Ok(_) = &self.check(actor, id).await else {\n            return \
+             Err(denied());\n        };",
+            1,
+        ),
+        (
+            "if let Err(refused) = self.check(actor, id).await {\n            return \
+             Err(refused);\n        }",
+            1,
+        ),
+        (
+            "match self.check(actor, id).await {\n            Ok(_) => {}\n            \
+             Err(refused) => return Err(refused),\n        }",
+            1,
+        ),
+        (
+            "match self.check(actor, id).await {\n            Err(refused) => return \
+             Err(refused),\n            Ok(_readable) => {}\n        }",
+            1,
+        ),
+        (
+            "match self.check(actor, id).await {\n            Err(refused) => return \
+             Err(refused),\n            _ => {}\n        }",
+            1,
+        ),
+        (
+            "if self.check(actor, id).await.is_err() {\n            return \
+             Err(denied());\n        }",
+            1,
+        ),
+        (
+            "if !self.check(actor, id).await.is_ok() {\n            return \
+             Err(denied());\n        }",
+            1,
+        ),
+        (
+            "if let Some(refused) = self.check(actor, id).await.err() {\n            return \
+             Err(refused);\n        }",
+            1,
+        ),
+        (
+            "let Ok(true) = self.check(actor, id).await else {\n            return \
+             Err(denied());\n        };",
+            0,
+        ),
+        (
+            "let Ok(readable) = self.check(actor, id).await else {\n            return \
+             Err(denied());\n        };\n        answer(readable)?;",
+            0,
+        ),
+        (
+            "match self.check(actor, id).await {\n            Ok(true) => {}\n            Ok(_) \
+             => return Err(denied()),\n            Err(refused) => return Err(refused),\n        }",
+            0,
+        ),
+        (
+            "match self.check(actor, id).await {\n            Err(refused) => return \
+             Err(refused),\n            Ok(readable) => answer(readable)?,\n        }",
+            0,
+        ),
+        (
+            "if !self.check(actor, id).await.unwrap_or(false) {\n            return \
+             Err(denied());\n        }",
+            0,
+        ),
         (
             "let readable = self.check(actor, id).await?;\n        answer(readable)?;",
             0,
@@ -1515,6 +1732,15 @@ fn a_method_of_the_authorizers_name_that_a_trait_gives_a_pointer_to_it_comes_fir
         let found = problems_beside(&text, &domain);
         assert_eq!(found.len(), usize::from(comes_first), "{text}{found:#?}");
     }
+    // One that a library gives an alias, by what that stands for.
+    for (alias, comes_first) in [("Arc<dyn Authorizer>", true), ("Arc<Cards>", false)] {
+        let given = format!(
+            "pub struct Cards;\npub type Held = {alias};\n{}{}",
+            declared("authorize"),
+            of("impl Quiet for Held")
+        );
+        assert_eq!(refused(ASK, paths[2], &given), comes_first, "{given}");
+    }
     // One that a block gives, for a type that the check does not tell, and
     // the kernel's own for a pointer.
     let given = of("impl crate::Quiet for Arc<dyn Authorizer>");
@@ -1600,11 +1826,17 @@ fn a_method_that_another_trait_may_answer_first_does_not_ask() {
     let in_a_block = format!("const _: () = {{\n{}}};\n", of("Checked"));
     let its_own = "impl Check for Checked {\n    async fn check(self, actor: &Actor) -> Result<(), \
                    AppError> {\n        self.authorizer.authorize(actor, &REQUEST).await\n    }\n}\n";
+    // One that only the builds with `option` have, in place of the trait's.
+    let only =
+        |option: &str| its_own.replace("async fn", &format!("#[cfg({option})]\n    async fn"));
     for (field, given, more, refused) in [
         ("Checked", &takes_it, of("Checked").as_str(), 1),
         ("Checked", &takes_it, "", 0),
         ("Checked", &takes_it, in_a_block.as_str(), 1),
         ("Checked", &takes_it, its_own, 0),
+        ("Checked", &takes_it, only("test").as_str(), 1),
+        ("Checked", &takes_it, only("unix").as_str(), 1),
+        ("Checked", &takes_it, only("not(test)").as_str(), 0),
         ("Checked", &borrows_it, of("Checked").as_str(), 0),
         ("Arc<Checked>", &borrows_it, of("Checked").as_str(), 0),
         ("Arc<Checked>", &borrows_it, of("Arc<Checked>").as_str(), 1),

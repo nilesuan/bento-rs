@@ -250,8 +250,8 @@ impl Unseen<'_> {
             syn::Item::Impl(block) => {
                 let owner = label(&block.self_ty);
                 let named = names::of_type(&block.self_ty);
-                self.given.extend(of_an_impl(block));
-                self.given.extend(self.traits.left_by(block));
+                self.given.extend(of_an_impl(block, |_| true));
+                self.given.extend(self.traits.left_by(block, self.taken));
                 for item in &block.items {
                     if let syn::ImplItem::Fn(method) = item {
                         let public = block.trait_.is_some()
@@ -281,11 +281,15 @@ impl Unseen<'_> {
     }
 }
 
-/// The methods that `block` gives its type for a trait, if it is for one.
-fn of_an_impl(block: &syn::ItemImpl) -> impl Iterator<Item = OfATrait> {
+/// The methods that `block` gives its type for a trait, if it is for one,
+/// whose attributes are as `kept` says.
+fn of_an_impl(
+    block: &syn::ItemImpl,
+    kept: impl Fn(&[syn::Attribute]) -> bool,
+) -> impl Iterator<Item = OfATrait> {
     let of_a_trait = block.trait_.is_some();
     block.items.iter().filter_map(move |item| match item {
-        syn::ImplItem::Fn(method) if of_a_trait => {
+        syn::ImplItem::Fn(method) if of_a_trait && kept(&method.attrs) => {
             Some((name_of(&method.sig.ident), receiver(&method.sig)))
         }
         _ => None,
@@ -346,10 +350,15 @@ pub(super) struct Traits {
 }
 
 impl Traits {
-    /// The methods that `block` leaves to the body that its trait gives
-    /// them, if it is for one of these.
-    pub(super) fn left_by(&self, block: &syn::ItemImpl) -> Vec<OfATrait> {
-        let own: BTreeSet<OfATrait> = of_an_impl(block).collect();
+    /// The methods that `block` leaves, in some build without `test`, to the
+    /// body that its trait gives them, if it is for one of these.
+    pub(super) fn left_by(
+        &self,
+        block: &syn::ItemImpl,
+        taken: &integrations::Taken,
+    ) -> Vec<OfATrait> {
+        let own: BTreeSet<OfATrait> =
+            of_an_impl(block, |attrs| integrations::always_compiled(attrs, taken)).collect();
         block
             .trait_
             .as_ref()
@@ -397,7 +406,7 @@ pub(super) fn traits<'a>(
                             || self.names.may_be_the_authorizer(&block.self_ty))
                     {
                         self.blanket.insert(name_of(&last.ident));
-                        self.traits.to_any.extend(of_an_impl(block));
+                        self.traits.to_any.extend(of_an_impl(block, |_| true));
                     }
                 }
                 _ => {}

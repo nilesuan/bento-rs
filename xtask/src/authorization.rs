@@ -64,9 +64,10 @@
 //! that does something else with it may answer a refusal that is no error,
 //! such as the `false` of a `Result<bool, AppError>`, and a call of one that
 //! drops that, as `self.may_read(id).await?;` does, does not ask either
-//! ([`Asks`]). The check does not see what else a use case does with the
-//! answer, what it asks, nor whether each caller comes to the ask: its tests
-//! show that.
+//! ([`Asks`]). An answer of the `Authorizer` that a function plainly drops is a
+//! problem of its own, even beside one that it heeds ([`Code::dropped`]). The
+//! check does not see what else a use case does with the answer, what it asks,
+//! nor whether each caller comes to the ask: its tests show that.
 //!
 //! It counts only what every build without `test` asks, and an ask only
 //! through a call whose target it can show is the same in each of them. In a
@@ -282,10 +283,10 @@ const USES: usize = 16;
 
 /// Checks the application crate of each module under `root`. Returns one
 /// message for each entry point of a use case that neither asks its
-/// `Authorizer` nor names its exception, for each file of the crate that
-/// does not parse, and for each module that a build without `test`
-/// compiles from a file that is not there, or that the check cannot name;
-/// each says how to fix it.
+/// `Authorizer` nor names its exception, for each ask whose answer a function
+/// drops, for each file of the crate that does not parse, and for each module
+/// that a build without `test` compiles from a file that is not there, or that
+/// the check cannot name; each says how to fix it.
 pub fn check(root: &Path) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
     let kernel = unread::kernel(root);
@@ -525,7 +526,24 @@ fn check_crate(root: &Path, lib: &Path, beside: &[syn::File], kernel: &[syn::Fil
             problems.push(problem);
         }
     }
+    let dropped = code.dropped();
+    for (function, line) in &dropped {
+        let problem = format!(
+            "{file}:{line}: `{name}` drops what its `Authorizer` answers, so that it may go on \
+             where the caller is refused, whatever else it asks (AGENTS.md rule 13). Return the \
+             refusal, with `?`: `self.authorizer.authorize(actor, &ACTION.on(resource)).await?`.",
+            file = function.file.display(),
+            name = function.name(),
+        );
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
     for function in code.unauthorized() {
+        // One that asks and drops the answer is told so above.
+        if dropped.iter().any(|(by, _)| std::ptr::eq(*by, function)) {
+            continue;
+        }
         let problem = format!(
             "{file}:{line}: `{name}` takes the caller's `Actor` but never asks its `Authorizer`. \
              A use case that reads or changes data asks before it returns or changes anything \
@@ -1017,6 +1035,8 @@ struct Function {
     /// on, with what it does with the answer, but for each call whose answer
     /// it plainly drops.
     calls: Vec<(Call, Fate)>,
+    /// Those whose answer it plainly drops, with the line of each.
+    dropped: Vec<(Call, usize)>,
 }
 
 impl Function {
@@ -1212,7 +1232,7 @@ impl Code {
                     // that takes a value of the type, or whose type may be a
                     // pointer to it, may come before the type's own.
                     let points = self.may_point(&owner);
-                    let left = self.traits.left_by(block);
+                    let left = self.traits.left_by(block, &self.taken);
                     self.given.extend(left.into_iter().filter(|(_, receiver)| {
                         points || matches!(receiver, Receiver::Value | Receiver::Other)
                     }));
@@ -1519,6 +1539,7 @@ impl Code {
             taken: &self.taken,
             parameters: names::Parameters::default(),
             calls: Vec::new(),
+            dropped: Vec::new(),
             scopes: Vec::new(),
             fate: Fate::ANSWERED,
             block: Fate::ANSWERED,
@@ -1528,7 +1549,7 @@ impl Code {
         if let Some(block) = block {
             calls.visit_block(block);
         }
-        let (parameters, calls) = (calls.parameters, calls.calls);
+        let (parameters, dropped, calls) = (calls.parameters, calls.dropped, calls.calls);
         let entry = public
             && self.names.answers_later(head.sig)
             && self.names.takes_the_actor(head.sig, head.around);
@@ -1555,6 +1576,7 @@ impl Code {
             only_an_error: matches!(&head.sig.output, syn::ReturnType::Type(_, ty)
                 if only_an_error(ty)),
             calls,
+            dropped,
         });
     }
 
@@ -1569,15 +1591,36 @@ impl Code {
             .collect()
     }
 
+    /// Each ask whose answer a function plainly drops, by the function and the
+    /// line of the ask, but in one whose exception a comment names. What
+    /// becomes of the answer of a function that asks is its caller's choice:
+    /// another use case's may be work that the caller can do without.
+    fn dropped(&self) -> Vec<(&Function, usize)> {
+        let owners = self.owners();
+        let mut found = Vec::new();
+        for (function, owner) in self.functions.iter().zip(&owners) {
+            for (call, line) in &function.dropped {
+                if !function.excepted && self.asks(function, owner.as_ref(), call, &owners) {
+                    found.push((function, *line));
+                }
+            }
+        }
+        found
+    }
+
+    /// The owner of each function, by its index.
+    fn owners(&self) -> Vec<Option<Owner>> {
+        self.functions
+            .iter()
+            .map(|function| self.owner(function))
+            .collect()
+    }
+
     /// Whether each function asks, itself or through a call whose every
     /// function asks, by the index of the function. A loop of calls that
     /// never reaches an ask does not ask.
     fn asking(&self) -> Vec<Asks> {
-        let owners: Vec<Option<Owner>> = self
-            .functions
-            .iter()
-            .map(|function| self.owner(function))
-            .collect();
+        let owners = self.owners();
         // The functions that each call may be, or `None` for an ask.
         let calls: Vec<Vec<(Option<Vec<usize>>, Fate)>> = self
             .functions
@@ -1659,11 +1702,8 @@ impl Code {
         self.given.iter().any(|(name, _)| name == ask)
             || self.functions.iter().any(|function| {
                 function.name == ask
-                    && match function.kind {
-                        Kind::Provided => true,
-                        Kind::Required => false,
-                        _ => function.owner.as_ref().is_some_and(|of| self.may_point(of)),
-                    }
+                    && !matches!(function.kind, Kind::Required)
+                    && function.owner.as_ref().is_some_and(|of| self.may_point(of))
             })
     }
 
@@ -3071,6 +3111,9 @@ struct Calls<'a> {
     /// What it calls and asks on, with what the body does with the answer,
     /// but for a call whose answer it plainly drops.
     calls: Vec<(Call, Fate)>,
+    /// Those, each with its line, but for one in an `async` block whose own
+    /// answer is dropped, as that of work that the body can do without is.
+    dropped: Vec<(Call, usize)>,
     /// The names that bindings and the items of blocks take where the
     /// walk is, innermost last.
     scopes: Vec<Scope>,
@@ -3099,19 +3142,32 @@ struct Case<'a> {
 
 /// What a body does with a value that `cases` take in turn: it drops one that
 /// a case which serves the caller takes without a look, where no other is
-/// sure to have looked at it before.
+/// sure to have looked at it before. An error, only those that are not `Ok(…)`
+/// take, and what the value holds otherwise, those that are not `Err(…)`:
+/// where none does, it is lost, as a `false` is in `if let Err(refused) =
+/// self.may_read(id).await { … }`.
 fn taken_by(cases: &[Case<'_>]) -> Fate {
-    for case in cases {
-        let looks = case
-            .pattern
-            .is_some_and(|pattern| !drops(pattern, case.refutable));
-        match looks {
-            false if case.serves => return Fate::DROPPED,
-            true if case.sure => return Fate::HEEDED,
-            _ => {}
+    let heed = |error: bool| {
+        let mut heed = if error { Heed::Heeds } else { Heed::Drops };
+        for case in cases {
+            let held = case.pattern.and_then(held);
+            let pattern = match held {
+                Some((ok, _)) if ok == error => continue,
+                Some((true, held)) => Some(held),
+                _ => case.pattern,
+            };
+            match pattern.is_some_and(|pattern| !drops(pattern, case.refutable)) {
+                false if case.serves => return Heed::Drops,
+                true if case.sure => return Heed::Heeds,
+                _ => heed = Heed::Heeds,
+            }
         }
+        heed
+    };
+    Fate {
+        error: heed(true),
+        other: heed(false),
     }
-    Fate::HEEDED
 }
 
 /// The names that a scope of a body takes, which a path there does not
@@ -3325,6 +3381,23 @@ fn drops(pattern: &syn::Pat, refutable: bool) -> bool {
     }
 }
 
+/// What `pattern` gives what a `Result` holds, and whether that is `Ok`, not
+/// `Err`, where it is for one of the two: `_` and `true` for `Ok(_)`.
+fn held(pattern: &syn::Pat) -> Option<(bool, &syn::Pat)> {
+    match pattern {
+        syn::Pat::Reference(inner) => held(&inner.pat),
+        syn::Pat::TupleStruct(of) => {
+            let ok = match name_of(&of.path.segments.last()?.ident).as_str() {
+                "Ok" => true,
+                "Err" => false,
+                _ => return None,
+            };
+            Some((ok, of.elems.first()?))
+        }
+        _ => None,
+    }
+}
+
 /// The patterns that a `|` in `pattern` joins: itself, where none does.
 fn alternatives(pattern: &syn::Pat) -> Vec<&syn::Pat> {
     match pattern {
@@ -3359,13 +3432,28 @@ fn part(pattern: &syn::Pat, place: usize, count: usize) -> Option<&syn::Pat> {
     }
 }
 
+/// Whether `expr`, which a method gives where its value is an error, itself
+/// or as what a closure answers, is plainly no refusal: `Ok(…)`, `()` or
+/// `true`.
+fn allows(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Closure(closure) => allows(&closure.body),
+        syn::Expr::Block(block) => matches!(block.block.stmts.last(),
+            Some(syn::Stmt::Expr(last, None)) if allows(last)),
+        syn::Expr::Call(call) => matches!(&*call.func, syn::Expr::Path(path)
+            if path.path.segments.last().is_some_and(|last| name_of(&last.ident) == "Ok")),
+        syn::Expr::Tuple(tuple) => tuple.elems.is_empty(),
+        syn::Expr::Lit(literal) => matches!(&literal.lit, syn::Lit::Bool(it) if it.value),
+        _ => false,
+    }
+}
+
 /// Whether `expr`, which may ask, is the future of the answer, for which
 /// nothing there waits, as `self.check(actor, id)` is.
 fn is_a_future(expr: &syn::Expr) -> bool {
     match expr {
         syn::Expr::Paren(inner) => is_a_future(&inner.expr),
         syn::Expr::Reference(inner) => is_a_future(&inner.expr),
-        syn::Expr::Unary(inner) => is_a_future(&inner.expr),
         syn::Expr::Field(field) => is_a_future(&field.base),
         syn::Expr::MethodCall(call) => is_a_future(&call.receiver),
         syn::Expr::Async(_) | syn::Expr::Call(_) | syn::Expr::Path(_) => true,
@@ -3666,6 +3754,15 @@ impl Calls<'_> {
         integrations::always_compiled(attrs, self.taken)
     }
 
+    /// Takes note of `call`, which the body makes at `span`.
+    fn make(&mut self, call: Call, span: proc_macro2::Span) {
+        if self.fate.error != Heed::Drops {
+            self.calls.push((call, self.fate));
+        } else if self.block.error != Heed::Drops {
+            self.dropped.push((call, line(span)));
+        }
+    }
+
     /// Walks, with `walk`, what the body does `fate` with the value of.
     fn within(&mut self, fate: Fate, walk: impl FnOnce(&mut Self)) {
         let before = std::mem::replace(&mut self.fate, fate);
@@ -3725,6 +3822,20 @@ impl Calls<'_> {
                 error,
                 other: taken,
             },
+            // What it holds otherwise is lost.
+            "err" | "is_err" | "is_ok" => Fate {
+                error: self.of_an_argument().error,
+                other: Heed::Drops,
+            },
+            // Where it is an error, the body goes on with what these give.
+            "or" | "or_else" | "unwrap_or" | "unwrap_or_else"
+                if call.args.first().is_some_and(allows) =>
+            {
+                Fate {
+                    error: Heed::Drops,
+                    other,
+                }
+            }
             name if HANDS_ON.contains(&name) => self.fate,
             _ => self.of_an_argument(),
         }
@@ -3734,6 +3845,10 @@ impl Calls<'_> {
     /// a tuple's, or that of a `join!`, one part after another, as in `let
     /// (_, order) = (asked.await, loaded.await);`.
     fn given(&mut self, cases: &[Case<'_>], expr: &syn::Expr) {
+        // Which of them takes it, a `cfg!` beside the answer may choose.
+        if cases.iter().any(|case| case.refutable) && chosen(expr).is_some() {
+            return self.value(expr, Fate::DROPPED);
+        }
         let cases: Vec<Case<'_>> = cases
             .iter()
             .flat_map(|case| match case.pattern {
@@ -4101,10 +4216,8 @@ impl<'ast> Visit<'ast> for Calls<'_> {
         } else {
             None
         };
-        if let Some(made) = made
-            && self.fate != Fate::DROPPED
-        {
-            self.calls.push((made, self.fate));
+        if let Some(made) = made {
+            self.make(made, call.method.span());
         }
         self.value(&call.receiver, self.of_the_receiver(call));
         for argument in &call.args {
@@ -4133,7 +4246,7 @@ impl<'ast> Visit<'ast> for Calls<'_> {
             // A path whose first name a binding or an item of the body may
             // take leads there, not to the module's.
             if let Some((name, qualifier)) = names.split_last()
-                && self.fate != Fate::DROPPED
+                && let Some(last) = path.path.segments.last()
                 && !match qualifier.first() {
                     None => self.value_taken(name),
                     Some(first) => path.qself.is_none() && self.type_taken(first),
@@ -4144,11 +4257,11 @@ impl<'ast> Visit<'ast> for Calls<'_> {
                 // `Authorizer::authorize(…)`, or `<T as Authorizer>::…`, whose
                 // first argument Rust holds to be one.
                 if ASKS.contains(&name.as_str()) && self.names.leads_to_the_authorizer(&qualified) {
-                    self.calls.push((Call::Ask(Origin::Typed, None), self.fate));
+                    self.make(Call::Ask(Origin::Typed, None), last.ident.span());
                 } else if path.qself.is_none() && path.path.leading_colon.is_none() && ascii(&names)
                 {
                     // `<T>::f(…)` and `::other::f(…)` are not followed.
-                    self.calls.push((Call::Path(names), self.fate));
+                    self.make(Call::Path(names), last.ident.span());
                 }
             }
         }
