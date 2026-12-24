@@ -346,7 +346,8 @@ pub(super) fn kernel(root: &Path) -> Vec<syn::File> {
 
 /// The syntax of each file of the crate in the folder `krate`, relative to
 /// `root`, that a build without `test` reads. One that does not parse, or is
-/// not there, fails its build.
+/// not there, fails its build, but for one that rustc can read and the check
+/// cannot, as with syntax newer than `syn`'s: that one is left out.
 fn sources(root: &Path, krate: &Path) -> Vec<syn::File> {
     let lib = library(root, krate);
     let declared = integrations::declared(&lib, Build::OutsideTests, integrations::Disk(root));
