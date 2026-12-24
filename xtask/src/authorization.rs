@@ -7,31 +7,33 @@
 //! call: one that is `pub`, a method of a trait that the crate implements, or
 //! a default method of a `pub` trait of the crate. It takes the `Actor` where
 //! the type of a parameter, or of its `self`, names it, as `Option<&Actor>`,
-//! `impl AsRef<Actor>`, a type alias, a name that `use … as` gives it and a
-//! struct with a field of it do ([`Names`]). Each must ask its `Authorizer`
-//! with one of [`ASKS`], itself or through a function of its crate that it
-//! calls, such as a method of its own type or another use case that it holds
-//! in a field. Otherwise it is one of the exceptions of
-//! [ADR 0033](../../docs/adr/0033-who-authorizes.md), and says which in a
-//! comment on a line of its own above it: `// authorization: <reason>`.
+//! `impl AsRef<Actor>`, a type alias, a name that `use … as` gives it, a
+//! struct with a field of it and a trait whose method gives it do
+//! ([`Names`]). Each must ask its `Authorizer` with one of [`ASKS`], itself or
+//! through a function of its crate that it calls, such as a method of its own
+//! type or another use case that it holds in a field. Otherwise it is one of
+//! the exceptions of [ADR 0033](../../docs/adr/0033-who-authorizes.md), and
+//! says which in a comment on a line of its own above it: `// authorization:
+//! <reason>`.
 //!
 //! The check reads syntax, as any build without `test` compiles the crate,
 //! whatever features and target it has: it sees what a function calls, and of
 //! a value only the type that is written for it. A call of one of [`ASKS`]
 //! asks where its receiver is plainly the kernel's `Authorizer`
-//! ([ADR 0120](../../docs/adr/0120-count-an-ask-only-when-its-answer-is-heeded.md)): a field, a
-//! parameter, a `let` or what a method of the caller's own gives, typed
-//! `Arc<dyn Authorizer>` or by another name of it, or a function of the trait,
-//! `Authorizer::authorize(…)`. On any other value, such as a payment gateway,
-//! it is a call as any is: one to a method of the crate's own that is named
-//! so asks if that method does. A call to a function of the crate is followed
-//! where its path leads: `self.check(…)` and `Self::check(…)` to the method of
-//! the caller's type, `self.get_order.execute(…)` to the method of the type of
-//! that field, `GetOrder::execute(…)` to the method of that type, and
-//! `readable_file(…)` or `get_file::readable_file(…)` to the function of the
-//! module that the path names, through `crate`, `self`, `super` and the names
-//! that the caller's module brings in with `use`. Names are compared as Rust
-//! compares them, an attribute's and a `cfg` option's too: `r#check` is
+//! ([ADR 0120](../../docs/adr/0120-count-an-ask-only-when-its-answer-is-heeded.md)): a
+//! parameter, a `let`, what a method of the caller's own gives, or a field
+//! that the crate's types lead to from `self`, as `self.ports.authorizer`,
+//! typed `Arc<dyn Authorizer>` or by another name of it; or where it is a
+//! function of the trait, `Authorizer::authorize(…)`. On any other value, such
+//! as a payment gateway, it is a call as any is: a method of the crate's own
+//! that is named so asks if it does. A call to a function of the crate is
+//! followed where its path leads: `self.check(…)` and `Self::check(…)` to the
+//! method of the caller's type, `self.get_order.execute(…)` to the method of
+//! the type of that field, `GetOrder::execute(…)` to the method of that type,
+//! and `readable_file(…)` or `get_file::readable_file(…)` to the function of
+//! the module that the path names, through `crate`, `self`, `super` and the
+//! names that the caller's module brings in with `use`. Names are compared as
+//! Rust compares them, an attribute's and a `cfg` option's too: `r#check` is
 //! `check`, `#[r#cfg(test)]` is `#[cfg(test)]`, and `#[cfg(not(r#test))]` is
 //! `#[cfg(not(test))]`. rustc compares names after Unicode's normalization,
 //! NFC, which the check does not do: it takes the Kelvin sign, `\u{212a}`, for
@@ -56,9 +58,10 @@
 //! source and not its manifest, where a dependency may be given one of those
 //! names. A call it cannot follow, such as one through a local variable or
 //! into another crate, does not ask. Nor does one whose answer the caller
-//! plainly drops, as `let _ = …;`, a statement, `drop(…)` and `.ok();` do. It
-//! does not see what else a use case does with the answer, nor what it asks:
-//! its tests show that.
+//! plainly drops, as `let _ = …;`, a statement, `drop(…)` and `.ok();` do, a
+//! call of a function that returns nothing with more after it too. It does not
+//! see what else a use case does with the answer, what it asks, nor whether
+//! each caller comes to the ask: its tests show that.
 //!
 //! It counts only what every build without `test` asks, and an ask only
 //! through a call whose target it can show is the same in each of them. In a
@@ -157,8 +160,9 @@
 //! name of the type's, of a pointer to it or of any type must ask. Where one
 //! that comes first so may be that of a trait which the crate declares or
 //! implements in a block, or which the kernel or the module's own `domain` or
-//! `contracts` gives any type, the call does not ask; the traits of a crate
-//! outside the workspace the check does not read. The check compares only the
+//! `contracts` gives any type, or gives a body that an `impl` of the crate
+//! leaves to it, the call does not ask; the traits of a crate outside the
+//! workspace the check does not read. The check compares only the
 //! receivers `self`, `&self` and `&mut self`: in a method that takes `self:
 //! Arc<Self>`, `self: Box<Self>` or another type, no method call on `self`
 //! counts, even to a method of the type's own that takes `self` so too, which
@@ -225,9 +229,10 @@
 //! ([`unread`]): an `impl` or a trait declared in a block, such as a
 //! function's body or the value of a `const`, as in `const _: () = { … };`,
 //! with a method that would be one at the top level, and a call of a macro,
-//! `m!(…)`, in a module, an `impl` or a trait, which may write any item. It
-//! does not see what a derive or an attribute writes, nor what a macro called
-//! in a function's body does.
+//! `m!(…)`, in a module, an `impl` or a trait, or as a statement of what a
+//! `const` or a `static` is made with, which may write any item. It does not
+//! see what a derive or an attribute writes, nor what a macro called in a
+//! function's body or as an expression does.
 
 use std::{
     cell::RefCell,
@@ -447,6 +452,7 @@ fn check_crate(root: &Path, lib: &Path, beside: &[syn::File], kernel: &[syn::Fil
             beside,
             kernel,
             &taken,
+            &own,
         ),
         macros: macros(parsed.iter().map(|(_, _, syntax)| syntax)),
         given: std::mem::take(&mut traits.to_any),
@@ -523,11 +529,11 @@ fn check_crate(root: &Path, lib: &Path, beside: &[syn::File], kernel: &[syn::Fil
              that does not ask, or that something else may answer in some build, as another \
              crate's function or a trait's method may: through a name that only a glob brings \
              in, a type alias, a `use` or a re-export of another crate's, a module that some \
-             builds leave out or move, a function or a method that some builds of the caller lack, a field \
-             that the caller cannot name, which Rust passes over for one that `Deref` gives, a \
-             method that the caller cannot name, that only a trait gives, that a trait of the \
-             kernel or of the module's `domain` or `contracts` may give any type, or whose `self` \
-             the call does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
+             builds leave out or move, a function or a method that some builds of the caller \
+             lack, a field that the caller cannot name, which Rust passes over for one that \
+             `Deref` gives, a method that the caller cannot name, that only a trait gives, that \
+             a trait of the kernel or of the module's `domain` or `contracts` may answer first, \
+             or whose `self` the call does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
              method, or for `self.get_order.check(…)` on a field typed `GetOrder`, whatever the \
              caller takes, or a type that the check cannot name. A caller that an attribute \
              named `test` marks, other than the built-in `#[test]`, as `#[tokio::test]` does, or \
@@ -631,9 +637,9 @@ struct Code {
     /// takes for its own, so that an attribute of that name may leave its
     /// item in every build.
     taken: integrations::Taken,
-    /// Which of `test`, `core`, `std` and `alloc` the crate takes for its
-    /// own ([`taken`]), so that a path through one may lead elsewhere than
-    /// to Rust's own.
+    /// Which of `test`, `core`, `std`, `alloc` and `kernel` the crate takes
+    /// for its own ([`taken`]), so that a path through one may lead elsewhere
+    /// than to Rust's own, or the kernel's.
     own: BTreeSet<&'static str>,
     /// What [`Self::bare`] and [`Self::type_in`] found, once the crate is
     /// read.
@@ -643,9 +649,6 @@ struct Code {
     names: Names,
     /// The names of the macros that the crate declares ([`macros`]).
     macros: BTreeSet<String>,
-    /// For each name of a method, whether each method of that name gives
-    /// the kernel's `Authorizer`.
-    givers: BTreeMap<String, bool>,
     /// The traits of the other crates of the workspace that the crate may
     /// use.
     traits: unread::Traits,
@@ -882,6 +885,8 @@ enum Kind {
     /// A trait's default method, which an `impl` may replace, and which
     /// each type that implements the trait without replacing it has.
     Provided,
+    /// A method that a trait declares without a body.
+    Required,
 }
 
 /// How a method takes `self`, as its first parameter says.
@@ -959,8 +964,7 @@ struct Function {
     module: Vec<String>,
     /// The line of its `fn`, counted from 1.
     line: usize,
-    /// The type whose method it is, or the trait whose default method it
-    /// is, if it is either.
+    /// The type or the trait whose method it is, if it is one.
     owner: Option<Of>,
     name: String,
     kind: Kind,
@@ -986,9 +990,8 @@ struct Function {
     seen: Vec<String>,
     /// Whether a comment names its exception.
     excepted: bool,
-    /// Whether it asks the `Authorizer` itself, on what its body shows is
-    /// one.
-    asks: bool,
+    /// Whether what it returns is the kernel's `Authorizer`.
+    gives: bool,
     /// The functions of its crate that it may call, and what else it asks
     /// on, but for each call whose answer it plainly drops.
     calls: Vec<Call>,
@@ -1022,7 +1025,8 @@ enum Call {
 /// Where a value that may be the kernel's `Authorizer` comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Origin {
-    /// A parameter, or a `let`, of a type that is it.
+    /// A parameter, or a `let`, of a type that is it, or what a function of
+    /// the trait takes, `Authorizer::authorize(…)`.
     Typed,
     /// `self`, or the field that these names lead to from it, one after
     /// another, as `self.ports.authorizer` does, and `authorizer` after `let
@@ -1091,7 +1095,7 @@ impl Code {
                         seen: seen(&function.vis, &source.module),
                         kind: Kind::Free,
                     };
-                    self.add(source, None, public, &head, &function.block);
+                    self.add(source, None, public, &head, Some(&function.block));
                 }
                 syn::Item::Impl(block)
                     if integrations::compiled(&block.attrs, build, &self.taken) =>
@@ -1137,7 +1141,6 @@ impl Code {
                         if !integrations::compiled(&method.attrs, build, &self.taken) {
                             continue;
                         }
-                        self.gives(&method.sig, &block.generics);
                         // A trait's method can be called wherever the trait
                         // and the type can be named.
                         let public = block.trait_.is_some()
@@ -1157,7 +1160,13 @@ impl Code {
                             },
                             kind,
                         };
-                        self.add(source, Some(owner.clone()), public, &head, &method.block);
+                        self.add(
+                            source,
+                            Some(owner.clone()),
+                            public,
+                            &head,
+                            Some(&method.block),
+                        );
                     }
                 }
                 syn::Item::Trait(definition)
@@ -1183,10 +1192,7 @@ impl Code {
                         if !integrations::compiled(&method.attrs, build, &self.taken) {
                             continue;
                         }
-                        self.gives(&method.sig, &definition.generics);
-                        let Some(block) = &method.default else {
-                            continue;
-                        };
+                        let block = method.default.as_ref();
                         let head = Head {
                             attrs: &method.attrs,
                             vis: &inherited,
@@ -1196,10 +1202,14 @@ impl Code {
                             within: around_within
                                 .and(&Condition::within(&method.attrs, &self.taken)),
                             seen: Vec::new(),
-                            kind: Kind::Provided,
+                            kind: if block.is_some() {
+                                Kind::Provided
+                            } else {
+                                Kind::Required
+                            },
                         };
                         let owner = Some(Of::Path(vec![name_of(&definition.ident)]));
-                        self.add(source, owner, public, &head, block);
+                        self.add(source, owner, public && block.is_some(), &head, block);
                     }
                 }
                 syn::Item::Struct(structure)
@@ -1405,22 +1415,21 @@ impl Code {
         }
     }
 
-    /// Adds the function whose head is `head` and whose body is `block`, a
-    /// method of `owner` if it has one.
+    /// Adds the function whose head is `head` and whose body is `block`, if
+    /// it has one, a method of `owner` if it has one.
     fn add(
         &mut self,
         source: &Source<'_>,
         owner: Option<Of>,
         public: bool,
         head: &Head<'_>,
-        block: &syn::Block,
+        block: Option<&syn::Block>,
     ) {
         let mut calls = Calls {
             names: &self.names,
             macros: &self.macros,
             taken: &self.taken,
             parameters: names::Parameters::default(),
-            asks: false,
             calls: Vec::new(),
             scopes: Vec::new(),
             dropped: false,
@@ -1428,8 +1437,10 @@ impl Code {
             broken: false,
         };
         calls.enter(head);
-        calls.visit_block(block);
-        let (asks, calls) = (calls.asks, calls.calls);
+        if let Some(block) = block {
+            calls.visit_block(block);
+        }
+        let (parameters, calls) = (calls.parameters, calls.calls);
         let entry = public
             && self.names.answers_later(head.sig)
             && self.names.takes_the_actor(head.sig, head.around);
@@ -1451,22 +1462,10 @@ impl Code {
                 first_line(head.attrs, head.vis, head.sig),
                 line(head.sig.fn_token.span),
             ),
-            asks,
+            gives: matches!(&head.sig.output, syn::ReturnType::Type(_, ty)
+                if self.names.is_the_authorizer(ty, &parameters)),
             calls,
         });
-    }
-
-    /// Takes note of whether the method whose signature is `sig`, in an
-    /// `impl` or a trait whose generics are `around`, gives the kernel's
-    /// `Authorizer`.
-    fn gives(&mut self, sig: &syn::Signature, around: &syn::Generics) {
-        let parameters = self.names.parameters([around, &sig.generics]);
-        let gives = matches!(&sig.output, syn::ReturnType::Type(_, ty)
-            if self.names.is_the_authorizer(ty, &parameters));
-        self.givers
-            .entry(name_of(&sig.ident))
-            .and_modify(|all| *all &= gives)
-            .or_insert(gives);
     }
 
     /// The entry points that neither ask nor name their exception.
@@ -1506,11 +1505,10 @@ impl Code {
             .iter()
             .zip(&owners)
             .map(|(function, owner)| {
-                function.asks
-                    || function
-                        .calls
-                        .iter()
-                        .any(|call| self.asks(function, owner.as_ref(), call))
+                function
+                    .calls
+                    .iter()
+                    .any(|call| self.asks(function, owner.as_ref(), call, &owners))
             })
             .collect();
         loop {
@@ -1540,7 +1538,14 @@ impl Code {
 
     /// Whether `call`, in `caller`, a method of `owner` if it is one, asks
     /// the kernel's `Authorizer`: one of [`ASKS`] on a value that is it.
-    fn asks(&self, caller: &Function, owner: Option<&Owner>, call: &Call) -> bool {
+    /// `owners` gives the owner of each function, by its index.
+    fn asks(
+        &self,
+        caller: &Function,
+        owner: Option<&Owner>,
+        call: &Call,
+        owners: &[Option<Owner>],
+    ) -> bool {
         match call {
             Call::OnField { field, name } if ASKS.contains(&name.as_str()) => {
                 self.own_authorizer(caller, owner, std::slice::from_ref(field))
@@ -1549,14 +1554,47 @@ impl Code {
             Call::Ask(Origin::Own(fields) | Origin::Behind(fields)) => {
                 self.own_authorizer(caller, owner, fields)
             }
-            // Not one that a trait whose methods the check does not read may
-            // answer first.
-            Call::Ask(Origin::Given(method)) => {
-                self.givers.get(method) == Some(&true)
-                    && !self.given.iter().any(|(given, _)| given == method)
-            }
+            Call::Ask(Origin::Given(method)) => self.gives_it(caller, owner, method, owners),
             _ => false,
         }
+    }
+
+    /// Whether `self.name()`, in `caller`, a method of `owner`, is the
+    /// kernel's `Authorizer` in every build without `test` that compiles the
+    /// caller: what each method of its type's own that the call may be
+    /// returns, as [`Self::callees`] gives them, or, in a trait's default
+    /// method, what each that the trait declares by that name does.
+    fn gives_it(
+        &self,
+        caller: &Function,
+        owner: Option<&Owner>,
+        name: &str,
+        owners: &[Option<Owner>],
+    ) -> bool {
+        let methods = if caller.kind == Kind::Provided {
+            let of = caller.owner.as_ref().and_then(Of::name);
+            let declared = self.matching(|_, function| {
+                matches!(function.kind, Kind::Provided | Kind::Required)
+                    && function.module == caller.module
+                    && function.owner.as_ref().and_then(Of::name) == of
+                    && function.receiver == caller.receiver
+                    && function.name == name
+            });
+            let conditions = declared
+                .iter()
+                .filter_map(|index| self.functions.get(*index))
+                .map(|function| &function.condition);
+            one_always_within(conditions, &caller.within).then_some(declared)
+        } else {
+            self.callees(caller, owner, &Call::OnSelf(name.to_owned()), owners)
+        };
+        methods.is_some_and(|methods| {
+            methods.iter().all(|index| {
+                self.functions
+                    .get(*index)
+                    .is_some_and(|function| function.gives)
+            })
+        })
     }
 
     /// Whether what `fields` lead to from the `self` of `caller`, a method of
@@ -1568,16 +1606,17 @@ impl Code {
         match (owner, &caller.owner) {
             (Some(Owner::Known(types)), _) => self.leads_to_it(caller, types, fields),
             // A module that builds read from different files declares its
-            // types in each.
+            // types in each, unless a `use` or an alias of one gives it.
             (Some(Owner::Unknown(_)), Some(Of::Path(path) | Of::Pointer(path))) => {
-                let uses = self.uses.get(&caller.module);
-                matches!(path.as_slice(), [name]
-                    if !uses.into_iter().flatten().any(|used| used.name == *name))
-                    && self.leads_to_it(
-                        caller,
-                        &[[caller.module.as_slice(), path].concat()],
-                        fields,
-                    )
+                let module = &caller.module;
+                let [name] = path.as_slice() else {
+                    return false;
+                };
+                let mut uses = self.uses.get(module).into_iter().flatten();
+                let mut types = self.types.get(module).into_iter().flatten();
+                !uses.any(|used| used.name == *name || used.name == "*")
+                    && !types.any(|ty| ty.name == *name && ty.declared == Declared::Alias)
+                    && self.leads_to_it(caller, &[[module.as_slice(), path].concat()], fields)
             }
             _ => false,
         }
@@ -2405,13 +2444,14 @@ fn used(prefix: &[String], item: &syn::Ident, name: &syn::Ident) -> Use {
     }
 }
 
-/// Which of the names that rustc reads as Rust's own, where the crate does
-/// not take them for its own, the crate whose files' syntax is `files`
-/// takes, anywhere, in a module, an `impl` or a block, whatever `cfg` gates
-/// it: `test`, for a `test` that a `use` brings in, or for `#[macro_use]
-/// extern crate`, which loads its crate's macros into every module, so that
-/// `#[test]` may be another attribute ([`integrations::Taken`]); and `core`,
-/// `std` or `alloc`, for one that an item declares, a `use` brings in, or
+/// Which of the names that rustc reads as Rust's own, or as the kernel's,
+/// where the crate does not take them for its own, the crate whose files'
+/// syntax is `files` takes, anywhere, in a module, an `impl` or a block,
+/// whatever `cfg` gates it: `test`, for a `test` that a `use` brings in, or
+/// for `#[macro_use] extern crate`, which loads its crate's macros into every
+/// module, so that `#[test]` may be another attribute
+/// ([`integrations::Taken`]); and `core`, `std`, `alloc` or `kernel`, for one
+/// that an item declares, a `use` brings in, but for `use kernel::{self};`, or
 /// `extern crate … as` names, so that a path through it may lead elsewhere.
 /// A glob that may bring in one does not count: rustc refuses as ambiguous
 /// an attribute, or a `use`, that starts with a name that a glob may give,
@@ -2421,7 +2461,7 @@ fn taken<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> BTreeSet<&'stati
     struct Names(BTreeSet<&'static str>);
     impl Names {
         fn name(&mut self, name: &str) {
-            if let Some(own) = ["test", "core", "std", "alloc"]
+            if let Some(own) = ["test", "core", "std", "alloc", "kernel"]
                 .into_iter()
                 .find(|own| *own == name)
             {
@@ -2454,7 +2494,9 @@ fn taken<'a>(files: impl IntoIterator<Item = &'a syn::File>) -> BTreeSet<&'stati
             let mut uses = Vec::new();
             brought_in(&used.tree, &mut Vec::new(), &mut uses);
             for used in uses {
-                self.name(&used.name);
+                if used.path != ["kernel"] {
+                    self.name(&used.name);
+                }
             }
         }
 
@@ -2884,9 +2926,8 @@ struct Calls<'a> {
     taken: &'a integrations::Taken,
     /// The type parameters that are in scope of the body.
     parameters: names::Parameters,
-    /// Whether it asks the `Authorizer`, and what it calls, but for what a
-    /// call answers that the body plainly drops.
-    asks: bool,
+    /// What it calls and asks on, but for a call whose answer the body
+    /// plainly drops.
     calls: Vec<Call>,
     /// The names that bindings and the items of blocks take where the
     /// walk is, innermost last.
@@ -3706,9 +3747,10 @@ impl<'ast> Visit<'ast> for Calls<'_> {
             {
                 let root = path.path.leading_colon.iter().map(|_| "::".to_owned());
                 let qualified: Vec<String> = root.chain(qualifier.iter().cloned()).collect();
-                // `Authorizer::authorize(…)`, or `<T as Authorizer>::…`.
+                // `Authorizer::authorize(…)`, or `<T as Authorizer>::…`, whose
+                // first argument Rust holds to be one.
                 if ASKS.contains(&name.as_str()) && self.names.leads_to_the_authorizer(&qualified) {
-                    self.asks = true;
+                    self.calls.push(Call::Ask(Origin::Typed));
                 } else if path.qself.is_none() && path.path.leading_colon.is_none() && ascii(&names)
                 {
                     // `<T>::f(…)` and `::other::f(…)` are not followed.
@@ -5288,7 +5330,7 @@ pub struct UseCase {{
             ),
             (
                 format!(
-                    "trait Check {{\n    fn authorizer(&self) -> &dyn Authorizer;\n\n    fn \
+                    "trait Check {{\n    fn authorizer(self) -> Box<dyn Authorizer>;\n\n    fn \
                      check(self, actor: &Actor, id: u64) {{\n        {}\n    }}\n}}\n",
                     ASK.replace("self.authorizer", "self.authorizer()")
                 ),

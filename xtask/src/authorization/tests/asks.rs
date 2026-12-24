@@ -116,6 +116,18 @@ fn an_ask_counts_only_on_what_is_the_kernels_authorizer() {
             "#[cfg(test)]\nstruct Authorizer;",
             "authorizer: Arc<dyn Authorizer>",
         ),
+        (
+            "use kernel::{self, Clock};",
+            "authorizer: Arc<dyn kernel::Authorizer>",
+        ),
+        (
+            "use crate::ports::Policies;\nmod ports {\n    pub use kernel::Authorizer as Policies;\n}",
+            "authorizer: Arc<dyn Policies>",
+        ),
+        (
+            "mod ports {\n    pub use kernel::Authorizer as Policies;\n}",
+            "authorizer: Arc<dyn ports::Policies>",
+        ),
     ] {
         let (found, text) = with(header, field, &on("self.authorizer"));
         assert_eq!(found, 0, "{text}");
@@ -136,6 +148,33 @@ fn an_ask_counts_only_on_what_is_the_kernels_authorizer() {
             "authorizer: Shared",
         ),
         ("", "authorizer: Arc<dyn payments_domain::Authorizer>"),
+        ("", "authorizer: Arc<dyn ::payments_domain::Authorizer>"),
+        (
+            "",
+            "authorizer: Arc<dyn payments_domain::kernel::Authorizer>",
+        ),
+        // Of a `kernel`, a `std` or an `Arc` of its own, or another crate's.
+        (
+            "mod kernel {\n    pub trait Authorizer {}\n}",
+            "authorizer: Arc<dyn kernel::Authorizer>",
+        ),
+        (
+            "use payments_domain as kernel;",
+            "authorizer: Arc<dyn kernel::Authorizer>",
+        ),
+        (
+            "extern crate payments_domain as kernel;",
+            "authorizer: Arc<dyn ::kernel::Authorizer>",
+        ),
+        (
+            "extern crate payments_domain as std;",
+            "authorizer: Arc<dyn Authorizer>",
+        ),
+        (
+            "use payments_domain as std;",
+            "authorizer: std::sync::Arc<dyn Authorizer>",
+        ),
+        ("", "authorizer: payments_domain::Arc<dyn Authorizer>"),
         (
             "use payments_domain::Authorizer as Cards;",
             "authorizer: Arc<dyn Cards>",
@@ -483,38 +522,85 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
         assert_eq!(problems(&[("get_invoice", &text)]).len(), refused, "{text}");
     }
 
-    // What a method of its own gives.
-    let given = |ty: &str| {
-        use_case(&format!("self.policies(){ask}"), LOAD).replace(
-            "    async fn check",
-            &format!(
-                "    fn policies(&self) -> {ty} {{\n        &*self.authorizer\n    }}\n\n    async \
-                 fn check"
-            ),
-        )
+    // What a method of its own gives, whatever another type's of its name
+    // does.
+    let given = |method: &str, others: &str| {
+        let text = use_case(&format!("self.policies(){ask}"), LOAD);
+        let with =
+            format!("    {method} {{\n        &*self.authorizer\n    }}\n\n    async fn check");
+        format!("{}\n{others}", text.replace("    async fn check", &with))
     };
-    let text = given("&dyn Authorizer");
-    assert_eq!(
-        problems(&[("get_invoice", &text)]),
-        Vec::<String>::new(),
-        "{text}"
-    );
-    let text = given("&dyn PaymentGateway");
-    assert_eq!(problems(&[("get_invoice", &text)]).len(), 1, "{text}");
-    // Not where another type's method of that name gives something else.
+    let gives = "fn policies(&self) -> &dyn Authorizer";
     let cards = "impl Cards {\n    fn policies(&self) -> &dyn PaymentGateway {\n        \
                  &*self.gateway\n    }\n}\n";
-    let text = format!("{}{cards}", given("&dyn Authorizer"));
-    assert_eq!(problems(&[("get_invoice", &text)]).len(), 1, "{text}");
-    // Nor where a trait of another crate gives every type one of that name.
-    let cards = "pub trait Cards {\n    fn policies(&self) -> &dyn PaymentGateway;\n}\n\nimpl<T> \
-                 Cards for T {\n    fn policies(&self) -> &dyn PaymentGateway {\n        \
-                 &Gateway\n    }\n}\n";
-    let found = problems_beside(
-        &given("&dyn Authorizer"),
-        &[("shared/kernel/src/lib.rs", cards)],
-    );
-    assert_eq!(found.len(), 1, "{found:#?}");
+    let policies = cards.replace("PaymentGateway", "Authorizer");
+    let of_a_trait = "impl Policies for GetInvoice {\n    fn policies(&self) -> &dyn Authorizer \
+                      {\n        &*self.authorizer\n    }\n}\n";
+    for (method, others, refused) in [
+        (gives, "", 0),
+        (gives, cards, 0),
+        ("fn policies<A: Authorizer>(&self) -> &A", "", 0),
+        ("fn policies(&self) -> &dyn PaymentGateway", "", 1),
+        ("fn policies(&self) -> &dyn PaymentGateway", &policies, 1),
+        ("fn policies(&self)", "", 1),
+        // One that the type lacks, in some build too, that only a trait gives
+        // it, or that takes `self` otherwise than the caller does.
+        ("fn other(&self) -> &dyn Authorizer", &policies, 1),
+        (
+            "#[cfg(unix)]\n    fn policies(&self) -> &dyn Authorizer",
+            "",
+            1,
+        ),
+        ("fn other(&self) -> &dyn Authorizer", of_a_trait, 1),
+        ("fn policies(self) -> Arc<dyn Authorizer>", "", 1),
+    ] {
+        let text = given(method, others);
+        assert_eq!(problems(&[("get_invoice", &text)]).len(), refused, "{text}");
+    }
+    // In a trait's default method, what the trait declares.
+    let queries = |methods: &str| {
+        format!(
+            "pub trait Queries {{\n    {methods}\n\n    async fn execute(&self, actor: &Actor, id: \
+             u64) -> Result<(), AppError> {{\n        self.policies(){ask}\n    }}\n}}\n{policies}"
+        )
+    };
+    for (methods, refused) in [
+        ("fn policies(&self) -> &dyn Authorizer;", 0),
+        (
+            "fn policies(&self) -> &dyn Authorizer {\n        &Policies\n    }",
+            0,
+        ),
+        ("fn policies(&self) -> &dyn PaymentGateway;", 1),
+        ("fn other(&self) -> &dyn Authorizer;", 1),
+        (
+            "#[cfg(unix)]\n    fn policies(&self) -> &dyn Authorizer;",
+            1,
+        ),
+        (
+            "#[cfg(unix)]\n    fn policies(&self) -> &dyn Authorizer;\n    #[cfg(not(unix))]\n    \
+             fn policies(&self) -> &dyn PaymentGateway;",
+            1,
+        ),
+        (
+            "#[cfg(unix)]\n    fn policies(&self) -> &dyn Authorizer;\n    #[cfg(not(unix))]\n    \
+             fn policies(&self) -> Box<dyn Authorizer>;",
+            0,
+        ),
+        ("fn policies(self) -> Arc<dyn Authorizer>;", 1),
+    ] {
+        let text = queries(methods);
+        let found = problems(&[("get_invoice", &text)]);
+        assert_eq!(found.len(), refused, "{text}");
+        // Another trait's method, of the same module or another, is not its.
+        let other = text
+            .replace(methods, "fn other(&self);")
+            .replace("{policies}", "");
+        let declares = format!("pub trait Policies {{\n    {methods}\n}}\n");
+        let apart = [("get_invoice", other.as_str()), ("policies", &declares)];
+        assert_eq!(problems(&apart).len(), 1, "{other}{declares}");
+        let beside = format!("{other}{declares}");
+        assert_eq!(problems(&[("get_invoice", &beside)]).len(), 1, "{beside}");
+    }
 }
 
 #[test]
@@ -522,16 +608,24 @@ fn a_field_of_a_type_that_a_build_reads_from_another_file_is_that_types() {
     // `imp` is a module that builds read from two files, in one of which its
     // own type holds the authorizer.
     let asks = use_case(ASK, LOAD);
-    let elsewhere = "use payments_domain::GetInvoice;\n\npub struct Skip;\n";
     let another = asks.replace("Arc<dyn Authorizer>", "Arc<dyn PaymentGateway>");
-    for (other, refused) in [(&asks, 0), (&another, 2), (&elsewhere.to_owned(), 1)] {
+    let elsewhere = |item: &str| format!("{item}\n\npub struct Skip;\n");
+    for (other, refused) in [
+        (asks.clone(), 0),
+        (another, 2),
+        (elsewhere("use payments_domain::GetInvoice;"), 1),
+        (elsewhere("use payments_domain::*;"), 1),
+        (elsewhere("type GetInvoice = payments_domain::Cards;"), 1),
+        (elsewhere("type Cards = payments_domain::Cards;"), 0),
+        (elsewhere("use payments_domain::Cards;"), 0),
+    ] {
         let fixture = crate::Fixture::new();
         fixture.write(
             &format!("{SRC}/lib.rs"),
             "#[cfg_attr(unix, path = \"a.rs\")]\n#[cfg_attr(not(unix), path = \"b.rs\")]\nmod imp;\n",
         );
         fixture.write(&format!("{SRC}/a.rs"), &asks);
-        fixture.write(&format!("{SRC}/b.rs"), other);
+        fixture.write(&format!("{SRC}/b.rs"), &other);
         let found = check(&fixture.0).expect("the fixture can be read");
         assert_eq!(found.len(), refused, "{other}{found:#?}");
     }
