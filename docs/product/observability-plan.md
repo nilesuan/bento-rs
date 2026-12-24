@@ -24,6 +24,7 @@ This plan lists what the template's code records, where it can send it, and what
 6. **Do the dependencies answer?** Only indirectly: readiness, cache, flag and broker warnings, slow SQL. How full each database pool is: `db.client.connection.count`, against `db.client.connection.limit`.
 7. **How often is a feature asked for, and on, before its flag goes?** `features.checks`, by feature and answer, also of a caller who is then refused. Whether it is on for everyone, its rollout says (`GET /api/v1/features`).
 8. **Is telemetry arriving?** Nothing in the template checks.
+9. **Does someone try what they may not?** `access.denials`, by action and kind of caller; `identity.attempts.refused`, by flow; and the events `a refresh token was used twice, …` and `a sign-in was refused; …`, each with its reason. None says who: the time, or the `request_id`, finds the request in the proxy's logs.
 
 Requirements: [PRD](prd.md), [non-functional requirements](nonfunctional-requirements.md). No objectives are set; see the [candidate indicators](#candidate-service-level-indicators).
 
@@ -65,6 +66,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | `notifications.pending.longest_wait` | gauge, `s` | | for how long the one of them that was queued first has waited, by each process; 0 when none waits. With more than 100,000, among those due the longest | None | [backlogs.rs] |
 | `features.checks` | counter, `{check}` | `feature_flag.key`, `feature_flag.result.variant` | each time a use case asks whether a feature is on and gets an answer; not a check cut short, by its request's or its job's timeout or by a caller that leaves, nor a client that lists what is on for it | None | [features.rs] |
 | `identity.attempts.refused` | counter, `{attempt}` | `flow` | each attempt refused past a limit; not one that failed because the counts could not be had, which is a 500 | None | [attempts.rs] |
+| `access.denials` | counter, `{denial}` | `access.action`, `access.caller` | each time a use case asks for an action that no policy allows, or that one denies, once, whatever the caller is told: a 401, a 403, or the 404 of what someone else owns, or of what does not exist, about which it asks the same. Not while the policies cannot be read, which is a 500, nor what is refused without asking them, such as to a service account or an anonymous caller where a person is needed | None | [authorizer.rs] |
 
 #### Attributes
 
@@ -91,6 +93,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | `job.outcome` | how the try ended; `put_off` when the job could not run yet, which is no failure and counts no try | `done`, `retried`, `dead`, `put_off` | None |
 | `outcome` | the same, on `jobs.try.duration` | `done`, `retried`, `dead`, `put_off` | None |
 | `flow` | the flow whose limit refused the attempt | `sign_in`, `sign_up`, `password_reset`, `email_verification`, `client_credentials` | None |
+| `access.action` | the action denied, such as `orders:CancelOrder` | | None |
+| `access.caller` | the kind of caller that it was denied to, never which one. An access token that has expired makes its caller `anonymous`, so each client is denied now and then, until it refreshes | `anonymous`, `user`, `service_account` | None |
 
 #### Resource attributes
 
@@ -111,8 +115,12 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `liveness check failed` (`bento work`) | `problem`: what has stopped or is stuck, the job worker or the search for overdue emails | [health.rs] |
 | DEBUG | `access token refused; caller is anonymous` | `reason` | [auth.rs] |
 | INFO | `no account for a good access token; …` | `reason` | [auth.rs] |
+| WARN | `the client address header holds no address; request:SourceIp is unset`, for each such request: `APP_CLIENT_IP_HEADER` names a header whose last value is no address | `header` (its name, never its value) | [auth.rs] |
 | INFO | `an account was made for a new user of …` | `user_id`, `issuer` | [provider.rs] |
 | WARN | `refused a new user of the identity provider, whose token does not say whether their address is confirmed: …` | `issuer` | [provider.rs] |
+| WARN | `a sign-in was refused; refusals for this reason in the next 5s are not logged`: once every 5 s at most for each `reason`, so it says that there were some, never how many ([ADR 0133](../adr/0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md)) | `flow` (`sign_in`); `reason`: no account signs in with the email, the password is wrong, or it was replaced, or its account erased, while it was checked. Never whose it was | [sign_in.rs] |
+| WARN | `a refresh token was used twice, so its session must end: someone may have a copy of it`, once for each session, or at each try while the database fails to end it, with an `internal error`. A client that refreshes twice at once, that signs out while it refreshes, or that lost the answer to a refresh, causes it too ([ADR 0133](../adr/0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md)) | `flow`: `refresh`, `sign_out`, or `sign_out_others` for a token that asked to sign out of every other session; `reason`: it had been used before, or another request used it at the same moment. Never whose it was | [refresh_tokens.rs] |
+| INFO | `client credentials refused`, when a client id that is a UUID, whether or not a service account has it, comes with a secret that does not work for it: each time, within the limits on attempts | `client_id` | [issue_service_token.rs] |
 | INFO | `too many attempts: refused` | `flow` | [attempts.rs][identity attempts] |
 | INFO | `too many requests: refused; …`, past a limit on requests, once `APP_RATE_LIMIT_*` set one: once every 5 s at most for each bucket ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | `bucket`: `default`, or the route that counts apart, such as `POST /api/v1/files`; never the caller | [rate_limits.rs] |
 | ERROR | `a request could not be counted against its limit, so it failed; …`, once a limit on requests is on, while the cache server does not answer or refuses the script: once every 5 s at most for each kind of caller, in place of an `internal error` for each such request ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | `callers` (`signed-in` or `anonymous`), `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [rate_limits.rs] |
@@ -121,6 +129,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | INFO | `change recorded`: a copy of each record of a change to who may do what, once it is saved | `change.id`, `actor.kind`, `actor.id`, `action`, `resource`, `related`, `principal.id` | [audit.rs] |
 | WARN | `could not fetch the identity provider's keys; …` | `url`, `reason` | [oidc.rs] |
 | WARN | `the identity provider published no keys; …` | `url` | [oidc.rs] |
+| WARN | `none of the identity provider's keys could be read; …` | `url` | [oidc.rs] |
 | ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
 | ERROR | `could not queue the job that sends an email; the email waits in the outbox, and gets its job within 11 minutes, or once the queue answers again` | `notification`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [queue_email.rs] |
 | ERROR | `the email provider refuses the sender: emails wait in the outbox until its key, its password or what it may do is put right`, once a minute at most while the provider refuses the sender, and at once if it refuses the login itself after another refusal | `provider`, `status`, `notification` (the email that was tried), `error` (the provider and the status again) | [send_email.rs] |
@@ -135,6 +144,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
 | DEBUG | `the job cannot run yet; it is put off` | `reason`, `retry_at` | [finish_job.rs] |
 | ERROR | `the job died; an admin can retry it` | after a try, `error` (an internal error's cause, else the error) and `details` (the text admins read, with its code and causes); at claim time, `error` (the reason), `job.id` and `job.kind` | [finish_job.rs], [claim_jobs.rs] |
+| WARN | `the job's lease ran out before it died; another worker holds it` | none | [finish_job.rs] |
 | ERROR | `could not keep a dead job; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message), `job.id` | [claim_jobs.rs] |
 | WARN | `this release does not know the job's kind, and leaves it for one that does. …`, the first time a worker passes the job over | `job.id`, `job.kind`, `due_at` | [claim_jobs.rs] |
 | WARN | `could not pass over a job of a kind this release does not know; …` | `error`, `job.id`, `job.kind` | [claim_jobs.rs] |
@@ -184,6 +194,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `AUTH_JWT_PREVIOUS_SECRETS is set: …`, once at each start but those of `migrate`, `migrations` and `routes` while it lists a secret, since whoever knows one can sign a token for any user | `listed` (how many, never which) | [modules.rs] |
 | WARN | `the identity module's cache server may evict keys when it runs out of memory, …`, once as `serve` and `work` start, when the server names a `maxmemory-policy` other than `noeviction` | `policy` | [modules.rs] |
 | WARN | `the eviction policy of the identity module's cache server could not be read: …`, once as `serve` and `work` start, when the server refuses `CONFIG`, as ElastiCache and MemoryDB do, or does not answer | none | [modules.rs] |
+| WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that lists revoked access tokens was not checked: …`, once as `serve` and `work` start | `cache` (its variable), `error` | [modules.rs] |
 | WARN | `the identity module's cache server did not answer as this process started, so whether the list of revoked access tokens can be read there was not checked: …`, once as `serve` and `work` start, where this server keeps the accounts | `cache` (its variable), `error` | [modules.rs] |
 | WARN | `the list of revoked access tokens begins again: …`, once for each restart, failover, restore or loss of data of the identity module's cache server, and on a new one; every client then refreshes once, after one 401 | none | [revoked_tokens.rs] |
 | WARN | `the list of revoked access tokens begins again for this instance alone: …`, once for each instance, when that server refuses to write as well, as one that has just taken over may; every client then refreshes once for each instance it reaches, until the server writes again | none | [revoked_tokens.rs] |
@@ -191,8 +202,10 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that counts attempts was not checked: …`, once as `serve` and `work` start, where this server keeps the accounts and a limit on attempts is on | `cache` (its variable), `error` | [attempts.rs] |
 | WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that counts requests was not checked: …`, once as `serve` starts, once a limit on requests is on, unless an identity provider keeps the accounts | `cache` (its variable), `error` | [rate_limits.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
+| WARN | `a feature that no module declares is off; …`, each time a use case asks for it | `feature` | [flags.rs] |
 | INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
 | WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |
+| WARN | `accepting a connection failed; pausing briefly`, as when the process has run out of file descriptors | `error` | [serve.rs] |
 | WARN | `could not send the last traces` (or `metrics`, `logs`) | `error` | [telemetry.rs] |
 
 Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`. The table does not hold every event: for the others, such as some of what the RabbitMQ and SQS adapters log, read the code.
@@ -207,6 +220,7 @@ Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: amon
 - **Panics:** no data point for the request; Sentry, when on, gets the panic.
 - **Resources and instances:** no process, runtime, in-flight or size metrics, and no profiling ([not included yet](../architecture.md#not-included-yet)).
 - **Data correctness:** a record without content, or content without a record, shows only as a failed download or a warning.
+- **Refusals:** who was refused, or from where. Of refused sign-ins, how many for each reason: their events are kept rare, and the request's and the GraphQL operation's metrics count them without it. What a use case refuses by itself, without asking the policies, is in no metric but those ([security signals](#security-signal-completeness)).
 
 ## Instrumentation contract
 
@@ -222,7 +236,7 @@ Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: amon
 
 | Path | On when | What it gets |
 |---|---|---|
-| stdout, or stderr for the commands that run once | always | each event `RUST_LOG` lets through, as `pretty` text or `json` (`LOG_FORMAT`; the [Docker image](../../Dockerfile) sets `json`), with its span's fields |
+| stdout, or stderr for the commands that run once | always | each event `RUST_LOG` lets through, but what [telemetry.rs] keeps out of every path, the AWS SDK's past `DEBUG` and a `baggage` header that cannot be read, as `pretty` text or `json` (`LOG_FORMAT`; the [Docker image](../../Dockerfile) sets `json`), with its span's fields |
 | OTLP over HTTP with protobuf | an OTLP endpoint is set, or `OTEL_<SIGNAL>_EXPORTER=otlp`; `OTEL_SDK_DISABLED=true` turns it off | traces, log records and metrics, in batches from background threads |
 | Sentry | `SENTRY_DSN` is set | `ERROR` events and panics as issues, earlier `INFO` and `WARN` events as breadcrumbs |
 
@@ -235,7 +249,7 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 | Passwords and tokens | No | Hashed, and redacted in `Debug`. A request's `Authorization` header is not recorded, and `url.path` has no query. A GraphQL operation's query and variables are never recorded, only its type and the name that the client gave it |
 | Email bodies, with their links | No | Email types leave the body out of `Debug`, and since #32 the `log` transport logs `to` and `subject` only. The AWS SDK, which would log each email sent through SES at `TRACE`, records nothing past `DEBUG` (#78) |
 | Connection strings and keys | No | `Endpoint`, `BuiltinAuthConfig`, `MailTransport`, `MailApiConfig`, `EmailApiSettings` and `SentryConfig` redact them in `Debug`. A bad OTLP header, `SENTRY_DSN` or `JOBS_RABBITMQ_URL` is reported by name only |
-| User ids | Yes | `url.path` (`/api/v1/users/{id}`); `user_id` and `by` in two `INFO` events, `actor.id` and `principal.id` in `change recorded`, and `user.id` and `by` in the erasure's events; not the query filters (`ownerId`, `customerId`). Sentry gets event fields, not span fields |
+| User ids | Yes | `url.path` (`/api/v1/users/{id}`); `user_id` and `by` in two `INFO` events, `actor.id`, `principal.id` and, for a change to a user, `resource` in `change recorded`, `principal` where a revocation could not be listed, `user.id` where a password hash was not replaced, and `user.id` and `by` in the erasure's events; not the query filters (`ownerId`, `customerId`). Sentry gets event fields, not span fields |
 | Email addresses | Rarely | `to` with `MAIL_TRANSPORT=log`; in error `details`, a cause's message that quotes an input, and before #206, a database error's detail. To stdout, `bento grant-role` prints the user's address, and `bento dead-jobs show` a dead job's payload, which holds one for a deleted user's erasure |
 | The caller's address and headers | Some headers | The server records `x-request-id`; and, while traces are exported, `traceparent`, whose ids the spans take, and `tracestate`, in which the caller may write up to 32 entries of 512 characters. A job keeps the last two. Not the address; Sentry's `send_default_pii` is off |
 | File names and contents; job payloads | No | Names travel in the query string. Payloads stay in the queue and `jobs.dead_jobs`; a `job.invalid_payload` error can quote a value. The AWS SDK, which would log the jobs on SQS at `TRACE`, records nothing past `DEBUG` (#78) |
@@ -246,7 +260,7 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 
 ## Dashboards and alerting
 
-None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`jobs.dead.count`, which includes those that died when claimed, or `outcome` `dead`); jobs that no worker takes (`jobs.due.longest_wait`, or, with SQS and RabbitMQ, a `jobs.due.count` that does not come down again); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, by `notifications.pending.longest_wait`, by `the email provider refuses the sender: …`, which someone must act on within a day, and by `queuing jobs for overdue emails failed`; 5xx and timeouts by route; GraphQL operations that the server failed (`error.type` `internal`); readiness failures; a cache that stays out; a database pool whose `used` connections stay at its limit; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports, as the gauges of what waits do while the queue and the database answer, and the metrics of the database pools whether they do or not.
+None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`jobs.dead.count`, which includes those that died when claimed, or `outcome` `dead`); jobs that no worker takes (`jobs.due.longest_wait`, or, with SQS and RabbitMQ, a `jobs.due.count` that does not come down again); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, by `notifications.pending.longest_wait`, by `the email provider refuses the sender: …`, which someone must act on within a day, and by `queuing jobs for overdue emails failed`; 5xx and timeouts by route; GraphQL operations that the server failed (`error.type` `internal`); readiness failures; a cache that stays out; a database pool whose `used` connections stay at its limit; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; a refresh token used twice; a rise in refused sign-ins, or in `access.denials` for users or service accounts; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports, as the gauges of what waits do while the queue and the database answer, and the metrics of the database pools whether they do or not.
 
 ## Monitoring the telemetry system
 
@@ -261,6 +275,8 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 | Request span and metric | named after the route, continuing the caller's trace, without the query; a 5xx is an error; series by route | unit tests ([observability.rs], [telemetry.rs]) | CI | PASS | CI run |
 | GraphQL operations' spans and metric | each operation a span inside its request's, a batch's too; why it failed, by code; an error, as its request's is, when the server failed it; what its resolvers log inside it; no password or address of a sign-in | unit tests ([graphql_telemetry.rs]) | local | Local PASS | Local: 2026-12-23, for #61 |
 | Feature checks | each counted, by feature and answer, and never by caller, with a caller who is then refused; the flags that the modules are given count | unit tests ([features.rs]) and [telemetry_names.rs] | local | Local PASS | Local: 2026-12-23, for #85 |
+| Denials | each counted once, by action and kind of caller, and by nothing that says who or about what, whatever the caller is told, a 404 included; not a question that only chooses the error, nor a failure to decide; those of every module, access included | unit tests ([authorizer.rs], [authorization.rs]) and [telemetry_names.rs] | local | Local PASS | Local: 2026-12-24, for #61 |
+| Refresh tokens used twice, and refused sign-ins | one `WARN` for each session, or for each reason in 5 s, with the flow and the reason alone: no token, password, address, session or user; none for a token used once, a sign-in that succeeds, or a token whose session a sign-out ended first | unit tests ([refresh_tokens.rs], [sign_out.rs], [sign_in.rs]), and the [contract](../../modules/identity/infrastructure/tests/contract.rs) of what says that a session ended | local | Local PASS | Local: 2026-12-24, for #61, with Postgres 16.16 |
 | Jobs, those that send emails included | each try a trace linked to the one that queued it; tries counted by outcome | unit tests ([jobs.rs], [enqueue_job.rs]) | CI | PASS | CI run |
 | The gauges of what waits | how many jobs wait, for how long, and how many are dead, on each queue; how many emails wait, and for how long; one reading an export; nothing for a store that fails or hangs, a `WARN`, and every other metric all the same; from `serve` and from `work` | unit tests ([backlogs.rs]), the contracts of the ports, of [jobs](../../modules/jobs/infrastructure/tests/contract.rs) and of the [outbox](../../modules/notifications/infrastructure/tests/contract.rs), and [server/tests/telemetry.rs](../../server/tests/telemetry.rs) | local | Local PASS | Local: 2026-12-23, for #61, with Postgres 16.16, RabbitMQ 4.4.1 and ElasticMQ 1.7.1 |
 | The database pools | how many connections each has, used and idle, and the most it may have, by the variable that names it and nothing of its URL; from `serve` and from `work` | unit tests ([pools.rs], [resources.rs], [config.rs]) and [server/tests/telemetry.rs](../../server/tests/telemetry.rs) | local | Local PASS | Local: 2026-12-24, for #86, with Postgres 18.7. In Prometheus 3.17.0, the sum over two `serve` and a `work` was that of `pg_stat_activity` |
@@ -286,7 +302,7 @@ Findings, each checked against the code:
 - Three statements had fallen behind the code, and #16 corrects them. [conventions.md](../conventions.md) named `DatabaseConfig` among the types that write a redacting `Debug`; it derives `Debug`, and `Endpoint` redacts ([config.rs]). The [guide] said stdout lines carry `trace_id`, which they do only while traces are exported, and that a dropped batch logs a warning, where the SDK also logs an `ERROR`.
 - A job that dies when claimed ([claim_jobs.rs] line 74) gets no `jobs.try.duration` point ([what is not measured](#what-is-not-measured)).
 
-An open question for the maintainer, in the [PRD](prd.md#open-questions-and-decision): security events.
+The [PRD](prd.md#open-questions-and-decision)'s question on telemetry has its answers, each in a decision record, since #61.
 
 ## Observing delivery agents
 
@@ -317,8 +333,8 @@ Probes and `GET /graphql` are left out; a failed GraphQL operation answers 200 a
 
 ## Security signal completeness
 
-- **Recorded:** status codes, 401 and 403 included; token refusals (`DEBUG`); good tokens without an account; new identity provider users; rollout changes with `by`; built-in roles and policies brought in step at startup; users deleted, with `by`, and the erasure of their data; each change to who may do what, with who made it, saved in `access.changes` and `identity.changes` and logged as `change recorded` ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)).
-- **Not recorded:** refused sign-ins, sign-ups, password resets, reused refresh tokens, and denials as events. What a command changes, such as the CLI repairs, the dead jobs that `bento dead-jobs` retries or deletes and the rollouts that `bento set-rollout` sets, is recorded as the system's change, without who ran it. Only the host's logs can name the operator, where a project keeps them; no document asks it to. No caller address is kept, so an incident's scope needs the proxy's logs. An attempt refused past its limit is an `INFO` event, `too many attempts: refused`, with its flow alone, and a point of `identity.attempts.refused` ([ADR 0038](../adr/0038-limit-attempts.md)): neither says who, or from where. A request refused past the limits on requests, which are off until a project sets them, is a 429 of its route, and an `INFO` event, `too many requests: refused; …`, with its bucket alone, once every 5 seconds at most for each ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)): nor does it say who.
+- **Recorded:** status codes, 401 and 403 included; token refusals (`DEBUG`); refused client credentials, with the client id that was sent; good tokens without an account; new identity provider users; rollout changes with `by`; built-in roles and policies brought in step at startup; users deleted, with `by`, and the erasure of their data; each change to who may do what, with who made it, saved in `access.changes` and `identity.changes` and logged as `change recorded` ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)); and, without saying whose, each refresh token used twice, refused sign-ins, once every 5 seconds at most for each reason, and how many requests the policies deny, by action and kind of caller ([ADR 0133](../adr/0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md)).
+- **Not recorded:** sign-ups, password resets and sign-ins that succeed; a sign-up or a link that is refused for another reason than a limit; a refresh token that is refused because it is unknown or has expired, or because its session has ended; and denials as events. What a command changes, such as the CLI repairs, the dead jobs that `bento dead-jobs` retries or deletes and the rollouts that `bento set-rollout` sets, is recorded as the system's change, without who ran it. Only the host's logs can name the operator, where a project keeps them; no document asks it to. No caller address is kept, so an incident's scope needs the proxy's logs. An attempt refused past its limit is an `INFO` event, `too many attempts: refused`, with its flow alone, and a point of `identity.attempts.refused` ([ADR 0038](../adr/0038-limit-attempts.md)): neither says who, or from where. A request refused past the limits on requests, which are off until a project sets them, is a 429 of its route, and an `INFO` event, `too many requests: refused; …`, with its bucket alone, once every 5 seconds at most for each ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)): nor does it say who.
 - Sampled traces and filtered logs do not suffice for audit, and are not the record: the records of changes to who may do what are kept apart from them, in each module's tables, for good, and `change recorded` is a copy for a backend that the database's owner cannot edit ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). No detection or evidence plan exists ([threat model](threat-model.md), [SECURITY.md](../../SECURITY.md)).
 
 ## Completion check
@@ -349,8 +365,10 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [pools.rs]: ../../server/src/pools.rs
 [health.rs]: ../../server/src/health.rs
 [attempts.rs]: ../../server/src/attempts.rs
+[authorizer.rs]: ../../server/src/authorizer.rs
 [rate_limits.rs]: ../../server/src/rate_limits.rs
 [app.rs]: ../../server/src/app.rs
+[serve.rs]: ../../server/src/serve.rs
 [auth.rs]: ../../server/src/auth.rs
 [main.rs]: ../../server/src/main.rs
 [modules.rs]: ../../server/src/modules.rs
@@ -379,6 +397,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [flags.rs]: ../../modules/features/application/src/flags.rs
 [update_feature.rs]: ../../modules/features/application/src/update_feature.rs
 [audit.rs]: ../../shared/kernel/src/audit.rs
+[authorization.rs]: ../../shared/kernel/src/authorization.rs
 [identity attempts]: ../../modules/identity/application/src/attempts.rs
 [identity counts]: ../../modules/identity/infrastructure/src/attempts.rs
 [requeue_overdue.rs]: ../../modules/notifications/application/src/requeue_overdue.rs
@@ -388,5 +407,8 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [erase_user_data.rs]: ../../modules/users/application/src/erase_user_data.rs
 [identity erase_user.rs]: ../../modules/identity/application/src/erase_user.rs
 [sign_in.rs]: ../../modules/identity/application/src/sign_in.rs
+[refresh_tokens.rs]: ../../modules/identity/application/src/refresh_tokens.rs
+[sign_out.rs]: ../../modules/identity/application/src/sign_out.rs
+[issue_service_token.rs]: ../../modules/identity/application/src/issue_service_token.rs
 [revocations.rs]: ../../modules/identity/application/src/revocations.rs
 [list_revoked_tokens.rs]: ../../modules/identity/application/src/list_revoked_tokens.rs

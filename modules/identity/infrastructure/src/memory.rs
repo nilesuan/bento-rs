@@ -105,12 +105,16 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
             .is_some_and(|token| token.mark_used(at)))
     }
 
-    async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<(), AppError> {
-        lock(&self.tokens)
-            .values_mut()
-            .filter(|token| token.session_id() == session_id)
-            .for_each(|token| token.revoke(at));
-        Ok(())
+    async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<bool, AppError> {
+        let mut tokens = lock(&self.tokens);
+        let mut ended = false;
+        for token in tokens.values_mut() {
+            if token.session_id() == session_id && token.revoked_at().is_none() {
+                token.revoke(at);
+                ended = true;
+            }
+        }
+        Ok(ended)
     }
 
     async fn revoke_others(

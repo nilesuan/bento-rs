@@ -4,6 +4,7 @@
 - Date: 2026-12-15
 - Amends [0019](0019-background-jobs.md)
 - Amended by [0077](0077-ask-about-each-user-policy-and-service-account-a-list-returns.md): the users, policies and service-accounts lists ask about each item too, for `users:GetUser`, `access:GetPolicy` and `identity:GetServiceAccount` as well as their list actions, on the list's resource
+- Amended by [0133](0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md): `authorize_each` asks `Authorizer::first_denied`, which `PolicyAuthorizer` answers with its one read of the caller's policies, and records what it refuses, as every denial is recorded
 
 ## Context
 

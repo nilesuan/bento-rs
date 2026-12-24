@@ -59,8 +59,10 @@ pub trait RefreshTokenRepository: Send + Sync {
     /// there first.
     async fn mark_used(&self, hash: &TokenHash, at: Timestamp) -> Result<bool, AppError>;
 
-    /// Revokes every token of the session.
-    async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<(), AppError>;
+    /// Revokes every token of the session. Returns whether this call ended
+    /// it: `false` when it had ended before, or no token of it is kept. Of
+    /// the calls that end one session at once, one gets `true`.
+    async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<bool, AppError>;
 
     /// Revokes every token of every session of the user but `keep`: signs
     /// them out everywhere else. Returns the other sessions that issued a
