@@ -15,7 +15,8 @@ use tokio::{
 };
 
 /// Which of its connections to Postgres the pooler lends for a round trip, by
-/// the client's number and the round trip's, both from 0. From [`OTHERS`] on,
+/// the client's number and the round trip's, both from 0. On [`SERIALIZABLE`],
+/// transactions run at that isolation level by default. From [`OTHERS`] on,
 /// they are those of another pooler at the same address, which passes names
 /// on. From [`USED`] on, they already ran a statement of someone else's. On
 /// [`TAKES_A_VALUE`], [`NO_ROW`] and [`NO_TEXT`], someone else's has every
@@ -26,6 +27,7 @@ use tokio::{
 /// [`NONE_LEFT`] has the client wait for good.
 pub type Lend = fn(usize, usize) -> usize;
 
+pub const SERIALIZABLE: usize = 40;
 pub const OTHERS: usize = 50;
 pub const USED: usize = 100;
 pub const TAKES_A_VALUE: usize = 1000;
@@ -143,7 +145,7 @@ async fn serve(
             // Parse: a statement's name, then its text, which has its mark, a
             // UUID, after a quote.
             b'P' => {
-                let mut parts = words[1].split(|byte| matches!(byte, b'\'' | b' '));
+                let mut parts = words[1].split(|byte| matches!(byte, b'\'' | b'|'));
                 let Some(mark) = parts.find(|part| part.len() == 36) else {
                     return Ok(());
                 };
@@ -189,7 +191,11 @@ async fn serve(
                     (Names::TakenAway, _) | (_, None) => String::new(),
                     (_, Some(ran)) => ran.to_string(),
                 };
-                let value = [mark, ran.as_bytes(), name].join(&b' ');
+                let level: &[u8] = match on {
+                    SERIALIZABLE => b"serializable",
+                    _ => b"read committed",
+                };
+                let value = [mark, ran.as_bytes(), level, name].join(&b'|');
                 let length = u32::try_from(value.len()).expect("a short answer");
                 answers.push(b'D');
                 answers.extend((length + 10).to_be_bytes());
