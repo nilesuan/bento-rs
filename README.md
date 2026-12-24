@@ -208,6 +208,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo run -p server -- grant-role <user-id> <role>` | Give a user a role, such as the first `admin`, by the id they read with their own token at `GET /api/v1/users/me` |
 | `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
 | `cargo run -p server -- dead-jobs list` | List the background jobs that died. `dead-jobs show`, `retry` or `delete <id>` handles one |
+| `cargo run -p server -- set-rollout <feature> '{"percent": 10}'` | Set who a feature is on for, such as `orders:Reorder`; `'{}'` turns it off |
 | `cargo test --workspace` | Every test that needs no service, as CI runs them on each push |
 | `cargo test -p 'users-*'` | One module's tests: every crate whose name starts with `users-` |
 | `cargo xtask affected` | The packages your change can affect, which CI checks on each push: `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi`, which tests nothing when nothing is affected. On stderr, the integration tests a pull request runs for it, and the commands that run them |

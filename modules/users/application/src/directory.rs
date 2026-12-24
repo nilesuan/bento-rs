@@ -29,8 +29,10 @@ impl UserDirectory for UserDirectoryService {
     }
 
     async fn find_user_by_email(&self, email: &str) -> Result<Option<UserSummary>, AppError> {
-        // An address that is not valid cannot belong to anyone.
-        let Ok(email) = Email::parse(email) else {
+        // As a stored one: whoever signed up on an earlier release, with an
+        // address that no new user may have, still finds their account by
+        // it. An address that is not valid cannot belong to anyone.
+        let Ok(email) = Email::from_stored(email) else {
             return Ok(None);
         };
         let user = self.users.find_by_email(&email).await?;
@@ -84,7 +86,7 @@ impl UserRegistryService {
             .await?;
         Ok(UserSummary {
             id: user.id,
-            email: user.email,
+            email: user.email.as_str().to_owned(),
             name: user.name,
         })
     }
@@ -100,7 +102,8 @@ fn summary(user: &User) -> UserSummary {
 
 #[cfg(test)]
 mod tests {
-    use kernel::SystemClock;
+    use kernel::{SystemClock, Timestamp};
+    use users_domain::UserName;
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
@@ -152,5 +155,42 @@ mod tests {
 
         assert_eq!(ada.id, id);
         assert_eq!(again, ada);
+    }
+
+    #[tokio::test]
+    async fn a_user_with_an_address_that_no_new_user_may_have_is_still_found_by_it() {
+        // An earlier release took it, with its zero-width joiner.
+        let address = "ada\u{200d}@example.com";
+        let users = Arc::new(InMemoryUserRepository::default());
+        let ada = User::register(
+            Email::from_stored(address).unwrap(),
+            UserName::parse("Ada Lovelace").unwrap(),
+            Timestamp::UNIX_EPOCH,
+        );
+        users.insert(&ada).await.unwrap();
+        let id = ada.id().as_uuid();
+        let registry =
+            UserRegistryService::new(RegisterUser::new(users.clone(), Arc::new(SystemClock)));
+        let directory = UserDirectoryService::new(users);
+
+        let found = directory
+            .find_user_by_email("Ada\u{200d}@Example.com")
+            .await
+            .unwrap()
+            .expect("she types what she signed up with");
+        assert_eq!(found.id, id);
+        assert_eq!(found.email, address, "exactly, to send to");
+        assert_eq!(directory.find_user(id).await.unwrap(), Some(found.clone()));
+        assert_eq!(
+            registry
+                .register_user_with_id(id, address, "Ada Lovelace")
+                .await
+                .unwrap(),
+            found
+        );
+        // Neither what it looks like, nor what it is shown as, finds her.
+        for other in ["ada@example.com", "ada\u{fffd}@example.com"] {
+            assert_eq!(directory.find_user_by_email(other).await.unwrap(), None);
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! What only the Postgres outbox can show: the columns it stores, rows that
-//! it did not write itself, and what becomes of a try when the database does
-//! not answer. Ignored by default, like the contract's Postgres run, but for
-//! what needs no database.
+//! it did not write itself, what becomes of a try when the database does not
+//! answer, and that a count stays quick (ADR 0112). Ignored by default, like
+//! the contract's Postgres run, but for what needs no database.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -15,7 +15,7 @@ use notifications_domain::{
     NotificationRepository, Subject,
 };
 use notifications_infrastructure::PgNotificationRepository;
-use platform::database::PgTimestamp;
+use platform::database::{Database, PgTimestamp};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -190,6 +190,72 @@ mod postgres {
                 .await
                 .expect("the email");
         assert_eq!(as_it_is_saved, "8s");
+    }
+
+    /// Every process counts at each export of its metrics, and most of all
+    /// needs the answer when much waits.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_count_stops_at_a_hundred_thousand_emails_and_reads_those_due_first(pool: PgPool) {
+        let now = SystemClock.now();
+        // The one due the longest is the last to be stored.
+        let stored = sqlx::query(
+            "INSERT INTO notifications.notifications \
+                 (id, channel, recipient, subject, body, status, attempts, created_at, \
+                  next_attempt_at) \
+             SELECT gen_random_uuid(), 'email', 'ada@example.com', 'Hello', 'Hi', 'pending', 0, \
+                    $1 - make_interval(secs => n), $1 - make_interval(secs => n) \
+             FROM generate_series(1, 100001) AS n",
+        )
+        .bind(PgTimestamp::from(now))
+        .execute(&pool);
+        stored.await.expect("the rows");
+        // As Postgres does by itself, soon after. It then knows that every
+        // email is pending, and reads them in no order unless it is told to.
+        let analyzed = sqlx::query("ANALYZE notifications.notifications").execute(&pool);
+        analyzed.await.expect("analyze");
+
+        let backlog = PgNotificationRepository::new(pool).backlog(now).await;
+
+        let backlog = backlog.expect("backlog");
+        assert_eq!(backlog.pending, 100_000);
+        let wait = backlog.longest_wait.num_seconds();
+        assert_eq!(wait, 100_001, "of them all");
+    }
+
+    /// Else a migration that holds the table would hold a connection of
+    /// every process that exports metrics, for as long.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_count_gives_up_on_a_locked_table(pool: PgPool) {
+        let mut locking = pool.begin().await.expect("begin");
+        sqlx::query("LOCK TABLE notifications.notifications")
+            .execute(&mut *locking)
+            .await
+            .expect("lock");
+        let outbox = PgNotificationRepository::new(pool);
+
+        let backlog = outbox.backlog(SystemClock.now());
+        let backlog = tokio::time::timeout(Duration::from_secs(5), backlog).await;
+
+        assert!(backlog.expect("it ends").is_err());
+        locking.rollback().await.expect("rollback");
+        let backlog = outbox.backlog(SystemClock.now()).await;
+        assert_eq!(backlog.expect("it answers again").pending, 0);
+    }
+
+    /// A replica may lag, and would show emails that were sent since as
+    /// emails that wait.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_count_does_not_read_a_replica(pool: PgPool) {
+        let replica = PgPoolOptions::new().connect_lazy_with((*pool.connect_options()).clone());
+        replica.close().await;
+        let outbox = PgNotificationRepository::new(Database::new(pool, replica));
+
+        let backlog = outbox.backlog(SystemClock.now()).await;
+
+        assert_eq!(backlog.expect("from the writer").pending, 0);
     }
 
     /// Claims the notification `id`, which must be due at `now`.

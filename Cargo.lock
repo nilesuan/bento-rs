@@ -6006,6 +6006,7 @@ dependencies = [
  "kernel",
  "serde",
  "users-application",
+ "users-domain",
  "utoipa",
  "utoipa-axum",
  "uuid",
@@ -6043,6 +6044,7 @@ dependencies = [
  "async-trait",
  "kernel",
  "proptest",
+ "regex-syntax",
  "thiserror",
  "uuid",
 ]

@@ -128,7 +128,7 @@ mod tests {
         TimeDelta, Timestamp,
         testing::{FakeAuthorizer, FakeJobs, TracedChanges},
     };
-    use users_domain::{ChangeLog, Email, User};
+    use users_domain::{ChangeLog, Email, User, UserName};
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
@@ -343,6 +343,33 @@ mod tests {
             ),
             "the address as the account kept it, and when it went, which the outbox finds emails \
              by, and who deleted it, for the job to record if it deletes the account"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_erasure_looks_for_an_address_exactly_as_it_was_stored() {
+        // An earlier release took this one, with its zero-width space, and
+        // modules hold it so. People see U+FFFD there.
+        let address = "ada\u{200b}@example.com";
+        let setup = Setup::new(FakeAuthorizer::allow_all(), FakeJobs::new()).await;
+        let look_alike = User::register(
+            Email::from_stored(address).unwrap(),
+            UserName::parse("Ada").unwrap(),
+            Timestamp::UNIX_EPOCH,
+        );
+        setup.users.insert(&look_alike).await.unwrap();
+
+        setup
+            .delete_user()
+            .execute(&Actor::user(Uuid::now_v7()), look_alike.id().as_uuid())
+            .await
+            .unwrap();
+
+        let queued = setup.jobs.enqueued();
+        let payload = queued[0].payload();
+        assert!(
+            payload.contains(&format!(r#""email":"{address}""#)),
+            "{payload:?}"
         );
     }
 

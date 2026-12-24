@@ -5,10 +5,10 @@ use std::{
 
 use async_trait::async_trait;
 use jobs_domain::{
-    ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease,
+    Backlog, ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease,
     QueuedJob, UniqueKey, UniqueKeys,
 };
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta, Timestamp};
 use uuid::Uuid;
 
 use crate::wait::Wait;
@@ -128,6 +128,21 @@ impl JobQueue for InMemoryJobQueue {
             entry.lease = None;
         }
         Ok(())
+    }
+
+    async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError> {
+        let jobs = self.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+        // A claimed job is due when its lease runs out, as in Postgres.
+        let due: Vec<Timestamp> = jobs
+            .values()
+            .map(|entry| entry.job.run_at())
+            .filter(|run_at| *run_at <= now)
+            .collect();
+        let first = due.iter().min();
+        Ok(Backlog {
+            due: due.len() as u64,
+            longest_wait: Some(first.map_or(TimeDelta::zero(), |first| now - *first)),
+        })
     }
 }
 
@@ -293,6 +308,11 @@ impl DeadJobRepository for InMemoryDeadJobRepository {
         Ok(page
             .read(of_kind, |job| crate::postgres::sort_key(job))?
             .map(DeadJob::clone))
+    }
+
+    async fn count(&self) -> Result<u64, AppError> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(state.jobs.len() as u64)
     }
 
     async fn delete(&self, id: JobId, change: &Change) -> Result<(), AppError> {
