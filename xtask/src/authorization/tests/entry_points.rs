@@ -3,18 +3,6 @@
 
 use super::*;
 
-/// The problems that the check finds with `text` in get_invoice.rs and
-/// `others`, files by their path from the workspace's root, beside it.
-fn problems_beside(text: &str, others: &[(&str, &str)]) -> Vec<String> {
-    let fixture = crate::Fixture::new();
-    fixture.write(&format!("{SRC}/lib.rs"), "mod get_invoice;\n");
-    fixture.write(&format!("{SRC}/get_invoice.rs"), text);
-    for (path, text) in others {
-        fixture.write(path, text);
-    }
-    check(&fixture.0).expect("the fixture can be read")
-}
-
 /// Asserts that a use case which `write` gives a body is refused as one that
 /// never asks where it does not, and passes where it asks.
 #[track_caller]
@@ -97,6 +85,20 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
             "Command",
             "",
         ),
+        // By what a parameter of its own defaults to.
+        (
+            "pub struct Command<A = Actor> {\n    pub by: A,\n}",
+            "",
+            "Command",
+            "",
+        ),
+        (
+            "pub enum Command<A = Actor> {\n    By(A),\n}",
+            "",
+            "&Command",
+            "",
+        ),
+        ("type Caller<A = Actor> = Option<A>;", "", "Caller", ""),
         ("", "", "Option<&Actor>", ""),
         ("", "", "Option<&kernel::Actor>", ""),
         ("", "", "std::borrow::Cow<'_, Actor>", ""),
@@ -108,6 +110,8 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
         ("", "<A: AsRef<Actor>>", "A", ""),
         ("", "<A: std::borrow::Borrow<Actor> + Sync>", "&A", ""),
         ("", "<A>", "&A", " where A: AsRef<Actor> + Sync"),
+        ("", "<A>", "A", " where for<'a> &'a A: Into<&'a Actor>"),
+        ("", "<A>", "A", " where Arc<A>: AsRef<Actor>"),
         (
             "",
             "<A: Named>",
@@ -121,13 +125,88 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
             "&A::Caller",
             "",
         ),
+        // Or by a function that answers it.
+        ("", "", "impl FnOnce() -> Actor", ""),
+        ("", "", "&(dyn Fn(u64) -> Option<Actor> + Sync)", ""),
+        ("", "", "fn() -> Actor", ""),
+        ("", "<A: Fn() -> Actor>", "A", ""),
+        ("type Caller = dyn Fn() -> Actor;", "", "&Caller", ""),
+        ("pub trait Caller: Fn() -> Actor {}", "", "impl Caller", ""),
         // What a macro writes may be any type.
         ("", "", "caller!()", ""),
     ] {
         assert_checked(own(header, generics, ty, clause), &[]);
     }
 
-    // `self` may hold it.
+    // One whose trait gives it, by a name, a bound or a trait that has it.
+    let caller = "pub trait Caller {\n    fn actor(&self) -> &Actor;\n}";
+    for (more, generics, ty) in [
+        ("", "", "&impl Caller"),
+        ("", "", "Arc<dyn Caller>"),
+        ("", "<C: Caller>", "C"),
+        ("pub trait Request: Caller {}", "", "&impl Request"),
+        ("use self::Caller as Person;", "", "&dyn Person"),
+        ("type Person = dyn Caller;", "", "&Person"),
+    ] {
+        assert_checked(own(&format!("{caller}\n{more}"), generics, ty, ""), &[]);
+    }
+    for given in [
+        "pub trait Caller {\n    fn command(&self) -> Option<Command>;\n}\npub struct Command(Actor);",
+        "pub trait Caller {\n    async fn actor(&self) -> Result<Actor, AppError>;\n}",
+    ] {
+        assert_checked(own(given, "", "&impl Caller", ""), &[]);
+        let domain = [("modules/billing/domain/src/lib.rs", given)];
+        assert_checked(
+            own("use billing_domain::Caller;", "", "&impl Caller", ""),
+            &domain,
+        );
+    }
+
+    // `self` may hold it, by its type's arguments and parts too, and by what
+    // a trait's method gives.
+    for (types, block, takes) in [
+        (
+            "pub struct Request<A> {\n    by: A,\n    authorizer: Arc<dyn Authorizer>,\n}",
+            "impl Request<Actor> {\n    pub ",
+            "&self",
+        ),
+        (
+            "pub struct Request<A> {\n    by: A,\n    authorizer: Arc<dyn Authorizer>,\n}",
+            "impl<A: AsRef<Actor>> Queries for Request<A> {\n    ",
+            "self: Arc<Self>",
+        ),
+        ("", "impl Queries for (Actor, Ports) {\n    ", "&self"),
+        (
+            "pub struct Request {\n    by: Actor,\n}",
+            "impl Queries for Request {\n    ",
+            "this: &Self",
+        ),
+        (
+            "pub struct Request {\n    by: Actor,\n}",
+            "impl Queries for Request {\n    ",
+            "this: Arc<Self>",
+        ),
+        (
+            "",
+            "pub trait Queries {\n    fn actor(&self) -> &Actor;\n\n    ",
+            "&self",
+        ),
+    ] {
+        assert_checked(
+            |body| {
+                let body = body.replace(
+                    "self.authorizer.authorize(",
+                    "Authorizer::authorize(authorizer, ",
+                );
+                format!(
+                    "use std::sync::Arc;\n\nuse kernel::{{Actor, AppError, \
+                     Authorizer}};\n\n{types}\n\n{block}async fn execute({takes}, id: u64) -> \
+                     Result<(), AppError> {{\n        {body}\n    }}\n}}\n"
+                )
+            },
+            &[],
+        );
+    }
     assert_checked(
         |body| {
             use_case(body, LOAD)
@@ -177,12 +256,22 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
             "pub type Caller = Actor;",
             "modules/billing/contracts/src/caller.rs",
         ),
-        ("pub type Caller = Actor;", "shared/kernel/src/actor.rs"),
+        ("pub type Caller = Actor;", "shared/kernel/src/caller.rs"),
     ] {
+        let lib = path.replace("caller.rs", "lib.rs");
+        let library = [(lib.as_str(), "pub mod caller;"), (path, given)];
         assert_checked(
             own("use elsewhere::Caller;", "", "&Caller", ""),
-            &[(path, given)],
+            &library[usize::from(lib == path)..],
         );
+        // Not where the crate has it only in builds with `test`, or not.
+        for declares in ["#[cfg(test)]\nmod caller;", "pub mod other;"] {
+            if lib != path {
+                let text = own("use elsewhere::Caller;", "", "&Caller", "")(LOAD);
+                let found = problems_beside(&text, &[(&lib, declares), (path, given)]);
+                assert_eq!(found, Vec::<String>::new(), "{declares}");
+            }
+        }
     }
 
     // What takes an actor in turn is not one, nor is what is only named so.
@@ -192,12 +281,21 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
         "fn(&Actor) -> bool",
         "Checks",
         "Ids",
+        "Command",
+        "&impl Asks",
+        "&Ports",
         "ActorId",
         "&str",
     ] {
-        // Nor what only tests give one.
+        // Nor what only tests give one, nor a type that holds a port which
+        // gives one.
         let types = "pub struct Checks {\n    allowed: fn(&Actor) -> bool,\n}\npub struct Ids {\n    \
-                     #[cfg(test)]\n    actor: Actor,\n    id: u64,\n}";
+                     #[cfg(test)]\n    actor: Actor,\n    id: u64,\n}\npub enum Command {\n    \
+                     #[cfg(test)]\n    By(Actor),\n    Get(u64),\n}\npub trait Asks {\n    fn \
+                     ask(&self, actor: &Actor) -> bool;\n    #[cfg(test)]\n    fn actor(&self) -> \
+                     Actor;\n}\npub trait Callers {\n    fn find(&self, id: u64) -> \
+                     Option<Actor>;\n}\npub struct Ports {\n    callers: Arc<dyn Callers>,\n    \
+                     find: fn(u64) -> Option<Actor>,\n}";
         let text = own(types, "", ty, "")(LOAD);
         assert_eq!(problems_beside(&text, &[]), Vec::<String>::new(), "{text}");
     }
@@ -337,6 +435,26 @@ impl GetInvoice {
             )),
             "GetInvoice",
         ),
+        // By what `self` holds.
+        (
+            in_a_const(
+                &of_a_trait
+                    .replace("for GetInvoice", "for Request<Actor>")
+                    .replace("actor: &Actor, ", ""),
+            ),
+            "Request",
+        ),
+        (
+            in_a_const(&provided.replace("actor: &Actor, ", "").replace(
+                "    async fn preview",
+                "    fn actor(&self) -> &Actor;\n\n    async fn preview",
+            ))
+            .replace(
+                "const _",
+                "pub trait Previews {\n    fn actor(&self) -> &Actor;\n}\nconst _",
+            ),
+            "Previews",
+        ),
         // In a build that has a feature.
         (
             and(&format!(
@@ -417,6 +535,29 @@ fn a_macro_that_may_write_an_entry_point_is_refused_with_how_to_fix_it() {
             "pub trait Previews {\n    use_case!(preview);\n}",
             "use_case",
         ),
+        // As a statement of what a constant or a static is made with.
+        (
+            "const _: () = {\n    use_case!(GetInvoice);\n};",
+            "use_case",
+        ),
+        (
+            "static READY: bool = {\n    use_case! { GetInvoice }\n    true\n};",
+            "use_case",
+        ),
+        (
+            "impl GetInvoice {\n    const READY: bool = {\n        use_case!(preview);\n        \
+             true\n    };\n}",
+            "use_case",
+        ),
+        (
+            "pub trait Previews {\n    const READY: bool = {\n        use_case!(preview);\n        \
+             true\n    };\n}",
+            "use_case",
+        ),
+        (
+            "fn install() {\n    const READY: () = {\n        use_case!(GetInvoice);\n    };\n}",
+            "use_case",
+        ),
         // In a build that has a feature.
         (
             "#[cfg(feature = \"x\")]\nuse_case!(GetInvoice);",
@@ -463,9 +604,27 @@ fn a_macro_that_may_write_an_entry_point_is_refused_with_how_to_fix_it() {
         // std's two that write no function.
         "std::thread_local! {\n    static ASKED: Cell<bool> = const { Cell::new(false) };\n}",
         "#[cfg(all(feature = \"a\", feature = \"b\"))]\ncompile_error!(\"a or b, not both\");",
+        // Nor do those that a constant is checked with, and one that runs in
+        // a function's body, or in a closure's, the check does not see.
+        "const _: () = {\n    assert!(PAGE > 0);\n    std::assert_eq!(PAGE % 2, 0);\n};",
+        "fn install() {\n    tracing::info!(\"installed\");\n}",
+        "impl GetInvoice {\n    fn install(&self) {\n        tracing::info!(\"installed\");\n    }\n}",
+        "pub trait Previews {\n    fn install(&self) {\n        tracing::info!(\"installed\");\n    \
+         }\n}",
+        "static READY: LazyLock<bool> = LazyLock::new(|| {\n    tracing::info!(\"ready\");\n    \
+         true\n});",
     ] {
         let text = and(item);
         assert_eq!(problems_beside(&text, &[]), Vec::<String>::new(), "{text}");
+    }
+    // One of std's names that the crate gives a macro of its own, or
+    // another's, may write any item.
+    for item in [
+        "macro_rules! thread_local {\n    ($name:ident) => {};\n}\nthread_local!(GetInvoice);",
+        "use billing_domain::use_case as assert;\nconst _: () = {\n    assert!(GetInvoice);\n};",
+    ] {
+        let text = and(item);
+        assert_eq!(problems_beside(&text, &[]).len(), 1, "{text}");
     }
 }
 

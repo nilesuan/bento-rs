@@ -27,6 +27,11 @@ pub(super) struct Names {
     /// Those that may lead to the caller's `Actor`, or to a type that names
     /// it, in a field too, as `struct Command { actor: Actor }` does.
     actor: BTreeSet<String>,
+    /// Those that may lead to a trait or a function that gives it, as `trait
+    /// Caller { fn actor(&self) -> &Actor; }` and `type Caller = dyn Fn() ->
+    /// Actor;` do. A field of such a type does not make its struct one: a
+    /// port that a use case holds may give an `Actor`.
+    gives_it: BTreeSet<String>,
     /// Those that may lead to a future or a stream so, besides each that
     /// ends as `Future` or `Stream` does.
     later: BTreeSet<String>,
@@ -56,11 +61,13 @@ type Bounds = syn::punctuated::Punctuated<syn::TypeParamBound, syn::Token![+]>;
 enum Meaning<'a> {
     /// What this path leads to, by a `use`.
     Use(Vec<String>),
-    /// This type, by an alias.
-    Alias(&'a syn::Type),
-    /// A trait with these supertraits, or a trait's type with these bounds.
-    Bounded(&'a Bounds),
-    /// A struct, an enum or a union with fields of these types.
+    /// This type, by an alias, whose parameters have these defaults.
+    Alias(&'a syn::Type, Vec<&'a syn::Type>),
+    /// A trait with these supertraits, or a trait's type with these bounds,
+    /// and what the methods of the trait answer.
+    Bounded(&'a Bounds, Vec<&'a syn::Type>),
+    /// A struct, an enum or a union with fields of these types, among them
+    /// the defaults of its parameters.
     Type(Vec<&'a syn::Type>),
 }
 
@@ -69,13 +76,26 @@ impl Meaning<'_> {
     fn mentions(&self) -> BTreeSet<String> {
         match self {
             Self::Use(path) => path.last().cloned().into_iter().collect(),
-            Self::Alias(ty) => mentions(|visitor| visitor.visit_type(ty)),
-            Self::Bounded(bounds) => mentions(|visitor| visitor.visit_bounds(bounds)),
-            Self::Type(types) => mentions(|visitor| {
-                for ty in types {
-                    visitor.visit_type(ty);
-                }
+            Self::Alias(ty, defaults) => {
+                let mut names = mentions(|visitor| visitor.visit_type(ty));
+                names.extend(mentioned(defaults));
+                names
+            }
+            Self::Bounded(bounds, _) => mentions(|visitor| visitor.visit_bounds(bounds)),
+            Self::Type(types) => mentioned(types),
+        }
+    }
+
+    /// Those that it mentions, and those that what it answers does: what the
+    /// methods of a trait give, or a function that an alias or a bound names.
+    fn answers(&self) -> BTreeSet<String> {
+        match self {
+            Self::Alias(ty, _) => answered(|visitor| visitor.visit_type(ty)),
+            Self::Bounded(bounds, answers) => answered(|visitor| {
+                visitor.visit_bounds(bounds);
+                visitor.visit_types(answers);
             }),
+            Self::Use(_) | Self::Type(_) => BTreeSet::new(),
         }
     }
 }
@@ -84,6 +104,8 @@ impl Meaning<'_> {
 /// only a build with `test` compiles.
 struct Items<'a> {
     names: Vec<(String, Meaning<'a>)>,
+    /// What each glob `use` brings in the names of, by its path.
+    globs: Vec<Vec<String>>,
     modules: BTreeSet<String>,
     taken: &'a integrations::Taken,
 }
@@ -100,21 +122,44 @@ impl<'a> Visit<'a> for Items<'a> {
                 let mut uses = Vec::new();
                 brought_in(&used.tree, &mut prefix, &mut uses);
                 for used in uses {
-                    if used.name != "*" {
+                    if used.name == "*" {
+                        self.globs.push(used.path);
+                    } else {
                         self.names.push((used.name, Meaning::Use(used.path)));
                     }
                 }
             }
-            syn::Item::Type(alias) => self.add(&alias.ident, Meaning::Alias(&alias.ty)),
-            syn::Item::Trait(definition) => {
-                self.add(&definition.ident, Meaning::Bounded(&definition.supertraits))
+            syn::Item::Type(alias) => {
+                let meaning = Meaning::Alias(&alias.ty, defaults(&alias.generics));
+                self.add(&alias.ident, meaning);
             }
-            syn::Item::Struct(item) => self.hold(&item.ident, &item.fields),
-            syn::Item::Enum(item) => self.hold(
-                &item.ident,
-                item.variants.iter().flat_map(|variant| &variant.fields),
-            ),
-            syn::Item::Union(item) => self.hold(&item.ident, &item.fields.named),
+            syn::Item::Trait(definition) => {
+                let answers = definition
+                    .items
+                    .iter()
+                    .filter_map(|item| match item {
+                        syn::TraitItem::Fn(method) if self.compiles(&method.attrs) => {
+                            match &method.sig.output {
+                                syn::ReturnType::Type(_, ty) => Some(&**ty),
+                                syn::ReturnType::Default => None,
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let meaning = Meaning::Bounded(&definition.supertraits, answers);
+                self.add(&definition.ident, meaning);
+            }
+            syn::Item::Struct(item) => self.hold(&item.ident, &item.generics, &item.fields),
+            syn::Item::Enum(item) => {
+                let variants = item.variants.iter();
+                let fields = variants
+                    .filter(|variant| self.compiles(&variant.attrs))
+                    .flat_map(|variant| &variant.fields)
+                    .collect::<Vec<_>>();
+                self.hold(&item.ident, &item.generics, fields);
+            }
+            syn::Item::Union(item) => self.hold(&item.ident, &item.generics, &item.fields.named),
             syn::Item::Mod(module) => {
                 self.modules.insert(name_of(&module.ident));
             }
@@ -124,87 +169,132 @@ impl<'a> Visit<'a> for Items<'a> {
     }
 
     fn visit_impl_item_type(&mut self, alias: &'a syn::ImplItemType) {
-        self.add(&alias.ident, Meaning::Alias(&alias.ty));
+        let meaning = Meaning::Alias(&alias.ty, defaults(&alias.generics));
+        self.add(&alias.ident, meaning);
         syn::visit::visit_impl_item_type(self, alias);
     }
 
     fn visit_trait_item_type(&mut self, associated: &'a syn::TraitItemType) {
-        self.add(&associated.ident, Meaning::Bounded(&associated.bounds));
+        let meaning = Meaning::Bounded(&associated.bounds, Vec::new());
+        self.add(&associated.ident, meaning);
         syn::visit::visit_trait_item_type(self, associated);
     }
 }
 
 impl<'a> Items<'a> {
+    fn compiles(&self, attrs: &[syn::Attribute]) -> bool {
+        integrations::compiled(attrs, Build::OutsideTests, self.taken)
+    }
+
     fn add(&mut self, name: &syn::Ident, meaning: Meaning<'a>) {
         self.names.push((name_of(name), meaning));
     }
 
-    /// Adds `name`, a type's with these fields.
-    fn hold(&mut self, name: &syn::Ident, fields: impl IntoIterator<Item = &'a syn::Field>) {
-        let types = fields
-            .into_iter()
-            .filter(|field| integrations::compiled(&field.attrs, Build::OutsideTests, self.taken))
-            .map(|field| &field.ty)
-            .collect();
+    /// Adds `name`, a type's with these generics and fields.
+    fn hold(
+        &mut self,
+        name: &syn::Ident,
+        generics: &'a syn::Generics,
+        fields: impl IntoIterator<Item = &'a syn::Field>,
+    ) {
+        let mut types = defaults(generics);
+        types.extend(
+            fields
+                .into_iter()
+                .filter(|field| self.compiles(&field.attrs))
+                .map(|field| &field.ty),
+        );
         self.add(name, Meaning::Type(types));
     }
+
+    /// Adds what the items of `files` give, but for a file that its own
+    /// `#![cfg]` leaves out.
+    fn read(&mut self, files: impl IntoIterator<Item = &'a syn::File>) {
+        for file in files {
+            if self.compiles(&file.attrs) {
+                self.visit_file(file);
+            }
+        }
+    }
+}
+
+/// The types that the type parameters of `generics` default to.
+fn defaults(generics: &syn::Generics) -> Vec<&syn::Type> {
+    generics
+        .type_params()
+        .filter_map(|parameter| parameter.default.as_ref())
+        .collect()
 }
 
 impl Names {
     /// Those of the crate whose files' syntax is `own`, which may use the
-    /// crates whose files' syntax is `elsewhere`.
+    /// crates of its module whose files' syntax is `beside`, and the kernel,
+    /// whose files' syntax is `kernel`.
     pub(super) fn of<'a>(
         own: impl IntoIterator<Item = &'a syn::File>,
-        elsewhere: impl IntoIterator<Item = &'a syn::File>,
+        beside: impl IntoIterator<Item = &'a syn::File>,
+        kernel: impl IntoIterator<Item = &'a syn::File>,
         taken: &'a integrations::Taken,
     ) -> Self {
         let mut items = Items {
             names: Vec::new(),
+            globs: Vec::new(),
             modules: BTreeSet::new(),
             taken,
         };
-        // A file that its own `#![cfg]` leaves out holds nothing there.
-        let compiled =
-            |file: &&syn::File| integrations::compiled(&file.attrs, Build::OutsideTests, taken);
-        for file in own.into_iter().filter(compiled) {
-            items.visit_file(file);
-        }
-        let (own, modules) = (std::mem::take(&mut items.names), items.modules.clone());
-        for file in elsewhere.into_iter().filter(compiled) {
-            items.visit_file(file);
-        }
-        // The names that each mentions, in turn.
-        let mentioned: Vec<(&str, BTreeSet<String>)> = own
-            .iter()
-            .chain(&items.names)
-            .map(|(name, meaning)| (name.as_str(), meaning.mentions()))
-            .collect();
-        let leading = |starts: &dyn Fn(&str) -> bool| {
-            let mut found: BTreeSet<String> = BTreeSet::new();
-            loop {
-                let before = found.len();
-                for (name, mentioned) in &mentioned {
-                    if mentioned
-                        .iter()
-                        .any(|name| starts(name) || holds(&found, name))
-                    {
-                        found.insert((*name).to_owned());
-                    }
-                }
-                if found.len() == before {
-                    return found;
-                }
-            }
+        items.read(own);
+        let (modules, globs) = (items.modules.clone(), items.globs.clone());
+        // A glob of another crate, such as the module's own domain, may bring
+        // in any of its names, before which the module's own come, but the
+        // check does not tell which.
+        let from_elsewhere = globs.iter().any(|path| {
+            path.iter()
+                .find(|name| *name != "::")
+                .is_some_and(|first| !inside(first) && !modules.contains(first) && first != KERNEL)
+        });
+        let own = items.names.len();
+        items.read(beside);
+        let named = if from_elsewhere {
+            items.names.len()
+        } else {
+            own
         };
+        items.read(kernel);
+        // Each name, with those that what it stands for mentions, and those
+        // of them that are not a type with fields.
+        let mentioned = |fields: bool| -> Vec<(&str, BTreeSet<String>)> {
+            items
+                .names
+                .iter()
+                .filter(|(_, meaning)| fields || !matches!(meaning, Meaning::Type(_)))
+                .map(|(name, meaning)| (name.as_str(), meaning.mentions()))
+                .collect()
+        };
+        let every = mentioned(true);
+        let actor = leading(&every, |name| name == ACTOR);
+        let answers_it = |meaning: &Meaning<'_>| {
+            meaning
+                .answers()
+                .iter()
+                .any(|name| name == ACTOR || holds(&actor, name))
+        };
+        let mut gives_it: BTreeSet<String> = items
+            .names
+            .iter()
+            .filter(|(_, meaning)| answers_it(meaning))
+            .map(|(name, _)| name.clone())
+            .collect();
+        gives_it.extend(leading(&mentioned(false), |name| holds(&gives_it, name)));
         let mut names = Self {
-            actor: leading(&|name| name == ACTOR),
-            later: leading(&later),
+            later: leading(&every, later),
+            actor,
+            gives_it,
             authorizer: BTreeSet::new(),
             pointers: BTreeSet::new(),
             modules,
         };
         let mut meanings: BTreeMap<&str, Vec<&Meaning<'_>>> = BTreeMap::new();
-        for (name, meaning) in &own {
+        for (name, meaning) in items.names.iter().take(named) {
             meanings.entry(name).or_default().push(meaning);
         }
         names.pointers = POINTERS
@@ -273,8 +363,8 @@ impl Names {
     fn means_it(&self, meaning: &Meaning<'_>) -> bool {
         match meaning {
             Meaning::Use(path) => self.leads_to_the_authorizer(path),
-            Meaning::Alias(ty) => self.is_the_authorizer(ty, &Parameters::default()),
-            Meaning::Bounded(bounds) => bounds.iter().any(|bound| self.bounds_by_it(bound)),
+            Meaning::Alias(ty, _) => self.is_the_authorizer(ty, &Parameters::default()),
+            Meaning::Bounded(bounds, _) => bounds.iter().any(|bound| self.bounds_by_it(bound)),
             Meaning::Type(_) => false,
         }
     }
@@ -291,9 +381,7 @@ impl Names {
             [first, ..] if first == KERNEL => last == AUTHORIZER,
             [root, krate, ..] if root == "::" => krate == KERNEL && last == AUTHORIZER,
             [first, ..] => {
-                self.authorizer.contains(last)
-                    && (["crate", "self", "super"].contains(&first.as_str())
-                        || self.modules.contains(first))
+                self.authorizer.contains(last) && (inside(first) || self.modules.contains(first))
             }
         }
     }
@@ -362,35 +450,47 @@ impl Names {
                 .flat_map(syn::Generics::type_params)
                 .map(|parameter| name_of(&parameter.ident))
                 .collect(),
-            authorizers: bounded(generics, |bounds| {
+            // A parameter's alone, not that of a type that names it.
+            authorizers: bounded(generics, name_alone, |bounds| {
                 bounds.iter().any(|bound| self.bounds_by_it(bound))
             }),
         }
     }
 
     /// Whether the function whose signature is `sig` takes the caller's
-    /// `Actor`: a type of its parameters names it, anywhere in it, or a
-    /// generic parameter whose bounds do, as `&Actor`, `Option<&Actor>`,
-    /// `impl AsRef<Actor>` and `A` where `A: AsRef<Actor>` do. In an `impl`
-    /// or a trait, `around` gives its generics and the name of its type, of
-    /// which `self` is a value.
+    /// `Actor`: a type of its parameters names it, anywhere in it, a trait
+    /// that gives it, or a generic parameter whose bounds do, as `&Actor`,
+    /// `Option<&Actor>`, `impl AsRef<Actor>`, `&impl Caller` after `trait
+    /// Caller { fn actor(&self) -> &Actor; }` and `A` where `A: AsRef<Actor>`
+    /// do. In an `impl` or a trait, `around` gives its generics and the names
+    /// that its type mentions, of which `self` is a value: those of
+    /// `Request<Actor>`, or the trait's own.
     pub(super) fn takes_the_actor(
         &self,
         sig: &syn::Signature,
-        around: Option<(&syn::Generics, &str)>,
+        around: Option<(&syn::Generics, &BTreeSet<String>)>,
     ) -> bool {
-        let actor = |name: &str| name == ACTOR || holds(&self.actor, name);
+        let leads = |name: &String| {
+            name == ACTOR || holds(&self.actor, name) || holds(&self.gives_it, name)
+        };
         let generics = around.iter().map(|(generics, _)| *generics);
-        let bounded = bounded(generics.chain([&sig.generics]), |bounds| {
-            mentions(|visitor| visitor.visit_bounds(bounds))
+        let bounded = bounded(generics.chain([&sig.generics]), of_type, |bounds| {
+            answered(|visitor| visitor.visit_bounds(bounds))
                 .iter()
-                .any(|name| actor(name))
+                .any(leads)
         });
-        sig.inputs.iter().any(|input| match input {
-            syn::FnArg::Receiver(_) => around.is_some_and(|(_, owner)| actor(owner)),
-            syn::FnArg::Typed(typed) => mentions(|visitor| visitor.visit_type(&typed.ty))
+        let takes = |names: &BTreeSet<String>| {
+            names
                 .iter()
-                .any(|name| actor(name) || bounded.contains(name)),
+                .any(|name| leads(name) || bounded.contains(name))
+        };
+        let own = around.is_some_and(|(_, names)| takes(names));
+        sig.inputs.iter().any(|input| match input {
+            syn::FnArg::Receiver(_) => own,
+            syn::FnArg::Typed(typed) => {
+                let names = answered(|visitor| visitor.visit_type(&typed.ty));
+                takes(&names) || own && names.contains("Self")
+            }
         })
     }
 
@@ -400,9 +500,32 @@ impl Names {
     pub(super) fn answers_later(&self, sig: &syn::Signature) -> bool {
         sig.asyncness.is_some()
             || matches!(&sig.output, syn::ReturnType::Type(_, ty)
-                if mentions(|visitor| visitor.visit_type(ty))
+                if answered(|visitor| visitor.visit_type(ty))
                     .iter()
                     .any(|name| later(name) || holds(&self.later, name)))
+    }
+}
+
+/// Those of `mentioned`, names with those that what they stand for mentions,
+/// that lead to one that `starts` holds for, one after another.
+fn leading(
+    mentioned: &[(&str, BTreeSet<String>)],
+    starts: impl Fn(&str) -> bool,
+) -> BTreeSet<String> {
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let before = found.len();
+        for (name, mentioned) in mentioned {
+            if mentioned
+                .iter()
+                .any(|name| starts(name) || holds(&found, name))
+            {
+                found.insert((*name).to_owned());
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
     }
 }
 
@@ -418,6 +541,11 @@ fn holds(names: &BTreeSet<String>, name: &str) -> bool {
     names.contains(name) || !name.is_ascii() && names.iter().any(|name| !name.is_ascii())
 }
 
+/// Whether a path that starts with `name` stays inside its crate.
+fn inside(name: &str) -> bool {
+    ["crate", "self", "super"].contains(&name)
+}
+
 /// Whether `path`, a `use`'s, is that of one of std's pointers.
 fn std(path: &[String]) -> bool {
     let path = path.strip_prefix(&["::".to_owned()]).unwrap_or(path);
@@ -426,11 +554,12 @@ fn std(path: &[String]) -> bool {
             && POINTERS.contains(&(module.as_str(), name.as_str())))
 }
 
-/// The type parameters of `generics` whose bounds, or one of a `where`
-/// clause on a type that names one, are as `holds` says, by the last name of
-/// that type: `A` for `A: Trait`, `Caller` for `A::Caller: Trait`.
+/// The type parameters of `generics` whose bounds are as `holds` says, and
+/// the names, as `names` gives them, of each type whose bounds in a `where`
+/// clause are: `A` for `A: Trait`, `Caller` for `A::Caller: Trait`.
 fn bounded<'a>(
     generics: impl IntoIterator<Item = &'a syn::Generics>,
+    names: impl Fn(&syn::Type) -> BTreeSet<String>,
     holds: impl Fn(&Bounds) -> bool,
 ) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
@@ -446,27 +575,62 @@ fn bounded<'a>(
             .flat_map(|clause| &clause.predicates)
         {
             if let syn::WherePredicate::Type(predicate) = predicate
-                && let syn::Type::Path(ty) = &predicate.bounded_ty
-                && let Some(last) = ty.path.segments.last()
                 && holds(&predicate.bounds)
             {
-                found.insert(name_of(&last.ident));
+                found.extend(names(&predicate.bounded_ty));
             }
         }
     }
     found
 }
 
-/// The last name of each path in what `visit` visits, but in what a function
-/// that it names takes, as `Fn(&Actor) -> bool` and `fn(&Actor)` do. A type
-/// that a macro writes may be any.
-fn mentions(visit: impl FnOnce(&mut Mentions)) -> BTreeSet<String> {
-    let mut mentions = Mentions(BTreeSet::new());
-    visit(&mut mentions);
-    mentions.0
+/// The name of `ty`, where it is one alone, as a type parameter is.
+fn name_alone(ty: &syn::Type) -> BTreeSet<String> {
+    match ty {
+        syn::Type::Path(ty) => ty.path.get_ident().map(name_of),
+        _ => None,
+    }
+    .into_iter()
+    .collect()
 }
 
-struct Mentions(BTreeSet<String>);
+/// The last name of each path in what `visit` visits, but in a function that
+/// it names, as `Fn(&Actor) -> bool` and `fn(&Actor)` do. A type that a macro
+/// writes may be any.
+fn mentions(visit: impl FnOnce(&mut Mentions)) -> BTreeSet<String> {
+    let mut mentions = Mentions {
+        names: BTreeSet::new(),
+        answers: false,
+    };
+    visit(&mut mentions);
+    mentions.names
+}
+
+/// Those that [`mentions`] gives, and those in what such a function answers,
+/// as `Fn() -> Actor` does.
+fn answered(visit: impl FnOnce(&mut Mentions)) -> BTreeSet<String> {
+    mentions(|visitor| {
+        visitor.answers = true;
+        visit(visitor);
+    })
+}
+
+/// Those that [`mentions`] gives of `types`.
+fn mentioned(types: &[&syn::Type]) -> BTreeSet<String> {
+    mentions(|visitor| visitor.visit_types(types))
+}
+
+/// Those that [`mentions`] gives of `ty`, as [`Names::takes_the_actor`] takes
+/// those of the type of an `impl`.
+pub(super) fn of_type(ty: &syn::Type) -> BTreeSet<String> {
+    mentioned(&[ty])
+}
+
+struct Mentions {
+    names: BTreeSet<String>,
+    /// Whether it takes those in what a function answers.
+    answers: bool,
+}
 
 impl Mentions {
     fn visit_bounds(&mut self, bounds: &Bounds) {
@@ -474,25 +638,38 @@ impl Mentions {
             self.visit_type_param_bound(bound);
         }
     }
+
+    fn visit_types(&mut self, types: &[&syn::Type]) {
+        for ty in types {
+            self.visit_type(ty);
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for Mentions {
     fn visit_path(&mut self, path: &'ast syn::Path) {
         if let Some(last) = path.segments.last() {
-            self.0.insert(name_of(&last.ident));
+            self.names.insert(name_of(&last.ident));
         }
         syn::visit::visit_path(self, path);
     }
 
     fn visit_parenthesized_generic_arguments(
         &mut self,
-        _: &'ast syn::ParenthesizedGenericArguments,
+        function: &'ast syn::ParenthesizedGenericArguments,
     ) {
+        if self.answers {
+            self.visit_return_type(&function.output);
+        }
     }
 
-    fn visit_type_bare_fn(&mut self, _: &'ast syn::TypeBareFn) {}
+    fn visit_type_bare_fn(&mut self, function: &'ast syn::TypeBareFn) {
+        if self.answers {
+            self.visit_return_type(&function.output);
+        }
+    }
 
     fn visit_type_macro(&mut self, _: &'ast syn::TypeMacro) {
-        self.0.extend([ACTOR.to_owned(), "Future".to_owned()]);
+        self.names.extend([ACTOR.to_owned(), "Future".to_owned()]);
     }
 }

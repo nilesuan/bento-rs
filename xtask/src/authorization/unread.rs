@@ -11,17 +11,27 @@ use std::{
 use syn::visit::Visit;
 
 use super::{
-    Receiver, Source, excepted, expr_attributes, first_line, item_attributes, label, line,
-    names::Names, receiver,
+    Receiver, Source, excepted, expr_attributes, first_line, item_attributes, label, library, line,
+    names::{self, Names},
+    receiver,
 };
-use crate::{
-    architecture::entries,
-    integrations::{self, Build, name_of},
-};
+use crate::integrations::{self, Build, name_of};
 
-/// The macros of std that write no function, by their names: the first fails
-/// the build that compiles it, and the other declares statics.
-const WRITES_NONE: [&str; 2] = ["compile_error", "thread_local"];
+/// The macros of std that write no function, by their names: one that fails
+/// the build that compiles it, one that declares statics, and those of a
+/// statement that a constant is made with, as in `const _: () = {
+/// assert!(…); };`.
+const WRITES_NONE: [&str; 9] = [
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "compile_error",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "panic",
+    "thread_local",
+];
 
 /// A place that may hold an entry point, which the check does not read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +48,8 @@ pub(super) enum What {
     /// An entry point that a block declares, by its name:
     /// `GetInvoice::execute`.
     InABlock(String),
-    /// What a call of this macro writes, in a module, an `impl` or a trait.
+    /// What a call of this macro writes, in a module, an `impl` or a trait,
+    /// or as a statement of what a constant or a static is made with.
     ByAMacro(String),
 }
 
@@ -53,6 +64,11 @@ pub(super) struct Unseen<'a> {
     pub(super) source: &'a Source<'a>,
     pub(super) names: &'a Names,
     pub(super) taken: &'a integrations::Taken,
+    /// The names of the macros that the crate declares, or renames.
+    pub(super) macros: &'a BTreeSet<String>,
+    pub(super) traits: &'a Traits,
+    /// Whether the walk is in the body of a function or of a closure.
+    pub(super) in_a_body: bool,
     /// What it found.
     pub(super) found: Vec<Unread>,
     /// The methods of the traits that its blocks declare or implement, for
@@ -79,10 +95,12 @@ impl Unseen<'_> {
 
     /// Takes note of a method with a body that an `impl` or a trait of a
     /// block gives, which other crates can call if `public`; `around` gives
-    /// its generics and the name of its type.
+    /// its generics and the names that its type mentions, and `owner` what a
+    /// message calls that.
     fn method(
         &mut self,
-        around: (&syn::Generics, &str),
+        owner: &str,
+        around: (&syn::Generics, &BTreeSet<String>),
         public: bool,
         (attrs, vis, sig): (&[syn::Attribute], &syn::Visibility, &syn::Signature),
     ) {
@@ -93,9 +111,17 @@ impl Unseen<'_> {
             && self.names.takes_the_actor(sig, Some(around))
             && !self.excepted(first_line(attrs, vis, sig), fn_line)
         {
-            let (owner, name) = (around.1, name_of(&sig.ident));
+            let name = name_of(&sig.ident);
             self.add(fn_line, What::InABlock(format!("{owner}::{name}")));
         }
+    }
+
+    /// Walks, with `walk`, the body of a function or of a closure if `body`,
+    /// or what is in none.
+    fn within(&mut self, body: bool, walk: impl FnOnce(&mut Self)) {
+        let before = std::mem::replace(&mut self.in_a_body, body);
+        walk(self);
+        self.in_a_body = before;
     }
 
     /// Takes note of a call of `mac`, which writes items.
@@ -113,9 +139,9 @@ impl Unseen<'_> {
             .map_or(1, |segment| line(segment.ident.span()));
         let first = attrs.first().map_or(at, |attr| line(attr.pound_token.span));
         if self.compiled(attrs)
-            && !names
-                .last()
-                .is_some_and(|name| WRITES_NONE.contains(&name.as_str()))
+            && !names.last().is_some_and(|name| {
+                WRITES_NONE.contains(&name.as_str()) && !self.macros.contains(name)
+            })
             && !self.excepted(first, at)
         {
             self.add(at, What::ByAMacro(names.join("::")));
@@ -134,15 +160,25 @@ impl<'ast> Visit<'ast> for Unseen<'_> {
         if !self.compiled(attrs) {
             return;
         }
-        if let syn::Stmt::Item(item) = stmt {
-            self.declared(item);
+        match stmt {
+            syn::Stmt::Item(item) => self.declared(item),
+            // In a function's body, where a macro's call is a statement as
+            // any is, the check does not see what it writes.
+            syn::Stmt::Macro(mac) if !self.in_a_body => self.call(&mac.attrs, &mac.mac),
+            _ => {}
         }
         syn::visit::visit_stmt(self, stmt);
     }
 
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        let body = matches!(item, syn::Item::Fn(_));
+        self.within(body, |unseen| syn::visit::visit_item(unseen, item));
+    }
+
     fn visit_expr(&mut self, expr: &'ast syn::Expr) {
         if self.compiled(expr_attributes(expr).unwrap_or_default()) {
-            syn::visit::visit_expr(self, expr);
+            let body = self.in_a_body || matches!(expr, syn::Expr::Closure(_));
+            self.within(body, |unseen| syn::visit::visit_expr(unseen, expr));
         }
     }
 
@@ -151,7 +187,7 @@ impl<'ast> Visit<'ast> for Unseen<'_> {
         for item in module.content.iter().flat_map(|(_, items)| items) {
             if self.compiled(item_attributes(item)) {
                 self.declared(item);
-                syn::visit::visit_item(self, item);
+                self.visit_item(item);
             }
         }
     }
@@ -168,7 +204,8 @@ impl<'ast> Visit<'ast> for Unseen<'_> {
             _ => &[],
         };
         if self.compiled(attrs) {
-            syn::visit::visit_impl_item(self, item);
+            let body = matches!(item, syn::ImplItem::Fn(_));
+            self.within(body, |unseen| syn::visit::visit_impl_item(unseen, item));
         }
     }
 
@@ -184,7 +221,8 @@ impl<'ast> Visit<'ast> for Unseen<'_> {
             _ => &[],
         };
         if self.compiled(attrs) {
-            syn::visit::visit_trait_item(self, item);
+            let body = matches!(item, syn::TraitItem::Fn(_));
+            self.within(body, |unseen| syn::visit::visit_trait_item(unseen, item));
         }
     }
 
@@ -202,18 +240,21 @@ impl Unseen<'_> {
         match item {
             syn::Item::Impl(block) => {
                 let owner = label(&block.self_ty);
+                let named = names::of_type(&block.self_ty);
                 self.given.extend(of_an_impl(block));
+                self.given.extend(self.traits.left_by(block));
                 for item in &block.items {
                     if let syn::ImplItem::Fn(method) = item {
                         let public = block.trait_.is_some()
                             || matches!(method.vis, syn::Visibility::Public(_));
                         let head = (method.attrs.as_slice(), &method.vis, &method.sig);
-                        self.method((&block.generics, &owner), public, head);
+                        self.method(&owner, (&block.generics, &named), public, head);
                     }
                 }
             }
             syn::Item::Trait(definition) => {
                 let owner = name_of(&definition.ident);
+                let named = BTreeSet::from([owner.clone()]);
                 let public = matches!(definition.vis, syn::Visibility::Public(_));
                 self.given.extend(of_a_trait(definition));
                 for item in &definition.items {
@@ -222,7 +263,7 @@ impl Unseen<'_> {
                     {
                         let vis = &syn::Visibility::Inherited;
                         let head = (method.attrs.as_slice(), vis, &method.sig);
-                        self.method((&definition.generics, &owner), public, head);
+                        self.method(&owner, (&definition.generics, &named), public, head);
                     }
                 }
             }
@@ -250,73 +291,109 @@ fn of_a_trait(definition: &syn::ItemTrait) -> impl Iterator<Item = OfATrait> {
     })
 }
 
-/// The syntax of each Rust file of the crates of the workspace that the
+/// The syntax of each file of the crates of the workspace that the
 /// application crate of the module at `module`, relative to `root`, may use
-/// (AGENTS.md rule 1): its own `domain` and `contracts`. A file that does
-/// not parse fails their build.
-pub(super) fn domain(root: &Path, module: &Path) -> Vec<syn::File> {
+/// (AGENTS.md rule 1) beside the kernel: its own `domain` and `contracts`.
+pub(super) fn beside(root: &Path, module: &Path) -> Vec<syn::File> {
     ["domain", "contracts"]
         .iter()
-        .flat_map(|layer| sources(&root.join(module).join(layer).join("src")))
+        .flat_map(|layer| sources(root, &module.join(layer)))
         .collect()
 }
 
-/// The syntax of each Rust file of the kernel, which every crate of a module
-/// may use.
+/// The syntax of each file of the kernel, which every crate of a module may
+/// use.
 pub(super) fn kernel(root: &Path) -> Vec<syn::File> {
-    sources(&root.join("shared/kernel/src"))
+    sources(root, Path::new("shared/kernel"))
 }
 
-fn sources(folder: &Path) -> Vec<syn::File> {
-    let mut found = Vec::new();
-    for path in entries(folder).unwrap_or_default() {
-        if path.is_dir() {
-            found.extend(sources(&path));
-        } else if path.extension().is_some_and(|extension| extension == "rs")
-            && let Ok(text) = fs::read_to_string(&path)
-            && let Ok(syntax) = syn::parse_file(&text)
-        {
-            found.push(syntax);
-        }
+/// The syntax of each file of the crate in the folder `krate`, relative to
+/// `root`, that a build without `test` reads. One that does not parse, or is
+/// not there, fails its build.
+fn sources(root: &Path, krate: &Path) -> Vec<syn::File> {
+    let lib = library(root, krate);
+    let declared = integrations::declared(&lib, Build::OutsideTests, integrations::Disk(root));
+    declared
+        .files
+        .iter()
+        .filter_map(|file| fs::read_to_string(root.join(file)).ok())
+        .filter_map(|text| syn::parse_file(&text).ok())
+        .collect()
+}
+
+/// What the traits of the other crates of the workspace may give the types
+/// of an application crate.
+#[derive(Debug, Default)]
+pub(super) struct Traits {
+    /// The methods that they give every type, or every one of a kind, as
+    /// `impl<T> Check for T` and `impl<T> Check for Arc<T>` do: those of the
+    /// trait and those of the `impl`.
+    pub(super) to_any: BTreeSet<OfATrait>,
+    /// The methods with a body of each trait, by its name, which a type that
+    /// implements it has where its `impl` leaves them out.
+    provided: BTreeMap<String, BTreeSet<OfATrait>>,
+}
+
+impl Traits {
+    /// The methods that `block` leaves to the body that its trait gives
+    /// them, if it is for one of these.
+    pub(super) fn left_by(&self, block: &syn::ItemImpl) -> Vec<OfATrait> {
+        let own: BTreeSet<OfATrait> = of_an_impl(block).collect();
+        block
+            .trait_
+            .as_ref()
+            .and_then(|(_, path, _)| path.segments.last())
+            .and_then(|last| self.provided.get(&name_of(&last.ident)))
+            .into_iter()
+            .flatten()
+            .filter(|method| !own.contains(method))
+            .cloned()
+            .collect()
     }
-    found
 }
 
-/// The methods that the traits of the crates whose files' syntax is `files`
-/// give every type, or every one of a kind, as `impl<T> Check for T` and
-/// `impl<T> Check for Arc<T>` do: those of the trait, where one of `files`
-/// declares it, and those of the `impl`.
-pub(super) fn given_to_any<'a>(
+/// What the traits of the crates whose files' syntax is `files` give.
+pub(super) fn traits<'a>(
     files: impl IntoIterator<Item = &'a syn::File>,
     taken: &integrations::Taken,
-) -> BTreeSet<OfATrait> {
-    struct Traits<'a> {
+) -> Traits {
+    struct Walk<'a> {
         /// The methods of each trait, by the trait's name.
         declared: BTreeMap<String, BTreeSet<OfATrait>>,
         /// The names of those that an `impl` with a type parameter in its
         /// type gives.
         blanket: BTreeSet<String>,
-        given: BTreeSet<OfATrait>,
+        traits: Traits,
         taken: &'a integrations::Taken,
     }
-    impl<'ast> Visit<'ast> for Traits<'_> {
+    impl<'ast> Visit<'ast> for Walk<'_> {
         fn visit_item(&mut self, item: &'ast syn::Item) {
             if !integrations::compiled(item_attributes(item), Build::OutsideTests, self.taken) {
                 return;
             }
             match item {
-                syn::Item::Trait(definition) => self
-                    .declared
-                    .entry(name_of(&definition.ident))
-                    .or_default()
-                    .extend(of_a_trait(definition)),
+                syn::Item::Trait(definition) => {
+                    let name = name_of(&definition.ident);
+                    let provided = definition.items.iter().filter_map(|item| match item {
+                        syn::TraitItem::Fn(method) if method.default.is_some() => {
+                            Some((name_of(&method.sig.ident), receiver(&method.sig)))
+                        }
+                        _ => None,
+                    });
+                    let of_its_name = self.traits.provided.entry(name.clone()).or_default();
+                    of_its_name.extend(provided);
+                    self.declared
+                        .entry(name)
+                        .or_default()
+                        .extend(of_a_trait(definition));
+                }
                 syn::Item::Impl(block) => {
                     if let Some((_, path, _)) = &block.trait_
                         && let Some(last) = path.segments.last()
                         && names_a_parameter(&block.self_ty, &block.generics)
                     {
                         self.blanket.insert(name_of(&last.ident));
-                        self.given.extend(of_an_impl(block));
+                        self.traits.to_any.extend(of_an_impl(block));
                     }
                 }
                 _ => {}
@@ -324,23 +401,23 @@ pub(super) fn given_to_any<'a>(
             syn::visit::visit_item(self, item);
         }
     }
-    let mut traits = Traits {
+    let mut walk = Walk {
         declared: BTreeMap::new(),
         blanket: BTreeSet::new(),
-        given: BTreeSet::new(),
+        traits: Traits::default(),
         taken,
     };
     for file in files {
         if integrations::compiled(&file.attrs, Build::OutsideTests, taken) {
-            traits.visit_file(file);
+            walk.visit_file(file);
         }
     }
-    for name in &traits.blanket {
-        if let Some(methods) = traits.declared.get(name) {
-            traits.given.extend(methods.iter().cloned());
+    for name in &walk.blanket {
+        if let Some(methods) = walk.declared.get(name) {
+            walk.traits.to_any.extend(methods.iter().cloned());
         }
     }
-    traits.given
+    walk.traits
 }
 
 /// Whether `ty`, the type of an `impl` whose generics are `generics`, names

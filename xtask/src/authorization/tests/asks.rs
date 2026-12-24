@@ -161,6 +161,29 @@ fn an_ask_counts_only_on_what_is_the_kernels_authorizer() {
         let (found, text) = with(header, field, &on("self.authorizer"));
         assert_eq!(found, 1, "{text}");
     }
+    // Where a glob may bring in the names of the module's domain, one that is
+    // not the kernel's there.
+    let cards = "pub trait Authorizer {}";
+    for (header, domain, refused) in [
+        ("use billing_domain::*;", cards, 1),
+        (
+            "use {billing_domain::ports::*, kernel::AppError as Failure};",
+            cards,
+            1,
+        ),
+        ("use ::billing_domain::*;", "pub struct Arc<T>(T);", 1),
+        ("use billing_domain::*;", "pub use kernel::Authorizer;", 0),
+        ("use billing_domain::*;", "pub struct Invoice;", 0),
+        // No glob, and one of the kernel or of the crate's own.
+        ("use billing_domain::Invoice;", cards, 0),
+        ("use kernel::*;", cards, 0),
+        ("use crate::ports::*;", cards, 0),
+        ("mod ports {}\nuse ports::*;", cards, 0),
+    ] {
+        let text = format!("{header}\n{}", use_case(&on("self.authorizer"), LOAD));
+        let found = problems_beside(&text, &[("modules/billing/domain/src/lib.rs", domain)]);
+        assert_eq!(found.len(), refused, "{header}{domain}{found:#?}");
+    }
     // One whose type is a parameter, by its bound alone, whatever its name.
     for (bound, refused) in [
         ("P: Authorizer", 0),
@@ -295,6 +318,14 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
         ("", "&dyn PaymentGateway", "", true),
         ("<A: PaymentGateway + ?Sized>", "&A", "", true),
         ("<A: Authorizer, B: PaymentGateway>", "&B", "", true),
+        // One that a bound on another type names.
+        ("<B: Cards>", "&B", " where Arc<B>: Authorizer", true),
+        (
+            "<A: Ports, Policies: PaymentGateway>",
+            "&Policies",
+            " where A::Policies: Authorizer",
+            true,
+        ),
         // One of the kernel's name.
         ("<Authorizer: PaymentGateway>", "&Authorizer", "", true),
         ("<Authorizer: kernel::Authorizer>", "&Authorizer", "", false),
@@ -317,44 +348,140 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
         }
     }
 
-    // A field of another value, by the fields of that name: one that holds
-    // the ports of a use case, and a tuple's.
-    let ports = |ty: &str| {
+    // A field of a field, by what the struct that has it declares, and one of
+    // a variant.
+    let ports = |header: &str, field: &str, body: &str| {
+        let body = body.replace("ASK", &ask);
+        let text = with_field(&use_case(&body, LOAD), field);
+        let found = problems(&[("get_invoice", &format!("{header}\n{text}"))]);
+        (found.len(), text)
+    };
+    let declared = "pub struct Ports {\n    authorizer: Arc<dyn Authorizer>,\n}\npub struct Cards \
+                    {\n    authorizer: Arc<dyn PaymentGateway>,\n}";
+    for (field, body) in [
+        ("ports: Ports", "self.ports.authorizerASK"),
+        ("ports: Arc<Ports>", "self.ports.authorizerASK"),
+        (
+            "ports: Ports",
+            "let ports = &self.ports;\n        (ports).authorizerASK",
+        ),
+        (
+            "ports: Ports",
+            "let Self { ports, .. } = self.clone();\n        ports.authorizerASK",
+        ),
+        (
+            "ports: Ports",
+            "let Self { ports: Ports { authorizer }, .. } = self;\n        authorizerASK",
+        ),
+        (
+            "ports: Ports",
+            "let crate::get_invoice::Ports { authorizer: policies } = &self.ports;\n        \
+             policiesASK",
+        ),
+        (
+            "ports: Ports",
+            "match self {\n            Self { ports, .. } => ports.authorizerASK,\n        }",
+        ),
+        (
+            "ports: Ports",
+            "if let Self { ports, .. } = self {\n            return ports.authorizerASK;\n        \
+             }\n        Ok(())",
+        ),
+        (
+            "authorizer: Arc<dyn Authorizer>",
+            "let this = Clone::clone(&*self);\n        async move { this.authorizerASK }.await",
+        ),
+    ] {
+        let (found, text) = ports(declared, field, body);
+        assert_eq!(found, 0, "{text}");
+    }
+    for (header, field, body) in [
+        // Another struct's, whatever the others have, one that another crate
+        // declares, and one that the caller cannot name.
+        (declared, "ports: Cards", "self.ports.authorizerASK"),
+        (
+            declared,
+            "ports: billing_domain::Ports",
+            "self.ports.authorizerASK",
+        ),
+        (
+            "use billing_domain::Ports;",
+            "ports: Ports",
+            "self.ports.authorizerASK",
+        ),
+        ("", "ports: Ports", "self.ports.authorizerASK"),
+        (
+            "use self::inner::Ports;\nmod inner {\n    pub struct Ports {\n        authorizer: \
+             Arc<dyn Authorizer>,\n    }\n}",
+            "ports: Ports",
+            "self.ports.authorizerASK",
+        ),
+        // One that `Deref` or `AsRef` may give, and one of what a function
+        // gives.
+        (declared, "cards: Cards", "self.authorizerASK"),
+        (
+            declared,
+            "ports: Ports",
+            "self.ports.as_ref().authorizerASK",
+        ),
+        (declared, "ports: Ports", "(*self.ports).authorizerASK"),
+        (
+            declared,
+            "ports: Ports",
+            "let ports = Deref::deref(&self.ports);\n        ports.authorizerASK",
+        ),
+        (declared, "ports: Ports", "self.ports().authorizerASK"),
+        (declared, "ports: Ports", "ports(self).authorizerASK"),
+        // The value itself.
+        (
+            declared,
+            "ports: Ports",
+            "let ports = &self.ports;\n        portsASK",
+        ),
+    ] {
+        let (found, text) = ports(header, field, body);
+        assert_eq!(found, 1, "{header}{text}");
+    }
+    let of_a_variant = |ty: &str, pattern: &str| {
         format!(
-            "{}\nstruct Ports {{\n    authorizer: {ty},\n}}\n",
-            with_field(
-                &use_case(&format!("self.ports.authorizer{ask}"), LOAD),
-                "ports: Ports"
-            )
+            "use std::sync::Arc;\n\nuse kernel::{{Actor, AppError, Authorizer}};\n\npub enum \
+             GetInvoice {{\n    Live {{ authorizer: Arc<dyn Authorizer> }},\n    Paid {{ \
+             authorizer: {ty} }},\n}}\n\nimpl GetInvoice {{\n    pub async fn execute(&self, \
+             actor: &Actor, id: u64) -> Result<(), AppError> {{\n        match self {{\n            \
+             {pattern} {{ authorizer }} => authorizer{ask},\n        }}\n    }}\n}}\n"
         )
     };
-    let text = ports("Arc<dyn Authorizer>");
-    assert_eq!(
-        problems(&[("get_invoice", &text)]),
-        Vec::<String>::new(),
-        "{text}"
-    );
-    let text = ports("Arc<dyn PaymentGateway>");
-    assert_eq!(problems(&[("get_invoice", &text)]).len(), 1, "{text}");
-    // Not where another type's field of that name holds something else.
-    let cards = "struct Cards {\n    authorizer: Arc<dyn PaymentGateway>,\n}\n";
-    let text = format!("{}{cards}", ports("Arc<dyn Authorizer>"));
-    assert_eq!(problems(&[("get_invoice", &text)]).len(), 1, "{text}");
-    let tuple = |ty: &str| {
+    for (ty, pattern, refused) in [
+        ("Arc<dyn PaymentGateway>", "Self::Live", 0),
+        ("Arc<dyn PaymentGateway>", "GetInvoice::Paid", 1),
+        ("Arc<dyn Authorizer>", "GetInvoice::Paid", 0),
+        // Of which enum a variant is, its name alone does not say.
+        ("Arc<dyn Authorizer>", "Paid", 1),
+    ] {
+        let text = of_a_variant(ty, pattern);
+        assert_eq!(problems(&[("get_invoice", &text)]).len(), refused, "{text}");
+    }
+    // A tuple's, by its place among those that a build without `test` has.
+    let tuple = |fields: &str, place: usize| {
         format!(
-            "use kernel::{{Actor, AppError, Authorizer}};\n\npub struct GetInvoice({ty});\n\nimpl \
-             GetInvoice {{\n    pub async fn execute(&self, actor: &Actor, id: u64) -> Result<(), \
-             AppError> {{\n        self.0{ask}\n    }}\n}}\n"
+            "use kernel::{{Actor, AppError, Authorizer}};\n\npub struct \
+             GetInvoice({fields});\n\nimpl GetInvoice {{\n    pub async fn execute(&self, actor: \
+             &Actor, id: u64) -> Result<(), AppError> {{\n        self.{place}{ask}\n    }}\n}}\n"
         )
     };
-    let text = tuple("Box<dyn Authorizer>");
-    assert_eq!(
-        problems(&[("get_invoice", &text)]),
-        Vec::<String>::new(),
-        "{text}"
-    );
-    let text = tuple("Box<dyn PaymentGateway>");
-    assert_eq!(problems(&[("get_invoice", &text)]).len(), 1, "{text}");
+    for (fields, place, refused) in [
+        ("Box<dyn Authorizer>", 0, 0),
+        ("Box<dyn PaymentGateway>", 0, 1),
+        ("Box<dyn PaymentGateway>, Box<dyn Authorizer>", 1, 0),
+        ("#[cfg(test)] u64, Box<dyn Authorizer>", 0, 0),
+        ("#[cfg(test)] u64, Box<dyn Authorizer>", 1, 1),
+        ("#[cfg(unix)] u64, Box<dyn Authorizer>", 0, 1),
+        ("#[cfg(unix)] u64, Box<dyn Authorizer>", 1, 1),
+        ("Box<dyn Authorizer>, #[cfg(unix)] u64", 0, 0),
+    ] {
+        let text = tuple(fields, place);
+        assert_eq!(problems(&[("get_invoice", &text)]).len(), refused, "{text}");
+    }
 
     // What a method of its own gives.
     let given = |ty: &str| {
@@ -379,6 +506,35 @@ fn an_ask_counts_through_what_plainly_gives_the_authorizer() {
                  &*self.gateway\n    }\n}\n";
     let text = format!("{}{cards}", given("&dyn Authorizer"));
     assert_eq!(problems(&[("get_invoice", &text)]).len(), 1, "{text}");
+    // Nor where a trait of another crate gives every type one of that name.
+    let cards = "pub trait Cards {\n    fn policies(&self) -> &dyn PaymentGateway;\n}\n\nimpl<T> \
+                 Cards for T {\n    fn policies(&self) -> &dyn PaymentGateway {\n        \
+                 &Gateway\n    }\n}\n";
+    let found = problems_beside(
+        &given("&dyn Authorizer"),
+        &[("shared/kernel/src/lib.rs", cards)],
+    );
+    assert_eq!(found.len(), 1, "{found:#?}");
+}
+
+#[test]
+fn a_field_of_a_type_that_a_build_reads_from_another_file_is_that_types() {
+    // `imp` is a module that builds read from two files, in one of which its
+    // own type holds the authorizer.
+    let asks = use_case(ASK, LOAD);
+    let elsewhere = "use payments_domain::GetInvoice;\n\npub struct Skip;\n";
+    let another = asks.replace("Arc<dyn Authorizer>", "Arc<dyn PaymentGateway>");
+    for (other, refused) in [(&asks, 0), (&another, 2), (&elsewhere.to_owned(), 1)] {
+        let fixture = crate::Fixture::new();
+        fixture.write(
+            &format!("{SRC}/lib.rs"),
+            "#[cfg_attr(unix, path = \"a.rs\")]\n#[cfg_attr(not(unix), path = \"b.rs\")]\nmod imp;\n",
+        );
+        fixture.write(&format!("{SRC}/a.rs"), &asks);
+        fixture.write(&format!("{SRC}/b.rs"), other);
+        let found = check(&fixture.0).expect("the fixture can be read");
+        assert_eq!(found.len(), refused, "{other}{found:#?}");
+    }
 }
 
 #[test]
@@ -407,7 +563,23 @@ fn an_ask_in_a_branch_that_a_cfg_macro_chooses_does_not_count() {
         format!(
             "let false = cfg!(unix) else {{\n            return {ASK};\n        }};\n        {LOAD}"
         ),
+        // In an arm that one in its guard chooses, or after one.
+        format!(
+            "match id {{\n            _ if cfg!(unix) => {ASK},\n            _ => {LOAD},\n        }}"
+        ),
+        format!(
+            "match id {{\n            _ if cfg!(unix) => {LOAD},\n            _ => {ASK},\n        }}"
+        ),
+        format!(
+            "match id {{\n            _ if cfg!(not(test)) => {LOAD},\n            _ => {ASK},\n        }}"
+        ),
+        format!(
+            "match {ASK} {{\n            _ if cfg!(not(test)) => {LOAD},\n            asked => asked,\n        }}"
+        ),
         // One that no build without `test` takes.
+        format!(
+            "match id {{\n            _ if cfg!(test) => {ASK},\n            _ => {LOAD},\n        }}"
+        ),
         format!("if cfg!(test) {{\n            {ASK}?;\n        }}\n        {LOAD}"),
         format!(
             "if cfg!(not(test)) {{\n            {LOAD}\n        }} else {{\n            {ASK}\n        }}"
@@ -435,6 +607,15 @@ fn an_ask_in_a_branch_that_a_cfg_macro_chooses_does_not_count() {
         format!(
             "match {ASK} {{\n            Ok(()) if cfg!(unix) => Ok(()),\n            other => other,\n        }}"
         ),
+        format!(
+            "match id {{\n            _ if cfg!(not(test)) => {ASK},\n            _ => {LOAD},\n        }}"
+        ),
+        format!(
+            "match id {{\n            _ if cfg!(test) => {LOAD},\n            _ => {ASK},\n        }}"
+        ),
+        format!(
+            "match {ASK} {{\n            _ if cfg!(test) => {LOAD},\n            asked => asked,\n        }}"
+        ),
     ] {
         assert_passes("", &body, LOAD);
     }
@@ -449,6 +630,9 @@ fn an_ask_counts_only_in_a_macro_that_runs_its_arguments_in_every_build() {
         format!("tracing::debug!(\"{{:?}}\", {ASK});\n        {LOAD}"),
         format!("checked!({ASK});\n        {LOAD}"),
         format!("stringify!({ASK});\n        {LOAD}"),
+        // The message of one that holds is not made.
+        format!("assert!(id > 0, \"{{:?}}\", {ASK});\n        {LOAD}"),
+        format!("assert_ne!(id, 0, \"{{:?}}\", {ASK});\n        {LOAD}"),
         "debug_assert!(self.check(actor, id).await.is_ok());\n        Ok(())".to_owned(),
     ] {
         assert_refused("", &body, ASK);
@@ -464,7 +648,9 @@ fn an_ask_counts_only_in_a_macro_that_runs_its_arguments_in_every_build() {
         format!("futures::try_join!({ASK}, {LOAD}).map(|_| ())"),
         format!("let (asked, _) = futures::join!({ASK}, {LOAD});\n        asked"),
         format!("assert!({ASK}.is_ok());\n        {LOAD}"),
+        format!("assert!({ASK}.is_ok(), \"no caller may do this\");\n        {LOAD}"),
         format!("assert_eq!({ASK}, Ok(()));\n        {LOAD}"),
+        format!("assert_eq!(Ok(()), {ASK});\n        {LOAD}"),
         format!(
             "if matches!({ASK}, Err(_)) {{\n            return Err(denied());\n        }}\n        {LOAD}"
         ),
@@ -502,96 +688,188 @@ fn an_ask_in_a_closure_does_not_count() {
 fn an_ask_whose_answer_is_dropped_does_not_count() {
     let check = "self.check(actor, id).await";
     for asked in [ASK, check] {
-        for body in [
-            format!("let _ = {asked};\n        {LOAD}"),
-            format!("let _answer = {asked};\n        {LOAD}"),
-            format!("let _: Result<(), AppError> = ({asked});\n        {LOAD}"),
-            format!("let (_) = {asked};\n        {LOAD}"),
-            format!("_ = {asked};\n        {LOAD}"),
-            format!("{asked};\n        {LOAD}"),
-            format!("{asked}.ok();\n        {LOAD}"),
-            format!("let _ = {asked}.map_err(|error| warn(error));\n        {LOAD}"),
-            format!("{asked}.unwrap_or_default();\n        {LOAD}"),
-            format!("drop({asked});\n        {LOAD}"),
-            format!("std::mem::drop({asked});\n        {LOAD}"),
-            format!("let _ = {{ {asked} }};\n        {LOAD}"),
-            format!("let _ = async {{ {asked} }}.await;\n        {LOAD}"),
-            format!("let _ = if id > 0 {{ {asked} }} else {{ Ok(()) }};\n        {LOAD}"),
-            format!(
-                "let _ = match id {{\n            0 => {asked},\n            _ => Ok(()),\n        }};\n        {LOAD}"
-            ),
-            format!("let _ = futures::join!({asked});\n        {LOAD}"),
-            format!("futures::join!({asked});\n        {LOAD}"),
-            // A part of a tuple.
-            format!("let (_, loaded) = ({asked}, {LOAD});\n        loaded"),
-            format!("let (_, loaded) = futures::join!({asked}, {LOAD});\n        loaded"),
-            format!("let (loaded, _asked) = (futures::join!({LOAD}, {asked}));\n        loaded"),
-            format!("let (loaded, ..) = futures::join!({LOAD}, {asked});\n        loaded"),
-            format!("let (.., loaded) = futures::join!({asked}, id, {LOAD});\n        loaded"),
-            format!("let (.., _, loaded): (_, _, _) = (id, {asked}, {LOAD});\n        loaded"),
-        ] {
-            assert_refused("", &body, ASK);
+        let bodies = [
+            // By a `let`, an assignment, a statement or a function.
+            "let _ = ASKED;",
+            "let _answer = ASKED;",
+            "let _: Result<(), AppError> = (ASKED);",
+            "let (_) = ASKED;",
+            "let skip!() = ASKED;",
+            "_ = ASKED;",
+            "(_answer) = ASKED;",
+            "ASKED;",
+            "ASKED.ok();",
+            "!ASKED.is_ok();",
+            "ASKED.is_ok() && id > 0;",
+            "let _ = ASKED.map_err(|error| warn(error));",
+            "drop(ASKED);",
+            "std::mem::forget(Some(ASKED));",
+            // Nothing is left of a refusal.
+            "ASKED.unwrap_or_default();",
+            "let () = ASKED.unwrap_or_default();",
+            "() = ASKED.unwrap_or_default();",
+            "let (Ok(_) | Err(_)) = ASKED;",
+            // Around it.
+            "let _ = { ASKED };",
+            "let _ = unsafe { ASKED };",
+            "let _ = async { ASKED }.await;",
+            "let _ = if id > 0 { ASKED } else { Ok(()) };",
+            "let _ = if id > 0 { Ok(()) } else { ASKED };",
+            "let _ = match id {\n            0 => ASKED,\n            _ => Ok(()),\n        };",
+            "let _ = loop {\n            break ASKED;\n        };",
+            "let asked = 'asked: {\n            break 'asked ASKED;\n        };",
+            "let _ = futures::join!(ASKED);",
+            "futures::join!(ASKED);",
+            "futures::join! { ASKED }",
+            "futures::future::join(ASKED, later()).await;",
+            "self.record(ASKED);",
+            "let _ = self.record(id, ASKED);",
+            "let _ = Some(ASKED);",
+            "let _ = Asked { answer: ASKED };",
+            "let _ = [ASKED];",
+            "let _ = &(ASKED, id);",
+            // Where a `?` or a `return` gives it to what is dropped.
+            "let _ = async {\n            ASKED?;\n            LOADED\n        }\n        .await;",
+            "let _ = async { return ASKED; }.await;",
+            "spawn(async move {\n            ASKED?;\n            LOADED\n        });",
+            // As what a body or a branch gives, which gives nothing.
+            "for _ in 0..id {\n            ASKED.unwrap_or_default()\n        }",
+            "while id > 0 {\n            ASKED.unwrap_or_default()\n        }",
+            "loop {\n            ASKED.unwrap_or_default()\n        }",
+            "if id > 0 {\n            ASKED.unwrap_or_default()\n        }",
+            // By a pattern that every answer matches.
+            "if let _ = ASKED {}",
+            "while let _answer = ASKED {}",
+            "match ASKED {\n            _ => {}\n        }",
+            "match ASKED {\n            #[cfg(unix)]\n            _ => {}\n            asked => \
+             asked?,\n        }",
+            // As a part of what is kept.
+            "let (_, loaded) = (ASKED, LOADED);",
+            "let (_, loaded) = futures::join!(ASKED, LOADED);",
+            "let (_, loaded) = futures::future::join(ASKED, LOADED).await;",
+            "let (loaded, _asked) = (futures::join!(LOADED, ASKED));",
+            "let (loaded, ..) = futures::join!(LOADED, ASKED);",
+            "let (.., loaded) = futures::join!(ASKED, id, LOADED);",
+            "let (.., _, loaded): (_, _, _) = (id, ASKED, LOADED);",
+            "let ((_, loaded), id) = ((ASKED, LOADED), id);",
+            "let ((), loaded) = (ASKED.unwrap_or_default(), LOADED);",
+            "let Asked { loaded, .. } = self.both(ASKED, LOADED).await;",
+            "let Asked { loaded, answer: _ } = self.both(ASKED, LOADED).await;",
+            "let Asked(_, loaded) = Asked(ASKED, LOADED);",
+            "let [_, loaded] = [ASKED, LOADED];",
+            "let (_, Ok(loaded)) = (ASKED, LOADED) else {\n            return Ok(());\n        };",
+            "if let (_, Ok(loaded)) = (ASKED, LOADED) {}",
+            "let loaded;\n        (_, loaded) = (ASKED, LOADED);",
+            "let loaded;\n        (.., loaded) = (ASKED, LOADED);",
+            "let loaded;\n        [_, loaded] = [ASKED, LOADED];",
+            "let loaded;\n        Asked(_, loaded) = Asked(ASKED, LOADED);",
+            "let loaded;\n        Asked { loaded, .. } = self.both(ASKED, LOADED).await;",
+            "let loaded;\n        Asked { answer: _, loaded } = self.both(ASKED, LOADED).await;",
+            "let loaded = (ASKED, LOADED).1;",
+            "let loaded = [ASKED, LOADED][1];",
+        ];
+        for body in bodies {
+            let body = body.replace("ASKED", asked).replace("LOADED", LOAD);
+            assert_refused("", &format!("{body}\n        {LOAD}"), ASK);
         }
         for body in [
-            format!("{asked}?;\n        {LOAD}"),
-            format!("let () = {asked}?;\n        {LOAD}"),
-            format!("let _asked = {asked}?;\n        {LOAD}"),
-            format!("{asked}.map_err(hide)?;\n        {LOAD}"),
-            format!("{asked}.expect(\"allowed\");\n        {LOAD}"),
-            format!("{asked}.unwrap();\n        {LOAD}"),
-            format!("let asked = {asked};\n        {LOAD}?;\n        asked"),
-            format!(
-                "if let Err(refused) = {asked} {{\n            return Err(refused);\n        }}\n        {LOAD}"
-            ),
-            format!(
-                "match {asked} {{\n            Ok(()) => {{}}\n            Err(refused) => return Err(refused),\n        }}\n        {LOAD}"
-            ),
-            format!(
-                "let Ok(()) = {asked} else {{\n            return Err(denied());\n        }};\n        {LOAD}"
-            ),
-            format!(
-                "let _loaded = {{\n            {asked}?;\n            {LOAD}\n        }};\n        Ok(())"
-            ),
-            format!("let _loaded = self.invoices.find({asked}?);\n        Ok(())"),
-            format!("return {asked};"),
-            format!("let (asked, _) = ({asked}, {LOAD});\n        asked"),
-            format!("let (.., asked) = futures::join!({LOAD}, id, {asked});\n        asked"),
-            format!("let (asked, .., _) = futures::join!({asked}, id, {LOAD});\n        asked"),
-            format!("let (_, _loaded) = futures::try_join!({asked}, {LOAD})?;\n        Ok(())"),
+            // Passed on.
+            "ASKED?;\n        LOADED",
+            "let () = ASKED?;\n        LOADED",
+            "let _asked = ASKED?;\n        LOADED",
+            "ASKED.map_err(hide)?;\n        LOADED",
+            "return ASKED;",
+            "loop {\n            break ASKED;\n        }",
+            "self.answer(ASKED)",
+            "futures::future::try_join(ASKED, LOADED).await.map(|_| ())",
+            "let _loaded = {\n            ASKED?;\n            LOADED\n        };\n        Ok(())",
+            "let _loaded = self.invoices.find(ASKED?);\n        Ok(())",
+            "let (_, _loaded) = futures::try_join!(ASKED, LOADED)?;\n        Ok(())",
+            "let loaded = async {\n            ASKED?;\n            LOADED\n        }\n        \
+             .await;\n        loaded",
+            "for id in 0..id {\n            ASKED?;\n        }\n        LOADED",
+            // Left to a panic.
+            "ASKED.expect(\"allowed\");\n        LOADED",
+            "ASKED.unwrap();\n        LOADED",
+            // Tested.
+            "if let Err(refused) = ASKED {\n            return Err(refused);\n        }\n        \
+             LOADED",
+            "if ASKED.is_err() {\n            return Err(denied());\n        }\n        LOADED",
+            "while ASKED.is_err() {}\n        LOADED",
+            "let _ = if ASKED.is_ok() { load() } else { skip() };\n        LOADED",
+            "match ASKED {\n            Ok(()) => {}\n            Err(refused) => return \
+             Err(refused),\n        }\n        LOADED",
+            "match (ASKED, LOADED) {\n            (Err(refused), _) => Err(refused),\n            (_, \
+             loaded) => loaded,\n        }",
+            "match ASKED {\n            _ if id > 0 => LOADED,\n            asked => asked,\n        }",
+            "match ASKED {\n            #[cfg(test)]\n            _ => Ok(()),\n            asked => \
+             asked,\n        }",
+            "let Ok(_) = ASKED else {\n            return Err(denied());\n        };\n        LOADED",
+            "let (Ok(()), _) = (ASKED, id) else {\n            return Err(denied());\n        };\n        \
+             LOADED",
+            // Kept by a name.
+            "let asked = ASKED;\n        LOADED?;\n        asked",
+            "let asked @ _ = ASKED;\n        asked",
+            "let asked;\n        asked = ASKED;\n        asked",
+            "let mut refused = id > 0;\n        refused |= ASKED.is_err();\n        answer(refused)",
+            "let mut allowed = id > 0;\n        allowed &= ASKED.is_ok();\n        answer(allowed)",
+            "let (asked, _) = (ASKED, LOADED);\n        asked",
+            "let (.., asked) = futures::join!(LOADED, id, ASKED);\n        asked",
+            "let (asked, .., _) = futures::join!(ASKED, id, LOADED);\n        asked",
+            "let (asked, loaded) = futures::future::join(ASKED, LOADED).await;\n        asked?;\n        \
+             loaded",
         ] {
+            let body = body.replace("ASKED", asked).replace("LOADED", LOAD);
             assert_passes("", &body, ASK);
         }
     }
 }
 
 #[test]
-fn a_call_whose_function_answers_nothing_has_no_refusal_to_drop() {
+fn a_call_to_a_function_that_answers_nothing_counts_only_where_nothing_comes_after_it() {
+    // `check` returns where the answer is a refusal, and its caller goes on.
     let heeds = format!("if {ASK}.is_err() {{\n            return;\n        }}\n        skip();");
-    for call in [
-        "self.check(actor, id).await;",
-        "let _ = self.check(actor, id).await;",
-        "Self::check(self, actor, id).await;",
-        "futures::join!(self.check(actor, id));",
+    let of = |body: &str, answer: &str| {
+        let text = use_case(body, &heeds).replace(
+            "async fn check(&self, actor: &Actor, id: u64) -> Result<(), AppError>",
+            "async fn check(&self, actor: &Actor, id: u64)",
+        );
+        text.replacen(" -> Result<(), AppError>", answer, 1)
+    };
+    let answers = " -> Result<(), AppError>";
+    for (body, answer, refused) in [
+        ("self.check(actor, id).await;\n        Ok(())", answers, 1),
+        (
+            "let () = self.check(actor, id).await;\n        Ok(())",
+            answers,
+            1,
+        ),
+        (
+            "Self::check(self, actor, id).await;\n        Ok(())",
+            answers,
+            1,
+        ),
+        (
+            "for id in 0..id {\n            self.check(actor, id).await\n        }",
+            "",
+            1,
+        ),
+        (
+            "if id > 0 {\n            self.check(actor, id).await\n        }\n        \
+             self.invoices.find(id).await",
+            "",
+            1,
+        ),
+        ("self.check(actor, id).await", "", 0),
+        (
+            "if id > 0 {\n            self.check(actor, id).await\n        }",
+            "",
+            0,
+        ),
     ] {
-        for (answer, check, refused) in [
-            ("", heeds.as_str(), false),
-            (" -> ()", heeds.as_str(), false),
-            // One that answers, one that never asks, and one that drops the
-            // answer itself.
-            (" -> bool", heeds.as_str(), true),
-            (" -> (bool,)", heeds.as_str(), true),
-            ("", "skip();", true),
-            ("", &format!("let _ = {ASK};"), true),
-        ] {
-            let body = format!("{call}\n        Ok(())");
-            let text = use_case(&body, check).replace(
-                "async fn check(&self, actor: &Actor, id: u64) -> Result<(), AppError>",
-                &format!("async fn check(&self, actor: &Actor, id: u64){answer}"),
-            );
-            assert!(text.contains(&format!("id: u64){answer} {{")), "{text}");
-            let found = problems(&[("get_invoice", &text)]);
-            assert_eq!(found.len(), usize::from(refused), "{text}{found:#?}");
-        }
+        let text = of(body, answer);
+        let found = problems(&[("get_invoice", &text)]);
+        assert_eq!(found.len(), refused, "{text}{found:#?}");
     }
 }
 
@@ -607,17 +885,13 @@ fn a_method_that_another_trait_may_answer_first_does_not_ask() {
              self.authorizer.authorize(actor, &REQUEST).await\n    }}\n}}\n"
         )
     };
-    let found = |field: &str, given: &str, path: &str| {
-        let fixture = crate::Fixture::new();
-        fixture.write(&format!("{SRC}/lib.rs"), "mod run;\n");
+    // With `given` in the library at `path`, or beside the use case, and
+    // `more` there.
+    let found_with = |field: &str, given: &str, path: &str, more: &str| {
         let mut text = worker(field);
-        if path.is_empty() {
-            text.push_str(given);
-        } else {
-            fixture.write(path, given);
-        }
-        fixture.write(&format!("{SRC}/run.rs"), &text);
-        let found = check(&fixture.0).expect("the fixture can be read");
+        text.push_str(more);
+        let others = [(path, given)];
+        let found = problems_beside(&text, if path.is_empty() { &[] } else { &others });
         assert!(
             found
                 .iter()
@@ -625,6 +899,13 @@ fn a_method_that_another_trait_may_answer_first_does_not_ask() {
             "{text}{found:#?}"
         );
         found.len()
+    };
+    let found = |field: &str, given: &str, path: &str| {
+        if path.is_empty() {
+            found_with(field, "", path, given)
+        } else {
+            found_with(field, given, path, "")
+        }
     };
     let blanket = |generics: &str, ty: &str, method: &str| {
         format!(
@@ -643,9 +924,9 @@ fn a_method_that_another_trait_may_answer_first_does_not_ask() {
         "check(&self, actor: &Actor) -> Result<(), AppError>",
     );
     for path in [
-        "shared/kernel/src/check.rs",
+        "shared/kernel/src/lib.rs",
         "modules/billing/domain/src/lib.rs",
-        "modules/billing/contracts/src/checks/mod.rs",
+        "modules/billing/contracts/src/lib.rs",
     ] {
         // By value, before a `&self` of the type's own; through an `Arc`,
         // whatever it takes; through a reference, never.
@@ -655,7 +936,33 @@ fn a_method_that_another_trait_may_answer_first_does_not_ask() {
         assert_eq!(found("Arc<Checked>", &by_reference, path), 1, "{path}");
         assert_eq!(found("&'static Checked", &by_value, path), 0, "{path}");
     }
-    let path = "shared/kernel/src/check.rs";
+    let path = "shared/kernel/src/lib.rs";
+    // The body that a trait gives a method which the type's `impl` leaves
+    // out: before the type's own where it takes the value, or is a pointer's.
+    let provided = |method: &str| {
+        format!("pub trait Check {{\n    async fn {method} {{\n        Ok(())\n    }}\n}}\n")
+    };
+    let takes_it = provided("check(self, actor: &Actor) -> Result<(), AppError>");
+    let borrows_it = provided("check(&self, actor: &Actor) -> Result<(), AppError>");
+    let of = |ty: &str| format!("impl Check for {ty} {{}}\n");
+    let in_a_block = format!("const _: () = {{\n{}}};\n", of("Checked"));
+    let its_own = "impl Check for Checked {\n    async fn check(self, actor: &Actor) -> Result<(), \
+                   AppError> {\n        self.authorizer.authorize(actor, &REQUEST).await\n    }\n}\n";
+    for (field, given, more, refused) in [
+        ("Checked", &takes_it, of("Checked").as_str(), 1),
+        ("Checked", &takes_it, "", 0),
+        ("Checked", &takes_it, in_a_block.as_str(), 1),
+        ("Checked", &takes_it, its_own, 0),
+        ("Checked", &borrows_it, of("Checked").as_str(), 0),
+        ("Arc<Checked>", &borrows_it, of("Checked").as_str(), 0),
+        ("Arc<Checked>", &borrows_it, of("Arc<Checked>").as_str(), 1),
+    ] {
+        assert_eq!(
+            found_with(field, given, path, more),
+            refused,
+            "{field}: {given}{more}"
+        );
+    }
     // One for each pointer, and one that only tests, another module or
     // another name have.
     let of_pointers = blanket(

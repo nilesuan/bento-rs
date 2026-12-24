@@ -37,13 +37,15 @@ utils:
         - has:
             kind: inner_attribute_item
             regex: ^#!\[cfg\((all\()?test\b
-  # What still stands for the answer: `X.await`, `(X)`, and what a method
-  # makes of it, `X.ok()`, but not `X.expect(…)`, which stops at a refusal.
+  # What still stands for the answer: `X.await`, `(X)`, and what a call makes
+  # of it, as `X.ok()` and `self.record(X)`, whatever that does with it, but
+  # not `X.expect(…)`, which stops at a refusal.
   still-the-answer:
     any:
       - kind: await_expression
       - kind: parenthesized_expression
       - kind: field_expression
+      - kind: arguments
       - kind: call_expression
         not:
           has:
@@ -75,14 +77,14 @@ rule:
             has:
               field: pattern
               regex: ^_
-          # `_ = X;`
+          # `_ = X;`, `_answer = X;`
           - kind: assignment_expression
             has:
               field: left
-              regex: ^_$
-          # `X.ok();`
+              regex: ^_
+          # `X.ok();`, `self.record(X);`
           - kind: expression_statement
-          # `drop(X)`, `std::mem::forget(X)`
+          # `drop(X)`, `std::mem::forget(X)`, wherever they are
           - kind: arguments
             inside:
               kind: call_expression
