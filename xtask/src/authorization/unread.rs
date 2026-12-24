@@ -14,7 +14,7 @@ use super::{
     AUTHORIZER, Receiver, Source, excepted, expr_attributes, first_line, item_attributes, label,
     library, line,
     names::{self, Names},
-    receiver,
+    receiver, statement_attributes,
 };
 use crate::integrations::{self, Build, name_of};
 
@@ -77,6 +77,14 @@ pub(super) struct Unseen<'a> {
     /// The methods of the traits that its blocks declare or implement, for
     /// types that the check does not tell.
     pub(super) given: BTreeSet<OfATrait>,
+    /// Of those, the names of the ones that an `impl` for what may be a pointer
+    /// to the kernel's `Authorizer` gives it.
+    pub(super) first: BTreeSet<String>,
+    /// The traits, by their names, that such an `impl` is of.
+    pub(super) over: BTreeSet<String>,
+    /// The names of the methods of each trait that its blocks declare, by the
+    /// trait's name.
+    pub(super) declared: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Unseen<'_> {
@@ -154,13 +162,7 @@ impl Unseen<'_> {
 
 impl<'ast> Visit<'ast> for Unseen<'_> {
     fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
-        let attrs = match stmt {
-            syn::Stmt::Local(local) => local.attrs.as_slice(),
-            syn::Stmt::Item(item) => item_attributes(item),
-            syn::Stmt::Expr(expr, _) => expr_attributes(expr).unwrap_or_default(),
-            syn::Stmt::Macro(mac) => &mac.attrs,
-        };
-        if !self.compiled(attrs) {
+        if !self.compiled(statement_attributes(stmt)) {
             return;
         }
         match stmt {
@@ -250,8 +252,14 @@ impl Unseen<'_> {
             syn::Item::Impl(block) => {
                 let owner = label(&block.self_ty);
                 let named = names::of_type(&block.self_ty);
-                self.given.extend(of_an_impl(block, |_| true));
-                self.given.extend(self.traits.left_by(block, self.taken));
+                let left = self.traits.left_by(block, self.taken);
+                let methods: Vec<OfATrait> = of_an_impl(block, |_| true).chain(left).collect();
+                if let Some(name) = over_the_authorizer(block, self.names) {
+                    let names = methods.iter().map(|(name, _)| name.clone());
+                    self.first.extend(names);
+                    self.over.insert(name);
+                }
+                self.given.extend(methods);
                 for item in &block.items {
                     if let syn::ImplItem::Fn(method) = item {
                         let public = block.trait_.is_some()
@@ -265,6 +273,11 @@ impl Unseen<'_> {
                 let owner = name_of(&definition.ident);
                 let named = BTreeSet::from([owner.clone()]);
                 let public = matches!(definition.vis, syn::Visibility::Public(_));
+                let names = of_a_trait(definition).map(|(name, _)| name);
+                self.declared
+                    .entry(owner.clone())
+                    .or_default()
+                    .extend(names);
                 self.given.extend(of_a_trait(definition));
                 for item in &definition.items {
                     if let syn::TraitItem::Fn(method) = item

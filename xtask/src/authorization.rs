@@ -68,13 +68,13 @@
 //! decides. A function that ends with the refusal, as `?` does, is heeded by a
 //! `?` in turn; one that does something else with it may answer a refusal that
 //! is no error, such as the `false` of a `Result<bool, AppError>`, or, as `if
-//! ….is_err() { return Ok(()); }` does, an `Ok(())`, and a call of one that
-//! drops that, as `self.may_read(id).await?;` does, does not ask either
-//! ([`Asks`]). An answer of the `Authorizer` that a function plainly drops is
-//! a problem of its own, even beside one that it heeds, and in a closure or
-//! under a `cfg` too ([`Code::dropped`]). The check does not see what else a
-//! use case does with the answer, what it asks, nor whether each caller comes
-//! to the ask: its tests show that.
+//! ….is_err() { return Ok(()); }` does, whatever else it asks, an `Ok(())`, and
+//! a call of one that drops that, as `self.may_read(id).await?;` does, does not
+//! ask either ([`Asks`]). An answer of the `Authorizer` that a function plainly
+//! drops is a problem of its own, even beside one that it heeds, and in a
+//! closure or under a `cfg` too ([`Code::dropped`]). The check does not see
+//! what else a use case does with the answer, what it asks, nor whether each
+//! caller comes to the ask: its tests show that.
 //!
 //! It counts only what every build without `test` asks, and an ask only
 //! through a call whose target it can show is the same in each of them. In a
@@ -1413,6 +1413,28 @@ enum Asks {
     AndFails,
 }
 
+/// Which builds without `test`, of those that compile a function, must have the
+/// field that an ask of it goes through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Builds {
+    /// Each, for one that counts.
+    Each,
+    /// Some, for one whose answer the function drops: that may be under the
+    /// field's own `cfg`.
+    Some,
+}
+
+impl Builds {
+    /// Whether they have one of the fields whose conditions are `each`, where
+    /// `within` gives those that compile the function.
+    fn have<'a>(self, each: impl Iterator<Item = &'a Condition>, within: &Condition) -> bool {
+        match self {
+            Self::Each => one_always_within(each, within),
+            Self::Some => each.count() > 0,
+        }
+    }
+}
+
 /// Where a value that may be the kernel's `Authorizer` comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Origin {
@@ -1466,12 +1488,19 @@ impl Code {
                     in_a_body: false,
                     found: Vec::new(),
                     given: BTreeSet::new(),
+                    first: BTreeSet::new(),
+                    over: BTreeSet::new(),
+                    declared: BTreeMap::new(),
                 };
                 unseen.visit_item(item);
                 self.unread.extend(unseen.found);
-                let names = unseen.given.iter().map(|(name, _)| name.clone());
-                self.first.extend(names);
                 self.given.extend(unseen.given);
+                self.first.extend(unseen.first);
+                for name in unseen.over {
+                    let of_a_block = unseen.declared.remove(&name);
+                    self.first.extend(of_a_block.into_iter().flatten());
+                    self.over.insert(name);
+                }
             }
             match item {
                 syn::Item::Fn(function)
@@ -1896,7 +1925,8 @@ impl Code {
         let mut found = Vec::new();
         for (function, owner) in self.functions.iter().zip(&owners) {
             for (call, line) in &function.dropped {
-                if !function.excepted && self.asks(function, owner.as_ref(), call, &owners) {
+                let asks = self.asks(function, owner.as_ref(), call, &owners, Builds::Some);
+                if asks && !function.excepted {
                     found.push((function, *line));
                 }
             }
@@ -1925,7 +1955,7 @@ impl Code {
             .map(|(function, owner)| {
                 let owner = owner.as_ref();
                 let leads_to = |call: &Call| {
-                    (!self.asks(function, owner, call, &owners)).then(|| {
+                    (!self.asks(function, owner, call, &owners, Builds::Each)).then(|| {
                         self.callees(function, owner, call, &owners)
                             .unwrap_or_default()
                     })
@@ -1953,9 +1983,18 @@ impl Code {
                     }
                     fate.asks(called, function.only_an_error)
                 };
-                let asks = calls.iter().map(through).max();
+                let asks = calls.iter().map(through).max().unwrap_or(Asks::Never);
+                // A refusal that it answers with an `Ok(…)` it keeps from its
+                // caller, whatever else it ends with.
+                let hides = calls
+                    .iter()
+                    .any(|(callees, fate)| callees.is_none() && fate.error == Heed::Hides);
                 if let Some(found) = asking.get_mut(index) {
-                    *found = asks.unwrap_or(Asks::Never);
+                    *found = if hides {
+                        asks.min(Asks::AndAnswers)
+                    } else {
+                        asks
+                    };
                 }
             }
             if asking == before {
@@ -1965,24 +2004,26 @@ impl Code {
     }
 
     /// Whether `call`, in `caller`, a method of `owner` if it is one, asks
-    /// the kernel's `Authorizer`: one of [`ASKS`] on a value that is it.
-    /// `owners` gives the owner of each function, by its index.
+    /// the kernel's `Authorizer`: one of [`ASKS`] on a value that is it, in
+    /// the builds that `builds` says. `owners` gives the owner of each
+    /// function, by its index.
     fn asks(
         &self,
         caller: &Function,
         owner: Option<&Owner>,
         call: &Call,
         owners: &[Option<Owner>],
+        builds: Builds,
     ) -> bool {
         match call {
             Call::OnField { field, name } if ASKS.contains(&name.as_str()) => {
                 !self.comes_first(name)
-                    && self.own_authorizer(caller, owner, std::slice::from_ref(field))
+                    && self.own_authorizer(caller, owner, std::slice::from_ref(field), builds)
             }
             Call::Ask(_, Some(name)) if self.comes_first(name) => false,
             Call::Ask(Origin::Typed, _) => true,
             Call::Ask(Origin::Own(fields) | Origin::Behind(fields), _) => {
-                self.own_authorizer(caller, owner, fields)
+                self.own_authorizer(caller, owner, fields, builds)
             }
             Call::Ask(Origin::Given(method), _) => self.gives_it(caller, owner, method, owners),
             _ => false,
@@ -2050,12 +2091,19 @@ impl Code {
 
     /// Whether what `fields` lead to from the `self` of `caller`, a method of
     /// `owner`, each a field of the one before, is the kernel's `Authorizer`
-    /// in every build without `test` that compiles the caller, as the types
-    /// of the crate that have them declare them. One that another type has,
-    /// another crate's or what `Deref` gives, the check does not tell.
-    fn own_authorizer(&self, caller: &Function, owner: Option<&Owner>, fields: &[String]) -> bool {
+    /// in the builds that `builds` says of those that compile the caller, as
+    /// the types of the crate that have them declare them. One that another
+    /// type has, another crate's or what `Deref` gives, the check does not
+    /// tell.
+    fn own_authorizer(
+        &self,
+        caller: &Function,
+        owner: Option<&Owner>,
+        fields: &[String],
+        builds: Builds,
+    ) -> bool {
         match (owner, &caller.owner) {
-            (Some(Owner::Known(types)), _) => self.leads_to_it(caller, types, fields),
+            (Some(Owner::Known(types)), _) => self.leads_to_it(caller, types, fields, builds),
             // A module that builds read from different files declares its
             // types in each, unless a `use` or an alias of one gives it.
             (Some(Owner::Unknown(_)), Some(Of::Path(path) | Of::Pointer(path))) => {
@@ -2067,7 +2115,12 @@ impl Code {
                 let mut types = self.types.get(module).into_iter().flatten();
                 !uses.any(|used| used.name == *name || used.name == "*")
                     && !types.any(|ty| ty.name == *name && ty.declared == Declared::Alias)
-                    && self.leads_to_it(caller, &[[module.as_slice(), path].concat()], fields)
+                    && self.leads_to_it(
+                        caller,
+                        &[[module.as_slice(), path].concat()],
+                        fields,
+                        builds,
+                    )
             }
             _ => false,
         }
@@ -2076,7 +2129,13 @@ impl Code {
     /// Whether `fields` lead to the kernel's `Authorizer`, as
     /// [`Self::own_authorizer`] says, from a value of any of `types`, by
     /// their paths from the crate's root.
-    fn leads_to_it(&self, caller: &Function, types: &[Vec<String>], fields: &[String]) -> bool {
+    fn leads_to_it(
+        &self,
+        caller: &Function,
+        types: &[Vec<String>],
+        fields: &[String],
+        builds: Builds,
+    ) -> bool {
         let Some((field, rest)) = fields.split_first() else {
             return false;
         };
@@ -2088,7 +2147,7 @@ impl Code {
                 .find_map(|field| self.fields.get(&(named.clone(), (*field).to_owned())))
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            one_always_within(
+            builds.have(
                 declarations.iter().map(|declared| &declared.condition),
                 &caller.within,
             ) && declarations.iter().all(|declared| {
@@ -2104,7 +2163,7 @@ impl Code {
                             .and_then(|written| {
                                 self.types_at(&written.module, &written.path, 0, &declared.within)
                             })
-                            .is_some_and(|types| self.leads_to_it(caller, &types, rest))
+                            .is_some_and(|types| self.leads_to_it(caller, &types, rest, builds))
                     }
             })
         })
@@ -4355,6 +4414,16 @@ fn declares(item: &syn::Item, scope: &mut Scope) {
     scope.types.extend(types.into_iter().map(name_of));
 }
 
+/// The attributes of `stmt`.
+fn statement_attributes(stmt: &syn::Stmt) -> &[syn::Attribute] {
+    match stmt {
+        syn::Stmt::Local(local) => &local.attrs,
+        syn::Stmt::Item(item) => item_attributes(item),
+        syn::Stmt::Expr(expr, _) => expr_attributes(expr).unwrap_or_default(),
+        syn::Stmt::Macro(mac) => &mac.attrs,
+    }
+}
+
 /// The attributes of `expr`, inner ones included; `None` for an
 /// expression whose attributes the check does not know where to find.
 fn expr_attributes(expr: &syn::Expr) -> Option<&[syn::Attribute]> {
@@ -4520,6 +4589,14 @@ impl Calls<'_> {
     /// Whether some build without `test` keeps it.
     fn compiles(&self, attrs: &[syn::Attribute]) -> bool {
         integrations::compiled(attrs, Build::OutsideTests, self.taken)
+    }
+
+    /// The statements of `block` that some build without `test` keeps.
+    fn compiled<'a>(&self, block: &'a syn::Block) -> Vec<&'a syn::Stmt> {
+        let stmts = block.stmts.iter();
+        stmts
+            .filter(|stmt| self.compiles(statement_attributes(stmt)))
+            .collect()
     }
 
     /// Which builds without `test` keep it, as [`led_to`] says.
@@ -4851,7 +4928,7 @@ impl Calls<'_> {
     /// Those from the start of `block`, which stands at `place`, to its end.
     fn ways_in(&self, block: &syn::Block, place: Place<'_>) -> Ways {
         let dropped = place.with(Some(Fate::DROPPED));
-        let mut stmts = block.stmts.iter().peekable();
+        let mut stmts = self.compiled(block).into_iter().peekable();
         let mut ways = Ways::on();
         while let Some(stmt) = stmts.next() {
             ways = ways.then(match stmt {
@@ -5023,33 +5100,36 @@ impl Calls<'_> {
 /// an answer does.
 impl<'ast> Visit<'ast> for Calls<'_> {
     fn visit_block(&mut self, block: &'ast syn::Block) {
+        let stmts = self.compiled(block);
         // The items of a block take their names in all of it, from its
         // start; a `let` takes its from the next statement.
         let mut scope = Scope::default();
-        for stmt in &block.stmts {
-            if let syn::Stmt::Item(item) = stmt
-                && self.compiles(item_attributes(item))
-            {
+        for stmt in &stmts {
+            if let syn::Stmt::Item(item) = stmt {
                 declares(item, &mut scope);
             }
         }
         self.scopes.push(scope);
-        for (place, stmt) in block.stmts.iter().enumerate() {
+        let mut rest = stmts.as_slice();
+        while let [stmt, after @ ..] = rest {
             let given = match stmt {
                 syn::Stmt::Expr(_, semicolon) => semicolon.is_none(),
                 syn::Stmt::Macro(mac) => mac.semi_token.is_none(),
                 _ => false,
             };
-            // The last expression is the value of the block; that of any
-            // other statement is dropped. A body that ends with a statement
-            // answers nothing.
+            // The last expression is the value of the block, as each of those
+            // is that `cfg`s choose from; that of any other statement is
+            // dropped. A body that ends with a statement answers nothing.
+            let chosen = |stmt: &&syn::Stmt| !self.always(statement_attributes(stmt));
+            let last = after.is_empty() || rest.iter().all(chosen);
             let fate = match self.fate {
-                _ if place + 1 != block.stmts.len() => Fate::DROPPED,
-                fate if given => fate,
+                fate if given && last => fate,
+                _ if !after.is_empty() => Fate::DROPPED,
                 Fate::ANSWERED | Fate::DONE => Fate::DONE,
                 _ => Fate::DROPPED,
             };
             self.within(fate, |calls| calls.visit_stmt(stmt));
+            rest = after;
         }
         self.scopes.pop();
     }

@@ -2520,6 +2520,73 @@ fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
             ASK,
         );
     }
+    // Of an authorizer that only some builds have, in those that do.
+    let late = |field: &str, body: &str| {
+        let text = use_case(&format!("{ASK}?;\n        {body}\n        {LOAD}"), LOAD);
+        let text = with_field(
+            &text,
+            &format!("authorizer: Arc<dyn Authorizer>,\n    {field}"),
+        );
+        let ports = "pub struct Ports {\n    #[cfg(unix)]\n    late: Arc<dyn Authorizer>,\n}\n";
+        let text = text + ports;
+        (problems(&[("get_invoice", &text)]).len(), text)
+    };
+    let held = "#[cfg(unix)]\n    late: Arc<dyn Authorizer>";
+    let asks = "self.late.authorize_each(actor, &each).await";
+    for (field, body, dropped) in [
+        (held, format!("#[cfg(unix)]\n        let _ = {asks};"), 1),
+        (
+            held,
+            format!(
+                "#[cfg(unix)]\n        if let Err(refused) = {asks} {{\n            \
+                 warn!(%refused);\n        }}"
+            ),
+            1,
+        ),
+        (
+            held,
+            "#[cfg(unix)]\n        {\n            let late = self.late.clone();\n            \
+             late.authorize_each(actor, &each).await.ok();\n        }"
+                .to_owned(),
+            1,
+        ),
+        (
+            "ports: Ports",
+            format!(
+                "#[cfg(unix)]\n        let _ = {};",
+                asks.replace("late", "ports.late")
+            ),
+            1,
+        ),
+        (
+            "#[cfg(unix)]\n    late: Arc<dyn Authorizer>,\n    #[cfg(not(unix))]\n    late: \
+             Box<dyn Authorizer>",
+            format!("let _ = {asks};"),
+            1,
+        ),
+        (held, format!("#[cfg(unix)]\n        {asks}?;"), 0),
+        // One that is something else in some build, or everywhere, and one
+        // that no build without `test` has.
+        (
+            "#[cfg(unix)]\n    late: Arc<dyn Authorizer>,\n    #[cfg(not(unix))]\n    late: Late",
+            format!("let _ = {asks};"),
+            0,
+        ),
+        (
+            "#[cfg(unix)]\n    late: Late",
+            format!("#[cfg(unix)]\n        let _ = {asks};"),
+            0,
+        ),
+        (
+            "#[cfg(test)]\n    late: Arc<dyn Authorizer>",
+            format!("let _ = {asks};"),
+            0,
+        ),
+        ("ports: Ports", format!("let _ = {asks};"), 0),
+    ] {
+        let (found, text) = late(field, &body);
+        assert_eq!(found, dropped, "{text}");
+    }
     // One that a comment gives the reason of, and one of tests.
     let dropped = format!("let _ = {each};\n        {LOAD}");
     let text = use_case(&dropped, LOAD);
@@ -2535,6 +2602,93 @@ fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
     for text in [excepted, tests] {
         let found = problems(&[("get_invoice", &text)]);
         assert_eq!(found, Vec::<String>::new(), "{text}");
+    }
+}
+
+#[test]
+fn what_only_tests_have_after_the_value_of_a_block_drops_nothing() {
+    let done = |body: &str| body.replace("ASKED", ASK).replace("LOADED", LOAD);
+    let calls = done("self.check(actor, id).await?;\n        LOADED");
+    // A stub for tests in place of the ask, whatever it is, and before it.
+    for check in [
+        "#[cfg(not(test))]\n        {\n            ASKED\n        }\n        \
+         #[cfg(test)]\n        {\n            Ok(())\n        }",
+        "#[cfg(test)]\n        {\n            Ok(())\n        }\n        \
+         #[cfg(not(test))]\n        {\n            ASKED\n        }",
+        "#[cfg(not(test))]\n        {\n            ASKED\n        }\n        \
+         #[cfg(test)]\n        self.allowed()",
+        "#[cfg(not(test))]\n        {\n            ASKED\n        }\n        \
+         #[cfg(test)]\n        todo!()",
+        "#[cfg(not(test))]\n        futures::try_join! {\n            ASKED\n        }\n        \
+         #[cfg(test)]\n        {\n            Ok(())\n        }",
+    ] {
+        assert_passes("", &calls, &done(check));
+        assert_passes("", &done(check), LOAD);
+    }
+    // With an ask that counts before it: one for each target, of which none
+    // drops its own, and one that some build does drop.
+    let each = |first: &str, then: &str| {
+        format!(
+            "ASKED?;\n        #[cfg({first})]\n        {{\n            ASKED\n        }}\n        \
+             #[cfg({then})]\n        {{\n            Ok(())\n        }}"
+        )
+    };
+    assert_passes("", &calls, &done(&each("unix", "not(unix)")));
+    assert_passes("", &calls, &done(&each("unix", "windows")));
+    for drops in [
+        &(each("unix", "windows") + "\n        Ok(())"),
+        &each("unix", "not(unix)").replace("ASKED\n        }", "ASKED;\n        }"),
+        &each("unix", "not(unix)").replace("ASKED?;", "{\n            ASKED\n        }"),
+        "ASKED?;\n        if let Err(refused) = ASKED {\n            warn!(%refused);\n        \
+         }\n        #[cfg(unix)]\n        {\n            LOADED\n        }\n        \
+         #[cfg(not(unix))]\n        {\n            Ok(())\n        }",
+    ] {
+        assert_refused("", &done(drops), LOAD);
+    }
+    // In what a refused caller gets.
+    let gives = |allowed: &str, refused: &str| {
+        let arm = |given: &str| {
+            format!(
+                "{{\n                #[cfg(not(test))]\n                {{\n                    \
+                 {given}\n                }}\n                #[cfg(test)]\n                \
+                 {{\n                    0\n                }}\n            }}"
+            )
+        };
+        done(&format!(
+            "let limit = match ASKED {{\n            Ok(()) => {}\n            Err(_) => \
+             {}\n        }};\n        self.list(id, limit).await",
+            arm(allowed),
+            arm(refused)
+        ))
+    };
+    assert_passes("", &gives("100", "10"), LOAD);
+    assert_refused("", &gives("100", "100"), LOAD);
+    // The last of what a body that answers nothing does.
+    let nothing = |body: &str| {
+        let text = use_case(
+            body,
+            "if ASKED.is_err() {\n            return;\n        }\n        skip();",
+        );
+        let text = done(&text).replace(
+            "async fn check(&self, actor: &Actor, id: u64) -> Result<(), AppError>",
+            "async fn check(&self, actor: &Actor, id: u64)",
+        );
+        let text = text.replacen(" -> Result<(), AppError>", "", 1);
+        (problems(&[("get_invoice", &text)]).len(), text)
+    };
+    for (after, refused) in [
+        ("#[cfg(test)]\n        skip();", 0),
+        ("#[cfg(test)]\n        let seen = id;", 0),
+        ("#[cfg(unix)]\n        skip();", 1),
+        ("skip();", 1),
+    ] {
+        for call in [
+            "self.check(actor, id).await;",
+            "{\n            self.check(actor, id).await\n        }",
+        ] {
+            let (found, text) = nothing(&format!("{call}\n        {after}"));
+            assert_eq!(found, refused, "{text}");
+        }
     }
 }
 
@@ -2714,6 +2868,27 @@ fn a_call_of_a_function_that_answers_a_refusal_with_an_ok_counts_only_where_that
              }\n        LOADED",
             false,
         ),
+        // Beside another that it ends with, before it or after it.
+        (
+            "ASKED?;\n        if ASKED.is_err() {\n            return Ok(());\n        }\n        \
+             LOADED",
+            false,
+        ),
+        (
+            "ASKED?;\n        match ASKED {\n            Ok(()) => LOADED,\n            Err(_) => \
+             Ok(()),\n        }",
+            false,
+        ),
+        (
+            "if ASKED.is_err() {\n            return Ok(());\n        }\n        \
+             self.seen(id).await?;\n        ASKED",
+            false,
+        ),
+        (
+            "ASKED?;\n        async {\n            if ASKED.is_err() {\n                return \
+             Ok(());\n            }\n            LOADED\n        }\n        .await",
+            false,
+        ),
         // One that ends with it, or whose caller learns of it as an error.
         ("ASKED", true),
         ("ASKED?;\n        LOADED", true),
@@ -2772,6 +2947,18 @@ fn a_call_of_a_function_that_answers_a_refusal_with_an_ok_counts_only_where_that
             "let mut errors = vec![late()];\n        let _ = match ASKED {\n            Ok(()) => \
              {\n                errors.clear();\n                Ok(())\n            \
              }\n            Err(_) => Ok(()),\n        };\n        answer(errors)",
+            true,
+        ),
+        // One that ends with one refusal, and beside it only looks at another,
+        // or spawns what answers it so.
+        (
+            "ASKED?;\n        let every = ASKED.is_ok();\n        self.list(id, every).await",
+            true,
+        ),
+        (
+            "ASKED?;\n        spawn(async move {\n            if ASKED.is_err() \
+             {\n                return Ok(());\n            }\n            LOADED\n        \
+             });\n        LOADED",
             true,
         ),
         // One of two asks, of which either will do.
@@ -2837,6 +3024,20 @@ fn a_call_of_a_function_that_answers_a_refusal_with_an_ok_counts_only_where_that
             let found = problems(&[("get_invoice", &text)]);
             assert_eq!(found.len(), usize::from(!hands_on), "{text}{found:#?}");
         }
+    }
+    // One that keeps from its caller what another function answers, beside an
+    // ask that it ends with, may do without that function's work.
+    let remind = format!(
+        "impl GetInvoice {{\n    async fn remind(&self, actor: &Actor, id: u64) -> Result<(), \
+         AppError> {{\n        {ASK}\n    }}\n}}\n"
+    );
+    let calls = done("self.check(actor, id).await?;\n        LOADED");
+    for (ask, refused) in [("ASKED?;\n        ", 0), ("", 1)] {
+        let check = "if self.remind(actor, id).await.is_err() {\n            return Ok(());\n        \
+                     }\n        LOADED";
+        let text = use_case(&calls, &done(&format!("{ask}{check}"))) + &remind;
+        let found = problems(&[("get_invoice", &text)]);
+        assert_eq!(found.len(), refused, "{text}{found:#?}");
     }
     // One in an `async` block whose error alone the use case takes.
     for (block, tells) in [
@@ -3615,6 +3816,8 @@ fn a_method_of_the_authorizers_name_that_a_trait_gives_a_pointer_to_it_comes_fir
          {REQUEST}).await"
     );
     let by_path = format!("Authorizer::authorize(&*self.authorizer, actor, {REQUEST}).await");
+    let in_a_const = |items: &str| format!("const _: () = {{\n{items}}};\n");
+    let in_a_body = |items: &str| format!("pub fn stubs() {{\n{items}}}\n");
     let paths = [
         "",
         "shared/kernel/src/lib.rs",
@@ -3715,6 +3918,60 @@ fn a_method_of_the_authorizers_name_that_a_trait_gives_a_pointer_to_it_comes_fir
         (
             declared("authorize") + &of("impl<G: ?Sized> Quiet for Pin<Arc<G>>"),
             true,
+        ),
+        // In a block, for a pointer as well as for a type of its own.
+        (
+            declared("authorize") + &in_a_const(&of("impl<T: ?Sized> Quiet for T")),
+            true,
+        ),
+        (
+            provided("authorize") + &in_a_const("impl<T: ?Sized> Quiet for T {}\n"),
+            true,
+        ),
+        (
+            in_a_const(&(provided("authorize") + "impl<T: ?Sized> Quiet for T {}\n")),
+            true,
+        ),
+        (
+            in_a_body(&(provided("authorize") + "impl Quiet for Arc<dyn Authorizer> {}\n")),
+            true,
+        ),
+        (
+            in_a_const(&format!(
+                "mod inner {{\n{}impl<T: ?Sized> Quiet for T {{}}\n}}\n",
+                provided("authorize")
+            )),
+            true,
+        ),
+        (
+            in_a_const(&(provided("authorize_each") + "impl<T: ?Sized> Quiet for T {}\n")),
+            false,
+        ),
+        (
+            declared("authorize")
+                + &in_a_body(&("struct Cards;\n".to_owned() + &of("impl Quiet for Cards"))),
+            false,
+        ),
+        (
+            provided("authorize") + &in_a_body("struct Cards;\nimpl Quiet for Cards {}\n"),
+            false,
+        ),
+        (
+            in_a_body(&(provided("authorize") + "struct Cards;\nimpl Quiet for Cards {}\n")),
+            false,
+        ),
+        (
+            in_a_body(&("struct AllowAll;\n".to_owned() + &of("impl Authorizer for AllowAll"))),
+            false,
+        ),
+        // One of its own beside another's that a pointer has.
+        (
+            in_a_body(&format!(
+                "trait Checked {{\n    fn checked(&self) {{}}\n}}\nimpl<T> Checked for T \
+                 {{}}\n{}struct Cards;\nimpl Quiet for Cards {{}}\n",
+                provided("authorize")
+            )),
+            false,
         ),
         (declared("authorize"), false),
         (provided("authorize"), false),
