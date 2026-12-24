@@ -6,7 +6,7 @@
 
 use kernel::AppError;
 use sqlx::PgPool;
-use users_domain::{UserId, UserRepository};
+use users_domain::{Email, UserId, UserRepository};
 use users_infrastructure::PgUserRepository;
 use uuid::Uuid;
 
@@ -24,25 +24,69 @@ mod postgres {
     #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_name_that_an_earlier_release_stored_still_loads(pool: PgPool) {
-        // Earlier releases accepted U+2028 and U+2029 inside a name.
+        for (stored, read) in [
+            // Earlier releases accepted U+2028 and U+2029 inside a name, and
+            // kept the characters that control the direction of text.
+            ("Ada\u{2028}Lovelace", "Ada Lovelace"),
+            ("Ada\u{202e}", "Ada"),
+            ("\u{202e}", "\u{fffd}"),
+        ] {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO users.users (id, email, name, created_at) \
+                 VALUES ($1, $1 || '@example.com', $2, now())",
+            )
+            .bind(id)
+            .bind(stored)
+            .execute(&pool)
+            .await
+            .expect("insert a row as an earlier release could");
+
+            let user = PgUserRepository::new(pool.clone())
+                .find_by_id(UserId::from_uuid(id))
+                .await
+                .expect("the row loads")
+                .expect("the user is found");
+
+            assert_eq!(user.name().as_str(), read);
+        }
+    }
+
+    #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_address_that_an_earlier_release_stored_still_loads(pool: PgPool) {
+        // Earlier releases accepted invisible characters inside an address,
+        // such as this zero-width space.
+        let stored = "ada\u{200b}@example.com";
         let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO users.users (id, email, name, created_at) \
-             VALUES ($1, 'ada@example.com', $2, now())",
+             VALUES ($1, $2, 'Ada', now())",
         )
         .bind(id)
-        .bind("Ada\u{2028}Lovelace")
+        .bind(stored)
         .execute(&pool)
         .await
         .expect("insert a row as an earlier release could");
+        let users = PgUserRepository::new(pool);
 
-        let user = PgUserRepository::new(pool)
+        let user = users
             .find_by_id(UserId::from_uuid(id))
             .await
             .expect("the row loads")
             .expect("the user is found");
+        let found = users
+            .find_by_email(&Email::from_stored(stored).expect("an account may have it"))
+            .await
+            .expect("the row loads by its address too");
+        let page = users
+            .list(kernel::PageRequest::first(10).expect("a page"))
+            .await
+            .expect("the page that holds the row loads");
 
-        assert_eq!(user.name().as_str(), "Ada Lovelace");
+        assert_eq!(user.email().as_str(), stored);
+        assert_eq!(found.as_ref(), Some(&user));
+        assert_eq!(page.items(), [user]);
     }
 
     /// Postgres's detail quotes the row that broke a unique constraint, and
