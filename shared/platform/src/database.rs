@@ -297,34 +297,38 @@ pub enum Lending {
     MixedStatements,
 }
 
-/// How connections to `pool`'s database reach Postgres. Fails when the
-/// database does not answer, as [`ping`] does, or leaves one of two
-/// connections at once without an answer for as long as `pool` waits for a
-/// connection, as a pooler in session mode does with only one left.
+/// How connections to `pool`'s database reach Postgres, and at which
+/// isolation level one of them runs a transaction that names none, where that
+/// is not `READ COMMITTED` (ADR 0130). Fails when the database does not
+/// answer, as [`ping`] does, or leaves one of two connections at once without
+/// an answer for as long as `pool` waits for a connection, as a pooler in
+/// session mode does with only one left.
 ///
 /// `pool` must be new: each connection here is a new one of it, and does not
 /// go back. One stays, while eight others come and go. So many come since
 /// several poolers may share one address: of nine connections to eight
 /// poolers, two reach the same one.
-pub async fn lending(pool: &PgPool) -> Result<Lending, sqlx::Error> {
+pub async fn lending(pool: &PgPool) -> Result<(Lending, Option<String>), sqlx::Error> {
     let mut stays = Client::connect(pool).await?;
-    let lending = stays.lending().await?;
+    let (lending, mut isolation) = stays.lending().await?;
     if lending == Lending::MixedStatements {
-        return Ok(lending);
+        return Ok((lending, None));
     }
     for _ in 1..=8 {
         let mut visitor = Client::connect(pool).await?;
         for client in [&mut visitor, &mut stays] {
             // An answer that differs comes from another of several poolers at
             // the address, and one of the two passes sqlx's names on.
-            if client.lending().await? != lending {
-                return Ok(Lending::MixedStatements);
+            let (again, level) = client.lending().await?;
+            if again != lending {
+                return Ok((Lending::MixedStatements, None));
             }
+            isolation = isolation.or(level);
         }
         visitor.leave().await;
     }
     stays.leave().await;
-    Ok(lending)
+    Ok((lending, isolation))
 }
 
 /// One of the connections of [`lending`], with a statement of its own.
@@ -349,22 +353,26 @@ impl Client {
     }
 
     /// Runs the statement, and says what its answer shows.
-    async fn lending(&mut self) -> Result<Lending, sqlx::Error> {
+    async fn lending(&mut self) -> Result<(Lending, Option<String>), sqlx::Error> {
         self.ran += 1;
         let mark = self.mark;
         // Whose statement ran, how many statements the session ran, this one
-        // included, since each run takes a generic plan or a custom one, and
-        // by which name the session knows it. The mark is part of the text,
-        // since a value would come with whichever statement ran.
+        // included, since each run takes a generic plan or a custom one, the
+        // isolation level there, and by which name the session knows the
+        // statement. The mark is part of the text, since a value would come
+        // with whichever statement ran.
         let sql = format!(
-            "SELECT concat('{mark} ', sum(generic_plans + custom_plans), ' ', \
+            "SELECT concat('{mark}|', sum(generic_plans + custom_plans), '|', \
+             current_setting('default_transaction_isolation'), '|', \
              max(name) FILTER (WHERE statement LIKE '%{mark}%')) FROM pg_prepared_statements"
         );
 
         let answer = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql));
         match timeout(self.patience, answer.fetch_one(&mut self.connection)).await {
             Ok(Ok(answer)) => Ok(self.shown_by(&answer)),
-            Ok(Err(err)) if comes_of_another_statement(&err) => Ok(Lending::MixedStatements),
+            Ok(Err(err)) if comes_of_another_statement(&err) => {
+                Ok((Lending::MixedStatements, None))
+            }
             Ok(Err(err)) => Err(err),
             Err(_) => Err(sqlx::Error::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -377,20 +385,23 @@ impl Client {
         }
     }
 
-    fn shown_by(&self, answer: &str) -> Lending {
-        let mut words = answer.splitn(3, ' ');
-        let mut word = || words.next().unwrap_or_default();
-        let (mark, ran, name) = (word(), word(), word());
+    fn shown_by(&self, answer: &str) -> (Lending, Option<String>) {
+        let mut parts = answer.splitn(4, '|');
+        let mut part = || parts.next().unwrap_or_default();
+        let (mark, ran, level, name) = (part(), part(), part(), part());
         if mark != self.mark.to_string() {
-            return Lending::MixedStatements;
+            return (Lending::MixedStatements, None);
         }
-        match name {
+        let lending = match name {
             "sqlx_s_1" if ran == self.ran.to_string() => Lending::Sessions,
             // What a pooler adds to sqlx's name may be the same for every
             // client, and a session lists no statement without a name.
             _ if name.contains("sqlx_s_") || name.is_empty() => Lending::MixedStatements,
             _ => Lending::Transactions,
-        }
+        };
+        // Postgres runs the second as the first.
+        let committed = matches!(level, "read committed" | "read uncommitted");
+        (lending, (!committed).then(|| level.to_owned()))
     }
 
     /// Closes the connection. It answered all it was asked, so an error now
@@ -1074,8 +1085,8 @@ mod tests {
     use uuid::Uuid;
 
     use crate::testing::pooler::{
-        GIVES_UP, GONE, Lend, NO_ROW, NO_TEXT, NONE_LEFT, Names, OTHERS, TAKES_A_VALUE, USED,
-        pooler,
+        GIVES_UP, GONE, Lend, NO_ROW, NO_TEXT, NONE_LEFT, Names, OTHERS, SERIALIZABLE,
+        TAKES_A_VALUE, USED, pooler,
     };
 
     use super::*;
@@ -1452,8 +1463,34 @@ mod tests {
         ] {
             let pool = pool(&pooler(lend, names).await, NonZeroU32::MIN).unwrap();
 
-            assert_eq!(lending(&pool).await.unwrap(), expected);
+            assert_eq!(lending(&pool).await.unwrap(), (expected, None));
         }
+    }
+
+    /// The first client asks first, in two round trips, and last, in the
+    /// 26th. Eight others ask once each.
+    #[tokio::test]
+    async fn one_answer_at_another_isolation_level_shows() {
+        let first: Lend = |client, trip| if trip < 2 { SERIALIZABLE } else { client };
+        let last: Lend = |client, trip| if trip == 25 { SERIALIZABLE } else { client };
+        let last_visitors: Lend = |client, _| if client == 8 { SERIALIZABLE } else { client };
+        for lend in [first, last, last_visitors] {
+            let pool = pool(&pooler(lend, Names::KeptApart).await, NonZeroU32::MIN).unwrap();
+
+            let level = Some("serializable".to_owned());
+            assert_eq!(
+                lending(&pool).await.unwrap(),
+                (Lending::Transactions, level)
+            );
+        }
+
+        // That statements mix comes first: it does more harm.
+        let one_for_all: Lend = |_, _| SERIALIZABLE;
+        let pool = pool(&pooler(one_for_all, Names::PassedOn).await, NonZeroU32::MIN).unwrap();
+        assert_eq!(
+            lending(&pool).await.unwrap(),
+            (Lending::MixedStatements, None)
+        );
     }
 
     /// Each client has a connection of its own, but for one round trip: the
@@ -1495,7 +1532,10 @@ mod tests {
         ] {
             let pool = pool(&pooler(lend, Names::PassedOn).await, NonZeroU32::MIN).unwrap();
 
-            assert_eq!(lending(&pool).await.unwrap(), Lending::MixedStatements);
+            assert_eq!(
+                lending(&pool).await.unwrap(),
+                (Lending::MixedStatements, None)
+            );
         }
     }
 

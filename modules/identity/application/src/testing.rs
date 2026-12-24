@@ -6,6 +6,7 @@ use std::{
     fmt,
     net::{IpAddr, Ipv4Addr},
     num::NonZeroU32,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -17,7 +18,7 @@ use async_trait::async_trait;
 use identity_contracts::TokenRevocation;
 use identity_domain::{
     AccessClaims, Account, Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter,
-    ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, Limit, Password,
+    Credential, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, Limit, Password,
     PasswordHash, PasswordHasher, PrincipalGrants, RefreshToken, RefreshTokenRepository,
     RevokedTokens, SecretToken, SessionId, TokenHash, UserAccounts,
     jobs::{LIST_REVOKED_TOKENS, RevocationToList},
@@ -48,6 +49,11 @@ pub const ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
 
 /// Another address than [`ADDRESS`].
 pub const OTHER_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+
+/// A hash of [`PASSWORD`] made with twice the memory that the harness's
+/// hasher works with, as one stored before a project changed its settings.
+pub const HASH_WITH_OTHER_SETTINGS: &str = "$argon2id$v=19$m=16,t=1,p=1$O9Gt4wVJOBUqSyYy+FBIKg\
+     $z/3pUH5POOuzVClnxV5ocuGpl5ce5opDYaM9j7IT2/Q";
 
 /// `max` attempts in 15 minutes.
 pub fn limit(max: u32) -> Option<Limit> {
@@ -89,8 +95,90 @@ impl PasswordHasher for CountingPasswords {
         self.inner.verify(password, hash).await
     }
 
+    fn needs_rehash(&self, hash: &PasswordHash) -> bool {
+        self.inner.needs_rehash(hash)
+    }
+
+    async fn try_hash(&self, password: &Password) -> Result<Option<PasswordHash>, AppError> {
+        self.count();
+        self.inner.try_hash(password).await
+    }
+
     async fn verify_decoy(&self, password: &str) -> Result<(), AppError> {
         self.count();
+        self.inner.verify_decoy(password).await
+    }
+}
+
+/// A [`PasswordHasher`] that has something else happen, once, before the
+/// `nth` password that it hashes or checks: what another request, or a job,
+/// does from start to end while the flow under test is at that step.
+pub struct InterruptedPasswords {
+    inner: Arc<dyn PasswordHasher>,
+    nth: usize,
+    work: AtomicUsize,
+    meanwhile: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+}
+
+impl InterruptedPasswords {
+    pub fn at(
+        nth: usize,
+        inner: Arc<dyn PasswordHasher>,
+        meanwhile: impl Future<Output = ()> + Send + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            nth,
+            work: AtomicUsize::new(0),
+            meanwhile: Mutex::new(Some(Box::pin(meanwhile))),
+        })
+    }
+
+    async fn next(&self) {
+        if self.work.fetch_add(1, Ordering::SeqCst) + 1 == self.nth {
+            let meanwhile = self.meanwhile.lock().unwrap().take();
+            meanwhile.expect("what happens once").await;
+        }
+    }
+}
+
+/// Fails a test whose flow never came to its `nth` password.
+impl Drop for InterruptedPasswords {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert!(
+                self.meanwhile.lock().unwrap().is_none(),
+                "the flow came to {} passwords, not to number {}",
+                self.work.load(Ordering::SeqCst),
+                self.nth,
+            );
+        }
+    }
+}
+
+#[async_trait]
+impl PasswordHasher for InterruptedPasswords {
+    async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError> {
+        self.next().await;
+        self.inner.hash(password).await
+    }
+
+    async fn verify(&self, password: &str, hash: &PasswordHash) -> Result<bool, AppError> {
+        self.next().await;
+        self.inner.verify(password, hash).await
+    }
+
+    fn needs_rehash(&self, hash: &PasswordHash) -> bool {
+        self.inner.needs_rehash(hash)
+    }
+
+    async fn try_hash(&self, password: &Password) -> Result<Option<PasswordHash>, AppError> {
+        self.next().await;
+        self.inner.try_hash(password).await
+    }
+
+    async fn verify_decoy(&self, password: &str) -> Result<(), AppError> {
+        self.next().await;
         self.inner.verify_decoy(password).await
     }
 }
@@ -821,6 +909,21 @@ impl Harness {
     /// decoys included.
     pub fn password_work(&self) -> usize {
         self.passwords.work.load(Ordering::SeqCst)
+    }
+
+    /// The hash that is stored of the user's password, if any is.
+    pub async fn password_hash(&self, user_id: Uuid) -> Option<PasswordHash> {
+        let credential = self.ports.credentials.find(user_id).await.unwrap();
+        credential.map(|credential| credential.password_hash().clone())
+    }
+
+    /// Stores `hash` in place of the one of the user's password, as if it
+    /// had been there since they signed up.
+    pub async fn put_password_hash(&self, user_id: Uuid, hash: &str) {
+        let credentials = &self.ports.credentials;
+        credentials.delete(user_id).await.unwrap();
+        let credential = Credential::new(user_id, PasswordHash::from_phc(hash), self.now);
+        assert!(credentials.insert(&credential).await.unwrap());
     }
 
     /// The harness's clock.
