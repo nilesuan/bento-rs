@@ -22,6 +22,8 @@
 //!   detaching `AdministratorAccess` from `admin` or attaching a `Deny`.
 //! - `bento dead-jobs` lists the jobs that died, and shows, retries or
 //!   deletes one ([`DeadJobs`]). It never migrates.
+//! - `bento set-rollout <feature> '<rollout>'` sets who a feature is on for
+//!   ([`SetRollout`]). It never migrates either.
 //!
 //! The wiring lives in the `server` library, so that tests build the same
 //! app. This file reads configuration, builds the adapters that it chooses
@@ -57,9 +59,9 @@ use platform::{
 };
 use server::{
     App, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, Modules, RequestCounters,
-    RequestLimits, Settings, Sweeper, Worker, check_attempt_script, check_eviction_policy,
-    check_request_script, check_revocation_reads, check_revocation_script, migrations,
-    module_names, route_limits, routes,
+    RequestLimits, SetRollout, Settings, Sweeper, Worker, check_attempt_script,
+    check_eviction_policy, check_request_script, check_revocation_reads, check_revocation_script,
+    migrations, module_names, route_limits, routes,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use uuid::Uuid;
@@ -92,6 +94,7 @@ enum Command {
     AttachPolicy { role: String, policy: String },
     DetachPolicy { role: String, policy: String },
     DeadJobs(DeadJobs),
+    SetRollout(SetRollout),
 }
 
 impl Command {
@@ -106,12 +109,12 @@ impl Command {
 
     /// Whether it applies the pending migrations as it starts: `migrate`,
     /// and, while `DATABASE_RUN_MIGRATIONS` is true, the others, but for
-    /// `migrations`, which only reads, and `dead-jobs`, which a script may
-    /// run while a deployment migrates.
+    /// `migrations`, which only reads, and `dead-jobs` and `set-rollout`,
+    /// which a script may run while a deployment migrates.
     fn migrates(&self, config: &Config) -> bool {
         match self {
             Self::Migrate => true,
-            Self::Migrations | Self::DeadJobs(_) => false,
+            Self::Migrations | Self::DeadJobs(_) | Self::SetRollout(_) => false,
             _ => config.database.run_migrations,
         }
     }
@@ -194,11 +197,12 @@ impl Command {
             Some("dead-jobs") => {
                 Self::DeadJobs(DeadJobs::from_args(args).context(DeadJobs::USAGE)?)
             }
+            Some("set-rollout") => Self::SetRollout(SetRollout::from_args(args)?),
             Some(other) => bail!(
                 "unknown command {other:?}; expected `serve` (default), `work`, `migrate`, \
                  `migrations`, `routes`, `grant-role <user-id> <role>`, \
-                 `attach-policy <role> <policy>`, `detach-policy <role> <policy>` or \
-                 `dead-jobs list|show|retry|delete`"
+                 `attach-policy <role> <policy>`, `detach-policy <role> <policy>`, \
+                 `dead-jobs list|show|retry|delete` or `set-rollout <feature> <rollout>`"
             ),
         })
     }
@@ -338,6 +342,14 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
         Command::DeadJobs(call) => {
             let modules = modules(config, &resources, &command).await?;
             let answer = call.run(&modules.jobs, config.http.request_timeout).await;
+            print!("{}", answer.map_err(Failure)?);
+            Ok(())
+        }
+        Command::SetRollout(call) => {
+            let modules = modules(config, &resources, &command).await?;
+            let answer = call
+                .run(&modules.features, config.http.request_timeout)
+                .await;
             print!("{}", answer.map_err(Failure)?);
             Ok(())
         }
