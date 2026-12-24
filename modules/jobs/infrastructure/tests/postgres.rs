@@ -1,7 +1,8 @@
 //! What only Postgres can show: its table of changes refuses to have a
 //! record edited or removed (ADR 0046), a job and its unique key end
-//! together, and what becomes of a key when the database does not answer
-//! (ADR 0086). Ignored by default, like the contract's Postgres run.
+//! together, what becomes of a key when the database does not answer (ADR
+//! 0086), and that a count stays quick (ADR 0112). Ignored by default, like
+//! the contract's Postgres run.
 
 use std::{
     sync::{
@@ -11,9 +12,10 @@ use std::{
     time::Duration,
 };
 
-use jobs_domain::{JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys};
-use jobs_infrastructure::{PgJobQueue, PgUniqueKeys};
+use jobs_domain::{DeadJobRepository, JobId, JobQueue, QueuedJob, UniqueKey, UniqueKeys};
+use jobs_infrastructure::{PgDeadJobRepository, PgJobQueue, PgUniqueKeys};
 use kernel::{Clock, ErrorKind, SystemClock, TimeDelta};
+use platform::database::{Database, PgTimestamp};
 use sqlx::{
     PgPool, PgTransaction,
     postgres::{PgPoolOptions, PgSslMode},
@@ -103,6 +105,78 @@ mod postgres {
         }
         lock.rollback().await.expect("rollback");
         assert_eq!(jobs_left(&pool).await, 0);
+    }
+
+    /// Every process counts at each export of its metrics, and most of all
+    /// needs the answer when much waits.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_count_stops_at_a_hundred_thousand_jobs_and_still_finds_the_longest_wait(
+        pool: PgPool,
+    ) {
+        let now = SystemClock.now();
+        for rows in [
+            // The one due the longest is the last to be stored.
+            "INSERT INTO jobs.jobs (id, kind, payload, run_at, attempts, enqueued_at) \
+             SELECT gen_random_uuid(), 'reports:Sweep', '{}', $1 - make_interval(secs => n), 0, $1 \
+             FROM generate_series(1, 100001) AS n",
+            "INSERT INTO jobs.dead_jobs (id, kind, payload, attempts, enqueued_at, died_at, error) \
+             SELECT gen_random_uuid(), 'reports:Sweep', '{}', 1, $1, $1, 'not found' \
+             FROM generate_series(1, 100001)",
+        ] {
+            let stored = sqlx::query(rows)
+                .bind(PgTimestamp::from(now))
+                .execute(&pool);
+            stored.await.expect("the rows");
+        }
+        // As Postgres does by itself, soon after. It then knows that nearly
+        // every job is due, and reads them in no order unless it is told to.
+        let analyzed = sqlx::query("ANALYZE jobs.jobs").execute(&pool);
+        analyzed.await.expect("analyze");
+
+        let backlog = PgJobQueue::new(pool.clone()).backlog(now).await;
+        let dead = PgDeadJobRepository::new(pool).count().await;
+
+        let backlog = backlog.expect("backlog");
+        assert_eq!(backlog.due, 100_000);
+        let wait = backlog.longest_wait.map(|wait| wait.num_seconds());
+        assert_eq!(wait, Some(100_001), "of them all");
+        assert_eq!(dead.expect("count"), 100_000);
+    }
+
+    /// Else a migration that holds a table would hold a connection of every
+    /// process that exports metrics, for as long.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_count_gives_up_on_a_locked_table(pool: PgPool) {
+        const LOCKED: &str = "LOCK TABLE jobs.jobs, jobs.dead_jobs IN ACCESS EXCLUSIVE MODE";
+        let lock = hold(&pool, LOCKED).await;
+        let within = Duration::from_secs(5);
+
+        let queue = PgJobQueue::new(pool.clone());
+        let backlog = tokio::time::timeout(within, queue.backlog(SystemClock.now()));
+        assert!(backlog.await.expect("it ends").is_err());
+        let store = PgDeadJobRepository::new(pool);
+        let dead = tokio::time::timeout(within, store.count());
+        assert!(dead.await.expect("it ends").is_err());
+
+        lock.rollback().await.expect("rollback");
+        assert_eq!(store.count().await.expect("count"), 0, "it answers again");
+    }
+
+    /// A replica may lag, and would show jobs that have run since as jobs
+    /// that wait. The dead ones are for people, who list them there too.
+    #[sqlx::test(migrator = "jobs_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_backlog_is_read_from_the_writer_and_the_dead_jobs_from_a_replica(pool: PgPool) {
+        let gone = PgPoolOptions::new().connect_lazy_with((*pool.connect_options()).clone());
+        gone.close().await;
+
+        let queue = PgJobQueue::new(Database::new(pool.clone(), gone.clone()));
+        let backlog = queue.backlog(SystemClock.now()).await;
+        assert_eq!(backlog.expect("from the writer").due, 0);
+        let store = PgDeadJobRepository::new(Database::new(gone, pool));
+        assert_eq!(store.count().await.expect("from the replica"), 0);
     }
 
     async fn jobs_left(pool: &PgPool) -> i64 {

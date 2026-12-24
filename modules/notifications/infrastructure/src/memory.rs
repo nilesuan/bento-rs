@@ -7,7 +7,7 @@ use std::{
 use async_trait::async_trait;
 use kernel::{AppError, TimeDelta, Timestamp};
 use notifications_domain::{
-    Claim, DeliveryHold, Message, Notification, NotificationId, NotificationRepository,
+    Backlog, Claim, DeliveryHold, Message, Notification, NotificationId, NotificationRepository,
     NotificationStatus,
 };
 use tokio::sync::OwnedMutexGuard;
@@ -285,5 +285,21 @@ impl NotificationRepository for InMemoryNotificationRepository {
         drop(notifications);
         self.forget_locks(settled.iter().map(|(_, id)| *id));
         Ok(settled.len() as u64)
+    }
+
+    async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError> {
+        let pending: Vec<Timestamp> = self
+            .notifications
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|stored| stored.status() == NotificationStatus::Pending)
+            .map(Notification::created_at)
+            .collect();
+        let first = pending.iter().min();
+        Ok(Backlog {
+            pending: pending.len() as u64,
+            longest_wait: first.map_or(TimeDelta::zero(), |first| now - *first),
+        })
     }
 }
