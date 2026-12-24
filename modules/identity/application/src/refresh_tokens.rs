@@ -114,17 +114,15 @@ impl PresentedTokens {
             .revoke_session(token.session_id(), now)
             .await;
         log_used_twice(self.flow, reason, &ended);
-        let sessions = [token.session_id()];
-        if !ended? {
-            // By another request, which listed its access tokens or queued a
-            // job that lists them.
-            return self.revocations.list_again(&sessions).await;
-        }
+        // Whether or not this call ended it: one that did so at the same
+        // moment may be dropped before it lists the access tokens, or queues
+        // a job that does.
+        ended?;
         self.revocations
             .revoke(
                 RevocationFlow::RefreshTokenReuse,
                 token.user_id(),
-                &sessions,
+                &[token.session_id()],
             )
             .await
     }
@@ -332,20 +330,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_call_that_ended_the_session_queues_a_job_while_the_list_refuses() {
+    async fn a_call_queues_a_job_though_another_ended_the_session_at_the_same_moment() {
         for flow in ["refresh", "sign_out"] {
             let harness = Harness::new();
             let ada = harness.sign_up("ada@example.com").await;
+
+            // The other is dropped once it has ended the session, so it
+            // neither lists the access tokens nor queues a job that does.
             let list = harness.refusing_writes();
-
-            // Another request ends the session just before this one would,
-            // and queues the job.
-            let accounts = interrupted(&harness, Meanwhile::Ends, list.clone());
+            let accounts = interrupted(&harness, Meanwhile::Ends, list);
             let failed = present(&accounts, flow, &ada.refresh_token).await;
-
             assert_eq!(failed.unwrap_err().kind(), ErrorKind::Internal, "{flow}");
-            assert_eq!(list.sessions().len(), 1, "it tried the list at once");
-            assert_eq!(harness.revocations_to_list(), [], "{flow}");
+            assert!(harness.works(&ada.access_token).await, "not listed yet");
+
+            harness.run_listing_jobs().await;
+
+            assert!(!harness.works(&ada.access_token).await, "{flow}");
         }
     }
 

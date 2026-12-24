@@ -16,8 +16,9 @@ use crate::{
 /// ends nothing, even while its session goes on with a newer token.
 ///
 /// A token that was used before ends its session as any other does, and is
-/// logged as it is at a refresh, since someone may have a copy of it: a
-/// thief who refreshed first leaves its user such a one (ADR 0133).
+/// logged as it is at a refresh, since someone may have a copy of it: once
+/// a thief has refreshed, the token that the user still has is a used one
+/// (ADR 0133).
 ///
 /// The refresh tokens first, which need only the database: while the list
 /// of revoked tokens cannot answer, the session can no longer refresh, the
@@ -52,16 +53,19 @@ impl SignOut {
             return Ok(());
         };
         let now = self.clock.now();
+        // Read before the change: a token of a session that has ended is
+        // revoked, as each of its tokens is.
+        let found = token.state(now);
         let ended = self
             .refresh_tokens
             .revoke_session(token.session_id(), now)
             .await;
-        // As it was found, before its session ended.
-        if token.state(now) == RefreshTokenState::Used {
+        if found == RefreshTokenState::Used {
             log_used_twice(RevocationFlow::SignOut.as_str(), USED_BEFORE, &ended);
         }
+        ended?;
         let sessions = [token.session_id()];
-        if !ended? {
+        if found == RefreshTokenState::Revoked {
             // By an earlier sign-out, or another flow, which listed its
             // access tokens or queued a job that lists them.
             return self.revocations.list_again(&sessions).await;

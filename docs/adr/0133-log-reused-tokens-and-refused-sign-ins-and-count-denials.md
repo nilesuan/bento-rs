@@ -5,7 +5,6 @@
 - Amends [0017](0017-observability.md): a refresh token used twice, a refused sign-in and a denial are recorded
 - Amends [0071](0071-ask-about-each-item-a-list-returns.md): `PolicyAuthorizer` decides a whole page with one read of the policies in `first_denied`, which `authorize_each` asks, no longer in an `authorize_each` of its own
 - Amends [0080](0080-check-that-use-cases-authorize.md): so `PolicyAuthorizer` names its exception for `decide` and `first_denied`
-- Amends [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md): a sign-out and a reused refresh token tell from what `revoke_session` answers whether their call ended the session, and queue a job only then
 
 ## Context
 
@@ -54,13 +53,12 @@ Alternatives for where denials are counted:
 
 ## Consequences
 
-- A project can alert on a refresh token used twice, and find its request by the trace or the `request_id` that the event is logged in. It is no proof of theft: a client that refreshes twice at once, or that lost the answer to a refresh and sends the old token again, causes one too.
-- That there is no event does not prove that there was no theft. A thief who signs out ends the session first, and the user's token that comes back then logs nothing. Nor does a request that is dropped after its session has ended and before it logs, as when its client disconnects, and no later one does in its place.
+- A project can alert on a refresh token used twice, and find its request by the trace or the `request_id` that the event is logged in. It is no proof of theft: a client that refreshes twice at once, that signs out while it refreshes, or that lost the answer to a refresh and sends the old token again, causes one too.
+- That there is no event does not prove that there was no theft. A thief who signs out ends the session first, and the user's token that comes back then logs nothing. Nor does a sign-out that read its token just before a refresh used it. Nor does a request that is dropped after its session has ended and before it logs, as when its client disconnects, and no later one logs in its place.
 - However many sign-ins are refused, their events are at most three every 5 seconds from each process. One event says that there were some, never how many: the metrics say that.
 - Its `reason` tells who reads the log whether an email has an account, if they know which sign-in it is of, such as one that they sent themselves. A caller who cannot read the log learns nothing new.
 - `access.denials` has at most three series for each action in each process: 162 for the template's 54 actions, and far fewer in practice, since a series exists only once someone was denied.
-- Nothing says who was refused, or from where. That takes the proxy's logs, matched by time or by `x-request-id`. A project that must know keeps an audit log of its own, whose store it protects as it does the accounts.
+- None of the three says who was refused, or from where. That takes the proxy's logs, matched by time or by `x-request-id`. One older event does name the user of a token used twice: while the list of revoked access tokens cannot be written, `a revocation could not be listed; …` has their id, and the same `request_id` ([ADR 0093](0093-list-revoked-tokens-later-when-the-list-cannot.md)). A project that must know keeps an audit log of its own, whose store it protects as it does the accounts.
 - Behind an identity provider, this server signs nobody in and issues no refresh token: only the denials are left. The provider's own logs have the rest.
 - An `Authorizer` that a project wrote with `decide` alone needs no change. One with an `authorize_each` of its own gives `first_denied` in its place: `kernel::denied`, which such a method returned, is no longer public, since each method that makes that error also has to record the denial.
-- Of the requests that bring a used token at the same moment, only the one that ended its session queues a job while the list of revoked access tokens cannot be written, as [ADR 0093](0093-list-revoked-tokens-later-when-the-list-cannot.md) has it for a client that tries again. Before, each of them could.
-- Not changed: older events that whoever calls can cause still log each time. They are `too many attempts: refused`, past a limit on attempts, which a flood can repeat (#380); `client credentials refused`, with the client id that was sent, within that limit; and, of a request, that its good token has no account, that its provider does not say whether a new user's address is confirmed, and that its address header holds no address.
+- Not changed: older events that whoever calls can cause still log each time. Among them are `too many attempts: refused`, past a limit on attempts, which a flood can repeat (#380); `client credentials refused`, with the client id that was sent, within that limit; `the request failed`, for a request that runs out of time, as when its client sends the body slowly; and, of a request, that its good token has no account, that its provider does not say whether a new user's address is confirmed, and that its address header holds no address.
