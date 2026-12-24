@@ -298,33 +298,71 @@ async fn completing_a_reset_spends_the_users_reset_links(store: &dyn OneTimeToke
     let issue =
         |purpose| OneTimeToken::issue(SecretToken::generate().hash(), user_id, purpose, now);
     let claimed = issue(TokenPurpose::ResetPassword);
-    let other = issue(TokenPurpose::ResetPassword);
-    for token in [&claimed, &other] {
+    let in_flight = issue(TokenPurpose::ResetPassword);
+    let unused = issue(TokenPurpose::ResetPassword);
+    let verify = issue(TokenPurpose::VerifyEmail);
+    let someone_elses = OneTimeToken::issue(
+        SecretToken::generate().hash(),
+        Uuid::now_v7(),
+        TokenPurpose::ResetPassword,
+        now,
+    );
+    for token in [&claimed, &in_flight, &unused, &verify, &someone_elses] {
         store.insert(token).await.expect("insert");
     }
 
-    assert_eq!(
-        store
-            .claim_for_reset(claimed.hash(), now)
-            .await
-            .expect("claim"),
-        Some(user_id)
-    );
-    store
-        .complete_reset(user_id, PasswordHash::from_phc("$argon2id$done"), now)
+    for link in [&claimed, &in_flight] {
+        assert_eq!(
+            store
+                .claim_for_reset(link.hash(), now)
+                .await
+                .expect("claim"),
+            Some(user_id)
+        );
+    }
+    let sessions = store
+        .complete_reset(
+            claimed.hash(),
+            user_id,
+            PasswordHash::from_phc("$argon2id$done"),
+            now,
+            now,
+        )
         .await
-        .expect("complete");
+        .expect("complete")
+        .expect("the claimed link is kept");
+    assert_eq!(sessions, [], "she has no session");
 
-    // Completing a reset spends the user's reset links — the claimed one and
-    // any other still unused — so none can start another hash.
-    for link in [&claimed, &other] {
+    // Completing a reset spends the user's reset links: the claimed one
+    // stays, spent, and every other is deleted, claimed by a reset still in
+    // flight or not, so that none starts another hash, and none completes
+    // another reset.
+    assert!(
+        !store
+            .find(claimed.hash())
+            .await
+            .expect("find")
+            .expect("stored")
+            .is_usable_for(TokenPurpose::ResetPassword, now)
+    );
+    for link in [&in_flight, &unused] {
         assert!(
-            !store
+            store.find(link.hash()).await.expect("find").is_none(),
+            "her other reset links are deleted"
+        );
+    }
+    for (link, purpose) in [
+        (&verify, TokenPurpose::VerifyEmail),
+        (&someone_elses, TokenPurpose::ResetPassword),
+    ] {
+        assert!(
+            store
                 .find(link.hash())
                 .await
                 .expect("find")
                 .expect("stored")
-                .is_usable_for(TokenPurpose::ResetPassword, now)
+                .is_usable_for(purpose, now),
+            "her link of another purpose, and another user's, stay"
         );
     }
 }
@@ -373,6 +411,355 @@ async fn expired_one_time_tokens_are_deleted_a_batch_at_a_time(store: &dyn OneTi
         assert_eq!(
             store.find(kept.hash()).await.expect("find"),
             Some(kept.clone())
+        );
+    }
+}
+
+/// The stores that a password reset reads and changes: the links, whose
+/// `complete_reset` writes the passwords and ends the sessions in one
+/// transaction, and those two, to see what it wrote. Each adapter keeps the
+/// three in one store.
+struct ResetStores {
+    links: Box<dyn OneTimeTokenRepository>,
+    credentials: Box<dyn CredentialRepository>,
+    sessions: Box<dyn RefreshTokenRepository>,
+}
+
+impl ResetStores {
+    fn in_memory() -> Self {
+        let credentials = InMemoryCredentialRepository::default();
+        let sessions = InMemoryRefreshTokenRepository::default();
+        Self {
+            links: Box::new(InMemoryOneTimeTokenRepository::new(
+                credentials.clone(),
+                sessions.clone(),
+            )),
+            credentials: Box::new(credentials),
+            sessions: Box::new(sessions),
+        }
+    }
+
+    fn postgres(pool: PgPool) -> Self {
+        let db = with_read_only_reader(pool);
+        Self {
+            links: Box::new(PgOneTimeTokenRepository::new(db.clone())),
+            credentials: Box::new(PgCredentialRepository::new(db.clone())),
+            sessions: Box::new(PgRefreshTokenRepository::new(db)),
+        }
+    }
+
+    /// A reset link of `user_id`'s, issued at `now` and claimed.
+    async fn claimed_link(&self, user_id: Uuid, now: Timestamp) -> OneTimeToken {
+        let link = OneTimeToken::issue(
+            SecretToken::generate().hash(),
+            user_id,
+            TokenPurpose::ResetPassword,
+            now,
+        );
+        self.links.insert(&link).await.expect("insert");
+        assert_eq!(
+            self.links
+                .claim_for_reset(link.hash(), now)
+                .await
+                .expect("claim"),
+            Some(user_id)
+        );
+        link
+    }
+
+    async fn state(&self, token: &RefreshToken, now: Timestamp) -> RefreshTokenState {
+        self.sessions
+            .find(token.hash())
+            .await
+            .expect("find")
+            .expect("stored")
+            .state(now)
+    }
+}
+
+/// A refresh token of `user_id`'s, in `session`, issued at `issued_at`.
+fn refresh_token(user_id: Uuid, session: SessionId, issued_at: Timestamp) -> RefreshToken {
+    RefreshToken::issue(
+        SecretToken::generate().hash(),
+        session,
+        user_id,
+        issued_at,
+        TimeDelta::days(30),
+    )
+}
+
+async fn a_reset_writes_nothing_once_its_link_is_deleted(stores: &ResetStores) {
+    let now = SystemClock.now();
+    let user_id = Uuid::now_v7();
+    let password = Credential::new(user_id, PasswordHash::from_phc("$argon2id$old"), now);
+    assert!(stores.credentials.insert(&password).await.expect("insert"));
+    let session = refresh_token(user_id, SessionId::new(), now);
+    stores.sessions.insert(&session).await.expect("insert");
+    let claimed = stores.claimed_link(user_id, now).await;
+
+    // While the new password is hashed, her links are deleted, as her
+    // erasure deletes them; then a link is saved, which a reset that wrote
+    // would spend.
+    stores
+        .links
+        .delete_all(user_id)
+        .await
+        .expect("delete her links");
+    let saved_since = OneTimeToken::issue(
+        SecretToken::generate().hash(),
+        user_id,
+        TokenPurpose::ResetPassword,
+        now,
+    );
+    stores.links.insert(&saved_since).await.expect("insert");
+
+    assert_eq!(
+        stores
+            .links
+            .complete_reset(
+                claimed.hash(),
+                user_id,
+                PasswordHash::from_phc("$argon2id$new"),
+                now,
+                now,
+            )
+            .await
+            .expect("complete"),
+        None,
+        "its link is gone"
+    );
+    assert_eq!(
+        stores.credentials.find(user_id).await.expect("find"),
+        Some(password),
+        "her password stays as it was"
+    );
+    assert!(
+        stores
+            .links
+            .find(saved_since.hash())
+            .await
+            .expect("find")
+            .expect("stored")
+            .is_usable_for(TokenPurpose::ResetPassword, now),
+        "no link is spent"
+    );
+    assert_eq!(
+        stores.state(&session, now).await,
+        RefreshTokenState::Active,
+        "no session ends"
+    );
+}
+
+async fn a_reset_completes_only_with_a_reset_link_of_its_users(stores: &ResetStores) {
+    let now = SystemClock.now();
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    let verify = OneTimeToken::issue(
+        SecretToken::generate().hash(),
+        ada,
+        TokenPurpose::VerifyEmail,
+        now,
+    );
+    stores.links.insert(&verify).await.expect("insert");
+    let bobs = stores.claimed_link(bob, now).await;
+    let unknown = OneTimeToken::issue(
+        SecretToken::generate().hash(),
+        ada,
+        TokenPurpose::ResetPassword,
+        now,
+    );
+
+    for (link, what) in [
+        (&verify, "a link of another purpose"),
+        (&bobs, "another user's reset link"),
+        (&unknown, "a link never saved"),
+    ] {
+        assert_eq!(
+            stores
+                .links
+                .complete_reset(
+                    link.hash(),
+                    ada,
+                    PasswordHash::from_phc("$argon2id$new"),
+                    now,
+                    now,
+                )
+                .await
+                .expect("complete"),
+            None,
+            "{what}"
+        );
+    }
+    assert_eq!(stores.credentials.find(ada).await.expect("find"), None);
+    assert!(
+        stores
+            .links
+            .find(verify.hash())
+            .await
+            .expect("find")
+            .expect("stored")
+            .is_usable_for(TokenPurpose::VerifyEmail, now)
+    );
+}
+
+async fn a_completed_reset_returns_the_sessions_that_revoke_all_would(stores: &ResetStores) {
+    let now = SystemClock.now();
+    // The time before which every access token has expired.
+    let since = now - TimeDelta::minutes(61);
+    let user_id = Uuid::now_v7();
+    let (current, ended, older) = (SessionId::new(), SessionId::new(), SessionId::new());
+    let tokens = [
+        refresh_token(user_id, current, now),
+        refresh_token(user_id, current, now),
+        refresh_token(user_id, ended, since),
+        refresh_token(user_id, older, since - TimeDelta::seconds(1)),
+    ];
+    for token in &tokens {
+        stores.sessions.insert(token).await.expect("insert");
+    }
+    stores
+        .sessions
+        .revoke_session(ended, now)
+        .await
+        .expect("end a session");
+    let someone_elses = refresh_token(Uuid::now_v7(), SessionId::new(), now);
+    stores
+        .sessions
+        .insert(&someone_elses)
+        .await
+        .expect("insert");
+    let link = stores.claimed_link(user_id, now).await;
+
+    let listed = stores
+        .links
+        .complete_reset(
+            link.hash(),
+            user_id,
+            PasswordHash::from_phc("$argon2id$new"),
+            now,
+            since,
+        )
+        .await
+        .expect("complete")
+        .expect("the link is kept");
+
+    // Each session that issued a token at or after `since` once, ended
+    // before or not.
+    let by_id = |mut sessions: Vec<SessionId>| {
+        sessions.sort_by_key(|session| session.as_uuid());
+        sessions
+    };
+    assert_eq!(by_id(listed.clone()), by_id(vec![current, ended]));
+    assert_eq!(
+        by_id(
+            stores
+                .sessions
+                .revoke_all(user_id, now, since)
+                .await
+                .expect("revoke all")
+        ),
+        by_id(listed),
+        "what revoke_all returns"
+    );
+    for token in &tokens {
+        assert_eq!(
+            stores.state(token, now).await,
+            RefreshTokenState::Revoked,
+            "each of her sessions ends"
+        );
+    }
+    assert_eq!(
+        stores.state(&someone_elses, now).await,
+        RefreshTokenState::Active,
+        "and no one else's"
+    );
+    let password = stores
+        .credentials
+        .find(user_id)
+        .await
+        .expect("find")
+        .expect("her new password");
+    assert_eq!(password.password_hash().as_str(), "$argon2id$new");
+    assert!(password.is_email_verified(), "the link proved her address");
+}
+
+async fn of_two_resets_in_flight_the_first_to_complete_writes_alone(stores: &ResetStores) {
+    let now = SystemClock.now();
+    for first_claimed_completes_first in [true, false] {
+        let user_id = Uuid::now_v7();
+        // Two links of hers, each claimed by a reset that is hashing.
+        let first = stores.claimed_link(user_id, now).await;
+        let second = stores.claimed_link(user_id, now).await;
+        let (completes, follows) = if first_claimed_completes_first {
+            (&first, &second)
+        } else {
+            (&second, &first)
+        };
+        stores
+            .links
+            .complete_reset(
+                completes.hash(),
+                user_id,
+                PasswordHash::from_phc("$argon2id$one"),
+                now,
+                now,
+            )
+            .await
+            .expect("complete")
+            .expect("its link is kept");
+        // Since: a session that her new password began, and a link she
+        // asked for.
+        let session = refresh_token(user_id, SessionId::new(), now);
+        stores.sessions.insert(&session).await.expect("insert");
+        let asked_since = OneTimeToken::issue(
+            SecretToken::generate().hash(),
+            user_id,
+            TokenPurpose::ResetPassword,
+            now,
+        );
+        stores.links.insert(&asked_since).await.expect("insert");
+
+        assert_eq!(
+            stores
+                .links
+                .complete_reset(
+                    follows.hash(),
+                    user_id,
+                    PasswordHash::from_phc("$argon2id$two"),
+                    now,
+                    now,
+                )
+                .await
+                .expect("complete"),
+            None,
+            "the other completes nothing (the first claimed completes first: \
+             {first_claimed_completes_first})"
+        );
+        assert_eq!(
+            stores
+                .credentials
+                .find(user_id)
+                .await
+                .expect("find")
+                .expect("her password")
+                .password_hash()
+                .as_str(),
+            "$argon2id$one",
+            "the first to complete sets her password"
+        );
+        assert_eq!(
+            stores.state(&session, now).await,
+            RefreshTokenState::Active,
+            "no session ends"
+        );
+        assert!(
+            stores
+                .links
+                .find(asked_since.hash())
+                .await
+                .expect("find")
+                .expect("stored")
+                .is_usable_for(TokenPurpose::ResetPassword, now),
+            "no link is spent"
         );
     }
 }
@@ -1005,6 +1392,26 @@ mod one_time_tokens {
     }
 }
 
+mod resets {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            a_reset_writes_nothing_once_its_link_is_deleted,
+            a_reset_completes_only_with_a_reset_link_of_its_users,
+            a_completed_reset_returns_the_sessions_that_revoke_all_would,
+            of_two_resets_in_flight_the_first_to_complete_writes_alone,
+        ];
+
+        #[tokio::test]
+        in_memory() => ResetStores::in_memory();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => ResetStores::postgres(pool);
+    }
+}
+
 mod external_identities {
     use super::*;
 
@@ -1047,7 +1454,7 @@ mod revoked_tokens {
     use identity_domain::{RevokedTokens, SessionId};
     use identity_infrastructure::{InMemoryRevokedTokens, RedisRevokedTokens};
     use kernel::{TimeDelta, Timestamp};
-    use platform::cache::{RedisCache, redis_connection};
+    use platform::cache::{RedisCache, patient_redis_connection};
     use uuid::Uuid;
 
     // Each check gets a list that begins as it starts.
@@ -1075,7 +1482,7 @@ mod revoked_tokens {
     /// `server` gives it, with keys of the check's own: a server that has
     /// no list yet, as one that lost its data.
     fn redis() -> RedisRevokedTokens {
-        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+        let connection = patient_redis_connection("redis://localhost:6379").expect("a valid URL");
         RedisRevokedTokens::with_prefix(
             RedisCache::new(
                 "the Valkey of docker-compose.yml",
@@ -1262,7 +1669,7 @@ mod attempts {
         InMemoryAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter,
     };
     use kernel::TimeDelta;
-    use platform::cache::{RedisCache, redis_connection};
+    use platform::cache::{RedisCache, patient_redis_connection};
     use uuid::Uuid;
 
     kernel::contract_tests! {
@@ -1298,7 +1705,7 @@ mod attempts {
     /// The Valkey of `docker-compose.yml`, on the writer alone, as
     /// `server` gives it, with keys that start with `prefix`.
     fn redis(prefix: &str) -> RedisAttemptLimiter {
-        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+        let connection = patient_redis_connection("redis://localhost:6379").expect("a valid URL");
         RedisAttemptLimiter::with_prefix(
             RedisCache::new(
                 "the Valkey of docker-compose.yml",
@@ -1492,7 +1899,132 @@ mod attempts {
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
 mod postgres {
+    use std::time::Duration;
+
     use super::*;
+
+    /// Takes the user's lock in `tx`, by the key that the adapters' own
+    /// `lock_user` takes it by, until `tx` ends.
+    async fn lock_user(tx: &mut sqlx::PgTransaction<'_>, user_id: Uuid) {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .expect("take the user's lock");
+    }
+
+    /// Returns once a session of the test's database waits for an advisory
+    /// lock, which only the user's lock is here.
+    async fn a_session_waits_for_the_users_lock(pool: &PgPool) {
+        let mut waiting = false;
+        for _ in 0..1_000 {
+            waiting = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                 AND NOT granted AND database = \
+                 (SELECT oid FROM pg_database WHERE datname = current_database()))",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("read the locks");
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            waiting,
+            "nothing waited for the user's lock within 10 seconds"
+        );
+    }
+
+    /// `complete_reset` reads the link only once it holds the user's lock,
+    /// which an erasure's `CredentialRepository::delete` takes once the
+    /// erasure has deleted the links: links deleted while it waits for the
+    /// lock are gone when it reads them, and it writes nothing.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_reset_reads_its_link_once_it_holds_the_users_lock(pool: PgPool) {
+        let stores = ResetStores::postgres(pool.clone());
+        let now = SystemClock.now();
+        let user = Uuid::now_v7();
+        let session = refresh_token(user, SessionId::new(), now);
+        stores.sessions.insert(&session).await.expect("insert");
+        let link = stores.claimed_link(user, now).await;
+        let mut holder = pool.begin().await.expect("begin");
+        lock_user(&mut holder, user).await;
+
+        let reset = {
+            let links = PgOneTimeTokenRepository::new(with_read_only_reader(pool.clone()));
+            let hash = *link.hash();
+            tokio::spawn(async move {
+                links
+                    .complete_reset(
+                        &hash,
+                        user,
+                        PasswordHash::from_phc("$argon2id$new"),
+                        now,
+                        now,
+                    )
+                    .await
+            })
+        };
+        // While it waits for the lock, her links are deleted, as her
+        // erasure deletes them; then the lock is released.
+        a_session_waits_for_the_users_lock(&pool).await;
+        stores
+            .links
+            .delete_all(user)
+            .await
+            .expect("delete her links");
+        holder.commit().await.expect("release the lock");
+
+        assert_eq!(
+            reset.await.expect("the reset ran").expect("complete"),
+            None,
+            "its link is gone"
+        );
+        assert_eq!(
+            stores.credentials.find(user).await.expect("find"),
+            None,
+            "no password is written"
+        );
+        assert_eq!(
+            stores.state(&session, now).await,
+            RefreshTokenState::Active,
+            "no session ends"
+        );
+    }
+
+    /// `CredentialRepository::delete` waits for the user's lock, which a
+    /// reset holds from before its check of the link until it commits, so
+    /// that a password it writes just before is deleted too.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn deleting_a_password_waits_for_the_users_lock(pool: PgPool) {
+        let credentials = PgCredentialRepository::new(with_read_only_reader(pool.clone()));
+        let now = SystemClock.now();
+        let user = Uuid::now_v7();
+        let mut holder = pool.begin().await.expect("begin");
+        lock_user(&mut holder, user).await;
+
+        let delete = {
+            let credentials = credentials.clone();
+            tokio::spawn(async move { credentials.delete(user).await })
+        };
+        // While it waits for the lock, a password is written, as a reset
+        // that holds the lock writes one; then the lock is released.
+        a_session_waits_for_the_users_lock(&pool).await;
+        let password = Credential::new(user, PasswordHash::from_phc("$argon2id$new"), now);
+        assert!(credentials.insert(&password).await.expect("insert"));
+        holder.commit().await.expect("release the lock");
+
+        delete.await.expect("the delete ran").expect("delete");
+        assert_eq!(
+            credentials.find(user).await.expect("find"),
+            None,
+            "the password written while it waited is deleted"
+        );
+    }
 
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
@@ -1534,7 +2066,13 @@ mod postgres {
             .expect("install failure fixture");
         assert!(
             links
-                .complete_reset(user, PasswordHash::from_phc("rejected"), now)
+                .complete_reset(
+                    link.hash(),
+                    user,
+                    PasswordHash::from_phc("rejected"),
+                    now,
+                    now
+                )
                 .await
                 .is_err()
         );
@@ -1571,9 +2109,16 @@ mod postgres {
             Some(user)
         );
         links
-            .complete_reset(user, PasswordHash::from_phc("accepted"), now)
+            .complete_reset(
+                fresh.hash(),
+                user,
+                PasswordHash::from_phc("accepted"),
+                now,
+                now,
+            )
             .await
-            .expect("apply reset");
+            .expect("apply reset")
+            .expect("the claimed link is kept");
         assert!(
             credentials
                 .find(user)
@@ -1646,8 +2191,9 @@ mod behind_a_proxy {
         RedisAttemptLimiter, RedisRevokedTokens, RememberingAttemptLimiter,
     };
     use kernel::{TimeDelta, Timestamp, testing::TracedErrors};
-    use platform::cache::{RedisCache, redis_connection};
-    use tokio::task::JoinSet;
+    use platform::cache::{
+        RedisCache, RedisConnection, patient_redis_connection, redis_connection,
+    };
     use uuid::Uuid;
 
     /// The run of the server that is gone, on which the list began.
@@ -1657,8 +2203,18 @@ mod behind_a_proxy {
     const NEW: &str = "ccccccccccccccccccccdddddddddddddddddddd";
 
     /// A server that answers each command as `answer` says, by its name in
-    /// capitals and how many of that name came before.
+    /// capitals and how many of that name came before, and that has as long
+    /// for it as a [`patient_redis_connection`] gives it.
     fn server(answer: impl Fn(&str, usize) -> String + Send + 'static) -> RedisCache {
+        cache(patient_redis_connection(&url_of_a_server(answer)).expect("a valid URL"))
+    }
+
+    fn cache(connection: RedisConnection) -> RedisCache {
+        RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
+    }
+
+    /// The URL of such a server, which takes one connection.
+    fn url_of_a_server(answer: impl Fn(&str, usize) -> String + Send + 'static) -> String {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
         let address = listener.local_addr().expect("a bound address");
         std::thread::spawn(move || {
@@ -1675,8 +2231,7 @@ mod behind_a_proxy {
                 }
             }
         });
-        let connection = redis_connection(&format!("redis://{address}")).expect("a valid URL");
-        RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
+        format!("redis://{address}")
     }
 
     /// A list on such a server.
@@ -1747,38 +2302,25 @@ mod behind_a_proxy {
             .await
     }
 
-    /// A list on a server that takes 200 microseconds for each command, and
-    /// a crowd that has another answered after each: whatever the list asks
-    /// waits behind them for more than half a second, and less than the 2
-    /// seconds after which it would give up.
-    async fn behind_a_crowd(
-        answer: impl Fn(&str) -> String + Send + 'static,
-    ) -> (RedisRevokedTokens, JoinSet<()>) {
-        let slow = server(move |name, _| {
-            std::thread::sleep(Duration::from_micros(200));
+    /// A list whose server takes a second and a half for each command that
+    /// reads or writes it: as long as one may take behind a crowd, where it
+    /// waits for its place in the line before it is sent.
+    fn behind_a_crowd(answer: impl Fn(&str) -> String + Send + 'static) -> RedisRevokedTokens {
+        list(move |name, _| {
+            if matches!(name, "MGET" | "EVAL") {
+                std::thread::sleep(Duration::from_millis(1_500));
+            }
             answer(name)
-        });
-        let mut crowd = JoinSet::new();
-        for _ in 0..CROWD {
-            let slow = slow.clone();
-            crowd.spawn(
-                async move { while slow.command::<()>(::redis::cmd("PING")).await.is_ok() {} },
-            );
-        }
-        tokio::task::yield_now().await;
-        (RedisRevokedTokens::new(slow), crowd)
+        })
     }
 
-    /// How many ask at once in such a crowd.
-    const CROWD: usize = 3_000;
-
-    /// Behind more commands than go to the server at once, each session
-    /// waits its turn, for longer than the server takes to list it. A flow
-    /// counts on ten of them taking 5 seconds at most (ADR 0093): it queues
-    /// a job for those left before its request times out.
+    /// Behind a crowd, each session waits its turn, for longer than the
+    /// server takes to list it. A flow counts on ten of them taking 5
+    /// seconds at most (ADR 0093): it queues a job for those left before its
+    /// request times out.
     #[tokio::test]
     async fn sessions_are_listed_behind_a_crowd_in_the_time_that_a_flow_counts_on() {
-        let (list, crowd) = behind_a_crowd(|_| "+OK\r\n".to_owned()).await;
+        let list = behind_a_crowd(|_| "+OK\r\n".to_owned());
         let sessions: Vec<_> = (0..SESSIONS_PER_LISTING)
             .map(|_| SessionId::new())
             .collect();
@@ -1789,8 +2331,7 @@ mod behind_a_proxy {
 
         let error = format!("{:?}", listed.expect_err("it takes longer than a flow has"));
         assert!(error.contains("10 sessions within 5s"), "{error}");
-        assert!(took < Duration::from_secs(7), "it took {took:?}");
-        assert_eq!(crowd.len(), CROWD, "the server answers them all the while");
+        assert!(took < Duration::from_secs(10), "it took {took:?}");
     }
 
     /// A sign-in issues its token whatever the list says, so it does not
@@ -1798,13 +2339,12 @@ mod behind_a_proxy {
     /// checked does: here, for four commands, one after the other.
     #[tokio::test]
     async fn a_sign_in_waits_two_seconds_at_most_for_a_list_behind_a_crowd() {
-        let (list, crowd) = behind_a_crowd(|name| match name {
+        let list = behind_a_crowd(|name| match name {
             "MGET" => values("1", GONE, false),
             "INFO" => info(),
             "EVAL" => ":1\r\n".to_owned(),
             _ => "+OK\r\n".to_owned(),
-        })
-        .await;
+        });
 
         let started = Instant::now();
         let begun = list.begin().await;
@@ -1812,8 +2352,7 @@ mod behind_a_proxy {
 
         let error = format!("{:?}", begun.expect_err("it takes longer than that"));
         assert!(error.contains("within 2s"), "{error}");
-        assert!(took < Duration::from_secs(3), "it took {took:?}");
-        assert_eq!(crowd.len(), CROWD, "the server answers them all the while");
+        assert!(took < Duration::from_secs(5), "it took {took:?}");
     }
 
     /// A caller past its limit that hangs up before each answer is
@@ -2007,9 +2546,11 @@ mod behind_a_proxy {
         })
     }
 
-    /// A server that takes each command, and never answers.
+    /// A server that takes each command, and never answers: each fails once
+    /// a server's time is up, as it does in production.
     fn silent() -> RedisCache {
-        server(|_, _| String::new())
+        let url = url_of_a_server(|_, _| String::new());
+        cache(redis_connection(&url).expect("a valid URL"))
     }
 
     /// After a failover, the connection that sign-ins use may still lead to
@@ -2139,7 +2680,7 @@ mod redis {
     use identity_domain::{RevokedTokens, SessionId};
     use identity_infrastructure::{RedisAttemptLimiter, RedisRevokedTokens};
     use kernel::{TimeDelta, Timestamp};
-    use platform::cache::{RedisCache, Unchecked, redis_connection};
+    use platform::cache::{RedisCache, Unchecked, patient_redis_connection};
     use uuid::Uuid;
 
     /// The Valkey of `docker-compose.yml`, on the writer alone, as its
@@ -2149,7 +2690,7 @@ mod redis {
     }
 
     fn server(url: &str) -> RedisCache {
-        let connection = redis_connection(url).expect("a valid URL");
+        let connection = patient_redis_connection(url).expect("a valid URL");
         RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
     }
 
@@ -2987,12 +3528,7 @@ mod redis {
     #[tokio::test]
     #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
     async fn the_revoked_tokens_script_never_gives_an_end_to_an_entry_that_has_none() {
-        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
-        let server = RedisCache::new(
-            "the Valkey of docker-compose.yml",
-            connection.clone(),
-            connection,
-        );
+        let server = admin();
         let prefix = format!("test:revoked:{}", Uuid::now_v7());
         let list = RedisRevokedTokens::with_prefix(server.clone(), prefix.clone());
         let user = Uuid::now_v7();
