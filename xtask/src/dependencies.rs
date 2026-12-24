@@ -94,13 +94,14 @@ pub fn copy(from: &Path, to: &Path) -> Result<Copied, String> {
     }
     let _reading = lock(&from.build_directory, File::try_lock_shared)?;
     let first = First::new(&from)?;
-    let mut packages = Vec::new();
+    let mut packages = 0;
+    let mut ways = Vec::new();
     for package in folders(&first.compiled)? {
-        if is_the_same_elsewhere(&package, &first)? {
-            packages.push(package);
-        }
+        let to_copy = ways_to_copy(&package, &first)?;
+        packages += usize::from(!to_copy.is_empty());
+        ways.extend(to_copy);
     }
-    if packages.is_empty() {
+    if ways.is_empty() {
         return Err(nothing_to_copy);
     }
 
@@ -123,11 +124,12 @@ pub fn copy(from: &Path, to: &Path) -> Result<Copied, String> {
     let copying = to.build_directory.join(COPYING);
     // What a run that was stopped left.
     let _ = fs::remove_dir_all(&copying);
-    let bytes = packages
+    let bytes = ways
         .iter()
-        .map(|package| {
-            let copy = copying.join(package.file_name().expect("a folder in another has a name"));
-            let bytes = copy_folder(package, &copy)?;
+        .map(|way| {
+            let in_it = way.strip_prefix(&first.compiled);
+            let copy = copying.join(in_it.expect("each was found in it"));
+            let bytes = copy_folder(way, &copy)?;
             rename_in_notes(&copy, &renames)?;
             Ok(bytes)
         })
@@ -142,7 +144,7 @@ pub fn copy(from: &Path, to: &Path) -> Result<Copied, String> {
         })?;
     Ok(Copied {
         to: to.build_directory,
-        packages: packages.len(),
+        packages,
         bytes,
     })
 }
@@ -151,10 +153,9 @@ pub fn copy(from: &Path, to: &Path) -> Result<Copied, String> {
 struct First {
     /// The folders that another checkout has its own of, without links: the
     /// workspace, its build folder, the repository that holds the workspace, and
-    /// Git's folder, which a worktree has outside.
+    /// Git's folder, which may be outside.
     own: Vec<PathBuf>,
-    /// [`COMPILED`] in its build folder, without links. The copy takes along
-    /// what is in the folder of a package there.
+    /// [`COMPILED`] in its build folder, without links.
     compiled: PathBuf,
     /// Each path that Cargo had for `compiled`, which may have links.
     names: BTreeSet<PathBuf>,
@@ -221,17 +222,20 @@ impl First {
     ///
     /// It has when the path goes through a folder of this one, also where a
     /// link or a `..` leads out again: in the other, that link may lead
-    /// elsewhere. It has not when the copy takes `path` along, which leaves
-    /// what a build script put beside the packages' folders.
+    /// elsewhere. It has not when a build script wrote `path` in the folder
+    /// that Cargo gave it, which the copy takes along.
     fn owns(&self, path: &Path) -> bool {
         let is_own = |path: &Path| self.own.iter().any(|folder| path.starts_with(folder));
         let file = real(path);
-        let inside = file.strip_prefix(&self.compiled);
-        if inside.is_ok_and(|inside| inside.iter().count() > 1) {
+        if let Ok(inside) = file.strip_prefix(&self.compiled)
+            && inside.iter().nth(2) == Some("out".as_ref())
+        {
             return false;
         }
-        // When the two are the same, nothing on the way leads elsewhere.
-        is_own(&file) || file != path && path.ancestors().any(|path| is_own(&real(path)))
+        // Where the two are the same, nothing on the way leads elsewhere,
+        // unless the file is gone.
+        let leads_elsewhere = file != path || !path.exists();
+        is_own(&file) || leads_elsewhere && path.ancestors().any(|path| is_own(&real(path)))
     }
 
     /// Whether a path in `line` is one that another checkout has its own of.
@@ -253,9 +257,8 @@ impl First {
 }
 
 /// The repository that holds `workspace`, if any, and the folder where Git keeps
-/// it, which a worktree shares with others and has outside. Git itself gives no
-/// answer where the files are another user's, and a wrong one where `GIT_DIR` is
-/// set.
+/// it, which may be outside. Git itself gives no answer where the files are
+/// another user's, and a wrong one where `GIT_DIR` is set.
 fn repository(workspace: &Path) -> Vec<PathBuf> {
     let mut folders = workspace.ancestors();
     let Some(repository) = folders.find(|folder| folder.join(".git").exists()) else {
@@ -263,25 +266,34 @@ fn repository(workspace: &Path) -> Vec<PathBuf> {
     };
     // In a worktree, it is a file: `gitdir: <main>/.git/worktrees/<name>`. A
     // file there, `commondir`, leads to what all worktrees share: `../..`.
-    let git = fs::read_to_string(repository.join(".git")).unwrap_or_default();
-    let git = repository.join(git.strip_prefix("gitdir:").unwrap_or_default().trim());
+    let git = repository.join(".git");
+    let leads_to = fs::read_to_string(&git).unwrap_or_default();
+    let git = match leads_to.strip_prefix("gitdir:") {
+        Some(path) => repository.join(path.trim()),
+        None => git,
+    };
     let shared = fs::read_to_string(git.join("commondir")).unwrap_or_default();
     vec![repository.to_owned(), real(&git.join(shared.trim()))]
 }
 
-/// Whether another checkout can use what is in `package`, the folder of one
-/// package in [`COMPILED`], as if it had compiled that itself.
+/// What another checkout can use of `package`, the folder of one package in
+/// [`COMPILED`], as if it had compiled that itself: the folder of each such way.
 ///
-/// It can't when the package was compiled from a file that it has its own of.
-/// Rustc and the build scripts tell: each package in a folder of the checkout
-/// is, one of the workspace's own or one that stands in for a dependency, by a
-/// `[patch]` or a `paths` override, and so is a dependency that looks for a
-/// file of the workspace that uses it. `Cargo.lock` does not tell: it never
-/// names an override, nor a patch that is gone since the build.
+/// None when a file that the package was compiled from is one that the other
+/// has its own of. Rustc and the build scripts tell: each package in a folder
+/// of the checkout is, one of the workspace's own or one that stands in for a
+/// dependency, by a `[patch]` or a `paths` override, and so is a dependency
+/// that looks for a file of the workspace that uses it. `Cargo.lock` does not
+/// tell: it never names an override, nor a patch that is gone since the build.
 ///
 /// Nor when a build script wrote where the checkout is, which would lead back
 /// to it.
-fn is_the_same_elsewhere(package: &Path, first: &First) -> Result<bool, String> {
+///
+/// A way whose source is gone is left out alone. Cargo deletes the source of a
+/// version that nothing has used for a month, and leaves what it compiled of
+/// it here, beside what it compiled of the version in use.
+fn ways_to_copy(package: &Path, first: &First) -> Result<Vec<PathBuf>, String> {
+    let mut ways = Vec::new();
     let mut has_sources = false;
     for way in folders(package)? {
         if way.join("run").is_dir() {
@@ -291,31 +303,37 @@ fn is_the_same_elsewhere(package: &Path, first: &First) -> Result<bool, String> 
                 && read(&told)?.lines().any(|line| first.is_named_in(line))
                 || holds_one_of(&way.join("out"), &first.texts)?;
             if leads_back {
-                return Ok(false);
+                return Ok(Vec::new());
             }
         }
+        let mut sources = Vec::new();
         for file in dep_info(&way)? {
             for line in read(&file)?.replace("\\ ", " ").lines() {
-                let is_the_same = if line.starts_with('#') {
+                if line.starts_with('#') {
                     // `# env-dep:NAME=value`, for each `env!("NAME")`.
-                    !first.is_named_in(line)
+                    if first.is_named_in(line) {
+                        return Ok(Vec::new());
+                    }
                 } else if let Some(source) = line.strip_suffix(':') {
-                    has_sources = true;
-                    // Cargo has rustc read a package that it knows by its place
-                    // in the workspace by a path from there. So that package is
-                    // the checkout's own, also where a link leads elsewhere.
-                    let source = Path::new(source);
-                    source.is_absolute() && source.exists() && !first.owns(source)
-                } else {
-                    true
-                };
-                if !is_the_same {
-                    return Ok(false);
+                    sources.push(PathBuf::from(source));
                 }
             }
         }
+        // Cargo has rustc read a package that it knows by its place in the
+        // workspace by a path from there. So that package is the checkout's
+        // own, also where a link leads elsewhere.
+        if sources
+            .iter()
+            .any(|source| source.is_relative() || first.owns(source))
+        {
+            return Ok(Vec::new());
+        }
+        if sources.iter().all(|source| source.exists()) {
+            has_sources |= !sources.is_empty();
+            ways.push(way);
+        }
     }
-    Ok(has_sources)
+    Ok(if has_sources { ways } else { Vec::new() })
 }
 
 /// What rustc wrote for `make` of what it compiled in `way`: each file that it
@@ -406,23 +424,21 @@ fn renamed(text: &str, renames: &[(String, String)]) -> String {
     parts.collect::<Vec<_>>().join(there)
 }
 
-/// Has what rustc and the build scripts noted in `package`, a copy, lead to
-/// where the copy will be. Cargo reads there what the scripts told it, and this
+/// Has what rustc and the build scripts noted in `way`, a copy, lead to where
+/// the copy will be. Cargo reads there what the scripts told it, and this
 /// command reads all of it, to copy on from the copy.
-fn rename_in_notes(package: &Path, renames: &[(String, String)]) -> Result<(), String> {
-    for way in folders(package)? {
-        let run = ["run/root-output", "run/stdout"].map(|note| way.join(note));
-        // Not there when the script failed, for one.
-        let run = run.into_iter().filter(|note| note.is_file());
-        for note in dep_info(&way)?.into_iter().chain(run) {
-            let text = renamed(&read(&note)?, renames);
-            let write = || {
-                let changed = fs::metadata(&note)?.modified()?;
-                fs::write(&note, text)?;
-                File::open(&note)?.set_modified(changed)
-            };
-            write().map_err(|err| format!("could not write {}: {err}", note.display()))?;
-        }
+fn rename_in_notes(way: &Path, renames: &[(String, String)]) -> Result<(), String> {
+    let run = ["run/root-output", "run/stdout"].map(|note| way.join(note));
+    // Not there when the script failed, for one.
+    let run = run.into_iter().filter(|note| note.is_file());
+    for note in dep_info(way)?.into_iter().chain(run) {
+        let text = renamed(&read(&note)?, renames);
+        let write = || {
+            let changed = fs::metadata(&note)?.modified()?;
+            fs::write(&note, text)?;
+            File::open(&note)?.set_modified(changed)
+        };
+        write().map_err(|err| format!("could not write {}: {err}", note.display()))?;
     }
     Ok(())
 }

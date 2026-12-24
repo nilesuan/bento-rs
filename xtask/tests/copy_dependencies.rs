@@ -251,6 +251,7 @@ impl Checkouts {
             }
         }
         command.env("CARGO_HOME", self.folder.join("home"));
+        command.env("CARGO_TERM_COLOR", "never");
         command.env("GIT_CONFIG_GLOBAL", "/dev/null");
         command
     }
@@ -549,6 +550,7 @@ fn leaves_out_what_leads_back_to_the_checkout() {
     let up_to_first = format!("{out}/../../../../../../repository/first");
     checkouts.write(&format!("build/{way}/out/text.rs"), "");
     checkouts.write("build/debug/build/text.rs", "");
+    checkouts.write("build/debug/build/lib/x64/libtext.a", "");
     // What a C compiler noted is not rustc's, and what it compiled not text.
     checkouts.write(&format!("build/{way}/out/text.d"), "text.h:\n");
     fs::write(format!("{out}/text.o"), [0xff]).expect("a file");
@@ -557,7 +559,12 @@ fn leaves_out_what_leads_back_to_the_checkout() {
     let copies = |text: &str| {
         let copied = copy().expect(text);
         assert!(copied.starts_with("dependencies: 1 copied to "), "{copied}");
-        fs::remove_dir_all(checkouts.folder.join("repository/second/target")).expect("the copy");
+        let to = checkouts.folder.join("repository/second/target");
+        let ways = fs::read_dir(to.join("debug/build/fetched")).expect("the package");
+        let ways = ways.map(|way| way.expect("a folder").file_name().display().to_string());
+        let ways: BTreeSet<_> = ways.collect();
+        fs::remove_dir_all(to).expect("remove the copy");
+        ways
     };
     let refuses = |text: &str, expected: &str| {
         let error = copy().expect_err(text);
@@ -572,7 +579,12 @@ fn leaves_out_what_leads_back_to_the_checkout() {
     checkouts.write(&read, &source(&shared));
     checkouts.write(&given, &out);
     checkouts.write(&told, "");
-    copies("nothing that leads back");
+    // One that nothing here changes: the package is copied without it or not at
+    // all.
+    let other = "build/debug/build/fetched/3210/out/fetched.d";
+    checkouts.write(other, &source(&shared));
+    let each_way = set(["0123", "3210", "4567"]);
+    assert_eq!(copies("nothing that leads back"), each_way);
     for (file, leads_back, does_not) in [
         // The files that rustc read, and the variables. A path from the
         // workspace's root is of a package that Cargo knows by it.
@@ -598,7 +610,11 @@ fn leaves_out_what_leads_back_to_the_checkout() {
             source(&format!("{build}/debug/build/text.rs")),
             source(&shared),
         ),
-        (&read, source(&checkouts.full("gone.rs")), source(&shared)),
+        (
+            &read,
+            source(&format!("{first_link}/gone.rs")),
+            source(&shared),
+        ),
         (
             &read,
             format!("{}\n# env-dep:PWD={first_link}\n", source(&shared)),
@@ -625,11 +641,17 @@ fn leaves_out_what_leads_back_to_the_checkout() {
             format!("cargo::rerun-if-changed={notes}\n"),
             format!("cargo::rerun-if-changed={shared}\n"),
         ),
-        // Three folders up, where a script put its library before Cargo 1.100.
+        // Beside the packages, where `v8`'s script, for one, puts a library: it
+        // goes three folders up from its own.
+        (
+            &told,
+            format!("cargo::rustc-link-arg={build}/debug/build/lib/x64/libtext.a\n"),
+            format!("cargo::rustc-link-arg={out}/text.o\n"),
+        ),
         (
             &told,
             format!("cargo::rustc-link-search=native={build}/debug/build\n"),
-            format!("cargo::rustc-link-search=native={build}/{way}\n"),
+            format!("cargo::rustc-link-search=native={out}\n"),
         ),
         // What it wrote, by the real path or by the one that Cargo gave it.
         (&wrote, format!("{first}/lib"), "lib".to_owned()),
@@ -638,7 +660,7 @@ fn leaves_out_what_leads_back_to_the_checkout() {
         checkouts.write(file, &leads_back);
         refuses(&leads_back, leaves_out);
         checkouts.write(file, &does_not);
-        copies(&does_not);
+        assert_eq!(copies(&does_not), each_way);
     }
     for (link, build) in [
         (&build_link, &build_link),
@@ -653,6 +675,32 @@ fn leaves_out_what_leads_back_to_the_checkout() {
     checkouts.link("cmake", &format!("build/{way}/out/link"));
     refuses("a link", leaves_out);
     fs::remove_file(checkouts.folder.join(format!("build/{way}/out/link"))).expect("the link");
+
+    // Git keeps a repository outside for a submodule, and where a link leads.
+    let leaves_out_head = |git: &str| {
+        checkouts.write(&format!("{git}/HEAD"), "");
+        let head = checkouts.full(&format!("{git}/HEAD"));
+        checkouts.write(&told, &format!("cargo::rerun-if-changed={head}\n"));
+        refuses(git, leaves_out);
+    };
+    let dot_git = checkouts.folder.join("repository/.git");
+    checkouts.write("repository/.git", "gitdir: ../main/.git/modules/a\n");
+    leaves_out_head("main/.git/modules/a");
+    fs::remove_file(&dot_git).expect("remove the file");
+    checkouts.link("../git", "repository/.git");
+    leaves_out_head("git");
+    fs::remove_file(&dot_git).expect("remove the link");
+    leaves_out_head("repository/.git");
+    checkouts.write(&told, "");
+
+    // Cargo deletes the source of a version that nothing has used for a month,
+    // and keeps what it compiled of it beside the version in use.
+    let gone = source(&shared) + &source(&checkouts.full("gone.rs"));
+    checkouts.write(&read, &gone);
+    assert_eq!(copies("the version in use"), set(["3210", "4567"]));
+    checkouts.write(other, &gone);
+    refuses("no version in use", leaves_out);
+    checkouts.write(other, &source(&shared));
 
     // Neither what a build that stopped left, nor what another program did, is
     // in the way.
