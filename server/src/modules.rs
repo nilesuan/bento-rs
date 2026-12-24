@@ -55,7 +55,7 @@ use platform::{
 use sqlx::migrate::Migrator;
 use users_application::{UserDirectoryService, UserErasers, UserRegistryService, UsersUseCases};
 use users_contracts::{UserDirectory, UserRegistry};
-use users_domain::{ChangeLog as UserChangeLog, UserRepository};
+use users_domain::{ChangeLog as UserChangeLog, Erasures as UserErasures, UserRepository};
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
 
 use crate::{
@@ -435,6 +435,7 @@ impl Settings {
 struct Adapters {
     users: Arc<dyn UserRepository>,
     user_changes: Arc<dyn UserChangeLog>,
+    user_erasures: Arc<dyn UserErasures>,
     orders: Arc<dyn OrderRepository>,
     order_changes: Arc<dyn OrderChangeLog>,
     orders_cache: Arc<dyn Cache>,
@@ -503,7 +504,8 @@ impl Modules {
         let service_accounts = PgServiceAccountStore::new(identity.clone());
         let adapters = Adapters {
             users: Arc::new(users.clone()),
-            user_changes: Arc::new(users),
+            user_changes: Arc::new(users.clone()),
+            user_erasures: Arc::new(users),
             orders: Arc::new(orders.clone()),
             order_changes: Arc::new(orders),
             orders_cache: resources.module("orders")?.cache,
@@ -607,7 +609,9 @@ impl Modules {
     ) -> anyhow::Result<Self> {
         let access = InMemoryAccessStore::default();
         let features = InMemoryFeatureStore::default();
-        let users = InMemoryUserRepository::default();
+        // Its erasures end, and stop holding their ids, by the clock the
+        // tests set, as a database's would.
+        let users = InMemoryUserRepository::with_clock(clock.clone());
         let files = InMemoryFileRepository::default();
         let dead_jobs = InMemoryDeadJobRepository::default();
         let service_accounts = InMemoryServiceAccountStore::default();
@@ -615,7 +619,8 @@ impl Modules {
         let refresh = InMemoryRefreshTokenRepository::default();
         let adapters = Adapters {
             users: Arc::new(users.clone()),
-            user_changes: Arc::new(users),
+            user_changes: Arc::new(users.clone()),
+            user_erasures: Arc::new(users),
             orders: orders.clone(),
             order_changes: orders,
             orders_cache: Arc::new(MemoryCache::default()),
@@ -780,13 +785,20 @@ impl Modules {
             adapters.revoked_tokens.clone(),
             settings.request_timeout,
         ));
+        // The erasure runs again once whatever was running when the account
+        // went has ended: the longest request, or the longest try of a job;
+        // and its user's id stays refused for as long after it has ended,
+        // while a copy of its last pass may still be erasing (ADR 0094).
+        let longest_run = settings.request_timeout.max(jobs.catalog.longest_timeout());
         let users = UsersUseCases::new(
             authorizer.clone(),
             adapters.users,
             adapters.user_changes,
+            adapters.user_erasures,
             Arc::new(IdentityUserSessions::new(token_revocation)),
             queue.clone(),
             clock.clone(),
+            longest_run,
         );
         let user_registry: Arc<dyn UserRegistry> =
             Arc::new(UserRegistryService::new(users.register_user.clone()));
@@ -948,13 +960,10 @@ impl Modules {
             erasers,
             users_domain::jobs::ERASE_USER_DATA.timeout(),
         )?;
-        // The erasure runs again once whatever was running when the account
-        // went has ended: the longest request, or the longest try of a job.
-        let longest_run = settings.request_timeout.max(jobs.catalog.longest_timeout());
         let mut job_handlers = Handlers::default();
         job_handlers.add(files.job_handlers())?;
         job_handlers.add(identity_jobs)?;
-        job_handlers.add(users.job_handlers(account, erasers, longest_run))?;
+        job_handlers.add(users.job_handlers(account, erasers))?;
         job_handlers.add_at_most(settings.emails_at_once, notifications.job_handlers())?;
         job_handlers.check(&jobs.catalog)?;
 
@@ -1175,6 +1184,7 @@ mod tests {
             bounded_erasure(account, erasers, Duration::from_millis(20)).unwrap();
         let handler = users_application::EraseUserData::new(
             account,
+            Arc::new(InMemoryUserRepository::default()),
             Arc::new(kernel::testing::FakeJobs::new()),
             Arc::new(kernel::SystemClock),
             erasers,

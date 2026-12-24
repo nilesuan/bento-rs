@@ -198,9 +198,10 @@ mod tests {
         async fn some_of_owner(
             &self,
             owner_id: OwnerId,
+            until: kernel::Timestamp,
             limit: u32,
         ) -> Result<Vec<File>, AppError> {
-            self.0.some_of_owner(owner_id, limit).await
+            self.0.some_of_owner(owner_id, until, limit).await
         }
     }
 
