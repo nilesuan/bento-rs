@@ -853,6 +853,7 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "let [_, loaded] = [ASKED, LOADED];",
             "let (_, Ok(loaded)) = (ASKED, LOADED) else {\n            return Ok(());\n        };",
             "if let (_, Ok(loaded)) = (ASKED, LOADED) {}",
+            "if let (_, _) = futures::future::join(ASKED, LOADED).await {}",
             "let loaded;\n        (_, loaded) = (ASKED, LOADED);",
             "let loaded;\n        (.., loaded) = (ASKED, LOADED);",
             "let loaded;\n        [_, loaded] = [ASKED, LOADED];",
@@ -895,6 +896,8 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              Err(refused),\n        }\n        LOADED",
             "match (ASKED, LOADED) {\n            (Err(refused), _) => Err(refused),\n            (_, \
              loaded) => loaded,\n        }",
+            "match futures::future::join(ASKED, LOADED).await {\n            (Err(refused), _) => \
+             Err(refused),\n            (_, loaded) => loaded,\n        }",
             "match ASKED {\n            _ if id > 0 => LOADED,\n            asked => asked,\n        }",
             "match ASKED {\n            #[cfg(test)]\n            _ => Ok(()),\n            asked => \
              asked,\n        }",
@@ -910,8 +913,15 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
             "let (asked, _) = (ASKED, LOADED);\n        asked",
             "let (.., asked) = futures::join!(LOADED, id, ASKED);\n        asked",
             "let (asked, .., _) = futures::join!(ASKED, id, LOADED);\n        asked",
+            "let (_loaded, .., asked) = futures::join!(LOADED, ASKED);\n        asked",
+            "let (asked, _): (Asked, _) = (ASKED, LOADED);\n        asked",
             "let (asked, loaded) = futures::future::join(ASKED, LOADED).await;\n        asked?;\n        \
              loaded",
+            "let Asked(asked, loaded) = Asked(ASKED, LOADED);\n        asked?;\n        loaded",
+            "let Asked { answer, loaded } = self.both(ASKED, LOADED).await;\n        answer?;\n        \
+             loaded",
+            "let [asked, loaded] = [ASKED, LOADED];\n        asked?;\n        loaded",
+            "let (Ok(asked) | Err(asked)) = ASKED.map(allowed);\n        asked",
         ] {
             let body = body.replace("ASKED", asked).replace("LOADED", LOAD);
             assert_passes("", &body, ASK);

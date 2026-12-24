@@ -3158,16 +3158,10 @@ fn parts(pattern: &syn::Pat, count: usize) -> Option<Vec<Option<&syn::Pat>>> {
                 .iter()
                 .position(|part| matches!(part, syn::Pat::Rest(_)))
                 .unwrap_or(parts.len());
-            let after = parts.len().saturating_sub(rest + 1);
-            let part = |place: usize| {
-                if place < rest {
-                    parts.get(place).copied()
-                } else if place + after >= count {
-                    parts.get(place + parts.len() - count).copied()
-                } else {
-                    None
-                }
-            };
+            // Those after the `..` count from the last.
+            let (before, after) = parts.split_at(rest);
+            let last = |place: usize| after.iter().rev().nth(count - 1 - place);
+            let part = |place: usize| before.get(place).or_else(|| last(place)).copied();
             Some((0..count).map(part).collect())
         }
         _ => None,
