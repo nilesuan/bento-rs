@@ -37,6 +37,7 @@
   - an ask beside a `cfg!(…)` in what a `match` or an `if let` takes, or that an arm of a `match` on a tuple leaves out, as `(None, _) => Ok(None)` does before `(Some(order), asked) => …`, or refuses only beside one way of another part, as `(Err(refused), Ok(_)) => …` does;
   - a refusal that something else overrides, as `!order.public` does above, and a loop that gives up, as `while ask.is_err() && tries < 3 { … }` does, where a test after it refuses the caller;
   - a `true` that stands for a refusal, as `ask.map_or(true, |()| false)` gives;
+  - a refusal that a `||` or an `&&` alone stops, as `let _ = ask.is_ok() || return Err(…);` does;
   - a function whose value its caller drops, and which gives the refusal a name before it returns it, and one that does by itself all that a refusal stops, and answers `Ok(())` then, called with `?;`, even where it ends with another ask's;
   - a branch that takes something away by a method that is given nothing and keeps what that gives, as `let hidden = visible.pop();` does, which looks as a read does;
   - an arm from which a refusal would go on, but to which none comes, as a guard before it took each;
