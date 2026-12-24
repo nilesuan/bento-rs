@@ -881,7 +881,7 @@ mod binary {
             (&["set-rollout", "orders:Reorder"], ""),
             (
                 &["set-rollout", "orders:Reorder", r#"{"everybody": true}"#],
-                "unknown field `everybody`",
+                "expected one of `everyone`",
             ),
         ] {
             let output = run_binary(args, nowhere, dir.path(), dir.path());

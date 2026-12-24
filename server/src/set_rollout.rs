@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use features_api::{FeatureDto, RolloutRequest};
 use features_application::FeaturesUseCases;
 use kernel::{Actor, AppError};
@@ -33,7 +33,9 @@ impl SetRollout {
         let (Some(feature), Some(rollout), None) = (args.next(), args.next(), args.next()) else {
             bail!(Self::USAGE);
         };
-        let rollout = serde_json::from_str(&rollout).context(Self::USAGE)?;
+        let rollout = serde_json::from_str(&rollout)
+            .map_err(|err| anyhow!(mistake(&err)))
+            .context(Self::USAGE)?;
         Ok(Self { feature, rollout })
     }
 
@@ -55,6 +57,17 @@ impl SetRollout {
         let feature = FeatureDto::from(within(limit, set).await?);
         let feature = serde_json::to_string_pretty(&feature).map_err(AppError::internal)?;
         Ok(format!("{feature}\n"))
+    }
+}
+
+/// What is wrong with a rollout, and where, but not the value that is wrong:
+/// it may be someone's address, and a platform may keep what a command prints.
+fn mistake(err: &serde_json::Error) -> String {
+    let said = err.to_string();
+    // As in `invalid type: string "ada@example.com", expected a sequence`.
+    match said.rsplit_once(", expected ") {
+        Some((_, expected)) => format!("expected {expected}"),
+        None => said,
     }
 }
 
@@ -215,11 +228,33 @@ mod tests {
             let refused = read(args).expect_err("not a call");
             assert_eq!(refused.to_string(), SetRollout::USAGE, "{args:?}");
         }
-        // What is wrong with the JSON comes below the usage.
-        let misspelt = read(&["orders:Reorder", r#"{"everybody": true}"#]).expect_err("misspelt");
-        assert!(
-            format!("{misspelt:?}").contains("unknown field `everybody`"),
-            "{misspelt:?}"
-        );
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_rollout_comes_below_the_usage_without_what_was_typed() {
+        for (rollout, wrong) in [
+            (
+                r#"{"everybody": true}"#,
+                "expected one of `everyone`, `percent`, `users`, `expectedVersion` at line 1",
+            ),
+            (
+                r#"{"users": "ada@example.com"}"#,
+                "expected a sequence at line 1",
+            ),
+            (r#"{"users": ["ada@example.com"]}"#, "UUID parsing failed"),
+            (
+                r#"{"percent": "ada@example.com, expected ten"}"#,
+                "expected u8",
+            ),
+            (r#"{"ada@example.com": true}"#, "expected one of `everyone`"),
+            (r#""ada@example.com""#, "expected struct RolloutRequest"),
+            ("{", "EOF while parsing an object at line 1"),
+        ] {
+            let refused = read(&["orders:Reorder", rollout]).expect_err(rollout);
+            let printed = format!("{refused:?}");
+            assert!(printed.starts_with(SetRollout::USAGE), "{printed}");
+            assert!(printed.contains(wrong), "{rollout}: {printed}");
+            assert!(!printed.contains("example"), "{rollout}: {printed}");
+        }
     }
 }
