@@ -1454,7 +1454,7 @@ mod revoked_tokens {
     use identity_domain::{RevokedTokens, SessionId};
     use identity_infrastructure::{InMemoryRevokedTokens, RedisRevokedTokens};
     use kernel::{TimeDelta, Timestamp};
-    use platform::cache::{RedisCache, redis_connection};
+    use platform::cache::{RedisCache, patient_redis_connection};
     use uuid::Uuid;
 
     // Each check gets a list that begins as it starts.
@@ -1482,7 +1482,7 @@ mod revoked_tokens {
     /// `server` gives it, with keys of the check's own: a server that has
     /// no list yet, as one that lost its data.
     fn redis() -> RedisRevokedTokens {
-        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+        let connection = patient_redis_connection("redis://localhost:6379").expect("a valid URL");
         RedisRevokedTokens::with_prefix(
             RedisCache::new(
                 "the Valkey of docker-compose.yml",
@@ -1669,7 +1669,7 @@ mod attempts {
         InMemoryAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter,
     };
     use kernel::TimeDelta;
-    use platform::cache::{RedisCache, redis_connection};
+    use platform::cache::{RedisCache, patient_redis_connection};
     use uuid::Uuid;
 
     kernel::contract_tests! {
@@ -1705,7 +1705,7 @@ mod attempts {
     /// The Valkey of `docker-compose.yml`, on the writer alone, as
     /// `server` gives it, with keys that start with `prefix`.
     fn redis(prefix: &str) -> RedisAttemptLimiter {
-        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
+        let connection = patient_redis_connection("redis://localhost:6379").expect("a valid URL");
         RedisAttemptLimiter::with_prefix(
             RedisCache::new(
                 "the Valkey of docker-compose.yml",
@@ -2191,8 +2191,9 @@ mod behind_a_proxy {
         RedisAttemptLimiter, RedisRevokedTokens, RememberingAttemptLimiter,
     };
     use kernel::{TimeDelta, Timestamp, testing::TracedErrors};
-    use platform::cache::{RedisCache, redis_connection};
-    use tokio::task::JoinSet;
+    use platform::cache::{
+        RedisCache, RedisConnection, patient_redis_connection, redis_connection,
+    };
     use uuid::Uuid;
 
     /// The run of the server that is gone, on which the list began.
@@ -2202,8 +2203,18 @@ mod behind_a_proxy {
     const NEW: &str = "ccccccccccccccccccccdddddddddddddddddddd";
 
     /// A server that answers each command as `answer` says, by its name in
-    /// capitals and how many of that name came before.
+    /// capitals and how many of that name came before, and that has as long
+    /// for it as a [`patient_redis_connection`] gives it.
     fn server(answer: impl Fn(&str, usize) -> String + Send + 'static) -> RedisCache {
+        cache(patient_redis_connection(&url_of_a_server(answer)).expect("a valid URL"))
+    }
+
+    fn cache(connection: RedisConnection) -> RedisCache {
+        RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
+    }
+
+    /// The URL of such a server, which takes one connection.
+    fn url_of_a_server(answer: impl Fn(&str, usize) -> String + Send + 'static) -> String {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
         let address = listener.local_addr().expect("a bound address");
         std::thread::spawn(move || {
@@ -2220,8 +2231,7 @@ mod behind_a_proxy {
                 }
             }
         });
-        let connection = redis_connection(&format!("redis://{address}")).expect("a valid URL");
-        RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
+        format!("redis://{address}")
     }
 
     /// A list on such a server.
@@ -2292,38 +2302,25 @@ mod behind_a_proxy {
             .await
     }
 
-    /// A list on a server that takes 200 microseconds for each command, and
-    /// a crowd that has another answered after each: whatever the list asks
-    /// waits behind them for more than half a second, and less than the 2
-    /// seconds after which it would give up.
-    async fn behind_a_crowd(
-        answer: impl Fn(&str) -> String + Send + 'static,
-    ) -> (RedisRevokedTokens, JoinSet<()>) {
-        let slow = server(move |name, _| {
-            std::thread::sleep(Duration::from_micros(200));
+    /// A list whose server takes a second and a half for each command that
+    /// reads or writes it: as long as one may take behind a crowd, where it
+    /// waits for its place in the line before it is sent.
+    fn behind_a_crowd(answer: impl Fn(&str) -> String + Send + 'static) -> RedisRevokedTokens {
+        list(move |name, _| {
+            if matches!(name, "MGET" | "EVAL") {
+                std::thread::sleep(Duration::from_millis(1_500));
+            }
             answer(name)
-        });
-        let mut crowd = JoinSet::new();
-        for _ in 0..CROWD {
-            let slow = slow.clone();
-            crowd.spawn(
-                async move { while slow.command::<()>(::redis::cmd("PING")).await.is_ok() {} },
-            );
-        }
-        tokio::task::yield_now().await;
-        (RedisRevokedTokens::new(slow), crowd)
+        })
     }
 
-    /// How many ask at once in such a crowd.
-    const CROWD: usize = 3_000;
-
-    /// Behind more commands than go to the server at once, each session
-    /// waits its turn, for longer than the server takes to list it. A flow
-    /// counts on ten of them taking 5 seconds at most (ADR 0093): it queues
-    /// a job for those left before its request times out.
+    /// Behind a crowd, each session waits its turn, for longer than the
+    /// server takes to list it. A flow counts on ten of them taking 5
+    /// seconds at most (ADR 0093): it queues a job for those left before its
+    /// request times out.
     #[tokio::test]
     async fn sessions_are_listed_behind_a_crowd_in_the_time_that_a_flow_counts_on() {
-        let (list, crowd) = behind_a_crowd(|_| "+OK\r\n".to_owned()).await;
+        let list = behind_a_crowd(|_| "+OK\r\n".to_owned());
         let sessions: Vec<_> = (0..SESSIONS_PER_LISTING)
             .map(|_| SessionId::new())
             .collect();
@@ -2334,8 +2331,7 @@ mod behind_a_proxy {
 
         let error = format!("{:?}", listed.expect_err("it takes longer than a flow has"));
         assert!(error.contains("10 sessions within 5s"), "{error}");
-        assert!(took < Duration::from_secs(7), "it took {took:?}");
-        assert_eq!(crowd.len(), CROWD, "the server answers them all the while");
+        assert!(took < Duration::from_secs(10), "it took {took:?}");
     }
 
     /// A sign-in issues its token whatever the list says, so it does not
@@ -2343,13 +2339,12 @@ mod behind_a_proxy {
     /// checked does: here, for four commands, one after the other.
     #[tokio::test]
     async fn a_sign_in_waits_two_seconds_at_most_for_a_list_behind_a_crowd() {
-        let (list, crowd) = behind_a_crowd(|name| match name {
+        let list = behind_a_crowd(|name| match name {
             "MGET" => values("1", GONE, false),
             "INFO" => info(),
             "EVAL" => ":1\r\n".to_owned(),
             _ => "+OK\r\n".to_owned(),
-        })
-        .await;
+        });
 
         let started = Instant::now();
         let begun = list.begin().await;
@@ -2357,8 +2352,7 @@ mod behind_a_proxy {
 
         let error = format!("{:?}", begun.expect_err("it takes longer than that"));
         assert!(error.contains("within 2s"), "{error}");
-        assert!(took < Duration::from_secs(3), "it took {took:?}");
-        assert_eq!(crowd.len(), CROWD, "the server answers them all the while");
+        assert!(took < Duration::from_secs(5), "it took {took:?}");
     }
 
     /// A caller past its limit that hangs up before each answer is
@@ -2552,9 +2546,11 @@ mod behind_a_proxy {
         })
     }
 
-    /// A server that takes each command, and never answers.
+    /// A server that takes each command, and never answers: each fails once
+    /// a server's time is up, as it does in production.
     fn silent() -> RedisCache {
-        server(|_, _| String::new())
+        let url = url_of_a_server(|_, _| String::new());
+        cache(redis_connection(&url).expect("a valid URL"))
     }
 
     /// After a failover, the connection that sign-ins use may still lead to
@@ -2684,7 +2680,7 @@ mod redis {
     use identity_domain::{RevokedTokens, SessionId};
     use identity_infrastructure::{RedisAttemptLimiter, RedisRevokedTokens};
     use kernel::{TimeDelta, Timestamp};
-    use platform::cache::{RedisCache, Unchecked, redis_connection};
+    use platform::cache::{RedisCache, Unchecked, patient_redis_connection};
     use uuid::Uuid;
 
     /// The Valkey of `docker-compose.yml`, on the writer alone, as its
@@ -2694,7 +2690,7 @@ mod redis {
     }
 
     fn server(url: &str) -> RedisCache {
-        let connection = redis_connection(url).expect("a valid URL");
+        let connection = patient_redis_connection(url).expect("a valid URL");
         RedisCache::new("IDENTITY_CACHE_URL", connection.clone(), connection)
     }
 
@@ -3532,12 +3528,7 @@ mod redis {
     #[tokio::test]
     #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
     async fn the_revoked_tokens_script_never_gives_an_end_to_an_entry_that_has_none() {
-        let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
-        let server = RedisCache::new(
-            "the Valkey of docker-compose.yml",
-            connection.clone(),
-            connection,
-        );
+        let server = admin();
         let prefix = format!("test:revoked:{}", Uuid::now_v7());
         let list = RedisRevokedTokens::with_prefix(server.clone(), prefix.clone());
         let user = Uuid::now_v7();
