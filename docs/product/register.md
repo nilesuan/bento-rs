@@ -14,7 +14,7 @@
 
 ## Product and scope
 
-- **Product and lifecycle stage:** bento-rs, a template for Rust APIs. 0.1.0 was released on 2026-12-11, with conditions, and no project has been made from it yet. 0.2.0, with the fixes for five vulnerabilities of 0.1.0, was released on 2026-12-23. On 2026-12-24 the maintainer decided to release 0.3.0, with every change since, the fixes of what was found in 0.2.0 among them: its tag is pending ([status](status.md)).
+- **Product and lifecycle stage:** bento-rs, a template for Rust APIs. 0.1.0 was released on 2026-12-11, with conditions, and no project has been made from it yet. 0.2.0, with the fixes for five vulnerabilities of 0.1.0, was released on 2026-12-23. On 2026-12-24 the maintainer decided to release 0.3.0, with every change since, the fixes of what was found in 0.2.0 among them, but for KI-45 and KI-46, which are open ([known issues](known-issues.md#known-issues)): its tag is pending ([status](status.md)).
 - **Documentation coordinator:** Maintainer.
 - **Shared terms and naming:**
   - Terms are defined in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
