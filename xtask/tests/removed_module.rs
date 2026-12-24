@@ -186,8 +186,9 @@ fn a_change_that_removes_a_module_cannot_take_its_tables_over() {
     );
 }
 
-/// Git tells a hook with these which repository it is for. A hook may run
-/// xtask, or its tests, which make repositories of their own.
+/// Each of these variables names another repository to git, or a part of one,
+/// as git does to a hook, which may run xtask or its tests. The sixth that
+/// xtask leaves out only adds objects to read, which nothing here shows.
 #[test]
 fn the_repository_that_a_git_hook_is_for_is_not_read_in_place_of_the_projects() {
     let project = Project::new("run-by-a-hook");

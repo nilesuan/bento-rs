@@ -60,11 +60,12 @@ pub(crate) fn cargo(root: &Path) -> Command {
 
 /// Git, to run in `root`, on the repository that `root` is in.
 ///
-/// Git takes the repository that its environment names, wherever it runs, and
-/// that of a hook names the one the hook is for: in a linked worktree, with
-/// `GIT_DIR`. When a hook ran `cargo test`, the tests that make repositories
-/// of their own committed to the developer's. Git's settings may be in the
-/// environment too, such as that `root` is safe to read, so those stay.
+/// Git works on the repository and the index that its environment names,
+/// wherever it runs, and a hook's names those that the hook is for: with
+/// `GIT_DIR` in a linked worktree, and with `GIT_INDEX_FILE` for
+/// `git commit -a`. When a hook ran `cargo test`, the tests that make
+/// repositories of their own wrote to the developer's. Git's settings may be
+/// in the environment too, such as that `root` is safe to read: those stay.
 pub(crate) fn git_command(root: &Path) -> Command {
     let mut command = Command::new("git");
     command.current_dir(root);
