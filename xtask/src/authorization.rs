@@ -84,34 +84,33 @@
 //! `test`, whatever the attribute writes: it is read and checked, as an entry
 //! point too, but no call to it counts, since no such build is known to have
 //! it, and what it calls must be in each such build that compiles its module,
-//! as for an item without the attribute, since any of them may have it; so
-//! for the methods of an `impl` that such an attribute marks. It reads a
-//! macro's arguments as written, as expressions where they
-//! parse as some, not what the macro expands them to: an ask there counts,
-//! though the expansion may put it under such a `cfg`, or run it only in some
-//! builds, as `debug_assert!` does. A name that a local binding or an item of
-//! the body takes there, as a closure does, is not followed to the module's
-//! function of that name, and after a macro in a pattern, as `let bind!(check)
-//! = …;` or a parameter `bind!(check): Check`, which may bind any name, no
-//! name is, to the end of the pattern's scope; but one that a macro's
-//! statement in the body declares, as `bind!(check);` may, is not seen as
-//! taken, and the call is followed to the module's function, though Rust runs
-//! what the macro declared. Where a call may lead to more than one function,
-//! as to a helper with a version for each target, or to a field whose type a
-//! `cfg` chooses, it asks only if each of them asks, and only where every
-//! build that may compile the caller, as the `cfg`s and `cfg_attr`s of the
-//! caller and of the `impl` around it say, has one of them, as rustc needs
-//! what a function calls only where it compiles the function: a caller under
-//! `#[cfg(feature = "export")]` may call a helper under it, and a `use`, a
-//! field or a type that the call goes through need be there only where the
-//! caller may be. In such a build with none, the prelude, a glob, a macro's item
-//! or a trait's method may answer it. A function or a type that several
-//! `use`s lead to is one, and the `use`s of a name in a module are followed
-//! once for each number of `use`s that led there, not once for each way: a
-//! chain of modules that each bring a name in by several `use`s, of which
-//! `cfg`s choose one, is read at once, as rustc reads it. A call that
-//! something else may answer in some build of the caller does not ask: one
-//! through a glob, a
+//! as for an item without the attribute, since any of them may have it; so for
+//! the methods of an `impl` that such an attribute marks. It reads a macro's
+//! arguments as written, as expressions where they parse as some, not what the
+//! macro expands them to: an ask there counts, though the expansion may put it
+//! under such a `cfg`, or run it only in some builds, as `debug_assert!` does.
+//! A name that a local binding or an item of the body takes there, as a closure
+//! does, is not followed to the module's function of that name, and after a
+//! macro in a pattern, as `let bind!(check) = …;` or a parameter `bind!(check):
+//! Check`, which may bind any name, no name is, to the end of the pattern's
+//! scope; but one that a macro's statement in the body declares, as
+//! `bind!(check);` may, is not seen as taken, and the call is followed to the
+//! module's function, though Rust runs what the macro declared. Where a call
+//! may lead to more than one function, as to a helper with a version for each
+//! target, or to a field whose type a `cfg` chooses, it asks only if each of
+//! them asks, and only where every build that may compile the caller, as the
+//! `cfg`s and `cfg_attr`s of the caller and of the `impl` around it say, has
+//! one of them, as rustc needs what a function calls only where it compiles the
+//! function: a caller under `#[cfg(feature = "export")]` may call a helper
+//! under it, and a `use`, a field or a type that the call goes through need be
+//! there only where the caller may be. In such a build with none, the prelude,
+//! a glob, a macro's item or a trait's method may answer it. A function or a
+//! type that several `use`s lead to is one, and the `use`s of a name in a
+//! module are followed once for each number of `use`s that led there, not once
+//! for each way: a chain of modules that each bring a name in by several
+//! `use`s, of which `cfg`s choose one, is read at once, as rustc reads it. A
+//! call that something else may answer in some build of the caller does not
+//! ask: one through a glob, a
 //! type alias, a `use` or a re-export of another crate's, or a module that a
 //! build may leave out or read from another file, but for the module that the
 //! path is written in and those around it, which each build that compiles the
