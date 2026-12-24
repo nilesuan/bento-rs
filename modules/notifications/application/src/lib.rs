@@ -3,10 +3,12 @@
 //! Other modules queue messages through the public contract
 //! ([`NotifierService`]), and a job sends each one ([`SendEmail`]).
 //! `server` runs [`RequeueOverdueEmails`] and [`DeleteOldNotifications`] on
-//! timers. [`EraseRecipient`] erases a deleted user's emails.
+//! timers, and exports what [`MeasureOutbox`] says as metrics.
+//! [`EraseRecipient`] erases a deleted user's emails.
 
 mod delete_old;
 mod erase_recipient;
+mod measure_outbox;
 mod notifier;
 mod queue_email;
 mod requeue_overdue;
@@ -19,6 +21,7 @@ use notifications_domain::{EmailSender, NotificationRepository, jobs::SEND_EMAIL
 
 pub use delete_old::DeleteOldNotifications;
 pub use erase_recipient::EraseRecipient;
+pub use measure_outbox::MeasureOutbox;
 pub use notifier::NotifierService;
 pub use queue_email::{QueueEmail, QueueEmailInput};
 pub use requeue_overdue::RequeueOverdueEmails;
@@ -30,6 +33,7 @@ pub struct NotificationsUseCases {
     pub queue_email: QueueEmail,
     send_email: SendEmail,
     pub requeue_overdue: RequeueOverdueEmails,
+    pub measure_outbox: MeasureOutbox,
     erase_recipient: EraseRecipient,
     pub delete_old: DeleteOldNotifications,
 }
@@ -48,6 +52,7 @@ impl NotificationsUseCases {
             queue_email: QueueEmail::new(notifications.clone(), jobs.clone(), clock.clone()),
             send_email: SendEmail::new(notifications.clone(), email, clock.clone()),
             requeue_overdue: RequeueOverdueEmails::new(notifications.clone(), jobs, clock.clone()),
+            measure_outbox: MeasureOutbox::new(notifications.clone(), clock.clone()),
             erase_recipient: EraseRecipient::new(notifications.clone()),
             delete_old: DeleteOldNotifications::new(notifications, clock, retention),
         }

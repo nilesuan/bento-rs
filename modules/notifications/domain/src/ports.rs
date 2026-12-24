@@ -133,6 +133,24 @@ pub trait NotificationRepository: Send + Sync {
     /// Callers that run at once delete different notifications, and none
     /// waits for one another holds.
     async fn delete_settled(&self, before: Timestamp, limit: u32) -> Result<u64, AppError>;
+
+    /// What waits in the outbox at `now`, for those who watch it. It changes
+    /// nothing, waits for no send that holds a notification, and is asked
+    /// for often: Postgres stops counting at 100,000 emails, those due the
+    /// longest, and the longest wait is then among those.
+    async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError>;
+}
+
+/// What waits in the outbox at one moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backlog {
+    /// How many emails are pending, neither sent nor given up on, whatever
+    /// each waits for: a worker, its turn, its next try, or a provider that
+    /// refuses the sender.
+    pub pending: u64,
+    /// For how long the one of them that was queued first has waited since
+    /// then: zero when none is pending.
+    pub longest_wait: TimeDelta,
 }
 
 /// Hands emails to a mail server. Implemented in

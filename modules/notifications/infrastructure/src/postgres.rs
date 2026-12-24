@@ -3,7 +3,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use kernel::{AppError, TimeDelta, Timestamp};
 use notifications_domain::{
-    Claim, DeliveryHold, Email, EmailAddress, Message, Notification, NotificationError,
+    Backlog, Claim, DeliveryHold, Email, EmailAddress, Message, Notification, NotificationError,
     NotificationId, NotificationRepository, NotificationStatus, Subject,
 };
 use platform::database::{Database, PgTimestamp};
@@ -64,6 +64,11 @@ const BEGIN_SAVE: &str = "BEGIN; \
 /// As [`BEGIN_CLAIM`], for holding an email. The hold itself has no limit:
 /// while a worker is stuck in a send, no other may send the email.
 const BEGIN_HOLD: &str = "BEGIN; SET LOCAL statement_timeout = '3s'";
+
+/// As [`BEGIN_CLAIM`], for a count, which nothing waits for.
+const BEGIN_COUNT: &str = "BEGIN READ ONLY; \
+     SET LOCAL statement_timeout = '2s'; \
+     SET LOCAL idle_in_transaction_session_timeout = '2s'";
 
 /// What the database answers to a try, or an error once it has taken
 /// [`PgNotificationRepository::ANSWERS_WITHIN`], as when a failover leaves
@@ -409,5 +414,39 @@ impl NotificationRepository for PgNotificationRepository {
         .await
         .map_err(AppError::internal)?;
         Ok(deleted.rows_affected())
+    }
+
+    async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError> {
+        // On notifications_due_idx, in its order. Only the channels this
+        // build sends, as in take_overdue. From the writer: a replica that
+        // lags would show emails that were sent since as emails that wait.
+        // It stops at 100,000, since every process counts at each export of
+        // its metrics. The number is not bound: from a connection's sixth
+        // count on, Postgres would plan without knowing it, and fetch the
+        // emails one by one, where it is quicker to read them all and sort
+        // them. When far more wait, it fetches them one by one either way:
+        // until they are in memory, a count may then run out of time.
+        let count = sqlx::query_as::<_, (i64, Option<PgTimestamp>)>(
+            "SELECT count(*), min(created_at) FROM ( \
+                 SELECT created_at FROM notifications.notifications \
+                 WHERE status = 'pending' AND channel = 'email' \
+                 ORDER BY next_attempt_at \
+                 LIMIT 100000 \
+             ) AS pending",
+        );
+        let writer = self.db.writer();
+        let mut tx = writer
+            .begin_with(BEGIN_COUNT)
+            .await
+            .map_err(AppError::internal)?;
+        let (pending, first) = count
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(AppError::internal)?;
+        tx.commit().await.map_err(AppError::internal)?;
+        Ok(Backlog {
+            pending: u64::try_from(pending).map_err(AppError::internal)?,
+            longest_wait: first.map_or(TimeDelta::zero(), |first| now - Timestamp::from(first)),
+        })
     }
 }

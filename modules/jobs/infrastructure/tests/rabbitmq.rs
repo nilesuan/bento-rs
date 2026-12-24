@@ -2,8 +2,9 @@
 //! that the broker keeps a job that waits until its time, and that each time
 //! it has a job back counts as a try, whether a worker stopped or not; what
 //! comes of a job that arrives before its time by this server's clock, and of
-//! a message that holds no job; that a queue of another type is refused; and
-//! that one made without connecting declares its queue when first used. Run against the RabbitMQ of
+//! a message that holds no job; that a queue of another type is refused; that
+//! one made without connecting declares its queue when first used; and that a
+//! count which fails harms nothing. Run against the RabbitMQ of
 //! `docker-compose.yml`, each in a queue of its own, and ignored by default
 //! like the contract's RabbitMQ checks.
 
@@ -18,7 +19,7 @@ use lapin::{
     BasicProperties, Channel, Connection, ConnectionProperties,
     options::{
         BasicGetOptions, BasicNackOptions, BasicPublishOptions, ConfirmSelectOptions,
-        QueueDeclareOptions,
+        QueueDeclareOptions, QueueDeleteOptions,
     },
     types::FieldTable,
 };
@@ -255,6 +256,32 @@ mod rabbitmq {
 
         let cause = err.source().map(ToString::to_string).unwrap_or_default();
         assert!(cause.contains("x-queue-type"), "{cause}");
+    }
+
+    /// Else a metric could make a queue again that someone deleted, or give
+    /// back every job that this process runs.
+    #[tokio::test]
+    #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
+    async fn a_count_that_fails_makes_no_queue_and_ends_no_claim() {
+        let (queue, scratch) = rabbitmq_queue("rabbitmq", Arc::new(SystemClock)).await;
+        queue.push(&job_at(SystemClock.now())).await.expect("push");
+        let claimed = claim_soon(&queue, &SystemClock).await;
+        let (_connection, channel) = elsewhere().await;
+        let name = || scratch.0.as_str().into();
+        let deleted = channel.queue_delete(name(), QueueDeleteOptions::default());
+        deleted.await.expect("delete");
+
+        let backlog = queue.backlog(SystemClock.now()).await;
+
+        assert!(backlog.is_err(), "the queue is gone: {backlog:?}");
+        let completed = queue.complete(&claimed[0]).await;
+        assert!(completed.expect("complete"), "the claim's channel is open");
+        let passive = QueueDeclareOptions {
+            passive: true,
+            ..QueueDeclareOptions::default()
+        };
+        let asked = channel.queue_declare(name(), passive, FieldTable::default());
+        assert!(asked.await.is_err(), "the count made no queue");
     }
 
     #[tokio::test]

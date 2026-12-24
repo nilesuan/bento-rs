@@ -200,6 +200,9 @@ proc-macro2 = { version = "1.0.107", default-features = false, features = ["span
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 # Reads the Markdown whose links xtask checks (ADR 0089).
 pulldown-cmark = { version = "0.13.6", default-features = false }
+# Unicode's tables of characters, against which a test checks the invisible
+# ones that an address may not hold (ADR 0127): a dev-dependency only.
+regex-syntax = { version = "0.8.12", default-features = false, features = ["unicode-bool", "unicode-gencat"] }
 # Fetches an identity provider's keys. The same TLS as the S3 client.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 # Redis, Valkey and other servers with the same protocol, over TLS too

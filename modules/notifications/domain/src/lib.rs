@@ -17,4 +17,4 @@ pub use notification::{
     DeliveryError, DeliveryErrorKind, Message, Notification, NotificationId, NotificationStatus,
     SenderRefusal,
 };
-pub use ports::{Claim, DeliveryHold, EmailSender, NotificationRepository};
+pub use ports::{Backlog, Claim, DeliveryHold, EmailSender, NotificationRepository};

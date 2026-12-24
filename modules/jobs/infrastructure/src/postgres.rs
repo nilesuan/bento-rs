@@ -2,12 +2,16 @@ use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use jobs_domain::{
-    ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease,
+    Backlog, ChangeLog, ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, JobsError, Lease,
     QueuedJob, UniqueKey, UniqueKeys,
 };
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, Timestamp};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeAndId, TimeDelta, Timestamp};
 use platform::database::{Database, PgTimestamp, list_changes, push_page, record_change};
-use sqlx::QueryBuilder;
+use sqlx::{
+    FromRow, PgPool, Postgres, QueryBuilder,
+    postgres::{PgArguments, PgRow},
+    query::QueryAs,
+};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -244,6 +248,57 @@ impl JobQueue for PgJobQueue {
         .map_err(AppError::internal)?;
         Ok(())
     }
+
+    async fn backlog(&self, now: Timestamp) -> Result<Backlog, AppError> {
+        // In the order of jobs_due_idx, so that the job due the longest is
+        // among those counted. From the writer: a replica that lags would
+        // show jobs that have run since as jobs that wait.
+        let due = sqlx::query_as::<_, (i64, Option<PgTimestamp>)>(
+            "SELECT count(*), min(run_at) FROM ( \
+                 SELECT run_at FROM jobs.jobs WHERE run_at <= $1 ORDER BY run_at LIMIT $2 \
+             ) AS due",
+        )
+        .bind(PgTimestamp::from(now))
+        .bind(MOST_COUNTED);
+        let (due, first) = count_rows(self.db.writer(), due).await?;
+        Ok(Backlog {
+            due: u64::try_from(due).map_err(AppError::internal)?,
+            longest_wait: Some(
+                first.map_or(TimeDelta::zero(), |first| now - Timestamp::from(first)),
+            ),
+        })
+    }
+}
+
+/// The most rows that a count reads. Every process counts at each export of
+/// its metrics: this keeps that quick, however many jobs wait or died.
+const MOST_COUNTED: i64 = 100_000;
+
+/// Begins a count. The database ends it by itself once it has taken 2
+/// seconds, as when a migration locks the table. Given up on from here
+/// alone, it would hold its connection until the lock ends.
+const BEGIN_COUNT: &str = "BEGIN READ ONLY; \
+     SET LOCAL statement_timeout = '2s'; \
+     SET LOCAL idle_in_transaction_session_timeout = '2s'";
+
+/// The one row that `count` answers.
+async fn count_rows<T>(
+    pool: &PgPool,
+    count: QueryAs<'_, Postgres, T, PgArguments>,
+) -> Result<T, AppError>
+where
+    T: for<'r> FromRow<'r, PgRow> + Send + Unpin,
+{
+    let mut tx = pool
+        .begin_with(BEGIN_COUNT)
+        .await
+        .map_err(AppError::internal)?;
+    let counted = count
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+    tx.commit().await.map_err(AppError::internal)?;
+    Ok(counted)
 }
 
 /// How long a change to the unique keys may take, the wait for a
@@ -569,6 +624,15 @@ impl DeadJobRepository for PgDeadJobRepository {
             .await
             .map_err(AppError::internal)?;
         page.try_page(jobs, DeadRow::into_dead, sort_key)
+    }
+
+    async fn count(&self) -> Result<u64, AppError> {
+        let dead = sqlx::query_as::<_, (i64,)>(
+            "SELECT count(*) FROM (SELECT 1 FROM jobs.dead_jobs LIMIT $1) AS dead",
+        )
+        .bind(MOST_COUNTED);
+        let (dead,) = count_rows(self.db.reader(), dead).await?;
+        u64::try_from(dead).map_err(AppError::internal)
     }
 
     async fn delete(&self, id: JobId, change: &Change) -> Result<(), AppError> {
