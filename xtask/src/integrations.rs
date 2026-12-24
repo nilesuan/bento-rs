@@ -32,10 +32,12 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
     process::Command,
+    rc::Rc,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use serde::Deserialize;
+use syn::ext::IdentExt;
 
 use crate::affected::{self, Owner, Package};
 
@@ -442,8 +444,8 @@ pub enum Build<'a> {
     /// Any build without `test`, as `cargo build` makes one, whatever else
     /// it sets: what only a build with `test` compiles is left out, and what
     /// a `cfg` on any other option gives, such as a feature or the target's,
-    /// is read, since some build sets it. A module's files are looked for
-    /// wherever such a build can put them.
+    /// is read, since some build sets it. A module's files are looked for,
+    /// and read, only where such a build can put them.
     OutsideTests,
 }
 
@@ -507,22 +509,60 @@ impl Configuration {
             Predicate::All(all) => all.iter().all(|predicate| self.holds(predicate)),
             Predicate::Any(any) => any.iter().any(|predicate| self.holds(predicate)),
             Predicate::Not(not) => !self.holds(not),
+            Predicate::Unread(text) => self.options.contains(&(text.clone(), None)),
         }
     }
 }
 
 /// What a `cfg` tests: an option, `true` or `false`, or `all`, `any` or
 /// `not` of others.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Predicate {
     Literal(bool),
     Option(String, Option<String>),
     All(Vec<Predicate>),
     Any(Vec<Predicate>),
     Not(Box<Predicate>),
+    /// A `cfg` or a `cfg_attr` that the check cannot read, as rustc 1.97.0
+    /// and 1.100.1 refuse one of no predicate or two, `cfg()` or `cfg(a,
+    /// b)`, by its text: it may hold in some builds and not in others, as
+    /// an option that no build names does, and holds wherever another of
+    /// that text does. A `mod` under one is missing, never skipped
+    /// ([`Missing::unread`]).
+    Unread(String),
 }
 
 impl Predicate {
+    /// Adds to `options` each that it tests.
+    fn options(&self, options: &mut BTreeSet<(String, Option<String>)>) {
+        match self {
+            Self::Literal(_) => {}
+            Self::Option(name, value) => {
+                options.insert((name.clone(), value.clone()));
+            }
+            Self::All(each) | Self::Any(each) => {
+                for predicate in each {
+                    predicate.options(options);
+                }
+            }
+            Self::Not(not) => not.options(options),
+            // No option is named so: its name is no identifier.
+            Self::Unread(text) => {
+                options.insert((text.clone(), None));
+            }
+        }
+    }
+
+    /// Whether it holds a `cfg` or a `cfg_attr` that the check cannot read.
+    fn unread(&self) -> bool {
+        match self {
+            Self::Literal(_) | Self::Option(..) => false,
+            Self::All(each) | Self::Any(each) => each.iter().any(Self::unread),
+            Self::Not(not) => not.unread(),
+            Self::Unread(_) => true,
+        }
+    }
+
     /// What it is in every build without `test`, where it can tell: `None`
     /// when it may depend on another option, which some builds set and
     /// others do not. `Some(false)` only when no such build holds it.
@@ -530,7 +570,7 @@ impl Predicate {
         match self {
             Self::Literal(value) => Some(*value),
             Self::Option(name, None) if name == "test" => Some(false),
-            Self::Option(..) => None,
+            Self::Option(..) | Self::Unread(_) => None,
             Self::All(all) => {
                 let values: Vec<Option<bool>> = all.iter().map(Self::outside_tests).collect();
                 if values.contains(&Some(false)) {
@@ -561,14 +601,17 @@ impl syn::parse::Parse for Predicate {
         if input.peek(syn::LitBool) {
             return Ok(Self::Literal(input.parse::<syn::LitBool>()?.value));
         }
-        let name: syn::Ident = input.parse()?;
+        // rustc reads `r#test` as `test`, `r#all(…)` as `all(…)`, and
+        // `\u{212a}elvin` as `Kelvin`: it compares names after NFC.
+        let ident: syn::Ident = input.parse()?;
+        let name = name_of(&ident);
         if input.peek(syn::Token![=]) {
             input.parse::<syn::Token![=]>()?;
             let value: syn::LitStr = input.parse()?;
-            return Ok(Self::Option(name.to_string(), Some(value.value())));
+            return Ok(Self::Option(name, Some(value.value())));
         }
         if !input.peek(syn::token::Paren) {
-            return Ok(Self::Option(name.to_string(), None));
+            return Ok(Self::Option(name, None));
         }
         let operands;
         syn::parenthesized!(operands in input);
@@ -576,20 +619,37 @@ impl syn::parse::Parse for Predicate {
             syn::punctuated::Punctuated::<Self, syn::Token![,]>::parse_terminated(&operands)?
                 .into_iter()
                 .collect();
-        match name.to_string().as_str() {
+        match name.as_str() {
             "all" => Ok(Self::All(operands)),
             "any" => Ok(Self::Any(operands)),
             "not" if operands.len() == 1 => Ok(Self::Not(Box::new(operands.remove(0)))),
             _ => Err(syn::Error::new(
-                name.span(),
+                ident.span(),
                 "expected `all`, `any` or `not` of one",
             )),
         }
     }
 }
 
+/// A `cfg`'s input, as rustc 1.97.0 and 1.100.1 read it: one predicate,
+/// and a comma after it or none, `cfg(not(test),)` as `cfg(not(test))`.
+/// They refuse any other, as `cfg()` or `cfg(a, b)`. Inside `all`, `any`
+/// and `not`, a comma may follow each operand too.
+struct Cfg(Predicate);
+
+impl syn::parse::Parse for Cfg {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let predicate = input.parse()?;
+        if !input.is_empty() {
+            input.parse::<syn::Token![,]>()?;
+        }
+        Ok(Self(predicate))
+    }
+}
+
 /// A `cfg_attr`: what it tests, then the attributes it gives where that
-/// holds.
+/// holds, each with a comma after it, but the last, after which one may be:
+/// `cfg_attr(unix,)` gives none, as rustc 1.97.0 and 1.100.1 read it.
 struct CfgAttr {
     predicate: Predicate,
     attributes: Vec<syn::Meta>,
@@ -619,47 +679,451 @@ enum Given {
     Path(String),
 }
 
-/// Whether `attrs` leave their item in `build`: false when a `cfg` among
-/// them, or one that a `cfg_attr` gives, leaves it out there.
-pub(crate) fn compiled(attrs: &[syn::Attribute], build: Build<'_>) -> bool {
-    attributes_in(attrs, build).is_some()
+/// Whether `attrs` leave their item in `build`, in a crate that may take
+/// the names that `taken` says: false when a `cfg` among them, or one that a
+/// `cfg_attr` gives, leaves it out there, or the built-in `#[test]` does.
+pub(crate) fn compiled(attrs: &[syn::Attribute], build: Build<'_>, taken: &Taken) -> bool {
+    attributes_in(attrs, build, taken).is_some()
+}
+
+/// Which of the names that lead to the built-in `#[test]` a crate may take
+/// for its own, so that an attribute written with them may be another's:
+/// rustc 1.97.0 reads `#[test]` as the `test` that a `use` brings into the
+/// module or a block, or that `#[macro_use] extern crate` loads, and
+/// `#[core::prelude::v1::test]` as a path through the `core` that the
+/// module declares or brings in. A glob that brings in a `test`, or a macro
+/// that writes a `use` of one, makes the attribute ambiguous, and rustc
+/// refuses it. And the names by which the crate may bring in the built-in
+/// one under another name, as `use std::prelude::rust_2024::test as
+/// only_in_tests;` does: rustc 1.97.0 reads `#[only_in_tests]` there as
+/// `#[test]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Taken {
+    /// Whether the crate brings in a `test` by a `use`, or loads macros by
+    /// `#[macro_use] extern crate`, anywhere.
+    pub(crate) test: bool,
+    /// Whether it declares, brings in, or names by `extern crate … as`, a
+    /// `core` or a `std` anywhere.
+    pub(crate) prelude: bool,
+    /// The names, as [`name_of`] gives them, that a `use` of the crate
+    /// brings in, anywhere, for a path whose last name is `test`, or is one
+    /// of these, renamed or not: `only_in_tests` after `use
+    /// std::prelude::rust_2024::test as only_in_tests;`, and after `use
+    /// shim::only_in_tests;` too, or a glob of `shim`, which brings it in by
+    /// that name. Each may be the built-in `#[test]`.
+    pub(crate) tests: BTreeSet<String>,
+}
+
+impl Taken {
+    /// Whether `name`, an attribute's last, as [`name_of`] gives it, may be
+    /// the built-in `#[test]` that a `use` brings in under another name
+    /// ([`Self::tests`]): one of those names, or one that is not all ASCII
+    /// where one of them is not either, since rustc compares names after
+    /// Unicode's normalization, NFC, which the check does not do.
+    pub(crate) fn may_name_a_test(&self, name: &str) -> bool {
+        self.tests.contains(name)
+            || !name.is_ascii() && self.tests.iter().any(|test| !test.is_ascii())
+    }
+}
+
+/// The preludes of `core` and `std` that hold the built-in `#[test]` in
+/// Rust 1.97.0, as `core::prelude::v1`. A path through another one names
+/// no attribute of rustc's, so the check takes it for another crate's.
+const PRELUDES: [&str; 6] = [
+    "v1",
+    "rust_2015",
+    "rust_2018",
+    "rust_2021",
+    "rust_2024",
+    "rust_future",
+];
+
+/// Whether `path`, an attribute's, names the built-in `#[test]`, which
+/// leaves the item it marks out of every build without `test`: `test`, or
+/// `r#test`, unless the crate takes that name ([`Taken::test`]), or a path
+/// to it through a prelude of `core` or `std`, such as
+/// `core::prelude::v1::test` or `::std::prelude::rust_2024::test`, unless
+/// the crate takes `core` or `std` ([`Taken::prelude`]). Another crate's
+/// attribute of that name, such as `#[tokio::test]` or a `test` that a `use`
+/// brings in, may leave the item in, whatever it writes.
+fn is_the_test_attribute(path: &syn::Path, taken: &Taken) -> bool {
+    if path
+        .segments
+        .iter()
+        .any(|segment| !segment.arguments.is_none())
+    {
+        return false;
+    }
+    let names: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| name_of(&segment.ident))
+        .collect();
+    match names.as_slice() {
+        [name] => path.leading_colon.is_none() && name == "test" && !taken.test,
+        [krate, prelude, edition, name] => {
+            ["core", "std"].contains(&krate.as_str())
+                && prelude == "prelude"
+                && PRELUDES.contains(&edition.as_str())
+                && name == "test"
+                && !taken.prelude
+        }
+        _ => false,
+    }
+}
+
+/// Whether `attrs` leave their item in every build without `test`, in a
+/// crate that may take the names that `taken` says, as far as their syntax
+/// shows: each `cfg` among them holds in all of them, and so does each that
+/// a `cfg_attr` gives where its own condition may hold, and none marks a
+/// test. False where that depends on another option, such as a feature or
+/// the target, and for a `cfg` or `cfg_attr` that does not parse.
+pub(crate) fn always_compiled(attrs: &[syn::Attribute], taken: &Taken) -> bool {
+    attrs
+        .iter()
+        .all(|attr| kept_outside_tests(&attr.meta, taken))
+}
+
+/// The builds that keep an item, as the `cfg`s and `cfg_attr`s among its
+/// attributes, and those of the items around it, say: each where its
+/// predicate holds.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Condition(Predicate);
+
+impl Condition {
+    /// That of an item whose attributes are `attrs`, in a crate that may
+    /// take the names that `taken` says: the builds known to keep it, of
+    /// which an attribute that may mark a test leaves those with `test`
+    /// ([`Kept::Known`]). A `cfg` or a `cfg_attr` that the check cannot read
+    /// may keep it in some builds and not in others ([`Predicate::Unread`]).
+    pub(crate) fn of(attrs: &[syn::Attribute], taken: &Taken) -> Self {
+        Self::kept(attrs, taken, Kept::Known)
+    }
+
+    /// The builds that may keep an item whose attributes are `attrs`, in a
+    /// crate that may take the names that `taken` says, as the `within` of
+    /// [`one_always_within`] takes them: those of [`Self::of`], and any that
+    /// an attribute that may mark a test, but is not the built-in `#[test]`,
+    /// may keep it in, which are all, since what it writes is not known
+    /// ([`Kept::Possibly`]). A caller needs what it calls in each of them.
+    pub(crate) fn within(attrs: &[syn::Attribute], taken: &Taken) -> Self {
+        Self::kept(attrs, taken, Kept::Possibly)
+    }
+
+    /// That of an item whose attributes are `attrs`, as `kept` reads a test's.
+    fn kept(attrs: &[syn::Attribute], taken: &Taken, kept: Kept) -> Self {
+        Self(Predicate::All(
+            attrs
+                .iter()
+                .map(|attr| keeps(&attr.meta, taken, kept))
+                .collect(),
+        ))
+    }
+
+    /// That of an item without attributes, which every build keeps where it
+    /// keeps the items around it.
+    pub(crate) fn everywhere() -> Self {
+        Self(Predicate::All(Vec::new()))
+    }
+
+    /// That of an item inside another, whose condition is `self`, with
+    /// `inner` its own.
+    pub(crate) fn and(&self, inner: &Self) -> Self {
+        Self(Predicate::All(vec![self.0.clone(), inner.0.clone()]))
+    }
+
+    /// The builds that leave out an item whose condition is `self`.
+    fn absent(&self) -> Self {
+        Self(Predicate::Not(Box::new(self.0.clone())))
+    }
+
+    /// Whether every build without `test` keeps the item.
+    #[cfg(test)]
+    pub(crate) fn always(&self) -> bool {
+        one_always([self])
+    }
+
+    /// Whether a `cfg` or a `cfg_attr` that the check cannot read is among
+    /// those that give it ([`Predicate::Unread`]).
+    fn unread(&self) -> bool {
+        self.0.unread()
+    }
+
+    /// Whether some build without `test` may keep the item, as far as
+    /// [`one_always`] tells: false only where it shows that none does, so
+    /// true past [`OPTIONS`] options.
+    fn possible(&self) -> bool {
+        !one_always([&self.absent()])
+    }
+
+    /// That of an item that a build keeps where it keeps one of the items
+    /// whose conditions are `each`.
+    fn any(each: impl IntoIterator<Item = Self>) -> Self {
+        Self(Predicate::Any(
+            each.into_iter().map(|condition| condition.0).collect(),
+        ))
+    }
+}
+
+impl Default for Condition {
+    fn default() -> Self {
+        Self::everywhere()
+    }
+}
+
+/// How many options, other than `test`, [`one_always`] tries every value
+/// of. Past them it does not tell.
+const OPTIONS: usize = 10;
+
+/// How many places [`Walk::places`] tries for a module: those that its own
+/// attributes may give it, in each directory that the inline modules around
+/// its `mod` may be in, which each multiplies by those that its own
+/// attributes may give it, for each place of the file that declares it,
+/// which the `mod`s on its way from the root multiply alike. Past them it
+/// tries none, and does not tell where rustc reads the module from
+/// ([`Missing::many`]), as [`one_always`] does not tell past [`OPTIONS`]
+/// options: as many as ten `cfg_attr`s on their own options give.
+pub(crate) const PLACES: usize = 1 << OPTIONS;
+
+/// How much [`declared`] reads again, in any build or in those without
+/// `test`: each file that it reads again, and each `mod` in it, counts one.
+/// It reads each file once for each module that it may be and each way
+/// down to it that the `cfg_attr`s of the `mod`s on its way may give, since
+/// what a file declares depends on where it is read from. Past them it
+/// reads no more, and does not tell which files the modules that it has
+/// yet to read are in ([`Missing::stopped`]). Each way is one that some
+/// build may take, but when the modules beside each other may be read from
+/// the same files, each of which declares more, the ways multiply: two
+/// `mod`s in each file, each read from one of two files, 8 deep, are 4^8
+/// ways to 16 files, though rustc reads each module once in a build. A
+/// crate whose files each are one module, on one way, reads none again; in
+/// one build, the walk reads the modules that rustc does.
+pub(crate) const READS: usize = 1 << 10;
+
+/// Whether every build without `test` keeps one of the items whose
+/// conditions are `each`, whatever else it sets: as for `#[cfg(unix)]` and
+/// `#[cfg(not(unix))]`. It tries each value of each option that they test,
+/// as if any could be set without the others, so it never answers yes
+/// where some build keeps none; false past [`OPTIONS`] options, and for
+/// none.
+pub(crate) fn one_always<'a>(each: impl IntoIterator<Item = &'a Condition>) -> bool {
+    let any = Predicate::Any(each.into_iter().map(|each| each.0.clone()).collect());
+    let mut options = BTreeSet::new();
+    any.options(&mut options);
+    options.remove(&("test".to_owned(), None));
+    if options.len() > OPTIONS {
+        return false;
+    }
+    let options: Vec<(String, Option<String>)> = options.into_iter().collect();
+    (0..1_u32 << options.len()).all(|set| {
+        let configuration = Configuration {
+            options: options
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| set >> bit & 1 == 1)
+                .map(|(_, option)| option.clone())
+                .collect(),
+        };
+        configuration.holds(&any)
+    })
+}
+
+/// Whether every build without `test` that may keep an item, such as a
+/// function, whose builds `within` gives ([`Condition::within`]), keeps one
+/// of the items whose conditions are `each` ([`Condition::of`]), such as the
+/// versions of what it calls, as [`one_always`] tells: Rust needs what a
+/// function calls only where it compiles the function, so a caller under
+/// `#[cfg(feature = "x")]` may call a helper under it too. True wherever
+/// [`one_always`] is for `each` alone.
+pub(crate) fn one_always_within<'a>(
+    each: impl IntoIterator<Item = &'a Condition>,
+    within: &Condition,
+) -> bool {
+    let each: Vec<&Condition> = each.into_iter().collect();
+    let absent = within.absent();
+    one_always(each.iter().copied()) || one_always(each.into_iter().chain([&absent]))
+}
+
+/// The name that `ident` writes, as Rust compares names: `check` for
+/// `r#check` too, which takes the same name, and `K` for the Kelvin sign,
+/// `\u{212a}`, which rustc reads as `K`, as it compares names after
+/// Unicode's normalization, NFC. Of the characters that a name may hold, NFC
+/// makes no other ASCII, in Unicode 15.1, so a name that is not all ASCII
+/// here is no ASCII name to rustc either; but two that are not may be one,
+/// which the checks do not tell, as `che\u{301}ck`, written with a
+/// combining accent, and `ch\u{e9}ck`.
+pub(crate) fn name_of(ident: &syn::Ident) -> String {
+    ident.unraw().to_string().replace('\u{212a}', "K")
+}
+
+/// Whether `path`, an attribute's, is `name`, as rustc reads it: `cfg` is
+/// `#[r#cfg(…)]` too. `cfg`, `cfg_attr`, `ignore` and `path` are named by
+/// their name alone, never by a path to them, and rustc 1.97.0 refuses a
+/// `use` that brings in `cfg` or `cfg_attr` for an attribute.
+fn is_named(path: &syn::Path, name: &str) -> bool {
+    path.get_ident().is_some_and(|ident| name_of(ident) == name)
+}
+
+/// Whether `path`, an attribute's, may mark a test, in a crate that may take
+/// the names that `taken` says: `#[test]`, however a path names it, as
+/// `#[r#test]` or `#[core::prelude::v1::test]` do, or another attribute
+/// whose last name is `test`, such as `#[tokio::test]`, which puts `#[test]`
+/// on the function it writes, or one whose last name a `use` of the crate
+/// may bring in for the built-in one ([`Taken::tests`]), as
+/// `#[only_in_tests]` or `#[shim::only_in_tests]` after `use
+/// std::prelude::rust_2024::test as only_in_tests;`. rustc compiles a test
+/// only in a build with `test`, as if `#[cfg(test)]` were on it, so no
+/// build without `test` is known to keep an item that such an attribute
+/// marks; but only the built-in one, by the names that
+/// [`is_the_test_attribute`] reads, is known to leave it out.
+fn marks_a_test(path: &syn::Path, taken: &Taken) -> bool {
+    path.segments.last().is_some_and(|segment| {
+        let name = name_of(&segment.ident);
+        name == "test" || taken.may_name_a_test(&name)
+    })
+}
+
+/// What a `cfg` on an item that `#[test]` marks would test.
+fn test() -> Predicate {
+    Predicate::Option("test".to_owned(), None)
+}
+
+/// Which builds a [`Condition`] gives for an item that an attribute that may
+/// mark a test, but is not the built-in `#[test]`, marks, as `#[tokio::test]`
+/// or `#[my_macros::test]` do: such an attribute may leave the item in any
+/// build, or in none without `test`, whatever it writes. The built-in one
+/// keeps it where `test` holds, in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// Those known to keep it: those with `test`, as no build without it is
+    /// known to. A call reaches it only there, so that no call to it counts.
+    Known,
+    /// Those that may keep it: all. What it calls must be in each of them.
+    Possibly,
+}
+
+/// Where `meta`, an attribute, keeps its item, in a crate that may take the
+/// names that `taken` says: everywhere, but for a `cfg` or a `cfg_attr` that
+/// may give one, and a test's: the built-in `#[test]`'s keeps it where `test`
+/// holds, and another's as `kept` says. One that the check cannot read, which
+/// rustc refuses, may keep it in some builds and not in others
+/// ([`Predicate::Unread`]).
+fn keeps(meta: &syn::Meta, taken: &Taken, kept: Kept) -> Predicate {
+    let path = meta.path();
+    if is_the_test_attribute(path, taken) {
+        return test();
+    }
+    if marks_a_test(path, taken) {
+        return match kept {
+            Kept::Known => test(),
+            Kept::Possibly => Predicate::Literal(true),
+        };
+    }
+    let cfg = is_named(path, "cfg");
+    if !cfg && !is_named(path, "cfg_attr") {
+        return Predicate::Literal(true);
+    }
+    let name = if cfg { "cfg" } else { "cfg_attr" };
+    let syn::Meta::List(list) = meta else {
+        return Predicate::Unread(name.to_owned());
+    };
+    let unread = || Predicate::Unread(format!("{name}({})", list.tokens));
+    if cfg {
+        return list
+            .parse_args::<Cfg>()
+            .map_or_else(|_| unread(), |cfg| cfg.0);
+    }
+    match list.parse_args::<CfgAttr>() {
+        Ok(cfg_attr) => Predicate::Any(vec![
+            Predicate::Not(Box::new(cfg_attr.predicate)),
+            Predicate::All(
+                cfg_attr
+                    .attributes
+                    .iter()
+                    .map(|meta| keeps(meta, taken, kept))
+                    .collect(),
+            ),
+        ]),
+        Err(_) => unread(),
+    }
+}
+
+/// Whether `meta`, an attribute, leaves its item in every build without
+/// `test`, in a crate that may take the names that `taken` says: not a
+/// test's.
+fn kept_outside_tests(meta: &syn::Meta, taken: &Taken) -> bool {
+    let path = meta.path();
+    if marks_a_test(path, taken) {
+        return false;
+    }
+    if !is_named(path, "cfg") && !is_named(path, "cfg_attr") {
+        return true;
+    }
+    let syn::Meta::List(list) = meta else {
+        return false;
+    };
+    if is_named(path, "cfg") {
+        return list
+            .parse_args::<Cfg>()
+            .is_ok_and(|cfg| cfg.0.outside_tests() == Some(true));
+    }
+    list.parse_args::<CfgAttr>().is_ok_and(|cfg_attr| {
+        cfg_attr.predicate.outside_tests() == Some(false)
+            || cfg_attr
+                .attributes
+                .iter()
+                .all(|meta| kept_outside_tests(meta, taken))
+    })
 }
 
 /// The attributes that `attrs` give an item in `build`, of those the reader
-/// looks for: `None` when a `cfg` among them leaves the item out there, and
-/// otherwise the others, each `cfg_attr` replaced by what it gives there.
-fn attributes_in(attrs: &[syn::Attribute], build: Build<'_>) -> Option<Vec<Given>> {
+/// looks for, in a crate that may take the names that `taken` says: `None`
+/// when a `cfg` among them leaves the item out there, and otherwise the
+/// others, each `cfg_attr` replaced by what it gives there.
+fn attributes_in(attrs: &[syn::Attribute], build: Build<'_>, taken: &Taken) -> Option<Vec<Given>> {
     let mut given = Vec::new();
     attrs
         .iter()
-        .all(|attr| give(&attr.meta, build, &mut given))
+        .all(|attr| give(&attr.meta, build, taken, &mut given))
         .then_some(given)
 }
 
-/// Adds to `given` what `meta` gives in `build`: itself, or for a
-/// `cfg_attr`, the attributes it gives there. False for a `cfg` that does
-/// not hold there. One that does not parse, which rustc refuses, holds.
-fn give(meta: &syn::Meta, build: Build<'_>, given: &mut Vec<Given>) -> bool {
+/// Adds to `given` what `meta` gives in `build`, in a crate that may take
+/// the names that `taken` says: itself, or for a `cfg_attr`, the attributes
+/// it gives there. False for a `cfg` that does not hold there, and for the
+/// built-in `#[test]` where `test` does not; another attribute named `test`
+/// holds, since what it writes is not known. One that does not parse, which
+/// rustc refuses, holds.
+fn give(meta: &syn::Meta, build: Build<'_>, taken: &Taken, given: &mut Vec<Given>) -> bool {
+    if is_the_test_attribute(meta.path(), taken) {
+        return build.holds(&test());
+    }
     if let syn::Meta::List(list) = meta {
-        if list.path.is_ident("cfg") {
-            return match list.parse_args::<Predicate>() {
-                Ok(predicate) => build.holds(&predicate),
+        if is_named(&list.path, "cfg") {
+            return match list.parse_args::<Cfg>() {
+                Ok(cfg) => build.holds(&cfg.0),
                 Err(_) => true,
             };
         }
-        if list.path.is_ident("cfg_attr") {
+        if is_named(&list.path, "cfg_attr") {
             return match list.parse_args::<CfgAttr>() {
-                Ok(cfg_attr) if build.holds(&cfg_attr.predicate) => cfg_attr
-                    .attributes
-                    .iter()
-                    .all(|meta| give(meta, build, given)),
+                Ok(cfg_attr) if build.holds(&cfg_attr.predicate) => {
+                    let kept = cfg_attr
+                        .attributes
+                        .iter()
+                        .all(|meta| give(meta, build, taken, given));
+                    // Without `test`, a build where its condition does not
+                    // hold compiles the item, whatever `cfg` it gives.
+                    kept || matches!(build, Build::OutsideTests)
+                        && cfg_attr.predicate.outside_tests() != Some(true)
+                }
                 _ => true,
             };
         }
     }
-    if meta.path().is_ident("ignore") {
+    if is_named(meta.path(), "ignore") {
         given.push(Given::Ignore(string_of(meta)));
-    } else if meta.path().is_ident("path")
+    } else if is_named(meta.path(), "path")
         && let Some(path) = string_of(meta)
     {
         given.push(Given::Path(path));
@@ -674,6 +1138,11 @@ struct Read {
     tests: Vec<Ignored>,
     /// The modules it declares whose items are in files of their own.
     modules: Vec<Declaration>,
+    /// Where its own `#![cfg]`s and `#![cfg_attr]`s keep what it holds.
+    kept: Condition,
+    /// The line of the first of them that the check cannot read, if one is
+    /// ([`Predicate::Unread`]).
+    unread: Option<usize>,
 }
 
 /// A module whose items are in a file of its own: `mod queue;`.
@@ -681,14 +1150,38 @@ struct Read {
 struct Declaration {
     /// The inline modules around it in its file, outermost first.
     within: Vec<Inline>,
-    /// Its name.
+    /// Its name, as Rust compares it ([`name_of`]): `match` for `mod
+    /// r#match;`, which rustc reads from match.rs, and `Kelvin` for `mod
+    /// \u{212a}elvin;`, which rustc 1.97.0 reads from Kelvin.rs.
     name: String,
-    /// The files that its `#[path]` names: the one rustc reads in the build,
-    /// or in any build, each that a `cfg_attr` can give.
-    paths: Vec<String>,
-    /// Whether rustc can read it from where it looks without a `#[path]`,
-    /// `queue.rs` or `queue/mod.rs`.
-    conventional: bool,
+    /// Its name as written, `r#match`, as `cargo test -- --list` names the
+    /// tests in it.
+    written: String,
+    /// The line of its `mod`.
+    line: usize,
+    /// Where its `cfg`s and `cfg_attr`s keep it.
+    kept: Condition,
+    /// Where rustc may read it from: in a build, the file that its first
+    /// `#[path]` names, or its usual place, `queue.rs` or `queue/mod.rs`;
+    /// in any build, or any without `test`, each of them that some such
+    /// build may give it.
+    places: Vec<Place>,
+}
+
+/// A place that rustc may read a module from, or, for an inline module,
+/// the directory that holds the files of the modules it declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    /// The file, or the directory, that a `#[path]` names; `None` for the
+    /// place named after the module, which rustc names after its name's
+    /// NFC.
+    path: Option<String>,
+    /// Where rustc reads the module from there, among the builds that keep
+    /// it, in any build without `test`: where the `cfg_attr` that gives its
+    /// `#[path]` holds and none that gives an earlier one does, or where
+    /// none gives one, for the place named after it. Every build in
+    /// another.
+    condition: Condition,
 }
 
 /// An inline module, `mod tests { … }`, and the directories, in the one
@@ -697,17 +1190,112 @@ struct Declaration {
 /// that it can be.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Inline {
+    /// Its name, as Rust compares it ([`name_of`]): `match` for `mod
+    /// r#match { … }`.
     name: String,
-    directories: Vec<String>,
+    /// Its name as written, `r#match`, as `cargo test -- --list` names the
+    /// tests in it.
+    written: String,
+    /// Where its `cfg`s and `cfg_attr`s keep it.
+    kept: Condition,
+    directories: Vec<Place>,
+}
+
+/// Where rustc may read a module whose attributes are `attrs`, which give
+/// `given` in `build`, from, or the files of the modules that an inline one
+/// declares: in a build, the first `#[path]` it is given, or its usual
+/// place; in any build, each `#[path]` that a `cfg_attr` may give, and its
+/// usual place unless it has a `#[path]` of its own, which every build
+/// gives it. Without `test`, each with the builds that read it from there:
+/// rustc 1.97.0 read the first `#[path]` given, in the order they are
+/// written, after `cfg_attr`s gave theirs.
+fn places(attrs: &[syn::Attribute], given: &[Given], build: Build<'_>) -> Vec<Place> {
+    let anywhere = |path: Option<String>| Place {
+        path,
+        condition: Condition::everywhere(),
+    };
+    let own = attrs.iter().any(|attr| is_named(attr.path(), "path"));
+    match build {
+        Build::Any => paths(given)
+            .into_iter()
+            .map(Some)
+            .chain((!own).then_some(None))
+            .map(anywhere)
+            .collect(),
+        Build::Of(_) => vec![anywhere(paths(given).into_iter().next())],
+        Build::OutsideTests => {
+            let mut places = Vec::new();
+            // That no `#[path]` before was given.
+            let mut before = Vec::new();
+            for (path, predicate) in path_attributes(attrs) {
+                if predicate.outside_tests() != Some(false) {
+                    let mut condition = before.clone();
+                    condition.push(predicate.clone());
+                    places.push(Place {
+                        path: Some(path),
+                        condition: Condition(Predicate::All(condition)),
+                    });
+                }
+                before.push(Predicate::Not(Box::new(predicate)));
+            }
+            if !own {
+                places.push(Place {
+                    path: None,
+                    condition: Condition(Predicate::All(before)),
+                });
+            }
+            places
+        }
+    }
+}
+
+/// The `#[path]`s among `attrs`, in order, each with where it is given:
+/// everywhere for a `#[path]` of its own, and where each `cfg_attr` around
+/// it holds for one that they give. One whose `cfg_attr` does not parse,
+/// which rustc refuses, is not given.
+fn path_attributes(attrs: &[syn::Attribute]) -> Vec<(String, Predicate)> {
+    fn add(meta: &syn::Meta, around: &[Predicate], found: &mut Vec<(String, Predicate)>) {
+        if is_named(meta.path(), "path") {
+            if let Some(path) = string_of(meta) {
+                found.push((path, Predicate::All(around.to_vec())));
+            }
+        } else if is_named(meta.path(), "cfg_attr")
+            && let syn::Meta::List(list) = meta
+            && let Ok(cfg_attr) = list.parse_args::<CfgAttr>()
+        {
+            let mut around = around.to_vec();
+            around.push(cfg_attr.predicate);
+            for meta in &cfg_attr.attributes {
+                add(meta, &around, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for attr in attrs {
+        add(&attr.meta, &[], &mut found);
+    }
+    found
 }
 
 /// `contents`, read as a Rust file in `build`: `None` when it, or a call of
 /// `kernel::contract_tests!` in it, does not parse. A file that its own
-/// `#![cfg]` leaves out holds nothing there.
+/// `#![cfg]` leaves out holds nothing there. `#[test]` is read as the
+/// built-in one whatever the crate takes ([`Taken`]): a `mod` that another
+/// attribute of that name marks holds no file that rustc reads, since it
+/// refuses a module of a file of its own in an attribute's input (E0658),
+/// and the built-in one on a module.
 fn read(contents: &str, build: Build<'_>) -> Option<Read> {
     let file = syn::parse_file(contents).ok()?;
-    let mut read = Read::default();
-    if attributes_in(&file.attrs, build).is_none() {
+    let mut read = Read {
+        kept: Condition::of(&file.attrs, &Taken::default()),
+        unread: file
+            .attrs
+            .iter()
+            .find(|attr| keeps(&attr.meta, &Taken::default(), Kept::Known).unread())
+            .map(|attr| attr.pound_token.span.start().line),
+        ..Read::default()
+    };
+    if attributes_in(&file.attrs, build, &Taken::default()).is_none() {
         return Some(read);
     }
     collect(&file.items, build, &mut Vec::new(), &mut read).then_some(read)
@@ -725,36 +1313,24 @@ fn collect(
     for item in items {
         match item {
             syn::Item::Mod(module) => {
-                let Some(attrs) = attributes_in(&module.attrs, build) else {
+                let Some(attrs) = attributes_in(&module.attrs, build, &Taken::default()) else {
                     continue;
                 };
-                let name = module.ident.to_string();
-                let named = paths(&attrs);
-                // rustc reads the first `#[path]` it is given. In any build,
-                // each that a `cfg_attr` gives may be it, and so may the
-                // module's usual place, unless it has a `#[path]` of its
-                // own, which every build gives it.
-                let (paths, conventional) = match build {
-                    Build::Any | Build::OutsideTests => (
-                        named,
-                        !module.attrs.iter().any(|attr| attr.path().is_ident("path")),
-                    ),
-                    Build::Of(_) => {
-                        let first: Vec<String> = named.into_iter().take(1).collect();
-                        let conventional = first.is_empty();
-                        (first, conventional)
-                    }
-                };
+                // rustc reads `mod r#match;` from match.rs: `r#match` is
+                // `match`, and `mod \u{212a}elvin;` from Kelvin.rs. Its
+                // libtest still names a test in it `r#match::…`, as written.
+                let name = name_of(&module.ident);
+                let written = module.ident.to_string();
+                let places = places(&module.attrs, &attrs, build);
+                let kept = Condition::of(&module.attrs, &Taken::default());
                 match &module.content {
                     Some((_, items)) => {
-                        let mut directories: Vec<String> = Vec::new();
-                        for directory in paths.into_iter().chain(conventional.then(|| name.clone()))
-                        {
-                            if !directories.contains(&directory) {
-                                directories.push(directory);
-                            }
-                        }
-                        within.push(Inline { name, directories });
+                        within.push(Inline {
+                            name,
+                            written,
+                            kept,
+                            directories: places,
+                        });
                         let parsed = collect(items, build, within, read);
                         within.pop();
                         if !parsed {
@@ -765,18 +1341,20 @@ fn collect(
                         read.modules.push(Declaration {
                             within: within.clone(),
                             name,
-                            paths,
-                            conventional,
+                            written,
+                            line: module.mod_token.span.start().line,
+                            kept,
+                            places,
                         });
                     }
                 }
             }
             syn::Item::Fn(function) => {
-                let Some(attrs) = attributes_in(&function.attrs, build) else {
+                let Some(attrs) = attributes_in(&function.attrs, build, &Taken::default()) else {
                     continue;
                 };
                 if let Some(reason) = ignore_reason(&attrs) {
-                    let mut path = names(within);
+                    let mut path = written(within);
                     path.push(function.sig.ident.to_string());
                     read.tests.push(Ignored { path, reason });
                 }
@@ -789,7 +1367,7 @@ fn collect(
                     .last()
                     .is_some_and(|segment| segment.ident == "contract_tests") =>
             {
-                if attributes_in(&item.attrs, build).is_none() {
+                if attributes_in(&item.attrs, build, &Taken::default()).is_none() {
                     continue;
                 }
                 let Ok(contract) = item.mac.parse_body::<ContractTests>() else {
@@ -797,14 +1375,15 @@ fn collect(
                 };
                 for adapter in &contract.adapters {
                     // The macro gives each check its adapter's attributes.
-                    let Some(attrs) = attributes_in(&adapter.attrs, build) else {
+                    let Some(attrs) = attributes_in(&adapter.attrs, build, &Taken::default())
+                    else {
                         continue;
                     };
                     let Some(reason) = ignore_reason(&attrs) else {
                         continue;
                     };
                     for check in &contract.checks {
-                        let mut path = names(within);
+                        let mut path = written(within);
                         path.push(adapter.name.to_string());
                         path.push(check.to_string());
                         read.tests.push(Ignored {
@@ -823,6 +1402,11 @@ fn collect(
 /// The names of the modules `within`.
 fn names(within: &[Inline]) -> Vec<String> {
     within.iter().map(|inline| inline.name.clone()).collect()
+}
+
+/// The names of `within` as written, as a test's name has them.
+fn written(within: &[Inline]) -> Vec<String> {
+    within.iter().map(|inline| inline.written.clone()).collect()
 }
 
 /// Whether `attrs` ignore a test: `None` when they do not, and otherwise the
@@ -963,11 +1547,101 @@ pub struct Declarations {
     /// The files it is built from: the one its modules start from, and each
     /// that one of their `mod`s brings in.
     pub files: Vec<PathBuf>,
-    /// The module that each of `files` is, by the names of the modules from
+    /// The modules that each of `files` is, by the names of the modules from
     /// the one its modules start from: `[]` for that file, `["queue"]` for
-    /// the file of its `mod queue;`. A file that two `mod`s bring in is the
-    /// first's.
-    pub modules: BTreeMap<PathBuf, Vec<String>>,
+    /// the file of its `mod queue;`. A file that two `mod`s bring in, as
+    /// a `#[path]` can, is each of them, in the order they are read.
+    pub modules: BTreeMap<PathBuf, Vec<Vec<String>>>,
+    /// The modules that the build compiles, where rustc reads them from a
+    /// file that is not there, or from one that the walk cannot name, or
+    /// does not try ([`Missing::many`]), or has yet to read where it stops
+    /// ([`Missing::stopped`]). In any build, only the last two, and those
+    /// whose path goes up out of a symbolic link ([`Missing::linked`]): each
+    /// other place it looks in is one that a build may give.
+    pub missing: BTreeSet<Missing>,
+}
+
+/// A module that a build compiles, as [`declared`] reads it, whose file is
+/// not where rustc reads it from, which fails the build (E0583), or whose
+/// file the walk cannot name, does not try to, or has yet to read where it
+/// stops.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Missing {
+    /// The file that declares it.
+    pub file: PathBuf,
+    /// The line of its `mod` there.
+    pub line: usize,
+    /// Its name, after the inline modules around it in its file, as written:
+    /// `inline::missing`.
+    pub module: String,
+    /// Where rustc reads it from, as `queue.rs` or `queue/mod.rs`, in a
+    /// build that compiles it, as rustc joins the path, `..` and all, where
+    /// it is [`Self::linked`]. Empty where its name, or that of an inline
+    /// module around it that names the directory it is in, is not all
+    /// ASCII: rustc names the file after the name's normalization, NFC,
+    /// which the walk does not do, so it cannot tell which file that is;
+    /// and where it is [`Self::many`].
+    pub looked: Vec<PathBuf>,
+    /// Whether the walk tries none of the places that rustc may read it
+    /// from, in some build, since there are more than [`PLACES`] of them:
+    /// it does not read the module, in any build, nor tell which file a
+    /// build reads it from.
+    pub many: bool,
+    /// Whether a `..` of the path that rustc reads it from goes up out of a
+    /// directory that is a symbolic link: the OS, and so rustc, goes up from
+    /// where the link leads, which the walk does not follow, so it does not
+    /// read the module, nor tell which file that is ([`Files::link`]).
+    pub linked: bool,
+    /// Whether a `cfg` or a `cfg_attr` that the walk cannot read is on its
+    /// `mod`, on an inline module around it or, as the file's own `#![cfg]`
+    /// or `#![cfg_attr]`, on the file that holds it, which is then the
+    /// module, from the line of that attribute ([`Predicate::Unread`]):
+    /// without `test`, it cannot tell whether a build compiles the module,
+    /// nor which file it reads it from, and it reads none, where the `cfg`s
+    /// that it reads do not leave the module out of every such build.
+    pub unread: bool,
+    /// Whether the walk stopped before it read the module from each place
+    /// that a build may read it from, past [`READS`] read again: it does not
+    /// tell which file a build reads it from, nor read the modules in it.
+    pub stopped: bool,
+}
+
+/// The files that [`declared`] reads, by their paths from the workspace's
+/// root. The checks read them from the disk, through [`Disk`]; in tests, a
+/// closure that gives a file's contents is one too, with no symbolic link.
+pub trait Files {
+    /// A file's contents: `None` when there is no such file.
+    fn read(&self, path: &Path) -> Option<String>;
+
+    /// Whether `path` is a symbolic link, out of which a `..` goes up from
+    /// where the link leads, as the OS reads it, not from the directory that
+    /// holds the link.
+    fn link(&self, path: &Path) -> bool;
+}
+
+/// The files under a directory, the workspace's root, as the OS opens them.
+#[derive(Debug, Clone, Copy)]
+pub struct Disk<'a>(pub &'a Path);
+
+impl Files for Disk<'_> {
+    fn read(&self, path: &Path) -> Option<String> {
+        fs::read_to_string(self.0.join(path)).ok()
+    }
+
+    fn link(&self, path: &Path) -> bool {
+        self.0.join(path).is_symlink()
+    }
+}
+
+#[cfg(test)]
+impl<F: Fn(&Path) -> Option<String>> Files for F {
+    fn read(&self, path: &Path) -> Option<String> {
+        self(path)
+    }
+
+    fn link(&self, _: &Path) -> bool {
+        false
+    }
 }
 
 /// The ignored tests of one test binary in `build`, as its files declare
@@ -977,119 +1651,456 @@ pub struct Declarations {
 /// reads it from, the one its `#[path]` names included, and so on down, so
 /// each test has the path that its module's declaration gives it, wherever
 /// its file is. In a build, what a `cfg` leaves out is not read, and a
-/// `cfg_attr` gives what it gives there. `read` gives a file's contents:
-/// `None` when there is no such file.
-pub fn declared(
-    root: &Path,
-    build: Build<'_>,
-    read: impl Fn(&Path) -> Option<String>,
-) -> Declarations {
+/// `cfg_attr` gives what it gives there. `files` gives each file's contents,
+/// and tells which of the directories on their way are symbolic links. It
+/// parses each file once, and stops past [`READS`] read again, but in one
+/// build ([`Missing::stopped`]).
+pub fn declared(root: &Path, build: Build<'_>, files: impl Files) -> Declarations {
     let mut walk = Walk {
-        read: &read,
+        files: &files,
         build,
         found: Declarations::default(),
         open: Vec::new(),
+        parsed: BTreeMap::new(),
+        reads: 0,
     };
     // A crate's root file is a `mod.rs`: its modules are beside it.
-    walk.file(root, Vec::new(), parent(root));
+    walk.file(
+        root,
+        Vec::new(),
+        Vec::new(),
+        None,
+        &Condition::everywhere(),
+        1,
+    );
     walk.found
 }
 
 /// A test binary's modules, as [`declared`] reads them.
 struct Walk<'a> {
-    read: &'a dyn Fn(&Path) -> Option<String>,
+    files: &'a dyn Files,
     build: Build<'a>,
     found: Declarations,
     /// The files being read, outermost first. One that a `#[path]` makes a
     /// module of itself, which rustc refuses unless a `cfg` leaves the
     /// module out, is not read again.
     open: Vec<PathBuf>,
+    /// Each file that the walk has looked for, as [`read`] reads it, once:
+    /// `None` where there is no such file, and `Some(None)` where its syntax
+    /// cannot be read.
+    parsed: BTreeMap<PathBuf, Option<Option<Rc<Read>>>>,
+    /// How much it has read again: each file, and each `mod` in it
+    /// ([`READS`]).
+    reads: usize,
 }
 
 impl Walk<'_> {
-    /// Reads `file`, the module `modules`, whose own modules, `mod x;`, are
-    /// `x.rs` or `x/mod.rs` in `dir`.
-    fn file(&mut self, file: &Path, modules: Vec<String>, dir: PathBuf) {
+    /// Reads `file`, the module `modules`, which its tests' names write as
+    /// `listed`, in the builds where `condition` holds. False when there is
+    /// no such file. `own` is the name of its module, for a file named after
+    /// it, as rustc reads `queue.rs` for `mod queue;`, and `None` for a file
+    /// that rustc reads as a `mod.rs`, such as one that a `#[path]` names.
+    /// The modules it declares, `mod x;`, are `x.rs` or `x/mod.rs` beside it,
+    /// or in the directory named `own` beside it, where it has one. `count`
+    /// is how many places the `mod`s on its way from the root, and the
+    /// inline modules around them, may give it, each the product of those
+    /// that the one before gives and its own ([`Self::places`]). Past
+    /// [`READS`] read again, it reads no more, and has each module that it
+    /// has yet to read missing ([`Missing::stopped`]).
+    fn file(
+        &mut self,
+        file: &Path,
+        modules: Vec<String>,
+        listed: Vec<String>,
+        own: Option<String>,
+        condition: &Condition,
+        count: usize,
+    ) -> bool {
         if self.open.iter().any(|open| open == file) {
-            return;
+            return true;
         }
-        let Some(contents) = (self.read)(file) else {
-            return;
+        let again = self.parsed.contains_key(file);
+        let Some(parsed) = self.parsed(file) else {
+            return false;
         };
+        if again {
+            self.reads += 1 + parsed.as_ref().map_or(0, |read| read.modules.len());
+        }
         if !self.found.files.iter().any(|found| found == file) {
             self.found.files.push(file.to_path_buf());
-            self.found
-                .modules
-                .insert(file.to_path_buf(), modules.clone());
         }
-        let Some(read) = read(&contents, self.build) else {
+        let module_paths = self.found.modules.entry(file.to_path_buf()).or_default();
+        if !module_paths.contains(&modules) {
+            module_paths.push(modules.clone());
+        }
+        let Some(read) = parsed else {
             self.found.unread.push(file.to_path_buf());
-            return;
+            return true;
         };
         self.found
             .tests
-            .extend(read.tests.into_iter().map(|test| Declared {
+            .extend(read.tests.iter().map(|test| Declared {
                 file: file.to_path_buf(),
-                path: modules.iter().cloned().chain(test.path).collect(),
-                reason: test.reason,
+                path: listed.iter().chain(&test.path).cloned().collect(),
+                reason: test.reason.clone(),
             }));
+        let condition = condition.and(&read.kept);
+        // Without `test`, a file whose own `#![cfg]` or `#![cfg_attr]` the
+        // walk cannot read may be compiled, or not: it reads none of its
+        // modules, and has the file's own missing.
+        if let (Build::OutsideTests, Some(line)) = (self.build, read.unread) {
+            if condition.possible() {
+                self.found.missing.insert(Missing {
+                    file: file.to_path_buf(),
+                    line,
+                    module: if listed.is_empty() {
+                        "crate".to_owned()
+                    } else {
+                        listed.join("::")
+                    },
+                    looked: Vec::new(),
+                    many: false,
+                    linked: false,
+                    unread: true,
+                    stopped: false,
+                });
+            }
+            return true;
+        }
         self.open.push(file.to_path_buf());
-        for module in read.modules {
+        for module in &read.modules {
             let mut path = modules.clone();
             path.extend(names(&module.within));
             path.push(module.name.clone());
-            // Inside inline modules, a module's file is in their
-            // directories, and so is a file that `#[path]` names. In any
-            // build, each of them may be in several.
-            let mut inners = vec![dir.clone()];
-            for inline in &module.within {
-                inners = inners
-                    .iter()
-                    .flat_map(|inner| {
-                        inline
-                            .directories
-                            .iter()
-                            .map(|directory| inner.join(directory))
-                    })
-                    .collect();
+            let mut written_path = listed.clone();
+            written_path.extend(written(&module.within));
+            written_path.push(module.written.clone());
+            let name = written(&module.within)
+                .into_iter()
+                .chain([module.written.clone()])
+                .collect::<Vec<_>>()
+                .join("::");
+            let kept = module
+                .within
+                .iter()
+                .fold(condition.and(&module.kept), |kept, inline| {
+                    kept.and(&inline.kept)
+                });
+            // Without `test`, a `mod` under a `cfg` or a `cfg_attr` that the
+            // walk cannot read, or in an inline module under one, may be
+            // compiled, or read from another file: it reads none, and has
+            // the module missing, unless a `cfg` that it reads leaves the
+            // module out of every such build, as rustc then reads no other.
+            if matches!(self.build, Build::OutsideTests) && kept.unread() {
+                if kept.possible() {
+                    self.found.missing.insert(Missing {
+                        file: file.to_path_buf(),
+                        line: module.line,
+                        module: name,
+                        looked: Vec::new(),
+                        many: false,
+                        linked: false,
+                        unread: true,
+                        stopped: false,
+                    });
+                }
+                continue;
             }
-            for inner in inners {
-                for named in &module.paths {
-                    // Outside them, a file that `#[path]` names is beside
-                    // this one. rustc reads it as a `mod.rs`: its modules
-                    // are beside it.
-                    let base = if module.within.is_empty() {
-                        parent(file)
-                    } else {
-                        inner.clone()
-                    };
-                    let found = tidy(&base.join(named));
-                    let dir = parent(&found);
-                    self.file(&found, path.clone(), dir);
+            let Some(each) = self.places(file, own.as_deref(), &condition, module, count) else {
+                // Past `PLACES`, the walk tries none, where a build may
+                // compile the module, as each build in `Build::Any` may.
+                let needed = match self.build {
+                    Build::Any | Build::Of(_) => true,
+                    Build::OutsideTests => kept.possible(),
+                };
+                if needed {
+                    self.found.missing.insert(Missing {
+                        file: file.to_path_buf(),
+                        line: module.line,
+                        module: name,
+                        looked: Vec::new(),
+                        many: true,
+                        linked: false,
+                        unread: false,
+                        stopped: false,
+                    });
                 }
-                if module.conventional {
-                    let flat = tidy(&inner.join(format!("{}.rs", module.name)));
-                    let nested = tidy(&inner.join(&module.name));
-                    let found = if (self.read)(&flat).is_some() {
-                        flat
-                    } else {
-                        nested.join("mod.rs")
-                    };
-                    self.file(&found, path.clone(), nested);
+                continue;
+            };
+            // A file is read once, as the module, in each build that reads
+            // it there, in the order the walk first finds it.
+            let mut reads: Vec<(Source, Vec<Condition>)> = Vec::new();
+            let mut index: BTreeMap<Source, usize> = BTreeMap::new();
+            for place in each.iter().filter(|place| !place.linked) {
+                let key = (place.file.clone(), place.own.clone());
+                match index.get(&key).and_then(|at| reads.get_mut(*at)) {
+                    Some((_, conditions)) => conditions.push(place.condition.clone()),
+                    None => {
+                        index.insert(key.clone(), reads.len());
+                        reads.push((key, vec![place.condition.clone()]));
+                    }
                 }
+            }
+            let mut there = BTreeSet::new();
+            // `each` holds a place for each of `count`'s, times those that
+            // the module may have from the file, which `places` bounds.
+            let count = count.saturating_mul(each.len());
+            let mut stopped = false;
+            for ((found, own), conditions) in reads {
+                let condition = Condition::any(conditions);
+                // Without `test`, a file that no such build reads the module
+                // from, as the usual one of `#[cfg_attr(not(test), path =
+                // "real.rs")] mod m;`, holds none of their items.
+                if matches!(self.build, Build::OutsideTests) && !condition.possible() {
+                    continue;
+                }
+                // Past `READS`, the walk reads no more, where a build may
+                // read the module from the file. In one build, it reads
+                // the modules that rustc does.
+                if self.reads >= READS && !matches!(self.build, Build::Of(_)) {
+                    stopped = true;
+                    break;
+                }
+                let (path, written_path) = (path.clone(), written_path.clone());
+                if self.file(&found, path, written_path, own, &condition, count) {
+                    there.insert(found);
+                }
+            }
+            if stopped {
+                self.found.missing.insert(Missing {
+                    file: file.to_path_buf(),
+                    line: module.line,
+                    module: name,
+                    looked: Vec::new(),
+                    many: false,
+                    linked: false,
+                    unread: false,
+                    stopped: true,
+                });
+                continue;
+            }
+            for place in each {
+                if place.named && there.contains(&place.file) {
+                    continue;
+                }
+                // In any build, each place is one that a build may give, but
+                // the walk cannot name the file of one whose path goes up
+                // out of a symbolic link, which such a build reads.
+                let needed = match self.build {
+                    Build::Any => place.linked,
+                    Build::Of(_) => true,
+                    Build::OutsideTests => place.condition.possible(),
+                };
+                if !needed {
+                    continue;
+                }
+                self.found.missing.insert(Missing {
+                    file: file.to_path_buf(),
+                    line: module.line,
+                    module: name.clone(),
+                    looked: if place.named || place.linked {
+                        place.looked
+                    } else {
+                        Vec::new()
+                    },
+                    many: false,
+                    linked: place.linked,
+                    unread: false,
+                    stopped: false,
+                });
             }
         }
         self.open.pop();
+        true
+    }
+
+    /// What [`read`] reads of `file`, which it reads once in a walk: `None`
+    /// where there is no such file, and `Some(None)` where its syntax cannot
+    /// be read.
+    fn parsed(&mut self, file: &Path) -> Option<Option<Rc<Read>>> {
+        if let Some(parsed) = self.parsed.get(file) {
+            return parsed.clone();
+        }
+        let parsed = self
+            .files
+            .read(file)
+            .map(|contents| read(&contents, self.build).map(Rc::new));
+        self.parsed.insert(file.to_path_buf(), parsed.clone());
+        parsed
+    }
+
+    /// Where rustc may read `module`, which `file` declares, from: each file,
+    /// in the order the walk reads them, in the builds where `condition`
+    /// holds. `own` is the name of `file`'s module, for a file named after
+    /// it, and `count` the places that it may be read from ([`Self::file`]).
+    /// `None` past [`PLACES`] places, of which it tries none: each place of
+    /// `file`, and each inline module around the `mod`, multiplies them.
+    fn places(
+        &self,
+        file: &Path,
+        own: Option<&str>,
+        condition: &Condition,
+        module: &Declaration,
+        count: usize,
+    ) -> Option<Vec<Looked>> {
+        let count = module
+            .within
+            .iter()
+            .try_fold(module.places.len(), |count, inline| {
+                count.checked_mul(inline.directories.len())
+            })
+            .and_then(|places| places.checked_mul(count));
+        if count.is_none_or(|count| count > PLACES) {
+            return None;
+        }
+        // Inside inline modules, a module's file is in their directories,
+        // and so is a file that `#[path]` names. In any build, each of them
+        // may be in several. Each with the builds that put it there, and
+        // whether the walk can name it: rustc names a directory after its
+        // inline module's name's NFC, which only an ASCII name is already.
+        // As rustc 1.97.0 and 1.100.1 did, an inline module's `#[path]` is
+        // joined to the directory of the file, or of the inline module
+        // around it, and the directory named after the file's module, b/
+        // for a/b.rs, comes in only before the first inline module without
+        // a `#[path]`, or a `mod` outside them: in a/b.rs, the `mod inner;`
+        // of `#[path = "x"] mod inline { … }` is a/x/inner.rs, and that of
+        // `mod inline { … }` a/b/inline/inner.rs.
+        let mut inners = vec![(parent(file), own, condition.clone(), true)];
+        for inline in &module.within {
+            inners = inners
+                .iter()
+                .flat_map(|(inner, own, condition, named)| {
+                    inline.directories.iter().map(move |place| {
+                        let mut directory = inner.clone();
+                        let ascii = match &place.path {
+                            Some(path) => {
+                                directory.push(path);
+                                true
+                            }
+                            None => {
+                                directory.extend(*own);
+                                directory.push(&inline.name);
+                                inline.name.is_ascii()
+                            }
+                        };
+                        (
+                            directory,
+                            None,
+                            condition.and(&inline.kept).and(&place.condition),
+                            *named && ascii,
+                        )
+                    })
+                })
+                .collect();
+        }
+        let mut each = Vec::new();
+        for (inner, own, around, named) in inners {
+            for place in &module.places {
+                let condition = around.and(&module.kept).and(&place.condition);
+                match &place.path {
+                    Some(path) => {
+                        // A file that `#[path]` names is joined to the same
+                        // directory, beside this file outside inline
+                        // modules. rustc reads it as a `mod.rs`: its modules
+                        // are beside it.
+                        let joined = inner.join(path);
+                        let Some(found) = tidy(&joined, self.files) else {
+                            each.push(Looked::linked(vec![joined], condition));
+                            continue;
+                        };
+                        each.push(Looked {
+                            file: found.clone(),
+                            own: None,
+                            condition,
+                            named: module.within.is_empty() || named,
+                            looked: vec![found],
+                            linked: false,
+                        });
+                    }
+                    None => {
+                        let mut usual = inner.clone();
+                        usual.extend(own);
+                        let flat = usual.join(format!("{}.rs", module.name));
+                        let nested = usual.join(&module.name).join("mod.rs");
+                        let (Some(flat), Some(nested)) =
+                            (tidy(&flat, self.files), tidy(&nested, self.files))
+                        else {
+                            each.push(Looked::linked(vec![flat, nested], condition));
+                            continue;
+                        };
+                        let (found, own) = if self.files.read(&flat).is_some() {
+                            (flat.clone(), Some(module.name.clone()))
+                        } else {
+                            (nested.clone(), None)
+                        };
+                        // rustc refuses to read a module whose name is not
+                        // ASCII from the file named after it (E0754).
+                        each.push(Looked {
+                            file: found,
+                            looked: vec![flat, nested],
+                            own,
+                            condition,
+                            named: named && module.name.is_ascii(),
+                            linked: false,
+                        });
+                    }
+                }
+            }
+        }
+        Some(each)
     }
 }
+
+/// A file that rustc may read a module from, as [`Walk::places`] finds it.
+struct Looked {
+    /// The file the walk reads, if it is there.
+    file: PathBuf,
+    /// The name of the module, where the file is named after it, as
+    /// [`Walk::file`] takes it.
+    own: Option<String>,
+    /// The builds that read the module from there.
+    condition: Condition,
+    /// Whether the walk can name the file that rustc reads there.
+    named: bool,
+    /// The files that rustc looks for there.
+    looked: Vec<PathBuf>,
+    /// Whether a `..` of its path goes up out of a symbolic link, from where
+    /// the link leads, so that the walk cannot name the file: it reads none
+    /// there ([`Missing::linked`]).
+    linked: bool,
+}
+
+impl Looked {
+    /// A place whose path goes up out of a symbolic link: `looked`, as rustc
+    /// joins it, `..` and all.
+    fn linked(looked: Vec<PathBuf>, condition: Condition) -> Self {
+        Self {
+            file: looked.first().cloned().unwrap_or_default(),
+            own: None,
+            condition,
+            named: false,
+            looked,
+            linked: true,
+        }
+    }
+}
+
+/// A file that the walk reads a module from, and the name of the module
+/// where the file is named after it: a [`Looked`]'s `file` and `own`.
+type Source = (PathBuf, Option<String>);
 
 /// The directory that holds `path`.
 fn parent(path: &Path) -> PathBuf {
     path.parent().unwrap_or(Path::new("")).to_path_buf()
 }
 
-/// `path` without `.`, nor a `..` that a directory before it cancels.
-fn tidy(path: &Path) -> PathBuf {
+/// `path` without `.`, nor a `..` that a directory before it cancels, as
+/// the OS reads it: `None` where a `..` goes up out of a directory that
+/// `files` says is a symbolic link, as the OS does from where the link
+/// leads, not from the directory that holds it, which the walk does not
+/// follow. So `src/link/../real.rs` is not `src/real.rs` where src/link is a
+/// link to ../elsewhere/inner: rustc reads elsewhere/real.rs there.
+fn tidy(path: &Path, files: &dyn Files) -> Option<PathBuf> {
     let mut tidy = PathBuf::new();
     for component in path.components() {
         match component {
@@ -1097,12 +2108,15 @@ fn tidy(path: &Path) -> PathBuf {
             Component::ParentDir
                 if matches!(tidy.components().next_back(), Some(Component::Normal(_))) =>
             {
+                if files.link(&tidy) {
+                    return None;
+                }
                 tidy.pop();
             }
             other => tidy.push(other),
         }
     }
-    tidy
+    Some(tidy)
 }
 
 /// The files that the workspace's test binaries start from, relative to
@@ -1130,20 +2144,72 @@ pub fn test_roots(root: &Path) -> Result<Vec<PathBuf>, String> {
 /// the file holds. A helper of the binary's tests gives `binary`, wherever
 /// it is.
 pub fn built_from(root: &Path) -> Result<BTreeMap<PathBuf, BTreeSet<&'static str>>, String> {
-    Ok(built_from_roots(&test_roots(root)?, |path| {
-        fs::read_to_string(root.join(path)).ok()
-    }))
+    built_from_roots(&test_roots(root)?, Disk(root))
 }
 
 /// What [`built_from`] gives for the test binaries whose modules start from
-/// `roots`, with `read` giving a file's contents.
+/// `roots`, with `files` giving their files. An error where the walk does
+/// not tell which files a module may be read from ([`Missing::many`],
+/// [`Missing::stopped`]), which a change to any of them may call for, or
+/// which file it is read from ([`Missing::linked`]).
 fn built_from_roots(
     roots: &[PathBuf],
-    read: impl Fn(&Path) -> Option<String>,
-) -> BTreeMap<PathBuf, BTreeSet<&'static str>> {
+    files: impl Files + Copy,
+) -> Result<BTreeMap<PathBuf, BTreeSet<&'static str>>, String> {
     let mut built: BTreeMap<PathBuf, BTreeSet<&'static str>> = BTreeMap::new();
     for root in roots {
-        let declarations = declared(root, Build::Any, &read);
+        let declarations = declared(root, Build::Any, files);
+        if let Some(linked) = declarations.missing.iter().find(|missing| missing.linked) {
+            let looked: Vec<String> = linked
+                .looked
+                .iter()
+                .map(|path| affected::printable(path))
+                .collect();
+            return Err(format!(
+                "{file}:{line}: rustc reads the module `{module}` from {looked}, whose `..` goes \
+                 up out of a symbolic link: the OS, and so rustc, goes up from the directory that \
+                 the link leads to, which xtask does not follow, so it cannot tell which file the \
+                 tests of {root} are built from there, nor which integrations a change calls for. \
+                 Write the `#[path]` of the module, and those of the inline modules around it, \
+                 without a `..` after a symbolic link.",
+                file = affected::printable(&linked.file),
+                line = linked.line,
+                module = linked.module,
+                looked = looked.join(" or "),
+                root = affected::printable(root),
+            ));
+        }
+        if let Some(many) = declarations.missing.iter().find(|missing| missing.many) {
+            return Err(format!(
+                "{file}:{line}: the `cfg_attr`s of the module `{module}`, of the inline modules \
+                 around it and of the `mod`s on its way from the root may give it more than \
+                 {PLACES} places to be read from, as each of them multiplies the places of the \
+                 modules inside it, of which xtask tries none, so it cannot tell which files the \
+                 tests of {root} are built from, nor which integrations a change calls for. Give \
+                 them fewer `#[cfg_attr(…, path = …)]`s, or declare the module outside the inline \
+                 modules.",
+                file = affected::printable(&many.file),
+                line = many.line,
+                module = many.module,
+                root = affected::printable(root),
+            ));
+        }
+        if let Some(stopped) = declarations.missing.iter().find(|missing| missing.stopped) {
+            return Err(format!(
+                "{file}:{line}: xtask stops reading the modules of the tests of {root} at the \
+                 module `{module}`, so it cannot tell which files the tests are built from, nor \
+                 which integrations a change calls for: it reads a file once for each module \
+                 that it may be and each way down to it that the `cfg_attr`s of the `mod`s on its \
+                 way may give, and stops past {READS} files and `mod`s read again, as modules \
+                 beside each other here may be read from the same files, each of which declares \
+                 more, so that the ways multiply. Give the `mod`s fewer `#[cfg_attr(…, path = \
+                 …)]`s, or modules that do not share their files.",
+                file = affected::printable(&stopped.file),
+                line = stopped.line,
+                module = stopped.module,
+                root = affected::printable(root),
+            ));
+        }
         let mut held: BTreeSet<&'static str> = declarations
             .tests
             .iter()
@@ -1154,7 +2220,7 @@ fn built_from_roots(
         // A file whose syntax cannot be read holds each integration whose
         // reason its text holds.
         for file in &declarations.unread {
-            if let Some(contents) = read(file) {
+            if let Some(contents) = files.read(file) {
                 held.extend(held_in(&contents));
             }
         }
@@ -1162,7 +2228,7 @@ fn built_from_roots(
             built.entry(file).or_default().extend(held.iter().copied());
         }
     }
-    built
+    Ok(built)
 }
 
 /// A test binary that `cargo test` builds.
@@ -1413,9 +2479,7 @@ pub fn check(root: &Path, options: &[&str]) -> Result<Checked, String> {
         // What rustc compiles for this binary, and nothing that a `cfg`
         // leaves out, which may name a test that a macro makes.
         let configuration = target.and(&binary.configuration);
-        let declarations = declared(file, Build::Of(&configuration), |path| {
-            fs::read_to_string(root.join(path)).ok()
-        });
+        let declarations = declared(file, Build::Of(&configuration), Disk(root));
         problems.extend(
             misnamed(&list)
                 .into_iter()
@@ -2497,7 +3561,7 @@ cargo() {{
         let given = |attributes: &str, build: Build<'_>| {
             let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
                 .expect("the attributes are a function's");
-            attributes_in(&function.attrs, build)
+            attributes_in(&function.attrs, build, &Taken::default())
         };
         for attributes in [
             "#[cfg(unix)]",
@@ -2547,6 +3611,127 @@ cargo() {{
             ]),
             "a `cfg_attr` gives its attributes where it holds"
         );
+    }
+
+    #[test]
+    fn a_cfg_with_a_comma_after_it_is_read_as_rustc_reads_it() {
+        // The review of 8cbc343: rustc 1.97.0 and 1.100.1 read a comma after
+        // a `cfg`'s predicate, and after each operand of `all`, `any` and
+        // `not`, as `#[cfg(not(test),)]` for `#[cfg(not(test))]`, and one
+        // after a `cfg_attr`'s attributes, or in place of them, as
+        // `#[cfg_attr(unix,)]`, which gives none. The check took a comma
+        // after the predicate for a `cfg` that does not parse, kept in no
+        // build without `test`.
+        let attrs = |attributes: &str| -> Vec<syn::Attribute> {
+            let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
+                .expect("the attributes are a function's");
+            function.attrs
+        };
+        let builds: Vec<Configuration> = [
+            &[][..],
+            &["p"],
+            &["a"],
+            &["a", "b"],
+            &["p", "a", "b"],
+            &["test"],
+            &["test", "p", "feature=\"x\""],
+        ]
+        .iter()
+        .map(|lines| Configuration::from_lines(lines.iter().copied()))
+        .collect();
+        let taken = Taken::default();
+        for (with, without) in [
+            ("#[cfg(p,)]", "#[cfg(p)]"),
+            ("#[cfg(not(p,))]", "#[cfg(not(p))]"),
+            ("#[cfg(not(p),)]", "#[cfg(not(p))]"),
+            ("#[cfg(all(a, b,),)]", "#[cfg(all(a, b))]"),
+            ("#[cfg(any(),)]", "#[cfg(any())]"),
+            ("#[cfg(all(),)]", "#[cfg(all())]"),
+            ("#[cfg(true,)]", "#[cfg(true)]"),
+            ("#[cfg(not(test),)]", "#[cfg(not(test))]"),
+            ("#[cfg(test,)]", "#[cfg(test)]"),
+            ("#[cfg(feature = \"x\",)]", "#[cfg(feature = \"x\")]"),
+            (
+                "#[cfg_attr(p, path = \"x.rs\",)]",
+                "#[cfg_attr(p, path = \"x.rs\")]",
+            ),
+            ("#[cfg_attr(p, cfg(a,),)]", "#[cfg_attr(p, cfg(a))]"),
+            (
+                "#[cfg_attr(not(p,), cfg(test),)]",
+                "#[cfg_attr(not(p), cfg(test))]",
+            ),
+        ] {
+            let (attributes, plain) = (attrs(with), attrs(without));
+            for build in &builds {
+                assert_eq!(
+                    attributes_in(&attributes, Build::Of(build), &taken),
+                    attributes_in(&plain, Build::Of(build), &taken),
+                    "{with} in {build:?}"
+                );
+            }
+            for build in [Build::Any, Build::OutsideTests] {
+                assert_eq!(
+                    attributes_in(&attributes, build, &taken),
+                    attributes_in(&plain, build, &taken),
+                    "{with} in {build:?}"
+                );
+            }
+            assert_eq!(
+                always_compiled(&attributes, &taken),
+                always_compiled(&plain, &taken),
+                "{with}"
+            );
+            assert_eq!(
+                Condition::of(&attributes, &taken),
+                Condition::of(&plain, &taken),
+                "{with}"
+            );
+            assert_eq!(
+                path_attributes(&attributes),
+                path_attributes(&plain),
+                "{with}"
+            );
+        }
+        // A `cfg_attr` that gives no attribute leaves its item as it is.
+        let none = attrs("#[cfg_attr(p,)]");
+        for build in &builds {
+            assert_eq!(
+                attributes_in(&none, Build::Of(build), &taken),
+                Some(Vec::new())
+            );
+        }
+        assert!(always_compiled(&none, &taken));
+        assert!(Condition::of(&none, &taken).always());
+
+        // rustc refuses these, as it does a `cfg` of no predicate or two:
+        // the check cannot read them, and so cannot tell where they keep
+        // their item. It reads the item, takes it for one that a build
+        // without `test` may leave out, and never for one that none keeps.
+        for unread in [
+            "#[cfg()]",
+            "#[cfg(a, b)]",
+            "#[cfg(p,,)]",
+            "#[cfg(,)]",
+            "#[cfg]",
+            "#[cfg = \"p\"]",
+            "#[cfg(not(a, b))]",
+            "#[cfg_attr(p)]",
+            "#[cfg_attr()]",
+            "#[cfg_attr(p,,)]",
+            "#[cfg_attr(p, cfg(a, b))]",
+        ] {
+            let attributes = attrs(unread);
+            let condition = Condition::of(&attributes, &taken);
+            assert!(!condition.always() && condition.possible(), "{unread}");
+            assert!(
+                !Condition::of(&attrs(&format!("#[cfg(any())]\n{unread}")), &taken).possible(),
+                "{unread} under `cfg(any())`"
+            );
+            assert!(!always_compiled(&attributes, &taken), "{unread}");
+            for build in [Build::Any, Build::OutsideTests, Build::Of(&builds[1])] {
+                assert!(compiled(&attributes, build, &taken), "{unread}");
+            }
+        }
     }
 
     #[test]
@@ -2636,28 +3821,571 @@ cargo() {{
             ],
             "any build reads all of it"
         );
+        // rustc compiles no test in a build without `test`, but reads each
+        // file that some option may give it. Only the built-in `#[test]` is
+        // known to leave a function out of such a build: another crate's
+        // attribute of that name, as tokio's, may leave it in.
         assert_eq!(
             names(Build::OutsideTests),
+            ["rabbitmq::claims", "sqs::claims"]
+        );
+        assert_eq!(
+            declared(root, Build::OutsideTests, read).files,
             [
-                "cases::postgres::stores",
-                "rabbitmq::claims",
-                "sqs::claims",
-                "checks::redis::counts",
-                "checks::s3::stores",
-                "windows_only::postgres::windows",
+                PathBuf::from("tests/configured.rs"),
+                PathBuf::from("tests/support/split.rs"),
+                PathBuf::from("tests/checks.rs"),
+                PathBuf::from("tests/windows_only.rs"),
             ],
             "a build without `test` may set any other option"
         );
         assert_eq!(
             declared(root, Build::Of(&split), read).modules,
             BTreeMap::from([
-                (PathBuf::from("tests/configured.rs"), Vec::new()),
+                (PathBuf::from("tests/configured.rs"), vec![Vec::new()]),
                 (
                     PathBuf::from("tests/support/split.rs"),
-                    vec!["checks".to_owned()]
+                    vec![vec!["checks".to_owned()]]
                 ),
             ]),
             "each file is the module whose `mod` brings it in"
+        );
+        // A file that two `mod`s bring in is each module.
+        let twice: BTreeMap<PathBuf, String> = [
+            (
+                "src/lib.rs",
+                "mod first;\n#[path = \"first.rs\"]\nmod second;\n",
+            ),
+            ("src/first.rs", "pub fn f() {}\n"),
+        ]
+        .into_iter()
+        .map(|(path, contents)| (PathBuf::from(path), contents.to_owned()))
+        .collect();
+        let found = declared(Path::new("src/lib.rs"), Build::Of(&unix), |path: &Path| {
+            twice.get(path).cloned()
+        });
+        assert_eq!(
+            found.files,
+            [PathBuf::from("src/lib.rs"), PathBuf::from("src/first.rs")]
+        );
+        assert_eq!(
+            found.modules.get(Path::new("src/first.rs")),
+            Some(&vec![vec!["first".to_owned()], vec!["second".to_owned()]]),
+        );
+    }
+
+    #[test]
+    fn a_module_named_by_a_raw_identifier_is_read_from_the_file_of_its_name() {
+        // rustc 1.97.0 read `mod r#match;` from match.rs, and the `mod inner;`
+        // of `mod r#type { … }` from type/inner.rs: `r#match` is `match`.
+        let ignored = "#[test]\n#[ignore]\nfn found() {}\n";
+        let files: BTreeMap<PathBuf, String> = [
+            (
+                "src/lib.rs",
+                "mod r#match;\nmod r#type {\n    mod inner;\n\n    #[test]\n    #[ignore]\n    \
+                 fn inline() {}\n}\n",
+            ),
+            ("src/match.rs", ignored),
+            ("src/type/inner.rs", ignored),
+        ]
+        .into_iter()
+        .map(|(path, contents)| (PathBuf::from(path), contents.to_owned()))
+        .collect();
+        let read = |path: &Path| files.get(path).cloned();
+        // rustc 1.97.0's libtest listed the tests of `mod r#match { … }` as
+        // `r#match::plain` and `r#match::r#type`: a test's name keeps a
+        // keyword's `r#`, as its declaration writes it.
+        let listed = Configuration::from_lines(["test", "unix"]);
+        for build in [Build::Any, Build::Of(&listed)] {
+            let names: Vec<String> = declared(Path::new("src/lib.rs"), build, read)
+                .tests
+                .iter()
+                .map(Declared::name)
+                .collect();
+            assert_eq!(
+                names,
+                ["r#type::inline", "r#match::found", "r#type::inner::found"],
+                "{build:?}"
+            );
+        }
+        for build in [Build::Any, Build::OutsideTests] {
+            let found = declared(Path::new("src/lib.rs"), build, read);
+            assert_eq!(
+                found.files,
+                [
+                    PathBuf::from("src/lib.rs"),
+                    PathBuf::from("src/match.rs"),
+                    PathBuf::from("src/type/inner.rs")
+                ],
+                "{build:?}"
+            );
+            assert_eq!(
+                found.modules.get(Path::new("src/type/inner.rs")),
+                Some(&vec![vec!["type".to_owned(), "inner".to_owned()]]),
+                "{build:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_module_is_read_where_rustc_reads_it_or_is_missing() {
+        // The review of bd5e240: rustc 1.97.0 read `mod \u{212a}elvin;` from
+        // Kelvin.rs, as NFC makes the Kelvin sign `K`, and failed a build
+        // that compiles a module whose file is not there (E0583). It names
+        // the directory of an inline module after its name's NFC, which the
+        // walk does not do, so it cannot name the file of a module in one
+        // whose name is not ASCII.
+        let files: BTreeMap<PathBuf, String> = [
+            (
+                "src/lib.rs",
+                "mod \u{212a}elvin;\nmod gone;\n#[cfg(feature = \"x\")]\nmod optional;\n\
+                 #[cfg(test)]\nmod tests;\nmod caf\u{e9} {\n    mod inner;\n}\n",
+            ),
+            ("src/Kelvin.rs", ""),
+            ("src/caf\u{e9}/inner.rs", ""),
+        ]
+        .into_iter()
+        .map(|(path, contents)| (PathBuf::from(path), contents.to_owned()))
+        .collect();
+        let read = |path: &Path| files.get(path).cloned();
+        let missing = |module: &str, line: usize, looked: &[&str]| Missing {
+            file: PathBuf::from("src/lib.rs"),
+            line,
+            module: module.to_owned(),
+            looked: looked.iter().map(PathBuf::from).collect(),
+            many: false,
+            linked: false,
+            unread: false,
+            stopped: false,
+        };
+        let gone = missing("gone", 2, &["src/gone.rs", "src/gone/mod.rs"]);
+        let optional = missing("optional", 4, &["src/optional.rs", "src/optional/mod.rs"]);
+        let tests = missing("tests", 6, &["src/tests.rs", "src/tests/mod.rs"]);
+        let inner = missing("caf\u{e9}::inner", 8, &[]);
+        let found = declared(Path::new("src/lib.rs"), Build::OutsideTests, read);
+        assert_eq!(
+            found.files,
+            [
+                PathBuf::from("src/lib.rs"),
+                PathBuf::from("src/Kelvin.rs"),
+                PathBuf::from("src/caf\u{e9}/inner.rs"),
+            ]
+        );
+        assert_eq!(
+            found.modules.get(Path::new("src/Kelvin.rs")),
+            Some(&vec![vec!["Kelvin".to_owned()]])
+        );
+        assert_eq!(
+            found.missing,
+            BTreeSet::from([gone.clone(), optional, inner.clone()])
+        );
+        let built = Configuration::from_lines(["unix", "test"]);
+        assert_eq!(
+            declared(Path::new("src/lib.rs"), Build::Of(&built), read).missing,
+            BTreeSet::from([gone, tests, inner])
+        );
+        assert_eq!(
+            declared(Path::new("src/lib.rs"), Build::Any, read).missing,
+            BTreeSet::new(),
+            "any build reads what may be there"
+        );
+    }
+
+    #[test]
+    fn a_module_under_a_cfg_that_the_walk_cannot_read_is_missing_never_skipped() {
+        // The review of 8cbc343: the walk took `#[cfg(not(test),)]`, which
+        // rustc 1.97.0 and 1.100.1 read as `#[cfg(not(test))]`, for a `cfg`
+        // that does not parse, kept in no build, and so read no file of the
+        // module in a build without `test`, and had none missing: a use case
+        // in it that never asks passed the check.
+        let walk = |lib: &str, outer: Option<String>| {
+            let mut files: BTreeMap<PathBuf, String> = BTreeMap::new();
+            files.insert(PathBuf::from("src/lib.rs"), lib.to_owned());
+            if let Some(outer) = outer {
+                files.insert(PathBuf::from("src/outer.rs"), outer);
+            }
+            for live in ["src/live.rs", "src/outer/live.rs"] {
+                files.insert(PathBuf::from(live), String::new());
+            }
+            declared(
+                Path::new("src/lib.rs"),
+                Build::OutsideTests,
+                |path: &Path| files.get(path).cloned(),
+            )
+        };
+        let paths = |paths: &[&str]| paths.iter().map(PathBuf::from).collect::<Vec<_>>();
+        // A `mod`, a `mod` in an inline module, and a file's own `#![cfg]`.
+        let each = |cfg: &str| {
+            [
+                walk(&format!("#[cfg({cfg})]\nmod live;\n"), None),
+                walk(
+                    &format!("#[cfg({cfg})]\nmod outer {{\n    pub mod live;\n}}\n"),
+                    None,
+                ),
+                walk(
+                    "mod outer;\n",
+                    Some(format!("#![cfg({cfg})]\npub mod live;\n")),
+                ),
+            ]
+        };
+        for cfg in [
+            "not(test),",
+            "feature = \"p\",",
+            "not(feature = \"p\",)",
+            "all(feature = \"a\", feature = \"b\",),",
+            "all(),",
+        ] {
+            let [declared, inline, inner] = each(cfg);
+            assert_eq!(
+                declared.files,
+                paths(&["src/lib.rs", "src/live.rs"]),
+                "{cfg}"
+            );
+            assert_eq!(
+                inline.files,
+                paths(&["src/lib.rs", "src/outer/live.rs"]),
+                "{cfg}"
+            );
+            assert_eq!(
+                inner.files,
+                paths(&["src/lib.rs", "src/outer.rs", "src/outer/live.rs"]),
+                "{cfg}"
+            );
+            for found in [declared, inline, inner] {
+                assert_eq!(found.missing, BTreeSet::new(), "{cfg}");
+            }
+        }
+        // What no build without `test` compiles, the walk does not read.
+        for cfg in ["any(),", "not(all(),)", "test,"] {
+            let [declared, inline, inner] = each(cfg);
+            assert_eq!(declared.files, paths(&["src/lib.rs"]), "{cfg}");
+            assert_eq!(inline.files, paths(&["src/lib.rs"]), "{cfg}");
+            assert_eq!(inner.files, paths(&["src/lib.rs", "src/outer.rs"]), "{cfg}");
+            for found in [declared, inline, inner] {
+                assert_eq!(found.missing, BTreeSet::new(), "{cfg}");
+            }
+        }
+        // rustc refuses a `cfg` of no predicate or two. The walk cannot read
+        // it, so it cannot tell whether a build without `test` compiles the
+        // module, nor where it reads it from: it reads none of its files,
+        // and has it missing, as one it cannot tell about.
+        for cfg in ["", "feature = \"a\", feature = \"b\"", "not(test),,"] {
+            let [declared, inline, inner] = each(cfg);
+            let missing = |found: &Declarations| {
+                found
+                    .missing
+                    .iter()
+                    .map(|missing| {
+                        (
+                            missing.file.clone(),
+                            missing.line,
+                            missing.module.clone(),
+                            missing.looked.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(declared.files, paths(&["src/lib.rs"]), "{cfg}");
+            assert_eq!(
+                missing(&declared),
+                [(
+                    PathBuf::from("src/lib.rs"),
+                    2,
+                    "live".to_owned(),
+                    Vec::new()
+                )],
+                "{cfg}"
+            );
+            assert_eq!(inline.files, paths(&["src/lib.rs"]), "{cfg}");
+            assert_eq!(
+                missing(&inline),
+                [(
+                    PathBuf::from("src/lib.rs"),
+                    3,
+                    "outer::live".to_owned(),
+                    Vec::new()
+                )],
+                "{cfg}"
+            );
+            assert_eq!(inner.files, paths(&["src/lib.rs", "src/outer.rs"]), "{cfg}");
+            assert_eq!(
+                missing(&inner),
+                [(
+                    PathBuf::from("src/outer.rs"),
+                    1,
+                    "outer".to_owned(),
+                    Vec::new()
+                )],
+                "{cfg}"
+            );
+            for found in [declared, inline, inner] {
+                assert!(
+                    found
+                        .missing
+                        .iter()
+                        .all(|missing| missing.unread && !missing.many && !missing.linked),
+                    "{cfg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn past_the_places_it_tries_the_walk_tells_none_at_once() {
+        // The review of 6cbe054: `mod leaf;` in 14 inline modules, each of
+        // which a `cfg_attr` may give a `#[path]`, took the walk 112 s, in
+        // 2^14 places. Past `PLACES`, it tries none, and says so in every
+        // build that may compile it; in one build, there is one place.
+        let nested = |depth: usize| {
+            let mut lib = String::new();
+            for level in 0..depth {
+                lib.push_str(&format!(
+                    "#[cfg_attr(feature = \"f{level}\", path = \"d{level}\")]\nmod m{level} {{\n"
+                ));
+            }
+            lib.push_str("mod leaf;\n");
+            lib.push_str(&"}\n".repeat(depth));
+            lib
+        };
+        let leaf: PathBuf = (0..14)
+            .map(|level| format!("m{level}"))
+            .fold(PathBuf::from("tests"), |path, name| path.join(name))
+            .join("leaf.rs");
+        let files: BTreeMap<PathBuf, String> = [
+            (PathBuf::from("tests/contract.rs"), nested(14)),
+            (leaf.clone(), "#[test]\nfn reads() {}\n".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let read = |path: &Path| files.get(path).cloned();
+        let many = Missing {
+            file: PathBuf::from("tests/contract.rs"),
+            line: 29,
+            module: (0..14)
+                .map(|level| format!("m{level}"))
+                .chain(["leaf".to_owned()])
+                .collect::<Vec<_>>()
+                .join("::"),
+            looked: Vec::new(),
+            many: true,
+            linked: false,
+            unread: false,
+            stopped: false,
+        };
+        assert_eq!(nested(14).lines().nth(many.line - 1), Some("mod leaf;"));
+        let started = std::time::Instant::now();
+        for build in [Build::Any, Build::OutsideTests] {
+            let found = declared(Path::new("tests/contract.rs"), build, read);
+            assert_eq!(found.missing, BTreeSet::from([many.clone()]), "{build:?}");
+            assert_eq!(found.files, [PathBuf::from("tests/contract.rs")]);
+        }
+        let error = built_from_roots(&[PathBuf::from("tests/contract.rs")], read)
+            .expect_err("the walk cannot tell what the tests are built from");
+        assert!(
+            error.starts_with("tests/contract.rs:29: the `cfg_attr`s of the module `m0::")
+                && error.contains(&format!("more than {PLACES} places")),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        // In one build, each inline module is in one directory.
+        let built = Configuration::from_lines(["unix"]);
+        let found = declared(Path::new("tests/contract.rs"), Build::Of(&built), read);
+        assert_eq!(found.missing, BTreeSet::new());
+        assert_eq!(found.files, [PathBuf::from("tests/contract.rs"), leaf]);
+        // At the bound, it tries each place, as before.
+        let found = declared(Path::new("tests/contract.rs"), Build::Any, |path: &Path| {
+            (path == Path::new("tests/contract.rs")).then(|| nested(10))
+        });
+        assert_eq!(1 << 10, PLACES);
+        assert_eq!(found.missing, BTreeSet::new());
+    }
+
+    /// The files of a crate whose `lib.rs` declares two modules, each of
+    /// which a `cfg_attr` reads from `A1.rs` where `feature = "a1"` holds,
+    /// and from `B1.rs` where it does not, each of which declares two
+    /// modules so, from `A2.rs` or `B2.rs`, and so on, `depth` times: rustc
+    /// reads 2^(depth + 1) - 2 modules, from 2 * depth files, of which the
+    /// walk tries each, in each build, 4^depth ways down.
+    fn shared(depth: usize) -> BTreeMap<PathBuf, String> {
+        let declare = |level: usize| -> String {
+            (0..2)
+                .map(|module| {
+                    format!(
+                        "#[cfg_attr(feature = \"a{level}\", path = \"A{level}.rs\")]\n\
+                         #[path = \"B{level}.rs\"]\nmod m{module};\n"
+                    )
+                })
+                .collect()
+        };
+        let mut files = BTreeMap::from([(PathBuf::from("src/lib.rs"), declare(1))]);
+        for level in 1..=depth {
+            let text = if level < depth {
+                declare(level + 1)
+            } else {
+                String::new()
+            };
+            files.insert(PathBuf::from(format!("src/A{level}.rs")), text.clone());
+            files.insert(PathBuf::from(format!("src/B{level}.rs")), text);
+        }
+        files
+    }
+
+    #[test]
+    fn past_the_files_it_reads_the_walk_stops_at_once() {
+        // The review of 8cbc343: the walk took 65 s on `shared(8)` without
+        // `test`, and 32 s on `shared(9)` in any build, as it read each file
+        // once for each way down to it. Here it took 85 s and 32 s on
+        // 8cbc343's walk. Past `READS`, it reads no more, and says where.
+        for (build, depth) in [(Build::Any, 9), (Build::OutsideTests, 8)] {
+            let files = shared(depth);
+            let read = |path: &Path| files.get(path).cloned();
+            let started = std::time::Instant::now();
+            let found = declared(Path::new("src/lib.rs"), build, read);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "{build:?}: {:?}",
+                started.elapsed()
+            );
+            assert!(!found.missing.is_empty(), "{build:?}");
+            for missing in &found.missing {
+                assert!(
+                    missing.stopped
+                        && !missing.many
+                        && !missing.linked
+                        && !missing.unread
+                        && missing.looked.is_empty()
+                        && files.contains_key(&missing.file),
+                    "{build:?}: {missing:?}"
+                );
+            }
+            assert!(found.files.iter().all(|file| files.contains_key(file)));
+            let started = std::time::Instant::now();
+            let error = built_from_roots(&[PathBuf::from("src/lib.rs")], read)
+                .expect_err("the walk stops before it reads every module");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "{:?}",
+                started.elapsed()
+            );
+            assert!(
+                error.starts_with("src/")
+                    && error.contains("xtask stops reading the modules of the tests of src/lib.rs")
+                    && error.contains(&format!("stops past {READS} files and `mod`s read again")),
+                "{error}"
+            );
+        }
+        // Below the bound, it reads every file as every module that it may
+        // be, as before: `shared(4)` reads files again 332 times, counting
+        // 488 with their `mod`s.
+        let files = shared(4);
+        let read = |path: &Path| files.get(path).cloned();
+        for build in [Build::Any, Build::OutsideTests] {
+            let found = declared(Path::new("src/lib.rs"), build, read);
+            assert_eq!(found.missing, BTreeSet::new(), "{build:?}");
+            assert_eq!(
+                found.files.iter().collect::<BTreeSet<_>>(),
+                files.keys().collect::<BTreeSet<_>>(),
+                "{build:?}"
+            );
+            for level in 1..=4 {
+                for file in [format!("src/A{level}.rs"), format!("src/B{level}.rs")] {
+                    assert_eq!(
+                        found.modules[&PathBuf::from(file)].len(),
+                        1 << level,
+                        "{build:?}"
+                    );
+                }
+            }
+        }
+        assert!(built_from_roots(&[PathBuf::from("src/lib.rs")], read).is_ok());
+        // In one build, it reads each module once, from the file that rustc
+        // reads it from, however many there are: the root and 2^10 - 2
+        // modules in `shared(9)`.
+        let files = shared(9);
+        let read = |path: &Path| files.get(path).cloned();
+        let built = Configuration::from_lines(["unix"]);
+        let found = declared(Path::new("src/lib.rs"), Build::Of(&built), read);
+        assert_eq!(found.missing, BTreeSet::new());
+        let read_from: Vec<PathBuf> = ["src/lib.rs"]
+            .into_iter()
+            .map(PathBuf::from)
+            .chain((1..=9).map(|level| PathBuf::from(format!("src/B{level}.rs"))))
+            .collect();
+        assert_eq!(found.files, read_from);
+        assert_eq!(
+            found.modules.values().map(Vec::len).sum::<usize>(),
+            (1 << 10) - 1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_goes_up_out_of_a_symbolic_link_names_no_file_the_walk_reads() {
+        // The review of c729ea1: with tests/link a symbolic link to
+        // ../elsewhere/inner, rustc 1.97.0 and 1.100.1 read the module of
+        // `#[path = "link/../real.rs"] mod m;` from elsewhere/real.rs, as the
+        // OS goes up from where the link leads, where the walk read
+        // tests/real.rs, as it dropped `link/..` as written, and so gave
+        // the binary a test that it does not have, and not the file that
+        // it is built from.
+        let fixture = crate::Fixture::new();
+        let ignored = |name: &str| {
+            format!("#[test]\n#[ignore = \"needs DATABASE_URL to be set\"]\nfn {name}() {{}}\n")
+        };
+        fixture.write("tests/root.rs", "#[path = \"link/../real.rs\"]\nmod m;\n");
+        fixture.write("tests/real.rs", &ignored("read"));
+        fixture.write("elsewhere/real.rs", &ignored("compiled"));
+        fixture.write("elsewhere/inner/.keep", "");
+        std::os::unix::fs::symlink("../elsewhere/inner", fixture.0.join("tests/link"))
+            .expect("a symbolic link");
+        let disk = Disk(&fixture.0);
+        let linked = Missing {
+            file: PathBuf::from("tests/root.rs"),
+            line: 2,
+            module: "m".to_owned(),
+            looked: vec![PathBuf::from("tests/link/../real.rs")],
+            many: false,
+            linked: true,
+            unread: false,
+            stopped: false,
+        };
+        let unix = Configuration::from_lines(["unix"]);
+        for build in [Build::Any, Build::OutsideTests, Build::Of(&unix)] {
+            let found = declared(Path::new("tests/root.rs"), build, disk);
+            assert_eq!(found.files, [PathBuf::from("tests/root.rs")], "{build:?}");
+            assert_eq!(found.tests, [], "{build:?}");
+            assert_eq!(found.missing, BTreeSet::from([linked.clone()]), "{build:?}");
+        }
+        let error = built_from_roots(&[PathBuf::from("tests/root.rs")], disk)
+            .expect_err("the walk cannot tell which file the module is read from");
+        assert!(
+            error.starts_with(
+                "tests/root.rs:2: rustc reads the module `m` from tests/link/../real.rs, whose \
+                 `..` goes up out of a symbolic link"
+            ) && error.contains("the tests of tests/root.rs"),
+            "{error}"
+        );
+        // Through a directory, the `..` goes up where it is written.
+        fs::remove_file(fixture.0.join("tests/link")).expect("remove the link");
+        fixture.write("tests/link/.keep", "");
+        let found = declared(Path::new("tests/root.rs"), Build::Any, disk);
+        assert_eq!(
+            found.files,
+            [
+                PathBuf::from("tests/root.rs"),
+                PathBuf::from("tests/real.rs")
+            ]
+        );
+        assert_eq!(found.missing, BTreeSet::new());
+        let built = built_from_roots(&[PathBuf::from("tests/root.rs")], disk)
+            .expect("the walk reads each file");
+        assert_eq!(
+            built.keys().collect::<Vec<_>>(),
+            [Path::new("tests/real.rs"), Path::new("tests/root.rs")]
         );
     }
 
@@ -2666,7 +4394,7 @@ cargo() {{
         let given = |attributes: &str| {
             let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
                 .expect("the attributes are a function's");
-            attributes_in(&function.attrs, Build::OutsideTests)
+            attributes_in(&function.attrs, Build::OutsideTests, &Taken::default())
         };
         for attributes in [
             "#[cfg(unix)]",
@@ -2677,6 +4405,9 @@ cargo() {{
             "#[cfg(all(not(test), windows))]",
             "#[cfg(all())]",
             "#[cfg_attr(test, cfg(any()))]",
+            // A build that is not Unix compiles it.
+            "#[cfg_attr(unix, cfg(test))]",
+            "#[cfg_attr(feature = \"live\", cfg(any()), path = \"live.rs\")]",
         ] {
             assert!(given(attributes).is_some(), "{attributes}");
         }
@@ -2686,10 +4417,383 @@ cargo() {{
             "#[cfg(not(any(unix, not(test))))]",
             "#[cfg(any())]",
             "#[cfg(false)]",
-            "#[cfg_attr(unix, cfg(test))]",
+            "#[cfg_attr(not(test), cfg(test))]",
+            "#[cfg_attr(all(), cfg_attr(not(test), cfg(any())))]",
         ] {
             assert!(given(attributes).is_none(), "{attributes}");
         }
+    }
+
+    #[test]
+    fn an_attribute_named_by_a_raw_identifier_is_that_attribute() {
+        // The review of 0cbdeb2: rustc 1.97.0 reads `#[r#cfg(…)]`,
+        // `#[r#cfg_attr(…)]`, `#[r#path = …]` and `#[r#ignore]` as the
+        // attributes without `r#`, in a build with `test` and in one
+        // without.
+        let configuration = Configuration::from_lines(["unix", "test"]);
+        let attributes = |written: &str| -> Vec<syn::Attribute> {
+            syn::parse_str::<syn::ItemFn>(&format!("{written}\nfn f() {{}}"))
+                .expect("the attributes are a function's")
+                .attrs
+        };
+        for raw in [
+            "#[r#cfg(test)]",
+            "#[r#cfg(not(test))]",
+            "#[r#cfg(windows)]",
+            "#[r#cfg_attr(unix, r#cfg(test))]",
+            "#[r#cfg_attr(not(test), r#cfg(test))]",
+            "#[r#cfg_attr(feature = \"live\", cfg(any()))]",
+            "#[r#ignore]",
+            "#[r#ignore = \"needs DATABASE_URL\"]",
+            "#[r#cfg_attr(unix, r#ignore = \"needs DATABASE_URL\")]",
+            "#[r#cfg_attr(windows, r#path = \"windows.rs\")]\n#[r#path = \"unix.rs\"]",
+            // And a `cfg`'s options: `r#test` is `test`, `r#all(…)` is
+            // `all(…)`.
+            "#[cfg(r#test)]",
+            "#[cfg(not(r#test))]",
+            "#[cfg(r#not(test))]",
+            "#[cfg(r#all(r#unix, r#not(r#windows)))]",
+            "#[cfg(r#any(r#windows, r#feature = \"live\"))]",
+            "#[cfg(r#target_os = \"linux\")]",
+            "#[cfg_attr(r#unix, r#ignore)]",
+        ] {
+            let written = attributes(raw);
+            let plain = attributes(&raw.replace("r#", ""));
+            for build in [Build::Any, Build::Of(&configuration), Build::OutsideTests] {
+                assert_eq!(
+                    attributes_in(&written, build, &Taken::default()),
+                    attributes_in(&plain, build, &Taken::default()),
+                    "{raw} in {build:?}"
+                );
+            }
+            assert_eq!(
+                always_compiled(&written, &Taken::default()),
+                always_compiled(&plain, &Taken::default()),
+                "{raw}"
+            );
+            assert_eq!(
+                Condition::of(&written, &Taken::default()),
+                Condition::of(&plain, &Taken::default()),
+                "{raw}"
+            );
+        }
+        let test_only = attributes("#[r#cfg(test)]");
+        assert!(attributes_in(&test_only, Build::OutsideTests, &Taken::default()).is_none());
+        assert!(!always_compiled(&test_only, &Taken::default()));
+        assert!(!Condition::of(&test_only, &Taken::default()).always());
+        assert_eq!(
+            attributes_in(
+                &attributes(
+                    "#[r#cfg_attr(unix, r#ignore = \"needs DATABASE_URL\")]\n#[r#path = \"unix.rs\"]"
+                ),
+                Build::Of(&configuration),
+                &Taken::default(),
+            ),
+            Some(vec![
+                Given::Ignore(Some("needs DATABASE_URL".to_owned())),
+                Given::Path("unix.rs".to_owned()),
+            ])
+        );
+        // A module is read from the file that its `#[r#path]` names, and from
+        // no other.
+        let files: BTreeMap<PathBuf, String> = [
+            ("src/lib.rs", "#[r#path = \"moved.rs\"]\nmod queue;\n"),
+            (
+                "src/moved.rs",
+                "mod postgres {\n    #[test]\n    #[r#ignore = \"needs DATABASE_URL\"]\n    fn \
+                 claims() {}\n}\n",
+            ),
+            (
+                "src/queue.rs",
+                "mod postgres {\n    #[test]\n    #[ignore = \"needs DATABASE_URL\"]\n    fn \
+                 stray() {}\n}\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(path, contents)| (PathBuf::from(path), contents.to_owned()))
+        .collect();
+        let read = |path: &Path| files.get(path).cloned();
+        for build in [Build::Any, Build::Of(&configuration), Build::OutsideTests] {
+            assert_eq!(
+                declared(Path::new("src/lib.rs"), build, read).files,
+                [PathBuf::from("src/lib.rs"), PathBuf::from("src/moved.rs")],
+                "{build:?}"
+            );
+        }
+        let found = declared(Path::new("src/lib.rs"), Build::Of(&configuration), read);
+        let tests: Vec<(String, Option<String>)> = found
+            .tests
+            .iter()
+            .map(|test| (test.name(), test.reason.clone()))
+            .collect();
+        assert_eq!(
+            tests,
+            [(
+                "queue::postgres::claims".to_owned(),
+                Some("needs DATABASE_URL".to_owned())
+            )]
+        );
+    }
+
+    #[test]
+    fn a_test_is_compiled_only_where_test_holds() {
+        // The review of 0cbdeb2: rustc compiles a function marked as a test
+        // only in a build with `test`, however the attribute is written, as
+        // if `#[cfg(test)]` were on it: rustc 1.97.0 left each of these out
+        // of a build without `test`.
+        let configuration = Configuration::from_lines(["unix", "test"]);
+        let attributes = |written: &str| -> Vec<syn::Attribute> {
+            syn::parse_str::<syn::ItemFn>(&format!("{written}\nfn f() {{}}"))
+                .expect("the attributes are a function's")
+                .attrs
+        };
+        let built_in = [
+            "#[test]",
+            "#[r#test]",
+            "#[core::prelude::v1::test]",
+            "#[::core::prelude::v1::test]",
+            "#[std::prelude::rust_2024::test]",
+            "#[::std::prelude::rust_future::r#test]",
+            "#[cfg_attr(all(), test)]",
+            "#[cfg_attr(not(test), test)]",
+            "#[r#cfg_attr(not(test), r#test)]",
+            "#[cfg_attr(all(), core::prelude::v1::test)]",
+        ];
+        for written in built_in {
+            let attrs = attributes(written);
+            assert!(
+                attributes_in(&attrs, Build::OutsideTests, &Taken::default()).is_none(),
+                "{written}"
+            );
+            assert!(!always_compiled(&attrs, &Taken::default()), "{written}");
+            assert!(
+                !Condition::of(&attrs, &Taken::default()).always(),
+                "{written}"
+            );
+            // Nor may it keep it in such a build.
+            assert!(
+                !Condition::within(&attrs, &Taken::default()).always(),
+                "{written}"
+            );
+            for build in [Build::Any, Build::Of(&configuration)] {
+                assert!(
+                    attributes_in(&attrs, build, &Taken::default()).is_some(),
+                    "{written} in {build:?}"
+                );
+            }
+        }
+        // The review of f686766: another attribute whose last name is
+        // `test` may leave its item in a build without `test`, as one that
+        // gives back the item it is given does, and so may the built-in
+        // one's names where the crate takes them: rustc 1.97.0 compiled each
+        // of these there. Such an item is compiled, but in no build known
+        // to be: no call to it counts.
+        let taken = |written: &str| {
+            if written.contains("core::") || written.contains("std::") {
+                Taken {
+                    prelude: true,
+                    ..Taken::default()
+                }
+            } else {
+                Taken {
+                    test: true,
+                    ..Taken::default()
+                }
+            }
+        };
+        let others = [
+            "#[tokio::test]",
+            "#[tokio::test(flavor = \"multi_thread\")]",
+            "#[my_macros::test]",
+            "#[cfg_attr(all(), my_macros::r#test)]",
+            "#[::test]",
+            "#[core::test]",
+            "#[core::prelude::rust_2027::test]",
+        ];
+        for (written, taken) in others
+            .iter()
+            .map(|written| (*written, Taken::default()))
+            .chain(built_in.iter().map(|written| (*written, taken(written))))
+        {
+            let attrs = attributes(written);
+            assert!(
+                attributes_in(&attrs, Build::OutsideTests, &taken).is_some(),
+                "{written} with {taken:?}"
+            );
+            assert!(!always_compiled(&attrs, &Taken::default()), "{written}");
+            assert!(
+                !Condition::of(&attrs, &Taken::default()).always(),
+                "{written}"
+            );
+            // The review of 1c9df1a: but every such build may keep it, so
+            // what it calls must be in each.
+            assert!(Condition::within(&attrs, &taken).always(), "{written}");
+        }
+        // The review of bd5e240: a name that a `use` brings in for the
+        // built-in one is read as another attribute named `test`, as rustc
+        // 1.97.0 may read it as `#[test]`, by its last name, as rustc
+        // compares names. Not one of another name, nor where no `use` brings
+        // in the name.
+        let renamed = Taken {
+            tests: ["only".to_owned(), "Keep".to_owned(), "caf\u{e9}".to_owned()].into(),
+            ..Taken::default()
+        };
+        for written in [
+            "#[only]",
+            "#[r#only]",
+            "#[shim::only]",
+            "#[cfg_attr(not(test), only)]",
+            "#[\u{212a}eep]",
+            "#[cafe\u{301}]",
+        ] {
+            let attrs = attributes(written);
+            assert!(
+                attributes_in(&attrs, Build::OutsideTests, &renamed).is_some(),
+                "{written}"
+            );
+            assert!(!always_compiled(&attrs, &renamed), "{written}");
+            assert!(!Condition::of(&attrs, &renamed).always(), "{written}");
+            assert!(Condition::within(&attrs, &renamed).always(), "{written}");
+            assert!(always_compiled(&attrs, &Taken::default()), "{written}");
+        }
+        for written in ["#[inline]", "#[async_trait]", "#[tracing::instrument]"] {
+            assert!(always_compiled(&attributes(written), &renamed), "{written}");
+        }
+        // Each name taken leaves the other's paths as they were.
+        let test = attributes("#[core::prelude::v1::test]");
+        let crate_test = Taken {
+            test: true,
+            ..Taken::default()
+        };
+        assert!(attributes_in(&test, Build::OutsideTests, &crate_test).is_none());
+        let plain = attributes("#[test]");
+        let crate_core = Taken {
+            prelude: true,
+            ..Taken::default()
+        };
+        assert!(attributes_in(&plain, Build::OutsideTests, &crate_core).is_none());
+        // Some builds without `test` compile one that a `cfg_attr` on
+        // another option marks, and others do not.
+        let unix = attributes("#[cfg_attr(unix, test)]");
+        assert!(attributes_in(&unix, Build::OutsideTests, &Taken::default()).is_some());
+        assert!(!always_compiled(&unix, &Taken::default()));
+        assert!(!Condition::of(&unix, &Taken::default()).always());
+        // One that only a build with `test` marks is in every build without
+        // it.
+        for written in [
+            "#[cfg_attr(test, test)]",
+            "#[cfg_attr(all(test, unix), tokio::test)]",
+        ] {
+            let attrs = attributes(written);
+            assert!(
+                attributes_in(&attrs, Build::OutsideTests, &Taken::default()).is_some(),
+                "{written}"
+            );
+            assert!(always_compiled(&attrs, &Taken::default()), "{written}");
+            assert!(
+                Condition::of(&attrs, &Taken::default()).always(),
+                "{written}"
+            );
+        }
+        // A test binary still reads why a test is ignored.
+        assert_eq!(
+            attributes_in(
+                &attributes("#[tokio::test]\n#[ignore = \"needs DATABASE_URL\"]"),
+                Build::Of(&configuration),
+                &Taken::default(),
+            ),
+            Some(vec![Given::Ignore(Some("needs DATABASE_URL".to_owned()))])
+        );
+    }
+
+    #[test]
+    fn only_what_every_build_without_test_holds_is_always_compiled() {
+        let always = |attributes: &str| {
+            let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
+                .expect("the attributes are a function's");
+            always_compiled(&function.attrs, &Taken::default())
+        };
+        for attributes in [
+            "",
+            "#[allow(unused)]\n/// Docs.",
+            "#[cfg(not(test))]",
+            "#[cfg(all())]",
+            "#[cfg(any(unix, not(test)))]",
+            "#[cfg_attr(test, cfg(any()))]",
+            "#[cfg_attr(feature = \"x\", allow(unused))]",
+            "#[cfg_attr(unix, cfg(not(test)))]",
+        ] {
+            assert!(always(attributes), "{attributes}");
+        }
+        for attributes in [
+            "#[cfg(test)]",
+            "#[cfg(unix)]",
+            "#[cfg(feature = \"x\")]",
+            "#[cfg(not(unix))]",
+            "#[cfg(any(test, unix))]",
+            "#[cfg_attr(unix, cfg(test))]",
+            "#[cfg_attr(feature = \"x\", cfg(windows))]",
+            "#[cfg_attr(all(), cfg_attr(unix, cfg(any())))]",
+            // What does not parse is not known.
+            "#[cfg(version(\"1.80\"))]",
+            "#[cfg]",
+            "#[cfg_attr(unix)]",
+        ] {
+            assert!(!always(attributes), "{attributes}");
+        }
+    }
+
+    #[test]
+    fn items_cover_every_build_without_test_only_if_each_such_build_keeps_one() {
+        let condition = |attributes: &str| {
+            let function: syn::ItemFn = syn::parse_str(&format!("{attributes}\nfn f() {{}}"))
+                .expect("the attributes are a function's");
+            Condition::of(&function.attrs, &Taken::default())
+        };
+        let covered = |each: &[&str]| {
+            let conditions: Vec<Condition> = each.iter().map(|each| condition(each)).collect();
+            one_always(&conditions)
+        };
+        for each in [
+            &["#[cfg(unix)]", "#[cfg(not(unix))]"][..],
+            &["#[cfg(any(unix, not(unix)))]"],
+            &["#[cfg(not(test))]"],
+            &["#[cfg(feature = \"x\")]", "#[cfg(not(feature = \"x\"))]"],
+            &[
+                "#[cfg(all(unix, feature = \"x\"))]",
+                "#[cfg(not(unix))]",
+                "#[cfg(not(feature = \"x\"))]",
+            ],
+            &["#[cfg_attr(unix, cfg(feature = \"x\"))]", "#[cfg(unix)]"],
+            &["#[allow(unused)]"],
+        ] {
+            assert!(covered(each), "{each:?}");
+        }
+        for each in [
+            &[][..],
+            &["#[cfg(unix)]"],
+            &["#[cfg(unix)]", "#[cfg(windows)]"],
+            &["#[cfg(test)]", "#[cfg(feature = \"x\")]"],
+            &["#[cfg(any(test, unix))]", "#[cfg(not(any(unix, windows)))]"],
+            &["#[cfg_attr(unix, cfg(test))]"],
+            // What does not parse keeps nothing.
+            &["#[cfg(version(\"1.80\"))]", "#[cfg(not(unix))]"],
+            &["#[cfg]"],
+            &["#[cfg_attr(unix)]", "#[cfg(unix)]"],
+        ] {
+            assert!(!covered(each), "{each:?}");
+        }
+        // Within an item that only some builds keep.
+        let unix = condition("#[cfg(unix)]");
+        assert!(!unix.and(&condition("#[cfg(not(test))]")).always());
+        assert!(condition("").and(&condition("#[cfg(not(test))]")).always());
+        // Past the options it tries, it does not tell.
+        let many: Vec<String> = (0..=OPTIONS)
+            .map(|option| format!("#[cfg(any(o{option}, not(o{option})))]"))
+            .collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(!covered(&many), "{many:?}");
+        assert!(covered(&many[1..]), "{many:?}");
     }
 
     #[test]
@@ -2762,6 +4866,139 @@ cargo() {{
     }
 
     #[test]
+    fn an_inline_modules_path_is_beside_the_file_that_declares_it() {
+        // The review of e69ae70: rustc 1.97.0 and 1.100.1 read the `mod
+        // inner;` of `#[path = "x"] mod inline { … }` in tests/a.rs, a file
+        // named after its module, from tests/x/inner.rs, where the walk read
+        // tests/a/x/inner.rs. The `mod inner;` of an inline module without a
+        // `#[path]` is in tests/a/, as a `mod` outside them is.
+        let test = |module: &str, name: &str, reason: &str| {
+            format!(
+                "mod {module} {{\n    #[test]\n    {}\n    fn {name}() {{}}\n}}\n",
+                ignored(reason)
+            )
+        };
+        let files: BTreeMap<PathBuf, String> = [
+            (
+                "tests/root.rs",
+                format!("mod a;\n{}", test("postgres", "stores", "needs DATABASE_URL")),
+            ),
+            (
+                "tests/a.rs",
+                "#[path = \"x\"]\nmod inline {\n    mod inner;\n}\nmod plain {\n    mod inner;\n}\n\
+                 mod helper;\n"
+                    .to_owned(),
+            ),
+            ("tests/x/inner.rs", test("sqs", "sends", "needs ElasticMQ")),
+            (
+                "tests/a/x/inner.rs",
+                test("redis", "counts", "needs Valkey or Redis"),
+            ),
+            ("tests/a/plain/inner.rs", "pub fn helper() {}\n".to_owned()),
+            ("tests/a/helper.rs", "pub fn helper() {}\n".to_owned()),
+        ]
+        .into_iter()
+        .map(|(path, contents)| (PathBuf::from(path), contents))
+        .collect();
+        let read = |path: &Path| files.get(path).cloned();
+        let root = Path::new("tests/root.rs");
+        let plain = Configuration::from_lines(["test"]);
+        for build in [Build::Of(&plain), Build::Any, Build::OutsideTests] {
+            let found = declared(root, build, read);
+            assert!(found.missing.is_empty(), "{:?}", found.missing);
+            assert_eq!(
+                found.files,
+                [
+                    "tests/root.rs",
+                    "tests/a.rs",
+                    "tests/x/inner.rs",
+                    "tests/a/plain/inner.rs",
+                    "tests/a/helper.rs"
+                ]
+                .map(PathBuf::from),
+                "{build:?}"
+            );
+        }
+        let names: Vec<String> = declared(root, Build::Of(&plain), read)
+            .tests
+            .iter()
+            .map(Declared::name)
+            .collect();
+        assert_eq!(names, ["postgres::stores", "a::inline::inner::sqs::sends"]);
+        let built = built_from_roots(&[root.to_path_buf()], read).expect("the walk tries each");
+        assert_eq!(
+            built.get(Path::new("tests/x/inner.rs")),
+            Some(&BTreeSet::from(["postgres", "sqs"])),
+            "a change to the file that rustc reads calls for the binary's tests"
+        );
+        assert_eq!(built.get(Path::new("tests/a/x/inner.rs")), None);
+    }
+
+    #[test]
+    fn the_places_of_each_mod_on_the_way_to_a_module_multiply_its_own() {
+        // The review of e69ae70: the walk read each file of a chain, whose
+        // files each choose the next with `cfg_attr`s, once for each way to
+        // it, 2^depth times: `affected` took 9.8 s at depth 14. Each `mod
+        // next;` here may be read from three places, the usual one too.
+        let chain = |depth: usize| -> BTreeMap<PathBuf, String> {
+            let next = |level: usize| {
+                format!(
+                    "#[cfg_attr(feature = \"f{level}\", path = \"l{level}a.rs\")]\n\
+                     #[cfg_attr(not(feature = \"f{level}\"), path = \"l{level}b.rs\")]\nmod \
+                     next;\n"
+                )
+            };
+            let mut files = BTreeMap::from([(PathBuf::from("tests/root.rs"), next(1))]);
+            for level in 1..=depth {
+                let text = if level == depth {
+                    format!(
+                        "mod postgres {{\n    #[test]\n    {}\n    fn stores() {{}}\n}}\n",
+                        ignored("needs DATABASE_URL")
+                    )
+                } else {
+                    next(level + 1)
+                };
+                files.insert(PathBuf::from(format!("tests/l{level}a.rs")), text.clone());
+                files.insert(PathBuf::from(format!("tests/l{level}b.rs")), text);
+            }
+            files
+        };
+        let root = PathBuf::from("tests/root.rs");
+        let files = chain(16);
+        let started = std::time::Instant::now();
+        let built = built_from_roots(std::slice::from_ref(&root), |path: &Path| {
+            files.get(path).cloned()
+        });
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        let error = built.expect_err("3^7 places are past the bound");
+        assert!(
+            error.starts_with("tests/l6a.rs:3: the `cfg_attr`s of the module `next`")
+                && error.contains(&format!("more than {PLACES} places"))
+                && error.contains("and of the `mod`s on its way from the root"),
+            "{error}"
+        );
+        // Within the bound, each file that a build may read.
+        let files = chain(6);
+        let built = built_from_roots(std::slice::from_ref(&root), |path: &Path| {
+            files.get(path).cloned()
+        })
+        .expect("3^6 places are within the bound");
+        assert_eq!(
+            built.keys().collect::<Vec<_>>(),
+            files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            built
+                .values()
+                .all(|held| held == &BTreeSet::from(["postgres"]))
+        );
+    }
+
+    #[test]
     fn a_file_is_built_into_the_tests_of_each_binary_that_declares_it() {
         let files: BTreeMap<PathBuf, String> = [
             (
@@ -2815,7 +5052,8 @@ cargo() {{
         .into_iter()
         .map(PathBuf::from)
         .collect();
-        let built = built_from_roots(&roots, |path| files.get(path).cloned());
+        let built = built_from_roots(&roots, |path: &Path| files.get(path).cloned())
+            .expect("the walk tries each place");
         let into = |file: &str| -> Vec<&'static str> {
             built
                 .get(Path::new(file))
