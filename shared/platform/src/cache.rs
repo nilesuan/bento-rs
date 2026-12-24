@@ -1070,11 +1070,11 @@ pub fn redis_connection(url: &str) -> Result<RedisConnection, RedisError> {
     RedisConnection::open(client(url)?, false, RedisCache::TIMEOUT)
 }
 
-/// The same, on a thread that serves no requests, for what a flood may keep
-/// asking, such as the counts of requests: refusing a flood keeps the
-/// runtime that serves requests busy, which so holds up no other caller's
-/// count. Going there and back takes each command some 0.1 to 0.2 ms
-/// (ADR 0084).
+/// The same, on a thread that serves no requests, for what a request fails
+/// without, such as whether its token is revoked, or how many its caller has
+/// made: a flood keeps the runtime that serves requests busy, and so would
+/// make every such answer late. Going there and back takes each command some
+/// 0.1 to 0.3 ms (ADR 0084, ADR 0132).
 pub fn redis_connection_apart(url: &str) -> Result<RedisConnection, RedisError> {
     RedisConnection::open(client(url)?, true, RedisCache::TIMEOUT)
 }
@@ -1174,7 +1174,7 @@ impl Cache for Namespaced {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         io::{BufRead as _, BufReader, Read as _, Write as _},
         net::{Ipv4Addr, TcpListener, TcpStream},
@@ -1524,9 +1524,9 @@ mod tests {
     /// whatever the password, and the `CLIENT SETINFO` that the client
     /// sends as it connects with an error, which the client ignores. It
     /// counts the other commands, and the connections.
-    struct FakeServer {
+    pub(crate) struct FakeServer {
         /// Its URL, with a user and [`PASSWORD`].
-        url: String,
+        pub(crate) url: String,
         sent: Arc<AtomicUsize>,
         connections: Arc<AtomicUsize>,
     }
@@ -1538,7 +1538,7 @@ mod tests {
             Self::answering(no_permissions)
         }
 
-        fn answering(answer: fn(&str) -> String) -> Self {
+        pub(crate) fn answering(answer: fn(&str) -> String) -> Self {
             Self::taken_over(answer, answer)
         }
 
@@ -1596,7 +1596,7 @@ mod tests {
         }
 
         /// How many connections were made to it.
-        fn connections(&self) -> usize {
+        pub(crate) fn connections(&self) -> usize {
             self.connections.load(Ordering::SeqCst)
         }
     }
@@ -2135,18 +2135,32 @@ mod tests {
         (listener, format!("redis://{address}"))
     }
 
+    /// What `work` returns on a runtime of one thread that a flood keeps
+    /// busy: before each of its turns, everything else on it waits for as
+    /// long as an answer may take. A command needs a few turns there: one to
+    /// be sent, others for its answer to be read, and to reach who asked.
+    pub(crate) async fn on_a_busy_runtime<T>(work: impl Future<Output = T>) -> T {
+        let flood = async {
+            loop {
+                std::thread::sleep(RedisCache::TIMEOUT);
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            output = work => output,
+            never = flood => never,
+        }
+    }
+
     /// What keeps the runtime that serves requests busy, such as refusing a
     /// flood, holds up no command on a connection apart.
     #[tokio::test]
     async fn a_busy_runtime_holds_up_no_command_on_a_connection_apart() {
         let server = FakeServer::answering(as_a_primary);
         let cache = on(redis_connection_apart(&server.url));
-        let command = cache.command::<String>(::redis::cmd("GET"));
 
-        // Once the command is under way, nothing else runs for a while on
-        // this runtime, which has one thread.
-        let busy = async { std::thread::sleep(RedisCache::TIMEOUT * 2) };
-        let (answer, ()) = tokio::join!(command, busy);
+        let command = cache.command::<String>(::redis::cmd("GET"));
+        let answer = on_a_busy_runtime(command).await;
 
         assert_eq!(answer.expect("the server's answer"), "value");
     }
@@ -2360,7 +2374,7 @@ mod tests {
     }
 
     /// How a primary answers the commands that these tests send.
-    fn as_a_primary(name: &str) -> String {
+    pub(crate) fn as_a_primary(name: &str) -> String {
         match name {
             "INFO" => info("master", RUN),
             "SET" => "+OK\r\n".to_owned(),
