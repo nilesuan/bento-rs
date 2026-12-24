@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error as StdError,
-    num::NonZeroU32,
     sync::Arc,
     time::Duration,
 };
@@ -16,7 +15,7 @@ use crate::{
         Cache, MemoryCache, Namespaced, RedisCache, RedisConnection, ping_redis, redis_connection,
         redis_connection_apart,
     },
-    config::{Config, Endpoint},
+    config::{Config, DatabaseEndpoint, Endpoint},
     database::{self, Database, Lending, ReadYourWrites},
 };
 
@@ -52,7 +51,8 @@ pub struct Resources {
     /// The writer of each module's cache server, for the modules that have
     /// one.
     cache_servers: BTreeMap<String, Endpoint>,
-    /// Each distinct pool, with its URL and the variable that first named it.
+    /// Each distinct pool, with its URL and the variable that names it:
+    /// [`Config::databases`].
     pools: Vec<(Endpoint, PgPool)>,
     /// Each distinct cache connection, with the variable that first named its
     /// URL.
@@ -60,6 +60,21 @@ pub struct Resources {
     /// Where callers' windows of read-your-writes are kept: see
     /// [`read_your_writes`](Self::read_your_writes).
     read_your_writes: Option<ReadYourWrites>,
+}
+
+/// How many connections a pool has: see [`Resources::pool_use`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolUse<'a> {
+    /// The variable that names the pool ([`Config::databases`]), never its
+    /// URL.
+    pub name: &'a str,
+    /// Those that a query or a transaction holds, and those that are being
+    /// opened or closed.
+    pub used: u32,
+    /// Those that are open, and wait for the next query.
+    pub idle: u32,
+    /// The most that it may have.
+    pub limit: u32,
 }
 
 /// Names the variable at fault, never its URL, which may hold a password.
@@ -116,24 +131,26 @@ impl Resources {
         let resources = Self::new(config)?;
         for (endpoint, pool) in &resources.pools {
             let variable = &endpoint.variable;
-            // Each module's migrations run on its writer.
+            // Each module's migrations run on its writer, whose variable is
+            // the one to change. The pool may go by another.
             let mut writers = config
                 .modules
                 .values()
                 .map(|module| &module.database.writer);
-            let migrates_here = migrates && writers.any(|writer| writer.url == endpoint.url);
+            let migrated = writers.find(|writer| migrates && writer.endpoint.url == endpoint.url);
 
             let (lending, isolation) = database::lending(pool)
                 .await
                 .map_err(|err| unavailable(variable, err))?;
-            match lending {
-                Lending::MixedStatements => {
+            match (lending, migrated) {
+                (Lending::MixedStatements, _) => {
                     return Err(ResourceError::MixesStatements(variable.clone()));
                 }
-                Lending::Transactions if migrates_here => {
-                    return Err(ResourceError::MigratesThroughAPooler(variable.clone()));
+                (Lending::Transactions, Some(writer)) => {
+                    let variable = writer.endpoint.variable.clone();
+                    return Err(ResourceError::MigratesThroughAPooler(variable));
                 }
-                Lending::Transactions | Lending::Sessions => {}
+                (Lending::Transactions, None) | (Lending::Sessions, _) => {}
             }
             if let Some(level) = isolation {
                 return Err(ResourceError::Isolation {
@@ -149,7 +166,6 @@ impl Resources {
     /// pool and connection connects on first use.
     pub fn new(config: &Config) -> Result<Self, ResourceError> {
         let mut connections = Connections {
-            max_connections: config.database.max_connections,
             pools: HashMap::new(),
             caches: HashMap::new(),
             resources: Self {
@@ -160,6 +176,10 @@ impl Resources {
                 read_your_writes: None,
             },
         };
+        // First, so that each pool goes by the name that this gives it.
+        for database in config.databases() {
+            connections.pool(database)?;
+        }
         for (name, module) in &config.modules {
             let database = Database::new(
                 connections.pool(&module.database.writer)?,
@@ -252,6 +272,21 @@ impl Resources {
         Ok(())
     }
 
+    /// How many connections each pool has now. It asks no database, and
+    /// waits for nothing.
+    pub fn pool_use(&self) -> impl Iterator<Item = PoolUse<'_>> {
+        self.pools.iter().map(|(endpoint, pool)| {
+            let idle = u32::try_from(pool.num_idle()).unwrap_or(u32::MAX);
+            PoolUse {
+                name: &endpoint.variable,
+                // Both numbers may change between one look and the next.
+                used: pool.size().saturating_sub(idle),
+                idle,
+                limit: pool.options().get_max_connections(),
+            }
+        })
+    }
+
     /// Checks that every cache server answers, each once. The server works
     /// without them: a cache that does not answer costs time, as the
     /// adapters that use it fall back to their source, but fails nothing.
@@ -267,18 +302,20 @@ impl Resources {
 
 /// Builds [`Resources`], making each pool and connection once per URL.
 struct Connections {
-    max_connections: NonZeroU32,
     pools: HashMap<String, PgPool>,
     caches: HashMap<String, RedisConnection>,
     resources: Resources,
 }
 
 impl Connections {
-    fn pool(&mut self, endpoint: &Endpoint) -> Result<PgPool, ResourceError> {
+    /// Whatever names a URL gives its pool the same size: the configuration
+    /// refuses two ([`ConfigError::PoolOfTwoSizes`](crate::config::ConfigError::PoolOfTwoSizes)).
+    fn pool(&mut self, database: &DatabaseEndpoint) -> Result<PgPool, ResourceError> {
+        let endpoint = &database.endpoint;
         if let Some(pool) = self.pools.get(&endpoint.url) {
             return Ok(pool.clone());
         }
-        let pool = database::pool(&endpoint.url, self.max_connections).map_err(|err| {
+        let pool = database::pool(&endpoint.url, database.max_connections).map_err(|err| {
             ResourceError::InvalidUrl {
                 variable: endpoint.variable.clone(),
                 cause: err.into(),
@@ -422,14 +459,90 @@ mod tests {
         .unwrap();
 
         // files: its own database, read and written. orders: the central
-        // database, read and written there, as ORDERS_DATABASE_URL says.
+        // database, read and written there, as ORDERS_DATABASE_URL says. No
+        // module reads the replica.
         assert_eq!(
             databases(&resources),
-            ["FILES_DATABASE_URL", "ORDERS_DATABASE_URL"]
+            ["DATABASE_URL", "FILES_DATABASE_URL"]
         );
         assert_eq!(caches(&resources), ["CACHE_URL", "FILES_CACHE_URL"]);
         let cache_server = |module| resources.module(module).unwrap().cache_server;
         assert!(cache_server("orders").is_some() && cache_server("files").is_some());
+    }
+
+    #[tokio::test]
+    async fn each_pool_is_as_large_as_its_database_says() {
+        let resources = resources(&[
+            ("DATABASE_URL", "postgres://central/app"),
+            ("DATABASE_MAX_CONNECTIONS", "20"),
+            ("DATABASE_READ_URL", "postgres://replica/app"),
+            ("DATABASE_READ_MAX_CONNECTIONS", "5"),
+            ("FILES_DATABASE_URL", "postgres://files/app"),
+            ("FILES_DATABASE_MAX_CONNECTIONS", "3"),
+            // Another name for the same database, and so for its pool.
+            ("ORDERS_DATABASE_URL", "postgres://central/app"),
+            ("ORDERS_DATABASE_READ_URL", "postgres://replica/app"),
+            ("ORDERS_DATABASE_READ_MAX_CONNECTIONS", "5"),
+        ])
+        .unwrap();
+
+        let pools: Vec<_> = resources
+            .pool_use()
+            .map(|pool| (pool.name, pool.limit))
+            .collect();
+        assert_eq!(
+            pools,
+            [
+                ("DATABASE_URL", 20),
+                ("DATABASE_READ_URL", 5),
+                ("FILES_DATABASE_URL", 3),
+            ]
+        );
+        let size = |pool: &PgPool| pool.options().get_max_connections();
+        let module = |name| resources.module(name).unwrap().database;
+        for (name, writer, reader) in [("orders", 20, 5), ("files", 3, 3)] {
+            let database = module(name);
+            assert_eq!(size(database.writer()), writer, "{name}");
+            assert_eq!(size(database.reader()), reader, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pool_says_how_many_connections_it_has_in_use_and_idle() {
+        let one_each: Lend = |client, _| client;
+        let postgres = pooler(one_each, Names::PassedOn).await;
+        let resources = resources(&[
+            ("DATABASE_URL", &postgres),
+            ("DATABASE_MAX_CONNECTIONS", "3"),
+        ])
+        .unwrap();
+        let now = || {
+            let pools: Vec<_> = resources.pool_use().collect();
+            let [pool] = pools[..] else {
+                panic!("one pool: {pools:?}");
+            };
+            assert_eq!((pool.name, pool.limit), ("DATABASE_URL", 3));
+            (pool.used, pool.idle)
+        };
+        let orders = resources.module("orders").unwrap().database;
+
+        assert_eq!(now(), (0, 0), "it connects on first use");
+        let held = orders.writer().acquire().await.unwrap();
+        let returned = orders.writer().acquire().await.unwrap();
+        assert_eq!(now(), (2, 0));
+        drop(returned);
+        // It goes back in a task.
+        let back = async {
+            while now() != (1, 1) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), back)
+                .await
+                .is_ok()
+        );
+        drop(held);
     }
 
     /// What stops the start with these variables, if anything does.
@@ -489,17 +602,30 @@ mod tests {
         ];
         assert_eq!(refusal(&vars, true).await, None);
 
-        let vars = [
-            ("DATABASE_URL", postgres.as_str()),
-            ("ORDERS_DATABASE_URL", &lending),
-        ];
-        let refusal = refusal(&vars, true)
-            .await
-            .expect("no session to migrate in");
-        assert!(
-            refusal.starts_with("ORDERS_DATABASE_URL names a connection pooler that lends"),
-            "{refusal}"
-        );
+        // The error names the variable that a module migrates on, whatever
+        // else names the pooler.
+        for vars in [
+            &[
+                ("DATABASE_URL", postgres.as_str()),
+                ("ORDERS_DATABASE_URL", &lending),
+            ][..],
+            &[
+                ("DATABASE_URL", &postgres),
+                ("ORDERS_DATABASE_URL", &lending),
+                ("ORDERS_DATABASE_READ_URL", &lending),
+            ],
+            &[
+                ("DATABASE_URL", &lending),
+                ("FILES_DATABASE_URL", &postgres),
+                ("ORDERS_DATABASE_URL", &lending),
+            ],
+        ] {
+            let refusal = refusal(vars, true).await.expect("no session of its own");
+            assert!(
+                refusal.starts_with("ORDERS_DATABASE_URL names a connection pooler that lends"),
+                "{refusal}"
+            );
+        }
     }
 
     #[tokio::test]

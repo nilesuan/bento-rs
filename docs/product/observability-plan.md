@@ -21,7 +21,7 @@ This plan lists what the template's code records, where it can send it, and what
 3. **Do emails leave?** `jobs.try.duration` with the `job.kind` `notifications:SendEmail`, since a job sends each email (#56), and the job events, whose error names the email that a try did not send; the reason is in its `last_error`, since a mail server's reply can repeat the address. While the provider refuses the sender, `the email provider refuses the sender: …` says so, and emails wait (#204). Two more events tell of emails without a job: `could not queue the job that sends an email; …` and `emails that no job had sent …`. How many wait, whatever for, and for how long the first of them has: `notifications.pending.count` and `notifications.pending.longest_wait`. Few of them are among the jobs of `jobs.due.count`, since the job of one that waits for its turn is put off.
 4. **Do background jobs finish?** The `job <kind>` span, `jobs.try.duration` and the job events. When too few workers run, or none, `jobs.due.count` and `jobs.due.longest_wait`; and for the jobs that an admin has yet to deal with, `jobs.dead.count`.
 5. **Do uploads and downloads work?** The request signals for the files routes.
-6. **Do the dependencies answer?** Only indirectly: readiness, cache, flag and broker warnings, slow SQL.
+6. **Do the dependencies answer?** Only indirectly: readiness, cache, flag and broker warnings, slow SQL. How full each database pool is: `db.client.connection.count`, against `db.client.connection.limit`.
 7. **How often is a feature asked for, and on, before its flag goes?** `features.checks`, by feature and answer, also of a caller who is then refused. Whether it is on for everyone, its rollout says (`GET /api/v1/features`).
 8. **Is telemetry arriving?** Nothing in the template checks.
 
@@ -55,6 +55,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 |---|---|---|---|---|---|
 | `http.server.request.duration` | histogram, `s` | `http.request.method`, `url.scheme`, `http.response.status_code`, `http.route`, `error.type` | each request that returns, the timeout's 503s included; not one whose handler panics, nor the probes that `bento work` answers. Buckets from 0.005 to 10 | [HTTP server metrics]: Stable | [observability.rs] |
 | `api.graphql.operation.duration` | histogram, `s` | `graphql.operation.type`, `error.type` | each GraphQL operation, whether or not it fails; not one cut short, by its request's timeout or by a caller that leaves, nor one whose resolver panics. Buckets from 0.005 to 10 | None | [graphql_telemetry.rs] |
+| `db.client.connection.count` | up-down counter, `{connection}` | `db.client.connection.pool.name`, `db.client.connection.state`, `db.system.name` | how many connections each database pool of the process has, as the metrics go out. No other process shares them, so the sum is what a deployment has | [database metrics]: Development | [pools.rs] |
+| `db.client.connection.limit` | up-down counter, `{connection}` | `db.client.connection.pool.name`, `db.system.name` | the most connections that each pool may have: `DATABASE_MAX_CONNECTIONS`, or a size of its own, such as `DATABASE_READ_MAX_CONNECTIONS` | [database metrics]: Development | [pools.rs] |
 | `jobs.try.duration` | histogram, `s` | `job.kind`, `outcome` | each try whose end is recorded; not a job that dies when claimed. Buckets from 0.005 to 300 | None | [jobs.rs] |
 | `jobs.due.count` | gauge, `{job}` | | how many jobs are due and wait for a worker, as the metrics go out: not one that waits for its time, nor one that a worker runs. Each process that runs or queues jobs says it of the whole queue, so take the greatest, never the sum. The queue in Postgres stops counting at 100,000. SQS's number is approximate, may be a minute or more behind, and counts a job due in more than 15 minutes each time that those have passed, until a worker sends it on. RabbitMQ answers 0, too, when it cannot reach the queue's leader | None | [backlogs.rs] |
 | `jobs.due.longest_wait` | gauge, `s` | | how long the job due the longest has waited, by each process, as `jobs.due.count`; 0 when none waits. Nothing with SQS or RabbitMQ, which do not say | None | [backlogs.rs] |
@@ -78,6 +80,9 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | `graphql.operation.name` | the name that the client gave the operation, if any | | [GraphQL attributes]: Development |
 | `feature_flag.key` | the feature, such as `orders:Reorder` | | [feature flag attributes]: Release Candidate |
 | `feature_flag.result.variant` | whether the feature was on for the caller: `off` too for a feature that no module declares, or whose rollout cannot be read, each of which a `WARN` says | `on`, `off` | [feature flag attributes]: Release Candidate |
+| `db.client.connection.pool.name` | the pool, by the variable that names its URL, such as `DATABASE_URL`: the central one where several do, or else the first of them by the alphabet. Never anything of the URL | | [database attributes]: Development |
+| `db.client.connection.state` | whether something holds the connection, such as a transaction: `used`, too, for one that is being opened, which Postgres may not have taken yet, or closed | `used`, `idle` | [database attributes]: Development |
+| `db.system.name` | the kind of database that the pool connects to | `postgresql` | [database attributes]: Stable |
 | `request_id` | the request's `x-request-id` | | None |
 | `trace_id` | the span's trace, for the lines on stdout | | None |
 | `job.id` | the job, the same in each of its tries | | None |
@@ -196,7 +201,7 @@ Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: amon
 
 - **Successful requests** leave no log line at the default `RUST_LOG`: tower-http logs them at `DEBUG`.
 - **GraphQL:** no span or duration for a field. A request refused before its operations run, such as one past a limit (413), has the request's signals alone.
-- **Dependencies:** no span or metric for calls to databases, caches, the blob store, brokers, mail or the identity provider; no cache hits or pool metrics.
+- **Dependencies:** no span or metric for calls to databases, caches, the blob store, brokers, mail or the identity provider; no cache hits. Of a full database pool, not how many requests wait for a connection, nor for how long: only the log tells, of a wait of 2 seconds or more.
 - **The outbox:** no delivery time, nor what each pending email waits for. A failed email shows as its dead job.
 - **The job queue:** nothing by kind of what waits or is dead, nor how many jobs run, or wait for their time, such as those that a handler put off. With SQS and RabbitMQ, not for how long the jobs that are due have waited ([ADR 0112](../adr/0112-measure-the-backlogs-of-jobs-and-of-email.md)). A job that dies when claimed has no `jobs.try.duration` point; one that runs twice counts twice.
 - **Panics:** no data point for the request; Sentry, when on, gets the panic.
@@ -205,7 +210,7 @@ Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: amon
 
 ## Instrumentation contract
 
-- **Naming, units, labels, and schema ownership:** HTTP signals and the attributes of GraphQL operations and feature checks follow OpenTelemetry's conventions; durations are in seconds; metric attributes take few values, never ids or paths ([conventions](../conventions.md)). The maintainer owns the names, which are [promised](#stable-names).
+- **Naming, units, labels, and schema ownership:** HTTP signals, the metrics of the database pools and the attributes of GraphQL operations and feature checks follow OpenTelemetry's conventions; durations are in seconds; metric attributes take few values, never ids or paths ([conventions](../conventions.md)). The maintainer owns the names, which are [promised](#stable-names).
 - **Request, job, and trace correlation:** `request_id` on the span, its stdout lines and the Sentry tag; trace and span IDs on OTLP log records; callers' traces continued; job tries linked to the trace that queued them. Emails and outgoing calls carry no trace.
 - **Environment, release, and deployment identifiers:** the [resource's attributes](#resource-attributes), where the image's build names its commit, and `OTEL_RESOURCE_ATTRIBUTES`; `SENTRY_ENVIRONMENT`, `SENTRY_RELEASE` (`bento@<version>+<commit>` by default from such a build) and the host's name; the log's `starting` line, with `version` and `commit`. The project adds the environment.
 - **Sampling and high-cardinality limits:** all traces kept by default (`parentbased_always_on`), job tries sampled apart from their requests; logs filtered, not sampled ([limits](../guides/observability.md#limits)).
@@ -241,7 +246,7 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 
 ## Dashboards and alerting
 
-None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`jobs.dead.count`, which includes those that died when claimed, or `outcome` `dead`); jobs that no worker takes (`jobs.due.longest_wait`, or, with SQS and RabbitMQ, a `jobs.due.count` that does not come down again); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, by `notifications.pending.longest_wait`, by `the email provider refuses the sender: …`, which someone must act on within a day, and by `queuing jobs for overdue emails failed`; 5xx and timeouts by route; GraphQL operations that the server failed (`error.type` `internal`); readiness failures; a cache that stays out; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports, as the gauges of what waits do while the queue and the database answer.
+None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`jobs.dead.count`, which includes those that died when claimed, or `outcome` `dead`); jobs that no worker takes (`jobs.due.longest_wait`, or, with SQS and RabbitMQ, a `jobs.due.count` that does not come down again); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, by `notifications.pending.longest_wait`, by `the email provider refuses the sender: …`, which someone must act on within a day, and by `queuing jobs for overdue emails failed`; 5xx and timeouts by route; GraphQL operations that the server failed (`error.type` `internal`); readiness failures; a cache that stays out; a database pool whose `used` connections stay at its limit; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports, as the gauges of what waits do while the queue and the database answer, and the metrics of the database pools whether they do or not.
 
 ## Monitoring the telemetry system
 
@@ -258,6 +263,7 @@ None ships, there is no catalogue, and the template provisions nothing in the lo
 | Feature checks | each counted, by feature and answer, and never by caller, with a caller who is then refused; the flags that the modules are given count | unit tests ([features.rs]) and [telemetry_names.rs] | local | Local PASS | Local: 2026-12-23, for #85 |
 | Jobs, those that send emails included | each try a trace linked to the one that queued it; tries counted by outcome | unit tests ([jobs.rs], [enqueue_job.rs]) | CI | PASS | CI run |
 | The gauges of what waits | how many jobs wait, for how long, and how many are dead, on each queue; how many emails wait, and for how long; one reading an export; nothing for a store that fails or hangs, a `WARN`, and every other metric all the same; from `serve` and from `work` | unit tests ([backlogs.rs]), the contracts of the ports, of [jobs](../../modules/jobs/infrastructure/tests/contract.rs) and of the [outbox](../../modules/notifications/infrastructure/tests/contract.rs), and [server/tests/telemetry.rs](../../server/tests/telemetry.rs) | local | Local PASS | Local: 2026-12-23, for #61, with Postgres 16.16, RabbitMQ 4.4.1 and ElasticMQ 1.7.1 |
+| The database pools | how many connections each has, used and idle, and the most it may have, by the variable that names it and nothing of its URL; from `serve` and from `work` | unit tests ([pools.rs], [resources.rs], [config.rs]) and [server/tests/telemetry.rs](../../server/tests/telemetry.rs) | local | Local PASS | Local: 2026-12-24, for #86, with Postgres 18.7. In Prometheus 3.17.0, the sum over two `serve` and a `work` was that of `pg_stat_activity` |
 | Logs and Sentry | log records in their trace; the exporters' crates on stdout only; `ERROR` events as issues | unit tests ([telemetry.rs]) | CI | PASS | CI run |
 | The AWS SDK's logs | nothing of its crates' past `DEBUG`, whatever `RUST_LOG` says | `the_aws_sdk_records_nothing_past_debug_whatever_rust_log_says` ([telemetry.rs]) | local; CI | Local PASS reported in #78; CI PASS | Local: `1740422`, 2026-12-07. CI run [47944756415](https://github.com/nilesuan/bento-rs/actions/runs/47944756415/job/147067800600) on `0c1c029` (#78), 2026-12-07 |
 | A `baggage` header that cannot be read | nothing of it in the log, whatever `RUST_LOG` says, but its length when it is over 8 KB | `a_baggage_that_cannot_be_read_does_not_reach_the_log` ([telemetry.rs]) | local; CI | Local PASS; CI PASS | Local: 2026-12-23, for #354. CI run [51441595307](https://github.com/nilesuan/bento-rs/actions/runs/51441595307) on `25813d8` (#354), 2026-12-23 |
@@ -331,6 +337,8 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [GraphQL spans]: https://opentelemetry.io/docs/specs/semconv/graphql/graphql-spans/
 [GraphQL attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/graphql/
 [feature flag attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/feature-flag/
+[database metrics]: https://opentelemetry.io/docs/specs/semconv/db/database-metrics/
+[database attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/db/
 [service attributes]: https://opentelemetry.io/docs/specs/semconv/resource/service/
 [VCS attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/vcs/
 [guide]: ../guides/observability.md
@@ -338,6 +346,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [graphql_telemetry.rs]: ../../server/src/graphql_telemetry.rs
 [jobs.rs]: ../../server/src/jobs.rs
 [backlogs.rs]: ../../server/src/backlogs.rs
+[pools.rs]: ../../server/src/pools.rs
 [health.rs]: ../../server/src/health.rs
 [attempts.rs]: ../../server/src/attempts.rs
 [rate_limits.rs]: ../../server/src/rate_limits.rs
@@ -348,6 +357,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [telemetry.rs]: ../../shared/platform/src/telemetry.rs
 [telemetry_names.rs]: ../../server/tests/telemetry_names.rs
 [config.rs]: ../../shared/platform/src/config.rs
+[resources.rs]: ../../shared/platform/src/resources.rs
 [cache.rs]: ../../shared/platform/src/cache.rs
 [database.rs]: ../../shared/platform/src/database.rs
 [error.rs]: ../../shared/web/src/error.rs

@@ -168,13 +168,15 @@ spec:
 
 ## 4. Count the database's connections
 
-Each `serve` or `work` process keeps one pool of connections for each distinct database URL in its settings. A pool opens connections as queries need them, up to `DATABASE_MAX_CONNECTIONS`, 10 by default, and closes one that has been idle for 10 minutes. `DATABASE_URL` alone makes one pool. `DATABASE_READ_URL`, each `<MODULE>_DATABASE_URL` and each `<MODULE>_DATABASE_READ_URL` makes another when its URL differs from the others.
+Each `serve` or `work` process keeps one pool of connections for each distinct database URL in its settings. A pool opens connections as queries need them, up to its size, and closes one that has been idle for 10 minutes. `DATABASE_URL` alone makes one pool. `DATABASE_READ_URL`, each `<MODULE>_DATABASE_URL` and each `<MODULE>_DATABASE_READ_URL` makes another when its URL differs from the others.
+
+Each of these variables has another for the size of its pool, with `MAX_CONNECTIONS` in place of `URL`: `DATABASE_MAX_CONNECTIONS`, 10 by default, `DATABASE_READ_MAX_CONNECTIONS`, `FILES_DATABASE_MAX_CONNECTIONS` and so on. Without its own, a replica's pool is as large as its writer's, and a module's as `DATABASE_MAX_CONNECTIONS` says. Variables that name one URL share its pool, so give them one size. And set a size only where its URL is set: not a replica's in settings of `migrate`'s own, which hold the writers' URLs alone. Otherwise, a command stops as it starts.
 
 For each Postgres server, add up the most that may be open at once:
 
 | Who connects | Connections |
 |---|---|
-| `serve` and `work`, of the old release and the new one | processes × their URLs on this server × `DATABASE_MAX_CONNECTIONS` |
+| `serve` and `work`, of the old release and the new one | processes × the sizes of each one's pools on this server, added up |
 | `migrate` | 2 for each of its URLs on this server |
 | One-off commands, people, backups, monitoring | what you allow them, such as 5 |
 
@@ -182,9 +184,11 @@ The sum must fit in what Postgres takes: `max_connections`, 100 by default, less
 
 - **A start needs two connections** at once to each of its URLs, for a moment, even with a pool of 1, to check what [section 5](#5-put-a-connection-pooler-in-front-of-postgres) asks of a pooler. `migrate` then keeps one.
 - **A rollout counts twice.** A rolling update starts new pods without waiting for the old ones to end ([Kubernetes](https://www.kubernetes.dev/resources/keps/5882/)), and an old one keeps its connections until it exits, within `terminationGracePeriodSeconds`. With an autoscaler, count the most replicas it may start.
-- **For example,** the two pods of section 3, on one database: (2 old + 2 new) × 1 × 10, then 2 and 5, is 47 of 97. With two pods of `work` as well, it is 87 of 97; with four of each, 167, which does not fit.
-- **When it does not fit, make the pools smaller first.** Queries here are short, and requests take turns: 180 requests, 60 at once, took at most 0.71 s with a pool of 1, and 0.48 s with a pool of 10. A pool larger than what Postgres takes is worse than a small one: with 9 connections to be had, 12 of 60 requests failed after 5 seconds with a pool of 20, and none with a pool of 5. When many processes still do not fit, put a [connection pooler](#5-put-a-connection-pooler-in-front-of-postgres) in front.
-- **Workers share the pools of `serve`,** unless `APP_RUN_WORKERS=false`. Each job holds a connection while its statement runs or waits for a lock, so up to `JOBS_CONCURRENCY` of them, 8 by default. A job that sends an email holds one until its mail server has answered, and [a quarter](../architecture.md#notifications) as many send at once: 2 by default. Keep `DATABASE_MAX_CONNECTIONS` above `JOBS_CONCURRENCY` by what requests need: while 8 jobs waited for a lock, 40 of 200 requests failed in a pool of 8, and none in a pool of 10. Or run `work` in a Deployment of its own, as in section 3, with `APP_RUN_WORKERS=false` on `serve`: its jobs then take no connection from requests.
+- **For example,** the two pods of section 3, on one database: (2 old + 2 new) × 10, then 2 and 5, is 47 of 97. With two pods of `work` as well, it is 87 of 97; with four of each, 167, which does not fit.
+- **What is open now** is the sum of the metric `db.client.connection.count` over the processes, and what they may open that of `db.client.connection.limit`, once [metrics are exported](observability.md#what-is-recorded).
+- **When it does not fit, make the pools on that server smaller first.** Queries here are short, and requests take turns: 180 requests, 60 at once, took at most 0.71 s with a pool of 1, and 0.48 s with a pool of 10. A pool larger than what Postgres takes is worse than a small one: with 9 connections to be had, 12 of 60 requests failed after 5 seconds with a pool of 20, and none with a pool of 5. When many processes still do not fit, put a [connection pooler](#5-put-a-connection-pooler-in-front-of-postgres) in front.
+- **One pool serves nearly every request:** that of the access module's writer, `DATABASE_URL`'s unless the module has a database of its own, since what each caller may do is read there. While it is full, a list of files waits too, even in a database of their own. A replica's full pool holds up only the lists that read there. So shrink the access module's last.
+- **Workers share the pools of `serve`,** unless `APP_RUN_WORKERS=false`. Each job holds a connection while its statement runs or waits for a lock, so up to `JOBS_CONCURRENCY` of them, 8 by default. A job that sends an email holds one until its mail server has answered, and [a quarter](../architecture.md#notifications) as many send at once: 2 by default. Keep each pool that jobs and requests share larger than `JOBS_CONCURRENCY`, by what requests need: while 8 jobs waited for a lock, 40 of 200 requests failed in a pool of 8, and none in a pool of 10. Or run `work` in a Deployment of its own, as in section 3, with `APP_RUN_WORKERS=false` on `serve`: its jobs then take no connection from requests.
 
 [RB-07](../product/runbook.md#rb-07-a-dependency-is-down) says how to tell that a pool is full, and what to do. [ADR 0113](../adr/0113-size-each-database-pool-and-run-behind-a-pooler.md) says how these numbers were measured, and why there is no other setting.
 
