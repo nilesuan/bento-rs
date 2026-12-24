@@ -111,8 +111,12 @@ mod tests {
     #[tokio::test]
     async fn registered_users_can_be_found_by_id_and_email() {
         let users = Arc::new(InMemoryUserRepository::default());
-        let registry =
-            UserRegistryService::new(RegisterUser::new(users.clone(), Arc::new(SystemClock)));
+        let registry = UserRegistryService::new(RegisterUser::new(
+            users.clone(),
+            users.clone(),
+            Arc::new(SystemClock),
+            std::time::Duration::from_secs(60),
+        ));
         let directory = UserDirectoryService::new(users);
 
         let ada = registry
@@ -141,7 +145,12 @@ mod tests {
     #[tokio::test]
     async fn a_user_registered_under_an_id_is_registered_once() {
         let users = Arc::new(InMemoryUserRepository::default());
-        let registry = UserRegistryService::new(RegisterUser::new(users, Arc::new(SystemClock)));
+        let registry = UserRegistryService::new(RegisterUser::new(
+            users.clone(),
+            users,
+            Arc::new(SystemClock),
+            std::time::Duration::from_secs(60),
+        ));
         let id = Uuid::now_v7();
 
         let ada = registry
@@ -169,8 +178,12 @@ mod tests {
         );
         users.insert(&ada).await.unwrap();
         let id = ada.id().as_uuid();
-        let registry =
-            UserRegistryService::new(RegisterUser::new(users.clone(), Arc::new(SystemClock)));
+        let registry = UserRegistryService::new(RegisterUser::new(
+            users.clone(),
+            users.clone(),
+            Arc::new(SystemClock),
+            std::time::Duration::from_secs(60),
+        ));
         let directory = UserDirectoryService::new(users);
 
         let found = directory
