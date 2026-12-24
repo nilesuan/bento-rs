@@ -281,9 +281,21 @@ impl Unseen<'_> {
     }
 }
 
+/// The trait, by its last name, that `block` gives a type which may be a
+/// pointer to the kernel's `Authorizer`, if it does: `T`, `Arc<T>` or
+/// `Arc<dyn Authorizer>`. The kernel's own, which a pointer to one may be, is
+/// the one that a use case asks.
+pub(super) fn over_the_authorizer(block: &syn::ItemImpl, names: &Names) -> Option<String> {
+    let (_, path, _) = block.trait_.as_ref()?;
+    let name = name_of(&path.segments.last()?.ident);
+    let over = names_a_parameter(&block.self_ty, &block.generics)
+        || names.may_be_the_authorizer(&block.self_ty);
+    (over && name != AUTHORIZER).then_some(name)
+}
+
 /// The methods that `block` gives its type for a trait, if it is for one,
 /// whose attributes are as `kept` says.
-fn of_an_impl(
+pub(super) fn of_an_impl(
     block: &syn::ItemImpl,
     kept: impl Fn(&[syn::Attribute]) -> bool,
 ) -> impl Iterator<Item = OfATrait> {
@@ -397,15 +409,8 @@ pub(super) fn traits<'a>(
                     of_its_name.or_default().extend(of_a_trait(definition));
                 }
                 syn::Item::Impl(block) => {
-                    // The kernel's own `Authorizer`, which a pointer to one
-                    // may be, is the one that a use case asks.
-                    if let Some((_, path, _)) = &block.trait_
-                        && let Some(last) = path.segments.last()
-                        && name_of(&last.ident) != AUTHORIZER
-                        && (names_a_parameter(&block.self_ty, &block.generics)
-                            || self.names.may_be_the_authorizer(&block.self_ty))
-                    {
-                        self.blanket.insert(name_of(&last.ident));
+                    if let Some(name) = over_the_authorizer(block, self.names) {
+                        self.blanket.insert(name);
                         self.traits.to_any.extend(of_an_impl(block, |_| true));
                     }
                 }
