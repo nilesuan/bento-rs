@@ -77,6 +77,7 @@ A module with users' data has an idempotent `kernel::UserEraser` in `server`'s `
 1. Implement the port in `infrastructure/src/<adapter>.rs`, and export it from `lib.rs` ([those that swap today](../docs/architecture.md#swapping-an-adapter)).
 2. Add it to the port's contract (rule 12): one more line in `kernel::contract_tests!`, with the attributes it needs (for a service, [its integration's](../docs/testing.md#writing-tests) name and `#[ignore]`) and its constructor. It may replace the others once it passes every check.
 3. Choose it in `server` (rule 5). Add its settings to `platform::config` and `.env.example`.
+4. Keep nothing in a Postgres session: a pooler shares it ([ADR 0113](../docs/adr/0113-size-each-database-pool-and-run-behind-a-pooler.md)).
 
 ## Cache something
 

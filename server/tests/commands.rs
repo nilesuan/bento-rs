@@ -15,7 +15,10 @@
 //! `serve` started together on a new database all start, and create each
 //! built-in role and policy once. A pool of
 //! no connections is refused as every command starts, with an error rather
-//! than a panic. While `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each
+//! than a panic. Behind a connection pooler that lends its connections for
+//! one transaction at a time, each command that would migrate, as most do
+//! unless told not to, stops before it takes a lock there. While
+//! `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each
 //! start that wires the modules warns so, once. With a cache server for the
 //! identity module, `serve` and `work`, which use its list of revoked
 //! tokens, warn once as they start when the server may evict keys, or does
@@ -51,7 +54,10 @@
 //! `DATABASE_RUN_MIGRATIONS` says, and runs while the identity provider and
 //! RabbitMQ are down, but for `retry`, which queues a job and says that it
 //! cannot. Its errors start with their code, and a call that is not whole gets
-//! its usage before it reaches anything.
+//! its usage before it reaches anything. `set-rollout` never migrates either,
+//! runs while both are down, prints the rollout that it set, gives up once a
+//! request would while another session keeps the rollout locked, and refuses
+//! a rollout that is not one, with its usage, before it reaches anything.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -80,7 +86,10 @@ use database::Database;
 use identity_domain::{AccessClaims, AccessTokens as _, Subject};
 use identity_infrastructure::JwtAccessTokens;
 use kernel::{TimeDelta, Timestamp};
-use platform::database::MIGRATION_LOCK;
+use platform::{
+    database::MIGRATION_LOCK,
+    testing::pooler::{Lend, Names, pooler},
+};
 use sqlx::{Connection as _, PgConnection};
 use uuid::Uuid;
 
@@ -221,6 +230,31 @@ mod binary {
             "{stderr}"
         );
         assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+
+    #[test]
+    fn a_command_that_would_migrate_through_a_pooler_stops() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let one_for_all: Lend = |_, _| 0;
+        let pooler = runtime.block_on(pooler(one_for_all, Names::KeptApart));
+        let dir = tempfile::tempdir().expect("a new directory");
+        let not_to = ("DATABASE_RUN_MIGRATIONS", "false");
+
+        for (command, env, stops) in [
+            ("migrate", &[JWT_SECRET, not_to][..], true),
+            // As most commands do by default.
+            ("serve", &[JWT_SECRET], true),
+            // These stop later: the pooler answers none of their queries.
+            ("serve", &[JWT_SECRET, not_to], false),
+            ("migrations", &[JWT_SECRET], false),
+        ] {
+            let output = run_binary_with(&[command], &pooler, dir.path(), dir.path(), env);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            let refused = stderr.contains("DATABASE_URL names a connection pooler that lends");
+            assert_eq!(refused, stops, "{command}: {stderr}");
+        }
     }
 
     #[test]
@@ -869,6 +903,130 @@ mod binary {
                 "{call}: {stderr}"
             );
         }
+    }
+
+    #[test]
+    fn set_rollout_prints_its_usage_for_a_call_that_is_not_whole() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: arguments are read before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        for (args, why) in [
+            (&["set-rollout"][..], ""),
+            (&["set-rollout", "orders:Reorder"], ""),
+            (
+                &["set-rollout", "orders:Reorder", r#"{"everybody": true}"#],
+                "expected one of `everyone`",
+            ),
+        ] {
+            let output = run_binary(args, nowhere, dir.path(), dir.path());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("usage: bento set-rollout <feature>"),
+                "{args:?}: {stderr}"
+            );
+            assert!(stderr.contains(why), "{args:?}: {stderr}");
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn set_rollout_runs_while_the_provider_and_rabbitmq_are_down_and_never_migrates() {
+        let database = Database::create(
+            "set_rollout",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let down = Down::new();
+        let env: Vec<_> = down
+            .provider()
+            .into_iter()
+            .chain(down.broker())
+            .chain([("DATABASE_RUN_MIGRATIONS", "true")])
+            .collect();
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
+        let set = |rollout: &str| {
+            let output = run(&["set-rollout", "orders:Reorder", rollout]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{rollout}: {stderr}");
+            serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .expect("nothing but the feature")
+        };
+
+        // On a new database there is no feature to set, and it makes nothing.
+        let new = run(&["set-rollout", "orders:Reorder", "{}"]);
+        assert_eq!(new.status.code(), Some(1));
+        assert_eq!(count(&database, SCHEMAS), 0, "it migrated");
+
+        let migrate = run(&["migrate"]);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+
+        let on = set(r#"{"percent": 10}"#);
+        assert_eq!(on["name"], "orders:Reorder");
+        assert_eq!(on["rollout"]["percent"], 10);
+        let saved =
+            "SELECT percent::bigint FROM features.rollouts WHERE feature = 'orders:Reorder'";
+        assert_eq!(count(&database, saved), 10);
+
+        let off = set("{}");
+        assert_eq!(off["rollout"]["percent"], 0);
+        assert_eq!(count(&database, saved), 0);
+
+        // One that no module declares is refused as the API refuses it.
+        let unknown = run(&["set-rollout", "orders:Refunds", r#"{"everyone": true}"#]);
+        let stderr = String::from_utf8_lossy(&unknown.stderr);
+        assert_eq!(unknown.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Error: features.unknown_feature: no feature has that name"),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn set_rollout_gives_up_when_a_request_would_while_the_rollout_is_locked() {
+        let database = Database::create(
+            "rollout_locked",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let migrate = run_binary(&["migrate"], &database.url, dir.path(), &files);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        // A transaction that someone left open.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let mut other = runtime
+            .block_on(PgConnection::connect(&database.url))
+            .expect("a connection");
+        for sql in ["BEGIN", "LOCK TABLE features.rollouts IN EXCLUSIVE MODE"] {
+            runtime
+                .block_on(sqlx::query(sql).execute(&mut other))
+                .expect("the lock");
+        }
+
+        let (set, stderr) = run_to_the_end(command(
+            &["set-rollout", "orders:Reorder", r#"{"everyone": true}"#],
+            &database.url,
+            dir.path(),
+            &files,
+            &[JWT_SECRET, ("APP_REQUEST_TIMEOUT_SECS", "1")],
+        ));
+
+        assert!(!set);
+        assert!(
+            stderr.contains("Error: request.timeout: it took longer than 1 seconds"),
+            "{stderr}"
+        );
+        runtime.block_on(other.close()).expect("the lock is free");
+        let rollouts = "SELECT count(*) FROM features.rollouts";
+        assert_eq!(count(&database, rollouts), 0, "it set one");
     }
 
     #[test]

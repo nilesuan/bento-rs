@@ -1,0 +1,32 @@
+id: no-unnamed-statements
+language: rust
+severity: error
+message: A statement without a name can be swapped for another request's, behind a connection pooler.
+note: |
+  ADR 0125: sqlx prepares a statement in one round trip, and runs it in the
+  next. In between, a pooler may lend the connection to another client,
+  whose statement without a name takes this one's place. Leave out
+  `.persistent(…)` and `.statement_cache_capacity(…)`: sqlx names each
+  statement without them.
+rule:
+  any:
+    # query.persistent(false)
+    - kind: field_identifier
+      regex: ^(persistent|statement_cache_capacity)$
+      inside:
+        kind: field_expression
+        inside:
+          kind: call_expression
+    # Query::persistent(query, false), or .map(Query::persistent)
+    - kind: identifier
+      regex: ^(persistent|statement_cache_capacity)$
+      follows:
+        regex: ^::$
+    # try_join!(query.persistent(false).execute(pool)): a macro's arguments
+    # are tokens.
+    - kind: identifier
+      regex: ^(persistent|statement_cache_capacity)$
+      follows:
+        regex: ^\.$
+      precedes:
+        kind: token_tree
