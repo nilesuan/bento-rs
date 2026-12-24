@@ -3,18 +3,18 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-08 |
-| Product or service | bento-rs, the Rust API template: its first release (0.1.0), and 0.2.0 |
+| Product or service | bento-rs, the Rust API template: its first release (0.1.0), 0.2.0 and 0.3.0 |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-23 |
+| Last reviewed | 2026-12-24 |
 | Review trigger | When a pull request is added to, merged from or dropped from the release, or a gate changes |
 | Related work | [PRD](prd.md), [roadmap](roadmap.md), [risks](risks.md), [status](status.md), [test report](test-report.md), [open pull requests](https://github.com/nilesuan/bento-rs/pulls) |
 
 ## Goal and boundaries
 
-- **Intended outcome and release scope:** release 0.1.0, the template with every capability in the [PRD](prd.md), on `main`. Then 0.2.0, as the maintainer decided on 2026-12-15: the fixes for the five vulnerabilities of 0.1.0 ([KI-27](known-issues.md#ki-27-five-vulnerabilities-of-010)), with every change merged into `main` since 0.1.0, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28's weaknesses still open then.
+- **Intended outcome and release scope:** release 0.1.0, the template with every capability in the [PRD](prd.md), on `main`. Then 0.2.0, as the maintainer decided on 2026-12-15: the fixes for the five vulnerabilities of 0.1.0 ([KI-27](known-issues.md#ki-27-five-vulnerabilities-of-010)), with every change merged into `main` since 0.1.0, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28's weaknesses still open then. Then 0.3.0, as the maintainer decided on 2026-12-24: every change merged into `main` since 0.2.0, with the fixes of KI-29 and KI-31 to KI-44 ([known issues](known-issues.md#known-issues)).
 - **Invariants that must remain true at every merge:**
   - every CI check passes;
   - no module depends on another, and no inner layer on a framework;
@@ -23,7 +23,7 @@
   - the docs describe the code as it is.
 - **Exclusions:** those of the [PRD](prd.md#scope-and-non-goals).
 - **Accountable delivery owner and decision owner:** Maintainer.
-- **Planning assumptions and confidence:** one maintainer reviews and merges, and a coding agent implements each request as a pull request. Confidence in the order is high, since the stack is built. How long the reviews take is unknown.
+- **Planning assumptions and confidence:** one maintainer decides and releases, and a coding agent implements each request as a pull request, which since 2026-12-23 it also reviews and merges ([below](#planned-agent-contribution)). Confidence in the order is high, since the stack is built. How long the reviews take is unknown.
 
 ## Ordered work
 
@@ -81,6 +81,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | 46 | #48 docs: the roadmap plans the OpenAPI document (KI-08) | Maintainer | `main` | Merged, 2026-12-06 | CI on `main` |
 | Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge, and steps 32 to 46 | Done, 2026-12-11 | The tag `v0.1.0` on `d4873ee`, and its [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.1.0) ([status](status.md#boundary-decision-and-updates)) |
 | Release 0.2.0 | Release 0.2.0: KI-27's fixes, and those of KI-08, KI-17, KI-26 and KI-28, with every change since 0.1.0; the changelog's release section, a tag and a GitHub release, then the five advisories marked as patched in it | Maintainer | #150, #175 and #182, merged by 2026-12-16; the fixes of KI-08, KI-17, KI-26 and KI-28, merged by 2026-12-22 at 23:20Z | Done, 2026-12-23 | The tag `v0.2.0` on `0bd03ef`, its image and its [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.2.0), and the five advisories, which name 0.2.0 as patched ([status](status.md#boundary-decision-and-updates)) |
+| Release 0.3.0 | Release 0.3.0: every change since 0.2.0, with the fixes of KI-29 and KI-31 to KI-44; the changelog's release section, a tag and a GitHub release, then the advisories of what it fixes, published with it as the patched version | Maintainer | Every change merged by 2026-12-24 at 18:39Z | Decided on 2026-12-24; the tag is pending | Pending: the tag `v0.3.0`, its image, its GitHub release and the advisories ([status](status.md#boundary-decision-and-updates)) |
 | First project | The first project made from 0.1.0 | Maintainer | Release | Unknown | The project builds and passes CI after `cargo xtask rename` |
 
 **#15 and #31 were not part of the stack.** #15 added the Claude Code GitHub workflows, and #31 made the review check a pull request's head and base before it queues. Both were squash-merged into `main` on 2026-12-05, before the stack. Since 2026-12-05 the review workflow is turned off, and only the maintainer starts Claude in GitHub, until the maintainer decides otherwise ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)).
@@ -95,11 +96,12 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | The fixes decided on 2026-12-05 are merged | The maintainer's decisions on the known issues and the PRD's questions | #35 to #47 merged, each passing CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | Reached on 2026-12-06 | Maintainer |
 | Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Reached on 2026-12-11 | Maintainer |
 | Release 0.2.0 | KI-27's fixes on `main`, #150, #175 and #182 merged, and the fixes of KI-08, KI-17, KI-26 and KI-28; the release gates below pass on the release commit | A `v0.2.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#020---2026-12-23), and the five advisories marked as patched in 0.2.0 | Reached on 2026-12-23 | Maintainer |
+| Release 0.3.0 | The release gates below pass on the release commit | A `v0.3.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#030---2026-12-25), and the advisories of what it fixes, published | Decided on 2026-12-24; not reached: the tag is pending | Maintainer |
 | The first project | 0.1.0 released | A repository created from the template that builds and passes CI | Not set | Maintainer |
 
 ## Capacity and budget
 
-One maintainer reviews and releases. A coding agent writes the pull requests. There is no budget: GitHub hosts the repository, and its Actions run CI, which is free for public repositories. The cost of agent use is not tracked here. The contingency, if reviews take long, is to merge the reviewed bottom of the stack first; later pull requests keep working on top of it.
+One maintainer decides and releases. A coding agent writes the pull requests, and since 2026-12-23 reviews and merges them ([below](#planned-agent-contribution)). There is no budget: GitHub hosts the repository, and its Actions run CI, which is free for public repositories. The cost of agent use is not tracked here. The contingency, if reviews take long, is to merge the reviewed bottom of the stack first; later pull requests keep working on top of it.
 
 ## Risks and coordination
 
@@ -127,6 +129,8 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
 
   For 0.2.0, the maintainer decided on 2026-12-15 to release KI-27's fixes, once #150, #175 and #182 had merged, which they had by 2026-12-16, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28's weaknesses still open then, which had all merged by 2026-12-22 at 23:20Z ([status](status.md#boundary-decision-and-updates)). The changelog has its section, and status records the decisions. They record no check of the [known issue gate](known-issues.md#known-issues), whose wording is 0.1.0's, nor a security review of the code merged since 0.1.0's; the review that FR-19 and FR-20 rest on, #133, has not run, and NFR-17's, #136, ran on 2026-12-23 on 0.1.0's pull requests alone.
 
+  For 0.3.0, the maintainer decided on 2026-12-24 to release every change merged since 0.2.0 ([status](status.md#boundary-decision-and-updates)). The changelog has its section, and status records the decision. It records no check of the [known issue gate](known-issues.md#known-issues), nor a security review of the code merged since 0.1.0's; #133 has not run, and NFR-17's review has not run on the pull requests of 0.2.0 or 0.3.0.
+
 **Release gates.** The CI checks on the release commit, from a run that checks everything, as each push to `main` does ([ADR 0045](../adr/0045-test-in-tiers.md)):
 - the checks of each push: What changed, Format and lint, Tests without services, Proofs (since [ADR 0091](../adr/0091-prove-what-tests-cannot-cover-with-verus.md)), Migrations, Unused dependencies, Dependencies (since #115), Workflow lint, Workflow security (since #155), Secrets (since #157), Code patterns (since #162) and Doc warnings;
 - the checks of each pull request: What the pull request changes, Integration tests, Minimum Rust version, Docker image, Fuzzing (since #159) and REST compatibility (since #67).
@@ -143,7 +147,7 @@ Branch protection on `main` must require the same jobs, as a branch and a pull r
 
 A coding agent implements every pull request, with the maintainer as the accountable owner, under [AGENTS.md](../../AGENTS.md).
 - **Records:** the request is the task record; the pull request description is the output and its run record.
-- **Review:** the maintainer reviews each pull request. Agents never merge.
+- **Review:** since 2026-12-23, as the maintainer decided while CodeRabbit is paused, a coding agent has each pull request reviewed by a separate reviewer that has not seen its reasoning, and merges it once every required check passes ([status](status.md#boundary-decision-and-updates)). Only the maintainer tags and publishes a release.
 - **Evaluation:** CI and that review. Experiments against real brokers are recorded in the descriptions, such as #14's.
 - **Limits:** no limits on retries, time or spend are set.
 - **Throughput:** no evidence is recorded beyond the pull requests themselves.

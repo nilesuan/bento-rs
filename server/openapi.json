@@ -3,7 +3,7 @@
   "info": {
     "title": "bento",
     "description": "The REST API. Every route under `/api/v1` is here, generated from its handler and its wire types. Errors are RFC 9457 problem details with a stable `code`, but the token endpoint's, which are OAuth's. A caller without a token is anonymous; policies decide what each caller may do.",
-    "version": "0.2.0"
+    "version": "0.3.0"
   },
   "paths": {
     "/api/v1/access/changes": {

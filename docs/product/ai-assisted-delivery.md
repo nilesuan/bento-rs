@@ -18,6 +18,7 @@ This record combines three of the handbook's templates for a one-maintainer repo
 
 - **What agents do here:** implement the changes the maintainer asks for. That covers code, tests and documentation, commits, pushes to feature branches, and pull requests. Every pull request of the stack, listed in the [delivery plan](delivery-plan.md#ordered-work), was written this way.
 - **Accountable operator:** Maintainer, who reviews and merges every change.
+- **Changed on 2026-12-23:** while CodeRabbit is paused, a coding agent has each pull request reviewed by a separate reviewer, and merges it, as the maintainer decided that day ([status](status.md#boundary-decision-and-updates)). What this document says of who reviews and merges is from before, and still holds for pushing a tag and for publishing, which only the maintainer does.
 - **Identities:**
   - The agent runs on the maintainer's machine. It commits with the repository's local Git identity, a GitHub noreply address, so no personal address enters the history.
   - It pushes and opens pull requests with the machine's GitHub CLI credentials.
