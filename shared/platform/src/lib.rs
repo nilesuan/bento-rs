@@ -6,5 +6,5 @@ pub mod config;
 pub mod database;
 pub mod resources;
 pub mod telemetry;
-#[cfg(feature = "testing")]
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;

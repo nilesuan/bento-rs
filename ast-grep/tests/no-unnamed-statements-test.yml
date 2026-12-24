@@ -1,0 +1,21 @@
+id: no-unnamed-statements
+valid:
+  - sqlx::query("SELECT 1").execute(&mut *connection)
+  - PgConnectOptions::from_str(url)?.extra_float_digits(None)
+  - let persistent = false;
+  - persistent(false)
+  - persistent::open(path)
+  - queue.persistent_jobs(now)
+  - "struct Topic { persistent: bool }"
+  - topic.persistent && retained(topic.persistent)
+  - assert!(topic.persistent, "{}", persistent(topic))
+invalid:
+  - sqlx::query("SELECT 1").persistent(false).execute(&mut *connection)
+  - sqlx::query_as::<_, Row>(sql).bind(id).persistent(cached)
+  - builder.build_query_scalar().persistent(false)
+  - Query::persistent(query, false)
+  - options.statement_cache_capacity(0)
+  - PgConnectOptions::statement_cache_capacity(options, 0)
+  - tokio::try_join!(sqlx::query("SELECT 1").persistent(false).execute(&pool))?
+  - assert_eq!(options.statement_cache_capacity(0), expected)
+  - vec![Query::persistent(query, false)]
