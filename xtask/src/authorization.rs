@@ -1245,6 +1245,16 @@ impl Ways {
         before.or(next)
     }
 
+    /// These, to which the body comes only once it has asked again, where
+    /// `asked` says so: an `Ok(…)` there answers that ask, not the refusal
+    /// before it, as in `if a.is_ok() || b.is_ok() { return Ok(()); }`.
+    fn after(self, asked: bool) -> Self {
+        Self {
+            allows: self.allows && !asked,
+            ..self
+        }
+    }
+
     /// Those that a `return` takes with what these give.
     fn out(self) -> Self {
         Self {
@@ -2105,26 +2115,39 @@ impl Code {
     ) -> bool {
         match (owner, &caller.owner) {
             (Some(Owner::Known(types)), _) => self.leads_to_it(caller, types, fields, builds),
-            // A module that builds read from different files declares its
-            // types in each, unless a `use` or an alias of one gives it.
-            (Some(Owner::Unknown(_)), Some(Of::Path(path) | Of::Pointer(path))) => {
-                let module = &caller.module;
-                let [name] = path.as_slice() else {
-                    return false;
-                };
-                let mut uses = self.uses.get(module).into_iter().flatten();
-                let mut types = self.types.get(module).into_iter().flatten();
-                !uses.any(|used| used.name == *name || used.name == "*")
-                    && !types.any(|ty| ty.name == *name && ty.declared == Declared::Alias)
-                    && self.leads_to_it(
-                        caller,
-                        &[[module.as_slice(), path].concat()],
-                        fields,
-                        builds,
-                    )
-            }
+            (Some(Owner::Unknown(_)), Some(Of::Path(path) | Of::Pointer(path))) => self
+                .unfollowed(&caller.module, path)
+                .is_some_and(|types| self.leads_to_it(caller, &types, fields, builds)),
             _ => false,
         }
+    }
+
+    /// The types that `path`, as module `module` writes it, may name where
+    /// [`Self::types_at`] cannot tell: the module's own of that name, which
+    /// one that builds read from different files declares in each, or, where
+    /// only a glob may bring it in, each of the crate's of that name. `None`
+    /// where a `use` or an alias may give the name, or none of them has it.
+    fn unfollowed(&self, module: &[String], path: &[String]) -> Option<Vec<Vec<String>>> {
+        let [name] = path else { return None };
+        let brings_in = |name: &str| {
+            let mut uses = self.uses.get(module).into_iter().flatten();
+            uses.any(|used| used.name == name)
+        };
+        let mut types: Vec<(&[String], &Type)> = Vec::new();
+        for (home, declared) in &self.types {
+            let named = declared.iter().filter(|ty| ty.name == *name);
+            types.extend(named.map(|ty| (home.as_slice(), ty)));
+        }
+        let own = types.iter().any(|(home, _)| *home == module);
+        let glob = brings_in("*");
+        if own == glob || brings_in(name) {
+            return None;
+        }
+        types.retain(|(home, _)| glob || *home == module);
+        let aliased = |(_, ty): &(&[String], &Type)| ty.declared == Declared::Alias;
+        let types = (!types.iter().any(aliased)).then_some(types)?;
+        let paths = types.iter().map(|(home, _)| [*home, path].concat());
+        Some(paths.collect()).filter(|types: &Vec<_>| !types.is_empty())
     }
 
     /// Whether `fields` lead to the kernel's `Authorizer`, as
@@ -2161,8 +2184,9 @@ impl Code {
                         declared
                             .written
                             .as_ref()
-                            .and_then(|written| {
-                                self.types_at(&written.module, &written.path, 0, &declared.within)
+                            .and_then(|Written { module, path }| {
+                                self.types_at(module, path, 0, &declared.within)
+                                    .or_else(|| self.unfollowed(module, path))
                             })
                             .is_some_and(|types| self.leads_to_it(caller, &types, rest, builds))
                     }
@@ -3469,9 +3493,26 @@ const LOGS: [&str; 14] = [
     "warn",
 ];
 
-/// The macros of std that only read what they are given, or log it, and give
-/// something.
-const READS: [&str; 6] = ["cfg", "dbg", "format", "format_args", "matches", "vec"];
+/// The macros of std, `tracing` and `log` that only read what they are given, or
+/// log it, and give something.
+const READS: [&str; 16] = [
+    "cfg",
+    "dbg",
+    "debug_span",
+    "enabled",
+    "error_span",
+    "event_enabled",
+    "format",
+    "format_args",
+    "info_span",
+    "log_enabled",
+    "matches",
+    "span",
+    "span_enabled",
+    "trace_span",
+    "vec",
+    "warn_span",
+];
 
 /// The methods whose answer is what they are called on, later or with another
 /// error, as std, the futures crates and `tracing` have them.
@@ -3545,6 +3586,21 @@ struct Case<'a> {
 }
 
 impl<'a> Case<'a> {
+    /// One of a condition, from which the body takes `ways` where `pattern`
+    /// matches, or where another does not.
+    fn of(pattern: Option<&'a syn::Pat>, ways: &Ways) -> Self {
+        Self {
+            pattern,
+            refutable: true,
+            always: true,
+            guarded: false,
+            partly: false,
+            ways: ways.clone(),
+            refused: None,
+            arm: None,
+        }
+    }
+
     /// The ways through what the body does from there with an error, or else
     /// with what is none.
     fn ways(&self, error: bool) -> &Ways {
@@ -3585,6 +3641,14 @@ impl<'a> Case<'a> {
         let parted = self.always && (self.serves() || !self.guarded);
         parted && self.held().is_some_and(|(_, held)| !takes_any(held))
     }
+}
+
+/// What a `matches!` is given: `matches!(ask, Err(refused) if refused.is_late())`.
+struct Matched {
+    value: syn::Expr,
+    pattern: syn::Pat,
+    /// Whether an `if` after the pattern may keep it from what it matches.
+    guarded: bool,
 }
 
 /// Those of `cases` that may take an error, or else what is none, in turn, to
@@ -4900,14 +4964,16 @@ impl Calls<'_> {
             Expr::Paren(inner) => self.ways(&inner.expr, place),
             Expr::Block(block) => self.ways_in(&block.block, place),
             Expr::Unsafe(block) => self.ways_in(&block.block, place),
-            Expr::If(branch) => read(&branch.cond).then(
-                self.ways_in(&branch.then_branch, place)
-                    .or(self.ways_else(branch, place)),
-            ),
+            Expr::If(branch) => {
+                let then = self.ways_in(&branch.then_branch, place);
+                let otherwise = self.ways_else(branch, place);
+                read(&branch.cond).then(self.either_of(&branch.cond, then, otherwise))
+            }
             Expr::Match(matched) => {
                 let arms = matched.arms.iter().filter(|arm| self.compiles(&arm.attrs));
                 let arms = arms.map(|arm| self.ways_of(arm, place));
-                read(&matched.expr).then(arms.fold(Ways::default(), Ways::or))
+                let arms = arms.fold(Ways::default(), Ways::or);
+                read(&matched.expr).then(arms.after(asks(&matched.expr)))
             }
             // A loop, as if it ran.
             Expr::ForLoop(looped) => {
@@ -4945,7 +5011,13 @@ impl Calls<'_> {
                 }
             },
             Expr::Macro(mac) if self.logs(&mac.mac) => Ways::on(),
-            Expr::Macro(mac) if self.reads(&mac.mac) => self.gives(expr, place),
+            Expr::Macro(mac) if self.reads(&mac.mac) => {
+                // What `matches!` tests may do something, as an ask does.
+                let matched = self.matched(&mac.mac);
+                matched
+                    .map_or_else(Ways::on, |matched| read(&matched.value))
+                    .then(self.gives(expr, place))
+            }
             // `_` drops what it is given.
             Expr::Assign(assign) if matches!(*assign.left, Expr::Infer(_)) => {
                 self.ways(&assign.right, place.with(Some(Fate::DROPPED)))
@@ -5006,7 +5078,8 @@ impl Calls<'_> {
                         let bound = self.ways(&init.expr, place.with(given));
                         let otherwise = init.diverge.as_ref();
                         bound.then(otherwise.map_or_else(Ways::on, |(_, otherwise)| {
-                            Ways::on().or(self.ways(otherwise, dropped))
+                            let otherwise = self.ways(otherwise, dropped);
+                            Ways::on().or(otherwise.after(asks(&init.expr)))
                         }))
                     });
                     self.where_kept(&local.attrs, bound)
@@ -5024,10 +5097,13 @@ impl Calls<'_> {
 
     /// Those of `arm`, of a `match` at `place`, from its guard on.
     fn ways_of(&self, arm: &syn::Arm, place: Place<'_>) -> Ways {
-        let guard = arm.guard.as_ref();
-        guard
-            .map_or_else(Ways::on, |(_, guard)| self.ways(guard, place.with(None)))
-            .then(self.ways(&arm.body, place))
+        let body = self.ways(&arm.body, place);
+        match &arm.guard {
+            Some((_, guard)) => self
+                .ways(guard, place.with(None))
+                .then(body.after(self.asked_where(guard, true))),
+            None => body,
+        }
     }
 
     /// Those of what `branch`, at `place`, does where its condition does not
@@ -5045,6 +5121,36 @@ impl Calls<'_> {
             Some(false) => ways.or(Ways::on()),
             Some(true) => ways,
         }
+    }
+
+    /// Whether the body has plainly asked, wherever `cond`, a condition, is
+    /// `side`: where `a && b` holds, in `a` or in `b`, and where it does not,
+    /// both where `a` does not, and where that does and `b` does not.
+    fn asked_where(&self, cond: &syn::Expr, side: bool) -> bool {
+        match cond {
+            syn::Expr::Paren(inner) => self.asked_where(&inner.expr, side),
+            syn::Expr::Unary(not) => self.asked_where(&not.expr, !side),
+            syn::Expr::Let(binding) => asks(&binding.expr),
+            syn::Expr::Binary(both) if joins(&both.op).is_some() => {
+                let and = joins(&both.op) == Some(true);
+                let asked = |of, side| self.asked_where(of, side);
+                let in_either = asked(&both.left, and) || asked(&both.right, side);
+                in_either && (side == and || asked(&both.left, side))
+            }
+            // What `ask.is_err()` tells, for one.
+            syn::Expr::MethodCall(call) => asks(&call.receiver),
+            syn::Expr::Macro(mac) => self
+                .matched(&mac.mac)
+                .is_some_and(|matched| asks(&matched.value)),
+            _ => false,
+        }
+    }
+
+    /// The ways from `cond`, a condition: `then` where it holds, and
+    /// `otherwise` where it does not.
+    fn either_of(&self, cond: &syn::Expr, then: Ways, otherwise: Ways) -> Ways {
+        let then = then.after(self.asked_where(cond, true));
+        then.or(otherwise.after(self.asked_where(cond, false)))
     }
 
     /// Walks `cond`, a condition, from which the body takes the ways `then`
@@ -5068,7 +5174,7 @@ impl Calls<'_> {
                     // the other decides, unless it is the same in each build.
                     let decides = leaves && !matches!(chosen(other), Some(Some(_)));
                     let either = decides.then(|| {
-                        let ways = then.clone().or(otherwise.clone());
+                        let ways = self.either_of(other, then.clone(), otherwise.clone());
                         if lazy {
                             self.ways(other, Place::READ).then(ways)
                         } else {
@@ -5098,11 +5204,26 @@ impl Calls<'_> {
                 };
                 self.value(&call.receiver, fate);
             }
-            // Whichever side a refusal takes, it may go on as the other does.
-            _ if then.goes_on_as(otherwise) && otherwise.goes_on_as(then) => {
-                self.value(cond, Fate::DROPPED);
+            _ => {
+                let matched = match cond {
+                    syn::Expr::Macro(mac) => self.matched(&mac.mac),
+                    _ => None,
+                };
+                if let Some(matched) = matched {
+                    // As `if let` does.
+                    let matches = Case {
+                        guarded: matched.guarded,
+                        ..Case::of(Some(&matched.pattern), then)
+                    };
+                    self.given(&[matches, Case::of(None, otherwise)], &matched.value);
+                } else if then.goes_on_as(otherwise) && otherwise.goes_on_as(then) {
+                    // Whichever side a refusal takes, it may go on as the other
+                    // does.
+                    self.value(cond, Fate::DROPPED);
+                } else {
+                    self.value(cond, Fate::HEEDED);
+                }
             }
-            _ => self.value(cond, Fate::HEEDED),
         }
     }
 
@@ -5110,21 +5231,29 @@ impl Calls<'_> {
     /// ways `then` where its pattern matches, and `otherwise` where it does not.
     fn binding(&mut self, binding: &syn::ExprLet, then: &Ways, otherwise: &Ways) {
         let origin = self.origin(&binding.expr);
-        let case = |pattern, ways: &Ways| Case {
-            pattern,
-            refutable: true,
-            always: true,
-            guarded: false,
-            partly: false,
-            ways: ways.clone(),
-            refused: None,
-            arm: None,
-        };
-        self.given(
-            &[case(Some(&binding.pat), then), case(None, otherwise)],
-            &binding.expr,
-        );
+        let matches = Case::of(Some(&binding.pat), then);
+        self.given(&[matches, Case::of(None, otherwise)], &binding.expr);
         self.bind(&binding.pat, origin.as_ref());
+    }
+
+    /// What `mac` tests, and by what, if it is std's `matches!`.
+    fn matched(&self, mac: &syn::Macro) -> Option<Matched> {
+        if called(mac)? != "matches" || self.macros.may_have("matches") {
+            return None;
+        }
+        let read = |input: syn::parse::ParseStream<'_>| {
+            let value = input.parse()?;
+            input.parse::<syn::Token![,]>()?;
+            let pattern = syn::Pat::parse_multi_with_leading_vert(input)?;
+            let guarded = input.peek(syn::Token![if]);
+            input.parse::<proc_macro2::TokenStream>()?;
+            Ok(Matched {
+                value,
+                pattern,
+                guarded,
+            })
+        };
+        mac.parse_body_with(read).ok()
     }
 
     /// Whether `mac` is one of [`LOGS`], and none that the crate declares. What
