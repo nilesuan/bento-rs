@@ -109,8 +109,10 @@ async fn it_leaves_every_feature_off_and_each_address_to_be_confirmed() {
 async fn it_makes_nothing_where_there_is_a_user_or_the_password_is_too_short() {
     let app = TestApp::in_memory().await;
 
-    let short = seed(app.modules(), "too short").await.expect_err("short");
-    assert_eq!(short.code(), "identity.weak_password");
+    // One character fewer than a password needs.
+    let short = &PASSWORD[..11];
+    let weak = seed(app.modules(), short).await.expect_err("too short");
+    assert_eq!(weak.code(), "identity.weak_password");
 
     // Had it made anyone, this would be refused for that.
     let ada = app.admin("ada@example.com").await;
