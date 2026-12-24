@@ -36,6 +36,8 @@ use crate::{
 /// - `POST /api/v1/auth/sign-out` ends the session, access tokens
 ///   included, on every instance that shares the list of revoked tokens;
 ///   ADR 0026 gives the exceptions (204)
+/// - `POST /api/v1/auth/sign-out-others` ends every other session of the
+///   user, as `sign-out` ends one (204)
 /// - `POST /api/v1/auth/verify-email` confirms the email address (204)
 /// - `POST /api/v1/auth/resend-verification` emails a new link (204)
 /// - `POST /api/v1/auth/request-password-reset` emails a reset link (202)
@@ -80,6 +82,7 @@ pub fn router(use_cases: IdentityUseCases) -> OpenApiRouter {
         .routes(routes!(sign_in))
         .routes(routes!(refresh))
         .routes(routes!(sign_out))
+        .routes(routes!(sign_out_others))
         .routes(routes!(verify_email))
         .routes(routes!(resend_verification))
         .routes(routes!(request_password_reset))
@@ -181,6 +184,29 @@ async fn sign_out(
     use_cases
         .accounts()?
         .sign_out
+        .execute(&request.refresh_token)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Ends every other session of the user.
+///
+/// Their access tokens included, as signing out does. The session of the
+/// refresh token goes on, and the token is not spent. It must be one that
+/// could be exchanged for new tokens: reused, it ends its own session.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/sign-out-others",
+    tag = "identity",
+    responses((status = NO_CONTENT, description = "Signed out everywhere else."))
+)]
+async fn sign_out_others(
+    State(use_cases): State<IdentityUseCases>,
+    Json(request): Json<RefreshTokenRequest>,
+) -> ApiResult<StatusCode> {
+    use_cases
+        .accounts()?
+        .sign_out_other_sessions
         .execute(&request.refresh_token)
         .await?;
     Ok(StatusCode::NO_CONTENT)

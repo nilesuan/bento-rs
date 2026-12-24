@@ -18,9 +18,9 @@ use async_trait::async_trait;
 use identity_contracts::TokenRevocation;
 use identity_domain::{
     AccessClaims, Account, Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter,
-    Credential, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, Limit, Password,
-    PasswordHash, PasswordHasher, PrincipalGrants, RefreshToken, RefreshTokenRepository,
-    RevokedTokens, SecretToken, SessionId, TokenHash, UserAccounts,
+    Credential, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, Limit,
+    OtherSessions, Password, PasswordHash, PasswordHasher, PrincipalGrants, RefreshToken,
+    RefreshTokenRepository, RevokedTokens, SecretToken, SessionId, TokenHash, UserAccounts,
     jobs::{LIST_REVOKED_TOKENS, RevocationToList},
 };
 use identity_infrastructure::{
@@ -241,13 +241,16 @@ impl RefreshTokenRepository for IssuedRefreshTokens {
         self.inner.revoke_session(session_id, at).await
     }
 
-    async fn revoke_all(
+    async fn revoke_others(
         &self,
         user_id: Uuid,
+        keep: SessionId,
         at: Timestamp,
         issued_since: Timestamp,
-    ) -> Result<Vec<SessionId>, AppError> {
-        self.inner.revoke_all(user_id, at, issued_since).await
+    ) -> Result<Option<OtherSessions>, AppError> {
+        self.inner
+            .revoke_others(user_id, keep, at, issued_since)
+            .await
     }
 
     async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {

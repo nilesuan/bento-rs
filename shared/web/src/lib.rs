@@ -18,8 +18,9 @@
 //!   caller, to pass to use cases. [`CurrentUser`] is the same but rejects a
 //!   caller who is not a user before the handler runs, so a handler that
 //!   reads a large body can refuse an unauthenticated one before reading it.
-//! - [`Costly`] guards the GraphQL fields that check a password or send an
-//!   email, so that one HTTP request runs one of them.
+//! - [`Costly`] guards the GraphQL fields that cost the most, such as those
+//!   that check a password or send an email, so that one HTTP request runs
+//!   one of them.
 //! - [`PageDto`], [`graphql_page`] and [`connection`] read and return the
 //!   pages of a list: a body with the items and their cursors over REST, a
 //!   Relay connection over GraphQL.

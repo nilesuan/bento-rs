@@ -6,10 +6,10 @@ use kernel::{AppError, Clock, Job, JobHandler, TimeDelta};
 
 use crate::sessions::REVOCATION_TTL;
 
-/// Runs `identity:ListRevokedTokens` jobs, which a sign-out, a reused
-/// refresh token, a password reset or the revocation of a client secret
-/// queues when the list of revoked tokens cannot list the access tokens of
-/// the sessions it ended (ADR 0093).
+/// Runs `identity:ListRevokedTokens` jobs, which a sign-out, of one session
+/// or of every other, a reused refresh token, a password reset or the
+/// revocation of a client secret queues when the list of revoked tokens
+/// cannot list the access tokens of the sessions it ended (ADR 0093).
 ///
 /// Lists them for what is left of a revocation's time from when the flow
 /// failed to list them, as a try reads it once it begins, and never for

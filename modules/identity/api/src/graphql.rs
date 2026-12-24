@@ -127,13 +127,14 @@ impl IdentityQuery {
 /// provider keeps the accounts, each fails with `identity.provider_managed`.
 ///
 /// The fields that hash or check a password, or send an email, are
-/// [`Costly`]: an HTTP request runs one of them, as over REST. Of them,
-/// `signUp`, `signIn`, `resendEmailVerification` and `requestPasswordReset`
-/// count as attempts, held to the same limits as over REST; `resetPassword`
-/// does not, as its token cannot be guessed (ADR 0038). Past a limit, the
-/// field fails with `TOO_MANY_REQUESTS`, `identity.too_many_attempts` and
-/// `retryAfter`, the seconds to wait, in a 200 response, as every GraphQL
-/// error is.
+/// [`Costly`], and so is `signOutOtherSessions`, which lists each of the
+/// user's other sessions as revoked: an HTTP request runs one of them, as
+/// over REST. Of them, `signUp`, `signIn`, `resendEmailVerification` and
+/// `requestPasswordReset` count as attempts, held to the same limits as over
+/// REST; `resetPassword` and `signOutOtherSessions` do not, as their tokens
+/// cannot be guessed (ADR 0038, ADR 0131). Past a limit, the field fails
+/// with `TOO_MANY_REQUESTS`, `identity.too_many_attempts` and `retryAfter`,
+/// the seconds to wait, in a 200 response, as every GraphQL error is.
 pub struct IdentityMutation {
     use_cases: IdentityUseCases,
 }
@@ -198,6 +199,20 @@ impl IdentityMutation {
     async fn sign_out(&self, refresh_token: String) -> Result<bool> {
         self.accounts()?
             .sign_out
+            .execute(&refresh_token)
+            .await
+            .map_err(graphql_error)?;
+        Ok(true)
+    }
+
+    /// Ends every session of the user but the one the refresh token belongs
+    /// to, and stops their access tokens at once. The token is not spent. It
+    /// must be one that `refreshSession` would take: reused, it ends its own
+    /// session. Always true.
+    #[graphql(guard = "Costly")]
+    async fn sign_out_other_sessions(&self, refresh_token: String) -> Result<bool> {
+        self.accounts()?
+            .sign_out_other_sessions
             .execute(&refresh_token)
             .await
             .map_err(graphql_error)?;

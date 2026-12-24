@@ -8,6 +8,7 @@
 - Amended by [0085](0085-rotate-the-jwt-secret-without-signing-anyone-out.md): a new `AUTH_JWT_SECRET` invalidates every token at once only when the secret it replaces is not listed in `AUTH_JWT_PREVIOUS_SECRETS`, which is still how a leaked secret is cut off
 - Amended by [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md): a sign-out, a reused refresh token, a password reset or the revocation of a client secret that cannot list its sessions queues a job that lists them once the list answers, rather than counting on the client to repeat it
 - Amended by [0099](0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md): the key that says when the list began counts only on the run of the server that the list began on, since a snapshot, a backup and a replica that lagged keep the key without the last entries; the list then begins again by itself, where an operator had to delete the key
+- Amended by [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md): signing out of every other session ends and lists the rest of the user's sessions, with the refresh token of the one to keep
 
 ## Context
 
