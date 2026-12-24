@@ -58,6 +58,12 @@
 //! runs while both are down, prints the rollout that it set, gives up once a
 //! request would while another session keeps the rollout locked, and refuses
 //! a rollout that is not one, with its usage, before it reaches anything.
+//! `seed` fills a new database once, even where a replica has yet to hear of
+//! it, prints the addresses that it made, and nowhere the password, and ends
+//! once each of its emails has a job; without `SEED_PASSWORD` it stops before
+//! it reaches anything. It fills one too while RabbitMQ is down, when its
+//! emails wait, and where the identity module's cache server refuses what
+//! reads the list; behind an identity provider, down or not, it makes no user.
 //! Where the database, or the role in it, runs transactions at another
 //! isolation level than `read committed`, every command that connects to it
 //! stops, and says so.
@@ -296,7 +302,7 @@ mod binary {
 
         // `migrate --status` is what Laravel calls `migrations`: it must
         // not migrate.
-        for command in ["migrate", "migrations", "routes"] {
+        for command in ["migrate", "migrations", "routes", "seed"] {
             let output = run_binary(&[command, "--status"], nowhere, dir.path(), dir.path());
             let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -376,7 +382,7 @@ mod binary {
         let dir = tempfile::tempdir().expect("a directory");
         let files = dir.path().join("files");
         let run = |args: &[&str]| {
-            let env = [JWT_SECRET];
+            let env = [JWT_SECRET, SEED_PASSWORD];
             run_to_the_end(command(args, &database.url, dir.path(), &files, &env))
         };
         let assert_stops = |args: &[&str], level: &str| {
@@ -400,6 +406,7 @@ mod binary {
             &["detach-policy", "member", "OrdersSelfService"],
             &["dead-jobs", "list"],
             &["set-rollout", "orders:Reorder", "{}"],
+            &["seed"],
             &["serve"],
             &["work"],
         ] {
@@ -1042,6 +1049,165 @@ mod binary {
             stderr.contains("Error: features.unknown_feature: no feature has that name"),
             "{stderr}"
         );
+    }
+
+    const SEED_PASSWORD: (&str, &str) = ("SEED_PASSWORD", "a password for the seed's tests");
+    const USERS: &str = "SELECT count(*) FROM users.users";
+
+    /// The addresses that `seed` prints.
+    const SEEDED: [&str; 6] = [
+        "admin@example.com",
+        "alice@example.com",
+        "bruno@example.com",
+        "chen@example.com",
+        "dana@example.com",
+        "emeka@example.com",
+    ];
+
+    #[test]
+    fn seed_stops_before_it_reaches_anything_without_its_password() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: it is asked for before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        // Blank is a line of `.env` that was never filled in.
+        for env in [&[JWT_SECRET][..], &[JWT_SECRET, ("SEED_PASSWORD", "")]] {
+            let output = run_binary_with(&["seed"], nowhere, dir.path(), dir.path(), env);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(
+                stderr.contains("Error: `bento seed` needs SEED_PASSWORD"),
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn seed_fills_a_new_database_once_and_prints_the_addresses_alone() {
+        let admin = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+        let database = Database::create("seed", &admin);
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let run = |env: &[(&str, &str)]| {
+            run_binary_with(&["seed"], &database.url, dir.path(), &files, env)
+        };
+
+        // Whatever the binary would log, the password is not in it.
+        let seeded = run(&[JWT_SECRET, SEED_PASSWORD, ("RUST_LOG", "trace")]);
+        let stderr = String::from_utf8_lossy(&seeded.stderr);
+        assert!(seeded.status.success(), "{stderr}");
+        assert_eq!(stdout_lines(&seeded), SEEDED);
+        assert!(!stderr.contains(SEED_PASSWORD.1), "it logged the password");
+        // It sends none: a worker does.
+        assert!(!stderr.contains("no email is sent"), "it made a sender");
+        assert_eq!(count(&database, USERS), 6);
+        assert_eq!(count(&database, "SELECT count(*) FROM orders.orders"), 12);
+
+        // A replica that has yet to hear of them holds no user.
+        let behind = Database::create("seed_behind", &admin);
+        let migrate = run_binary(&["migrate"], &behind.url, dir.path(), &files);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        let replica = ("DATABASE_READ_URL", behind.url.as_str());
+        let again = run(&[JWT_SECRET, SEED_PASSWORD, replica]);
+        let stderr = String::from_utf8_lossy(&again.stderr);
+        assert_eq!(again.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("Error: seed.users_exist: "), "{stderr}");
+        assert!(again.stdout.is_empty(), "it printed addresses");
+        assert_eq!(count(&database, USERS), 6, "it made nobody");
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn seed_ends_once_each_of_its_emails_has_a_job() {
+        let database = Database::create(
+            "seed_jobs",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let migrate = run_binary(&["migrate"], &database.url, dir.path(), &files);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        // Nobody can queue a job until this connection ends.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let mut other = runtime
+            .block_on(PgConnection::connect(&database.url))
+            .expect("a connection");
+        for sql in ["BEGIN", "LOCK TABLE jobs.jobs IN EXCLUSIVE MODE"] {
+            runtime
+                .block_on(sqlx::query(sql).execute(&mut other))
+                .expect("the lock");
+        }
+
+        let env = [JWT_SECRET, SEED_PASSWORD];
+        let mut child = command(&["seed"], &database.url, dir.path(), &files, &env)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary runs");
+        // Once the last user is there, all but the wait is a matter of
+        // milliseconds.
+        while count(&database, USERS) < 6 {
+            if child.try_wait().expect("its status").is_some() {
+                panic!("it ended first: {}", ended(child).1);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            child.try_wait().expect("its status").is_none(),
+            "it did not wait: {}",
+            ended(child).1
+        );
+        runtime.block_on(other.close()).expect("the lock is free");
+
+        let (seeded, stderr) = ended(child);
+        assert!(seeded, "{stderr}");
+        assert_eq!(count(&database, "SELECT count(*) FROM jobs.jobs"), 6);
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn seed_starts_while_the_provider_and_rabbitmq_are_down() {
+        let database = Database::create(
+            "outage_seed",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let down = Down::new();
+        let run = |env: &[(&str, &str)]| {
+            run_binary_with(&["seed"], &database.url, dir.path(), &files, env)
+        };
+
+        // Through startup to its own error: the provider keeps the accounts.
+        let mut env = vec![SEED_PASSWORD];
+        env.extend(down.provider());
+        env.extend(down.broker());
+        let refused = run(&env);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Error: identity.provider_managed: "),
+            "{stderr}"
+        );
+        assert_eq!(count(&database, USERS), 0);
+
+        // Where this server keeps them, only the emails need the queue: they
+        // wait in the outbox, where a worker finds them.
+        let mut env = vec![SEED_PASSWORD, JWT_SECRET];
+        env.extend(down.broker());
+        let seeded = run(&env);
+        let stderr = String::from_utf8_lossy(&seeded.stderr);
+        assert!(seeded.status.success(), "{stderr}");
+        assert_eq!(stdout_lines(&seeded), SEEDED);
+        let waiting = "SELECT count(*) FROM notifications.notifications WHERE sent_at IS NULL";
+        assert_eq!(count(&database, waiting), 6);
     }
 
     #[test]
@@ -2188,6 +2354,23 @@ mod binary {
                 .all(|name| !["CONFIG", "EVAL", "MGET", "INFO"].contains(&name.as_str())),
             "{names:?}"
         );
+
+        // `seed` starts as they do. Its sign-ups then ask whether the list has
+        // begun, and go on where the server refuses to say.
+        let cache = FakeCache::informing(Err(NOPERM_INFO));
+        let env = [
+            JWT_SECRET,
+            SEED_PASSWORD,
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", cache.url.as_str()),
+        ];
+        let seeded = run_binary_with(&["seed"], &database.url, dir.path(), &files, &env);
+        let stderr = String::from_utf8_lossy(&seeded.stderr);
+        assert!(seeded.status.success(), "{stderr}");
+        assert_eq!(count(&database, USERS), 6);
+        let asked = ["CONFIG", "EVAL"].map(|name| cache.count(name));
+        assert_eq!(asked, [0, 0], "{:?}", cache.names());
+        assert!(cache.count("INFO") > 0, "{:?}", cache.names());
     }
 
     /// The number that `sql` reads in `database`.

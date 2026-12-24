@@ -204,7 +204,8 @@ pub struct TestUser {
 }
 
 impl TestUser {
-    fn from_session(email: &str, session: &Value) -> Self {
+    /// The user with `email`, by the session that signing up or in began.
+    pub fn from_session(email: &str, session: &Value) -> Self {
         let field = |name: &str| {
             session[name]
                 .as_str()

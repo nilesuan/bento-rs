@@ -30,6 +30,7 @@ mod rate_limits;
 mod read_your_writes;
 mod retention;
 mod routes;
+mod seed;
 mod serve;
 mod set_rollout;
 #[cfg(test)]
@@ -56,5 +57,6 @@ pub use rate_limits::{
 };
 pub use retention::{REQUEUE_INTERVAL, SWEEP_INTERVAL, Sweeper, Swept};
 pub use routes::routes;
+pub use seed::seed;
 pub use serve::{ConnectionLimits, serve};
 pub use set_rollout::SetRollout;

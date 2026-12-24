@@ -34,6 +34,25 @@ pub struct Config {
     pub files: FilesConfig,
     pub jobs: JobsConfig,
     pub workers: WorkersConfig,
+    pub seed: SeedConfig,
+}
+
+/// The accounts that `bento seed` makes. Nothing else reads it.
+#[derive(Clone)]
+pub struct SeedConfig {
+    /// The password of each of them, the admin's among them
+    /// (`SEED_PASSWORD`). It has no default: anyone could sign in with one,
+    /// wherever `seed` had run.
+    pub password: Option<String>,
+}
+
+/// Written by hand so the password never reaches the logs.
+impl fmt::Debug for SeedConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SeedConfig")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// The jobs module: where jobs wait for a worker, and how long dead ones
@@ -1070,6 +1089,9 @@ impl Config {
                 health_port: env
                     .parse_optional::<NonZeroU16>("APP_HEALTH_PORT")?
                     .map(NonZeroU16::get),
+            },
+            seed: SeedConfig {
+                password: env.optional("SEED_PASSWORD"),
             },
         };
         Ok(config)
@@ -3412,6 +3434,24 @@ mod tests {
     }
 
     #[test]
+    fn the_seeds_password_has_no_default_and_is_read_as_it_is() {
+        let read = |password: Option<&str>| {
+            let mut vars = vec![DATABASE, SECRET];
+            vars.extend(password.map(|value| ("SEED_PASSWORD", value)));
+            config(&vars).expect("it is read").seed.password
+        };
+
+        assert_eq!(read(None), None);
+        assert_eq!(
+            read(Some("  ")),
+            None,
+            "blank, as a line of .env left empty"
+        );
+        // Spaces around a password are part of it.
+        assert_eq!(read(Some(" a password ")).as_deref(), Some(" a password "));
+    }
+
+    #[test]
     fn graphiql_and_introspection_are_true_or_false_and_nothing_else() {
         for name in ["APP_GRAPHIQL", "APP_GRAPHQL_INTROSPECTION"] {
             for value in ["yes", "1", "on", "TRUE", " true", ""] {
@@ -3457,11 +3497,16 @@ mod tests {
                 "hunter2-hunter2-hunter2-hunter2-hunter2-3",
             ),
             ("MAIL_SMTP_URL", "smtps://user:hunter2@mail.example.com"),
+            ("SEED_PASSWORD", "hunter2 hunter2"),
         ])
         .unwrap();
         let debug = format!("{config:?}");
         assert!(!debug.contains("hunter2"), "{debug}");
         assert!(debug.contains("FILES_DATABASE_URL (<redacted>)"), "{debug}");
+        assert!(
+            debug.contains(r#"SeedConfig { password: Some("<redacted>") }"#),
+            "{debug}"
+        );
         assert!(
             debug.contains("jwt_previous_secrets: [<redacted>; 2]"),
             "how many, never which: {debug}"
