@@ -1,5 +1,5 @@
-//! GraphQL fields that cost something real to run: a password hash, or an
-//! email sent.
+//! GraphQL fields that cost something real to run: a password hash, an
+//! email sent, or a write for each of a user's sessions.
 
 use std::sync::{
     Arc,
@@ -11,11 +11,12 @@ use kernel::AppError;
 
 use crate::graphql_error;
 
-/// Guards a GraphQL field that hashes or checks a password, or sends an
-/// email: one HTTP request may run one such field. Without it, aliases
-/// and batches would let a single request try many passwords, or send many
-/// emails, past a rate limit that counts requests. Over REST, each request
-/// already makes one call.
+/// Guards a GraphQL field that hashes or checks a password, sends an email,
+/// or ends every other session of a user, with a write for each: one HTTP
+/// request may run one such field. Without it, aliases and batches would
+/// let a single request try many passwords, send many emails, or repeat
+/// those writes many times, past a rate limit that counts requests. Over
+/// REST, each request already makes one call.
 ///
 /// Put it on the field: `#[graphql(guard = "Costly")]`. `server` gives
 /// every `POST /graphql` request its own [`CostlyCalls`]. A guarded field
@@ -42,8 +43,8 @@ impl Guard for Costly {
             Some(calls) if calls.take() => Ok(()),
             Some(_) => Err(graphql_error(AppError::too_large(
                 "graphql.too_many_costly_fields",
-                "a request may run one field that checks a password or sends an email; \
-                 send each in a request of its own",
+                "a request may run one costly field, such as one that checks a password or \
+                 sends an email; send each in a request of its own",
             ))),
             None => Err(graphql_error(AppError::internal(
                 "a costly field ran without `CostlyCalls` in the request's data",

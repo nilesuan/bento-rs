@@ -5,6 +5,7 @@
 - Amends [0009](0009-access-module.md)
 - Amended by [0038](0038-limit-attempts.md): signing up, signing in, asking for a reset and the token endpoint take the actor, for its address, and they and resending a verification link limit how often they are tried, still without asking the authorizer. Refreshing, signing out, verifying an address and completing a reset still take no actor, and are not limited
 - Amended by [0080](0080-check-that-use-cases-authorize.md): `cargo xtask architecture` checks that each use case that takes the actor asks its authorizer, or names its exception in an `// authorization: <reason>` comment; the implementations of the kernel's `Authorizer` and `FeatureFlags` ports are exceptions too
+- Amended by [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md): signing out of every other session takes no actor either: its refresh token proves whose sessions they are, and names the one to keep
 
 ## Context
 

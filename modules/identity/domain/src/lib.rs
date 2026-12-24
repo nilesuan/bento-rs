@@ -51,5 +51,5 @@ pub use ports::{
     Revocation, RevokedTokens, ServiceAccountRepository, Subject, UserAccounts,
 };
 pub use service_account::{ClientSecret, ServiceAccount};
-pub use session::{RefreshToken, RefreshTokenState, SessionId};
+pub use session::{OtherSessions, RefreshToken, RefreshTokenState, SessionId};
 pub use token::{SecretToken, TokenHash};

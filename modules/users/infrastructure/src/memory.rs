@@ -1,23 +1,72 @@
-use std::sync::{Arc, PoisonError, RwLock};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, PoisonError, RwLock},
+};
 
 use async_trait::async_trait;
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
-use users_domain::{ChangeLog, Email, User, UserError, UserId, UserRepository};
+use kernel::{
+    AppError, Change, ChangeFilter, Clock, Page, PageRequest, SystemClock, TimeDelta, Timestamp,
+};
+use users_domain::{
+    ChangeLog, Email, Erasure, Erasures, LastPass, User, UserError, UserId, UserRepository,
+};
+use uuid::Uuid;
 
-/// [`UserRepository`] and [`ChangeLog`] kept in memory, for tests and for
-/// running the server without a database. Behaves like
-/// [`PgUserRepository`](crate::PgUserRepository).
-#[derive(Debug, Clone, Default)]
+/// [`UserRepository`], [`ChangeLog`] and [`Erasures`] kept in memory, for
+/// tests and for running the server without a database. Behaves like
+/// [`PgUserRepository`](crate::PgUserRepository), with its own clock in the
+/// place of the database's: the real one, unless
+/// [`with_clock`](Self::with_clock) gives another.
+#[derive(Clone)]
 pub struct InMemoryUserRepository {
     /// The users, and the records of those deleted, in one lock, so that a
     /// deletion and its record are saved together.
     state: Arc<RwLock<State>>,
+    /// When an erasure ends, and how long ago, as the database's clock
+    /// tells it in Postgres.
+    clock: Arc<dyn Clock>,
+}
+
+impl InMemoryUserRepository {
+    /// An empty store whose erasures end, and are measured, by `clock`.
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            state: Arc::default(),
+            clock,
+        }
+    }
+}
+
+impl Default for InMemoryUserRepository {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+}
+
+impl fmt::Debug for InMemoryUserRepository {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryUserRepository")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default)]
 struct State {
     users: Vec<User>,
     changes: Vec<Change>,
+    /// The erasures, by the user's id.
+    erasures: HashMap<UserId, Kept>,
+}
+
+/// An erasure, as the store keeps it: with when it began, by the caller's
+/// clock, and when it ended, if it has, by the store's.
+#[derive(Debug, Clone, Copy)]
+struct Kept {
+    erasure: Erasure,
+    begun_at: Timestamp,
+    ended_at: Option<Timestamp>,
 }
 
 #[async_trait]
@@ -99,4 +148,123 @@ impl ChangeLog for InMemoryUserRepository {
             .cloned();
         page.read(changes, Change::sort_key)
     }
+}
+
+#[async_trait]
+impl Erasures for InMemoryUserRepository {
+    async fn begin_erasure(
+        &self,
+        id: UserId,
+        erasure: Uuid,
+        at: Timestamp,
+        pass: Option<Uuid>,
+    ) -> Result<Uuid, AppError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let begun = Kept {
+            erasure: Erasure {
+                id: erasure,
+                first_pass_done: false,
+                latest_pass: None,
+                ended: false,
+            },
+            begun_at: at,
+            ended_at: None,
+        };
+        let kept = state.erasures.entry(id).or_insert(begun);
+        if kept.erasure.ended {
+            // One that has ended gives way to the new one.
+            *kept = begun;
+        }
+        // Not in the place of one that a first try queued, or that another
+        // run set, before any first pass has succeeded.
+        if pass.is_some() && (kept.erasure.latest_pass.is_none() || kept.erasure.first_pass_done) {
+            kept.erasure.latest_pass = pass;
+        }
+        Ok(kept.erasure.id)
+    }
+
+    async fn erasure(&self, id: UserId) -> Result<Option<Erasure>, AppError> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(state.erasures.get(&id).map(|kept| kept.erasure))
+    }
+
+    async fn set_latest_pass(
+        &self,
+        id: UserId,
+        erasure: Uuid,
+        pass: Uuid,
+        first_pass_done: bool,
+    ) -> Result<bool, AppError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(kept) = state
+            .erasures
+            .get_mut(&id)
+            .filter(|kept| kept.erasure.id == erasure && !kept.erasure.ended)
+        else {
+            return Ok(false);
+        };
+        kept.erasure.first_pass_done |= first_pass_done;
+        kept.erasure.latest_pass = Some(pass);
+        Ok(true)
+    }
+
+    async fn end_erasure(&self, id: UserId, pass: LastPass) -> Result<bool, AppError> {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(kept) = state.erasures.get_mut(&id).filter(|kept| {
+            let erasure = kept.erasure;
+            !erasure.ended
+                && match pass {
+                    LastPass::Named(pass) => {
+                        erasure.first_pass_done && erasure.latest_pass == Some(pass)
+                    }
+                    // To the microsecond, as Postgres keeps and compares
+                    // times.
+                    LastPass::Unnamed(due) => {
+                        erasure.latest_pass.is_none()
+                            && kept.begun_at.trunc_subsecs(6) < due.trunc_subsecs(6)
+                    }
+                }
+        }) else {
+            return Ok(false);
+        };
+        kept.erasure.ended = true;
+        kept.ended_at = Some(self.clock.now());
+        Ok(true)
+    }
+
+    async fn holds(&self, id: UserId, window: TimeDelta) -> Result<bool, AppError> {
+        let now = self.clock.now();
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(state.erasures.get(&id).is_some_and(|kept| {
+            kept.ended_at
+                .is_none_or(|at| !ended_long_enough(at, now, window))
+        }))
+    }
+
+    async fn forget_ended(&self, window: TimeDelta, limit: u32) -> Result<u64, AppError> {
+        let now = self.clock.now();
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        let past: Vec<UserId> = state
+            .erasures
+            .iter()
+            .filter(|(_, kept)| {
+                kept.ended_at
+                    .is_some_and(|at| ended_long_enough(at, now, window))
+            })
+            .map(|(id, _)| *id)
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .collect();
+        for id in &past {
+            state.erasures.remove(id);
+        }
+        Ok(u64::try_from(past.len()).unwrap_or(u64::MAX))
+    }
+}
+
+/// Whether an erasure that ended `at` did so `window` ago or more, `now`:
+/// to the microsecond, as Postgres keeps and compares times.
+fn ended_long_enough(at: Timestamp, now: Timestamp, window: TimeDelta) -> bool {
+    now.trunc_subsecs(6)
+        .signed_duration_since(at.trunc_subsecs(6))
+        >= window
 }

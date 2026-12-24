@@ -184,6 +184,54 @@ async fn signing_out_ends_the_session_and_its_access_tokens_at_once() {
     );
 }
 
+#[tokio::test]
+async fn signing_out_elsewhere_ends_every_other_session_and_its_access_tokens_at_once() {
+    const MUTATION: &str =
+        "mutation($token: String!) { signOutOtherSessions(refreshToken: $token) }";
+    let app = TestApp::in_memory().await;
+    let here = app.sign_up("ada@example.com").await;
+    let grace = app.sign_up("grace@example.com").await;
+    let rest = json!({ "refreshToken": here.refresh_token });
+    let graphql = json!({ "token": here.refresh_token });
+
+    for over_graphql in [false, true] {
+        let session = app.sign_in("ada@example.com", PASSWORD).await.body;
+        let access_token = session["accessToken"].as_str().expect("a token");
+        let there = TestUser::with_token("ada@example.com", access_token.to_owned());
+        let me = app.get_as(&there, "/api/v1/users/me").await;
+        assert_eq!(me.status, StatusCode::OK, "{me:?}");
+
+        if over_graphql {
+            let answer = app.graphql(MUTATION, graphql.clone()).await;
+            assert_eq!(answer["data"]["signOutOtherSessions"], true, "{answer}");
+        } else {
+            let uri = "/api/v1/auth/sign-out-others";
+            let answer = app.post(uri, rest.clone()).await;
+            assert_eq!(answer.status, StatusCode::NO_CONTENT, "{answer:?}");
+        }
+
+        let me = app.get_as(&there, "/api/v1/users/me").await;
+        assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{me:?}");
+        let ended = json!({ "refreshToken": session["refreshToken"] });
+        let refreshed = app.post("/api/v1/auth/refresh", ended).await;
+        assert_eq!(refreshed.status, StatusCode::UNAUTHORIZED, "{refreshed:?}");
+        for user in [&here, &grace] {
+            let me = app.get_as(user, "/api/v1/users/me").await;
+            assert_eq!(me.status, StatusCode::OK, "{me:?}");
+        }
+    }
+
+    // It spent no token, so this one still refreshes its session. Then it
+    // is a used one, which is refused as one that came back.
+    app.refresh(&here).await;
+    let used = app.post("/api/v1/auth/sign-out-others", rest).await;
+    assert_eq!(used.status, StatusCode::UNAUTHORIZED, "{used:?}");
+    assert_eq!(used.body["code"], "identity.invalid_refresh_token");
+    let used = app.graphql(MUTATION, graphql).await;
+    let error = &used["errors"][0]["extensions"];
+    assert_eq!(error["reason"], "identity.invalid_refresh_token", "{used}");
+}
+
 /// A list of revoked tokens that refuses to write while it is told to, as
 /// a Redis server whose ACL stopped allowing the list's script under
 /// running instances, and reads all along.

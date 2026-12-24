@@ -44,7 +44,7 @@ mod postgres {
             .expect("the row loads")
             .expect("the file is found");
         let owned = files
-            .some_of_owner(owner, 10)
+            .some_of_owner(owner, kernel::Timestamp::MAX, 10)
             .await
             .expect("so does erasing its owner's files");
 

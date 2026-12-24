@@ -7,6 +7,7 @@
 - Amends [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md): the 5 seconds that listing ten sessions takes at most, and the 50 that a job's 100 take, are limits of their own, since a command may wait for its place first
 - Amends [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md): a command whose connection was lost is sent again, once, before it counts as no answer, and a command's 500 ms start when it is sent
 - Amends [0099](0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md): before an access token is issued, whether the list has begun is asked over a connection of its own, and only where it has not, over the one that checks tokens, which begins it
+- Amended by [0132](0132-check-tokens-over-a-connection-and-a-thread-of-their-own.md): the connection that checks tokens is no longer the one that the modules share, and lives on the same thread as those that count, since a flood kept the threads that serve requests too busy to read its answers in time; and on every connection, a command waits for its place where the connection lives
 
 ## Context
 

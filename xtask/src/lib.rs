@@ -58,6 +58,30 @@ pub(crate) fn cargo(root: &Path) -> Command {
     command
 }
 
+/// Git, to run in `root`, on the repository that `root` is in.
+///
+/// Git works on the repository and the index that its environment names,
+/// wherever it runs, and a hook's names those that the hook is for: with
+/// `GIT_DIR` in a linked worktree, and with `GIT_INDEX_FILE` for
+/// `git commit -a`. When a hook ran `cargo test`, the tests that make
+/// repositories of their own wrote to the developer's. Git's settings may be
+/// in the environment too, such as that `root` is safe to read: those stay.
+pub(crate) fn git_command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(root);
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
 /// A folder of a test's own, made afresh so that nothing else's is touched,
 /// and removed when the test ends, even when it fails. Its name is unique
 /// among the tests that run at once.
@@ -133,21 +157,41 @@ mod tests {
 
     use super::*;
 
+    /// Whether `command` starts without this variable of its caller's.
+    fn removes(command: &Command, name: &str) -> bool {
+        let name = OsStr::new(name);
+        command.get_envs().any(|set| set == (name, None))
+    }
+
     /// Cargo sets the same variables for a test as for `cargo xtask`.
     #[test]
     fn cargo_is_not_told_of_xtasks_own_package() {
         let command = cargo(&workspace_root());
-        let removed = |name: &str| {
-            let name = OsStr::new(name);
-            command.get_envs().any(|set| set == (name, None))
-        };
         for name in [
             "CARGO_MANIFEST_DIR",
             "CARGO_PKG_NAME",
             "CARGO_PKG_VERSION_MAJOR",
         ] {
-            assert!(removed(name), "{name}");
+            assert!(removes(&command, name), "{name}");
         }
-        assert!(!removed("CARGO"), "nor any other");
+        assert!(!removes(&command, "CARGO"), "nor any other");
+    }
+
+    #[test]
+    fn git_is_told_of_its_settings_but_of_no_repository() {
+        let command = git_command(&workspace_root());
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            assert!(removes(&command, name), "{name}");
+        }
+        for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+            assert!(!removes(&command, name), "{name}");
+        }
     }
 }

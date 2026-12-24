@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 
 use crate::{BlobKey, File, FileId, OwnerId};
 
@@ -30,10 +30,16 @@ pub trait FileRepository: Send + Sync {
     /// nothing, if there is no record to delete.
     async fn delete(&self, id: FileId, change: Option<&Change>) -> Result<(), AppError>;
 
-    /// Up to `limit` of the owner's files, in no set order, read from the
-    /// writer: for erasing them, which must miss none that a replica has
-    /// not seen yet.
-    async fn some_of_owner(&self, owner_id: OwnerId, limit: u32) -> Result<Vec<File>, AppError>;
+    /// Up to `limit` of the owner's files that were created at or before
+    /// `until`, to the microsecond, in no set order, read from the writer:
+    /// for erasing them, which must miss none that a replica has not seen
+    /// yet. [`Timestamp::MAX`] finds any of them.
+    async fn some_of_owner(
+        &self,
+        owner_id: OwnerId,
+        until: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<File>, AppError>;
 }
 
 /// The records of the files that someone deleted from another user
