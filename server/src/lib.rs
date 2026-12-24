@@ -30,6 +30,8 @@ mod read_your_writes;
 mod retention;
 mod routes;
 mod serve;
+mod set_rollout;
+mod time_limit;
 
 pub use app::{App, route_limits};
 pub use attempts::check_attempt_script;
@@ -51,3 +53,4 @@ pub use rate_limits::{
 pub use retention::{REQUEUE_INTERVAL, SWEEP_INTERVAL, Sweeper, Swept};
 pub use routes::routes;
 pub use serve::{ConnectionLimits, serve};
+pub use set_rollout::SetRollout;
