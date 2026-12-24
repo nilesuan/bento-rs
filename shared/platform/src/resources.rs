@@ -85,15 +85,24 @@ pub enum ResourceError {
          itself, and set DATABASE_RUN_MIGRATIONS=false for every other command"
     )]
     MigratesThroughAPooler(String),
+    /// At any other level, a statement can miss what was committed while it,
+    /// or one before it, waited for a lock, or fail for it (ADR 0130).
+    #[error(
+        "{variable} names a database that runs transactions at {level:?} by default, and the \
+         server's checks hold only at \"read committed\": set default_transaction_isolation to \
+         that, for the database or for the role that has another"
+    )]
+    Isolation { variable: String, level: String },
     #[error("no module named {0:?} was configured")]
     UnknownModule(String),
 }
 
 impl Resources {
     /// Sets up every module's database and cache, then checks that every
-    /// database answers, and that no connection pooler in front of one could
-    /// mix up its clients' statements, or, where this process `migrates`,
-    /// stands in the way of that. Caches are not checked: see
+    /// database answers, and runs transactions at `READ COMMITTED` by
+    /// default, and that no connection pooler in front of one could mix up its
+    /// clients' statements, or, where this process `migrates`, stands in the
+    /// way of that. Caches are not checked: see
     /// [`check_caches`](Self::check_caches).
     pub async fn connect(config: &Config, migrates: bool) -> Result<Self, ResourceError> {
         let resources = Self::new(config)?;
@@ -115,6 +124,16 @@ impl Resources {
                     return Err(ResourceError::MigratesThroughAPooler(variable.clone()));
                 }
                 Ok(Lending::Transactions | Lending::Sessions) => {}
+            }
+            let level = database::default_isolation(pool)
+                .await
+                .map_err(|err| unavailable(variable, err))?;
+            // Postgres runs the second as the first.
+            if !matches!(level.as_str(), "read committed" | "read uncommitted") {
+                return Err(ResourceError::Isolation {
+                    variable: variable.clone(),
+                    level,
+                });
             }
         }
         Ok(resources)
@@ -570,6 +589,40 @@ mod tests {
 
     // In a module named after the service it needs, which CI selects it by
     // (xtask/src/integrations.rs).
+    mod postgres {
+        use super::*;
+
+        #[tokio::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_database_at_another_isolation_level_stops_the_start() {
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+            let at = |level: &str| {
+                let separator = if url.contains('?') { '&' } else { '?' };
+                let level = level.replace(' ', "%5C%20");
+                format!("{url}{separator}options=-c%20default_transaction_isolation%3D{level}")
+            };
+
+            for level in ["read committed", "read uncommitted"] {
+                assert_eq!(refusal(&[("DATABASE_URL", &at(level))], false).await, None);
+            }
+            // Each database is checked, one that is only read from too.
+            for (variable, level) in [
+                ("DATABASE_URL", "repeatable read"),
+                ("ORDERS_DATABASE_URL", "serializable"),
+                ("DATABASE_READ_URL", "repeatable read"),
+            ] {
+                let vars = [("DATABASE_URL", url.as_str()), (variable, &at(level))];
+
+                let refusal = refusal(&vars, false).await.expect(variable);
+
+                let says =
+                    format!("{variable} names a database that runs transactions at {level:?}");
+                assert!(refusal.starts_with(&says), "{refusal}");
+            }
+        }
+    }
+
+    // As above.
     mod redis {
         use uuid::Uuid;
 

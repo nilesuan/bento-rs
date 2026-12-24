@@ -1,6 +1,7 @@
 //! A small connection pooler, to show what the server does behind one
 //! (ADR 0125): CI runs no PgBouncer. It knows as much of Postgres's protocol
-//! as the statements of [`lending`](crate::database::lending) take, answers
+//! as the statements of [`lending`](crate::database::lending) and
+//! [`default_isolation`](crate::database::default_isolation) take, answers
 //! them itself, and hangs up on any other statement.
 
 use std::{
@@ -87,6 +88,9 @@ async fn serve(
     postgres: Arc<Mutex<Postgres>>,
 ) -> io::Result<()> {
     const READY: &[u8] = b"Z\0\0\0\x05I";
+    // A column `n`, a text, and a row.
+    const SHOWN: &[u8] = b"T\0\0\0\x1a\0\x01n\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0\
+        D\0\0\0\x18\0\x01\0\0\0\x0eread committedC\0\0\0\x09SHOW\0";
     let mut startup = vec![0; client.read_u32().await? as usize - 4];
     client.read_exact(&mut startup).await?;
     client.write_all(b"R\0\0\0\x08\0\0\0\0").await?;
@@ -102,6 +106,15 @@ async fn serve(
         // Terminate: the client leaves.
         if kind == b'X' {
             return Ok(());
+        }
+        // Query: a statement without a name, in a round trip of its own.
+        if kind == b'Q' {
+            if message != b"SHOW default_transaction_isolation\0" {
+                return Ok(());
+            }
+            client.write_all(SHOWN).await?;
+            client.write_all(READY).await?;
+            continue;
         }
         // Sync ends the round trip.
         if kind == b'S' {

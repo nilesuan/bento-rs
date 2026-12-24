@@ -98,6 +98,13 @@ Rows that pile up with use and stop being needed, such as tokens, sent messages 
 - **The `Sweeper` runs it** (`server/src/retention.rs`): a field, and a `drain` in `sweep`, which runs it again while its batch is full. It logs how many rows it deleted, never what they held. End to end, `app.advance(by)` then `app.sweep()` ([testing](testing.md)).
 - **`drain` takes a closure that returns `Result<T, (T, AppError)>`:** a failed batch hands back what it deleted before it failed beside the error, so the sweep still counts it. A use case that deletes its batch in one statement has nothing to hand back, and maps its error with `.map_err(|err| (0, err))`, as notifications and jobs do; identity's, which deletes from three stores in turn, hands back the counts of those it finished.
 
+## Transactions and locks
+
+Postgres runs each transaction at `READ COMMITTED`, its default, and no command starts where it does not ([ADR 0130](adr/0130-refuse-to-start-where-postgres-runs-transactions-at-another-isolation-level.md)). There, a statement sees what was committed before it began, not what is committed while it waits:
+
+- **Take a lock first, then read what it protects in a later statement of the same transaction,** as identity's adapters do with `lock_user`. A statement that does both may read what was there before the wait.
+- **Test it with a second transaction that holds the lock,** changes what is read, and commits while the adapter waits, as `a_reset_reads_its_link_once_it_holds_the_users_lock` does, in `modules/identity/infrastructure/tests/contract.rs`.
+
 ## Async and traits
 
 - Ports are `#[async_trait]` traits with `Send + Sync` supertraits, held as `Arc<dyn Port>`. Native `async fn` in traits is not usable through `dyn` yet.

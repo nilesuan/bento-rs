@@ -16,7 +16,7 @@ use kernel::{
 };
 use sqlx::{
     AssertSqlSafe, Connection as _, Decode, Encode, PgConnection, PgPool, Postgres, QueryBuilder,
-    Type,
+    Row as _, Type,
     encode::IsNull,
     error::BoxDynError,
     migrate::{Migrate as _, MigrateError, Migrator},
@@ -756,6 +756,19 @@ pub async fn migration_status(
         }
     }
     Ok(statuses)
+}
+
+/// The isolation level that `pool`'s database gives a transaction that names
+/// none, and a statement outside one, as Postgres prints it (ADR 0130).
+///
+/// It is asked without a prepared statement, so that the answer, which an
+/// error may print, is no other client's behind a pooler that [`lending`]
+/// failed to catch.
+pub async fn default_isolation(pool: &PgPool) -> Result<String, sqlx::Error> {
+    sqlx::raw_sql("SHOW default_transaction_isolation")
+        .fetch_one(pool)
+        .await?
+        .try_get(0)
 }
 
 /// A cheap round trip, used by the readiness probe.
