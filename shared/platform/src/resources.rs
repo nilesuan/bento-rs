@@ -90,7 +90,8 @@ pub enum ResourceError {
     #[error(
         "{variable} names a database that runs transactions at {level:?} by default, and the \
          server's checks hold only at \"read committed\": set default_transaction_isolation to \
-         that, for the database or for the role that has another"
+         that, for the database or for the role that has another, then have any connection pooler \
+         in front of it replace its connections"
     )]
     Isolation { variable: String, level: String },
     #[error("no module named {0:?} was configured")]
@@ -115,21 +116,19 @@ impl Resources {
                 .map(|module| &module.database.writer);
             let migrates_here = migrates && writers.any(|writer| writer.url == endpoint.url);
 
-            match database::lending(pool).await {
-                Err(err) => return Err(unavailable(variable, err)),
-                Ok(Lending::MixedStatements) => {
-                    return Err(ResourceError::MixesStatements(variable.clone()));
-                }
-                Ok(Lending::Transactions) if migrates_here => {
-                    return Err(ResourceError::MigratesThroughAPooler(variable.clone()));
-                }
-                Ok(Lending::Transactions | Lending::Sessions) => {}
-            }
-            let level = database::default_isolation(pool)
+            let (lending, isolation) = database::lending(pool)
                 .await
                 .map_err(|err| unavailable(variable, err))?;
-            // Postgres runs the second as the first.
-            if !matches!(level.as_str(), "read committed" | "read uncommitted") {
+            match lending {
+                Lending::MixedStatements => {
+                    return Err(ResourceError::MixesStatements(variable.clone()));
+                }
+                Lending::Transactions if migrates_here => {
+                    return Err(ResourceError::MigratesThroughAPooler(variable.clone()));
+                }
+                Lending::Transactions | Lending::Sessions => {}
+            }
+            if let Some(level) = isolation {
                 return Err(ResourceError::Isolation {
                     variable: variable.clone(),
                     level,
