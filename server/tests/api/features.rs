@@ -3,9 +3,12 @@
 //! that is off does not exist for the caller. `orders:Reorder` is the
 //! example.
 
+use std::time::Duration;
+
 use axum::http::StatusCode;
-use kernel::TimeDelta;
+use kernel::{AppError, TimeDelta};
 use serde_json::{Value, json};
+use server::SetRollout;
 
 use crate::support::{TestApp, TestResponse, TestUser};
 
@@ -455,4 +458,86 @@ async fn graphql_refuses_a_change_made_from_a_stale_read_too() {
         }]),
         "nothing changed"
     );
+}
+
+/// What `bento set-rollout orders:Reorder <rollout>` prints, on `app`'s
+/// modules.
+async fn set_rollout_command(app: &TestApp, rollout: Value) -> Result<Value, AppError> {
+    let args = ["orders:Reorder".to_owned(), rollout.to_string()];
+    let printed = SetRollout::from_args(args)
+        .expect("a call that it knows")
+        .run(&app.modules().features, Duration::from_secs(30))
+        .await?;
+    Ok(serde_json::from_str(&printed).expect("it prints JSON"))
+}
+
+#[tokio::test]
+async fn a_rollout_set_from_the_command_line_applies_from_the_next_request() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let order = place_order(&app, &ada).await;
+    let mutation = "mutation($id: UUID!) { reorder(id: $id) { customerId } }";
+    let over_graphql = async || app.graphql_as(&ada, mutation, json!({ "id": order })).await;
+
+    let on = set_rollout_command(&app, json!({ "percent": 100 }))
+        .await
+        .expect("on");
+
+    assert_eq!(
+        on,
+        listed_reorder(&app, &admin).await,
+        "as the API lists it"
+    );
+    assert_eq!(
+        reorder(&app, &ada, &order).await.status,
+        StatusCode::CREATED
+    );
+    let again = over_graphql().await;
+    assert_eq!(again["data"]["reorder"]["customerId"], ada.id, "{again}");
+
+    app.advance(TimeDelta::seconds(1));
+    set_rollout_command(&app, json!({})).await.expect("off");
+
+    let refused = reorder(&app, &ada, &order).await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{refused:?}");
+    assert_eq!(refused.body["code"], "feature.unavailable");
+    let refused = over_graphql().await;
+    assert_eq!(
+        refused["errors"][0]["extensions"],
+        json!({ "code": "NOT_FOUND", "reason": "feature.unavailable" }),
+        "{refused}"
+    );
+
+    // Admins see both in the list of changes, as the system's.
+    let uri = "/api/v1/audit/changes?resource=urn:bento::features:feature/orders:Reorder";
+    let changes = app.get_as(&admin, uri).await;
+    assert_eq!(changes.status, StatusCode::OK, "{changes:?}");
+    let changes = changes.body["items"].as_array().expect("a page");
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    for change in changes {
+        assert_eq!(change["action"], "features:UpdateFeature");
+        assert_eq!(change["actorKind"], "SYSTEM");
+        assert_eq!(change["actorId"], Value::Null);
+    }
+}
+
+/// A script reads the version that a change printed, and names it with its
+/// next one: an admin's change in between is not undone (ADR 0083).
+#[tokio::test]
+async fn the_command_line_undoes_no_change_made_since_the_version_it_names() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let first = set_rollout_command(&app, json!({ "percent": 10 }))
+        .await
+        .expect("the first");
+    let wider = json!({ "percent": 50, "expectedVersion": first["version"] });
+
+    app.advance(TimeDelta::seconds(1));
+    let off = app.put_json_as(&admin, REORDER, json!({})).await;
+    assert_eq!(off.status, StatusCode::OK, "{off:?}");
+    let refused = set_rollout_command(&app, wider).await.expect_err("stale");
+
+    assert_eq!(refused.code(), "features.changed_concurrently");
+    assert_eq!(listed_reorder(&app, &admin).await, off.body);
 }
