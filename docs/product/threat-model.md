@@ -216,7 +216,7 @@ AI: N/A, no AI input or model call at run time. Privacy: [DOC-14](privacy.md). A
 - link pages that keep tokens out of analytics and `Referer`;
 - access, retention and Sentry scrubbing at its telemetry backends;
 - malware scanning and quotas if files are shared; its own pipeline checks and threat model;
-- the fixes of [KI-27 and KI-28](known-issues.md), if it was made from 0.1.0, or from `main` before they merged, as [0.2.0's section of the changelog](../../CHANGELOG.md#020---2026-12-23) says;
+- the fixes of [KI-17, KI-18, KI-27 and KI-28](known-issues.md), if it was made from 0.1.0, or from `main` before they merged, as [0.2.0's section of the changelog](../../CHANGELOG.md#020---2026-12-23) says: without KI-17's, the two GraphQL settings above do nothing;
 - the fixes of [KI-29, KI-31 to KI-34, KI-39 and KI-40](known-issues.md), if it was made from 0.1.0 or 0.2.0, or from `main` before they merged, as the [changelog](../../CHANGELOG.md#security) says, with the runbook's check of [the roles that `grant-role` gave by address](runbook.md#cybersecurity-procedure-selection);
 - no `statement-cache-capacity=0` in a database URL, and a connection pooler, if any, that keeps its clients' prepared statements apart, both of which its server checks as it starts once it has the fix of [KI-37](known-issues.md), with a restart of `serve` and `work` after each change to the pooler.
 
