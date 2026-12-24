@@ -45,10 +45,10 @@ echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env   # signs access token
 cargo run -p server      # applies migrations, then listens on 127.0.0.1:8080
 ```
 
-To start with some data, fill the database before anyone signs up. This makes an admin, five customers and their orders, and prints their addresses. Each signs in with the password you choose:
+To start with some data, fill the database before anyone signs up. This makes an admin, five customers and their orders, and prints their addresses. Each signs in with the password you choose, of 12 characters or more:
 
 ```sh
-SEED_PASSWORD='correct horse battery staple' cargo run -p server -- seed
+SEED_PASSWORD='<password>' cargo run -p server -- seed
 # admin@example.com
 # alice@example.com
 # ...
