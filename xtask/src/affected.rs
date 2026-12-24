@@ -45,7 +45,6 @@
 use std::{
     collections::BTreeSet,
     path::{Component, Path, PathBuf},
-    process::Command,
 };
 
 use crate::{
@@ -459,10 +458,10 @@ pub fn changed_files(root: &Path, base: &str) -> Result<Vec<PathBuf>, String> {
     Ok(files.into_iter().collect())
 }
 
+/// What `git` prints for `args` in `root`.
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+    let output = crate::git_command(root)
         .args(args)
-        .current_dir(root)
         .output()
         .map_err(|err| format!("could not run git in {}: {err}", root.display()))?;
     if !output.status.success() {

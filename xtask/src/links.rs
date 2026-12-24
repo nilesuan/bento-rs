@@ -1207,14 +1207,7 @@ See <a href=b.md>B</a> and `<a href=\"in-code.md\">`.
         assert!(walked[0].starts_with("SCRATCH.md:1: `gone.md` names gone.md"));
         assert!(walked[1].starts_with("docs/new.md:1: `gone.md` names docs/gone.md"));
 
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .args(args)
-                .current_dir(&fixture.0)
-                .output()
-                .expect("git runs");
-            assert!(output.status.success(), "git {args:?}: {output:?}");
-        };
+        let git = |args: &[&str]| crate::affected::git(&fixture.0, args).expect("git runs");
         git(&["init", "-q"]);
         git(&["add", ".gitignore", "README.md", "docs/guide.md"]);
         let found = check(&fixture.0);
@@ -1266,12 +1259,7 @@ See <a href=b.md>B</a> and `<a href=\"in-code.md\">`.
         // Not the workspace's to fix, nor read, since no link names it.
         fixture.write("web/notes.md", "[Gone](gone.md)\n");
         fs::write(fixture.0.join("web/latin-1.md"), b"caf\xe9").expect("write a file");
-        let output = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(&fixture.0)
-            .output()
-            .expect("git runs");
-        assert!(output.status.success(), "{output:?}");
+        crate::affected::git(&fixture.0, &["init", "-q"]).expect("git runs");
 
         // As GitHub reads them: from the repository's root, and only the
         // workspace's own files.
