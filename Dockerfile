@@ -12,7 +12,7 @@
 # ---- build ----
 # Debian 13 (trixie), like the run stage: the binary needs the glibc it was
 # linked against.
-FROM rust:1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS build
+FROM rust:1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
 # cargo-auditable writes the list of crates compiled into the binary inside
 # it, so that a scanner and the image's SBOM see them, not only Debian's
 # packages. It has its own layer, before the source, so builds reuse it.
