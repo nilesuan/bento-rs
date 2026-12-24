@@ -309,7 +309,7 @@ jobs:
           persist-credentials: false
       # The release's binary, checked against the hash the action's
       # manifest holds for that version.
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-machete@0.10.1
       # The binary itself: `cargo machete` would install the toolchain of
@@ -340,7 +340,7 @@ jobs:
       # The release's binary, checked against the hash the action's
       # manifest holds for that version, and nothing else: no build from
       # source, and no other download, if the manifest lacks it.
-      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.22.3
           fallback: none
