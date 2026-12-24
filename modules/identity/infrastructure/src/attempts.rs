@@ -510,7 +510,8 @@ mod tests {
         #[tokio::test]
         #[ignore = "needs Valkey or Redis on localhost:6379; run with --include-ignored"]
         async fn a_full_key_with_zero_ttl_refuses_without_changing_the_window() {
-            let connection = platform::cache::redis_connection("redis://localhost:6379").unwrap();
+            let connection =
+                platform::cache::patient_redis_connection("redis://localhost:6379").unwrap();
             let cache = RedisCache::new("attempt script test", connection.clone(), connection);
             // Simulate the last millisecond deterministically; a real key may
             // expire before the script sees it. Any write fails the check.

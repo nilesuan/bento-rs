@@ -93,7 +93,11 @@ mod postgres {
                     .expect("the replica's schema");
                 pool.close().await;
             }
-            let resources = Resources::connect(&config).await.expect("the databases");
+            // It runs the migrations next.
+            let migrates = true;
+            let resources = Resources::connect(&config, migrates)
+                .await
+                .expect("the databases");
             for (module, migrator) in migrations() {
                 let module = resources.module(module).expect("a module");
                 database::migrate(module.database.writer(), &[migrator])

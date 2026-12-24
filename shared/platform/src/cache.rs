@@ -393,7 +393,7 @@ impl RedisCache {
         T: FromRedisValue + Send + 'static,
     {
         let (request, writer) = (request.into(), self.writer.clone());
-        let asked = async move { Reply::to(writer.send(&request)).await };
+        let asked = async move { Reply::to(writer.send(&request), writer.0.timeout).await };
         let reply = self.writer.reply(asked).await;
         let cache = self.name.clone();
         match reply {
@@ -505,7 +505,7 @@ impl RedisCache {
                 result => result,
             }
         };
-        let reply = Reply::to(answer).await;
+        let reply = Reply::to(answer, connection.0.timeout).await;
         let turn = self.breaker.record(probe, reply.answered(), self.now());
         if turn == Some(Turn::Ended) {
             tracing::info!(cache = %self.name, "the cache answers again");
@@ -638,14 +638,14 @@ enum Reply<T> {
 }
 
 impl<T> Reply<T> {
-    /// What the client returned for the command, or `None` when it did not
-    /// return within [`RedisCache::TIMEOUT`].
-    fn of(outcome: Option<Result<T, RedisError>>) -> Self {
+    /// What the client returned for the command, or the time that it had,
+    /// when it did not return within that.
+    fn of(outcome: Result<Result<T, RedisError>, Duration>) -> Self {
         match outcome {
-            Some(Ok(value)) => Self::Value(value),
-            Some(Err(err)) if refused(&err) => Self::Refused(err.to_string()),
-            Some(Err(err)) => Self::NoAnswer(err.to_string()),
-            None => Self::NoAnswer(format!("no answer within {:?}", RedisCache::TIMEOUT)),
+            Ok(Ok(value)) => Self::Value(value),
+            Ok(Err(err)) if refused(&err) => Self::Refused(err.to_string()),
+            Ok(Err(err)) => Self::NoAnswer(err.to_string()),
+            Err(timeout) => Self::NoAnswer(format!("no answer within {timeout:?}")),
         }
     }
 
@@ -656,11 +656,15 @@ impl<T> Reply<T> {
 }
 
 impl<T: FromRedisValue> Reply<T> {
-    /// What becomes of the command that `exchange` sends, which has
-    /// [`RedisCache::TIMEOUT`] from now.
-    async fn to(exchange: impl Future<Output = Result<Value, RedisError>>) -> Self {
-        let outcome = tokio::time::timeout(RedisCache::TIMEOUT, exchange).await;
-        Self::of(outcome.ok().map(|answer| Ok(T::from_redis_value(answer?)?)))
+    /// What becomes of the command that `exchange` sends, which has `timeout`
+    /// from now.
+    async fn to(
+        exchange: impl Future<Output = Result<Value, RedisError>>,
+        timeout: Duration,
+    ) -> Self {
+        let outcome = tokio::time::timeout(timeout, exchange).await;
+        let outcome = outcome.map(|answer| Ok(T::from_redis_value(answer?)?));
+        Self::of(outcome.map_err(|_| timeout))
     }
 }
 
@@ -926,6 +930,9 @@ struct Shared {
     current: Mutex<Current>,
     /// Whether it lives on [`APART`].
     apart: bool,
+    /// How long what is sent on it has: [`RedisCache::TIMEOUT`], or longer
+    /// in a test.
+    timeout: Duration,
     /// The free ones of its [`RedisCache::MOST_AT_ONCE`] places.
     places: Arc<Semaphore>,
 }
@@ -940,26 +947,27 @@ struct Current {
 }
 
 impl RedisConnection {
-    fn open(client: redis::Client, apart: bool) -> Result<Self, RedisError> {
+    fn open(client: redis::Client, apart: bool, timeout: Duration) -> Result<Self, RedisError> {
         // The client starts a task here already. A connection made again is
         // made in what `run` runs, so where this one lives.
         let _on_the_thread = apart.then(|| APART.enter());
         let current = Mutex::new(Current {
-            manager: Self::connect(&client)?,
+            manager: Self::connect(&client, timeout)?,
             number: 0,
         });
         Ok(Self(Arc::new(Shared {
             client,
             current,
             apart,
+            timeout,
             places: Arc::new(Semaphore::new(RedisCache::MOST_AT_ONCE)),
         })))
     }
 
-    fn connect(client: &redis::Client) -> Result<ConnectionManager, RedisError> {
+    fn connect(client: &redis::Client, timeout: Duration) -> Result<ConnectionManager, RedisError> {
         let config = ConnectionManagerConfig::new()
-            .set_connection_timeout(Some(RedisCache::TIMEOUT))
-            .set_response_timeout(Some(RedisCache::TIMEOUT))
+            .set_connection_timeout(Some(timeout))
+            .set_response_timeout(Some(timeout))
             // Requests do not wait for reconnections: see RedisCache::answer.
             .set_number_of_retries(1);
         ConnectionManager::new_lazy_with_config(client.clone(), config)
@@ -980,7 +988,7 @@ impl RedisConnection {
         let mut current = self.lock();
         if current.number == number {
             *current = Current {
-                manager: Self::connect(&self.0.client)?,
+                manager: Self::connect(&self.0.client, self.0.timeout)?,
                 number: number + 1,
             };
         }
@@ -1059,7 +1067,7 @@ const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
 /// Linux, on one that is used after a [`RedisCache::PAUSE`]
 /// (`TCP_USER_TIMEOUT`): the next command then finds a new one.
 pub fn redis_connection(url: &str) -> Result<RedisConnection, RedisError> {
-    RedisConnection::open(client(url)?, false)
+    RedisConnection::open(client(url)?, false, RedisCache::TIMEOUT)
 }
 
 /// The same, on a thread that serves no requests, for what a flood may keep
@@ -1068,7 +1076,21 @@ pub fn redis_connection(url: &str) -> Result<RedisConnection, RedisError> {
 /// count. Going there and back takes each command some 0.1 to 0.2 ms
 /// (ADR 0084).
 pub fn redis_connection_apart(url: &str) -> Result<RedisConnection, RedisError> {
-    RedisConnection::open(client(url)?, true)
+    RedisConnection::open(client(url)?, true, RedisCache::TIMEOUT)
+}
+
+/// How long a command has on a [`patient_redis_connection`].
+#[cfg(any(test, feature = "testing"))]
+const PATIENT: Duration = Duration::from_secs(10);
+
+/// The same as [`redis_connection`], but with 10 seconds for each command,
+/// for a test of what follows from a server's answers. A machine that runs
+/// tests may hold each of them up for longer than the half second that a
+/// command has, and such a test would fail with nothing wrong in the code.
+/// A test of that half second uses the others.
+#[cfg(any(test, feature = "testing"))]
+pub fn patient_redis_connection(url: &str) -> Result<RedisConnection, RedisError> {
+    RedisConnection::open(client(url)?, false, PATIENT)
 }
 
 fn client(url: &str) -> Result<redis::Client, RedisError> {
@@ -1310,15 +1332,15 @@ mod tests {
     /// What the client returns for a command that the server refuses, as
     /// it refuses one that an ACL does not allow.
     fn a_refusal() -> Reply<()> {
-        Reply::of(Some(Err(RedisError::from((
+        Reply::of(Ok(Err(RedisError::from((
             ErrorKind::Server(ServerErrorKind::NoPerm),
             "no permissions",
         )))))
     }
 
     /// What the client returns for a command that gets no answer: a
-    /// connection that fails, a reply that says to try again, or, `None`,
-    /// nothing within the timeout.
+    /// connection that fails, a reply that says to try again, or nothing
+    /// within the timeout.
     fn no_answers() -> Vec<Reply<()>> {
         let mut replies: Vec<_> = [
             ErrorKind::Io,
@@ -1330,27 +1352,27 @@ mod tests {
             ErrorKind::Server(ServerErrorKind::ReadOnly),
         ]
         .into_iter()
-        .map(|kind| Reply::of(Some(Err(RedisError::from((kind, "no answer"))))))
+        .map(|kind| Reply::of(Ok(Err(RedisError::from((kind, "no answer"))))))
         .collect();
         // The redis crate knows no kind for `BUSY`, so it is an extension.
-        replies.push(Reply::of(Some(Err(::redis::make_extension_error(
+        replies.push(Reply::of(Ok(Err(::redis::make_extension_error(
             "BUSY".to_owned(),
             Some("Redis is busy running a script.".to_owned()),
         )))));
-        replies.push(Reply::of(None));
+        replies.push(Reply::of(Err(RedisCache::TIMEOUT)));
         replies
     }
 
     #[test]
     fn a_value_or_a_refusal_is_an_answer_and_the_rest_none() {
-        assert!(Reply::of(Some(Ok(()))).answered());
+        assert!(Reply::of(Ok(Ok(()))).answered());
         for kind in [
             ErrorKind::Server(ServerErrorKind::NoPerm),
             ErrorKind::Server(ServerErrorKind::ResponseError),
             ErrorKind::Server(ServerErrorKind::NoScript),
             ErrorKind::Extension,
         ] {
-            let reply = Reply::<()>::of(Some(Err(RedisError::from((kind, "refused")))));
+            let reply = Reply::<()>::of(Ok(Err(RedisError::from((kind, "refused")))));
             assert!(
                 matches!(reply, Reply::Refused(_)) && reply.answered(),
                 "{kind:?}: {reply:?}"
@@ -1440,52 +1462,55 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_redis_that_is_down_costs_one_timeout_then_nothing_for_a_while() {
         // Nothing listens on port 1.
-        let connection = redis_connection("redis://127.0.0.1:1").unwrap();
-        let cache = RedisCache::new("TEST_CACHE_URL", connection.clone(), connection);
+        let cache = on(redis_connection("redis://127.0.0.1:1"));
 
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let first = cache.get("key").await;
-        let failed_in = started.elapsed();
-        let paused = Instant::now();
+        let failed_in = started.elapsed().as_millis();
         let second = cache.set("key", b"value", MINUTE).await;
+        let both_failed_in = started.elapsed().as_millis();
 
         assert!(first.is_err() && second.is_err());
-        assert!(
-            failed_in <= RedisCache::TIMEOUT + Duration::from_millis(250),
-            "{failed_in:?}"
-        );
-        assert!(
-            paused.elapsed() < Duration::from_millis(10),
-            "{:?}",
-            paused.elapsed()
-        );
+        assert!(failed_in <= 500, "{failed_in} ms");
+        assert_eq!(both_failed_in, failed_in, "it waited for nothing");
         let message = format!("{:?}", second.unwrap_err());
         assert!(message.contains("TEST_CACHE_URL is paused"), "{message}");
     }
 
-    /// A command waits for no longer than its limit in all, wherever its
-    /// connection lives: not for that limit to connect, again to connect
-    /// once more, then again for an answer.
-    #[tokio::test]
+    /// A command waits for no longer than its limit in all: not for that
+    /// limit to connect, again to connect once more, then again for an
+    /// answer.
+    #[tokio::test(start_paused = true)]
     async fn a_server_that_says_nothing_costs_one_timeout() {
         let (_silent, url) = silent();
-        for open in [redis_connection, redis_connection_apart] {
-            let connection = open(&url).expect("a valid URL");
-            let cache = RedisCache::new("TEST_CACHE_URL", connection.clone(), connection);
+        let cache = on(redis_connection(&url));
 
-            let started = Instant::now();
-            let answer = cache.get("key").await;
-            let failed_in = started.elapsed();
+        let started = tokio::time::Instant::now();
+        let answer = cache.get("key").await;
 
-            assert!(answer.is_err());
-            assert!(
-                failed_in <= RedisCache::TIMEOUT + Duration::from_millis(250),
-                "{failed_in:?}"
-            );
-        }
+        assert!(answer.is_err());
+        assert_eq!(started.elapsed().as_millis(), 500);
+    }
+
+    /// The same where the connection lives apart, by its own thread's clock,
+    /// which no test stops: so its limit is long beside what may hold up the
+    /// machine.
+    #[tokio::test]
+    async fn a_server_that_says_nothing_costs_one_timeout_on_a_connection_apart() {
+        let (_silent, url) = silent();
+        let limit = Duration::from_secs(2);
+        let apart = client(&url).and_then(|client| RedisConnection::open(client, true, limit));
+        let cache = on(apart);
+
+        let started = Instant::now();
+        let answer = cache.get("key").await;
+        let failed_in = started.elapsed();
+
+        assert!(answer.is_err());
+        assert!(failed_in < 2 * limit, "{failed_in:?}");
     }
 
     /// The password of a [`FakeServer`]'s URL, which no log may show.
@@ -1554,16 +1579,15 @@ mod tests {
             }
         }
 
-        /// A cache on it, named by its variable, as `server` names one.
+        /// A cache on it, named by its variable, as `server` names one, over
+        /// a [`patient_redis_connection`].
         fn cache(&self) -> RedisCache {
-            let connection = redis_connection(&self.url).expect("a valid URL");
-            RedisCache::new("TEST_CACHE_URL", connection.clone(), connection)
+            on(patient_redis_connection(&self.url))
         }
 
         /// The same, over a connection that lives on [`APART`].
         fn cache_apart(&self) -> RedisCache {
-            let connection = redis_connection_apart(&self.url).expect("a valid URL");
-            RedisCache::new("TEST_CACHE_URL", connection.clone(), connection)
+            on(client(&self.url).and_then(|client| RedisConnection::open(client, true, PATIENT)))
         }
 
         /// How many of the cache's commands it was sent.
@@ -1575,6 +1599,12 @@ mod tests {
         fn connections(&self) -> usize {
             self.connections.load(Ordering::SeqCst)
         }
+    }
+
+    /// A cache on `connection`.
+    fn on(connection: Result<RedisConnection, RedisError>) -> RedisCache {
+        let connection = connection.expect("a valid URL");
+        RedisCache::new("TEST_CACHE_URL", connection.clone(), connection)
     }
 
     /// What a server answers a command that its ACL does not let its user
@@ -1887,8 +1917,9 @@ mod tests {
                 }
             }
         });
-        let connection = redis_connection(&format!("redis://127.0.0.1:{port}")).expect("valid");
-        let cache = RedisCache::new("TEST_CACHE_URL", connection.clone(), connection);
+        let cache = on(patient_redis_connection(&format!(
+            "redis://127.0.0.1:{port}"
+        )));
 
         let answer = cache.command::<String>(::redis::cmd("PING")).await;
 
@@ -1898,42 +1929,49 @@ mod tests {
     }
 
     /// A command's time starts when it is sent, once it has a place, however
-    /// many were asked for before it.
+    /// long it waited for one.
+    #[tokio::test(start_paused = true)]
+    async fn a_commands_time_starts_when_it_is_sent() {
+        let server = FakeServer::answering(as_a_primary);
+        let cache = on(redis_connection(&server.url));
+        let taken = take_every_place(&cache);
+
+        let answer = cache.command::<String>(::redis::cmd("GET"));
+        let later = async {
+            tokio::time::sleep(RedisCache::TIMEOUT * 2).await;
+            // The server answers by the real clock.
+            tokio::time::resume();
+            drop(taken);
+        };
+        let (answer, ()) = tokio::join!(answer, later);
+
+        assert_eq!(answer.expect("the server's answer"), "value");
+    }
+
+    /// Each gets a place in its turn, which the one before it leaves.
     #[tokio::test]
     async fn of_many_commands_sent_at_once_none_fails() {
-        let slowly = |_: &str| {
-            std::thread::sleep(Duration::from_micros(200));
-            bulk("value")
-        };
-        let cache = FakeServer::answering(slowly).cache();
+        let cache = FakeServer::answering(as_a_primary).cache();
 
-        let started = Instant::now();
         let answers = at_once(12 * RedisCache::MOST_AT_ONCE, &cache).await;
-        let took = started.elapsed();
 
         assert!(answers.iter().all(Result::is_ok), "{answers:?}");
-        assert!(took > RedisCache::TIMEOUT, "it shows nothing in {took:?}");
         let free = cache.writer.0.places.available_permits();
         assert_eq!(free, RedisCache::MOST_AT_ONCE, "each place is free again");
     }
 
     /// Those that wait for a place when the server stops answering fail with
     /// those that have one, not a timeout later.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_outage_fails_the_commands_that_wait_for_a_place_too() {
         let (_silent, url) = silent();
-        let connection = redis_connection(&url).expect("a valid URL");
-        let cache = RedisCache::new("TEST_CACHE_URL", connection.clone(), connection);
+        let cache = on(redis_connection(&url));
 
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let answers = at_once(3 * RedisCache::MOST_AT_ONCE, &cache).await;
-        let took = started.elapsed();
 
         assert!(answers.iter().all(Result::is_err), "{answers:?}");
-        assert!(
-            took <= RedisCache::TIMEOUT + Duration::from_millis(250),
-            "{took:?}"
-        );
+        assert_eq!(started.elapsed().as_millis(), 500);
     }
 
     /// A command waits for no place during a pause, though the commands sent
@@ -2101,7 +2139,8 @@ mod tests {
     /// flood, holds up no command on a connection apart.
     #[tokio::test]
     async fn a_busy_runtime_holds_up_no_command_on_a_connection_apart() {
-        let cache = FakeServer::answering(as_a_primary).cache_apart();
+        let server = FakeServer::answering(as_a_primary);
+        let cache = on(redis_connection_apart(&server.url));
         let command = cache.command::<String>(::redis::cmd("GET"));
 
         // Once the command is under way, nothing else runs for a while on
@@ -2550,8 +2589,7 @@ mod tests {
         /// The Valkey of `docker-compose.yml`, read and written on one
         /// connection.
         fn valkey() -> RedisCache {
-            let connection = redis_connection("redis://localhost:6379").expect("a valid URL");
-            RedisCache::new("TEST_CACHE_URL", connection.clone(), connection)
+            on(patient_redis_connection("redis://localhost:6379"))
         }
 
         /// The run that answers a command is the one that `INFO` names, the
@@ -2573,8 +2611,7 @@ mod tests {
                 "redis://localhost:6379",
                 "redis://localhost:6379?protocol=resp3",
             ] {
-                let connection = redis_connection(url).expect("a valid URL");
-                let cache = RedisCache::new("TEST_CACHE_URL", connection.clone(), connection);
+                let cache = on(patient_redis_connection(url));
                 let expected = ("value".to_owned(), run.clone());
 
                 let answered = cache.command_with_run_id::<String>(get(&key)).await;
