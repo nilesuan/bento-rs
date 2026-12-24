@@ -83,7 +83,10 @@
 //! `#[tokio::test]` or `#[my_macros::test]` do, may be in a build without
 //! `test`, whatever the attribute writes: it is read and checked, as an entry
 //! point too, but no call to it counts, since no such build is known to have
-//! it. It reads a macro's arguments as written, as expressions where they
+//! it, and what it calls must be in each such build that compiles its module,
+//! as for an item without the attribute, since any of them may have it; so
+//! for the methods of an `impl` that such an attribute marks. It reads a
+//! macro's arguments as written, as expressions where they
 //! parse as some, not what the macro expands them to: an ask there counts,
 //! though the expansion may put it under such a `cfg`, or run it only in some
 //! builds, as `debug_assert!` does. A name that a local binding or an item of
@@ -96,11 +99,12 @@
 //! what the macro declared. Where a call may lead to more than one function,
 //! as to a helper with a version for each target, or to a field whose type a
 //! `cfg` chooses, it asks only if each of them asks, and only where every
-//! build that compiles the caller has one of them, as rustc needs what a
-//! function calls only where it compiles the function: a caller under
+//! build that may compile the caller, as the `cfg`s and `cfg_attr`s of the
+//! caller and of the `impl` around it say, has one of them, as rustc needs
+//! what a function calls only where it compiles the function: a caller under
 //! `#[cfg(feature = "export")]` may call a helper under it, and a `use`, a
 //! field or a type that the call goes through need be there only where the
-//! caller is. In such a build with none, the prelude, a glob, a macro's item
+//! caller may be. In such a build with none, the prelude, a glob, a macro's item
 //! or a trait's method may answer it. A function or a type that several
 //! `use`s lead to is one, and the `use`s of a name in a module are followed
 //! once for each number of `use`s that led there, not once for each way: a
@@ -426,7 +430,10 @@ fn check_crate(root: &Path, lib: &Path) -> Vec<String> {
              method that the caller cannot name, that only a trait gives, or whose `self` the \
              call does not reach first, as `check(&mut self)` for `self.check(…)` in a `&self` \
              method, or for `self.get_order.check(…)` on a field typed `GetOrder`, whatever the \
-             caller takes, or a type that the check cannot name. Nor does a call by a name that \
+             caller takes, or a type that the check cannot name. A caller that an attribute \
+             named `test` marks, other than the built-in `#[test]`, as `#[tokio::test]` does, or \
+             whose `impl` one marks, may be in any build without `test`, so what it calls must \
+             be in each. Nor does a call by a name that \
              is not all ASCII, or through one: rustc compares names after Unicode's \
              normalization, NFC, which the check does not, so it cannot tell which binding or \
              item such a name is. Nor does a method of an `impl` \
@@ -571,8 +578,12 @@ struct Field {
     /// as [`passed`] gives it.
     passed: Passed,
     /// The builds without `test` that keep it, where they compile the
-    /// struct's module.
+    /// struct's module: those that a call through it may reach it in
+    /// ([`Condition::of`]).
     condition: Condition,
+    /// The builds without `test` that may keep it, where they compile the
+    /// struct's module: those that need its type ([`Condition::within`]).
+    within: Condition,
     /// The module whose own code, and that of the modules inside it, may
     /// name it, as its visibility says: Rust passes over a field that the
     /// caller's module cannot name, and takes one of that name through
@@ -829,8 +840,16 @@ struct Function {
     /// of a `pub` trait.
     entry: bool,
     /// The builds without `test` that keep it, where they compile its
-    /// module.
+    /// module: those that a call may reach it in. An attribute that may mark
+    /// a test, as `#[tokio::test]` or `#[my_macros::test]`, leaves only
+    /// those with `test` ([`Condition::of`]), so that no call to it counts.
     condition: Condition,
+    /// The builds without `test` that may keep it, where they compile its
+    /// module: those that need what it calls. Such an attribute leaves all
+    /// of them, as it may give back the item it is given, but for the
+    /// built-in `#[test]`, which leaves those with `test`
+    /// ([`Condition::within`]).
+    within: Condition,
     /// The module whose own code, and that of the modules inside it, may
     /// name it, as its visibility says: `[]`, the crate's root, for `pub`.
     seen: Vec<String>,
@@ -892,6 +911,7 @@ impl Code {
                         sig: &function.sig,
                         around: None,
                         condition: Condition::of(&function.attrs, &self.taken),
+                        within: Condition::within(&function.attrs, &self.taken),
                         seen: seen(&function.vis, &source.module),
                         kind: Kind::Free,
                     };
@@ -922,6 +942,7 @@ impl Code {
                         Kind::Other
                     };
                     let around = Condition::of(&block.attrs, &self.taken);
+                    let around_within = Condition::within(&block.attrs, &self.taken);
                     for inner in &block.items {
                         let syn::ImplItem::Fn(method) = inner else {
                             continue;
@@ -939,6 +960,8 @@ impl Code {
                             sig: &method.sig,
                             around: Some(&block.generics),
                             condition: around.and(&Condition::of(&method.attrs, &self.taken)),
+                            within: around_within
+                                .and(&Condition::within(&method.attrs, &self.taken)),
                             seen: if block.trait_.is_some() {
                                 Vec::new()
                             } else {
@@ -963,6 +986,7 @@ impl Code {
                     let public = matches!(definition.vis, syn::Visibility::Public(_));
                     let inherited = syn::Visibility::Inherited;
                     let around = Condition::of(&definition.attrs, &self.taken);
+                    let around_within = Condition::within(&definition.attrs, &self.taken);
                     for inner in &definition.items {
                         let syn::TraitItem::Fn(method) = inner else {
                             continue;
@@ -979,6 +1003,8 @@ impl Code {
                             sig: &method.sig,
                             around: Some(&definition.generics),
                             condition: around.and(&Condition::of(&method.attrs, &self.taken)),
+                            within: around_within
+                                .and(&Condition::within(&method.attrs, &self.taken)),
                             seen: Vec::new(),
                             kind: Kind::Provided,
                         };
@@ -998,6 +1024,7 @@ impl Code {
                     let mut owner = source.module.clone();
                     owner.push(name_of(&structure.ident));
                     let around = Condition::of(&structure.attrs, &self.taken);
+                    let around_within = Condition::within(&structure.attrs, &self.taken);
                     for field in &structure.fields {
                         if let Some(name) = &field.ident
                             && integrations::compiled(&field.attrs, build, &self.taken)
@@ -1016,6 +1043,8 @@ impl Code {
                                     passed: passed(&field.ty, &pointers),
                                     condition: around
                                         .and(&Condition::of(&field.attrs, &self.taken)),
+                                    within: around_within
+                                        .and(&Condition::within(&field.attrs, &self.taken)),
                                     seen: seen(&field.vis, &source.module),
                                 });
                         }
@@ -1181,6 +1210,7 @@ impl Code {
             receiver: receiver(head.sig),
             entry: public && head.sig.asyncness.is_some() && takes_actor,
             condition: head.condition.clone(),
+            within: head.within.clone(),
             seen: head.seen.clone(),
             excepted: excepted(
                 source.comments,
@@ -1260,9 +1290,10 @@ impl Code {
     /// follow it, any of its last name, or any at all.
     fn owner(&self, function: &Function) -> Option<Owner> {
         Some(match function.owner.as_ref()? {
-            // The type is there wherever its `impl` is, as rustc requires.
+            // The type is there wherever its `impl` may be, as rustc
+            // requires.
             Of::Path(path) | Of::Pointer(path) => {
-                match self.types_at(&function.module, path, 0, &function.condition) {
+                match self.types_at(&function.module, path, 0, &function.within) {
                     Some(types) => Owner::Known(types),
                     None => Owner::Unknown(path.last().cloned().unwrap_or_default()),
                 }
@@ -1308,7 +1339,7 @@ impl Code {
                     &caller.module,
                     Some(takes),
                     owners,
-                    &caller.condition,
+                    &caller.within,
                 )
                 .map(|methods| methods.own)
             }
@@ -1323,7 +1354,7 @@ impl Code {
                     // find another of its name, through `Deref`.
                     if !one_always_within(
                         declarations.iter().map(|declared| &declared.condition),
-                        &caller.condition,
+                        &caller.within,
                     ) {
                         return None;
                     }
@@ -1335,16 +1366,16 @@ impl Code {
                             return None;
                         }
                         let written = declared.written.as_ref()?;
-                        // Its type is there wherever the field is.
+                        // Its type is there wherever the field may be.
                         let types =
-                            self.types_at(&written.module, &written.path, 0, &declared.condition)?;
+                            self.types_at(&written.module, &written.path, 0, &declared.within)?;
                         let methods = self.methods(
                             &Owner::Known(types),
                             name,
                             &caller.module,
                             Some(declared.passed.takes()),
                             owners,
-                            &caller.condition,
+                            &caller.within,
                         )?;
                         // A trait's method in scope that takes the field as
                         // the call passes it may come before the type's own,
@@ -1413,7 +1444,7 @@ impl Code {
         owners: &[Option<Owner>],
     ) -> Option<Vec<usize>> {
         let module = caller.module.as_slice();
-        let within = &caller.condition;
+        let within = &caller.within;
         let (name, qualifier) = path.split_last()?;
         match qualifier {
             [] => self.bare(module, name, 0, within),
@@ -2148,6 +2179,9 @@ struct Head<'a> {
     /// The builds without `test` that keep it, where they compile its
     /// module.
     condition: Condition,
+    /// The builds without `test` that may keep it, where they compile its
+    /// module ([`Function::within`]).
+    within: Condition,
     /// The module inside which its visibility lets code name it.
     seen: Vec<String>,
     kind: Kind,
@@ -6388,6 +6422,206 @@ impl crate::invoices::GetInvoice {
             with_lookup("use crate::lookup::readable;", &nested("#[test]")),
             Vec::<String>::new()
         );
+    }
+
+    /// `GetInvoice`, in a file that starts with `imports`, whose `execute`,
+    /// under `on_execute` in an `impl` under `on_impl`, calls `check`: its
+    /// own, which asks, under `#[cfg(feature = "audit")]`, and in a build
+    /// without that feature the one that a trait gives every type, which
+    /// asks nothing.
+    fn beside_a_trait(imports: &str, on_impl: &str, on_execute: &str) -> String {
+        format!(
+            "\
+{imports}
+use std::{{future::Ready, sync::Arc}};
+
+use kernel::{{Actor, AppError, Authorizer}};
+
+/// Fetches an invoice.
+pub struct GetInvoice {{
+    authorizer: Arc<dyn Authorizer>,
+}}
+
+{on_impl}
+impl GetInvoice {{
+    /// The invoice.
+    {on_execute}
+    pub async fn execute(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        self.check(actor, id).await
+    }}
+}}
+
+impl GetInvoice {{
+    #[cfg(feature = \"audit\")]
+    async fn check(&self, actor: &Actor, id: u64) -> Result<(), AppError> {{
+        {ASK}
+    }}
+}}
+
+/// A `check` that every type has, which asks nothing.
+pub trait Check {{
+    fn check(&self, _: &Actor, _: u64) -> Ready<Result<(), AppError>> {{
+        std::future::ready(Ok(()))
+    }}
+}}
+
+impl<T> Check for T {{}}
+"
+        )
+    }
+
+    /// A free `execute`, in a file that starts with `imports`, under
+    /// `on_execute`, that calls `readable`: the module's own, which asks,
+    /// under `#[cfg(feature = "audit")]`, and in a build without that
+    /// feature the one that a glob brings in, which asks nothing.
+    fn beside_a_glob(imports: &str, on_execute: &str) -> String {
+        format!(
+            "\
+{imports}
+use kernel::{{Actor, AppError, Authorizer}};
+
+mod stubs {{
+    use kernel::{{Actor, AppError, Authorizer}};
+
+    pub(crate) async fn readable(_: &dyn Authorizer, _: &Actor, _: u64) -> Result<(), AppError> {{
+        Ok(())
+    }}
+}}
+
+use stubs::*;
+
+#[cfg(feature = \"audit\")]
+async fn readable(authorizer: &dyn Authorizer, actor: &Actor, id: u64) -> Result<(), AppError> {{
+    authorizer.authorize(actor, &GET_INVOICE.on(invoice(id))).await
+}}
+
+{on_execute}
+pub async fn execute(authorizer: &dyn Authorizer, actor: &Actor, id: u64) -> Result<(), AppError> {{
+    readable(authorizer, actor, id).await
+}}
+"
+        )
+    }
+
+    /// The problems of a free `execute`, under `on_execute`, that calls
+    /// `readable`: the one of lookup.rs, which asks, that a `use` under
+    /// `#[cfg(feature = "audit")]` brings in, and in a build without that
+    /// feature the one of noop.rs, which asks nothing, that a glob brings in.
+    fn beside_a_used_glob(on_execute: &str) -> Vec<String> {
+        let text = format!(
+            "\
+use kernel::{{Actor, AppError, Authorizer}};
+
+use crate::noop::*;
+#[cfg(feature = \"audit\")]
+use crate::lookup::readable;
+
+{on_execute}
+pub async fn execute(authorizer: &dyn Authorizer, actor: &Actor, id: u64) -> Result<(), AppError> {{
+    readable(authorizer, actor, id).await
+}}
+"
+        );
+        let noop = "pub(crate) async fn readable(_: &dyn Authorizer, _: &Actor, _: u64) -> \
+                    Result<(), AppError> {\n    Ok(())\n}\n";
+        problems(&[("get_invoice", &text), ("lookup", READABLE), ("noop", noop)])
+    }
+
+    #[test]
+    fn a_caller_that_another_test_attribute_marks_needs_what_it_calls_in_every_build() {
+        // The review of 1c9df1a: with `my_macros::test` an attribute that
+        // gives back the item it is given, rustc 1.97.0 and 1.100.1
+        // compiled each of these callers in a build without `test` and
+        // without `audit`, where `execute` ran the `check` that the trait
+        // gives every type, or the `readable` that the glob brings in, which
+        // ask nothing. The check took the caller for one that only builds
+        // with `test` have, and so needed what it calls in none: such an
+        // attribute may leave its item in any build, so what the item calls
+        // must be in each.
+        let refused = |found: Vec<String>, name: &str, text: &str| {
+            assert_eq!(found.len(), 1, "{text}{found:#?}");
+            assert!(
+                found[0].contains(&format!(
+                    "`{name}` takes the caller's `Actor` but never asks"
+                )),
+                "{}",
+                found[0]
+            );
+        };
+        for (imports, attribute) in [
+            ("", "#[my_macros::test]"),
+            ("", "#[cfg_attr(not(feature = \"audit\"), my_macros::test)]"),
+            ("", "#[tokio::test]"),
+            // rustc 1.97.0 reads these as `my_macros::test`.
+            ("use my_macros::test;", "#[test]"),
+            ("use my_macros::test as only_in_tests;", "#[only_in_tests]"),
+        ] {
+            // On the method, on its `impl`, and on a free function.
+            for text in [
+                beside_a_trait(imports, "", attribute),
+                beside_a_trait(imports, attribute, ""),
+            ] {
+                refused(
+                    problems(&[("get_invoice", &text)]),
+                    "GetInvoice::execute",
+                    &text,
+                );
+            }
+            let text = beside_a_glob(imports, attribute);
+            refused(problems(&[("get_invoice", &text)]), "execute", &text);
+        }
+        let found = beside_a_used_glob("#[my_macros::test]");
+        assert!(
+            found.iter().any(|problem| problem.contains(
+                "A caller that an attribute named `test` marks, other than the built-in \
+                 `#[test]`, as `#[tokio::test]` does, or whose `impl` one marks, may be in any \
+                 build without `test`, so what it calls must be in each."
+            )),
+            "{found:#?}"
+        );
+        refused(found, "execute", "beside_a_used_glob");
+
+        // As without the attribute, and where it marks the item only in
+        // builds that have the method, or around an inline module.
+        let inline = |text: &str| format!("#[my_macros::test]\nmod inner {{\n{text}}}\n");
+        for text in [
+            beside_a_trait("", "", ""),
+            beside_a_trait("", "", "#[cfg_attr(feature = \"x\", my_macros::test)]"),
+            inline(&beside_a_trait("", "", "")),
+        ] {
+            refused(
+                problems(&[("get_invoice", &text)]),
+                "GetInvoice::execute",
+                &text,
+            );
+        }
+        for text in [
+            beside_a_glob("", ""),
+            beside_a_glob("", "#[cfg_attr(feature = \"x\", my_macros::test)]"),
+            inline(&beside_a_glob("", "")),
+        ] {
+            refused(problems(&[("get_invoice", &text)]), "execute", &text);
+        }
+        refused(beside_a_used_glob(""), "execute", "beside_a_used_glob");
+
+        // The built-in `#[test]` still leaves its item out of each build
+        // without `test`, where it marks it: rustc 1.97.0 compiled the free
+        // `execute` under `#[cfg_attr(not(feature = "audit"), test)]` only
+        // with `audit`, where the module's `readable` is.
+        for attribute in ["#[test]", "#[cfg_attr(not(feature = \"audit\"), test)]"] {
+            let text = beside_a_glob("", attribute);
+            assert_eq!(
+                problems(&[("get_invoice", &text)]),
+                Vec::<String>::new(),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            problems(&[("get_invoice", &beside_a_trait("", "", "#[test]"))]),
+            Vec::<String>::new()
+        );
+        let text = beside_a_glob("", "#[cfg_attr(feature = \"audit\", test)]");
+        refused(problems(&[("get_invoice", &text)]), "execute", &text);
     }
 
     #[test]

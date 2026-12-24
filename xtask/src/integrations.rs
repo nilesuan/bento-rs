@@ -792,12 +792,31 @@ pub(crate) struct Condition(Predicate);
 
 impl Condition {
     /// That of an item whose attributes are `attrs`, in a crate that may
-    /// take the names that `taken` says. A `cfg` or a `cfg_attr` that the
-    /// check cannot read may keep it in some builds and not in others
-    /// ([`Predicate::Unread`]).
+    /// take the names that `taken` says: the builds known to keep it, of
+    /// which an attribute that may mark a test leaves those with `test`
+    /// ([`Kept::Known`]). A `cfg` or a `cfg_attr` that the check cannot read
+    /// may keep it in some builds and not in others ([`Predicate::Unread`]).
     pub(crate) fn of(attrs: &[syn::Attribute], taken: &Taken) -> Self {
+        Self::kept(attrs, taken, Kept::Known)
+    }
+
+    /// The builds that may keep an item whose attributes are `attrs`, in a
+    /// crate that may take the names that `taken` says, as the `within` of
+    /// [`one_always_within`] takes them: those of [`Self::of`], and any that
+    /// an attribute that may mark a test, but is not the built-in `#[test]`,
+    /// may keep it in, which are all, since what it writes is not known
+    /// ([`Kept::Possibly`]). A caller needs what it calls in each of them.
+    pub(crate) fn within(attrs: &[syn::Attribute], taken: &Taken) -> Self {
+        Self::kept(attrs, taken, Kept::Possibly)
+    }
+
+    /// That of an item whose attributes are `attrs`, as `kept` reads a test's.
+    fn kept(attrs: &[syn::Attribute], taken: &Taken, kept: Kept) -> Self {
         Self(Predicate::All(
-            attrs.iter().map(|attr| keeps(&attr.meta, taken)).collect(),
+            attrs
+                .iter()
+                .map(|attr| keeps(&attr.meta, taken, kept))
+                .collect(),
         ))
     }
 
@@ -909,12 +928,13 @@ pub(crate) fn one_always<'a>(each: impl IntoIterator<Item = &'a Condition>) -> b
     })
 }
 
-/// Whether every build without `test` that keeps an item whose condition is
-/// `within`, such as a function, keeps one of the items whose conditions
-/// are `each`, such as the versions of what it calls, as [`one_always`]
-/// tells: Rust needs what a function calls only where it compiles the
-/// function, so a caller under `#[cfg(feature = "x")]` may call a helper
-/// under it too. True wherever [`one_always`] is for `each` alone.
+/// Whether every build without `test` that may keep an item, such as a
+/// function, whose builds `within` gives ([`Condition::within`]), keeps one
+/// of the items whose conditions are `each` ([`Condition::of`]), such as the
+/// versions of what it calls, as [`one_always`] tells: Rust needs what a
+/// function calls only where it compiles the function, so a caller under
+/// `#[cfg(feature = "x")]` may call a helper under it too. True wherever
+/// [`one_always`] is for `each` alone.
 pub(crate) fn one_always_within<'a>(
     each: impl IntoIterator<Item = &'a Condition>,
     within: &Condition,
@@ -968,15 +988,36 @@ fn test() -> Predicate {
     Predicate::Option("test".to_owned(), None)
 }
 
+/// Which builds a [`Condition`] gives for an item that an attribute that may
+/// mark a test, but is not the built-in `#[test]`, marks, as `#[tokio::test]`
+/// or `#[my_macros::test]` do: such an attribute may leave the item in any
+/// build, or in none without `test`, whatever it writes. The built-in one
+/// keeps it where `test` holds, in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// Those known to keep it: those with `test`, as no build without it is
+    /// known to. A call reaches it only there, so that no call to it counts.
+    Known,
+    /// Those that may keep it: all. What it calls must be in each of them.
+    Possibly,
+}
+
 /// Where `meta`, an attribute, keeps its item, in a crate that may take the
 /// names that `taken` says: everywhere, but for a `cfg` or a `cfg_attr` that
-/// may give one, and a test's, which keeps it where `test` holds. One that
-/// the check cannot read, which rustc refuses, may keep it in some builds
-/// and not in others ([`Predicate::Unread`]).
-fn keeps(meta: &syn::Meta, taken: &Taken) -> Predicate {
+/// may give one, and a test's: the built-in `#[test]`'s keeps it where `test`
+/// holds, and another's as `kept` says. One that the check cannot read, which
+/// rustc refuses, may keep it in some builds and not in others
+/// ([`Predicate::Unread`]).
+fn keeps(meta: &syn::Meta, taken: &Taken, kept: Kept) -> Predicate {
     let path = meta.path();
-    if marks_a_test(path, taken) {
+    if is_the_test_attribute(path, taken) {
         return test();
+    }
+    if marks_a_test(path, taken) {
+        return match kept {
+            Kept::Known => test(),
+            Kept::Possibly => Predicate::Literal(true),
+        };
     }
     let cfg = is_named(path, "cfg");
     if !cfg && !is_named(path, "cfg_attr") {
@@ -999,7 +1040,7 @@ fn keeps(meta: &syn::Meta, taken: &Taken) -> Predicate {
                 cfg_attr
                     .attributes
                     .iter()
-                    .map(|meta| keeps(meta, taken))
+                    .map(|meta| keeps(meta, taken, kept))
                     .collect(),
             ),
         ]),
@@ -1250,7 +1291,7 @@ fn read(contents: &str, build: Build<'_>) -> Option<Read> {
         unread: file
             .attrs
             .iter()
-            .find(|attr| keeps(&attr.meta, &Taken::default()).unread())
+            .find(|attr| keeps(&attr.meta, &Taken::default(), Kept::Known).unread())
             .map(|attr| attr.pound_token.span.start().line),
         ..Read::default()
     };
@@ -4529,6 +4570,11 @@ cargo() {{
                 !Condition::of(&attrs, &Taken::default()).always(),
                 "{written}"
             );
+            // Nor may it keep it in such a build.
+            assert!(
+                !Condition::within(&attrs, &Taken::default()).always(),
+                "{written}"
+            );
             for build in [Build::Any, Build::Of(&configuration)] {
                 assert!(
                     attributes_in(&attrs, build, &Taken::default()).is_some(),
@@ -4579,6 +4625,9 @@ cargo() {{
                 !Condition::of(&attrs, &Taken::default()).always(),
                 "{written}"
             );
+            // The review of 1c9df1a: but every such build may keep it, so
+            // what it calls must be in each.
+            assert!(Condition::within(&attrs, &taken).always(), "{written}");
         }
         // The review of bd5e240: a name that a `use` brings in for the
         // built-in one is read as another attribute named `test`, as rustc
@@ -4604,6 +4653,7 @@ cargo() {{
             );
             assert!(!always_compiled(&attrs, &renamed), "{written}");
             assert!(!Condition::of(&attrs, &renamed).always(), "{written}");
+            assert!(Condition::within(&attrs, &renamed).always(), "{written}");
             assert!(always_compiled(&attrs, &Taken::default()), "{written}");
         }
         for written in ["#[inline]", "#[async_trait]", "#[tracing::instrument]"] {
