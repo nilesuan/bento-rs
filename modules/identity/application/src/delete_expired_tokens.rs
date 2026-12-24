@@ -91,7 +91,7 @@ mod tests {
 
     use async_trait::async_trait;
     use identity_domain::{
-        OneTimeToken, OneTimeTokenRepository, PasswordHash, TokenHash, TokenPurpose,
+        OneTimeToken, OneTimeTokenRepository, PasswordHash, SessionId, TokenHash, TokenPurpose,
     };
     use kernel::{AppError, ErrorKind, FixedClock, TimeDelta, Timestamp};
     use uuid::Uuid;
@@ -341,10 +341,12 @@ mod tests {
 
         async fn complete_reset(
             &self,
+            _: &TokenHash,
             _: Uuid,
             _: PasswordHash,
             _: Timestamp,
-        ) -> Result<(), AppError> {
+            _: Timestamp,
+        ) -> Result<Option<Vec<SessionId>>, AppError> {
             unreachable!("a sweep only deletes")
         }
 

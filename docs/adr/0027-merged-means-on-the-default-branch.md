@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-05
 - Amends [0005](0005-postgres-schema-per-module.md)
+- Amended by [0126](0126-a-modules-migrations-go-with-the-module.md): a module's migrations go with the whole module
 
 ## Context
 

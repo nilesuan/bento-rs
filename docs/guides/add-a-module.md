@@ -2,7 +2,7 @@
 
 A module is one business capability together with its data: `users`, `orders`, `billing`. This guide adds a `billing` module, which keeps invoices. A command writes it, with a name in the place of all that an invoice really holds. The steps after it say what each part is for, what to change, and what to add.
 
-First settle, in its issue, [what to decide before you build](../decide-first.md): who may use the module, what it records, what it keeps about users and for how long, what will show that it is used, and, above all, what it is called. Its schema, its resources, its actions and its error codes carry the name, and codes that have shipped never change.
+First settle, in its issue, [what to decide before you build](../decide-first.md): who may use the module, what it records, what it keeps about users and for how long, what will show that it is used, and, above all, what it is called. Its schema, its resources, its actions and its error codes carry the name, and codes that have shipped never change. The name of a module that is gone, but that a release once held, is taken ([ADR 0126](../adr/0126-a-modules-migrations-go-with-the-module.md)).
 
 ## 1. Generate it
 

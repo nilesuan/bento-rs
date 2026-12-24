@@ -1,7 +1,7 @@
 # Send telemetry to a backend
 
 The server records what it does in one way, and sends it where its settings say ([ADR 0017](../adr/0017-observability.md)):
-- **stdout** always gets the log, pretty or JSON (`LOG_FORMAT`).
+- **stdout** always gets the log, pretty or JSON (`LOG_FORMAT`). The commands that run once, such as `bento migrate`, log on **stderr** instead: their stdout holds their answer alone.
 - **OpenTelemetry** sends traces, metrics and logs over OTLP, the protocol that every observability backend takes: a collector, Grafana, Honeycomb, New Relic, Dynatrace, Datadog and others. It is the default way out, and it is off until an endpoint is set.
 - **Sentry** turns errors and panics into issues, once `SENTRY_DSN` is set.
 
