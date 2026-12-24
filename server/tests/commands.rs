@@ -15,7 +15,10 @@
 //! `serve` started together on a new database all start, and create each
 //! built-in role and policy once. A pool of
 //! no connections is refused as every command starts, with an error rather
-//! than a panic. While `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each
+//! than a panic. Behind a connection pooler that lends its connections for
+//! one transaction at a time, each command that would migrate, as most do
+//! unless told not to, stops before it takes a lock there. While
+//! `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each
 //! start that wires the modules warns so, once. With a cache server for the
 //! identity module, `serve` and `work`, which use its list of revoked
 //! tokens, warn once as they start when the server may evict keys, or does
@@ -83,7 +86,10 @@ use database::Database;
 use identity_domain::{AccessClaims, AccessTokens as _, Subject};
 use identity_infrastructure::JwtAccessTokens;
 use kernel::{TimeDelta, Timestamp};
-use platform::database::MIGRATION_LOCK;
+use platform::{
+    database::MIGRATION_LOCK,
+    testing::pooler::{Lend, Names, pooler},
+};
 use sqlx::{Connection as _, PgConnection};
 use uuid::Uuid;
 
@@ -224,6 +230,31 @@ mod binary {
             "{stderr}"
         );
         assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+
+    #[test]
+    fn a_command_that_would_migrate_through_a_pooler_stops() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let one_for_all: Lend = |_, _| 0;
+        let pooler = runtime.block_on(pooler(one_for_all, Names::KeptApart));
+        let dir = tempfile::tempdir().expect("a new directory");
+        let not_to = ("DATABASE_RUN_MIGRATIONS", "false");
+
+        for (command, env, stops) in [
+            ("migrate", &[JWT_SECRET, not_to][..], true),
+            // As most commands do by default.
+            ("serve", &[JWT_SECRET], true),
+            // These stop later: the pooler answers none of their queries.
+            ("serve", &[JWT_SECRET, not_to], false),
+            ("migrations", &[JWT_SECRET], false),
+        ] {
+            let output = run_binary_with(&[command], &pooler, dir.path(), dir.path(), env);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            let refused = stderr.contains("DATABASE_URL names a connection pooler that lends");
+            assert_eq!(refused, stops, "{command}: {stderr}");
+        }
     }
 
     #[test]

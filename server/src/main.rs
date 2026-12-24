@@ -274,11 +274,12 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
     if matches!(command, Command::Serve | Command::Work) {
         check_file_storage(config)?;
     }
-    let resources = Resources::connect(config)
+    let migrates = command.migrates(config);
+    let resources = Resources::connect(config, migrates)
         .await
         .context("connecting to the databases")?;
 
-    if command.migrates(config) {
+    if migrates {
         // Each module's migrations run on its database: the central one,
         // unless the module has one of its own.
         for (module, migrator) in migrations() {
