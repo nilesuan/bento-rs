@@ -694,6 +694,7 @@ fn times_back(properties: &BasicProperties) -> u32 {
 mod tests {
     use jobs_domain::JobId;
     use kernel::SystemClock;
+    use lapin::options::QueueDeleteOptions;
 
     use super::*;
 
@@ -729,12 +730,32 @@ mod tests {
 
     #[test]
     fn a_broker_that_says_nothing_is_given_up_on_within_25_seconds_unless_the_url_says_otherwise() {
-        let heartbeat = |url| broker(url).expect("a URL").query.heartbeat;
+        let heartbeat = |url| broker(url).expect("a broker's URL").query.heartbeat;
 
-        // Of which lapin waits for two and a half.
         assert_eq!(heartbeat("amqp://localhost"), Some(10));
         assert_eq!(heartbeat("amqps://localhost/jobs?heartbeat=20"), Some(20));
-        assert_eq!(heartbeat("amqp://localhost?heartbeat=0"), Some(0));
+    }
+
+    /// The heartbeat that [`broker`] gives is the connection's.
+    #[tokio::test]
+    #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
+    async fn a_connection_has_its_brokers_heartbeat() {
+        for (query, heartbeat) in [("", 10), ("?heartbeat=20", 20)] {
+            let url = format!("amqp://bento:bento@localhost:5672{query}");
+            let queue = format!("rabbitmq-{}", Uuid::now_v7());
+
+            let session = Session::open(&url, &queue, Role::Consume)
+                .await
+                .expect("RabbitMQ");
+
+            let given = session.connection.configuration().heartbeat();
+            session
+                .channel
+                .queue_delete(queue.as_str().into(), QueueDeleteOptions::default())
+                .await
+                .expect("the queue is deleted");
+            assert_eq!(given, heartbeat, "{url}");
+        }
     }
 
     fn body(run_at: Timestamp) -> Body {

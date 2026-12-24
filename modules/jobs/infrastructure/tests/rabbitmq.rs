@@ -338,7 +338,7 @@ mod rabbitmq {
         silence.send_replace(true);
         let given_up = tokio::time::timeout(Duration::from_secs(10), claim()).await;
 
-        assert!(given_up.expect("within 2.5 seconds").is_err());
+        assert!(given_up.expect("the claim no longer waits").is_err());
         // What comes next opens another connection.
         silence.send_replace(false);
         queue.push(&job_at(SystemClock.now())).await.expect("push");
