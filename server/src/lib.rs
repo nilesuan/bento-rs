@@ -5,15 +5,17 @@
 //! GraphQL schema, the REST API's OpenAPI document ([`openapi()`]) and the
 //! HTTP router ([`App`]), resolves the caller of
 //! each request (`auth.rs`), holds callers to the limits on requests
-//! ([`RequestLimits`]), runs background work (the job [`Worker`] and the
-//! [`Sweeper`]), and owns process concerns (configuration, startup,
-//! shutdown, health, and each request's telemetry). Modules never depend on
-//! it.
+//! ([`RequestLimits`]), sends a caller's reads to the writers just after
+//! they write (`read_your_writes.rs`), runs background work (the job
+//! [`Worker`] and the [`Sweeper`]), and owns process concerns
+//! (configuration, startup, shutdown, health, and each request's
+//! telemetry). Modules never depend on it.
 
 mod app;
 mod attempts;
 mod auth;
 mod bridges;
+mod dead_jobs;
 mod features;
 mod graphiql;
 mod graphql;
@@ -24,12 +26,15 @@ mod modules;
 mod observability;
 mod openapi;
 mod rate_limits;
+mod read_your_writes;
 mod retention;
+mod routes;
 mod serve;
 
 pub use app::{App, route_limits};
 pub use attempts::check_attempt_script;
 pub use auth::ClientIp;
+pub use dead_jobs::DeadJobs;
 pub use features::CountedFlags;
 pub use graphql::{AppSchema, Mutation, Query, build_schema};
 pub use health::{Health, Heartbeat, Running};
@@ -44,4 +49,5 @@ pub use rate_limits::{
     check_request_script,
 };
 pub use retention::{REQUEUE_INTERVAL, SWEEP_INTERVAL, Sweeper, Swept};
+pub use routes::routes;
 pub use serve::{ConnectionLimits, serve};

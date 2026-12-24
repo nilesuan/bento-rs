@@ -1,0 +1,10 @@
+    /// Deletes a tiny widget, if a policy lets you
+    /// (`warehouse:DeleteTinyWidget`). Returns true.
+    async fn delete_tiny_widget(&self, ctx: &Context<'_>, id: Uuid) -> Result<bool> {
+        self.use_cases
+            .delete_tiny_widget
+            .execute(graphql_actor(ctx), id)
+            .await
+            .map_err(graphql_error)?;
+        Ok(true)
+    }

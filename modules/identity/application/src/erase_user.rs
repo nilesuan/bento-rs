@@ -145,8 +145,8 @@ mod tests {
     use std::sync::Mutex;
 
     use identity_domain::{
-        Account, Credential, ExternalIdentityRepository, OneTimeToken, PasswordHash, TokenHash,
-        TokenPurpose, UserAccounts,
+        Account, Credential, ExternalIdentityRepository, OneTimeToken, Password, PasswordHash,
+        PasswordHasher, SessionId, TokenHash, TokenPurpose, UserAccounts,
     };
     use identity_infrastructure::InMemoryExternalIdentityRepository;
     use kernel::{Actor, ErrorKind, Timestamp};
@@ -657,11 +657,15 @@ mod tests {
 
         async fn complete_reset(
             &self,
+            hash: &TokenHash,
             user_id: Uuid,
             password: PasswordHash,
             at: Timestamp,
-        ) -> Result<(), AppError> {
-            self.inner.complete_reset(user_id, password, at).await
+            issued_since: Timestamp,
+        ) -> Result<Option<Vec<SessionId>>, AppError> {
+            self.inner
+                .complete_reset(hash, user_id, password, at, issued_since)
+                .await
         }
 
         async fn invalidate_all(
@@ -734,6 +738,88 @@ mod tests {
                 .await
                 .unwrap(),
             None
+        );
+    }
+
+    /// A hasher that, once it has started, waits while an erasure's pass
+    /// runs for `user`, as a reset's hash may wait for a slot and then take
+    /// tens of milliseconds, and checks that the pass left no password,
+    /// before it hashes.
+    struct ErasedWhileHashing {
+        inner: Arc<dyn PasswordHasher>,
+        eraser: EraseUserIdentity,
+        credentials: Arc<dyn CredentialRepository>,
+        user: Uuid,
+    }
+
+    #[async_trait]
+    impl PasswordHasher for ErasedWhileHashing {
+        async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError> {
+            self.eraser.erase_user(&erased(self.user)).await?;
+            assert_eq!(
+                self.credentials.find(self.user).await?,
+                None,
+                "the pass deleted her password"
+            );
+            self.inner.hash(password).await
+        }
+
+        async fn verify(&self, _: &str, _: &PasswordHash) -> Result<bool, AppError> {
+            unreachable!("a reset only hashes")
+        }
+
+        async fn verify_decoy(&self, _: &str) -> Result<(), AppError> {
+            unreachable!("a reset only hashes")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_whose_hash_spans_a_pass_sets_no_password() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        harness
+            .accounts
+            .request_password_reset
+            .execute(&Actor::anonymous(), "ada@example.com")
+            .await
+            .unwrap();
+        let link = harness
+            .mailer
+            .last_link("reset-password", "ada@example.com")
+            .expect("a reset link");
+        harness.users.remove(ada.user_id);
+        let identities = Arc::new(InMemoryExternalIdentityRepository::default());
+        let ports = harness.ports();
+        let reset = ResetPassword::new(&IdentityPorts {
+            passwords: Arc::new(ErasedWhileHashing {
+                inner: ports.passwords.clone(),
+                eraser: EraseUserIdentity::new(stores(&harness, &identities), REQUEST_TIMEOUT),
+                credentials: ports.credentials.clone(),
+                user: ada.user_id,
+            }),
+            ..ports.clone()
+        });
+
+        // The link is claimed, then the pass runs while the new password is
+        // hashed: it deletes her links, then her password.
+        let refused = reset
+            .execute(ResetPasswordInput {
+                token: link.clone(),
+                // Built from the run's random link: no hard-coded password.
+                password: format!("new password for {link}"),
+            })
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            refused.code(),
+            "identity.invalid_link",
+            "its link is gone, so it writes nothing"
+        );
+        assert_eq!(
+            ports.credentials.find(ada.user_id).await.unwrap(),
+            None,
+            "no password is written back for an account that is gone"
         );
     }
 }

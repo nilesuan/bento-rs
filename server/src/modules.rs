@@ -171,7 +171,8 @@ pub const BUILT_INS_REVISION: u32 = 1;
 /// principal, and deletes it. A built-in policy that is in neither the
 /// modules nor this list is left as it is, since a newer release may have
 /// installed it. Removing a module, or a policy from one: list its built-in
-/// policies here.
+/// policies here. A module's wait for a release after the one that removes
+/// it, since the release before that still needs them (ADR 0126).
 pub const RETIRED_BUILT_IN_POLICIES: &[&str] = &[];
 
 /// Every feature that the modules are releasing, each off until an admin
@@ -309,7 +310,7 @@ impl Settings {
             AuthConfig::Builtin(auth) => {
                 let jwt_secret = auth.jwt_secret.clone().context(
                     "missing required environment variable AUTH_JWT_SECRET: every command but \
-                     `migrate` signs or checks access tokens",
+                     `migrate`, `migrations` and `routes` signs or checks access tokens",
                 )?;
                 let counted_by = attempts_key(auth.attempts_key.as_deref(), &jwt_secret)?;
                 Authentication::Builtin {
@@ -1386,19 +1387,27 @@ mod tests {
         // A revocation is kept for a token's longest life and a minute.
         let entries_last = MAX_ACCESS_TOKEN_TTL + TimeDelta::minutes(1);
         let kind = identity_domain::jobs::LIST_REVOKED_TOKENS;
-        for _ in 0..1_000 {
-            let id = jobs_domain::JobId::generate();
-            // The waits after each try but the last, each as short as the
-            // job's id makes it.
-            let waited = (1..kind.max_attempts())
-                .map(|attempt| jobs_domain::retry_delay(id, attempt))
-                .fold(TimeDelta::zero(), |sum, wait| sum + wait);
-            assert!(
-                waited >= entries_last + TimeDelta::hours(1),
-                "its last try comes {waited} after its first: an hour past its \
-                 entries' time at least, for a worker whose clock is up to an hour behind"
-            );
-        }
+        // The waits after each try but the last, each as short as any job's
+        // id makes it. The id and the try shorten a wait by one of 1,024
+        // amounts, and the first 65,536 ids give each of them: the least of
+        // their waits is the least that any id gets, the worst case, with no
+        // sampling.
+        let shortest = |attempt| {
+            let waits: std::collections::BTreeSet<_> = (0..65_536)
+                .map(|id| jobs_domain::JobId::from_uuid(uuid::Uuid::from_u128(id)))
+                .map(|id| jobs_domain::retry_delay(id, attempt))
+                .collect();
+            assert_eq!(waits.len(), 1_024, "the waits after try {attempt}");
+            waits.first().copied().expect("1,024 waits")
+        };
+        let waited = (1..kind.max_attempts())
+            .map(shortest)
+            .fold(TimeDelta::zero(), |sum, wait| sum + wait);
+        assert!(
+            waited >= entries_last + TimeDelta::hours(1),
+            "its last try comes {waited} after its first for the unluckiest id: an hour past \
+             its entries' time at least, for a worker whose clock is up to an hour behind"
+        );
     }
 
     #[test]
