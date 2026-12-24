@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-22
 - Amends [0080](0080-check-that-use-cases-authorize.md)
+- Amended by [0120](0120-count-an-ask-only-when-its-answer-is-heeded.md): an ask in a closure, in what a `cfg!(…)` chooses, in `debug_assert!(…)` or another macro that may not run it, or whose answer the use case drops, no longer counts, nor does a call that a trait of the kernel, the domain or the contracts may answer first; and the entry points of a block, or that a macro may write, are refused, where this ADR passes over them.
 
 ## Context
 
