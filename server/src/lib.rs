@@ -26,6 +26,7 @@ mod jobs;
 mod modules;
 mod observability;
 mod openapi;
+mod pools;
 mod rate_limits;
 mod read_your_writes;
 mod retention;
@@ -51,6 +52,7 @@ pub use modules::{
     check_revocation_reads, check_revocation_script, job_catalog, migrations, module_names,
 };
 pub use openapi::{OPENAPI_PATH, openapi, openapi_json};
+pub use pools::report_pools;
 pub use rate_limits::{
     DEFAULT_BUCKET, RequestCounters, RequestLimits, RouteLimit, TOO_MANY_REQUESTS,
     check_request_script,
