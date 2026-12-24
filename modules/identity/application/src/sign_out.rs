@@ -3,13 +3,21 @@ use std::sync::Arc;
 use identity_domain::{RefreshTokenRepository, RefreshTokenState, TokenHash, jobs::RevocationFlow};
 use kernel::{AppError, Clock};
 
-use crate::{IdentityPorts, revocations::SessionRevocations};
+use crate::{
+    IdentityPorts,
+    refresh_tokens::{USED_BEFORE, log_used_twice},
+    revocations::SessionRevocations,
+};
 
 /// Ends the session a refresh token belongs to: its refresh tokens, and
 /// its access tokens, which stop working at once (ADR 0026). Unknown tokens
 /// are ignored, so signing out twice is fine. A token deleted once its
 /// retention period passed is unknown too (ADR 0039): signing out with it
 /// ends nothing, even while its session goes on with a newer token.
+///
+/// A token that was used before ends its session as any other does, and is
+/// logged as it is at a refresh, since someone may have a copy of it: a
+/// thief who refreshed first leaves its user such a one (ADR 0133).
 ///
 /// The refresh tokens first, which need only the database: while the list
 /// of revoked tokens cannot answer, the session can no longer refresh, the
@@ -44,14 +52,16 @@ impl SignOut {
             return Ok(());
         };
         let now = self.clock.now();
-        // Read before the change: a token of a session that has ended is
-        // revoked, as each of its tokens is.
-        let ended_before = token.state(now) == RefreshTokenState::Revoked;
-        self.refresh_tokens
+        let ended = self
+            .refresh_tokens
             .revoke_session(token.session_id(), now)
-            .await?;
+            .await;
+        // As it was found, before its session ended.
+        if token.state(now) == RefreshTokenState::Used {
+            log_used_twice(RevocationFlow::SignOut.as_str(), USED_BEFORE, &ended);
+        }
         let sessions = [token.session_id()];
-        if ended_before {
+        if !ended? {
             // By an earlier sign-out, or another flow, which listed its
             // access tokens or queued a job that lists them.
             return self.revocations.list_again(&sessions).await;
@@ -107,6 +117,20 @@ mod tests {
             harness.works(&elsewhere.access_token).await,
             "another session goes on"
         );
+    }
+
+    #[tokio::test]
+    async fn signing_out_again_with_a_token_that_was_not_used_logs_nothing() {
+        let harness = Harness::new();
+        let session = harness.sign_up("ada@example.com").await;
+        let traced = TracedWarnings::start();
+
+        for _ in 0..2 {
+            let signed_out = harness.accounts.sign_out.execute(&session.refresh_token);
+            signed_out.await.unwrap();
+        }
+
+        assert_eq!(traced.events(), []);
     }
 
     #[tokio::test]

@@ -8,6 +8,43 @@ use kernel::{AppError, Timestamp};
 
 use crate::{IdentityPorts, revocations::SessionRevocations, sessions::REVOCATION_TTL};
 
+/// How a token that comes back after its first use is known to be used
+/// twice, for the log.
+pub(crate) const USED_BEFORE: &str = "it had been used before";
+
+/// Logs that a used refresh token came back to `flow`, and the `reason` it
+/// is known to be used. `ended` is what
+/// [`revoke_session`](RefreshTokenRepository::revoke_session) answered for
+/// its session.
+///
+/// It logs that once for each session, however many requests bring its used
+/// tokens back, at once or later: whoever has one must not decide how much
+/// is logged (ADR 0133). So only the call that ended the session logs, and
+/// none does for a session that something else ended first, as a sign-out
+/// may while its token is refreshed. While the store fails, each call logs:
+/// the session may have ended though the answer was lost, and no later call
+/// would tell.
+///
+/// A caller dropped before this, as a request is when its client
+/// disconnects, it times out or its instance stops, logs nothing, and once
+/// the session has ended, no later call does.
+pub(crate) fn log_used_twice(
+    flow: &'static str,
+    reason: &'static str,
+    ended: &Result<bool, AppError>,
+) {
+    if matches!(ended, Ok(false)) {
+        return;
+    }
+    // The flow and the reason only: never the token, its session or its
+    // user.
+    tracing::warn!(
+        flow,
+        reason,
+        "a refresh token was used twice, so its session must end: someone may have a copy of it"
+    );
+}
+
 /// The refresh tokens that clients present, for the flows that only a token
 /// that works may start: refreshing its session
 /// ([`RefreshSession`](crate::RefreshSession)), and signing out of every
@@ -44,8 +81,7 @@ impl PresentedTokens {
         match token.state(now) {
             RefreshTokenState::Active => return Ok(token),
             RefreshTokenState::Used => {
-                self.end_reused(&token, now, "it had been used before")
-                    .await?;
+                self.end_reused(&token, now, USED_BEFORE).await?;
             }
             // Revoked lately: its access tokens may still work, and listing
             // them may have failed. Listing them again costs one command.
@@ -65,14 +101,8 @@ impl PresentedTokens {
 
     /// Ends the session of a used token that came back: its refresh tokens,
     /// then its access tokens, or a job that lists them once the list
-    /// answers. `reason` says how it was found to be used, for the log.
-    ///
-    /// It logs that once for each session, however many requests bring its
-    /// used tokens back, at once or later: whoever has one must not decide
-    /// how much is logged (ADR 0133). Nor does it log a token whose session
-    /// something else ended first, as a sign-out may while it is refreshed.
-    /// It does when the store fails: the session may have ended all the
-    /// same, and no later call would tell.
+    /// answers. `reason` says how it is known to be used, for the log
+    /// ([`log_used_twice`]).
     pub(crate) async fn end_reused(
         &self,
         token: &RefreshToken,
@@ -83,22 +113,18 @@ impl PresentedTokens {
             .refresh_tokens
             .revoke_session(token.session_id(), now)
             .await;
-        if !matches!(ended, Ok(false)) {
-            // The flow and the reason only: never the token, its session or
-            // its user.
-            tracing::warn!(
-                flow = self.flow,
-                reason,
-                "a refresh token was used twice, so its session ends: someone may have a copy \
-                 of it"
-            );
+        log_used_twice(self.flow, reason, &ended);
+        let sessions = [token.session_id()];
+        if !ended? {
+            // By another request, which listed its access tokens or queued a
+            // job that lists them.
+            return self.revocations.list_again(&sessions).await;
         }
-        ended?;
         self.revocations
             .revoke(
                 RevocationFlow::RefreshTokenReuse,
                 token.user_id(),
-                &[token.session_id()],
+                &sessions,
             )
             .await
     }
@@ -107,7 +133,7 @@ impl PresentedTokens {
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
-    use identity_domain::{OtherSessions, SessionId};
+    use identity_domain::{OtherSessions, RevokedTokens, SessionId};
     use kernel::ErrorKind;
     use uuid::Uuid;
 
@@ -122,8 +148,8 @@ mod tests {
     fn logged(flow: &str, reason: &str) -> Logged {
         Logged {
             level: tracing::Level::WARN,
-            message: "a refresh token was used twice, so its session ends: someone may have a \
-                      copy of it"
+            message: "a refresh token was used twice, so its session must end: someone may \
+                      have a copy of it"
                 .to_owned(),
             fields: [("flow", flow), ("reason", reason)]
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
@@ -131,19 +157,25 @@ mod tests {
         }
     }
 
+    /// Presents `token` to `flow`.
+    async fn present(accounts: &AccountUseCases, flow: &str, token: &str) -> Result<(), AppError> {
+        match flow {
+            "refresh" => accounts.refresh_session.execute(token).await.map(drop),
+            "sign_out" => accounts.sign_out.execute(token).await,
+            "sign_out_others" => accounts.sign_out_other_sessions.execute(token).await,
+            other => panic!("no flow takes a refresh token as {other}"),
+        }
+    }
+
     /// Presents `token` to `flow`, and returns the code of the refusal.
     async fn refused(accounts: &AccountUseCases, flow: &str, token: &str) -> &'static str {
-        let refused = if flow == "refresh" {
-            accounts.refresh_session.execute(token).await.map(drop)
-        } else {
-            accounts.sign_out_other_sessions.execute(token).await
-        };
+        let refused = present(accounts, flow, token).await;
         refused.expect_err("a token that does not work").code()
     }
 
     #[tokio::test]
     async fn a_token_used_twice_is_logged_once_with_the_flow_and_the_reason_alone() {
-        for flow in ["refresh", "sign_out_others"] {
+        for flow in ["refresh", "sign_out", "sign_out_others"] {
             let harness = Harness::new();
             let traced = TracedWarnings::start();
             let stolen = harness.sign_up("ada@example.com").await;
@@ -152,8 +184,11 @@ mod tests {
             assert_eq!(traced.events(), [], "each token was used once");
 
             for session in [&stolen, &stolen, &legitimate] {
-                let code = refused(&harness.accounts, flow, &session.refresh_token).await;
-                assert_eq!(code, "identity.invalid_refresh_token");
+                let presented = present(&harness.accounts, flow, &session.refresh_token).await;
+                let refused = presented.err().map(|err| err.code());
+                // Signing out succeeds with any token, and again.
+                let expected = (flow != "sign_out").then_some("identity.invalid_refresh_token");
+                assert_eq!(refused, expected, "{flow}");
             }
 
             let events = traced.events();
@@ -245,14 +280,20 @@ mod tests {
         }
     }
 
-    /// The harness's account flows, on a store that is `meanwhile`.
-    fn interrupted(harness: &Harness, meanwhile: Meanwhile) -> AccountUseCases {
+    /// The harness's account flows, on a store that is `meanwhile`, and with
+    /// `revoked` for the list of revoked tokens.
+    fn interrupted(
+        harness: &Harness,
+        meanwhile: Meanwhile,
+        revoked: Arc<dyn RevokedTokens>,
+    ) -> AccountUseCases {
         let ports = harness.ports();
         let ports = IdentityPorts {
             refresh_tokens: Arc::new(Interrupted {
                 inner: ports.refresh_tokens.clone(),
                 meanwhile,
             }),
+            revoked_tokens: revoked,
             ..ports
         };
         AccountUseCases::new(&ports, SessionSettings::default(), &harness.limits())
@@ -264,7 +305,7 @@ mod tests {
         let ada = harness.sign_up("ada@example.com").await;
         let traced = TracedWarnings::start();
 
-        let accounts = interrupted(&harness, Meanwhile::Uses);
+        let accounts = interrupted(&harness, Meanwhile::Uses, harness.ports().revoked_tokens);
         let code = refused(&accounts, "refresh", &ada.refresh_token).await;
 
         assert_eq!(code, "identity.invalid_refresh_token");
@@ -283,7 +324,7 @@ mod tests {
         let ada = harness.sign_up("ada@example.com").await;
         let traced = TracedWarnings::start();
 
-        let accounts = interrupted(&harness, Meanwhile::Ends);
+        let accounts = interrupted(&harness, Meanwhile::Ends, harness.ports().revoked_tokens);
         let code = refused(&accounts, "refresh", &ada.refresh_token).await;
 
         assert_eq!(code, "identity.invalid_refresh_token");
@@ -291,22 +332,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_call_that_ended_the_session_queues_a_job_while_the_list_refuses() {
+        for flow in ["refresh", "sign_out"] {
+            let harness = Harness::new();
+            let ada = harness.sign_up("ada@example.com").await;
+            let list = harness.refusing_writes();
+
+            // Another request ends the session just before this one would,
+            // and queues the job.
+            let accounts = interrupted(&harness, Meanwhile::Ends, list.clone());
+            let failed = present(&accounts, flow, &ada.refresh_token).await;
+
+            assert_eq!(failed.unwrap_err().kind(), ErrorKind::Internal, "{flow}");
+            assert_eq!(list.sessions().len(), 1, "it tried the list at once");
+            assert_eq!(harness.revocations_to_list(), [], "{flow}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_token_used_twice_is_logged_even_when_the_store_loses_its_answer() {
-        let harness = Harness::new();
-        let ada = harness.sign_up("ada@example.com").await;
-        let refresh = &harness.accounts.refresh_session;
-        refresh.execute(&ada.refresh_token).await.unwrap();
-        let traced = TracedWarnings::start();
+        for flow in ["refresh", "sign_out"] {
+            let harness = Harness::new();
+            let ada = harness.sign_up("ada@example.com").await;
+            let refresh = &harness.accounts.refresh_session;
+            refresh.execute(&ada.refresh_token).await.unwrap();
+            let traced = TracedWarnings::start();
 
-        let accounts = interrupted(&harness, Meanwhile::LosesTheAnswer);
-        let lost = accounts.refresh_session.execute(&ada.refresh_token).await;
-        assert_eq!(lost.unwrap_err().kind(), ErrorKind::Internal);
-        // As the client that got the 500 tries again.
-        refused(&accounts, "refresh", &ada.refresh_token).await;
+            let accounts = interrupted(
+                &harness,
+                Meanwhile::LosesTheAnswer,
+                harness.ports().revoked_tokens,
+            );
+            let lost = present(&accounts, flow, &ada.refresh_token).await;
+            assert_eq!(lost.unwrap_err().kind(), ErrorKind::Internal, "{flow}");
+            // As the client that got the 500 tries again.
+            let again = present(&accounts, flow, &ada.refresh_token).await;
+            assert!(again.is_err(), "{flow}");
 
-        assert_eq!(
-            traced.events(),
-            [logged("refresh", "it had been used before")]
-        );
+            assert_eq!(traced.events(), [logged(flow, USED_BEFORE)]);
+        }
     }
 }

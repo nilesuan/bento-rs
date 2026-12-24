@@ -1,7 +1,9 @@
 //! Counts what policies deny: how often callers ask for what they may not
 //! do, by action and kind of caller, whatever they are told: a 401, a 403,
-//! or the 404 of what someone else owns. Which caller it was, and what they
-//! acted on, no metric says (ADR 0133).
+//! or the 404 of what someone else owns. What does not exist counts as that
+//! does, since a use case asks the same about both, so that its caller
+//! cannot tell them apart. Which caller it was, and what they acted on, no
+//! metric says (ADR 0133).
 
 use std::sync::Arc;
 

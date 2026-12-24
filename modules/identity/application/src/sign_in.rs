@@ -306,11 +306,12 @@ mod tests {
             ..harness.ports()
         };
         let sign_in = SignIn::new(&ports, SessionSettings::default(), &harness.limits());
+        let guess = Uuid::now_v7().to_string();
         // As many clones as transports have one.
         let refuse = async |email| {
             let refused = sign_in
                 .clone()
-                .execute(&Actor::anonymous(), input(email, "a wrong guess"))
+                .execute(&Actor::anonymous(), input(email, &guess))
                 .await;
             assert_eq!(refused.unwrap_err().code(), "identity.invalid_credentials");
         };
