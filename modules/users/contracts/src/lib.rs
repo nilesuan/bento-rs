@@ -18,6 +18,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserSummary {
     pub id: Uuid,
+    /// Their address exactly, to send to. One that an earlier release
+    /// stored may hold a character that does not show (ADR 0127), and any
+    /// may look like another's: where people read it, show the id too.
     pub email: String,
     pub name: String,
 }

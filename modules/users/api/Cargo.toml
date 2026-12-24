@@ -19,5 +19,8 @@ utoipa.workspace = true
 utoipa-axum.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+users-domain.workspace = true
+
 [lints]
 workspace = true
