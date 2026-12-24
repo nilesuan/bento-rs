@@ -385,6 +385,7 @@ fn another_checkout_compiles_only_its_own_code() {
     for to in ["second", "third"] {
         let copied = printed(checkouts.copy("first", to)).expect("a copy");
         assert!(copied.starts_with("dependencies: 4 copied to "), "{copied}");
+        assert_eq!(copied.lines().count(), 1, "{copied}");
         assert_eq!(checkouts.compiled(to), expected);
         // What rustc and the build scripts noted is as if they ran there.
         let build = checkouts.folder.join(to).join("target/debug/build");
@@ -550,7 +551,7 @@ fn leaves_out_what_leads_back_to_the_checkout() {
     let up_to_first = format!("{out}/../../../../../../repository/first");
     checkouts.write(&format!("build/{way}/out/text.rs"), "");
     checkouts.write("build/debug/build/text.rs", "");
-    checkouts.write("build/debug/build/lib/x64/libtext.a", "");
+    checkouts.write("build/debug/build/out/x64/libtext.a", "");
     // What a C compiler noted is not rustc's, and what it compiled not text.
     checkouts.write(&format!("build/{way}/out/text.d"), "text.h:\n");
     fs::write(format!("{out}/text.o"), [0xff]).expect("a file");
@@ -559,6 +560,7 @@ fn leaves_out_what_leads_back_to_the_checkout() {
     let copies = |text: &str| {
         let copied = copy().expect(text);
         assert!(copied.starts_with("dependencies: 1 copied to "), "{copied}");
+        assert!(!copied.contains("left out: "), "{copied}");
         let to = checkouts.folder.join("repository/second/target");
         let ways = fs::read_dir(to.join("debug/build/fetched")).expect("the package");
         let ways = ways.map(|way| way.expect("a folder").file_name().display().to_string());
@@ -645,7 +647,7 @@ fn leaves_out_what_leads_back_to_the_checkout() {
         // goes three folders up from its own.
         (
             &told,
-            format!("cargo::rustc-link-arg={build}/debug/build/lib/x64/libtext.a\n"),
+            format!("cargo::rustc-link-arg={build}/debug/build/out/x64/libtext.a\n"),
             format!("cargo::rustc-link-arg={out}/text.o\n"),
         ),
         (
@@ -701,6 +703,19 @@ fn leaves_out_what_leads_back_to_the_checkout() {
     checkouts.write(other, &gone);
     refuses("no version in use", leaves_out);
     checkouts.write(other, &source(&shared));
+    // After a month without a build, that is so of nearly every package.
+    checkouts.write("build/debug/build/unused/0123/out/unused.d", &gone);
+    let copied = copy().expect("the package that is not gone");
+    for expected in [
+        "dependencies: 1 copied to ",
+        "\nleft out: 1 whose source is gone, ",
+        "run `cargo fetch` in it, `cargo clean` in ../second, and ",
+    ] {
+        assert!(copied.contains(expected), "no {expected:?} in {copied}");
+    }
+    for folder in ["build/debug/build/unused", "repository/second/target"] {
+        fs::remove_dir_all(checkouts.folder.join(folder)).expect("remove the folder");
+    }
 
     // Neither what a build that stopped left, nor what another program did, is
     // in the way.
@@ -710,6 +725,12 @@ fn leaves_out_what_leads_back_to_the_checkout() {
     }
     checkouts.write("build/debug/build/.DS_Store", "");
     copies("what is not a build");
+    // Nor is a build script that removed the folder that Cargo gave it. A link
+    // in its place may lead to the checkout.
+    fs::remove_dir_all(&out).expect("remove the folder");
+    copies("no folder");
+    symlink(&first, &out).expect("a link");
+    refuses("a link in its place", leaves_out);
 
     // The checkout or its build folder has moved, or is a copy of another's.
     for elsewhere in [

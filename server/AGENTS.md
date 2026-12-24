@@ -65,7 +65,6 @@ tests/support/         what the tests that run the binary share: a database of t
 | List the jobs that died, or show, retry or delete one | `cargo run -p server -- dead-jobs list`, or `dead-jobs show <id>`, `retry <id>` or `delete <id>` |
 | Set who a feature is on for (`'{}'`: no one) | `cargo run -p server -- set-rollout orders:Reorder '{"percent": 10}'` |
 | Fill an empty development database | `SEED_PASSWORD='<password>' cargo run -p server -- seed` |
-| Update `openapi.json`, once a REST route or wire type changes | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi` |
 | Update `built-ins.json`, once `BUILT_INS_REVISION` is raised | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api built_ins` |
 | Read the emails the server sent | <http://localhost:8025> (Mailpit, started by `docker compose up -d`) |
 | See the traces, metrics and logs | `docker compose --profile observability up -d`, run the server with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318`, then open Grafana at <http://localhost:3001> |

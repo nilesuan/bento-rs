@@ -167,6 +167,14 @@ fn copy_dependencies(root: &Path, checkout: &str) -> ExitCode {
                 copied.to.display(),
                 copied.bytes as f64 / 1e9
             );
+            if copied.gone > 0 {
+                println!(
+                    "left out: {} whose source is gone, since Cargo deletes what nothing has used \
+                     for a month. If this checkout still uses them, run `cargo fetch` in it, \
+                     `cargo clean` in {checkout}, and then this again.",
+                    copied.gone
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {

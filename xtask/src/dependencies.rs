@@ -48,6 +48,8 @@ pub struct Copied {
     pub to: PathBuf,
     /// How many packages it copied.
     pub packages: usize,
+    /// How many it left out for no reason but that their source is gone.
+    pub gone: usize,
     /// How many bytes their files hold.
     pub bytes: u64,
 }
@@ -94,12 +96,17 @@ pub fn copy(from: &Path, to: &Path) -> Result<Copied, String> {
     }
     let _reading = lock(&from.build_directory, File::try_lock_shared)?;
     let first = First::new(&from)?;
-    let mut packages = 0;
+    let (mut packages, mut gone) = (0, 0);
     let mut ways = Vec::new();
     for package in folders(&first.compiled)? {
-        let to_copy = ways_to_copy(&package, &first)?;
-        packages += usize::from(!to_copy.is_empty());
-        ways.extend(to_copy);
+        match usable(&package, &first)? {
+            Usable::Ways(to_copy) => {
+                packages += 1;
+                ways.extend(to_copy);
+            }
+            Usable::Gone => gone += 1,
+            Usable::No => {}
+        }
     }
     if ways.is_empty() {
         return Err(nothing_to_copy);
@@ -145,6 +152,7 @@ pub fn copy(from: &Path, to: &Path) -> Result<Copied, String> {
     Ok(Copied {
         to: to.build_directory,
         packages,
+        gone,
         bytes,
     })
 }
@@ -180,8 +188,9 @@ impl First {
                 }
                 // Where Cargo had a build script write:
                 // `<build folder>/debug/build/<package>/<way>/out`.
+                // The script may have removed it, or put a link in its place.
                 let given = PathBuf::from(read(&given)?);
-                if real(&given) != way.join("out") {
+                if given.parent().map(real).as_ref() != Some(&way) {
                     return Err(format!(
                         "what is in {} was compiled elsewhere: a build script ran for {}, and \
                          what it told Cargo may lead there. Run `cargo clean` in {}, and build \
@@ -276,10 +285,21 @@ fn repository(workspace: &Path) -> Vec<PathBuf> {
     vec![repository.to_owned(), real(&git.join(shared.trim()))]
 }
 
+/// What another checkout can use of a package, as if it had compiled that
+/// itself.
+enum Usable {
+    /// The folder of each way that it can use.
+    Ways(Vec<PathBuf>),
+    /// Nothing, for no reason but that the source is gone.
+    Gone,
+    /// Nothing.
+    No,
+}
+
 /// What another checkout can use of `package`, the folder of one package in
-/// [`COMPILED`], as if it had compiled that itself: the folder of each such way.
+/// [`COMPILED`].
 ///
-/// None when a file that the package was compiled from is one that the other
+/// Nothing when a file that the package was compiled from is one that the other
 /// has its own of. Rustc and the build scripts tell: each package in a folder
 /// of the checkout is, one of the workspace's own or one that stands in for a
 /// dependency, by a `[patch]` or a `paths` override, and so is a dependency
@@ -291,10 +311,11 @@ fn repository(workspace: &Path) -> Vec<PathBuf> {
 ///
 /// A way whose source is gone is left out alone. Cargo deletes the source of a
 /// version that nothing has used for a month, and leaves what it compiled of
-/// it here, beside what it compiled of the version in use.
-fn ways_to_copy(package: &Path, first: &First) -> Result<Vec<PathBuf>, String> {
+/// it here, beside what it compiled of the version in use. After a month
+/// without a build, that is so of nearly every package.
+fn usable(package: &Path, first: &First) -> Result<Usable, String> {
     let mut ways = Vec::new();
-    let mut has_sources = false;
+    let (mut has_sources, mut is_gone) = (false, false);
     for way in folders(package)? {
         if way.join("run").is_dir() {
             // `cargo::rerun-if-changed=<path>`, `cargo::rustc-flags=-L <path>`.
@@ -303,7 +324,7 @@ fn ways_to_copy(package: &Path, first: &First) -> Result<Vec<PathBuf>, String> {
                 && read(&told)?.lines().any(|line| first.is_named_in(line))
                 || holds_one_of(&way.join("out"), &first.texts)?;
             if leads_back {
-                return Ok(Vec::new());
+                return Ok(Usable::No);
             }
         }
         let mut sources = Vec::new();
@@ -312,7 +333,7 @@ fn ways_to_copy(package: &Path, first: &First) -> Result<Vec<PathBuf>, String> {
                 if line.starts_with('#') {
                     // `# env-dep:NAME=value`, for each `env!("NAME")`.
                     if first.is_named_in(line) {
-                        return Ok(Vec::new());
+                        return Ok(Usable::No);
                     }
                 } else if let Some(source) = line.strip_suffix(':') {
                     sources.push(PathBuf::from(source));
@@ -326,14 +347,20 @@ fn ways_to_copy(package: &Path, first: &First) -> Result<Vec<PathBuf>, String> {
             .iter()
             .any(|source| source.is_relative() || first.owns(source))
         {
-            return Ok(Vec::new());
+            return Ok(Usable::No);
         }
         if sources.iter().all(|source| source.exists()) {
             has_sources |= !sources.is_empty();
             ways.push(way);
+        } else {
+            is_gone = true;
         }
     }
-    Ok(if has_sources { ways } else { Vec::new() })
+    Ok(match (has_sources, is_gone) {
+        (true, _) => Usable::Ways(ways),
+        (false, true) => Usable::Gone,
+        (false, false) => Usable::No,
+    })
 }
 
 /// What rustc wrote for `make` of what it compiled in `way`: each file that it
@@ -350,24 +377,25 @@ fn dep_info(way: &Path) -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
-/// Whether a file in `folder`, at any depth, holds one of `texts`, or is a
-/// link, which may lead anywhere.
-fn holds_one_of(folder: &Path, texts: &BTreeSet<String>) -> Result<bool, String> {
-    for entry in entries(folder)? {
-        let entry = entry.path();
-        let found = if entry.is_symlink() {
-            true
-        } else if entry.is_dir() {
-            holds_one_of(&entry, texts)?
-        } else {
-            let text = read(&entry)?;
-            texts.iter().any(|path| text.contains(path))
-        };
-        if found {
-            return Ok(true);
-        }
+/// Whether `path`, or what is in it at any depth, is a file that holds one of
+/// `texts`, or a link, which may lead anywhere. Not when nothing is there.
+fn holds_one_of(path: &Path, texts: &BTreeSet<String>) -> Result<bool, String> {
+    if path.is_symlink() {
+        return Ok(true);
     }
-    Ok(false)
+    if path.is_dir() {
+        for entry in entries(path)? {
+            if holds_one_of(&entry.path(), texts)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if !path.exists() {
+        return Ok(false);
+    }
+    let text = read(path)?;
+    Ok(texts.iter().any(|path| text.contains(path)))
 }
 
 /// Copies the folder `from` to `to`, and returns how many bytes its files
