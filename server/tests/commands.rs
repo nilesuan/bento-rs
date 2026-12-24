@@ -390,11 +390,11 @@ mod binary {
         assert!(migrated.status.success(), "{stderr}");
         assert_eq!(listed(&migrated), all_at("applied"));
 
-        // As the build before an upgrade finds it: `files` holds a
+        // As the build before an upgrade finds it: `access` holds a
         // migration of a later one.
         execute(
             &database,
-            "INSERT INTO files._sqlx_migrations
+            "INSERT INTO access._sqlx_migrations
                  (version, description, success, checksum, execution_time)
              VALUES (99990101000000, 'of a later build', true, 'a checksum', 1)",
         );
@@ -402,19 +402,22 @@ mod binary {
         let stderr = String::from_utf8_lossy(&upgraded.stderr);
         assert_eq!(upgraded.status.code(), Some(1), "{stderr}");
         assert!(
-            stderr.contains("`bento migrate` would refuse the migrations of files:"),
+            stderr.contains("`bento migrate` would refuse the migrations of access:"),
             "{stderr}"
         );
         // It lists every module's all the same.
         let lists = listed(&upgraded);
         assert_eq!(lists.len(), all_at("applied").len() + 1);
-        let later = ["files", "99990101000000", "not in this build", ""].map(str::to_owned);
+        let later = ["access", "99990101000000", "not in this build", ""].map(str::to_owned);
         assert!(lists.contains(&later), "{lists:#?}");
         // And `migrate` does refuse them.
         let migrate = run(&["migrate"]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
         assert_eq!(migrate.status.code(), Some(1), "{stderr}");
-        assert!(stderr.contains("the files module's migrations"), "{stderr}");
+        assert!(
+            stderr.contains("the access module's migrations"),
+            "{stderr}"
+        );
     }
 
     #[test]
@@ -855,9 +858,10 @@ mod binary {
             &database,
             "INSERT INTO jobs.dead_jobs
                  (id, kind, payload, attempts, enqueued_at, died_at, error)
-             VALUES ('01a23e7c-fcbf-77c7-b536-cd57d9f17e3f', 'files:DeleteContent',
-                 '{\"key\":\"../etc\"}', 1, now(), '2026-12-09T09:48:11Z',
-                 'job.invalid_payload: \"../etc\" is not the key of a file''s content')",
+             VALUES ('01a23e7c-fcbf-77c7-b536-cd57d9f17e3f', 'notifications:SendEmail',
+                 '{}', 1, now(), '2026-12-09T09:48:11Z',
+                 'job.invalid_payload: the payload of this notifications:SendEmail job \
+                  cannot be read: missing field `notification` at line 1 column 2')",
         );
 
         let list = run(&["dead-jobs", "list"], &outage);
@@ -869,7 +873,7 @@ mod binary {
         assert_eq!(
             stdout_lines(&list),
             [format!(
-                "{NOBODY}\tfiles:DeleteContent\t1\t2026-12-09T09:48:11Z\tjob.invalid_payload"
+                "{NOBODY}\tnotifications:SendEmail\t1\t2026-12-09T09:48:11Z\tjob.invalid_payload"
             )]
         );
 

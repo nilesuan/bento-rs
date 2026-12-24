@@ -11,6 +11,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use server::build_schema;
 use sha2::{Digest, Sha256};
 
 use crate::support::TestApp;
@@ -374,10 +375,13 @@ async fn introspect(app: &TestApp, query: &str) -> Value {
     response.body
 }
 
-/// The name of each type that `server/schema.graphql` defines.
-fn defined_types() -> Vec<String> {
-    let snapshot = parse_schema(include_str!("../../schema.graphql")).expect("the snapshot parses");
-    snapshot
+/// The name of each type that the schema of `app` defines, by its SDL, which
+/// `server/schema.graphql` keeps. That file may still name a type that is
+/// gone, while `UPDATE_SNAPSHOTS` rewrites it.
+fn defined_types(app: &TestApp) -> Vec<String> {
+    let sdl = build_schema(app.modules(), false).sdl();
+    let schema = parse_schema(sdl).expect("the schema parses");
+    schema
         .definitions
         .into_iter()
         .filter_map(|definition| match definition {
@@ -439,7 +443,7 @@ async fn graphiql_reads_the_schema_with_the_query_its_page_sends() {
         .iter()
         .filter_map(|definition| definition["name"].as_str())
         .collect();
-    let missing: Vec<String> = defined_types()
+    let missing: Vec<String> = defined_types(&app)
         .into_iter()
         .filter(|name| !types.contains(name.as_str()))
         .collect();
