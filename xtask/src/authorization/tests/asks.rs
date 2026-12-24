@@ -1568,6 +1568,8 @@ fn a_refusal_goes_on_from_a_branch_that_only_reads_and_logs_however_it_does() {
          break;\n            }",
         "while self.late {}",
         "loop {\n                warn!(%refused);\n                break;\n            }",
+        "for owner in &self.owners {\n                warn!(%owner);\n                \
+         continue;\n            }",
         // What it works out, in whatever way.
         "let kind = match refused.kind() {\n                Late => \"late\",\n                _ \
          if self.late => \"too late\",\n                _ => \"denied\",\n            \
@@ -1576,6 +1578,8 @@ fn a_refusal_goes_on_from_a_branch_that_only_reads_and_logs_however_it_does() {
         "let line = {\n                let owner = self.owner;\n                (owner, \
          id)\n            };\n            warn!(?line);",
         "let line = unsafe { self.line };\n            warn!(line);",
+        "let kind = loop {\n                break refused.kind();\n            };\n            \
+         warn!(kind);",
         "let code = refused.code() as u32;\n            warn!(code);",
         "let line = (id, refused.kind(), !self.late, -id, *id);\n            warn!(?line);",
         "let line = [id, 0];\n            warn!(?line);",
@@ -1622,6 +1626,8 @@ fn a_refusal_goes_on_from_a_branch_that_only_reads_and_logs_however_it_does() {
         "for owner in &self.owners {\n                return Err(refused);\n            }",
         "'all: for owner in &self.owners {\n                for one in owner \
          {\n                    continue 'all;\n                }\n            }",
+        "'all: for owner in &self.owners {\n                for one in owner \
+         {\n                    break 'all;\n                }\n            }",
         "while visible.remove(&id) {}",
         "while self.late {\n                visible.remove(&id);\n            }",
         "loop {\n                visible.remove(&id);\n            }",
@@ -1634,6 +1640,7 @@ fn a_refusal_goes_on_from_a_branch_that_only_reads_and_logs_however_it_does() {
          \"late\",\n                _ => return Err(refused),\n            };",
         "let kind = if self.late { self.kind(id) } else { self.kind(0) };",
         "let kind = if visible.remove(&id) { \"late\" } else { \"denied\" };",
+        "let kind = loop {\n                break self.kind(id);\n            };",
         "let line = {\n                visible.remove(&id);\n                id\n            };",
         "let line = unsafe { self.line(id) };",
         "let code = self.code(id) as u32;",
@@ -1707,6 +1714,7 @@ fn an_ask_is_dropped_where_a_refused_caller_gets_what_an_allowed_one_does() {
         ("Ok(vec![id])", "Ok(vec![id])", true),
         ("Ok(vec![id])", "Ok(vec![0])", false),
         ("Ok(vec![id])", "Ok(vec![])", false),
+        ("Ok(format!(\"{id}\"))", "Ok(format_args!(\"{id}\"))", false),
         ("Ok(Order { id, late })", "Ok(Order { id, late })", true),
         (
             "Ok(Order { id, late })",
@@ -1796,6 +1804,13 @@ fn an_ask_is_dropped_where_a_refused_caller_gets_what_an_allowed_one_does() {
              Ok(None),\n            Err(_) => Ok(None),\n        }",
             true,
         ),
+        // What a statement does, with or without a `;` after it.
+        (
+            "if let Err(refused) = ASKED {\n            if self.late {\n                \
+             visible.clear()\n            } else {\n                visible.reset()\n            \
+             }\n            Ok(order)\n        } else {\n            Ok(order)\n        }",
+            false,
+        ),
         // Where a `?` takes it, only an error is told from it.
         (
             "match ASKED {\n            Ok(()) => Ok(()),\n            Err(refused) => \
@@ -1804,6 +1819,11 @@ fn an_ask_is_dropped_where_a_refused_caller_gets_what_an_allowed_one_does() {
         ),
         (
             "if ASKED.is_ok() { Ok(()) } else { Err(Denied) }?;\n        LOADED",
+            false,
+        ),
+        (
+            "let denied = Err(late());\n        match ASKED {\n            Ok(()) => \
+             Ok(()),\n            Err(_) => denied,\n        }?;\n        LOADED",
             false,
         ),
         (
@@ -1877,6 +1897,11 @@ fn an_ask_is_dropped_where_a_refused_caller_gets_what_an_allowed_one_does() {
         (
             "match ASKED {\n            Ok(()) => Ok(()),\n            Err(refused) => \
              Err(refused),\n        };\n        LOADED",
+            true,
+        ),
+        (
+            "let _ = match ASKED {\n            Ok(()) => Ok(self.owner?),\n            \
+             Err(refused) => Err(refused),\n        };\n        LOADED",
             true,
         ),
         (
@@ -2395,6 +2420,17 @@ fn a_call_of_a_function_that_answers_a_refusal_with_an_ok_counts_only_where_that
           }\n            LOADED\n        }\n        .await",
             false,
         ),
+        (
+            "if ASKED.is_err() {\n            let owner = self.owner?;\n            \
+             warn!(%owner);\n            return Ok(());\n        }\n        LOADED",
+            false,
+        ),
+        (
+            "if ASKED.is_err() {\n            return match self.late {\n                true => \
+             return Ok(()),\n                false => Err(late()),\n            };\n        \
+             }\n        LOADED",
+            false,
+        ),
         // One that ends with it, or whose caller learns of it as an error.
         ("ASKED", true),
         ("ASKED?;\n        LOADED", true),
@@ -2430,6 +2466,29 @@ fn a_call_of_a_function_that_answers_a_refusal_with_an_ok_counts_only_where_that
             "if let Err(refused) = ASKED {\n            self.later(async {\n                return \
           Ok(());\n            });\n            return Err(refused);\n        }\n        \
           LOADED",
+            true,
+        ),
+        (
+            "let denied = Err(late());\n        match ASKED {\n            Ok(()) => \
+             LOADED,\n            Err(_) => denied,\n        }",
+            true,
+        ),
+        // Or that looks itself at the `Ok(…)` which it gives where it is one.
+        (
+            "let late = match ASKED {\n            Ok(()) => Ok(false),\n            Err(_) => \
+             Ok(true),\n        }?;\n        answer(late)",
+            true,
+        ),
+        (
+            "let seen = async {\n            if ASKED.is_err() {\n                return \
+             Ok(false);\n            }\n            Ok(true)\n        }\n        \
+             .await?;\n        answer(seen)",
+            true,
+        ),
+        (
+            "let mut errors = vec![late()];\n        let _ = match ASKED {\n            Ok(()) => \
+             {\n                errors.clear();\n                Ok(())\n            \
+             }\n            Err(_) => Ok(()),\n        };\n        answer(errors)",
             true,
         ),
         // One of two asks, of which either will do.
@@ -3039,6 +3098,15 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
             ),
             true,
         ),
+        (
+            format!(
+                "if let Err(refused) = {ASK} {{\n            self.record(match self.kind \
+                 {{\n                Late => return Err(late()),\n                kind => \
+                 kind,\n            }});\n            return Err(refused);\n        }}\n        \
+                 {find}"
+            ),
+            true,
+        ),
         // What a closure, an `async` block or an item holds comes out of it.
         (
             format!(
@@ -3049,6 +3117,10 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
                  0;\n                }}\n                line()\n            }};\n            \
                  return Err(hide(refused, first, later, line));\n        }}\n        {find}"
             ),
+            true,
+        ),
+        (
+            format!("let hides = |id| self.hide(id);\n        {ASK}?;\n        {find}.map(hides)"),
             true,
         ),
         // One that does something with it may answer anything.
@@ -3075,6 +3147,15 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
                  let owner = match self.owner(one) {{\n                    Some(owner) => \
                  owner,\n                    None => break,\n                }};\n                \
                  return Err(hide(refused, owner));\n            }}\n        }}\n        {find}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "if let Err(refused) = {ASK} {{\n            self.record(match self.kind \
+                 {{\n                Late => return self.hidden(id).await,\n                kind \
+                 => kind,\n            }});\n            return Err(refused);\n        \
+                 }}\n        {find}"
             ),
             false,
         ),

@@ -4540,21 +4540,17 @@ impl Calls<'_> {
                 read(&looped.cond).then(self.ways_in(&looped.body, Place::LOOPED))
             }
             Expr::Loop(looped) => self.ways_in(&looped.body, Place::LOOPED),
-            Expr::Break(out) if place.looped && out.label.is_none() && out.expr.is_none() => {
-                Ways::on()
+            Expr::Break(out) if place.looped && out.label.is_none() => {
+                out.expr.as_deref().map_or_else(Ways::on, read)
             }
             Expr::Continue(on) if place.looped && on.label.is_none() => Ways::on(),
             Expr::Return(returned) => {
-                let answered = place.with(Some(Fate {
-                    other: Heed::Ends,
-                    ..self.block
-                }));
-                let given = returned.expr.as_ref();
+                let answered = place.with(Some(self.block));
+                let given = returned.expr.as_deref();
                 given
                     .map_or_else(Ways::on, |given| self.ways(given, answered))
                     .out()
             }
-            Expr::Try(tried) if is_an_error(&tried.expr) => Ways::failing(self.block.error),
             Expr::Try(tried) => {
                 // It goes on with what that holds otherwise.
                 let other = if place.drops() {
@@ -4596,8 +4592,10 @@ impl Calls<'_> {
     fn gives(&self, expr: &syn::Expr, place: Place) -> Ways {
         let mut ways = Ways::on();
         let Some(fate) = place.fate else { return ways };
+        // Anything but an `Ok(…)` may be an error.
         let ok = given_to("Ok", expr).is_some();
-        if (if ok { fate.other } else { fate.whole() }) != Heed::Drops {
+        let given = if ok { fate.other } else { fate.error };
+        if given != Heed::Drops {
             ways.goes_on = BTreeSet::from([spelled(expr)]);
         }
         // Of an `Ok(…)` with which it ends, or of which it looks at the error
@@ -7595,6 +7593,10 @@ pub fn not_async(actor: &Actor) -> bool {
                  {LOAD},\n        }}"
             ),
             format!(
+                "match self.skip {{\n            skip @ Some(readable) => {call},\n            None => \
+                 {LOAD},\n        }}"
+            ),
+            format!(
                 "for readable in self.skips.iter() {{\n            {call}?;\n        }}\n        {LOAD}"
             ),
             format!(
@@ -7615,6 +7617,7 @@ pub fn not_async(actor: &Actor) -> bool {
             format!(
                 "let readable = skip;\n        match id {{\n            0 => skip(id),\n            one => skip(one),\n        }}\n        {call}"
             ),
+            format!("let readable = skip;\n        let later = |one| skip(one);\n        {call}"),
         ] {
             let found = with_lookup("use crate::lookup::readable;", &body);
             assert_eq!(found.len(), 1, "{body}");
