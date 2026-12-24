@@ -288,8 +288,7 @@ impl Unseen<'_> {
 pub(super) fn over_the_authorizer(block: &syn::ItemImpl, names: &Names) -> Option<String> {
     let (_, path, _) = block.trait_.as_ref()?;
     let name = name_of(&path.segments.last()?.ident);
-    let over = names_a_parameter(&block.self_ty, &block.generics)
-        || names.may_be_the_authorizer(&block.self_ty);
+    let over = names.may_be_the_authorizer(&block.self_ty, &block.generics);
     (over && name != AUTHORIZER).then_some(name)
 }
 
@@ -436,23 +435,4 @@ pub(super) fn traits<'a>(
         }
     }
     walk.traits
-}
-
-/// Whether `ty`, the type of an `impl` whose generics are `generics`, names
-/// one of its type parameters, as `T`, `&T` and `Arc<T>` do.
-fn names_a_parameter(ty: &syn::Type, generics: &syn::Generics) -> bool {
-    struct Paths(BTreeSet<String>);
-    impl<'ast> Visit<'ast> for Paths {
-        fn visit_type_path(&mut self, ty: &'ast syn::TypePath) {
-            if let Some(ident) = ty.path.get_ident() {
-                self.0.insert(name_of(ident));
-            }
-            syn::visit::visit_type_path(self, ty);
-        }
-    }
-    let mut paths = Paths(BTreeSet::new());
-    paths.visit_type(ty);
-    generics
-        .type_params()
-        .any(|parameter| paths.0.contains(&name_of(&parameter.ident)))
 }

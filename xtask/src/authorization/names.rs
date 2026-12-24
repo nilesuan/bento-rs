@@ -430,12 +430,36 @@ impl Names {
         names
     }
 
-    /// Whether `ty` may be the kernel's `Authorizer`, or a pointer to it, by
-    /// a name of it anywhere in it.
-    pub(super) fn may_be_the_authorizer(&self, ty: &syn::Type) -> bool {
-        of_type(ty)
-            .iter()
-            .any(|name| name == AUTHORIZER || holds(&self.may_be_it, name))
+    /// Whether `ty`, the type of an `impl` whose generics are `generics`, may
+    /// be the kernel's `Authorizer`, or a pointer to it: by one of its type
+    /// parameters, which may be any type, or by a name that may lead there,
+    /// anywhere in it but in what a type of the workspace's own is given. That
+    /// is no such pointer, whatever it holds, as `Retrying<T>`.
+    pub(super) fn may_be_the_authorizer(&self, ty: &syn::Type, generics: &syn::Generics) -> bool {
+        struct Leads<'a> {
+            names: &'a Names,
+            parameters: BTreeSet<String>,
+            found: bool,
+        }
+        impl<'ast> Visit<'ast> for Leads<'_> {
+            fn visit_path(&mut self, path: &'ast syn::Path) {
+                let last = path.segments.last();
+                let name = last.map_or(String::new(), |last| name_of(&last.ident));
+                self.found |= self.parameters.contains(&name)
+                    || name == AUTHORIZER
+                    || holds(&self.names.may_be_it, &name);
+                if !self.names.declares(&name) {
+                    syn::visit::visit_path(self, path);
+                }
+            }
+        }
+        let mut leads = Leads {
+            names: self,
+            parameters: type_parameters([generics]),
+            found: false,
+        };
+        leads.visit_type(ty);
+        leads.found
     }
 
     /// Whether `name` is that of a struct, an enum or a union of the crate,

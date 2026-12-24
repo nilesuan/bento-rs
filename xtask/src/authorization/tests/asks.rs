@@ -1549,6 +1549,509 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
 }
 
 #[test]
+fn a_refusal_goes_on_from_a_branch_that_only_reads_and_logs_however_it_does() {
+    // What a branch for a refusal does before it comes to its end.
+    let refused = |within: &str| {
+        format!("if let Err(refused) = {ASK} {{\n            {within}\n        }}\n        {LOAD}")
+    };
+    for within in [
+        // What a release build skips.
+        "debug_assert!(false, \"{refused}\");",
+        "debug_assert_eq!(id, 0, \"{refused}\");",
+        "std::debug_assert_ne!(id, 0);",
+        // A loop, as if it ran.
+        "for owner in &self.owners {\n                warn!(%owner);\n            }",
+        "for owner in self.owners() {}",
+        "for owner in &self.owners {\n                if owner.late {\n                    \
+         continue;\n                }\n                warn!(%owner);\n            }",
+        "while let Some(owner) = self.owner {\n                debug!(%owner);\n                \
+         break;\n            }",
+        "while self.late {}",
+        "loop {\n                warn!(%refused);\n                break;\n            }",
+        // What it works out, in whatever way.
+        "let kind = match refused.kind() {\n                Late => \"late\",\n                _ \
+         if self.late => \"too late\",\n                _ => \"denied\",\n            \
+         };\n            warn!(kind);",
+        "let kind = if self.late { \"late\" } else { \"denied\" };\n            warn!(kind);",
+        "let line = {\n                let owner = self.owner;\n                (owner, \
+         id)\n            };\n            warn!(?line);",
+        "let line = unsafe { self.line };\n            warn!(line);",
+        "let code = refused.code() as u32;\n            warn!(code);",
+        "let line = (id, refused.kind(), !self.late, -id, *id);\n            warn!(?line);",
+        "let line = [id, 0];\n            warn!(?line);",
+        "let line = [id; 2];\n            warn!(?line);",
+        "let line = self.names[0];\n            warn!(line);",
+        "let line = &self.names[id..];\n            warn!(line);",
+        "let line = &self.names[..=id];\n            warn!(line);",
+        "let line = Line { id, ..self.line };\n            warn!(?line);",
+        "let line = Some(Line(id, refused));\n            warn!(?line);",
+        "let line = vec![id];\n            warn!(?line);",
+        "let line = std::format_args!(\"{id}\").to_string();\n            warn!(line);",
+        "let late = matches!(refused, Late(_));\n            warn!(late);",
+        "let later = async { self.record(id).await };\n            let hides = |id| \
+         self.hide(id);\n            drop((later, hides));",
+        "id;",
+        "();",
+        // What does something else there, or ends with an error, only on some way.
+        "let kind = match refused.kind() {\n                Late => \
+         self.kind(id),\n                _ => \"denied\",\n            };",
+        "let kind = match refused.kind() {\n                Late if visible.remove(&id) => \
+         \"late\",\n                _ => \"denied\",\n            };",
+        "let kind = if self.late { self.kind(id) } else { \"denied\" };",
+        "let kind = if self.late { \"late\" } else { self.kind(id) };",
+        "let Some(owner) = self.owner else {\n                return Ok(());\n            };",
+        "let owner = self.owner?;\n            warn!(%owner);",
+        "let Some(owner) = self.owner else {\n                return Err(refused);\n            \
+         };\n            warn!(%owner);",
+        "let late = self.late && {\n                warn!(%refused);\n                \
+         self.quiet\n            };",
+        "let owner = self.owner()?;\n            warn!(%owner);",
+        "match refused.kind() {\n                Late => Ok(()),\n                _ => \
+         Err(refused),\n            }?;",
+        "let late = if self.late { Ok(true) } else { Err(refused) }?;\n            warn!(late);",
+    ] {
+        assert_refused("", &refused(within), LOAD);
+    }
+    for within in [
+        // By what may stop it, or do something else, in any part of those.
+        "assert!(self.late, \"{refused}\");",
+        "for owner in &self.owners {\n                visible.remove(owner);\n            }",
+        "for owner in self.owners(id) {}",
+        "for owner in &self.owners {\n                if visible.remove(owner) \
+         {\n                    break;\n                }\n            }",
+        "for owner in &self.owners {\n                return Err(refused);\n            }",
+        "'all: for owner in &self.owners {\n                for one in owner \
+         {\n                    continue 'all;\n                }\n            }",
+        "while visible.remove(&id) {}",
+        "while self.late {\n                visible.remove(&id);\n            }",
+        "loop {\n                visible.remove(&id);\n            }",
+        "loop {\n                return Err(refused);\n            }",
+        "let kind = match self.kind(id) {\n                Late => \"late\",\n                _ \
+         => \"denied\",\n            };",
+        "let kind = match refused.kind() {\n                Late => \
+         self.kind(id),\n                _ => return Err(refused),\n            };",
+        "let kind = match refused.kind() {\n                _ if visible.remove(&id) => \
+         \"late\",\n                _ => return Err(refused),\n            };",
+        "let kind = if self.late { self.kind(id) } else { self.kind(0) };",
+        "let kind = if visible.remove(&id) { \"late\" } else { \"denied\" };",
+        "let line = {\n                visible.remove(&id);\n                id\n            };",
+        "let line = unsafe { self.line(id) };",
+        "let code = self.code(id) as u32;",
+        "let line = (id, self.kind(id));",
+        "let line = !self.late(id);",
+        "let line = *self.line(id);",
+        "let line = &self.line(id);",
+        "let line = self.line(id).0;",
+        "let line = [self.line(id)];",
+        "let line = [self.line(id); 2];",
+        "let line = self.names[self.line(id)];",
+        "let line = self.names(id)[0];",
+        "let line = self.names[self.line(id)..];",
+        "let line = self.names[..self.line(id)];",
+        "let line = Line { id: self.line(id) };",
+        "let line = Line { id, ..self.line(id) };",
+        "let line = Some(self.line(id));",
+        "let line = self.line(id) + 1;",
+        "let line = 1 + self.line(id);",
+        "let line = self.line(id).to_owned();",
+        "let line = id.max(self.line);",
+        "let line = hide(id);",
+        "let line = line!(id);",
+        "let owner = self.owner(id)?;",
+        "self.owner.take()?;",
+        "let owner = self.owners(id).first()?;",
+        "Err(refused)?;",
+        "match refused.kind() {\n                Late => Err(late()),\n                _ => \
+         Err(refused),\n            }?;",
+        "let owner = match self.owner {\n                Some(_) => Err(late()),\n                \
+         None => Err(refused),\n            }?;\n            warn!(%owner);",
+        "let Some(owner) = self.owner(id) else {\n                return \
+         Err(refused);\n            };",
+        "self.late += 1;",
+        "late = true;",
+        // A method whose answer is dropped is called for what it does.
+        "visible.clear();",
+        "_ = visible.clear();",
+        "let _ = visible.clear();",
+        "hide!(refused);",
+        "self.record(&refused).await;",
+    ] {
+        assert_passes("", &refused(within), LOAD);
+    }
+}
+
+#[test]
+fn an_ask_is_dropped_where_a_refused_caller_gets_what_an_allowed_one_does() {
+    for (allowed, refused, alike) in [
+        ("Ok(())", "Ok(())", true),
+        ("Ok(order)", "Ok(order)", true),
+        ("Ok(order)", "Ok(hidden)", false),
+        ("Ok(order)", "Ok(None)", false),
+        ("Ok(None)", "Ok(None)", true),
+        ("Ok(Some(order))", "Ok(order)", false),
+        ("Ok(1)", "Ok(1)", true),
+        ("Ok(1)", "Ok(2)", false),
+        ("Ok(true)", "Ok(true)", true),
+        ("Ok(true)", "Ok(false)", false),
+        ("Ok(\"seen\")", "Ok(\"seen\")", true),
+        ("Ok(\"seen\")", "Ok(\"hidden\")", false),
+        ("Ok(id + 1)", "Ok(id + 1)", true),
+        ("Ok(id + 1)", "Ok(id - 1)", false),
+        ("Ok(!late)", "Ok(!late)", true),
+        ("Ok(!late)", "Ok(late)", false),
+        ("Ok(-id)", "Ok(*id)", false),
+        ("Ok(order.0)", "Ok(order.0)", true),
+        ("Ok(order.0)", "Ok(order.1)", false),
+        ("Ok(order.id)", "Ok(order.id)", true),
+        ("Ok(order.id)", "Ok(order.owner)", false),
+        ("Ok(vec![id])", "Ok(vec![id])", true),
+        ("Ok(vec![id])", "Ok(vec![0])", false),
+        ("Ok(vec![id])", "Ok(vec![])", false),
+        ("Ok(Order { id, late })", "Ok(Order { id, late })", true),
+        (
+            "Ok(Order { id, late })",
+            "Ok(Order { id, late: true })",
+            false,
+        ),
+        // Of what is no name, number, text or truth, the check does not tell.
+        ("Ok('a')", "Ok('a')", false),
+        ("Ok(1.0)", "Ok(1.0)", false),
+        // What one of them gets by something else than a read may differ.
+        ("Ok(order)", "self.invoices.hidden(id).await", false),
+        ("LOADED", "LOADED", false),
+        // Whatever it logs before.
+        (
+            "{\n            debug!(\"open\");\n            Ok(order)\n        }",
+            "{\n            warn!(\"refused\");\n            Ok(order)\n        }",
+            true,
+        ),
+        (
+            "{\n            skip();\n            Ok(order)\n        }",
+            "Ok(order)",
+            false,
+        ),
+        (
+            "Ok(order)",
+            "{\n            skip();\n            Ok(order)\n        }",
+            false,
+        ),
+        // One that a name of its own may give something else.
+        (
+            "{\n            let order = 1;\n            Ok(order)\n        }",
+            "Ok(order)",
+            false,
+        ),
+        (
+            "{\n            let order = 1;\n            Ok(None)\n        }",
+            "Ok(None)",
+            true,
+        ),
+        // By a `return`, which the check does not compare.
+        ("return Ok(order)", "return Ok(order)", false),
+    ] {
+        for body in [
+            "match ASKED {\n            Ok(()) => ALLOWED,\n            Err(_) => \
+             REFUSED,\n        }",
+            "match ASKED {\n            Err(_) => REFUSED,\n            Ok(()) => \
+             ALLOWED,\n        }",
+            "if ASKED.is_ok() {\n            ALLOWED\n        } else {\n            \
+             REFUSED\n        }",
+            "if let Err(_) = ASKED {\n            REFUSED\n        } else {\n            \
+             ALLOWED\n        }",
+            "match id {\n            _ if ASKED.is_ok() => ALLOWED,\n            _ => \
+             REFUSED,\n        }",
+        ] {
+            let body = body
+                .replace("ALLOWED", allowed)
+                .replace("REFUSED", refused)
+                .replace("ASKED", ASK)
+                .replace("LOADED", LOAD);
+            if alike {
+                assert_refused("", &body, LOAD);
+            } else {
+                assert_passes("", &body, LOAD);
+            }
+        }
+    }
+    // What the patterns of an arm bind, no other arm gives, but for what may
+    // be a constant or a variant.
+    for (body, alike) in [
+        (
+            "match ASKED {\n            Ok(order) => Ok(order),\n            Err(order) => \
+             Ok(order),\n        }",
+            false,
+        ),
+        (
+            "match ASKED {\n            Ok(_) => Ok(order),\n            Err(order) => \
+             Ok(order),\n        }",
+            false,
+        ),
+        (
+            "if let Err(order) = ASKED {\n            Ok(order)\n        } else {\n            \
+             Ok(order)\n        }",
+            false,
+        ),
+        (
+            "match ASKED {\n            Ok(None) => Ok(None),\n            Ok(_) => \
+             Ok(None),\n            Err(_) => Ok(None),\n        }",
+            true,
+        ),
+        // Where a `?` takes it, only an error is told from it.
+        (
+            "match ASKED {\n            Ok(()) => Ok(()),\n            Err(refused) => \
+          Err(refused),\n        }?;\n        LOADED",
+            false,
+        ),
+        (
+            "if ASKED.is_ok() { Ok(()) } else { Err(Denied) }?;\n        LOADED",
+            false,
+        ),
+        (
+            "match ASKED {\n            Ok(()) => Ok(1),\n            Err(refused) => \
+          Err(refused),\n        }\n        .unwrap();\n        LOADED",
+            false,
+        ),
+        (
+            "let () = match ASKED {\n            Ok(()) => Ok(()),\n            Err(_) if \
+             self.late => Err(Late),\n            Err(refused) => Err(refused),\n        \
+             }?;\n        LOADED",
+            false,
+        ),
+        (
+            "async {\n            match ASKED {\n                Ok(()) => \
+             Ok(()),\n                Err(refused) => Err(refused),\n            }\n        \
+             }\n        .await?;\n        LOADED",
+            false,
+        ),
+        (
+            "if match ASKED {\n            Ok(()) => Ok(()),\n            Err(refused) => \
+          Err(refused),\n        }\n        .is_err()\n        {\n            return \
+          Err(denied());\n        }\n        LOADED",
+            false,
+        ),
+        (
+            "let seen = match ASKED {\n            Ok(()) => Ok(true),\n            Err(_) => \
+          Ok(false),\n        }?;\n        answer(seen)",
+            false,
+        ),
+        (
+            "match ASKED {\n            Ok(()) => LOADED,\n            Err(_) => Ok(()),\n        \
+          }?;\n        LOADED",
+            false,
+        ),
+        (
+            "match ASKED {\n            Ok(()) => Ok(()),\n            Err(_) => Ok(()),\n        \
+          }?;\n        LOADED",
+            true,
+        ),
+        (
+            "match ASKED {\n            Ok(()) => Ok(true),\n            Err(_) => \
+          Ok(false),\n        }?;\n        LOADED",
+            true,
+        ),
+        (
+            "match ASKED {\n            Ok(()) => Ok(()),\n            Err(refused) if self.late \
+             => Err(refused),\n            Err(_) => Ok(()),\n        }?;\n        LOADED",
+            true,
+        ),
+        (
+            "let seen = match ASKED {\n            Ok(()) => Ok(true),\n            Err(_) => \
+          Ok(true),\n        }?;\n        answer(seen)",
+            true,
+        ),
+        // What is given to nothing is the same, whatever it is.
+        (
+            "let _ = match ASKED {\n            Ok(()) => true,\n            Err(_) => \
+             false,\n        };\n        LOADED",
+            true,
+        ),
+        (
+            "let _ = if ASKED.is_ok() { 1 } else { 2 };\n        LOADED",
+            true,
+        ),
+        (
+            "let _ = match ASKED {\n            Ok(()) => Ok(()),\n            Err(refused) => \
+             Err(refused),\n        };\n        LOADED",
+            true,
+        ),
+        (
+            "match ASKED {\n            Ok(()) => Ok(()),\n            Err(refused) => \
+             Err(refused),\n        };\n        LOADED",
+            true,
+        ),
+        (
+            "let _ = match ASKED {\n            Ok(()) => 1,\n            Err(_) => \
+             self.hidden(id),\n        };\n        LOADED",
+            false,
+        ),
+        (
+            "let _ = match ASKED {\n            Ok(()) => 1,\n            Err(refused) => return \
+             Err(refused),\n        };\n        LOADED",
+            false,
+        ),
+        (
+            "let _seen = match ASKED {\n            Ok(()) => Some(id),\n            Err(_) => \
+             None,\n        };\n        LOADED",
+            true,
+        ),
+        (
+            "let seen = match ASKED {\n            Ok(()) => Some(id),\n            Err(_) => \
+             None,\n        };\n        answer(seen)",
+            false,
+        ),
+        (
+            "let seen = match ASKED {\n            Ok(()) => id,\n            Err(_) => \
+             id,\n        };\n        answer(seen)",
+            true,
+        ),
+    ] {
+        let body = body.replace("ASKED", ASK).replace("LOADED", LOAD);
+        if alike {
+            assert_refused("", &body, LOAD);
+        } else {
+            assert_passes("", &body, LOAD);
+        }
+    }
+}
+
+#[test]
+fn an_ask_that_decides_what_the_caller_gets_or_what_is_done_counts() {
+    let body = |uses: &str| {
+        let load = "let mut order = self.invoices.find(id).await?;";
+        format!("{load}\n        {}", uses.replace("ASK", ASK))
+    };
+    for uses in [
+        // A part of what it answers.
+        "if ASK.is_err() {\n            order.price = None;\n        }\n        Ok(order)",
+        "if ASK.is_ok() {\n            order.price = self.prices.of(id).await?;\n        \
+         }\n        Ok(order)",
+        "order.price = ASK.is_ok().then_some(order.price);\n        Ok(order)",
+        "order.price = ASK.ok().and(order.price);\n        Ok(order)",
+        "let price = ASK.ok().map(|()| order.price);\n        Ok((id, price))",
+        "Ok(Seen {\n            id,\n            price: ASK.is_ok().then(|| \
+         order.price),\n        })",
+        "let seen = if ASK.is_ok() { order } else { order.redacted() };\n        Ok(seen)",
+        "let seen = match ASK {\n            Ok(()) => order,\n            Err(_) => \
+         order.redacted(),\n        };\n        Ok(seen)",
+        "Ok(match ASK {\n            Ok(()) => Some(order),\n            Err(_) => None,\n        \
+         })",
+        // Whether it answers.
+        "ASK.map(|()| order)",
+        "ASK.and(Ok(order))",
+        "ASK.map_err(|_| late())?;\n        Ok(order)",
+        "ASK.or_else(|refused| self.late(refused))?;\n        Ok(order)",
+        "let Ok(()) = ASK else {\n            return Ok(None);\n        };\n        \
+         Ok(Some(order))",
+        "if ASK.is_err() {\n            return Ok(None);\n        }\n        Ok(Some(order))",
+        "match ASK {\n            Ok(()) => Ok(order),\n            Err(Denied(_)) => \
+         Err(late()),\n            Err(error) => Err(error),\n        }",
+        "match ASK {\n            Err(refused) if refused.is_internal() => return \
+         Err(refused),\n            Err(_) => return Ok(None),\n            Ok(()) => {}\n        \
+         }\n        Ok(Some(order))",
+        "if let Err(refused) = ASK {\n            warn!(%refused);\n            \
+         self.audit.denied(actor).await?;\n            return Err(refused);\n        }\n        \
+         Ok(order)",
+        // Which items a list holds, and what is done to them.
+        "let mut seen = Vec::new();\n        for id in order.lines {\n            if ASK.is_ok() \
+         {\n                seen.push(id);\n            }\n        }\n        Ok(seen)",
+        "let mut seen = Vec::new();\n        for id in order.lines {\n            if ASK.is_err() \
+         {\n                continue;\n            }\n            seen.push(id);\n        \
+         }\n        Ok(seen)",
+        "let mut seen = Vec::new();\n        for id in order.lines {\n            let Ok(()) = \
+         ASK else {\n                debug!(id, \"hidden\");\n                \
+         continue;\n            };\n            seen.push(id);\n        }\n        Ok(seen)",
+        "let mut hidden = 0;\n        for id in order.lines {\n            match ASK \
+         {\n                Ok(()) => self.invoices.remove(id).await?,\n                Err(_) => \
+         hidden += 1,\n            }\n        }\n        Ok(hidden)",
+        "for id in order.lines {\n            ASK?;\n        }\n        Ok(order)",
+    ] {
+        assert_passes("", &body(uses), LOAD);
+    }
+}
+
+#[test]
+fn an_ask_in_the_guard_of_an_arm_is_dropped_where_a_refusal_goes_on_from_it() {
+    for (body, refused) in [
+        (
+            "match id {\n            _ if ASKED.is_err() => warn!(\"refused\"),\n            _ => \
+             {}\n        }",
+            true,
+        ),
+        (
+            "match id {\n            0 if ASKED.is_ok() => {}\n            1 => {}\n            _ \
+             => debug!(id),\n        }",
+            true,
+        ),
+        (
+            "match id {\n            0 => return LOADED,\n            _ if ASKED.is_ok() => \
+             {}\n            _ => warn!(\"refused\"),\n        }",
+            true,
+        ),
+        (
+            "match id {\n            _ if ASKED.is_err() && id > 0 => return \
+             Err(denied()),\n            _ => {}\n        }",
+            true,
+        ),
+        (
+            "match id {\n            _ if let Err(refused) = ASKED => \
+             warn!(%refused),\n            _ => {}\n        }",
+            true,
+        ),
+        (
+            "match id {\n            _ if ASKED.is_err() => return Err(denied()),\n            _ \
+             => {}\n        }",
+            false,
+        ),
+        (
+            "match id {\n            _ if ASKED.is_ok() => visible.push(id),\n            _ => \
+             {}\n        }",
+            false,
+        ),
+        (
+            "match id {\n            0 if ASKED.is_ok() => {}\n            1 => \
+             visible.push(id),\n            _ => {}\n        }",
+            true,
+        ),
+        // Which of those after it takes what an allowed call leaves, the check
+        // does not tell.
+        (
+            "match id {\n            0 if ASKED.is_err() => {}\n            1 => \
+             visible.push(id),\n            _ => {}\n        }",
+            false,
+        ),
+        (
+            "match id {\n            0 => {}\n            _ if ASKED.is_ok() => {}\n            _ \
+             => return Err(denied()),\n        }",
+            false,
+        ),
+        (
+            "match id {\n            _ if let Err(refused) = ASKED => return \
+             Err(refused),\n            _ => {}\n        }",
+            false,
+        ),
+        // The last, where rustc knows of no other value, or what comes after
+        // which no build has.
+        (
+            "match id {\n            0.. if ASKED.is_ok() => {}\n        }",
+            false,
+        ),
+        (
+            "match id {\n            _ if ASKED.is_ok() => {}\n            \
+             #[cfg(test)]\n            _ => {}\n            _ => return Err(denied()),\n        }",
+            false,
+        ),
+    ] {
+        let body = body.replace("ASKED", ASK).replace("LOADED", LOAD);
+        let body = format!("{body}\n        {LOAD}");
+        if refused {
+            assert_refused("", &body, LOAD);
+        } else {
+            assert_passes("", &body, LOAD);
+        }
+    }
+}
+
+#[test]
 fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
     let each = "self.authorizer.authorize_each(actor, &each).await";
     let told = |text: &str, name: &str| {
@@ -1576,6 +2079,59 @@ fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
             .to_owned(),
         "let _ = Authorizer::authorize_each(&*self.authorizer, actor, &each).await;".to_owned(),
         format!("if matches!({each}, Err(_)) {{\n            warn!(\"refused\");\n        }}"),
+        // In what may never run.
+        format!("let later = async || {{\n            let _ = {each};\n        }};"),
+        format!("let later = || async {{\n            {each}.ok();\n        }};"),
+        format!("let later = async || {each}.or(Ok(()));"),
+        "let later = |policies: &dyn Authorizer| async {\n            let _ = \
+         policies.authorize_each(actor, &each).await;\n        };"
+            .to_owned(),
+        format!("spawn(async move {{\n            {each}.ok();\n        }});"),
+        format!(
+            "let _ = async {{\n            let _ = {each};\n            {LOAD}\n        \
+                 }}\n        .await;"
+        ),
+        // In what only some builds have, or come to.
+        format!("#[cfg(unix)]\n        let _ = {each};"),
+        format!("#[cfg(unix)]\n        {{\n            {each}.ok();\n        }}"),
+        format!("#[cfg(unix)]\n        futures::join!({each});"),
+        format!("#[cfg_attr(unix, cfg(windows))]\n        let _ = {each};"),
+        format!(
+            "let asked = Asked {{\n            #[cfg(unix)]\n            late: \
+                 {{\n                let _ = {each};\n                self.late\n            \
+                 }},\n            id,\n        }};"
+        ),
+        format!(
+            "match id {{\n            #[cfg(unix)]\n            0 => {{\n                \
+                 {each}.ok();\n            }}\n            _ => {{}}\n        }}"
+        ),
+        format!(
+            "match id {{\n            0 if cfg!(unix) => {{\n                \
+                 {each}.ok();\n            }}\n            _ => {{}}\n        }}"
+        ),
+        format!(
+            "match id {{\n            0 if cfg!(unix) => {{}}\n            _ => \
+                 {{\n                {each}.ok();\n            }}\n        }}"
+        ),
+        format!(
+            "match cfg!(unix) {{\n            true => {{\n                \
+                 {each}.ok();\n            }}\n            false => {{}}\n        }}"
+        ),
+        format!("if cfg!(unix) {{\n            let _ = {each};\n        }}"),
+        format!("if !cfg!(unix) {{\n        }} else {{\n            {each}.ok();\n        }}"),
+        format!("while cfg!(unix) {{\n            {each}.ok();\n        }}"),
+        format!("for _ in 0..u8::from(cfg!(unix)) {{\n            {each}.ok();\n        }}"),
+        format!(
+            "let Some(owner) = self.owner(cfg!(unix)) else {{\n            \
+                 {each}.ok();\n            return Err(denied());\n        }};"
+        ),
+        format!("let _ = cfg!(unix) && {each}.is_ok();"),
+        format!("let _ = {each}.is_ok() && cfg!(unix);"),
+        format!("let _ = {each}.is_ok() | !cfg!(unix);"),
+        format!(
+            "if {each}.is_err() && cfg!(unix) {{\n            return Err(denied());\n        \
+                 }}"
+        ),
     ] {
         // Before it or after it, and in a function that asks nothing else.
         for (body, check, name) in [
@@ -1619,7 +2175,33 @@ fn an_ask_whose_answer_is_dropped_is_refused_even_beside_one_that_is_heeded() {
              .await;"
         ),
         format!("spawn(async move {{\n            {each}?;\n            {LOAD}\n        }});"),
-        format!("spawn(async move {{\n            {each}.ok();\n        }});"),
+        // In what no build without `test` has, or comes to.
+        format!("#[cfg(test)]\n        let _ = {each};"),
+        format!("#[cfg(test)]\n        {{\n            {each}.ok();\n        }}"),
+        format!("#[cfg(test)]\n        futures::join!({each});"),
+        format!(
+            "let asked = Asked {{\n            #[cfg(test)]\n            late: \
+                 {{\n                let _ = {each};\n                self.late\n            \
+                 }},\n            id,\n        }};"
+        ),
+        format!(
+            "match id {{\n            #[cfg(test)]\n            0 => {{\n                \
+                 {each}.ok();\n            }}\n            _ => {{}}\n        }}"
+        ),
+        format!(
+            "match id {{\n            0 if cfg!(test) => {{\n                \
+                 {each}.ok();\n            }}\n            _ => {{}}\n        }}"
+        ),
+        format!("if cfg!(test) {{\n            {each}.ok();\n        }}"),
+        format!("if cfg!(not(test)) {{\n        }} else {{\n            {each}.ok();\n        }}"),
+        format!("while cfg!(test) {{\n            {each}.ok();\n        }}"),
+        format!("let _ = cfg!(test) && {each}.is_ok();"),
+        format!("let _ = cfg!(not(test)) || {each}.is_ok();"),
+        // That such a place heeds, or a closure answers with.
+        format!("let later = async || {each};"),
+        format!("let later = || async {{\n            {each}?;\n            {LOAD}\n        }};"),
+        format!("#[cfg(unix)]\n        {each}?;"),
+        format!("if cfg!(unix) {{\n            {each}?;\n        }}"),
         // Of what is no `Authorizer`.
         "let _ = self.invoices.authorize_each(actor, &each).await;".to_owned(),
         "let _ = Payments::authorize_each(&*self.invoices, actor, &each).await;".to_owned(),
@@ -1722,6 +2304,226 @@ fn a_call_to_a_function_that_answers_nothing_counts_only_where_nothing_comes_aft
         let text = use_case(&body, ASK).replacen(answers, "", 1);
         let found = problems(&[("get_invoice", &text)]);
         assert_eq!(found.len(), 1, "{text}{found:#?}");
+    }
+}
+
+#[test]
+fn a_call_of_a_function_that_answers_a_refusal_with_an_ok_counts_only_where_that_is_the_answer() {
+    let done = |body: &str| body.replace("ASKED", ASK).replace("LOADED", LOAD);
+    for (check, tells) in [
+        (
+            "if let Err(refused) = ASKED {\n            warn!(%refused);\n            return \
+          Ok(());\n        }\n        LOADED",
+            false,
+        ),
+        (
+            "if ASKED.is_err() {\n            return Ok(());\n        }\n        LOADED",
+            false,
+        ),
+        (
+            "if !ASKED.is_ok() {\n            return Ok(());\n        }\n        LOADED",
+            false,
+        ),
+        (
+            "if ASKED.is_ok() {\n            LOADED\n        } else {\n            Ok(())\n        \
+          }",
+            false,
+        ),
+        (
+            "match ASKED {\n            Ok(()) => LOADED,\n            Err(_) => Ok(()),\n        \
+          }",
+            false,
+        ),
+        (
+            "match ASKED {\n            Ok(()) => LOADED,\n            _ => Ok(()),\n        \
+          }",
+            false,
+        ),
+        (
+            "let Ok(()) = ASKED else {\n            return Ok(());\n        };\n        \
+          LOADED",
+            false,
+        ),
+        (
+            "return match ASKED {\n            Ok(()) => LOADED,\n            Err(_) => \
+          Ok(()),\n        };",
+            false,
+        ),
+        (
+            "match ASKED {\n            Ok(()) => LOADED,\n            Err(_) => Ok(()),\n        \
+          }?;\n        LOADED",
+            false,
+        ),
+        // After something else, and on some way.
+        (
+            "if let Err(refused) = ASKED {\n            self.record(&refused).await;\n            \
+          return Ok(());\n        }\n        LOADED",
+            false,
+        ),
+        (
+            "match ASKED {\n            Ok(()) => LOADED,\n            Err(refused) => \
+          {\n                self.record(&refused).await;\n                Ok(())\n            \
+          }\n        }",
+            false,
+        ),
+        (
+            "if let Err(refused) = ASKED {\n            if refused.is_late() {\n                \
+          return Ok(());\n            }\n            return Err(refused);\n        }\n        \
+          LOADED",
+            false,
+        ),
+        (
+            "if let Err(refused) = ASKED {\n            for owner in &self.owners \
+             {\n                if owner.late {\n                    return \
+             Ok(());\n                }\n            }\n            return Err(refused);\n        \
+             }\n        LOADED",
+            false,
+        ),
+        (
+            "if let Err(refused) = ASKED {\n            self.record({\n                return \
+          Ok(());\n            });\n        }\n        LOADED",
+            false,
+        ),
+        (
+            "if let Err(refused) = ASKED {\n            match self.kind(id) {\n                \
+             Late => return Ok(()),\n                _ => return Err(refused),\n            \
+             }\n        }\n        LOADED",
+            false,
+        ),
+        (
+            "async {\n            if ASKED.is_err() {\n                return Ok(());\n            \
+          }\n            LOADED\n        }\n        .await",
+            false,
+        ),
+        // One that ends with it, or whose caller learns of it as an error.
+        ("ASKED", true),
+        ("ASKED?;\n        LOADED", true),
+        (
+            "if let Err(refused) = ASKED {\n            deny(refused)?;\n        }\n        \
+          LOADED",
+            true,
+        ),
+        (
+            "if let Err(refused) = ASKED {\n            deny(refused)?;\n            return \
+          Ok(());\n        }\n        LOADED",
+            true,
+        ),
+        (
+            "match ASKED {\n            Ok(()) => LOADED,\n            Err(refused) => \
+          {\n                deny(refused)?;\n                Ok(())\n            }\n        \
+          }",
+            true,
+        ),
+        (
+            "if let Err(refused) = ASKED {\n            errors.push(refused);\n        }\n        \
+          answer(errors)",
+            true,
+        ),
+        ("let asked = ASKED;\n        answer(asked)", true),
+        (
+            "let hides = || {\n            return Ok(());\n        };\n        if let \
+             Err(refused) = ASKED {\n            return Err(hides(refused));\n        }\n        \
+             LOADED",
+            true,
+        ),
+        (
+            "if let Err(refused) = ASKED {\n            self.later(async {\n                return \
+          Ok(());\n            });\n            return Err(refused);\n        }\n        \
+          LOADED",
+            true,
+        ),
+        // One of two asks, of which either will do.
+        (
+            "if ASKED.is_ok() {\n            return Ok(());\n        }\n        ASKED",
+            true,
+        ),
+    ] {
+        let check = done(check);
+        for (body, answers) in [
+            ("self.check(actor, id).await?;\n        LOADED", false),
+            (
+                "Self::check(self, actor, id).await?;\n        LOADED",
+                false,
+            ),
+            (
+                "self.check(actor, id).await.map_err(hide)?;\n        LOADED",
+                false,
+            ),
+            (
+                "self.check(actor, id).await.expect(\"allowed\");\n        LOADED",
+                false,
+            ),
+            (
+                "if let Err(refused) = self.check(actor, id).await {\n            return \
+              Err(refused);\n        }\n        LOADED",
+                false,
+            ),
+            (
+                "async {\n            self.check(actor, id).await?;\n            LOADED\n        \
+              }\n        .await",
+                false,
+            ),
+            // What the use case answers a refused caller with is its own.
+            ("self.check(actor, id).await", true),
+            ("return self.check(actor, id).await;", true),
+            (
+                "if id > 0 {\n            return Ok(());\n        }\n        self.check(actor, \
+              id).await",
+                true,
+            ),
+        ] {
+            let body = done(body);
+            if tells || answers {
+                assert_passes("", &body, &check);
+            } else {
+                assert_refused("", &body, &check);
+            }
+        }
+        // As a use case's own body.
+        assert_passes("", &check, LOAD);
+        // Through another that hands it on.
+        let sig = "actor: &Actor, id: u64) -> Result<(), AppError>";
+        let deeper = format!(
+            "impl GetInvoice {{\n    async fn deeper(&self, {sig} {{\n        {check}\n    }}\n}}\n"
+        );
+        let calls = done("self.check(actor, id).await?;\n        LOADED");
+        for (through, hands_on) in [
+            ("self.deeper(actor, id).await?;\n        LOADED", tells),
+            ("self.deeper(actor, id).await", tells),
+        ] {
+            let text = use_case(&calls, &done(through)) + &deeper;
+            let found = problems(&[("get_invoice", &text)]);
+            assert_eq!(found.len(), usize::from(!hands_on), "{text}{found:#?}");
+        }
+    }
+    // One in an `async` block whose error alone the use case takes.
+    for (block, tells) in [
+        (
+            "if ASKED.is_err() {\n                return Ok(());\n            }\n            \
+          LOADED",
+            false,
+        ),
+        (
+            "match ASKED {\n                Ok(()) => LOADED,\n                Err(_) => \
+          Ok(()),\n            }",
+            false,
+        ),
+        (
+            "if let Err(refused) = ASKED {\n                return Err(refused);\n            \
+          }\n            LOADED",
+            true,
+        ),
+    ] {
+        let block = done(block);
+        let body =
+            format!("async {{\n            {block}\n        }}\n        .await?;\n        {LOAD}");
+        if tells {
+            assert_passes("", &body, LOAD);
+        } else {
+            assert_refused("", &body, LOAD);
+        }
+        let body = format!("async {{\n            {block}\n        }}\n        .await");
+        assert_passes("", &body, LOAD);
     }
 }
 
@@ -2492,6 +3294,47 @@ fn a_method_of_the_authorizers_name_that_a_trait_gives_a_pointer_to_it_comes_fir
                 + &provided("authorize")
                 + "impl Quiet for Arc<Cards> {}\n",
             false,
+        ),
+        // Whatever that may hold, as one that tries again does.
+        (
+            "pub struct Retrying<G>(G);\n".to_owned()
+                + &declared("authorize")
+                + &of("impl<G: Quiet> Quiet for Retrying<G>"),
+            false,
+        ),
+        (
+            "pub struct Retrying<G>(G);\n".to_owned()
+                + &declared("authorize")
+                + &of("impl<G: Quiet> Quiet for Arc<Retrying<G>>"),
+            false,
+        ),
+        (
+            "pub struct Retrying<G>(G);\n".to_owned()
+                + &declared("authorize")
+                + &of("impl Quiet for crate::Retrying<Arc<dyn Authorizer>>"),
+            false,
+        ),
+        (
+            "pub struct Retrying<G>(G);\n".to_owned()
+                + &provided("authorize")
+                + "impl<G> Quiet for Retrying<G> {}\n",
+            false,
+        ),
+        // But not where it is another name of a pointer, or a pointer is
+        // around it.
+        (
+            "pub type Retrying<G> = Arc<G>;\n".to_owned()
+                + &declared("authorize")
+                + &of("impl<G: ?Sized> Quiet for Retrying<G>"),
+            true,
+        ),
+        (
+            declared("authorize") + &of("impl<G: ?Sized> Quiet for &G"),
+            true,
+        ),
+        (
+            declared("authorize") + &of("impl<G: ?Sized> Quiet for Pin<Arc<G>>"),
+            true,
         ),
         (declared("authorize"), false),
         (provided("authorize"), false),
