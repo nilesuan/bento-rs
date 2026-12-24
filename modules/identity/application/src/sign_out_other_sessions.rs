@@ -26,7 +26,8 @@ use crate::{
 /// refresh, the client is told to try again (500), and a job lists their
 /// access tokens once the list answers (ADR 0093). Trying again lists at
 /// once those that ended within the time that an access token may live, by
-/// whatever flow, and queues no other job for them.
+/// whatever flow. While the list cannot, one job at most waits to list the
+/// same sessions for the calls made again, however many they are.
 #[derive(Clone)]
 pub struct SignOutOtherSessions {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
@@ -82,7 +83,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use identity_domain::{Account, UserAccounts, jobs::RevocationToList};
+    use identity_domain::{Account, SessionId, UserAccounts, jobs::RevocationToList};
     use kernel::{AppError, ErrorKind, TimeDelta};
     use uuid::Uuid;
 
@@ -256,23 +257,28 @@ mod tests {
         }
 
         assert_eq!(list.sessions().len(), 3, "each tried the list at once");
+        let revocation = RevocationToList {
+            flow: "sign_out_others".to_owned(),
+            principal: here.user_id,
+            sessions: vec![harness.session_of(&there.access_token)],
+            until: harness.now() + REVOCATION_TTL,
+        };
         assert_eq!(
             harness.revocations_to_list(),
-            [RevocationToList {
-                flow: "sign_out_others".to_owned(),
-                principal: here.user_id,
-                sessions: vec![harness.session_of(&there.access_token)],
-                until: harness.now() + REVOCATION_TTL,
-            }],
-            "one job, for the call that ended the session"
+            [revocation.clone(), revocation],
+            "a job for the call that ended the session, and one for those made again"
         );
         let logged = traced.saying(UNLISTED);
-        let [event] = &logged[..] else {
-            panic!("one event: {:?}", traced.events());
+        let [ended, again, once_more] = &logged[..] else {
+            panic!("one event a call: {:?}", traced.events());
         };
-        assert_eq!(event.fields["flow"], "sign_out_others");
-        for secret in [&here.refresh_token, &there.refresh_token] {
-            assert!(!event.text().contains(secret.as_str()), "{event:?}");
+        assert_ne!(ended.fields["job.id"], again.fields["job.id"]);
+        assert_eq!(again.fields["job.id"], once_more.fields["job.id"]);
+        for event in &logged {
+            assert_eq!(event.fields["flow"], "sign_out_others");
+            for secret in [&here.refresh_token, &there.refresh_token] {
+                assert!(!event.text().contains(secret.as_str()), "{event:?}");
+            }
         }
         assert!(harness.works(&there.access_token).await, "not listed yet");
         let refreshed = outage.refresh_session.execute(&there.refresh_token).await;
@@ -281,6 +287,31 @@ mod tests {
         harness.run_listing_jobs().await;
 
         assert!(!harness.works(&there.access_token).await);
+        assert!(goes_on(&harness, &here).await);
+    }
+
+    #[tokio::test]
+    async fn trying_again_queues_the_job_that_a_dropped_call_did_not() {
+        let harness = Harness::new();
+        let here = harness.sign_up("ada@example.com").await;
+        let there = harness.sign_in("ada@example.com", PASSWORD).await.unwrap();
+        // What a call leaves that is dropped, as its client disconnects,
+        // once it has ended the others.
+        let keep = SessionId::from_uuid(harness.session_of(&here.access_token));
+        let (tokens, now) = (harness.ports().refresh_tokens, harness.now());
+        let others = tokens
+            .revoke_others(here.user_id, keep, now, now - REVOCATION_TTL)
+            .await
+            .unwrap();
+        assert_eq!(others.expect("this one goes on").ended.len(), 1);
+        let refusing = harness.with_revoked_tokens(harness.refusing_writes());
+        let outage = refusing.accounts().unwrap();
+
+        let sign_out_others = &outage.sign_out_other_sessions;
+        assert!(sign_out_others.execute(&here.refresh_token).await.is_err());
+        harness.run_listing_jobs().await;
+
+        assert!(!goes_on(&harness, &there).await);
         assert!(goes_on(&harness, &here).await);
     }
 

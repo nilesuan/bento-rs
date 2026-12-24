@@ -88,10 +88,10 @@ pub const JOBS: &[JobKind] = &[LIST_REVOKED_TOKENS];
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RevocationToList {
-    /// The flow that revoked them, for the logs, as
-    /// [`RevocationFlow::as_str`] names it. Text rather than the enum, so
-    /// that a worker of a release that does not know a flow still lists
-    /// its sessions.
+    /// The flow that revoked them, or that found them revoked, for the
+    /// logs, as [`RevocationFlow::as_str`] names it. Text rather than the
+    /// enum, so that a worker of a release that does not know a flow still
+    /// lists its sessions.
     pub flow: String,
     /// The user or service account whose tokens they are, for the logs.
     pub principal: Uuid,

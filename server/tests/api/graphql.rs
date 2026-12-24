@@ -446,6 +446,33 @@ async fn a_batch_tries_one_password() {
 }
 
 #[tokio::test]
+async fn a_request_signs_out_of_the_other_sessions_once() {
+    let app = TestApp::in_memory().await;
+    let here = app.sign_up("ada@example.com").await;
+    let there = app.sign_in("ada@example.com", PASSWORD).await.body;
+
+    let response = app
+        .graphql(
+            r#"mutation($token: String!) {
+                first: signOutOtherSessions(refreshToken: $token)
+                second: signOutOtherSessions(refreshToken: $token)
+            }"#,
+            json!({ "token": here.refresh_token }),
+        )
+        .await;
+
+    let error = &response["errors"][0];
+    assert_eq!(error["path"], json!(["second"]), "{response}");
+    assert_eq!(
+        error["extensions"]["reason"],
+        "graphql.too_many_costly_fields"
+    );
+    let ended = json!({ "refreshToken": there["refreshToken"] });
+    let refreshed = app.post("/api/v1/auth/refresh", ended).await;
+    assert_eq!(refreshed.status, StatusCode::UNAUTHORIZED, "the first ran");
+}
+
+#[tokio::test]
 async fn a_batch_holds_up_to_ten_operations() {
     let app = TestApp::in_memory().await;
     let batch = |len: usize| json!(vec![json!({ "query": "{ __typename }" }); len]).to_string();
