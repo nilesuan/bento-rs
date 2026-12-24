@@ -739,7 +739,7 @@ mod tests {
     /// The heartbeat that [`broker`] gives is the connection's.
     #[tokio::test]
     #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
-    async fn a_connection_has_its_brokers_heartbeat() {
+    async fn a_connection_has_the_heartbeat_it_asks_for() {
         for (query, heartbeat) in [("", 10), ("?heartbeat=20", 20)] {
             let url = format!("amqp://bento:bento@localhost:5672{query}");
             let queue = format!("rabbitmq-{}", Uuid::now_v7());
