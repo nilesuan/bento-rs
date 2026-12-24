@@ -34,6 +34,7 @@ mod attempts;
 mod authenticate;
 mod create_client_secret;
 mod create_service_account;
+mod credentials;
 mod delete_expired_tokens;
 mod delete_service_account;
 mod directory;

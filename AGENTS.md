@@ -34,7 +34,7 @@ Stack: Rust 2024, axum 0.8, async-graphql 7, sqlx 0.9 with PostgreSQL, tokio, tr
 | Make `.env`, once | `cp .env.example .env && echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env` |
 | Run the server | `docker compose up -d && cargo run -p server` |
 | Apply migrations and exit | `cargo run -p server -- migrate` |
-| Give a user a role, repair access, run the workers, read the emails, see the traces | [server/AGENTS.md](server/AGENTS.md#commands) |
+| Seed data, give a role, repair access, run the workers, read emails, see traces | [server/AGENTS.md](server/AGENTS.md#commands) |
 
 CI runs the same commands and rejects any failure: on a branch, only for what your change can affect ([what CI runs](docs/testing.md#what-ci-runs)).
 
