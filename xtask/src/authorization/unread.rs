@@ -11,7 +11,8 @@ use std::{
 use syn::visit::Visit;
 
 use super::{
-    Receiver, Source, excepted, expr_attributes, first_line, item_attributes, label, library, line,
+    AUTHORIZER, Receiver, Source, excepted, expr_attributes, first_line, item_attributes, label,
+    library, line,
     names::{self, Names},
     receiver,
 };
@@ -51,6 +52,8 @@ pub(super) enum What {
     /// What a call of this macro writes, in a module, an `impl` or a trait,
     /// or as a statement of what a constant or a static is made with.
     ByAMacro(String),
+    /// What the file of this module holds, which a block declares.
+    InAFile(String),
 }
 
 /// A method that a trait gives, to a type of the crate too as far as the
@@ -184,6 +187,14 @@ impl<'ast> Visit<'ast> for Unseen<'_> {
 
     fn visit_item_mod(&mut self, module: &'ast syn::ItemMod) {
         // One that a block declares: `Code` reads the others.
+        let at = line(module.mod_token.span);
+        let first = module
+            .attrs
+            .first()
+            .map_or(at, |attr| line(attr.pound_token.span));
+        if module.content.is_none() && !self.excepted(first, at) {
+            self.add(at, What::InAFile(name_of(&module.ident)));
+        }
         for item in module.content.iter().flat_map(|(_, items)| items) {
             if self.compiled(item_attributes(item)) {
                 self.declared(item);
@@ -196,7 +207,6 @@ impl<'ast> Visit<'ast> for Unseen<'_> {
         let attrs = match item {
             syn::ImplItem::Const(item) => item.attrs.as_slice(),
             syn::ImplItem::Fn(item) => &item.attrs,
-            syn::ImplItem::Type(item) => &item.attrs,
             syn::ImplItem::Macro(item) => {
                 self.call(&item.attrs, &item.mac);
                 return;
@@ -213,7 +223,6 @@ impl<'ast> Visit<'ast> for Unseen<'_> {
         let attrs = match item {
             syn::TraitItem::Const(item) => item.attrs.as_slice(),
             syn::TraitItem::Fn(item) => &item.attrs,
-            syn::TraitItem::Type(item) => &item.attrs,
             syn::TraitItem::Macro(item) => {
                 self.call(&item.attrs, &item.mac);
                 return;
@@ -326,12 +335,14 @@ fn sources(root: &Path, krate: &Path) -> Vec<syn::File> {
 #[derive(Debug, Default)]
 pub(super) struct Traits {
     /// The methods that they give every type, or every one of a kind, as
-    /// `impl<T> Check for T` and `impl<T> Check for Arc<T>` do: those of the
-    /// trait and those of the `impl`.
+    /// `impl<T> Check for T` and `impl<T> Check for Arc<T>` do, or a pointer
+    /// to the kernel's `Authorizer`: those of the trait and those of the
+    /// `impl`.
     pub(super) to_any: BTreeSet<OfATrait>,
-    /// The methods with a body of each trait, by its name, which a type that
-    /// implements it has where its `impl` leaves them out.
-    provided: BTreeMap<String, BTreeSet<OfATrait>>,
+    /// The methods of each trait, by its name, of which a type that
+    /// implements it has those that its `impl` leaves out too, with the body
+    /// that the trait gives them.
+    declared: BTreeMap<String, BTreeSet<OfATrait>>,
 }
 
 impl Traits {
@@ -343,7 +354,7 @@ impl Traits {
             .trait_
             .as_ref()
             .and_then(|(_, path, _)| path.segments.last())
-            .and_then(|last| self.provided.get(&name_of(&last.ident)))
+            .and_then(|last| self.declared.get(&name_of(&last.ident)))
             .into_iter()
             .flatten()
             .filter(|method| !own.contains(method))
@@ -358,10 +369,8 @@ pub(super) fn traits<'a>(
     taken: &integrations::Taken,
 ) -> Traits {
     struct Walk<'a> {
-        /// The methods of each trait, by the trait's name.
-        declared: BTreeMap<String, BTreeSet<OfATrait>>,
-        /// The names of those that an `impl` with a type parameter in its
-        /// type gives.
+        /// The names of the traits that an `impl` with a type parameter in
+        /// its type gives.
         blanket: BTreeSet<String>,
         traits: Traits,
         taken: &'a integrations::Taken,
@@ -373,24 +382,17 @@ pub(super) fn traits<'a>(
             }
             match item {
                 syn::Item::Trait(definition) => {
-                    let name = name_of(&definition.ident);
-                    let provided = definition.items.iter().filter_map(|item| match item {
-                        syn::TraitItem::Fn(method) if method.default.is_some() => {
-                            Some((name_of(&method.sig.ident), receiver(&method.sig)))
-                        }
-                        _ => None,
-                    });
-                    let of_its_name = self.traits.provided.entry(name.clone()).or_default();
-                    of_its_name.extend(provided);
-                    self.declared
-                        .entry(name)
-                        .or_default()
-                        .extend(of_a_trait(definition));
+                    let of_its_name = self.traits.declared.entry(name_of(&definition.ident));
+                    of_its_name.or_default().extend(of_a_trait(definition));
                 }
                 syn::Item::Impl(block) => {
+                    // The kernel's own `Authorizer`, which a pointer to one
+                    // may be, is the one that a use case asks.
                     if let Some((_, path, _)) = &block.trait_
                         && let Some(last) = path.segments.last()
-                        && names_a_parameter(&block.self_ty, &block.generics)
+                        && name_of(&last.ident) != AUTHORIZER
+                        && (names_a_parameter(&block.self_ty, &block.generics)
+                            || names::of_type(&block.self_ty).contains(AUTHORIZER))
                     {
                         self.blanket.insert(name_of(&last.ident));
                         self.traits.to_any.extend(of_an_impl(block));
@@ -402,7 +404,6 @@ pub(super) fn traits<'a>(
         }
     }
     let mut walk = Walk {
-        declared: BTreeMap::new(),
         blanket: BTreeSet::new(),
         traits: Traits::default(),
         taken,
@@ -413,7 +414,7 @@ pub(super) fn traits<'a>(
         }
     }
     for name in &walk.blanket {
-        if let Some(methods) = walk.declared.get(name) {
+        if let Some(methods) = walk.traits.declared.get(name) {
             walk.traits.to_any.extend(methods.iter().cloned());
         }
     }

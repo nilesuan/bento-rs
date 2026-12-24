@@ -29,8 +29,10 @@ pub(super) struct Names {
     actor: BTreeSet<String>,
     /// Those that may lead to a trait or a function that gives it, as `trait
     /// Caller { fn actor(&self) -> &Actor; }` and `type Caller = dyn Fn() ->
-    /// Actor;` do. A field of such a type does not make its struct one: a
-    /// port that a use case holds may give an `Actor`.
+    /// Actor;` do, or to a type that a method of its own gives it from, as
+    /// `impl Session { fn actor(&self) -> Actor { … } }` does. A field of
+    /// such a type does not make its struct one: a port that a use case holds
+    /// may give an `Actor`.
     gives_it: BTreeSet<String>,
     /// Those that may lead to a future or a stream so, besides each that
     /// ends as `Future` or `Stream` does.
@@ -72,6 +74,8 @@ enum Meaning<'a> {
     /// A struct, an enum or a union with fields of these types, among them
     /// the defaults of its parameters.
     Type(Vec<&'a syn::Type>),
+    /// A type whose methods that take nothing but `self` answer these.
+    Answers(Vec<&'a syn::Type>),
 }
 
 impl Meaning<'_> {
@@ -86,6 +90,7 @@ impl Meaning<'_> {
             }
             Self::Bounded(bounds, _) => mentions(|visitor| visitor.visit_bounds(bounds)),
             Self::Type(types) => mentioned(types),
+            Self::Answers(_) => BTreeSet::new(),
         }
     }
 
@@ -98,6 +103,7 @@ impl Meaning<'_> {
                 visitor.visit_bounds(bounds);
                 visitor.visit_types(answers);
             }),
+            Self::Answers(answers) => answered(|visitor| visitor.visit_types(answers)),
             Self::Use(_) | Self::Type(_) => BTreeSet::new(),
         }
     }
@@ -107,6 +113,9 @@ impl Meaning<'_> {
 /// only a build with `test` compiles.
 struct Items<'a> {
     names: Vec<(String, Meaning<'a>)>,
+    /// What each type gives with the methods of its `impl`s, by its last
+    /// name: [`Meaning::Answers`].
+    impls: Vec<(String, Meaning<'a>)>,
     /// What each glob `use` brings in the names of, by its path.
     globs: Vec<Vec<String>>,
     modules: BTreeSet<String>,
@@ -142,10 +151,7 @@ impl<'a> Visit<'a> for Items<'a> {
                     .iter()
                     .filter_map(|item| match item {
                         syn::TraitItem::Fn(method) if self.compiles(&method.attrs) => {
-                            match &method.sig.output {
-                                syn::ReturnType::Type(_, ty) => Some(&**ty),
-                                syn::ReturnType::Default => None,
-                            }
+                            answer(&method.sig)
                         }
                         _ => None,
                     })
@@ -163,6 +169,24 @@ impl<'a> Visit<'a> for Items<'a> {
                 self.hold(&item.ident, &item.generics, fields);
             }
             syn::Item::Union(item) => self.hold(&item.ident, &item.generics, &item.fields.named),
+            syn::Item::Impl(block) => {
+                let answers = block.items.iter().filter_map(|item| match item {
+                    syn::ImplItem::Fn(method)
+                        if self.compiles(&method.attrs)
+                            && method.sig.inputs.len() == 1
+                            && method.sig.receiver().is_some() =>
+                    {
+                        answer(&method.sig)
+                    }
+                    _ => None,
+                });
+                if let syn::Type::Path(ty) = &*block.self_ty
+                    && let Some(last) = ty.path.segments.last()
+                {
+                    let answers = Meaning::Answers(answers.collect());
+                    self.impls.push((name_of(&last.ident), answers));
+                }
+            }
             syn::Item::Mod(module) => {
                 self.modules.insert(name_of(&module.ident));
             }
@@ -221,6 +245,14 @@ impl<'a> Items<'a> {
     }
 }
 
+/// The type of what the function whose signature is `sig` answers.
+fn answer(sig: &syn::Signature) -> Option<&syn::Type> {
+    match &sig.output {
+        syn::ReturnType::Type(_, ty) => Some(ty),
+        syn::ReturnType::Default => None,
+    }
+}
+
 /// The types that the type parameters of `generics` default to.
 fn defaults(generics: &syn::Generics) -> Vec<&syn::Type> {
     generics
@@ -243,6 +275,7 @@ impl Names {
     ) -> Self {
         let mut items = Items {
             names: Vec::new(),
+            impls: Vec::new(),
             globs: Vec::new(),
             modules: BTreeSet::new(),
             taken,
@@ -281,9 +314,13 @@ impl Names {
                 .iter()
                 .any(|name| name == ACTOR || holds(&actor, name))
         };
+        // A pointer is the type of an `impl` for any type that it points to.
+        let of_a_pointer = |name: &String| POINTERS.iter().any(|(_, pointer)| name == pointer);
+        let impls = items.impls.iter().filter(|(name, _)| !of_a_pointer(name));
         let mut gives_it: BTreeSet<String> = items
             .names
             .iter()
+            .chain(impls)
             .filter(|(_, meaning)| answers_it(meaning))
             .map(|(name, _)| name.clone())
             .collect();
@@ -370,7 +407,7 @@ impl Names {
             Meaning::Use(path) => self.leads_to_the_authorizer(path),
             Meaning::Alias(ty, _) => self.is_the_authorizer(ty, &Parameters::default()),
             Meaning::Bounded(bounds, _) => bounds.iter().any(|bound| self.bounds_by_it(bound)),
-            Meaning::Type(_) => false,
+            Meaning::Type(_) | Meaning::Answers(_) => false,
         }
     }
 

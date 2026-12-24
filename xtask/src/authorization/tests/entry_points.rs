@@ -85,6 +85,12 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
             "Command",
             "",
         ),
+        (
+            "pub union Command {\n    pub actor: ManuallyDrop<Actor>,\n    pub id: u64,\n}",
+            "",
+            "Command",
+            "",
+        ),
         // By what a parameter of its own defaults to.
         (
             "pub struct Command<A = Actor> {\n    pub by: A,\n}",
@@ -132,8 +138,10 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
         ("", "<A: Fn() -> Actor>", "A", ""),
         ("type Caller = dyn Fn() -> Actor;", "", "&Caller", ""),
         ("pub trait Caller: Fn() -> Actor {}", "", "impl Caller", ""),
-        // What a macro writes may be any type.
+        // What a macro writes may be any type, and a name that is not all
+        // ASCII may be another of them: the check does not normalize it.
         ("", "", "caller!()", ""),
+        ("use kernel::Actor as Us\u{e9};", "", "&Use\u{301}", ""),
     ] {
         assert_checked(own(header, generics, ty, clause), &[]);
     }
@@ -159,6 +167,24 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
         assert_checked(
             own("use billing_domain::Caller;", "", "&impl Caller", ""),
             &domain,
+        );
+    }
+
+    // One that a method of its own, or of a trait's `impl`, gives it from.
+    for given in [
+        "impl Session {\n    pub fn actor(&self) -> &Actor {\n        &self.0\n    }\n}",
+        "impl Session {\n    pub fn caller(self) -> Option<Command> {\n        None\n    }\n}\npub \
+         struct Command(Actor);",
+        "impl Into<Actor> for Session {\n    fn into(self) -> Actor {\n        \
+         Actor::user(self.0)\n    }\n}",
+        "impl crate::Caller for crate::Session {\n    #[cfg(feature = \"x\")]\n    fn \
+         actor(self: &Arc<Self>) -> Actor {\n        Actor::user(self.0)\n    }\n}",
+    ] {
+        let given = format!("pub struct Session(Uuid);\n\n{given}");
+        assert_checked(own(&given, "", "&Session", ""), &[]);
+        assert_checked(
+            own("use billing_domain::Session;", "", "Session", ""),
+            &[("modules/billing/domain/src/lib.rs", &given)],
         );
     }
 
@@ -286,6 +312,11 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
         "&Ports",
         "ActorId",
         "&str",
+        "&Us\u{e9}",
+        // One that finds it, or makes one, from what it is given; one that
+        // only tests give it from; and a pointer to another type.
+        "&Sessions",
+        "Arc<str>",
     ] {
         // Nor what only tests give one, nor a type that holds a port which
         // gives one.
@@ -295,8 +326,27 @@ fn an_actor_is_the_callers_by_any_name_and_in_any_type_that_names_it() {
                      ask(&self, actor: &Actor) -> bool;\n    #[cfg(test)]\n    fn actor(&self) -> \
                      Actor;\n}\npub trait Callers {\n    fn find(&self, id: u64) -> \
                      Option<Actor>;\n}\npub struct Ports {\n    callers: Arc<dyn Callers>,\n    \
-                     find: fn(u64) -> Option<Actor>,\n}";
+                     find: fn(u64) -> Option<Actor>,\n}\npub struct Sessions;\nimpl Sessions {\n    \
+                     pub async fn find(&self, token: &str) -> Option<Actor> {\n        \
+                     None\n    }\n    pub fn of(id: Uuid) -> Actor {\n        Actor::user(id)\n    \
+                     }\n    pub fn new() -> Self {\n        Self\n    }\n    #[cfg(test)]\n    fn \
+                     admin(&self) -> Actor {\n        Actor::user(ADMIN)\n    }\n}\npub struct \
+                     Session(Uuid);\nimpl Caller for Arc<Session> {\n    fn actor(&self) -> Actor \
+                     {\n        Actor::user(self.0)\n    }\n}";
         let text = own(types, "", ty, "")(LOAD);
+        assert_eq!(problems_beside(&text, &[]), Vec::<String>::new(), "{text}");
+    }
+    // Nor does what a name that is not all ASCII may be, where it is another.
+    let text = own("use kernel::Actor as Us\u{e9};", "", "&Ledger", "")(LOAD);
+    assert_eq!(problems_beside(&text, &[]), Vec::<String>::new(), "{text}");
+    // Nor does a function that takes no value of its type, where that holds
+    // one, or a value of a type that holds none.
+    for (field, takes) in [("by: Actor", "id: u64"), ("by: u64", "other: Self")] {
+        let text = format!(
+            "use kernel::{{Actor, AppError}};\n\npub struct Request {{\n    {field},\n}}\n\nimpl \
+             Request {{\n    pub async fn read({takes}) -> Result<(), AppError> {{\n        \
+             Ok(())\n    }}\n}}\n"
+        );
         assert_eq!(problems_beside(&text, &[]), Vec::<String>::new(), "{text}");
     }
 }
@@ -497,6 +547,44 @@ impl GetInvoice {
         );
     }
 
+    // A module there whose file the check does not read.
+    let hidden = "#[path = \"hidden.rs\"]\nmod hidden;\n";
+    for item in [
+        format!("const _: () = {{\n{hidden}}};"),
+        format!("fn install() {{\n{hidden}}}"),
+        format!("fn install() {{\nmod inner {{\n{hidden}}}\n}}"),
+        format!("fn install() {{\n#[cfg(unix)]\n{hidden}}}"),
+    ] {
+        let text = and(&item);
+        let found = problems_beside(&text, &[]);
+        assert_eq!(found.len(), 1, "{text}{found:#?}");
+        let line = line_of(&text, "mod hidden;");
+        assert!(
+            found[0].starts_with(&format!(
+                "{SRC}/get_invoice.rs:{line}: the module `hidden` is declared in a block"
+            )),
+            "{}",
+            found[0]
+        );
+        for advice in [
+            "at the top level of its module",
+            "(AGENTS.md rule 13)",
+            "`// authorization: <reason>`",
+        ] {
+            assert!(found[0].contains(advice), "{advice}: {}", found[0]);
+        }
+        let excepted = text
+            .replace("#[cfg(unix)]\n", "")
+            .replace("#[path", "// authorization: holds no use case\n#[path");
+        assert_eq!(
+            problems_beside(&excepted, &[]),
+            Vec::<String>::new(),
+            "{excepted}"
+        );
+    }
+    let of_tests = and(&format!("fn install() {{\n#[cfg(test)]\n{hidden}}}"));
+    assert_eq!(problems_beside(&of_tests, &[]), Vec::<String>::new());
+
     // What no other crate can call, what takes no actor, and what only a
     // build with `test` compiles.
     for text in [
@@ -508,6 +596,14 @@ impl GetInvoice {
         and(&format!("#[cfg(test)]\nconst _: () = {{\n{inherent}}};")),
         and(&format!(
             "fn install() {{\n#[cfg(test)]\n{{\n{inherent}}}\n}}"
+        )),
+        and(&format!(
+            "impl GetInvoice {{\n#[cfg(test)]\nfn install() {{\n{inherent}}}\n#[cfg(test)]\nconst \
+             READY: () = {{\n{inherent}}};\n}}"
+        )),
+        and(&format!(
+            "pub trait Install {{\n#[cfg(test)]\nfn install() {{\n{inherent}}}\n#[cfg(test)]\nconst \
+             READY: () = {{\n{inherent}}};\n}}"
         )),
         and(
             "fn install() {\npub async fn preview(actor: &Actor) -> Result<(), AppError> {\n\
