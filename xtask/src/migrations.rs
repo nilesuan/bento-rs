@@ -3407,6 +3407,9 @@ mod tests {
         fs::create_dir_all(root.join(migrations)).unwrap();
         let run = |args: &[&str]| {
             let mut all = vec![
+                // None of the developer's hooks, which may run these tests.
+                "-c",
+                "core.hooksPath=/dev/null",
                 "-c",
                 "user.name=test",
                 "-c",

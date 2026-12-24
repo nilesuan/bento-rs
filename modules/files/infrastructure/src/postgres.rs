@@ -144,13 +144,24 @@ impl FileRepository for PgFileRepository {
         Ok(())
     }
 
-    async fn some_of_owner(&self, owner_id: OwnerId, limit: u32) -> Result<Vec<File>, AppError> {
+    async fn some_of_owner(
+        &self,
+        owner_id: OwnerId,
+        until: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<File>, AppError> {
+        if !PgTimestamp::holds(until) {
+            // Before any time Postgres holds: no file was created then.
+            return Ok(Vec::new());
+        }
+        // `files_owner_idx (owner_id, created_at, id)` finds them.
         sqlx::query_as::<_, FileRow>(concat!(
             "SELECT ",
             columns!(),
-            " FROM files.files WHERE owner_id = $1 LIMIT $2"
+            " FROM files.files WHERE owner_id = $1 AND created_at <= $2 LIMIT $3"
         ))
         .bind(owner_id.as_uuid())
+        .bind(PgTimestamp::from(until))
         .bind(i64::from(limit))
         .fetch_all(self.db.writer())
         .await

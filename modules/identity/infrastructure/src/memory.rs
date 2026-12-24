@@ -9,8 +9,8 @@ use std::{
 use async_trait::async_trait;
 use identity_domain::{
     Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, IdentityError,
-    OneTimeToken, OneTimeTokenRepository, PasswordHash, RefreshToken, RefreshTokenRepository,
-    SessionId, TokenHash, TokenPurpose,
+    OneTimeToken, OneTimeTokenRepository, OtherSessions, PasswordHash, RefreshToken,
+    RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
 };
 use kernel::{AppError, Timestamp};
 use uuid::Uuid;
@@ -49,6 +49,22 @@ impl CredentialRepository for InMemoryCredentialRepository {
         }
         credentials.insert(credential.user_id(), credential.clone());
         Ok(true)
+    }
+
+    async fn replace_password_hash(
+        &self,
+        user_id: Uuid,
+        current: &PasswordHash,
+        new: PasswordHash,
+        at: Timestamp,
+    ) -> Result<bool, AppError> {
+        match lock(&self.credentials).get_mut(&user_id) {
+            Some(credential) if credential.password_hash() == current => {
+                credential.change_password(new, at);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     async fn delete(&self, user_id: Uuid) -> Result<(), AppError> {
@@ -97,18 +113,40 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
         Ok(())
     }
 
-    async fn revoke_all(
+    async fn revoke_others(
         &self,
         user_id: Uuid,
+        keep: SessionId,
         at: Timestamp,
         issued_since: Timestamp,
-    ) -> Result<Vec<SessionId>, AppError> {
-        Ok(revoke_every_session(
-            &mut lock(&self.tokens),
-            user_id,
-            at,
-            issued_since,
-        ))
+    ) -> Result<Option<OtherSessions>, AppError> {
+        let mut tokens = lock(&self.tokens);
+        let mut of_user: Vec<_> = tokens
+            .values_mut()
+            .filter(|token| token.user_id() == user_id)
+            .collect();
+        let mut kept = of_user.iter().filter(|token| token.session_id() == keep);
+        // A session's tokens are revoked together, so any one tells.
+        if kept.next().is_none_or(|token| token.revoked_at().is_some()) {
+            return Ok(None);
+        }
+        let mut others = OtherSessions::default();
+        for token in &mut of_user {
+            let session = token.session_id();
+            if session == keep {
+                continue;
+            }
+            let sessions = if token.revoked_at().is_none() {
+                &mut others.ended
+            } else {
+                &mut others.ended_before
+            };
+            if token.issued_at() >= issued_since && !sessions.contains(&session) {
+                sessions.push(session);
+            }
+            token.revoke(at);
+        }
+        Ok(Some(others))
     }
 
     async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {
@@ -134,7 +172,7 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
 
 /// Revokes every token of every session of the user in `tokens`, and
 /// returns the sessions that issued a token at or after `issued_since`,
-/// revoked before or not: what [`RefreshTokenRepository::revoke_all`]
+/// revoked before or not: what [`OneTimeTokenRepository::complete_reset`]
 /// returns.
 fn revoke_every_session(
     tokens: &mut HashMap<TokenHash, RefreshToken>,

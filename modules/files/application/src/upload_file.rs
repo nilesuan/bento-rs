@@ -291,7 +291,12 @@ mod tests {
             Ok(())
         }
 
-        async fn some_of_owner(&self, _: OwnerId, _: u32) -> Result<Vec<File>, AppError> {
+        async fn some_of_owner(
+            &self,
+            _: OwnerId,
+            _: kernel::Timestamp,
+            _: u32,
+        ) -> Result<Vec<File>, AppError> {
             Ok(Vec::new())
         }
     }

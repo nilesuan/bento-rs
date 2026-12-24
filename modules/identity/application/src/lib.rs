@@ -34,6 +34,7 @@ mod attempts;
 mod authenticate;
 mod create_client_secret;
 mod create_service_account;
+mod credentials;
 mod delete_expired_tokens;
 mod delete_service_account;
 mod directory;
@@ -48,12 +49,14 @@ mod list_service_accounts;
 mod password_reset;
 mod provider;
 mod refresh_session;
+mod refresh_tokens;
 mod revocations;
 mod revoke_client_secret;
 mod service_account_view;
 mod sessions;
 mod sign_in;
 mod sign_out;
+mod sign_out_other_sessions;
 mod sign_up;
 mod token_revocation;
 mod verify_email;
@@ -92,6 +95,7 @@ pub use service_account_view::{
 pub use sessions::{MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, Session, SessionSettings};
 pub use sign_in::{SignIn, SignInInput};
 pub use sign_out::SignOut;
+pub use sign_out_other_sessions::SignOutOtherSessions;
 pub use sign_up::{SignUp, SignUpInput};
 pub use token_revocation::TokenRevocationService;
 pub use verify_email::{ResendEmailVerification, VerifyEmail};
@@ -253,6 +257,7 @@ pub struct AccountUseCases {
     pub sign_in: SignIn,
     pub refresh_session: RefreshSession,
     pub sign_out: SignOut,
+    pub sign_out_other_sessions: SignOutOtherSessions,
     pub verify_email: VerifyEmail,
     pub resend_email_verification: ResendEmailVerification,
     pub request_password_reset: RequestPasswordReset,
@@ -266,6 +271,7 @@ impl AccountUseCases {
             sign_in: SignIn::new(ports, settings, limits),
             refresh_session: RefreshSession::new(ports, settings),
             sign_out: SignOut::new(ports),
+            sign_out_other_sessions: SignOutOtherSessions::new(ports),
             verify_email: VerifyEmail::new(ports),
             resend_email_verification: ResendEmailVerification::new(ports, limits),
             request_password_reset: RequestPasswordReset::new(ports, limits),

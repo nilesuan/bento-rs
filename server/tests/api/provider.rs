@@ -102,6 +102,10 @@ async fn the_account_flows_are_the_providers() {
         ),
         ("/api/v1/auth/refresh", json!({ "refreshToken": "made up" })),
         (
+            "/api/v1/auth/sign-out-others",
+            json!({ "refreshToken": "made up" }),
+        ),
+        (
             "/api/v1/auth/request-password-reset",
             json!({ "email": "ada@example.com" }),
         ),
@@ -115,15 +119,16 @@ async fn the_account_flows_are_the_providers() {
         );
         assert_eq!(response.body["code"], "identity.provider_managed", "{uri}");
     }
-    let response = app
-        .graphql(
-            "mutation { signIn(input: { email: \"ada@example.com\", password: \"x\" }) { accessToken } }",
-            json!({}),
-        )
-        .await;
-    let error = &response["errors"][0];
-    assert_eq!(error["extensions"]["code"], "NOT_FOUND", "{response}");
-    assert_eq!(error["extensions"]["reason"], "identity.provider_managed");
+    for mutation in [
+        "mutation { signIn(input: { email: \"ada@example.com\", password: \"x\" }) { accessToken } }",
+        "mutation { signOutOtherSessions(refreshToken: \"made up\") }",
+    ] {
+        let response = app.graphql(mutation, json!({})).await;
+
+        let error = &response["errors"][0];
+        assert_eq!(error["extensions"]["code"], "NOT_FOUND", "{response}");
+        assert_eq!(error["extensions"]["reason"], "identity.provider_managed");
+    }
 }
 
 #[tokio::test]

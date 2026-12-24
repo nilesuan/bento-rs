@@ -1,15 +1,31 @@
 //! Postgres stores, over the tables in the `identity` schema. Each behaves
 //! like its in-memory twin in `memory.rs`.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use identity_domain::{
     Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, IdentityError,
-    OneTimeToken, OneTimeTokenRepository, PasswordHash, RefreshToken, RefreshTokenRepository,
-    SessionId, TokenHash, TokenPurpose,
+    OneTimeToken, OneTimeTokenRepository, OtherSessions, PasswordHash, RefreshToken,
+    RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
 };
 use kernel::{AppError, Timestamp};
 use platform::database::{Database, PgTimestamp};
 use uuid::Uuid;
+
+/// How long replacing a password hash may take, the wait for a connection
+/// included: a sign-in that has its session already waits for it.
+const REPLACE_HASH_WITHIN: Duration = Duration::from_secs(1);
+
+/// Begins replacing a password hash. Postgres ends it by itself once its
+/// statement has taken half a second, as when it waits for an index to be
+/// built on the table, or once nothing has followed for 2, as when its
+/// instance is gone. Given up on from here alone, a statement would keep its
+/// connection for as long as the lock lasts, as would that of each later
+/// sign-in, until the pool had none left for any module.
+const BEGIN_REPLACE_HASH: &str = "BEGIN; \
+     SET LOCAL statement_timeout = '500ms'; \
+     SET LOCAL idle_in_transaction_session_timeout = '2s'";
 
 /// A stored hash that is not 32 bytes long: the table's check constraint
 /// forbids it, so this means corruption.
@@ -32,7 +48,7 @@ async fn lock_user(tx: &mut sqlx::PgTransaction<'_>, user_id: Uuid) -> Result<()
 /// Revokes every token of every session of the user, in `tx`, which holds
 /// their lock, and returns the sessions that issued a token at or after
 /// `issued_since`, revoked before or not: what
-/// [`RefreshTokenRepository::revoke_all`] returns.
+/// [`OneTimeTokenRepository::complete_reset`] returns.
 async fn revoke_every_session(
     tx: &mut sqlx::PgTransaction<'_>,
     user_id: Uuid,
@@ -134,6 +150,50 @@ impl CredentialRepository for PgCredentialRepository {
         .await
         .map_err(AppError::internal)?;
         Ok(result.rows_affected() == 1)
+    }
+
+    async fn replace_password_hash(
+        &self,
+        user_id: Uuid,
+        current: &PasswordHash,
+        new: PasswordHash,
+        at: Timestamp,
+    ) -> Result<bool, AppError> {
+        let replace = async {
+            let mut tx = self.db.writer().begin_with(BEGIN_REPLACE_HASH).await?;
+            // One statement, which compares the hash in the row that it
+            // locks, so a password that a reset has set meanwhile stays; and
+            // an UPDATE brings back no row that an erasure has deleted. SKIP
+            // LOCKED: it leaves a row that another transaction holds,
+            // however long that one takes, since a sign-in waits for the
+            // answer.
+            let result = sqlx::query(
+                "WITH unchanged AS ( \
+                     SELECT user_id FROM identity.credentials \
+                     WHERE user_id = $1 AND password_hash = $2 \
+                     FOR UPDATE SKIP LOCKED \
+                 ) \
+                 UPDATE identity.credentials SET password_hash = $3, updated_at = $4 \
+                 FROM unchanged WHERE identity.credentials.user_id = unchanged.user_id",
+            )
+            .bind(user_id)
+            .bind(current.as_str())
+            .bind(new.as_str())
+            .bind(PgTimestamp::from(at))
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok::<_, sqlx::Error>(result.rows_affected() == 1)
+        };
+        tokio::time::timeout(REPLACE_HASH_WITHIN, replace)
+            .await
+            .map_err(|_| {
+                AppError::internal(format!(
+                    "the identity database did not answer within {}s",
+                    REPLACE_HASH_WITHIN.as_secs()
+                ))
+            })?
+            .map_err(AppError::internal)
     }
 
     async fn delete(&self, user_id: Uuid) -> Result<(), AppError> {
@@ -269,17 +329,59 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         tx.commit().await.map_err(AppError::internal)
     }
 
-    async fn revoke_all(
+    async fn revoke_others(
         &self,
         user_id: Uuid,
+        keep: SessionId,
         at: Timestamp,
         issued_since: Timestamp,
-    ) -> Result<Vec<SessionId>, AppError> {
+    ) -> Result<Option<OtherSessions>, AppError> {
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        // Whatever ends a session of the user, or stores a token of one,
+        // takes this lock, so what is read below holds until the commit.
         lock_user(&mut tx, user_id).await?;
-        let sessions = revoke_every_session(&mut tx, user_id, at, issued_since).await?;
+        let goes_on: bool = sqlx::query_scalar(
+            "SELECT COALESCE(bool_and(revoked_at IS NULL), false) \
+             FROM identity.refresh_tokens WHERE session_id = $1 AND user_id = $2",
+        )
+        .bind(keep.as_uuid())
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        if !goes_on {
+            return Ok(None);
+        }
+        // Each session that issued a token lately, and whether this call
+        // ended it: whether it had a token to revoke.
+        let others: Vec<(Uuid, bool)> = sqlx::query_as(
+            "WITH ended AS ( \
+                 UPDATE identity.refresh_tokens SET revoked_at = $3 \
+                 WHERE user_id = $1 AND session_id <> $2 AND revoked_at IS NULL \
+                 RETURNING session_id \
+             ) \
+             SELECT DISTINCT session_id, session_id IN (SELECT session_id FROM ended) \
+             FROM identity.refresh_tokens \
+             WHERE user_id = $1 AND session_id <> $2 AND issued_at >= $4",
+        )
+        .bind(user_id)
+        .bind(keep.as_uuid())
+        .bind(PgTimestamp::from(at))
+        .bind(PgTimestamp::from(issued_since))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
         tx.commit().await.map_err(AppError::internal)?;
-        Ok(sessions)
+        let mut sessions = OtherSessions::default();
+        for (session, ended_by_this) in others {
+            let session = SessionId::from_uuid(session);
+            if ended_by_this {
+                sessions.ended.push(session);
+            } else {
+                sessions.ended_before.push(session);
+            }
+        }
+        Ok(Some(sessions))
     }
 
     async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {

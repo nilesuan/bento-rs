@@ -53,18 +53,48 @@ impl SessionRevocations {
     /// the last hour and a minute, ended before or not, as it cannot tell
     /// which it ended, and whose link works once. Any other flow that finds
     /// them ended already, as when a client tries again, calls
-    /// [`list_again`](Self::list_again) instead, so that a client that
-    /// tries again, and again, while the list refuses queues no job each
-    /// time.
+    /// [`list_again`](Self::list_again) instead, or
+    /// [`revoke_and_list_again`](Self::revoke_and_list_again) if it ended
+    /// some and found others, so that a client that tries again, and again,
+    /// while the list refuses queues no job each time.
     pub(crate) async fn revoke(
         &self,
         flow: RevocationFlow,
         principal: Uuid,
         sessions: &[SessionId],
     ) -> Result<(), AppError> {
-        let Err((unlisted, err)) = self.list(sessions).await else {
+        self.revoke_and_list_again(flow, principal, sessions, &[])
+            .await
+    }
+
+    /// Refuses the access tokens of the sessions that `flow` `ended`, as
+    /// [`revoke`](Self::revoke) does, and then, in what is left of the same
+    /// [`LISTING_BUDGET`], those of the sessions that it found
+    /// `ended_before`. Fails when it could not list them all, having queued
+    /// jobs for the rest of both.
+    ///
+    /// The call that ended those before listed them, or queued jobs that
+    /// do, unless it was dropped first. Calls made after it may never list
+    /// them all either: on a slow list, each lists the same first sessions
+    /// until its time runs out. So the rest get jobs here too, each unique
+    /// by the sessions that it lists (ADR 0086): while one waits or runs, a
+    /// call made again queues no other for them.
+    pub(crate) async fn revoke_and_list_again(
+        &self,
+        flow: RevocationFlow,
+        principal: Uuid,
+        ended: &[SessionId],
+        ended_before: &[SessionId],
+    ) -> Result<(), AppError> {
+        // In one order, whatever order the store returned them in, so that
+        // a call made again makes the same groups of them below.
+        let mut ended_before = ended_before.to_vec();
+        ended_before.sort_unstable_by_key(|session| session.as_uuid());
+        let sessions = [ended, &ended_before].concat();
+        let Err((unlisted, err)) = self.list(&sessions).await else {
             return Ok(());
         };
+        let listed = sessions.len() - unlisted.len();
         // A revocation's time from now, as the write failed, or the time
         // ran out: the entries would have been written by then. Not from
         // when the flow began, which may be minutes before, as a password
@@ -76,8 +106,21 @@ impl SessionRevocations {
             .now()
             .checked_add_signed(REVOCATION_TTL)
             .unwrap_or(Timestamp::MAX);
+        let unlisted = ended.get(listed..).unwrap_or_default();
         for sessions in unlisted.chunks(SESSIONS_PER_JOB) {
-            self.list_later(flow, principal, sessions, until).await;
+            self.list_later(flow, principal, sessions, until, None)
+                .await;
+        }
+        // Whole groups, though this call may have listed the first sessions
+        // of one: a call made again may list more of them, or fewer, and
+        // asks for the same jobs.
+        let listed_before = listed.saturating_sub(ended.len());
+        for sessions in ended_before
+            .chunks(SESSIONS_PER_JOB)
+            .skip(listed_before / SESSIONS_PER_JOB)
+        {
+            self.list_later(flow, principal, sessions, until, Some(key_of(sessions)))
+                .await;
         }
         Err(err)
     }
@@ -126,13 +169,16 @@ impl SessionRevocations {
 
     /// Queues a job that lists `sessions` until `until`, and logs that
     /// their tokens work until it does: ids, the flow and the job, never a
-    /// token or a secret.
+    /// token or a secret. A job with a `key` is unique by it: while one
+    /// that has it waits or runs, queues no other, and logs the id of that
+    /// one.
     async fn list_later(
         &self,
         flow: RevocationFlow,
         principal: Uuid,
         sessions: &[SessionId],
         until: Timestamp,
+        key: Option<String>,
     ) {
         let revocation = RevocationToList {
             flow: flow.as_str().to_owned(),
@@ -140,7 +186,11 @@ impl SessionRevocations {
             sessions: sessions.iter().map(|session| session.as_uuid()).collect(),
             until,
         };
-        let queued = match NewJob::new(LIST_REVOKED_TOKENS, &revocation) {
+        let job = NewJob::new(LIST_REVOKED_TOKENS, &revocation).map(|job| match key {
+            Some(key) => job.unique_by(key),
+            None => job,
+        });
+        let queued = match job {
             Ok(job) => self.jobs.enqueue(job).await,
             Err(err) => Err(err),
         };
@@ -164,6 +214,16 @@ impl SessionRevocations {
             ),
         }
     }
+}
+
+/// What a job that lists `sessions` is unique by: their ids, so that the
+/// job that holds the key lists each of them.
+fn key_of(sessions: &[SessionId]) -> String {
+    let ids: Vec<String> = sessions
+        .iter()
+        .map(|session| session.as_uuid().to_string())
+        .collect();
+    ids.join(",")
 }
 
 /// What a listing that [`LISTING_BUDGET`] stopped returns, once it has
@@ -313,6 +373,10 @@ mod tests {
         sessions.iter().map(|session| session.as_uuid()).collect()
     }
 
+    fn sessions_of(jobs: &[RevocationToList]) -> Vec<Vec<Uuid>> {
+        jobs.iter().map(|job| job.sessions.clone()).collect()
+    }
+
     fn queued(harness: &Harness, jobs: &FakeJobs) -> Vec<RevocationToList> {
         jobs.enqueued()
             .iter()
@@ -431,6 +495,118 @@ mod tests {
             panic!("one job: {queued:?}");
         };
         assert_eq!(job.sessions, uuids(&ended[10..]));
+    }
+
+    #[tokio::test]
+    async fn sessions_ended_before_are_listed_after_those_just_ended_with_jobs_of_their_own() {
+        let (ended, before) = (sessions(15), sessions(15));
+        let all = [ended.clone(), before.clone()].concat();
+        // The list answers so many calls, of 10 sessions each, then
+        // refuses.
+        for (answers, jobs_for) in [
+            (0, vec![&ended[..], &before[..]]),
+            (1, vec![&ended[10..], &before[..]]),
+            (2, vec![&before[..]]),
+        ] {
+            let harness = Harness::new();
+            let jobs = Arc::new(FakeJobs::new());
+            let slow = Slow::answering(&harness, jobs.clone(), TimeDelta::zero(), answers);
+
+            let err = slow
+                .revocations
+                .revoke_and_list_again(
+                    RevocationFlow::SignOutOthers,
+                    Uuid::now_v7(),
+                    &ended,
+                    &before,
+                )
+                .await
+                .unwrap_err();
+
+            assert_eq!(err.kind(), ErrorKind::Internal);
+            assert_eq!(slow.listed().concat(), all[..answers * 10]);
+            let expected: Vec<Vec<Uuid>> = jobs_for.into_iter().map(uuids).collect();
+            assert_eq!(
+                sessions_of(&queued(&harness, &jobs)),
+                expected,
+                "{answers} calls answered"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_made_again_on_a_slow_list_queue_one_job_for_the_sessions_they_never_reach() {
+        let harness = Harness::new();
+        let jobs = Arc::new(FakeJobs::new());
+        let principal = Uuid::now_v7();
+        let mut before = sessions(80);
+        let in_order = before.clone();
+        let again = async |before: &[SessionId], per_session| {
+            let slow = Slow::new(&harness, jobs.clone(), per_session);
+            let err = slow
+                .revocations
+                .revoke_and_list_again(RevocationFlow::SignOutOthers, principal, &[], before)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Internal);
+            slow.listed().concat()
+        };
+
+        // The first 20 at this pace, and the first 10 at half a second
+        // each, whatever order the store returns them in.
+        assert_eq!(again(&before, SLOW).await, in_order[..20]);
+        before.reverse();
+        let slower = TimeDelta::milliseconds(500);
+        assert_eq!(again(&before, slower).await, in_order[..10]);
+        assert_eq!(again(&before, SLOW).await, in_order[..20]);
+
+        let first = queued(&harness, &jobs);
+        let [job] = &first[..] else {
+            panic!("one job: {first:?}");
+        };
+        assert_eq!(job.flow, "sign_out_others");
+        assert_eq!(job.principal, principal);
+        assert_eq!(job.sessions, uuids(&in_order), "each that has ended");
+
+        // One more has ended since: the job that waits does not list it.
+        let one_more = [in_order, sessions(1)].concat();
+        again(&one_more, SLOW).await;
+
+        assert_eq!(
+            sessions_of(&queued(&harness, &jobs)),
+            [uuids(&one_more[..80]), uuids(&one_more)]
+        );
+    }
+
+    #[tokio::test]
+    async fn of_many_sessions_ended_before_each_group_not_listed_whole_gets_a_job() {
+        let harness = Harness::new();
+        let jobs = Arc::new(FakeJobs::new());
+        let ended = sessions(SESSIONS_PER_JOB);
+        let before = sessions(2 * SESSIONS_PER_JOB + 50);
+        // Lists those just ended, the first group of the others, and 20
+        // sessions of their second.
+        let answers = (2 * SESSIONS_PER_JOB + 20) / SESSIONS_PER_LISTING;
+        let slow = Slow::answering(&harness, jobs.clone(), TimeDelta::zero(), answers);
+
+        let err = slow
+            .revocations
+            .revoke_and_list_again(
+                RevocationFlow::SignOutOthers,
+                Uuid::now_v7(),
+                &ended,
+                &before,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        let (_, rest) = before.split_at(SESSIONS_PER_JOB);
+        let (second, third) = rest.split_at(SESSIONS_PER_JOB);
+        assert_eq!(
+            sessions_of(&queued(&harness, &jobs)),
+            [uuids(second), uuids(third)]
+        );
     }
 
     #[tokio::test]

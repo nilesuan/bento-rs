@@ -11,6 +11,9 @@ const ORDERS: &str = "modules/orders/infrastructure/migrations/20270101000000_or
 const NOTES: &str = "modules/orders/infrastructure/migrations/20270102000000_notes.sql";
 const USERS: &str = "modules/users/infrastructure/migrations/20270101000001_users.sql";
 
+const XTASK: &str = env!("CARGO_BIN_EXE_xtask");
+const CHECK: &[&str] = &["migrations", "--base", "main"];
+
 /// A project whose `main` holds two modules with their migrations. Its
 /// folder goes when the test ends, even when it fails.
 struct Project(PathBuf);
@@ -42,10 +45,15 @@ impl Project {
         fs::write(path, text).expect("the file");
     }
 
-    /// Runs `program` on this project. Git reads no settings but the
+    fn run(&self, program: &str, args: &[&str]) -> Output {
+        let mut command = self.command(program, args);
+        command.output().expect("the program runs")
+    }
+
+    /// `program`, to run on this project. Git reads no settings but the
     /// project's own, and no variable: a git hook that runs these tests may
     /// name another repository in `GIT_DIR`, and they commit.
-    fn run(&self, program: &str, args: &[&str]) -> Output {
+    fn command(&self, program: &str, args: &[&str]) -> Command {
         let mut command = Command::new(program);
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("GIT_") {
@@ -58,14 +66,12 @@ impl Project {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("XDG_CONFIG_HOME", self.0.join("none"))
-            .env("CARGO_MANIFEST_DIR", self.0.join("xtask"))
-            .output()
-            .expect("the program runs")
+            .env("CARGO_MANIFEST_DIR", self.0.join("xtask"));
+        command
     }
 
     fn check(&self) -> Output {
-        let xtask = env!("CARGO_BIN_EXE_xtask");
-        self.run(xtask, &["migrations", "--base", "main"])
+        self.run(XTASK, CHECK)
     }
 
     /// What the check says of a change that it passes.
@@ -178,4 +184,29 @@ fn a_change_that_removes_a_module_cannot_take_its_tables_over() {
         said.contains("another module's data is reached through its contracts"),
         "{said}"
     );
+}
+
+/// Each of these variables names another repository to git, or a part of one,
+/// as git does to a hook, which may run xtask or its tests. The sixth that
+/// xtask leaves out only adds objects to read, which nothing here shows.
+#[test]
+fn the_repository_that_a_git_hook_is_for_is_not_read_in_place_of_the_projects() {
+    let project = Project::new("run-by-a-hook");
+    fs::remove_dir_all(project.0.join("modules/orders")).expect("the module goes");
+    let said = project.passes();
+
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+    ] {
+        let mut hooks = project.command(XTASK, CHECK);
+        hooks.env(name, project.0.join("another"));
+        let checked = hooks.output().expect("the program runs");
+
+        assert!(checked.status.success(), "{name}: {checked:?}");
+        assert_eq!(String::from_utf8_lossy(&checked.stdout), said, "{name}");
+    }
 }

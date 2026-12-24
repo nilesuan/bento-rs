@@ -27,6 +27,19 @@ impl Default for SessionId {
     }
 }
 
+/// Every session of a user but one, once a call has ended them
+/// ([`RefreshTokenRepository::revoke_others`]): only those that issued a
+/// token lately, whose access tokens may still work.
+///
+/// [`RefreshTokenRepository::revoke_others`]: crate::RefreshTokenRepository::revoke_others
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OtherSessions {
+    /// Those that the call ended.
+    pub ended: Vec<SessionId>,
+    /// Those that had ended before it.
+    pub ended_before: Vec<SessionId>,
+}
+
 /// Where a refresh token stands. See [`RefreshToken::state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshTokenState {
@@ -36,7 +49,8 @@ pub enum RefreshTokenState {
     /// somewhere else, so the whole session must be revoked.
     Used,
     Expired,
-    /// Its session ended: signed out, reused, or the password was reset.
+    /// Its session ended: signed out, here or from another session, reused,
+    /// or the password was reset.
     Revoked,
 }
 
