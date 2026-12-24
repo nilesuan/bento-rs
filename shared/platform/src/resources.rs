@@ -3,7 +3,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error as StdError,
-    num::NonZeroU32,
     sync::Arc,
     time::Duration,
 };
@@ -16,7 +15,7 @@ use crate::{
         Cache, MemoryCache, Namespaced, RedisCache, RedisConnection, ping_redis, redis_connection,
         redis_connection_apart,
     },
-    config::{Config, Endpoint},
+    config::{Config, DatabaseEndpoint, Endpoint},
     database::{self, Database, Lending, ReadYourWrites},
 };
 
@@ -138,7 +137,7 @@ impl Resources {
                 .modules
                 .values()
                 .map(|module| &module.database.writer);
-            let migrated = writers.find(|writer| migrates && writer.url == endpoint.url);
+            let migrated = writers.find(|writer| migrates && writer.endpoint.url == endpoint.url);
 
             let (lending, isolation) = database::lending(pool)
                 .await
@@ -148,7 +147,7 @@ impl Resources {
                     return Err(ResourceError::MixesStatements(variable.clone()));
                 }
                 (Lending::Transactions, Some(writer)) => {
-                    let variable = writer.variable.clone();
+                    let variable = writer.endpoint.variable.clone();
                     return Err(ResourceError::MigratesThroughAPooler(variable));
                 }
                 (Lending::Transactions, None) | (Lending::Sessions, _) => {}
@@ -167,7 +166,6 @@ impl Resources {
     /// pool and connection connects on first use.
     pub fn new(config: &Config) -> Result<Self, ResourceError> {
         let mut connections = Connections {
-            max_connections: config.database.max_connections,
             pools: HashMap::new(),
             caches: HashMap::new(),
             resources: Self {
@@ -304,18 +302,20 @@ impl Resources {
 
 /// Builds [`Resources`], making each pool and connection once per URL.
 struct Connections {
-    max_connections: NonZeroU32,
     pools: HashMap<String, PgPool>,
     caches: HashMap<String, RedisConnection>,
     resources: Resources,
 }
 
 impl Connections {
-    fn pool(&mut self, endpoint: &Endpoint) -> Result<PgPool, ResourceError> {
+    /// Whatever names a URL gives its pool the same size: the configuration
+    /// refuses two ([`ConfigError::PoolOfTwoSizes`](crate::config::ConfigError::PoolOfTwoSizes)).
+    fn pool(&mut self, database: &DatabaseEndpoint) -> Result<PgPool, ResourceError> {
+        let endpoint = &database.endpoint;
         if let Some(pool) = self.pools.get(&endpoint.url) {
             return Ok(pool.clone());
         }
-        let pool = database::pool(&endpoint.url, self.max_connections).map_err(|err| {
+        let pool = database::pool(&endpoint.url, database.max_connections).map_err(|err| {
             ResourceError::InvalidUrl {
                 variable: endpoint.variable.clone(),
                 cause: err.into(),
@@ -468,6 +468,43 @@ mod tests {
         assert_eq!(caches(&resources), ["CACHE_URL", "FILES_CACHE_URL"]);
         let cache_server = |module| resources.module(module).unwrap().cache_server;
         assert!(cache_server("orders").is_some() && cache_server("files").is_some());
+    }
+
+    #[tokio::test]
+    async fn each_pool_is_as_large_as_its_database_says() {
+        let resources = resources(&[
+            ("DATABASE_URL", "postgres://central/app"),
+            ("DATABASE_MAX_CONNECTIONS", "20"),
+            ("DATABASE_READ_URL", "postgres://replica/app"),
+            ("DATABASE_READ_MAX_CONNECTIONS", "5"),
+            ("FILES_DATABASE_URL", "postgres://files/app"),
+            ("FILES_DATABASE_MAX_CONNECTIONS", "3"),
+            // Another name for the same database, and so for its pool.
+            ("ORDERS_DATABASE_URL", "postgres://central/app"),
+            ("ORDERS_DATABASE_READ_URL", "postgres://replica/app"),
+            ("ORDERS_DATABASE_READ_MAX_CONNECTIONS", "5"),
+        ])
+        .unwrap();
+
+        let pools: Vec<_> = resources
+            .pool_use()
+            .map(|pool| (pool.name, pool.limit))
+            .collect();
+        assert_eq!(
+            pools,
+            [
+                ("DATABASE_URL", 20),
+                ("DATABASE_READ_URL", 5),
+                ("FILES_DATABASE_URL", 3),
+            ]
+        );
+        let size = |pool: &PgPool| pool.options().get_max_connections();
+        let module = |name| resources.module(name).unwrap().database;
+        for (name, writer, reader) in [("orders", 20, 5), ("files", 3, 3)] {
+            let database = module(name);
+            assert_eq!(size(database.writer()), writer, "{name}");
+            assert_eq!(size(database.reader()), reader, "{name}");
+        }
     }
 
     #[tokio::test]
