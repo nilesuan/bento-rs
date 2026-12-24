@@ -409,7 +409,7 @@ mod tests {
         ErrorKind, FixedClock, SystemClock,
         testing::{FakeJobs, TracedErrors},
     };
-    use notifications_domain::{Email, EmailAddress, Subject};
+    use notifications_domain::{Backlog, Email, EmailAddress, Subject};
     use notifications_infrastructure::{
         InMemoryMailbox, InMemoryNotificationRepository, PgNotificationRepository,
     };
@@ -1011,6 +1011,10 @@ mod tests {
             _: Timestamp,
         ) -> Result<u64, AppError> {
             unreachable!("a job erases nothing")
+        }
+
+        async fn backlog(&self, _: Timestamp) -> Result<Backlog, AppError> {
+            unreachable!("a job counts nothing")
         }
 
         async fn delete_settled(&self, _: Timestamp, _: u32) -> Result<u64, AppError> {

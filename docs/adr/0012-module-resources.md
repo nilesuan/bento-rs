@@ -6,6 +6,8 @@
 - Amended by [0084](0084-limit-requests-to-every-route.md): `serve` counts attempts, and requests once a limit on them is on, over connections of their own to the identity module's cache server, and asks whether the list of revoked tokens has begun, before it issues an access token, over another, so that a flood of any of these holds up no other command (`Resources::cache_server_apart`)
 - Amended by [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md): only a command that gets no answer pauses a cache server; one that the server refuses, such as an ACL's `NOPERM`, fails alone, and is logged at WARN once every 5 seconds at most
 - Amended by [0104](0104-run-every-modules-cache-server-without-cluster-mode.md): every module's cache server runs without cluster mode, so MemoryDB, which the alternatives below name, is not supported, nor is ElastiCache Serverless or a cluster of several shards
+- Amended by [0113](0113-size-each-database-pool-and-run-behind-a-pooler.md): each variable that names a database gets one that sizes its pool, where the consequences below give every pool one size
+- Amended by [0132](0132-check-tokens-over-a-connection-and-a-thread-of-their-own.md): what a module keeps on its cache server that is not a cache, such as the list of revoked tokens, goes over a connection of its own, not the one that the modules' caches share
 
 ## Context
 

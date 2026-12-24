@@ -22,6 +22,11 @@
 //!   detaching `AdministratorAccess` from `admin` or attaching a `Deny`.
 //! - `bento dead-jobs` lists the jobs that died, and shows, retries or
 //!   deletes one ([`DeadJobs`]). It never migrates.
+//! - `bento set-rollout <feature> '<rollout>'` sets who a feature is on for
+//!   ([`SetRollout`]). It never migrates either.
+//! - `bento seed` fills an empty development database with an admin, some
+//!   customers and their orders ([`seed`]). `SEED_PASSWORD` is the password
+//!   of each.
 //!
 //! The wiring lives in the `server` library, so that tests build the same
 //! app. This file reads configuration, builds the adapters that it chooses
@@ -57,9 +62,9 @@ use platform::{
 };
 use server::{
     App, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, Modules, RequestCounters,
-    RequestLimits, Settings, Sweeper, Worker, check_attempt_script, check_eviction_policy,
-    check_request_script, check_revocation_reads, check_revocation_script, migrations,
-    module_names, route_limits, routes,
+    RequestLimits, SetRollout, Settings, Sweeper, Worker, check_attempt_script,
+    check_eviction_policy, check_request_script, check_revocation_reads, check_revocation_script,
+    migrations, module_names, report_backlogs, route_limits, routes, seed,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use uuid::Uuid;
@@ -92,6 +97,8 @@ enum Command {
     AttachPolicy { role: String, policy: String },
     DetachPolicy { role: String, policy: String },
     DeadJobs(DeadJobs),
+    SetRollout(SetRollout),
+    Seed,
 }
 
 impl Command {
@@ -106,12 +113,12 @@ impl Command {
 
     /// Whether it applies the pending migrations as it starts: `migrate`,
     /// and, while `DATABASE_RUN_MIGRATIONS` is true, the others, but for
-    /// `migrations`, which only reads, and `dead-jobs`, which a script may
-    /// run while a deployment migrates.
+    /// `migrations`, which only reads, and `dead-jobs` and `set-rollout`,
+    /// which a script may run while a deployment migrates.
     fn migrates(&self, config: &Config) -> bool {
         match self {
             Self::Migrate => true,
-            Self::Migrations | Self::DeadJobs(_) => false,
+            Self::Migrations | Self::DeadJobs(_) | Self::SetRollout(_) => false,
             _ => config.database.run_migrations,
         }
     }
@@ -122,9 +129,11 @@ impl Command {
         matches!(self, Self::Serve)
     }
 
-    /// Whether it queues or claims jobs: `serve` and `work`. The others
-    /// start while the job queue cannot be reached, and `dead-jobs retry`
-    /// reaches it only once it has a job to queue.
+    /// Whether it claims jobs, or queues them for as long as it runs:
+    /// `work` and `serve`. The others start while the job queue cannot be
+    /// reached. `dead-jobs retry` and `seed` reach it only once they have a
+    /// job to queue, and `seed` goes on without it: its emails wait in the
+    /// outbox.
     fn uses_job_queue(&self) -> bool {
         matches!(self, Self::Serve | Self::Work)
     }
@@ -151,7 +160,9 @@ impl Command {
     /// server keeps the accounts, what reads the list, and, where a limit on
     /// attempts is on too (`AttemptLimitsConfig::counts_attempts`), the
     /// script that counts attempts once, to stop where the server refuses
-    /// one of them; the others send it no `CONFIG`, `EVAL` or `INFO`.
+    /// one of them; the others send it no `CONFIG`, `EVAL` or `INFO` as they
+    /// start. `seed`'s sign-ups ask it whether the list has begun, and go on
+    /// where it refuses to say.
     fn uses_revoked_tokens(&self) -> bool {
         matches!(self, Self::Serve | Self::Work)
     }
@@ -194,11 +205,18 @@ impl Command {
             Some("dead-jobs") => {
                 Self::DeadJobs(DeadJobs::from_args(args).context(DeadJobs::USAGE)?)
             }
+            Some("set-rollout") => Self::SetRollout(SetRollout::from_args(args)?),
+            Some("seed") => match args.next() {
+                None => Self::Seed,
+                Some(_) => bail!(
+                    "usage: bento seed (SEED_PASSWORD is the password of the accounts it makes)"
+                ),
+            },
             Some(other) => bail!(
                 "unknown command {other:?}; expected `serve` (default), `work`, `migrate`, \
                  `migrations`, `routes`, `grant-role <user-id> <role>`, \
-                 `attach-policy <role> <policy>`, `detach-policy <role> <policy>` or \
-                 `dead-jobs list|show|retry|delete`"
+                 `attach-policy <role> <policy>`, `detach-policy <role> <policy>`, \
+                 `dead-jobs list|show|retry|delete`, `set-rollout <feature> <rollout>` or `seed`"
             ),
         })
     }
@@ -270,11 +288,16 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
     if matches!(command, Command::Serve | Command::Work) {
         check_file_storage(config)?;
     }
-    let resources = Resources::connect(config)
+    // Before it migrates a database that it could not fill.
+    if matches!(command, Command::Seed) {
+        seed_password(config)?;
+    }
+    let migrates = command.migrates(config);
+    let resources = Resources::connect(config, migrates)
         .await
         .context("connecting to the databases")?;
 
-    if command.migrates(config) {
+    if migrates {
         // Each module's migrations run on its database: the central one,
         // unless the module has one of its own.
         for (module, migrator) in migrations() {
@@ -338,6 +361,22 @@ async fn run(command: Command, config: &Config) -> anyhow::Result<()> {
             let modules = modules(config, &resources, &command).await?;
             let answer = call.run(&modules.jobs, config.http.request_timeout).await;
             print!("{}", answer.map_err(Failure)?);
+            Ok(())
+        }
+        Command::SetRollout(call) => {
+            let modules = modules(config, &resources, &command).await?;
+            let answer = call
+                .run(&modules.features, config.http.request_timeout)
+                .await;
+            print!("{}", answer.map_err(Failure)?);
+            Ok(())
+        }
+        Command::Seed => {
+            let modules = modules(config, &resources, &command).await?;
+            let seeded = seed(&modules, seed_password(config)?).await;
+            // The jobs of the emails that its sign-ups queued.
+            modules.queue.settled().await;
+            print!("{}", seeded.map_err(Failure)?);
             Ok(())
         }
         Command::Serve => {
@@ -576,6 +615,7 @@ async fn work(modules: &Modules, resources: Resources, config: &Config) -> anyho
         }
         None => None,
     };
+    report_backlogs(modules);
     // Before the workers start, so that a signal from then on stops them.
     let shutdown = shutdown_signal();
     let (stop, stopped) = watch::channel(false);
@@ -702,6 +742,9 @@ async fn serve(
         );
     }
 
+    // Whether or not this process runs jobs: more and more wait just when
+    // none does.
+    report_backlogs(&modules);
     // Before the workers start, so that a signal from then on stops them.
     let shutdown = shutdown_signal();
     let (stop, stopped) = watch::channel(false);
@@ -851,6 +894,16 @@ async fn list_migrations(resources: &Resources) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The password of the accounts that `seed` makes. It is a setting, since
+/// every user of the machine can list the arguments of a command that runs.
+fn seed_password(config: &Config) -> anyhow::Result<&str> {
+    config
+        .seed
+        .password
+        .as_deref()
+        .context("`bento seed` needs SEED_PASSWORD, the password of the accounts that it makes")
 }
 
 /// Gives the user with this id a role, acting as the system. This is how

@@ -38,10 +38,12 @@ mod tests {
         let use_cases = UsersUseCases::new(
             Arc::new(FakeAuthorizer::allow_all()),
             users.clone(),
+            users.clone(),
             users,
             Arc::new(Sessions::default()),
             Arc::new(FakeJobs::new()),
             Arc::new(SystemClock),
+            std::time::Duration::from_secs(60),
         );
         let ada = use_cases
             .register_user

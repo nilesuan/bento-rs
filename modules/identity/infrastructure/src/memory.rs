@@ -51,6 +51,22 @@ impl CredentialRepository for InMemoryCredentialRepository {
         Ok(true)
     }
 
+    async fn replace_password_hash(
+        &self,
+        user_id: Uuid,
+        current: &PasswordHash,
+        new: PasswordHash,
+        at: Timestamp,
+    ) -> Result<bool, AppError> {
+        match lock(&self.credentials).get_mut(&user_id) {
+            Some(credential) if credential.password_hash() == current => {
+                credential.change_password(new, at);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     async fn delete(&self, user_id: Uuid) -> Result<(), AppError> {
         lock(&self.credentials).remove(&user_id);
         Ok(())

@@ -89,6 +89,10 @@ impl FilesUseCases {
         vec![
             (DELETE_CONTENT, Arc::new(self.delete_content.clone())),
             (
+                files_domain::jobs::ERASE_OWNER_FILES_UNTIL,
+                Arc::new(self.erase_owner_files.clone()),
+            ),
+            (
                 files_domain::jobs::ERASE_OWNER_FILES,
                 Arc::new(self.erase_owner_files.clone()),
             ),

@@ -16,6 +16,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+regex-syntax.workspace = true
 
 [lints]
 workspace = true

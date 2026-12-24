@@ -9,6 +9,7 @@ use kernel::{Actor, AppError, Clock};
 use crate::{
     AttemptLimits, IdentityPorts, Session, SessionSettings,
     attempts::{Attempts, Target},
+    credentials::find_if_still_opened_by,
     links::issue_link_token,
     sessions::SessionIssuer,
 };
@@ -123,8 +124,15 @@ impl SignUp {
         // A password reset that lands after the insert above replaces the
         // password and revokes the sessions it finds, which may not include
         // this one. Only whoever chose the stored password is signed in.
-        let stored = self.credentials.find(account.id).await?;
-        if stored.as_ref().map(Credential::password_hash) != Some(&password_hash) {
+        let stored = find_if_still_opened_by(
+            &input.password,
+            &password_hash,
+            account.id,
+            &*self.credentials,
+            &*self.passwords,
+        )
+        .await?;
+        if stored.is_none() {
             self.sessions.revoke(session_id).await?;
             return Err(IdentityError::AccountExists.into());
         }
@@ -134,15 +142,15 @@ impl SignUp {
 
 #[cfg(test)]
 mod tests {
-    use identity_domain::{Account, IdentityMailer, SecretToken};
+    use identity_domain::{Account, IdentityMailer, PasswordHash, SecretToken};
     use kernel::{ErrorKind, TimeDelta};
 
     use super::*;
     use crate::{
         FlowLimits, MAX_ACCESS_TOKEN_TTL,
         testing::{
-            ADDRESS, DeletedWhileUnderWay, Harness, IssuedRefreshTokens, OTHER_ADDRESS, PASSWORD,
-            limit,
+            ADDRESS, DeletedWhileUnderWay, HASH_WITH_OTHER_SETTINGS, Harness, IssuedRefreshTokens,
+            OTHER_ADDRESS, PASSWORD, limit,
         },
     };
 
@@ -227,11 +235,23 @@ mod tests {
             async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
                 let mut recovered = credential.clone();
                 recovered.change_password(
-                    identity_domain::PasswordHash::from_phc("$argon2id$recovered"),
+                    PasswordHash::from_phc("$argon2id$recovered"),
                     credential.created_at(),
                 );
                 assert!(self.0.insert(&recovered).await?);
                 self.0.insert(credential).await
+            }
+
+            async fn replace_password_hash(
+                &self,
+                user_id: uuid::Uuid,
+                current: &PasswordHash,
+                new: PasswordHash,
+                at: kernel::Timestamp,
+            ) -> Result<bool, AppError> {
+                self.0
+                    .replace_password_hash(user_id, current, new, at)
+                    .await
             }
 
             async fn delete(&self, user_id: uuid::Uuid) -> Result<(), AppError> {
@@ -262,63 +282,108 @@ mod tests {
         assert_eq!(stored.password_hash().as_str(), "$argon2id$recovered");
     }
 
-    /// A password reset that lands after the credential is stored, and
-    /// commits after sign-up has begun its session.
-    #[tokio::test]
-    async fn a_password_reset_that_lands_later_ends_the_sign_up_session() {
-        /// Finds the password a reset has just set.
-        struct ResetLater(Arc<dyn CredentialRepository>);
+    /// Credentials whose hash another flow replaces, by `.1`, before the
+    /// sign-up that stored it reads it again.
+    struct ReplacedMeanwhile(Arc<dyn CredentialRepository>, PasswordHash);
 
-        #[async_trait::async_trait]
-        impl CredentialRepository for ResetLater {
-            async fn find(&self, user_id: uuid::Uuid) -> Result<Option<Credential>, AppError> {
-                Ok(self.0.find(user_id).await?.map(|mut credential| {
-                    let at = credential.created_at();
-                    credential.change_password(
-                        identity_domain::PasswordHash::from_phc("$argon2id$recovered"),
-                        at,
-                    );
-                    credential
-                }))
-            }
-
-            async fn verify_email(
-                &self,
-                user_id: uuid::Uuid,
-                at: kernel::Timestamp,
-            ) -> Result<(), AppError> {
-                self.0.verify_email(user_id, at).await
-            }
-
-            async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
-                self.0.insert(credential).await
-            }
-
-            async fn delete(&self, user_id: uuid::Uuid) -> Result<(), AppError> {
-                self.0.delete(user_id).await
-            }
+    #[async_trait::async_trait]
+    impl CredentialRepository for ReplacedMeanwhile {
+        async fn find(&self, user_id: uuid::Uuid) -> Result<Option<Credential>, AppError> {
+            let first = self.0.find(user_id).await?.expect("a first password");
+            let at = first.created_at();
+            assert!(
+                self.0
+                    .replace_password_hash(user_id, first.password_hash(), self.1.clone(), at)
+                    .await?
+            );
+            self.0.find(user_id).await
         }
 
-        let harness = Harness::new();
+        async fn verify_email(
+            &self,
+            user_id: uuid::Uuid,
+            at: kernel::Timestamp,
+        ) -> Result<(), AppError> {
+            self.0.verify_email(user_id, at).await
+        }
+
+        async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
+            self.0.insert(credential).await
+        }
+
+        async fn replace_password_hash(
+            &self,
+            user_id: uuid::Uuid,
+            current: &PasswordHash,
+            new: PasswordHash,
+            at: kernel::Timestamp,
+        ) -> Result<bool, AppError> {
+            self.0
+                .replace_password_hash(user_id, current, new, at)
+                .await
+        }
+
+        async fn delete(&self, user_id: uuid::Uuid) -> Result<(), AppError> {
+            self.0.delete(user_id).await
+        }
+    }
+
+    /// Signs Ada up while another flow replaces the hash of her password by
+    /// `hash`. Returns what she gets, and the refresh tokens issued to her.
+    async fn sign_up_while_replaced_by(
+        harness: &Harness,
+        hash: PasswordHash,
+    ) -> (Result<Session, AppError>, Arc<IssuedRefreshTokens>) {
         let ports = harness.ports();
         let issued = Arc::new(IssuedRefreshTokens::new(ports.refresh_tokens.clone()));
         let sign_up = SignUp::new(
             &IdentityPorts {
-                credentials: Arc::new(ResetLater(ports.credentials.clone())),
+                credentials: Arc::new(ReplacedMeanwhile(ports.credentials.clone(), hash)),
                 refresh_tokens: issued.clone(),
-                ..ports.clone()
+                ..ports
             },
             crate::SessionSettings::default(),
             &harness.limits(),
         );
-
-        let err = sign_up
+        let signed_up = sign_up
             .execute(&Actor::anonymous(), input("ada@example.com", PASSWORD))
-            .await
-            .unwrap_err();
+            .await;
+        (signed_up, issued)
+    }
 
-        assert_eq!(err.code(), "identity.account_exists");
+    /// A password reset that lands after the credential is stored, and
+    /// commits after sign-up has begun its session.
+    #[tokio::test]
+    async fn a_password_reset_that_lands_later_ends_the_sign_up_session() {
+        let harness = Harness::new();
+        let recovered = Password::parse(&uuid::Uuid::now_v7().to_string()).unwrap();
+        let recovered = harness.ports().passwords.hash(&recovered).await.unwrap();
+
+        let (refused, issued) = sign_up_while_replaced_by(&harness, recovered).await;
+
+        assert_eq!(refused.unwrap_err().code(), "identity.account_exists");
         assert!(issued.all_revoked().await, "the session was revoked");
+    }
+
+    /// A sign-in just after, on an instance with other settings, as during a
+    /// rollout that changes them.
+    #[tokio::test]
+    async fn a_new_hash_of_the_same_password_ends_no_sign_up() {
+        let harness = Harness::new();
+        let hash = PasswordHash::from_phc(HASH_WITH_OTHER_SETTINGS);
+
+        let (signed_up, _) = sign_up_while_replaced_by(&harness, hash).await;
+
+        let session = signed_up.expect("the password is the one she signed up with");
+        assert!(harness.works(&session.access_token).await);
+        assert!(
+            harness
+                .accounts
+                .refresh_session
+                .execute(&session.refresh_token)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

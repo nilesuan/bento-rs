@@ -32,7 +32,7 @@ How code is written here. [architecture.md](architecture.md) covers what goes wh
 
 - Make invalid states unrepresentable. Fields are private; values are created by constructors that validate (`Email::parse`, `Order::place`). `restore` exists only for repository adapters rebuilding stored data.
 - Give anything with rules a value object (`Email`, `UserName`).
-- When a value's rules tighten, rows that an earlier release stored may break them. Give the value a `from_stored`, which turns what earlier releases accepted into what the new rules allow, and have its adapter read with it, so that no stored row stops loading: `UserName::from_stored` reads a line separator as a space.
+- When a value's rules tighten, rows that an earlier release stored may break them. Give the value a `from_stored`, which turns what earlier releases accepted into what the new rules allow, and have its adapter read with it, so that no stored row stops loading: `UserName::from_stored` reads a line separator as a space. Where a row is found by the value, or something is sent to it, keep it as it was stored, and change only what people see: `Email::from_stored` accepts an invisible character, and `Email`'s `Display` shows it as U+FFFD ([ADR 0127](adr/0127-refuse-invisible-characters-in-email-addresses.md)).
 - Identifiers are newtypes over UUIDv7 (`UserId::generate()`), so they sort by creation time. Each is its table's primary key: every table's key is made of UUIDs, and what callers look a row up by, such as a role's name, is a unique column beside it ([ADR 0028](adr/0028-uuid-primary-keys.md)). Two kinds of id are derived instead, as version 8 UUIDs: a built-in role's or policy's, from its name, so that it is the same everywhere; and a provider's user's, from the provider's issuer and the user's subject, so that first calls that race make one user ([ADR 0015](adr/0015-identity-providers.md)).
 - Time comes from the injected `Clock`; never call `Timestamp::now()` in domain or application code. A time is a `kernel::Timestamp`, and a span of time a `kernel::TimeDelta`. At the edges, a DTO's time is a `web::DateTime`, and a `timestamptz` is bound and read as a `platform::database::PgTimestamp` ([ADR 0058](adr/0058-hold-times-in-the-kernels-own-types.md)).
 - Money is an integer number of cents (`i64`).
@@ -97,6 +97,13 @@ Rows that pile up with use and stop being needed, such as tokens, sent messages 
 - **A use case that only the system runs** deletes one batch of `BATCH_SIZE` (1000) rows and returns how many, with no actor ([ADR 0033](adr/0033-who-authorizes.md)), as `jobs_application::DeleteOldDeadJobs` does. Test it on the in-memory adapters, with a clock that you move.
 - **The `Sweeper` runs it** (`server/src/retention.rs`): a field, and a `drain` in `sweep`, which runs it again while its batch is full. It logs how many rows it deleted, never what they held. End to end, `app.advance(by)` then `app.sweep()` ([testing](testing.md)).
 - **`drain` takes a closure that returns `Result<T, (T, AppError)>`:** a failed batch hands back what it deleted before it failed beside the error, so the sweep still counts it. A use case that deletes its batch in one statement has nothing to hand back, and maps its error with `.map_err(|err| (0, err))`, as notifications and jobs do; identity's, which deletes from three stores in turn, hands back the counts of those it finished.
+
+## Transactions and locks
+
+Postgres runs each transaction at `READ COMMITTED`, its default, and no command starts where it does not ([ADR 0130](adr/0130-refuse-to-start-where-postgres-runs-transactions-at-another-isolation-level.md)). There, a statement sees what was committed before it began, not what is committed while it waits:
+
+- **Take a lock first, then read what it protects in a later statement of the same transaction,** as identity's adapters do with `lock_user`. A statement that does both may read what was there before the wait.
+- **Test it with a second transaction that holds the lock,** changes what is read, and commits while the adapter waits, as `a_reset_reads_its_link_once_it_holds_the_users_lock` does, in `modules/identity/infrastructure/tests/contract.rs`.
 
 ## Async and traits
 

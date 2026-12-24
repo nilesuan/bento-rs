@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use files_domain::{
     BlobKey, BlobStore, ChangeLog, File, FileError, FileId, FileRepository, OwnerId,
 };
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 
 /// [`FileRepository`] and [`ChangeLog`] kept in memory, for tests and for
 /// running the server without a database. Behaves like
@@ -78,12 +78,21 @@ impl FileRepository for InMemoryFileRepository {
         Ok(())
     }
 
-    async fn some_of_owner(&self, owner_id: OwnerId, limit: u32) -> Result<Vec<File>, AppError> {
+    async fn some_of_owner(
+        &self,
+        owner_id: OwnerId,
+        until: Timestamp,
+        limit: u32,
+    ) -> Result<Vec<File>, AppError> {
+        // To the microsecond, as Postgres keeps both.
+        let until = until.trunc_subsecs(6);
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         Ok(state
             .files
             .iter()
-            .filter(|file| file.owner_id() == owner_id)
+            .filter(|file| {
+                file.owner_id() == owner_id && file.created_at().trunc_subsecs(6) <= until
+            })
             .take(usize::try_from(limit).unwrap_or(usize::MAX))
             .cloned()
             .collect())

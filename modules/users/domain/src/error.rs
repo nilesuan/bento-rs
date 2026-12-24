@@ -11,6 +11,10 @@ pub enum UserError {
     EmailTaken,
     #[error("user not found")]
     NotFound,
+    /// A deleted user's data is still being erased under the id that an
+    /// account would be made with (ADR 0094).
+    #[error("a deleted user's data is still being erased under this id; try again later")]
+    ErasurePending,
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -23,6 +27,7 @@ impl From<UserError> for AppError {
             UserError::InvalidName => AppError::validation("users.invalid_name", message),
             UserError::EmailTaken => AppError::conflict("users.email_taken", message),
             UserError::NotFound => AppError::not_found("users.not_found", message),
+            UserError::ErasurePending => AppError::conflict("users.erasure_pending", message),
         }
     }
 }

@@ -20,7 +20,7 @@ use kernel::{
     TimeAndId, TimeDelta, Timestamp,
 };
 use platform::testing::with_read_only_reader;
-use sqlx::PgPool;
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
 async fn credentials_round_trip(store: &dyn CredentialRepository) {
@@ -43,6 +43,55 @@ async fn credentials_round_trip(store: &dyn CredentialRepository) {
 
     assert_eq!(store.find(user_id).await.expect("find"), Some(credential));
     assert_eq!(store.find(Uuid::now_v7()).await.expect("find"), None);
+}
+
+async fn a_password_hash_is_replaced_only_while_it_is_the_one_named(
+    store: &dyn CredentialRepository,
+) {
+    let now = SystemClock.now();
+    let later = now + TimeDelta::hours(1);
+    let phc = |phc: &str| PasswordHash::from_phc(phc);
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    for user_id in [ada, bob] {
+        let credential = Credential::new(user_id, phc("$argon2id$one"), now);
+        assert!(store.insert(&credential).await.expect("insert"));
+    }
+    let mut expected = store.find(ada).await.expect("find").expect("stored");
+    store.verify_email(ada, now).await.expect("verify");
+    expected.verify_email(now);
+
+    let replaced = store
+        .replace_password_hash(ada, &phc("$argon2id$one"), phc("$argon2id$two"), later)
+        .await
+        .expect("replace");
+    assert!(replaced);
+    expected.change_password(phc("$argon2id$two"), later);
+    assert_eq!(
+        store.find(ada).await.expect("find").as_ref(),
+        Some(&expected),
+        "the hash and the time it changed, and nothing else"
+    );
+
+    let replaced = store
+        .replace_password_hash(ada, &phc("$argon2id$one"), phc("$argon2id$three"), now)
+        .await
+        .expect("replace a hash that has changed");
+    assert!(!replaced, "whoever read the first hash comes too late");
+    assert_eq!(store.find(ada).await.expect("find"), Some(expected));
+    let bobs = store.find(bob).await.expect("find").expect("stored");
+    assert_eq!(bobs.password_hash().as_str(), "$argon2id$one");
+
+    store.delete(ada).await.expect("delete");
+    let replaced = store
+        .replace_password_hash(ada, &phc("$argon2id$two"), phc("$argon2id$three"), later)
+        .await
+        .expect("replace a hash that is gone");
+    assert!(!replaced);
+    assert_eq!(
+        store.find(ada).await.expect("find"),
+        None,
+        "a deleted password does not come back"
+    );
 }
 
 async fn refresh_tokens_rotate_and_revoke(store: &dyn RefreshTokenRepository) {
@@ -1341,7 +1390,11 @@ mod credentials {
     use super::*;
 
     kernel::contract_tests! {
-        checks: [credentials_round_trip, deleting_a_credential_leaves_the_others];
+        checks: [
+            credentials_round_trip,
+            a_password_hash_is_replaced_only_while_it_is_the_one_named,
+            deleting_a_credential_leaves_the_others,
+        ];
 
         #[tokio::test]
         in_memory() => InMemoryCredentialRepository::default();
@@ -2024,6 +2077,127 @@ mod postgres {
             None,
             "the password written while it waited is deleted"
         );
+    }
+
+    /// A sign-in hashes a password again while another transaction has
+    /// changed the credential and has yet to end. The sign-in's answer waits
+    /// for this, so it waits for no one; and it undoes nothing that the
+    /// other one leaves.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn replacing_a_hash_waits_for_no_change_of_the_credential_and_undoes_none(pool: PgPool) {
+        const RESET: &str =
+            "UPDATE identity.credentials SET password_hash = '$argon2id$reset' WHERE user_id = $1";
+        const VERIFICATION: &str =
+            "UPDATE identity.credentials SET email_verified_at = created_at WHERE user_id = $1";
+        const ERASURE: &str = "DELETE FROM identity.credentials WHERE user_id = $1";
+        let (old, new) = ("$argon2id$old", "$argon2id$new");
+        let credentials = PgCredentialRepository::new(with_read_only_reader(pool.clone()));
+        let now = SystemClock.now();
+
+        for (change, commits, left) in [
+            (RESET, true, Some("$argon2id$reset")),
+            (RESET, false, Some(new)),
+            (VERIFICATION, true, Some(new)),
+            (ERASURE, true, None),
+        ] {
+            let case = format!("{change}, committed: {commits}");
+            let user = Uuid::now_v7();
+            let credential = Credential::new(user, PasswordHash::from_phc(old), now);
+            assert!(credentials.insert(&credential).await.expect("insert"));
+            let replace = async || {
+                let (old, new) = (PasswordHash::from_phc(old), PasswordHash::from_phc(new));
+                let replaced = credentials.replace_password_hash(user, &old, new, now);
+                tokio::time::timeout(Duration::from_secs(5), replaced)
+                    .await
+                    .expect("it waits for no one")
+                    .expect("replace")
+            };
+            let mut holder = pool.begin().await.expect("begin");
+            sqlx::query(change)
+                .bind(user)
+                .execute(&mut *holder)
+                .await
+                .expect("change the credential");
+
+            assert!(!replace().await, "{case}: under way");
+            assert_eq!(
+                credentials.find(user).await.expect("find"),
+                Some(credential),
+                "{case}: nothing is changed yet"
+            );
+            if commits {
+                holder.commit().await.expect("commit");
+            } else {
+                holder.rollback().await.expect("roll back");
+            }
+
+            assert_eq!(replace().await, left == Some(new), "{case}");
+            let stored = credentials.find(user).await.expect("find");
+            assert_eq!(
+                stored
+                    .as_ref()
+                    .map(|stored| stored.password_hash().as_str()),
+                left,
+                "{case}"
+            );
+            assert_eq!(
+                stored.is_some_and(|stored| stored.is_email_verified()),
+                change == VERIFICATION,
+                "{case}"
+            );
+        }
+    }
+
+    /// The user of a sign-in that hashes a password again has their session
+    /// by then. A database that has no connection free, or that holds the
+    /// change up, must not keep them from it; nor may the change keep its
+    /// connection from everyone else.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn replacing_a_hash_gives_up_on_a_database_that_keeps_it_waiting(pool: PgPool) {
+        let (old, new) = ("$argon2id$old", "$argon2id$new");
+        let one_connection = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .expect("connect");
+        let credentials = PgCredentialRepository::new(one_connection.clone());
+        let now = SystemClock.now();
+        let user = Uuid::now_v7();
+        let credential = Credential::new(user, PasswordHash::from_phc(old), now);
+        assert!(credentials.insert(&credential).await.expect("insert"));
+        let replace = async || {
+            let (old, new) = (PasswordHash::from_phc(old), PasswordHash::from_phc(new));
+            let replaced = credentials.replace_password_hash(user, &old, new, now);
+            tokio::time::timeout(Duration::from_secs(5), replaced)
+                .await
+                .expect("it gives up by itself")
+        };
+
+        let taken = one_connection.acquire().await.expect("the one connection");
+        assert!(replace().await.is_err(), "no connection was free");
+        drop(taken);
+
+        // As while an index is built on it: the table can be read.
+        let mut holder = pool.begin().await.expect("begin");
+        sqlx::query("LOCK TABLE identity.credentials IN SHARE MODE")
+            .execute(&mut *holder)
+            .await
+            .expect("lock the table");
+        assert!(replace().await.is_err(), "the table was locked");
+        let found = tokio::time::timeout(Duration::from_secs(5), credentials.find(user))
+            .await
+            .expect("the one connection is free again, before the lock is")
+            .expect("find");
+        assert_eq!(found, Some(credential), "nothing is changed");
+        holder.rollback().await.expect("roll back");
+
+        assert!(
+            replace().await.expect("replace"),
+            "nothing holds it up any more"
+        );
+        one_connection.close().await;
     }
 
     #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]

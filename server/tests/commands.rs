@@ -15,7 +15,10 @@
 //! `serve` started together on a new database all start, and create each
 //! built-in role and policy once. A pool of
 //! no connections is refused as every command starts, with an error rather
-//! than a panic. While `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each
+//! than a panic. Behind a connection pooler that lends its connections for
+//! one transaction at a time, each command that would migrate, as most do
+//! unless told not to, stops before it takes a lock there. While
+//! `AUTH_JWT_PREVIOUS_SECRETS` lists a secret, each
 //! start that wires the modules warns so, once. With a cache server for the
 //! identity module, `serve` and `work`, which use its list of revoked
 //! tokens, warn once as they start when the server may evict keys, or does
@@ -51,7 +54,19 @@
 //! `DATABASE_RUN_MIGRATIONS` says, and runs while the identity provider and
 //! RabbitMQ are down, but for `retry`, which queues a job and says that it
 //! cannot. Its errors start with their code, and a call that is not whole gets
-//! its usage before it reaches anything.
+//! its usage before it reaches anything. `set-rollout` never migrates either,
+//! runs while both are down, prints the rollout that it set, gives up once a
+//! request would while another session keeps the rollout locked, and refuses
+//! a rollout that is not one, with its usage, before it reaches anything.
+//! `seed` fills a new database once, even where a replica has yet to hear of
+//! it, prints the addresses that it made, and nowhere the password, and ends
+//! once each of its emails has a job; without `SEED_PASSWORD` it stops before
+//! it reaches anything. It fills one too while RabbitMQ is down, when its
+//! emails wait, and where the identity module's cache server refuses what
+//! reads the list; behind an identity provider, down or not, it makes no user.
+//! Where the database, or the role in it, runs transactions at another
+//! isolation level than `read committed`, every command that connects to it
+//! stops, and says so.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -80,7 +95,10 @@ use database::Database;
 use identity_domain::{AccessClaims, AccessTokens as _, Subject};
 use identity_infrastructure::JwtAccessTokens;
 use kernel::{TimeDelta, Timestamp};
-use platform::database::MIGRATION_LOCK;
+use platform::{
+    database::MIGRATION_LOCK,
+    testing::pooler::{Lend, Names, pooler},
+};
 use sqlx::{Connection as _, PgConnection};
 use uuid::Uuid;
 
@@ -224,6 +242,31 @@ mod binary {
     }
 
     #[test]
+    fn a_command_that_would_migrate_through_a_pooler_stops() {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let one_for_all: Lend = |_, _| 0;
+        let pooler = runtime.block_on(pooler(one_for_all, Names::KeptApart));
+        let dir = tempfile::tempdir().expect("a new directory");
+        let not_to = ("DATABASE_RUN_MIGRATIONS", "false");
+
+        for (command, env, stops) in [
+            ("migrate", &[JWT_SECRET, not_to][..], true),
+            // As most commands do by default.
+            ("serve", &[JWT_SECRET], true),
+            // These stop later: the pooler answers none of their queries.
+            ("serve", &[JWT_SECRET, not_to], false),
+            ("migrations", &[JWT_SECRET], false),
+        ] {
+            let output = run_binary_with(&[command], &pooler, dir.path(), dir.path(), env);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            let refused = stderr.contains("DATABASE_URL names a connection pooler that lends");
+            assert_eq!(refused, stops, "{command}: {stderr}");
+        }
+    }
+
+    #[test]
     fn grant_role_refuses_an_address_before_it_reaches_anything() {
         let dir = tempfile::tempdir().expect("a new directory");
         // Nothing answers there: the id is read before anything connects.
@@ -259,7 +302,7 @@ mod binary {
 
         // `migrate --status` is what Laravel calls `migrations`: it must
         // not migrate.
-        for command in ["migrate", "migrations", "routes"] {
+        for command in ["migrate", "migrations", "routes", "seed"] {
             let output = run_binary(&[command, "--status"], nowhere, dir.path(), dir.path());
             let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -331,6 +374,63 @@ mod binary {
 
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn every_command_stops_at_a_database_with_another_isolation_level() {
+        let database = Database::create(
+            "isolation",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let run = |args: &[&str]| {
+            let env = [JWT_SECRET, SEED_PASSWORD];
+            run_to_the_end(command(args, &database.url, dir.path(), &files, &env))
+        };
+        let assert_stops = |args: &[&str], level: &str| {
+            let (succeeded, stderr) = run(args);
+            assert!(!succeeded, "{args:?}: {stderr}");
+            let says = format!("DATABASE_URL names a database that runs transactions at {level:?}");
+            assert!(stderr.contains(&says), "{args:?}: {stderr}");
+            assert!(!stderr.contains(&database.url), "{args:?}: {stderr}");
+        };
+
+        execute(
+            &database,
+            "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET \
+             default_transaction_isolation = \"repeatable read\"', current_database()); END $$",
+        );
+        for args in [
+            &["migrate"][..],
+            &["migrations"],
+            &["grant-role", NOBODY, "admin"],
+            &["attach-policy", "member", "OrdersSelfService"],
+            &["detach-policy", "member", "OrdersSelfService"],
+            &["dead-jobs", "list"],
+            &["set-rollout", "orders:Reorder", "{}"],
+            &["seed"],
+            &["serve"],
+            &["work"],
+        ] {
+            assert_stops(args, "repeatable read");
+        }
+
+        // What the role has there counts before what the database has.
+        execute(
+            &database,
+            "DO $$ BEGIN EXECUTE format('ALTER ROLE CURRENT_USER IN DATABASE %I SET \
+             default_transaction_isolation = serializable', current_database()); END $$",
+        );
+        assert_stops(&["migrate"], "serializable");
+        execute(
+            &database,
+            "DO $$ BEGIN EXECUTE format('ALTER ROLE CURRENT_USER IN DATABASE %I SET \
+             default_transaction_isolation = \"read committed\"', current_database()); END $$",
+        );
+        let (migrated, stderr) = run(&["migrate"]);
+        assert!(migrated, "{stderr}");
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn migrations_lists_which_have_run_and_runs_none() {
         let database = Database::create(
             "migrations",
@@ -356,11 +456,11 @@ mod binary {
         assert!(migrated.status.success(), "{stderr}");
         assert_eq!(listed(&migrated), all_at("applied"));
 
-        // As the build before an upgrade finds it: `files` holds a
+        // As the build before an upgrade finds it: `access` holds a
         // migration of a later one.
         execute(
             &database,
-            "INSERT INTO files._sqlx_migrations
+            "INSERT INTO access._sqlx_migrations
                  (version, description, success, checksum, execution_time)
              VALUES (99990101000000, 'of a later build', true, 'a checksum', 1)",
         );
@@ -368,19 +468,22 @@ mod binary {
         let stderr = String::from_utf8_lossy(&upgraded.stderr);
         assert_eq!(upgraded.status.code(), Some(1), "{stderr}");
         assert!(
-            stderr.contains("`bento migrate` would refuse the migrations of files:"),
+            stderr.contains("`bento migrate` would refuse the migrations of access:"),
             "{stderr}"
         );
         // It lists every module's all the same.
         let lists = listed(&upgraded);
         assert_eq!(lists.len(), all_at("applied").len() + 1);
-        let later = ["files", "99990101000000", "not in this build", ""].map(str::to_owned);
+        let later = ["access", "99990101000000", "not in this build", ""].map(str::to_owned);
         assert!(lists.contains(&later), "{lists:#?}");
         // And `migrate` does refuse them.
         let migrate = run(&["migrate"]);
         let stderr = String::from_utf8_lossy(&migrate.stderr);
         assert_eq!(migrate.status.code(), Some(1), "{stderr}");
-        assert!(stderr.contains("the files module's migrations"), "{stderr}");
+        assert!(
+            stderr.contains("the access module's migrations"),
+            "{stderr}"
+        );
     }
 
     #[test]
@@ -821,9 +924,10 @@ mod binary {
             &database,
             "INSERT INTO jobs.dead_jobs
                  (id, kind, payload, attempts, enqueued_at, died_at, error)
-             VALUES ('01a23e7c-fcbf-77c7-b536-cd57d9f17e3f', 'files:DeleteContent',
-                 '{\"key\":\"../etc\"}', 1, now(), '2026-12-09T09:48:11Z',
-                 'job.invalid_payload: \"../etc\" is not the key of a file''s content')",
+             VALUES ('01a23e7c-fcbf-77c7-b536-cd57d9f17e3f', 'notifications:SendEmail',
+                 '{}', 1, now(), '2026-12-09T09:48:11Z',
+                 'job.invalid_payload: the payload of this notifications:SendEmail job \
+                  cannot be read: missing field `notification` at line 1 column 2')",
         );
 
         let list = run(&["dead-jobs", "list"], &outage);
@@ -835,7 +939,7 @@ mod binary {
         assert_eq!(
             stdout_lines(&list),
             [format!(
-                "{NOBODY}\tfiles:DeleteContent\t1\t2026-12-09T09:48:11Z\tjob.invalid_payload"
+                "{NOBODY}\tnotifications:SendEmail\t1\t2026-12-09T09:48:11Z\tjob.invalid_payload"
             )]
         );
 
@@ -865,6 +969,289 @@ mod binary {
                 "{call}: {stderr}"
             );
         }
+    }
+
+    #[test]
+    fn set_rollout_prints_its_usage_for_a_call_that_is_not_whole() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: arguments are read before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        for (args, why) in [
+            (&["set-rollout"][..], ""),
+            (&["set-rollout", "orders:Reorder"], ""),
+            (
+                &["set-rollout", "orders:Reorder", r#"{"everybody": true}"#],
+                "expected one of `everyone`",
+            ),
+        ] {
+            let output = run_binary(args, nowhere, dir.path(), dir.path());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("usage: bento set-rollout <feature>"),
+                "{args:?}: {stderr}"
+            );
+            assert!(stderr.contains(why), "{args:?}: {stderr}");
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn set_rollout_runs_while_the_provider_and_rabbitmq_are_down_and_never_migrates() {
+        let database = Database::create(
+            "set_rollout",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let down = Down::new();
+        let env: Vec<_> = down
+            .provider()
+            .into_iter()
+            .chain(down.broker())
+            .chain([("DATABASE_RUN_MIGRATIONS", "true")])
+            .collect();
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &env);
+        let set = |rollout: &str| {
+            let output = run(&["set-rollout", "orders:Reorder", rollout]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{rollout}: {stderr}");
+            serde_json::from_slice::<serde_json::Value>(&output.stdout)
+                .expect("nothing but the feature")
+        };
+
+        // On a new database there is no feature to set, and it makes nothing.
+        let new = run(&["set-rollout", "orders:Reorder", "{}"]);
+        assert_eq!(new.status.code(), Some(1));
+        assert_eq!(count(&database, SCHEMAS), 0, "it migrated");
+
+        let migrate = run(&["migrate"]);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+
+        let on = set(r#"{"percent": 10}"#);
+        assert_eq!(on["name"], "orders:Reorder");
+        assert_eq!(on["rollout"]["percent"], 10);
+        let saved =
+            "SELECT percent::bigint FROM features.rollouts WHERE feature = 'orders:Reorder'";
+        assert_eq!(count(&database, saved), 10);
+
+        let off = set("{}");
+        assert_eq!(off["rollout"]["percent"], 0);
+        assert_eq!(count(&database, saved), 0);
+
+        // One that no module declares is refused as the API refuses it.
+        let unknown = run(&["set-rollout", "orders:Refunds", r#"{"everyone": true}"#]);
+        let stderr = String::from_utf8_lossy(&unknown.stderr);
+        assert_eq!(unknown.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Error: features.unknown_feature: no feature has that name"),
+            "{stderr}"
+        );
+    }
+
+    const SEED_PASSWORD: (&str, &str) = ("SEED_PASSWORD", "a password for the seed's tests");
+    const USERS: &str = "SELECT count(*) FROM users.users";
+
+    /// The addresses that `seed` prints.
+    const SEEDED: [&str; 6] = [
+        "admin@example.com",
+        "alice@example.com",
+        "bruno@example.com",
+        "chen@example.com",
+        "dana@example.com",
+        "emeka@example.com",
+    ];
+
+    #[test]
+    fn seed_stops_before_it_reaches_anything_without_its_password() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: it is asked for before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        // Blank is a line of `.env` that was never filled in.
+        for env in [&[JWT_SECRET][..], &[JWT_SECRET, ("SEED_PASSWORD", "")]] {
+            let output = run_binary_with(&["seed"], nowhere, dir.path(), dir.path(), env);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(
+                stderr.contains("Error: `bento seed` needs SEED_PASSWORD"),
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn seed_fills_a_new_database_once_and_prints_the_addresses_alone() {
+        let admin = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+        let database = Database::create("seed", &admin);
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let run = |env: &[(&str, &str)]| {
+            run_binary_with(&["seed"], &database.url, dir.path(), &files, env)
+        };
+
+        // Whatever the binary would log, the password is not in it.
+        let seeded = run(&[JWT_SECRET, SEED_PASSWORD, ("RUST_LOG", "trace")]);
+        let stderr = String::from_utf8_lossy(&seeded.stderr);
+        assert!(seeded.status.success(), "{stderr}");
+        assert_eq!(stdout_lines(&seeded), SEEDED);
+        assert!(!stderr.contains(SEED_PASSWORD.1), "it logged the password");
+        // It sends none: a worker does.
+        assert!(!stderr.contains("no email is sent"), "it made a sender");
+        assert_eq!(count(&database, USERS), 6);
+        assert_eq!(count(&database, "SELECT count(*) FROM orders.orders"), 12);
+
+        // A replica that has yet to hear of them holds no user.
+        let behind = Database::create("seed_behind", &admin);
+        let migrate = run_binary(&["migrate"], &behind.url, dir.path(), &files);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        let replica = ("DATABASE_READ_URL", behind.url.as_str());
+        let again = run(&[JWT_SECRET, SEED_PASSWORD, replica]);
+        let stderr = String::from_utf8_lossy(&again.stderr);
+        assert_eq!(again.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("Error: seed.users_exist: "), "{stderr}");
+        assert!(again.stdout.is_empty(), "it printed addresses");
+        assert_eq!(count(&database, USERS), 6, "it made nobody");
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn seed_ends_once_each_of_its_emails_has_a_job() {
+        let database = Database::create(
+            "seed_jobs",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let migrate = run_binary(&["migrate"], &database.url, dir.path(), &files);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        // Nobody can queue a job until this connection ends.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let mut other = runtime
+            .block_on(PgConnection::connect(&database.url))
+            .expect("a connection");
+        for sql in ["BEGIN", "LOCK TABLE jobs.jobs IN EXCLUSIVE MODE"] {
+            runtime
+                .block_on(sqlx::query(sql).execute(&mut other))
+                .expect("the lock");
+        }
+
+        let env = [JWT_SECRET, SEED_PASSWORD];
+        let mut child = command(&["seed"], &database.url, dir.path(), &files, &env)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the binary runs");
+        // Once the last user is there, all but the wait is a matter of
+        // milliseconds.
+        while count(&database, USERS) < 6 {
+            if child.try_wait().expect("its status").is_some() {
+                panic!("it ended first: {}", ended(child).1);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            child.try_wait().expect("its status").is_none(),
+            "it did not wait: {}",
+            ended(child).1
+        );
+        runtime.block_on(other.close()).expect("the lock is free");
+
+        let (seeded, stderr) = ended(child);
+        assert!(seeded, "{stderr}");
+        assert_eq!(count(&database, "SELECT count(*) FROM jobs.jobs"), 6);
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn seed_starts_while_the_provider_and_rabbitmq_are_down() {
+        let database = Database::create(
+            "outage_seed",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let down = Down::new();
+        let run = |env: &[(&str, &str)]| {
+            run_binary_with(&["seed"], &database.url, dir.path(), &files, env)
+        };
+
+        // Through startup to its own error: the provider keeps the accounts.
+        let mut env = vec![SEED_PASSWORD];
+        env.extend(down.provider());
+        env.extend(down.broker());
+        let refused = run(&env);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Error: identity.provider_managed: "),
+            "{stderr}"
+        );
+        assert_eq!(count(&database, USERS), 0);
+
+        // Where this server keeps them, only the emails need the queue: they
+        // wait in the outbox, where a worker finds them.
+        let mut env = vec![SEED_PASSWORD, JWT_SECRET];
+        env.extend(down.broker());
+        let seeded = run(&env);
+        let stderr = String::from_utf8_lossy(&seeded.stderr);
+        assert!(seeded.status.success(), "{stderr}");
+        assert_eq!(stdout_lines(&seeded), SEEDED);
+        let waiting = "SELECT count(*) FROM notifications.notifications WHERE sent_at IS NULL";
+        assert_eq!(count(&database, waiting), 6);
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn set_rollout_gives_up_when_a_request_would_while_the_rollout_is_locked() {
+        let database = Database::create(
+            "rollout_locked",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let migrate = run_binary(&["migrate"], &database.url, dir.path(), &files);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        // A transaction that someone left open.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let mut other = runtime
+            .block_on(PgConnection::connect(&database.url))
+            .expect("a connection");
+        for sql in ["BEGIN", "LOCK TABLE features.rollouts IN EXCLUSIVE MODE"] {
+            runtime
+                .block_on(sqlx::query(sql).execute(&mut other))
+                .expect("the lock");
+        }
+
+        let (set, stderr) = run_to_the_end(command(
+            &["set-rollout", "orders:Reorder", r#"{"everyone": true}"#],
+            &database.url,
+            dir.path(),
+            &files,
+            &[JWT_SECRET, ("APP_REQUEST_TIMEOUT_SECS", "1")],
+        ));
+
+        assert!(!set);
+        assert!(
+            stderr.contains("Error: request.timeout: it took longer than 1 seconds"),
+            "{stderr}"
+        );
+        runtime.block_on(other.close()).expect("the lock is free");
+        let rollouts = "SELECT count(*) FROM features.rollouts";
+        assert_eq!(count(&database, rollouts), 0, "it set one");
     }
 
     #[test]
@@ -1967,6 +2354,23 @@ mod binary {
                 .all(|name| !["CONFIG", "EVAL", "MGET", "INFO"].contains(&name.as_str())),
             "{names:?}"
         );
+
+        // `seed` starts as they do. Its sign-ups then ask whether the list has
+        // begun, and go on where the server refuses to say.
+        let cache = FakeCache::informing(Err(NOPERM_INFO));
+        let env = [
+            JWT_SECRET,
+            SEED_PASSWORD,
+            ("LOG_FORMAT", "json"),
+            ("IDENTITY_CACHE_URL", cache.url.as_str()),
+        ];
+        let seeded = run_binary_with(&["seed"], &database.url, dir.path(), &files, &env);
+        let stderr = String::from_utf8_lossy(&seeded.stderr);
+        assert!(seeded.status.success(), "{stderr}");
+        assert_eq!(count(&database, USERS), 6);
+        let asked = ["CONFIG", "EVAL"].map(|name| cache.count(name));
+        assert_eq!(asked, [0, 0], "{:?}", cache.names());
+        assert!(cache.count("INFO") > 0, "{:?}", cache.names());
     }
 
     /// The number that `sql` reads in `database`.

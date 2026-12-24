@@ -1,8 +1,15 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use files_domain::{FileRepository, OwnerId, jobs::ERASE_OWNER_FILES};
-use kernel::{AppError, ErasedUser, ErrorKind, Job, JobHandler, Jobs, NewJob, UserEraser};
+use files_domain::{
+    FileRepository, OwnerId,
+    jobs::{ERASE_OWNER_FILES, ERASE_OWNER_FILES_UNTIL},
+};
+use kernel::{
+    AppError, ErasedUser, ErrorKind, Job, JobHandler, Jobs, NewJob, Timestamp, UserEraser,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::delete_content::removal_of;
 
@@ -13,15 +20,21 @@ const BATCH: u32 = 100;
 /// was deleted, as [`DeleteFile`](crate::DeleteFile) deletes one: its
 /// record now, its content by a `files:DeleteContent` job.
 ///
+/// It deletes those created until the time that the pass of the erasure
+/// erases until ([`ErasedUser::until`]), and no other: an account that the
+/// same identity made again since, under the same id, keeps its own, even
+/// from a copy of a job of this erasure that runs late (ADR 0094).
+///
 /// It deletes 100 files at a time, so that an owner of many holds up no
-/// other module. If there are more, it queues a `files:EraseOwnerFiles`
-/// job, which it runs too: that job deletes the next 100, and queues itself
-/// again while any are left. The erasure gives the module only a few
-/// seconds of each try, so there the job is queued before the first 100
-/// go: a batch cut short still leaves the rest to it. Each file's content
-/// job is queued before its record goes, so that a failure leaves the
-/// record for the next try to find, never content that nothing names. A
-/// try that stops partway leaves the files it deleted deleted.
+/// other module. If there are more, it queues a `files:EraseOwnerFilesUntil`
+/// job, with the same time, which it runs too: that job deletes the next
+/// 100, and queues itself again, with the same time, while any are left.
+/// The erasure gives the module only a few seconds of each try, so there
+/// the job is queued before the first 100 go: a batch cut short still
+/// leaves the rest to it. Each file's content job is queued before its
+/// record goes, so that a failure leaves the record for the next try to
+/// find, never content that nothing names. A try that stops partway leaves
+/// the files it deleted deleted.
 #[derive(Clone)]
 pub struct EraseOwnerFiles {
     files: Arc<dyn FileRepository>,
@@ -37,17 +50,47 @@ impl EraseOwnerFiles {
 #[async_trait]
 impl UserEraser for EraseOwnerFiles {
     async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
-        self.batch(OwnerId::from_uuid(user.id), Rest::First).await
+        let owner = OwnerId::from_uuid(user.id);
+        self.batch(owner, Created::Until(user.until), Rest::First)
+            .await
     }
 }
 
-/// Runs `files:EraseOwnerFiles` jobs, whose payload is the owner's id.
+/// What a `files:EraseOwnerFilesUntil` job carries: whose files it deletes,
+/// and until when they were created.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OwnerFiles {
+    owner_id: Uuid,
+    until: Timestamp,
+}
+
+/// Runs `files:EraseOwnerFilesUntil` jobs, and the `files:EraseOwnerFiles`
+/// jobs that the release before it queued, whose payload is the owner's id
+/// alone: those delete every file of the owner, as they did.
 #[async_trait]
 impl JobHandler for EraseOwnerFiles {
     async fn handle(&self, job: &Job) -> Result<(), AppError> {
-        self.batch(OwnerId::from_uuid(job.payload()?), Rest::Last)
+        let (owner, created) = if job.kind() == ERASE_OWNER_FILES {
+            (job.payload()?, Created::Ever)
+        } else {
+            let files: OwnerFiles = job.payload()?;
+            (files.owner_id, Created::Until(files.until))
+        };
+        self.batch(OwnerId::from_uuid(owner), created, Rest::Last)
             .await
     }
+}
+
+/// Which of the owner's files a batch deletes.
+#[derive(Clone, Copy)]
+enum Created {
+    /// Those created at or before the time that the pass of the erasure
+    /// erases until: a pass of this release, or a job that one queued.
+    Until(Timestamp),
+    /// Every one, whenever it was created: a job that the release before
+    /// this one queued, which carries no time.
+    Ever,
 }
 
 /// When a batch queues the job that deletes the rest of the owner's files.
@@ -64,11 +107,15 @@ enum Rest {
 
 impl EraseOwnerFiles {
     /// Deletes the owner's next files, and queues a job for the rest.
-    async fn batch(&self, owner: OwnerId, rest: Rest) -> Result<(), AppError> {
-        let files = self.files.some_of_owner(owner, BATCH + 1).await?;
+    async fn batch(&self, owner: OwnerId, created: Created, rest: Rest) -> Result<(), AppError> {
+        let until = match created {
+            Created::Until(until) => until,
+            Created::Ever => Timestamp::MAX,
+        };
+        let files = self.files.some_of_owner(owner, until, BATCH + 1).await?;
         let more = files.len() > BATCH as usize;
         if more && rest == Rest::First {
-            self.queue_the_rest(owner).await?;
+            self.queue_the_rest(owner, created).await?;
         }
         for file in files.into_iter().take(BATCH as usize) {
             self.jobs.enqueue(removal_of(&file)?).await?;
@@ -82,15 +129,25 @@ impl EraseOwnerFiles {
             }
         }
         if more && rest == Rest::Last {
-            self.queue_the_rest(owner).await?;
+            self.queue_the_rest(owner, created).await?;
         }
         Ok(())
     }
 
-    async fn queue_the_rest(&self, owner: OwnerId) -> Result<(), AppError> {
-        self.jobs
-            .enqueue(NewJob::new(ERASE_OWNER_FILES, &owner.as_uuid())?)
-            .await?;
+    /// Queues the job that deletes the rest, with the same time, or, for a
+    /// job of the release before, as that release queued it.
+    async fn queue_the_rest(&self, owner: OwnerId, created: Created) -> Result<(), AppError> {
+        let job = match created {
+            Created::Until(until) => NewJob::new(
+                ERASE_OWNER_FILES_UNTIL,
+                &OwnerFiles {
+                    owner_id: owner.as_uuid(),
+                    until,
+                },
+            )?,
+            Created::Ever => NewJob::new(ERASE_OWNER_FILES, &owner.as_uuid())?,
+        };
+        self.jobs.enqueue(job).await?;
         Ok(())
     }
 }
@@ -105,13 +162,39 @@ mod tests {
     use super::*;
     use crate::testing::stored_file;
 
+    /// Until when the erasure's pass erases, in these tests: a day after
+    /// the files that `stored_file` makes were created.
+    const UNTIL: &str = "2026-01-02T00:00:00Z";
+
     fn erased(id: Uuid) -> ErasedUser {
         ErasedUser {
             id,
             email: "ada@example.com".to_owned(),
-            until: kernel::Clock::now(&kernel::SystemClock),
+            until: UNTIL.parse().unwrap(),
             deleted_by: kernel::Author::System,
         }
+    }
+
+    /// What a `files:EraseOwnerFilesUntil` job for `owner` carries.
+    fn rest_of(owner: Uuid, until: &str) -> String {
+        format!(r#"{{"ownerId":"{owner}","until":"{until}"}}"#)
+    }
+
+    fn job(kind: kernel::JobKind, payload: &str) -> kernel::Job {
+        kernel::Job::new(Uuid::now_v7(), kind, payload, 1, Timestamp::now())
+    }
+
+    /// A file of `owner`'s, created `at`.
+    async fn file_created(files: &InMemoryFileRepository, owner: Uuid, at: &str) -> File {
+        let file = File::upload(
+            OwnerId::from_uuid(owner),
+            files_domain::FileName::parse("new.txt").unwrap(),
+            files_domain::ContentType::parse("text/plain").unwrap(),
+            3,
+            at.parse().unwrap(),
+        );
+        files.insert(&file).await.unwrap();
+        file
     }
 
     #[tokio::test]
@@ -132,11 +215,12 @@ mod tests {
         let continuation = jobs
             .enqueued()
             .into_iter()
-            .find(|job| job.kind() == ERASE_OWNER_FILES)
+            .find(|job| job.kind() == ERASE_OWNER_FILES_UNTIL)
             .expect("a job for the rest");
+        assert_eq!(continuation.payload(), rest_of(ada, UNTIL));
         assert_eq!(
             files
-                .some_of_owner(OwnerId::from_uuid(ada), BATCH)
+                .some_of_owner(OwnerId::from_uuid(ada), Timestamp::MAX, BATCH)
                 .await
                 .unwrap()
                 .len(),
@@ -223,9 +307,10 @@ mod tests {
         async fn some_of_owner(
             &self,
             owner_id: OwnerId,
+            until: Timestamp,
             limit: u32,
         ) -> Result<Vec<File>, AppError> {
-            self.inner.some_of_owner(owner_id, limit).await
+            self.inner.some_of_owner(owner_id, until, limit).await
         }
     }
 
@@ -252,10 +337,10 @@ mod tests {
         let rest: Vec<_> = jobs
             .enqueued()
             .into_iter()
-            .filter(|job| job.kind() == ERASE_OWNER_FILES)
+            .filter(|job| job.kind() == ERASE_OWNER_FILES_UNTIL)
             .collect();
         assert_eq!(rest.len(), 1, "the rest is a job's already");
-        assert_eq!(rest[0].payload(), format!(r#""{ada}""#));
+        assert_eq!(rest[0].payload(), rest_of(ada, UNTIL));
     }
 
     #[tokio::test]
@@ -274,17 +359,11 @@ mod tests {
             }),
             jobs.clone(),
         );
-        let job = kernel::Job::new(
-            Uuid::now_v7(),
-            ERASE_OWNER_FILES,
-            format!(r#""{ada}""#),
-            1,
-            Timestamp::now(),
-        );
+        let job = job(ERASE_OWNER_FILES_UNTIL, &rest_of(ada, UNTIL));
         let next = || {
             jobs.enqueued()
                 .into_iter()
-                .filter(|job| job.kind() == ERASE_OWNER_FILES)
+                .filter(|job| job.kind() == ERASE_OWNER_FILES_UNTIL)
                 .count()
         };
 
@@ -299,6 +378,118 @@ mod tests {
         kernel::JobHandler::handle(&whole, &job).await.unwrap();
 
         assert_eq!(next(), 1, "the next job, once this one's 100 are gone");
+    }
+
+    /// A copy of a job for the rest of a deleted owner's files that runs
+    /// late, once the same identity has made its account again under the
+    /// same id, deletes only the files created until the pass of the
+    /// erasure that queued it: none of the new account's. Each job passes
+    /// that time on to the next (ADR 0094).
+    #[tokio::test]
+    async fn deletes_only_the_files_created_until_the_pass_and_passes_that_time_on() {
+        let files = Arc::new(InMemoryFileRepository::default());
+        let blobs = InMemoryBlobStore::default();
+        let jobs = Arc::new(FakeJobs::new());
+        let ada = Uuid::now_v7();
+        let mut hers = Vec::new();
+        for _ in 0..(2 * BATCH + 5) {
+            hers.push(stored_file(&files, &blobs, ada).await);
+        }
+        let at_the_time = file_created(&files, ada, UNTIL).await;
+        // Created a microsecond later: by an account made again.
+        let new = file_created(&files, ada, "2026-01-02T00:00:00.000001Z").await;
+        let eraser = EraseOwnerFiles::new(files.clone(), jobs.clone());
+        let rest = || {
+            jobs.enqueued()
+                .into_iter()
+                .filter(|job| job.kind() == ERASE_OWNER_FILES_UNTIL)
+                .map(|job| job.payload().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        eraser.erase_user(&erased(ada)).await.unwrap();
+        let [first] = rest().try_into().expect("one job for the rest");
+        kernel::JobHandler::handle(&eraser, &job(ERASE_OWNER_FILES_UNTIL, &first))
+            .await
+            .unwrap();
+        let [_, next] = rest().try_into().expect("which queues the next");
+        assert_eq!(next, rest_of(ada, UNTIL), "with the same time");
+        kernel::JobHandler::handle(&eraser, &job(ERASE_OWNER_FILES_UNTIL, &next))
+            .await
+            .unwrap();
+
+        for file in hers.iter().chain([&at_the_time]) {
+            assert_eq!(files.find_by_id(file.id()).await.unwrap(), None);
+        }
+        assert_eq!(
+            files.find_by_id(new.id()).await.unwrap(),
+            Some(new),
+            "the new account's stays"
+        );
+        assert_eq!(rest().len(), 2, "and nothing is left to queue");
+    }
+
+    /// A job that the release before this one queued carries the owner's
+    /// id alone, and deletes every file of theirs, as it did then; the job
+    /// it queues for the rest is one that release reads (ADR 0040).
+    #[tokio::test]
+    async fn a_job_that_the_release_before_queued_deletes_every_file_of_the_owner_as_it_did() {
+        let files = Arc::new(InMemoryFileRepository::default());
+        let blobs = InMemoryBlobStore::default();
+        let jobs = Arc::new(FakeJobs::new());
+        let ada = Uuid::now_v7();
+        let mut hers = Vec::new();
+        for _ in 0..(BATCH + 5) {
+            hers.push(stored_file(&files, &blobs, ada).await);
+        }
+        hers.push(file_created(&files, ada, "2026-12-01T00:00:00Z").await);
+        let eraser = EraseOwnerFiles::new(files.clone(), jobs.clone());
+        let earlier = job(ERASE_OWNER_FILES, &format!(r#""{ada}""#));
+
+        kernel::JobHandler::handle(&eraser, &earlier).await.unwrap();
+
+        let rest: Vec<_> = jobs
+            .enqueued()
+            .into_iter()
+            .filter(|job| job.kind() != DELETE_CONTENT)
+            .collect();
+        assert_eq!(rest.len(), 1, "a job for the rest");
+        assert_eq!(rest[0].kind(), ERASE_OWNER_FILES);
+        assert_eq!(rest[0].payload(), format!(r#""{ada}""#));
+        kernel::JobHandler::handle(&eraser, &job(ERASE_OWNER_FILES, rest[0].payload()))
+            .await
+            .unwrap();
+        for file in &hers {
+            assert_eq!(files.find_by_id(file.id()).await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_payload_that_names_no_owner_can_never_succeed() {
+        let eraser = EraseOwnerFiles::new(
+            Arc::new(InMemoryFileRepository::default()),
+            Arc::new(FakeJobs::new()),
+        );
+
+        for (kind, payload) in [
+            (
+                ERASE_OWNER_FILES_UNTIL,
+                r#"{"ownerId":"nobody","until":"2026-01-02T00:00:00Z"}"#,
+            ),
+            (
+                ERASE_OWNER_FILES_UNTIL,
+                r#""00000000-0000-0000-0000-000000000000""#,
+            ),
+            (
+                ERASE_OWNER_FILES,
+                r#"{"ownerId":"00000000-0000-0000-0000-000000000000"}"#,
+            ),
+        ] {
+            let err = kernel::JobHandler::handle(&eraser, &job(kind, payload))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Validation, "{payload}");
+        }
     }
 
     #[tokio::test]

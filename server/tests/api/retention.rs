@@ -2,7 +2,7 @@
 //! retention period has passed, and not before (ADR 0039).
 
 use axum::http::StatusCode;
-use files_domain::jobs::{DELETE_CONTENT, ERASE_OWNER_FILES};
+use files_domain::jobs::{DELETE_CONTENT, ERASE_OWNER_FILES, ERASE_OWNER_FILES_UNTIL};
 use identity_application::DeletedTokens;
 use kernel::{NewJob, TimeDelta};
 use serde_json::json;
@@ -78,12 +78,13 @@ async fn a_dead_erasure_waits_for_an_admin_however_long() {
     // erasure that a module keeps failing dies of its last.
     for job in [
         NewJob::new(ERASE_USER_DATA, &json!({})),
+        NewJob::new(ERASE_OWNER_FILES_UNTIL, &json!({})),
         NewJob::new(ERASE_OWNER_FILES, &json!({})),
         NewJob::new(DELETE_CONTENT, &json!({ "key": "../etc" })),
     ] {
         app.enqueue(job.expect("a payload")).await;
     }
-    assert_eq!(app.run_jobs().await, 3, "each dies of its first try");
+    assert_eq!(app.run_jobs().await, 4, "each dies of its first try");
 
     app.advance(TimeDelta::days(3650));
     assert_eq!(app.sweep().await.dead_jobs, 1, "only the content's");
@@ -103,7 +104,11 @@ async fn a_dead_erasure_waits_for_an_admin_however_long() {
     kinds.sort_unstable();
     assert_eq!(
         kinds,
-        ["files:EraseOwnerFiles", "users:EraseUserData"],
+        [
+            "files:EraseOwnerFiles",
+            "files:EraseOwnerFilesUntil",
+            "users:EraseUserData"
+        ],
         "each is all that is left to finish an erasure"
     );
 }

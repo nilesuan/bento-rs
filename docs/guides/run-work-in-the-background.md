@@ -145,7 +145,7 @@ Test it with `FakeJobs`: `enqueued()` holds each `NewJob` it kept, and `unique_k
 
 ## Running the workers
 
-`bento serve` runs the worker beside the API, `JOBS_CONCURRENCY` jobs at once (8). To scale the two apart, set `APP_RUN_WORKERS=false` on the API, and run `bento work` (`cargo run -p server -- work`) where the jobs should run. Every instance can run a worker: two never run the same try. On SIGTERM, a worker claims nothing more, lets its tries in hand end, and waits until the queue has taken back the jobs to try again. A try that is cut short runs again once its lease runs out. With `APP_HEALTH_PORT`, `bento work` answers `/health/live` and `/health/ready` on that port, and nothing else: liveness fails when the job worker, or the search for overdue emails, is stuck or has stopped, readiness when a database does not answer, until the worker's first claim reaches the queue, and whenever its last claim failed ([run the image](run-the-image.md#3-run-it-in-kubernetes)).
+`bento serve` runs the worker beside the API, `JOBS_CONCURRENCY` jobs at once (8), on the same [database connections](run-the-image.md#4-count-the-databases-connections). To scale the two apart, set `APP_RUN_WORKERS=false` on the API, and run `bento work` (`cargo run -p server -- work`) where the jobs should run. Every instance can run a worker: two never run the same try. On SIGTERM, a worker claims nothing more, lets its tries in hand end, and waits until the queue has taken back the jobs to try again. A try that is cut short runs again once its lease runs out. With `APP_HEALTH_PORT`, `bento work` answers `/health/live` and `/health/ready` on that port, and nothing else: liveness fails when the job worker, or the search for overdue emails, is stuck or has stopped, readiness when a database does not answer, until the worker's first claim reaches the queue, and whenever its last claim failed ([run the image](run-the-image.md#3-run-it-in-kubernetes)).
 
 | A failed try | Waits | Then |
 | --- | --- | --- |
@@ -191,7 +191,7 @@ What every queue promises is less than Postgres keeps, so code must not count on
    AWS_REGION=eu-west-1
    ```
    Credentials are read as every AWS SDK reads them: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, a profile, or the instance, task or pod role.
-3. **Allow** `sqs:SendMessage`, `sqs:ReceiveMessage` and `sqs:DeleteMessage` on the queue: the API instances send, and the workers do all three. A queue encrypted with a key of your own also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key. Allow nobody else to send: a worker runs whatever job a message holds, so sending to the queue is as powerful as writing to the jobs module's tables.
+3. **Allow** `sqs:SendMessage`, `sqs:ReceiveMessage`, `sqs:DeleteMessage` and `sqs:GetQueueAttributes` on the queue: the API instances send, the workers do the first three, and both ask how many jobs wait, where metrics are exported. A queue encrypted with a key of your own also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key. Allow nobody else to send: a worker runs whatever job a message holds, so sending to the queue is as powerful as writing to the jobs module's tables.
 4. **A redrive policy is optional.** It moves away messages that hold no job, which a worker logs and leaves alone. Its `maxReceiveCount` must be higher than the most tries of any kind of job: 10 by default, 12 for `identity:ListRevokedTokens` and 20 for `users:EraseUserData`, so above 20 in the template. Otherwise SQS moves a job to its own dead-letter queue before the job has had all its tries, and admins never see it.
 5. **Keep the retention period** (4 days by default) longer than any backlog you expect. A message that waits longer is lost. Retries and long waits send new messages, so only jobs that no worker reaches are at risk.
 
@@ -208,6 +208,7 @@ What differs from Postgres:
 - **Tries.** They come from SQS's count of how often it has handed a message out, which SQS calls approximate.
 - **Long waits.** A job due more than 15 minutes ahead is sent again every 15 minutes until its time, at no cost in tries.
 - **Polling.** An idle worker keeps one long poll open, so it asks SQS for jobs about once a second: some 2.6 million requests a month for each idle instance.
+- **Watching.** `jobs.due.count` is SQS's own count, approximate and perhaps a minute or more behind. While no worker runs, a job due more than 15 minutes ahead counts too once those have passed. There is no `jobs.due.longest_wait`: CloudWatch has `ApproximateAgeOfOldestMessage`.
 
 ### RabbitMQ
 
@@ -245,6 +246,7 @@ What differs from Postgres:
 - **Tries.** Each time RabbitMQ has a job back counts as a try: a lease that ran out, a worker that stopped, a consumer timeout, or a claim that failed and gave back what it took. RabbitMQ counts them in its `x-acquired-count` header.
 - **Polling.** A worker takes jobs one message at a time, and asks about once a second when the queue is empty.
 - **Outages.** When the connection drops, a worker opens another at its next claim, and the jobs it held go back in the queue. Until the broker answers, lapin, the AMQP client, logs errors of its own beside the worker's.
+- **Watching.** RabbitMQ does not say for how long a job has waited, so there is no `jobs.due.longest_wait`: a `jobs.due.count` that does not come down again says that the workers do not keep up. RabbitMQ also answers 0 when it cannot reach the queue's leader, as while most of a cluster's nodes are down. Then each worker logs `claiming jobs failed`, about once a second, and on a node that runs, `rabbitmq-diagnostics check_for_quorum_queues_without_an_elected_leader '^bento-jobs$'` fails.
 
 ### Switching queues
 
@@ -256,7 +258,7 @@ Jobs are not moved from one queue to another. To switch:
 
 ## When a job dies
 
-It is kept, with its payload, how many times it was tried, and its last error and causes, for `JOBS_DEAD_RETENTION_DAYS` (90 days by default): then it is deleted, unless an admin retried or deleted it first ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). A job that died again since a retry counts from its latest death. A kind declared `.never_swept()` is the exception: its dead jobs wait for an admin however long that takes. Declare it only for a job that is all that is left to finish what must be finished, as the erasure's `users:EraseUserData` and `files:EraseOwnerFiles` are ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Admins see the jobs that died and act on them; nobody else does unless a policy allows it, since payloads can name people:
+It is kept, with its payload, how many times it was tried, and its last error and causes, for `JOBS_DEAD_RETENTION_DAYS` (90 days by default): then it is deleted, unless an admin retried or deleted it first ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)). A job that died again since a retry counts from its latest death. A kind declared `.never_swept()` is the exception: its dead jobs wait for an admin however long that takes. Declare it only for a job that is all that is left to finish what must be finished, as the erasure's `users:EraseUserData`, `files:EraseOwnerFilesUntil` and `files:EraseOwnerFiles` are ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Admins see the jobs that died and act on them; nobody else does unless a policy allows it, since payloads can name people:
 
 | Method | Path | |
 | --- | --- | --- |
@@ -267,7 +269,7 @@ It is kept, with its payload, how many times it was tried, and its last error an
 
 GraphQL has the same as `deadJobs`, `deadJob`, `retryDeadJob` and `deleteDeadJob`. To share them, attach `JobsReadOnlyAccess` or `JobsFullAccess` to a role. To give a team only its module's jobs, write a policy with a condition on `jobs:Kind`, such as `"StringLike": { "jobs:Kind": "files:*" }`. The list shows each job's payload and error, as reading it does, so it needs `jobs:GetDeadJob` as well as `jobs:ListDeadJobs`, under the same condition, for each kind on the page. A page that holds a kind the caller may not read is refused: REST returns HTTP 403, and GraphQL returns HTTP 200 with an error whose `extensions.code` is `FORBIDDEN`. Such a team lists its own kinds one at a time, with `?kind=files:DeleteContent` over REST or by passing `kind: "files:DeleteContent"` to `deadJobs` over GraphQL. This gives the initial authorization check the kind ([ADR 0071](../adr/0071-ask-about-each-item-a-list-returns.md)). A `Deny` of `jobs:ListDeadJobs` alone does not stop `jobs:GetDeadJob`: deny both, or the kind it hides from the list can still be read by id.
 
-A job that dies is logged at `ERROR`, so it reaches Sentry: as `job <kind>` when a try killed it. Each try is a trace of its own, named `job <kind>` and linked to the request that queued the job, and its duration goes into `jobs.try.duration`, by `job.kind` and `outcome`. A rising count of `outcome=dead` is worth an alert ([observability](observability.md)).
+A job that dies is logged at `ERROR`, so it reaches Sentry: as `job <kind>` when a try killed it. Each try is a trace of its own, named `job <kind>` and linked to the request that queued the job, and its duration goes into `jobs.try.duration`, by `job.kind` and `outcome`. Two things are worth an alert ([observability](observability.md#what-is-recorded)): dead jobs, which `jobs.dead.count` counts until an admin deals with them or their retention period ends, and jobs that no worker takes, by `jobs.due.longest_wait` and `jobs.due.count`. A job that its handler puts off is not due until its time, so a backlog of those does not show there: count them where your module keeps what they are about, as `notifications.pending.count` does for emails.
 
 An operator or a script does the same from a shell, with no token and no instance that serves:
 
@@ -285,3 +287,5 @@ It prints its answer alone on standard output, for a script or for `bento dead-j
 It exits with 0, or with 1 and, on standard error, `Error: <code>: <message>`, with the code that the API would answer, such as `jobs.not_found`. A call takes as long as a request may (`APP_REQUEST_TIMEOUT_SECS`, 30 seconds by default), and then fails with `request.timeout`. Only `retry` needs the job queue, and RabbitMQ holds it that long while it is short of memory or disk: the job then stays dead, though RabbitMQ may still take it, and a worker run it, once it recovers.
 
 Not every dead job is worth a retry. A `notifications:SendEmail` job that died after its email was given up on sends nothing when it is retried, since the email's body is gone: its user asks for another link ([RB-06](../product/runbook.md#rb-06-email-that-is-not-delivered)).
+
+Nor is every one safe to delete or retry. Before either, for a `users:EraseUserData`, `files:EraseOwnerFilesUntil` or `files:EraseOwnerFiles` job, follow [RB-05](../product/runbook.md#rb-05-handle-dead-jobs) step 5: deleting a pass of an erasure can keep the user's id refused for good, and retrying a pass or files job that a release before #279 queued can delete an account that the same identity made again under the id, or that account's files ([ADR 0094](../adr/0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md)).
