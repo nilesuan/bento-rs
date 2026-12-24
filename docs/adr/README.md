@@ -46,19 +46,19 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | superseded by 0079 |
 | [0024](0024-groups-and-policies-on-users.md) | Let groups hold users, and attach policies to groups and to users | accepted; widened by 0025, amended by 0028 |
 | [0025](0025-service-accounts.md) | Let programs sign in as service accounts, with client secrets that expire, over OAuth's client credentials grant | accepted; amended by 0026, 0028, 0038 and 0039 |
-| [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted; amended by 0042, 0074, 0085, 0093 and 0099 |
+| [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted; amended by 0042, 0074, 0085, 0093, 0099 and 0131 |
 | [0027](0027-merged-means-on-the-default-branch.md) | A migration is merged once it is on the default branch: until then, a pull request may rewrite it | accepted; amended by 0126 |
 | [0028](0028-uuid-primary-keys.md) | Every table's primary key is made of UUIDs | accepted |
 | [0029](0029-urn-resource-names.md) | Name resources with URNs | accepted |
 | [0030](0030-pin-scan-and-sign-the-image.md) | Pin what builds the image, scan it, describe it and sign it | accepted; amended by 0035, 0045, 0056, 0057, 0066, 0072, 0073 and 0075 |
 | [0031](0031-instructions-per-folder.md) | Give each folder with rules of its own an AGENTS.md | accepted |
 | [0032](0032-retire-built-ins-by-name.md) | Retire built-in roles and policies by name, and leave the ones a build does not know | accepted; amended by 0040 and 0126 |
-| [0033](0033-who-authorizes.md) | Authorize before returning or changing anything, and let identity's own flows prove who is calling instead | accepted; amended by 0038 and 0080 |
+| [0033](0033-who-authorizes.md) | Authorize before returning or changing anything, and let identity's own flows prove who is calling instead | accepted; amended by 0038, 0080 and 0131 |
 | [0034](0034-delivery-errors.md) | Let email senders report a failure as permanent or temporary, outside the one error type | accepted; amended by 0102 |
 | [0035](0035-image-without-openssl.md) | Run the image on distroless without OpenSSL, with libgcc from the build stage | accepted |
 | [0036](0036-version-numbers-say-what-porting-costs.md) | Number the template's releases by what taking them costs a project | accepted |
 | [0037](0037-what-the-api-promises-its-clients.md) | What the API promises its clients across releases: breaking changes, deprecation, the changelog | accepted; amended by 0078 and 0090 |
-| [0038](0038-limit-attempts.md) | Limit how often the account flows and the token endpoint are tried, per address and per account, in the identity module | accepted; amended by 0084, 0085 and 0096 |
+| [0038](0038-limit-attempts.md) | Limit how often the account flows and the token endpoint are tried, per address and per account, in the identity module | accepted; amended by 0084, 0085, 0096 and 0131 |
 | [0039](0039-delete-rows-past-their-retention-period.md) | Delete what the modules keep once its retention period has passed, a batch at a time, from each module's own use case | accepted; amended by 0042 and 0103 |
 | [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) | Leave what a newer release queued or wrote: pass jobs over, and record which revision wrote each built-in | accepted; amended by 0103 and 0122 |
 | [0041](0041-record-changes-to-who-may-do-what.md) | Record each change to who may do what, with its author, in the module's schema and the change's transaction | accepted; amended by 0046, 0047 and 0049 |
@@ -112,7 +112,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0089](0089-check-that-markdown-links-resolve.md) | Check in `cargo test` that the Markdown files' links resolve, anchors included | accepted |
 | [0090](0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md) | Fail a change that breaks a REST client, by oasdiff's level ERR, unless `server/openapi-breaking.md` declares it: the REST compatibility job of pull requests and of pushes to `main` | accepted |
 | [0091](0091-prove-what-tests-cannot-cover-with-verus.md) | Prove what tests cannot cover, with Verus | accepted |
-| [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md) | List the revoked access tokens that a flow could not, with a job that runs once the list answers | accepted; amended by 0084 |
+| [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md) | List the revoked access tokens that a flow could not, with a job that runs once the list answers | accepted; amended by 0084 and 0131 |
 | [0095](0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md) | End ClusterFuzzLite's listing of artifacts at the last page, and keep every target without looking for a coverage report | accepted |
 | [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md) | Pause the cache only when its server does not answer, and run the attempts' script as `serve` and `work` start | accepted; amended by 0084 |
 | [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) | Refuse an upload with no user behind it before its body is read, with a `web::CurrentUser` extractor | accepted |
@@ -140,3 +140,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0126](0126-a-modules-migrations-go-with-the-module.md) | Let a module's migrations go with the whole module, and only then (amends 0027 and 0032) | accepted |
 | [0127](0127-refuse-invisible-characters-in-email-addresses.md) | Refuse invisible characters in email addresses, show the ones stored before, and take out of users' names what controls the direction of text | accepted |
 | [0128](0128-set-a-rollout-from-the-command-line-never-from-configuration.md) | Set a rollout from the command line, as the system, and never from configuration | accepted |
+| [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md) | Sign out of every other session with the refresh token of the one to keep | accepted |

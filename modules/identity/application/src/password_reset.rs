@@ -166,7 +166,8 @@ mod tests {
 
     use async_trait::async_trait;
     use identity_domain::{
-        PasswordHash, RefreshToken, RefreshTokenRepository, SessionId, jobs::RevocationToList,
+        OtherSessions, PasswordHash, RefreshToken, RefreshTokenRepository, SessionId,
+        jobs::RevocationToList,
     };
     use kernel::{ErrorKind, TimeDelta, Timestamp};
     use uuid::Uuid;
@@ -311,12 +312,13 @@ mod tests {
             Err(down())
         }
 
-        async fn revoke_all(
+        async fn revoke_others(
             &self,
             _: Uuid,
+            _: SessionId,
             _: Timestamp,
             _: Timestamp,
-        ) -> Result<Vec<SessionId>, AppError> {
+        ) -> Result<Option<OtherSessions>, AppError> {
             Err(down())
         }
 

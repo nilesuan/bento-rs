@@ -20,7 +20,7 @@ sequenceDiagram
 - **The API checks the token without calling the provider each time**: the signature against the provider's published keys, which it caches; the issuer, exactly; the audience, which says the token is for this API; and the expiry. Tokens must be signed with a private key whose public half the provider publishes (RS256 and the other RSA, ECDSA and EdDSA algorithms), never with a shared secret, and must name the key (`kid`).
 - **The first call of a new user creates their user** from the token's email address and name, and links it to their identity at the provider: its issuer and the token's subject. From then on the link finds them.
 - **They are users like any other.** Roles, policies, feature rollouts and the ownership of orders and files work as before, and `bento grant-role` gives them roles.
-- **The provider owns the account flows.** Sign-up, sign-in, refresh, sign-out, email verification and password reset answer 404 with the code `identity.provider_managed`, over REST and GraphQL.
+- **The provider owns the account flows.** Sign-up, sign-in, refresh, sign-out, of one session or of every other, email verification and password reset answer 404 with the code `identity.provider_managed`, over REST and GraphQL.
 
 ## Configure
 

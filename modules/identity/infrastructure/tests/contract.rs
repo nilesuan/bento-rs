@@ -156,43 +156,137 @@ async fn refresh_tokens_rotate_and_revoke(store: &dyn RefreshTokenRepository) {
         .expect("find")
         .expect("stored");
     assert_eq!(untouched.state(now), RefreshTokenState::Active);
+}
 
-    // Both sessions issued tokens at `now`, so the access tokens of both
-    // may still work: the one revoked before is named again.
-    let by_id = |mut sessions: Vec<SessionId>| {
-        sessions.sort_by_key(|session| session.as_uuid());
-        sessions
-    };
-    let sessions = store
-        .revoke_all(user_id, now, now)
+/// Where `token` stands in `store`.
+async fn state(
+    store: &dyn RefreshTokenRepository,
+    token: &RefreshToken,
+    now: Timestamp,
+) -> RefreshTokenState {
+    let stored = store.find(token.hash()).await.expect("find");
+    stored.expect("stored").state(now)
+}
+
+/// The sessions in an order of their own, for a store that promises none.
+fn by_id(mut sessions: Vec<SessionId>) -> Vec<SessionId> {
+    sessions.sort_by_key(|session| session.as_uuid());
+    sessions
+}
+
+async fn signing_out_elsewhere_ends_every_session_but_one(store: &dyn RefreshTokenRepository) {
+    let now = SystemClock.now();
+    // The time before which every access token has expired.
+    let since = now - TimeDelta::minutes(61);
+    let ada = Uuid::now_v7();
+    let [here, there, idle, ended] = [(); 4].map(|()| SessionId::new());
+    let used_here = refresh_token(ada, here, now);
+    let live_here = refresh_token(ada, here, now);
+    let used_there = refresh_token(ada, there, now);
+    let live_there = refresh_token(ada, there, now);
+    let idle_since = refresh_token(ada, idle, since - TimeDelta::seconds(1));
+    let ended_lately = refresh_token(ada, ended, since);
+    let someone_elses = refresh_token(Uuid::now_v7(), SessionId::new(), now);
+    for token in [
+        &used_here,
+        &live_here,
+        &used_there,
+        &live_there,
+        &idle_since,
+        &ended_lately,
+        &someone_elses,
+    ] {
+        store.insert(token).await.expect("insert");
+    }
+    for used in [&used_here, &used_there] {
+        assert!(store.mark_used(used.hash(), now).await.expect("mark used"));
+    }
+    store.revoke_session(ended, now).await.expect("end one");
+
+    let others = store
+        .revoke_others(ada, here, now, since)
         .await
-        .expect("revoke all");
-    assert_eq!(
-        by_id(sessions),
-        by_id(vec![session, other_session.session_id()])
-    );
-    let everywhere = store
-        .find(other_session.hash())
+        .expect("revoke the others")
+        .expect("this one goes on");
+
+    // The idle one ends too, but its access tokens have expired.
+    assert_eq!(others.ended, [there]);
+    assert_eq!(others.ended_before, [ended]);
+    for token in [&used_there, &live_there, &idle_since, &ended_lately] {
+        assert_eq!(state(store, token, now).await, RefreshTokenState::Revoked);
+    }
+    assert_eq!(state(store, &used_here, now).await, RefreshTokenState::Used);
+    for token in [&live_here, &someone_elses] {
+        assert_eq!(state(store, token, now).await, RefreshTokenState::Active);
+    }
+    let next = |session| refresh_token(ada, session, now);
+    assert!(store.insert(&next(there)).await.is_err(), "it has ended");
+    store.insert(&next(here)).await.expect("this one goes on");
+
+    let again = store
+        .revoke_others(ada, here, now, since)
         .await
-        .expect("find")
-        .expect("stored");
-    assert_eq!(everywhere.state(now), RefreshTokenState::Revoked);
-    let later = now + TimeDelta::seconds(1);
-    assert_eq!(
-        store
-            .revoke_all(user_id, later, later)
-            .await
-            .expect("revoke all again"),
-        [],
-        "no session issued a token since"
-    );
-    assert_eq!(
-        store
-            .revoke_all(Uuid::now_v7(), now, now)
-            .await
-            .expect("revoke a stranger's"),
-        []
-    );
+        .expect("revoke the others again")
+        .expect("this one goes on");
+    assert_eq!(again.ended, []);
+    assert_eq!(by_id(again.ended_before), by_id(vec![there, ended]));
+}
+
+async fn signing_out_elsewhere_needs_a_session_of_the_user_that_goes_on(
+    store: &dyn RefreshTokenRepository,
+) {
+    let now = SystemClock.now();
+    let ada = Uuid::now_v7();
+    let goes_on = refresh_token(ada, SessionId::new(), now);
+    let ended = refresh_token(ada, SessionId::new(), now);
+    let someone_elses = refresh_token(Uuid::now_v7(), SessionId::new(), now);
+    for token in [&goes_on, &ended, &someone_elses] {
+        store.insert(token).await.expect("insert");
+    }
+    let end = store.revoke_session(ended.session_id(), now);
+    end.await.expect("end one");
+
+    for (user, keep, case) in [
+        (ada, ended.session_id(), "one that has ended"),
+        (ada, SessionId::new(), "one that is not known"),
+        (ada, someone_elses.session_id(), "someone else's"),
+        (Uuid::now_v7(), goes_on.session_id(), "a stranger's call"),
+    ] {
+        let others = store.revoke_others(user, keep, now, now).await;
+        assert_eq!(others.expect("revoke the others"), None, "{case}");
+    }
+
+    for token in [&goes_on, &someone_elses] {
+        assert_eq!(state(store, token, now).await, RefreshTokenState::Active);
+    }
+}
+
+async fn of_two_sessions_that_sign_out_elsewhere_at_once_one_goes_on(
+    store: &dyn RefreshTokenRepository,
+) {
+    let now = SystemClock.now();
+    for _ in 0..20 {
+        let user = Uuid::now_v7();
+        let one = refresh_token(user, SessionId::new(), now);
+        let other = refresh_token(user, SessionId::new(), now);
+        for token in [&one, &other] {
+            store.insert(token).await.expect("insert");
+        }
+
+        let (first, second) = tokio::join!(
+            store.revoke_others(user, one.session_id(), now, now),
+            store.revoke_others(user, other.session_id(), now, now),
+        );
+
+        let mut going_on = 0;
+        for (token, others) in [(&one, first), (&other, second)] {
+            let stays = others.expect("revoke the others").is_some();
+            let active = state(store, token, now).await == RefreshTokenState::Active;
+            assert_eq!(active, stays, "the one whose call ended the other");
+            going_on += usize::from(active);
+        }
+        assert_eq!(going_on, 1);
+    }
 }
 
 async fn expired_refresh_tokens_are_deleted_a_batch_at_a_time(store: &dyn RefreshTokenRepository) {
@@ -517,12 +611,7 @@ impl ResetStores {
     }
 
     async fn state(&self, token: &RefreshToken, now: Timestamp) -> RefreshTokenState {
-        self.sessions
-            .find(token.hash())
-            .await
-            .expect("find")
-            .expect("stored")
-            .state(now)
+        state(&*self.sessions, token, now).await
     }
 }
 
@@ -650,7 +739,9 @@ async fn a_reset_completes_only_with_a_reset_link_of_its_users(stores: &ResetSto
     );
 }
 
-async fn a_completed_reset_returns_the_sessions_that_revoke_all_would(stores: &ResetStores) {
+async fn a_completed_reset_returns_the_sessions_whose_access_tokens_may_still_work(
+    stores: &ResetStores,
+) {
     let now = SystemClock.now();
     // The time before which every access token has expired.
     let since = now - TimeDelta::minutes(61);
@@ -693,22 +784,7 @@ async fn a_completed_reset_returns_the_sessions_that_revoke_all_would(stores: &R
 
     // Each session that issued a token at or after `since` once, ended
     // before or not.
-    let by_id = |mut sessions: Vec<SessionId>| {
-        sessions.sort_by_key(|session| session.as_uuid());
-        sessions
-    };
-    assert_eq!(by_id(listed.clone()), by_id(vec![current, ended]));
-    assert_eq!(
-        by_id(
-            stores
-                .sessions
-                .revoke_all(user_id, now, since)
-                .await
-                .expect("revoke all")
-        ),
-        by_id(listed),
-        "what revoke_all returns"
-    );
+    assert_eq!(by_id(listed), by_id(vec![current, ended]));
     for token in &tokens {
         assert_eq!(
             stores.state(token, now).await,
@@ -1411,6 +1487,9 @@ mod refresh_tokens {
     kernel::contract_tests! {
         checks: [
             refresh_tokens_rotate_and_revoke,
+            signing_out_elsewhere_ends_every_session_but_one,
+            signing_out_elsewhere_needs_a_session_of_the_user_that_goes_on,
+            of_two_sessions_that_sign_out_elsewhere_at_once_one_goes_on,
             deleting_a_users_refresh_tokens_ends_every_session,
             expired_refresh_tokens_are_deleted_a_batch_at_a_time,
         ];
@@ -1452,7 +1531,7 @@ mod resets {
         checks: [
             a_reset_writes_nothing_once_its_link_is_deleted,
             a_reset_completes_only_with_a_reset_link_of_its_users,
-            a_completed_reset_returns_the_sessions_that_revoke_all_would,
+            a_completed_reset_returns_the_sessions_whose_access_tokens_may_still_work,
             of_two_resets_in_flight_the_first_to_complete_writes_alone,
         ];
 
@@ -2046,6 +2125,70 @@ mod postgres {
             RefreshTokenState::Active,
             "no session ends"
         );
+    }
+
+    /// `revoke_others` reads the user's sessions only once it holds their
+    /// lock, which whatever ends one, or stores a token of one, takes: a
+    /// sign-in's that is stored while it waits ends too, and it ends none if
+    /// the one it was to keep has ended by then.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn signing_out_elsewhere_reads_the_sessions_once_it_holds_the_users_lock(pool: PgPool) {
+        let store = PgRefreshTokenRepository::new(with_read_only_reader(pool.clone()));
+        let now = SystemClock.now();
+        for ended_meanwhile in [false, true] {
+            let user = Uuid::now_v7();
+            let here = refresh_token(user, SessionId::new(), now);
+            let there = refresh_token(user, SessionId::new(), now);
+            for token in [&here, &there] {
+                store.insert(token).await.expect("insert");
+            }
+            let mut holder = pool.begin().await.expect("begin");
+            lock_user(&mut holder, user).await;
+
+            let signing_out = {
+                let (store, keep) = (store.clone(), here.session_id());
+                tokio::spawn(async move { store.revoke_others(user, keep, now, now).await })
+            };
+            a_session_waits_for_the_users_lock(&pool).await;
+            // As a sign-in stores its token: a copy of one, but for what
+            // names it and its session.
+            let signed_in: Uuid = sqlx::query_scalar(
+                "INSERT INTO identity.refresh_tokens \
+                     (id, token_hash, session_id, user_id, issued_at, expires_at) \
+                 SELECT gen_random_uuid(), sha256(token_hash), gen_random_uuid(), user_id, \
+                     issued_at, expires_at \
+                 FROM identity.refresh_tokens WHERE session_id = $1 \
+                 RETURNING session_id",
+            )
+            .bind(there.session_id().as_uuid())
+            .fetch_one(&mut *holder)
+            .await
+            .expect("sign in");
+            if ended_meanwhile {
+                sqlx::query(
+                    "UPDATE identity.refresh_tokens SET revoked_at = issued_at \
+                     WHERE session_id = $1",
+                )
+                .bind(here.session_id().as_uuid())
+                .execute(&mut *holder)
+                .await
+                .expect("end the session to keep");
+            }
+            holder.commit().await.expect("release the lock");
+
+            let others = signing_out.await.expect("it ran").expect("revoke the rest");
+            let ended = others.map(|others| by_id(others.ended));
+            let expected = by_id(vec![there.session_id(), SessionId::from_uuid(signed_in)]);
+            let active = state(&store, &there, now).await == RefreshTokenState::Active;
+            if ended_meanwhile {
+                assert_eq!(ended, None);
+                assert!(active, "it ended nothing");
+            } else {
+                assert_eq!(ended, Some(expected));
+                assert!(!active);
+            }
+        }
     }
 
     /// `CredentialRepository::delete` waits for the user's lock, which a

@@ -204,6 +204,19 @@ impl IdentityMutation {
         Ok(true)
     }
 
+    /// Ends every session of the user but the one the refresh token belongs
+    /// to, and stops their access tokens at once. The token is not spent. It
+    /// must be one that `refreshSession` would take: reused, it ends its own
+    /// session. Always true.
+    async fn sign_out_other_sessions(&self, refresh_token: String) -> Result<bool> {
+        self.accounts()?
+            .sign_out_other_sessions
+            .execute(&refresh_token)
+            .await
+            .map_err(graphql_error)?;
+        Ok(true)
+    }
+
     /// Confirms the email address with the token from the emailed link.
     /// Always true.
     async fn verify_email(&self, token: String) -> Result<bool> {

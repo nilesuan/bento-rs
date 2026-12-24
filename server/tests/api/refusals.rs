@@ -678,6 +678,11 @@ const ASK_FOR_NOTHING: &[(&str, Option<&str>, &str)] = &[
         "ends the session of a refresh token",
     ),
     (
+        "POST /api/v1/auth/sign-out-others",
+        Some("signOutOtherSessions"),
+        "ends the other sessions of the user whose refresh token it is",
+    ),
+    (
         "POST /api/v1/auth/verify-email",
         Some("verifyEmail"),
         "proves it with the token of an emailed link",

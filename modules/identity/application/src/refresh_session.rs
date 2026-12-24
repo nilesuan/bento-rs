@@ -1,15 +1,11 @@
 use std::sync::Arc;
 
-use identity_domain::{
-    CredentialRepository, IdentityError, RefreshToken, RefreshTokenRepository, RefreshTokenState,
-    TokenHash, UserAccounts, jobs::RevocationFlow,
-};
-use kernel::{AppError, Clock, Timestamp};
+use identity_domain::{CredentialRepository, IdentityError, RefreshTokenRepository, UserAccounts};
+use kernel::{AppError, Clock};
 
 use crate::{
-    IdentityPorts, Session, SessionSettings,
-    revocations::SessionRevocations,
-    sessions::{REVOCATION_TTL, SessionIssuer},
+    IdentityPorts, Session, SessionSettings, refresh_tokens::PresentedTokens,
+    sessions::SessionIssuer,
 };
 
 /// Exchanges a refresh token for a new access token and a new refresh
@@ -37,7 +33,7 @@ pub struct RefreshSession {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     credentials: Arc<dyn CredentialRepository>,
     accounts: Arc<dyn UserAccounts>,
-    revocations: SessionRevocations,
+    presented: PresentedTokens,
     clock: Arc<dyn Clock>,
     sessions: SessionIssuer,
 }
@@ -48,57 +44,15 @@ impl RefreshSession {
             refresh_tokens: ports.refresh_tokens.clone(),
             credentials: ports.credentials.clone(),
             accounts: ports.accounts.clone(),
-            revocations: SessionRevocations::new(ports),
+            presented: PresentedTokens::new(ports),
             clock: ports.clock.clone(),
             sessions: SessionIssuer::new(ports, settings),
         }
     }
 
-    /// Ends a session whose refresh token came back: its refresh tokens,
-    /// then its access tokens, or a job that lists them once the list
-    /// answers.
-    async fn end(&self, token: &RefreshToken, now: Timestamp) -> Result<(), AppError> {
-        self.refresh_tokens
-            .revoke_session(token.session_id(), now)
-            .await?;
-        self.revocations
-            .revoke(
-                RevocationFlow::RefreshTokenReuse,
-                token.user_id(),
-                &[token.session_id()],
-            )
-            .await
-    }
-
     pub async fn execute(&self, refresh_token: &str) -> Result<Session, AppError> {
-        let hash = TokenHash::of(refresh_token);
         let now = self.clock.now();
-        let Some(token) = self.refresh_tokens.find(&hash).await? else {
-            return Err(IdentityError::InvalidRefreshToken.into());
-        };
-
-        match token.state(now) {
-            RefreshTokenState::Active => {}
-            RefreshTokenState::Used => {
-                self.end(&token, now).await?;
-                return Err(IdentityError::InvalidRefreshToken.into());
-            }
-            // Revoked lately: its access tokens may still work, and listing
-            // them may have failed. Listing them again costs one command.
-            // Whatever ended the session queued a job if it could not list
-            // them, so this queues none.
-            RefreshTokenState::Revoked
-                if token
-                    .revoked_at()
-                    .is_some_and(|at| now - at < REVOCATION_TTL) =>
-            {
-                self.revocations.list_again(&[token.session_id()]).await?;
-                return Err(IdentityError::InvalidRefreshToken.into());
-            }
-            RefreshTokenState::Expired | RefreshTokenState::Revoked => {
-                return Err(IdentityError::InvalidRefreshToken.into());
-            }
-        }
+        let token = self.presented.active(refresh_token, now).await?;
         // Before the check of the account: the new tokens are issued as of
         // then, however long the reads since take (ADR 0074).
         let issued_at = self.sessions.issue_time().await;
@@ -108,8 +62,8 @@ impl RefreshSession {
         }
         // Two requests with the same token: only one may win. The loser is
         // treated as a reuse.
-        if !self.refresh_tokens.mark_used(&hash, now).await? {
-            self.end(&token, now).await?;
+        if !self.refresh_tokens.mark_used(token.hash(), now).await? {
+            self.presented.end_reused(&token, now).await?;
             return Err(IdentityError::InvalidRefreshToken.into());
         }
 

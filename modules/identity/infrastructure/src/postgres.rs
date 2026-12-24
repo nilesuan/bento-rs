@@ -6,8 +6,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use identity_domain::{
     Credential, CredentialRepository, ExternalIdentity, ExternalIdentityRepository, IdentityError,
-    OneTimeToken, OneTimeTokenRepository, PasswordHash, RefreshToken, RefreshTokenRepository,
-    SessionId, TokenHash, TokenPurpose,
+    OneTimeToken, OneTimeTokenRepository, OtherSessions, PasswordHash, RefreshToken,
+    RefreshTokenRepository, SessionId, TokenHash, TokenPurpose,
 };
 use kernel::{AppError, Timestamp};
 use platform::database::{Database, PgTimestamp};
@@ -48,7 +48,7 @@ async fn lock_user(tx: &mut sqlx::PgTransaction<'_>, user_id: Uuid) -> Result<()
 /// Revokes every token of every session of the user, in `tx`, which holds
 /// their lock, and returns the sessions that issued a token at or after
 /// `issued_since`, revoked before or not: what
-/// [`RefreshTokenRepository::revoke_all`] returns.
+/// [`OneTimeTokenRepository::complete_reset`] returns.
 async fn revoke_every_session(
     tx: &mut sqlx::PgTransaction<'_>,
     user_id: Uuid,
@@ -329,17 +329,59 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
         tx.commit().await.map_err(AppError::internal)
     }
 
-    async fn revoke_all(
+    async fn revoke_others(
         &self,
         user_id: Uuid,
+        keep: SessionId,
         at: Timestamp,
         issued_since: Timestamp,
-    ) -> Result<Vec<SessionId>, AppError> {
+    ) -> Result<Option<OtherSessions>, AppError> {
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        // Whatever ends a session of the user, or stores a token of one,
+        // takes this lock, so what is read below holds until the commit.
         lock_user(&mut tx, user_id).await?;
-        let sessions = revoke_every_session(&mut tx, user_id, at, issued_since).await?;
+        let goes_on: bool = sqlx::query_scalar(
+            "SELECT COALESCE(bool_and(revoked_at IS NULL), false) \
+             FROM identity.refresh_tokens WHERE session_id = $1 AND user_id = $2",
+        )
+        .bind(keep.as_uuid())
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        if !goes_on {
+            return Ok(None);
+        }
+        // Each session that issued a token lately, and whether this call
+        // ended it: whether it had a token to revoke.
+        let others: Vec<(Uuid, bool)> = sqlx::query_as(
+            "WITH ended AS ( \
+                 UPDATE identity.refresh_tokens SET revoked_at = $3 \
+                 WHERE user_id = $1 AND session_id <> $2 AND revoked_at IS NULL \
+                 RETURNING session_id \
+             ) \
+             SELECT DISTINCT session_id, session_id IN (SELECT session_id FROM ended) \
+             FROM identity.refresh_tokens \
+             WHERE user_id = $1 AND session_id <> $2 AND issued_at >= $4",
+        )
+        .bind(user_id)
+        .bind(keep.as_uuid())
+        .bind(PgTimestamp::from(at))
+        .bind(PgTimestamp::from(issued_since))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
         tx.commit().await.map_err(AppError::internal)?;
-        Ok(sessions)
+        let mut sessions = OtherSessions::default();
+        for (session, ended_by_this) in others {
+            let session = SessionId::from_uuid(session);
+            if ended_by_this {
+                sessions.ended.push(session);
+            } else {
+                sessions.ended_before.push(session);
+            }
+        }
+        Ok(Some(sessions))
     }
 
     async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError> {

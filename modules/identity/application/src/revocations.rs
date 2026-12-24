@@ -53,18 +53,39 @@ impl SessionRevocations {
     /// the last hour and a minute, ended before or not, as it cannot tell
     /// which it ended, and whose link works once. Any other flow that finds
     /// them ended already, as when a client tries again, calls
-    /// [`list_again`](Self::list_again) instead, so that a client that
-    /// tries again, and again, while the list refuses queues no job each
-    /// time.
+    /// [`list_again`](Self::list_again) instead, or
+    /// [`revoke_and_list_again`](Self::revoke_and_list_again) if it ended
+    /// some and found others, so that a client that tries again, and again,
+    /// while the list refuses queues no job each time.
     pub(crate) async fn revoke(
         &self,
         flow: RevocationFlow,
         principal: Uuid,
         sessions: &[SessionId],
     ) -> Result<(), AppError> {
-        let Err((unlisted, err)) = self.list(sessions).await else {
+        self.revoke_and_list_again(flow, principal, sessions, &[])
+            .await
+    }
+
+    /// Refuses the access tokens of the sessions that `flow` `ended`, as
+    /// [`revoke`](Self::revoke) does, and then, in what is left of the same
+    /// [`LISTING_BUDGET`], those of the sessions that it found
+    /// `ended_before`, as [`list_again`](Self::list_again) does. Fails when
+    /// it could not list them all, having queued jobs for those of `ended`
+    /// alone.
+    pub(crate) async fn revoke_and_list_again(
+        &self,
+        flow: RevocationFlow,
+        principal: Uuid,
+        ended: &[SessionId],
+        ended_before: &[SessionId],
+    ) -> Result<(), AppError> {
+        let sessions = [ended, ended_before].concat();
+        let Err((unlisted, err)) = self.list(&sessions).await else {
             return Ok(());
         };
+        let listed = sessions.len() - unlisted.len();
+        let unlisted = ended.get(listed..).unwrap_or_default();
         // A revocation's time from now, as the write failed, or the time
         // ran out: the entries would have been written by then. Not from
         // when the flow began, which may be minutes before, as a password
@@ -431,6 +452,38 @@ mod tests {
             panic!("one job: {queued:?}");
         };
         assert_eq!(job.sessions, uuids(&ended[10..]));
+    }
+
+    #[tokio::test]
+    async fn sessions_ended_before_are_listed_after_those_just_ended_and_queue_nothing() {
+        let (ended, ended_before) = (sessions(15), sessions(15));
+        let all = [ended.clone(), ended_before.clone()].concat();
+        // The list answers so many calls, of 10 sessions each, then
+        // refuses.
+        for (answers, to_queue) in [(0, &ended[..]), (1, &ended[10..]), (2, &[])] {
+            let harness = Harness::new();
+            let jobs = Arc::new(FakeJobs::new());
+            let slow = Slow::answering(&harness, jobs.clone(), TimeDelta::zero(), answers);
+
+            let err = slow
+                .revocations
+                .revoke_and_list_again(
+                    RevocationFlow::SignOutOthers,
+                    Uuid::now_v7(),
+                    &ended,
+                    &ended_before,
+                )
+                .await
+                .unwrap_err();
+
+            assert_eq!(err.kind(), ErrorKind::Internal);
+            assert_eq!(slow.listed().concat(), all[..answers * 10]);
+            let queued: Vec<Uuid> = queued(&harness, &jobs)
+                .into_iter()
+                .flat_map(|job| job.sessions)
+                .collect();
+            assert_eq!(queued, uuids(to_queue), "{answers} calls answered");
+        }
     }
 
     #[tokio::test]

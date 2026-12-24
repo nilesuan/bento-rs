@@ -7,6 +7,7 @@
 - Amended by [0084](0084-limit-requests-to-every-route.md): the server counts requests to every route in the same store, under keys of their own (`AttemptFlow::Request`), and counts attempts over a connection and with a pause of their own, no longer the list of revoked tokens'
 - Amended by [0085](0085-rotate-the-jwt-secret-without-signing-anyone-out.md): the keys are derived from `AUTH_ATTEMPTS_KEY` when it is set, so that a new `AUTH_JWT_SECRET` keeps the counts, and from `AUTH_JWT_SECRET` otherwise, as before
 - Amended by [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md): `serve` and `work` run the script that counts attempts once as they start, where this server keeps the accounts and a limit is on, and stop where the cache server refuses it; a count that the server refuses no longer pauses the cache
+- Amended by [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md): signing out of every other session is not limited either: it takes a refresh token, and hashes and emails nothing
 
 ## Context
 

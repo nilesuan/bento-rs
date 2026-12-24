@@ -61,7 +61,7 @@ The migrations hold every type, null rule, check and index: users ([1](../../mod
 | `identity.credentials.password_hash` | Argon2id, in PHC format, which holds the settings that the hash was made with. A sign-in replaces one made with other settings than the current ones, if the current rules accept the password, and only while it is still the one stored |
 | `identity.credentials.email_verified_at` | Set once: by the first verification, or by a password reset |
 | `identity.refresh_tokens.expires_at` | `AUTH_REFRESH_TOKEN_TTL_SECS` (30 days by default) after the token is issued |
-| `identity.refresh_tokens.revoked_at` | Set for a session at sign-out or when a used token is reused, and for all of a user's sessions at a password reset |
+| `identity.refresh_tokens.revoked_at` | Set for a session at sign-out or when a used token is reused, for a user's other sessions when they sign out of those, and for all of them at a password reset |
 | `identity.one_time_tokens.expires_at` | 48 hours to verify an address, 1 hour to reset a password. A completed reset deletes the user's other reset tokens, claimed or not, so that another reset in flight completes nothing |
 | `identity.service_accounts.description` | Up to 1,000 characters |
 | `identity.client_secrets.token_hash` | SHA-256 of a secret of 256 random bits, which only the service keeps |
