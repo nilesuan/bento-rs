@@ -93,6 +93,7 @@ mod tests {
                 // Nothing connects to it.
                 "DATABASE_READ_URL" => Some("postgres://bento:password@replica/app".to_owned()),
                 "DATABASE_MAX_CONNECTIONS" => Some("5".to_owned()),
+                "DATABASE_READ_MAX_CONNECTIONS" => Some("2".to_owned()),
                 "AUTH_JWT_SECRET" => Some("a-secret-of-at-least-thirty-two-bytes".to_owned()),
                 _ => None,
             })
@@ -165,7 +166,7 @@ mod tests {
                     "db.client.connection.count pool.name=DATABASE_URL state=used",
                     2
                 ),
-                ("db.client.connection.limit pool.name=DATABASE_READ_URL", 5),
+                ("db.client.connection.limit pool.name=DATABASE_READ_URL", 2),
                 ("db.client.connection.limit pool.name=DATABASE_URL", 5),
             ]
             .map(|(point, value)| (point.to_owned(), value))

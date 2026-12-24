@@ -233,11 +233,7 @@ pub struct DatabaseConfig {
     /// The central database (`DATABASE_URL`), and its replica
     /// (`DATABASE_READ_URL`) if it has one. Every module keeps its data
     /// there unless it has its own.
-    pub central: Endpoints,
-    /// The size of each pool, at least 1. There is one pool per distinct
-    /// URL, so a module with its own database adds one, and a replica
-    /// another.
-    pub max_connections: NonZeroU32,
+    pub central: Endpoints<DatabaseEndpoint>,
     /// Apply pending migrations when the server starts.
     pub run_migrations: bool,
     /// How long, after a signed-in caller writes, their reads go to the
@@ -275,16 +271,31 @@ impl fmt::Debug for Endpoint {
     }
 }
 
+/// A database, and how large the pool of connections to it may grow. Each
+/// distinct URL has one pool, so a module with its own database adds one, and
+/// a replica another. Two variables that name one URL give it one size
+/// ([`ConfigError::PoolOfTwoSizes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseEndpoint {
+    pub endpoint: Endpoint,
+    /// The most connections of its pool, at least 1.
+    pub max_connections: NonZeroU32,
+    /// The variable that says so, for errors: `FILES_DATABASE_MAX_CONNECTIONS`
+    /// for `FILES_DATABASE_URL`, or, without it, `DATABASE_MAX_CONNECTIONS`;
+    /// for a replica without a size of its own, that of its writer.
+    pub sized_by: String,
+}
+
 /// A server to write to, and one to read from that may lag behind it: a
 /// replica. Without a replica, both are the writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Endpoints {
-    pub writer: Endpoint,
-    pub reader: Endpoint,
+pub struct Endpoints<E = Endpoint> {
+    pub writer: E,
+    pub reader: E,
 }
 
-impl Endpoints {
-    fn new(writer: Endpoint, reader: Option<Endpoint>) -> Self {
+impl<E: Clone> Endpoints<E> {
+    fn new(writer: E, reader: Option<E>) -> Self {
         Self {
             reader: reader.unwrap_or_else(|| writer.clone()),
             writer,
@@ -296,10 +307,10 @@ impl Endpoints {
     /// else the central reader. `Err` holds a reader of the module's that
     /// has no writer to go with it.
     fn resolve(
-        own_writer: Option<Endpoint>,
-        own_reader: Option<Endpoint>,
+        own_writer: Option<E>,
+        own_reader: Option<E>,
         central: Option<&Self>,
-    ) -> Result<Option<Self>, Endpoint> {
+    ) -> Result<Option<Self>, E> {
         match (own_writer, own_reader, central) {
             (Some(writer), reader, _) => Ok(Some(Self::new(writer, reader))),
             (None, Some(reader), Some(central)) => Ok(Some(Self {
@@ -318,7 +329,7 @@ impl Endpoints {
 /// or else from the central ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleConfig {
-    pub database: Endpoints,
+    pub database: Endpoints<DatabaseEndpoint>,
     /// `None` when there is no cache server: the module then caches in this
     /// process's memory.
     pub cache: Option<Endpoints>,
@@ -876,6 +887,28 @@ pub enum ConfigError {
     Missing(&'static str),
     #[error("{reader} is set, but not {writer}: a cache's replica needs the cache it copies")]
     ReaderWithoutWriter { reader: String, writer: String },
+    /// Holds what both names begin with, such as `FILES_DATABASE`.
+    #[error("{0}_MAX_CONNECTIONS is set, but not {0}_URL, the database whose pool it sizes")]
+    PoolWithoutDatabase(String),
+    /// Each distinct URL has one pool (ADR 0113), which can have only one
+    /// size.
+    #[error(
+        "{one}_URL and {other}_URL name one database, which has one pool, with two sizes: {size} \
+         and {other_size}. Set {one}_MAX_CONNECTIONS and {other}_MAX_CONNECTIONS to one number"
+    )]
+    PoolOfTwoSizes {
+        one: String,
+        size: String,
+        other: String,
+        other_size: String,
+    },
+    /// [`Invalid`](Self::Invalid), for a variable named after a module.
+    #[error("invalid value {value:?} for {name}: {reason}")]
+    InvalidPoolSize {
+        name: String,
+        value: String,
+        reason: String,
+    },
     #[error("invalid value {value:?} for {name}: {reason}")]
     Invalid {
         name: &'static str,
@@ -925,10 +958,13 @@ impl Config {
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
         let env = Env(lookup);
-        let database = Endpoints::new(
-            Endpoint::new("DATABASE_URL", env.required("DATABASE_URL")?),
-            env.endpoint("DATABASE_READ_URL"),
-        );
+        let writer = DatabaseEndpoint {
+            endpoint: Endpoint::new("DATABASE_URL", env.required("DATABASE_URL")?),
+            max_connections: env.parse_or("DATABASE_MAX_CONNECTIONS", "10")?,
+            sized_by: "DATABASE_MAX_CONNECTIONS".to_owned(),
+        };
+        let reader = env.database("DATABASE_READ", &writer)?;
+        let database = Endpoints::new(writer, reader);
         let cache = Endpoints::resolve(
             env.endpoint("CACHE_URL"),
             env.endpoint("CACHE_READ_URL"),
@@ -983,7 +1019,6 @@ impl Config {
             },
             database: DatabaseConfig {
                 central: database,
-                max_connections: env.parse_or("DATABASE_MAX_CONNECTIONS", "10")?,
                 run_migrations: env.parse_or("DATABASE_RUN_MIGRATIONS", "true")?,
                 read_your_writes: Duration::from_secs(
                     env.parse_or("DATABASE_READ_YOUR_WRITES_SECS", "5")?,
@@ -1094,7 +1129,56 @@ impl Config {
                 password: env.optional("SEED_PASSWORD"),
             },
         };
+        config.check_pool_sizes()?;
         Ok(config)
+    }
+
+    /// Refuses two variables that name one database, and give its one pool
+    /// two sizes.
+    fn check_pool_sizes(&self) -> Result<(), ConfigError> {
+        let name = |database: &DatabaseEndpoint| {
+            let variable = &database.endpoint.variable;
+            variable.trim_end_matches("_URL").to_owned()
+        };
+        let size = |database: &DatabaseEndpoint| {
+            format!("{} ({})", database.max_connections, database.sized_by)
+        };
+        let mut pools: Vec<&DatabaseEndpoint> = Vec::new();
+        for database in self.named_databases() {
+            let known = pools
+                .iter()
+                .find(|known| known.endpoint.url == database.endpoint.url);
+            match known {
+                None => pools.push(database),
+                Some(known) if known.max_connections == database.max_connections => {}
+                Some(known) => {
+                    return Err(ConfigError::PoolOfTwoSizes {
+                        one: name(known),
+                        size: size(known),
+                        other: name(database),
+                        other_size: size(database),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Each database that a variable names: the central ones first, whether
+    /// or not a module uses them, then the modules', by the alphabet. One that
+    /// several variables name comes once for each.
+    fn named_databases(&self) -> Vec<&DatabaseEndpoint> {
+        let mut own: Vec<_> = self.used_databases().collect();
+        own.sort_by(|one, other| one.endpoint.variable.cmp(&other.endpoint.variable));
+        let central = [&self.database.central.writer, &self.database.central.reader];
+        central.into_iter().chain(own).collect()
+    }
+
+    /// The writer and the reader of each module.
+    fn used_databases(&self) -> impl Iterator<Item = &DatabaseEndpoint> {
+        self.modules
+            .values()
+            .flat_map(|module| [&module.database.writer, &module.database.reader])
     }
 
     /// Whether callers' windows of read-your-writes are kept: where a module
@@ -1106,7 +1190,8 @@ impl Config {
         let replica = self
             .modules
             .values()
-            .any(|module| module.database.reader.url != module.database.writer.url);
+            .map(|module| &module.database)
+            .any(|database| database.reader.endpoint.url != database.writer.endpoint.url);
         replica && !self.database.read_your_writes.is_zero()
     }
 
@@ -1115,19 +1200,11 @@ impl Config {
     /// that pool in errors and in metrics: the central one where several
     /// name the URL, or else the first of them by the alphabet (ADR 0113).
     /// They come in the same order.
-    pub fn databases(&self) -> Vec<&Endpoint> {
-        let central = [&self.database.central.writer, &self.database.central.reader];
-        let mut used: Vec<_> = self
-            .modules
-            .values()
-            .flat_map(|module| [&module.database.writer, &module.database.reader])
-            .collect();
-        used.sort_by(|one, other| one.variable.cmp(&other.variable));
-
-        let mut databases: Vec<&Endpoint> = Vec::new();
-        for named in central.into_iter().chain(used.iter().copied()) {
-            let in_use = used.iter().any(|one| one.url == named.url);
-            if in_use && !databases.iter().any(|known| known.url == named.url) {
+    pub fn databases(&self) -> Vec<&DatabaseEndpoint> {
+        let mut databases: Vec<&DatabaseEndpoint> = Vec::new();
+        for named in self.named_databases() {
+            let is = |other: &DatabaseEndpoint| other.endpoint.url == named.endpoint.url;
+            if self.used_databases().any(is) && !databases.iter().copied().any(is) {
                 databases.push(named);
             }
         }
@@ -1575,24 +1652,62 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
         self.optional(name).map(|url| Endpoint::new(name, url))
     }
 
+    /// The database that `<name>_URL` names, if it is set, with a pool of
+    /// `<name>_MAX_CONNECTIONS`, or else as large as that of `other`.
+    fn database(
+        &self,
+        name: &str,
+        other: &DatabaseEndpoint,
+    ) -> Result<Option<DatabaseEndpoint>, ConfigError> {
+        let sized_by = format!("{name}_MAX_CONNECTIONS");
+        let max_connections = self.pool_size(&sized_by)?;
+        match (self.endpoint(&format!("{name}_URL")), max_connections) {
+            (Some(endpoint), Some(max_connections)) => Ok(Some(DatabaseEndpoint {
+                endpoint,
+                max_connections,
+                sized_by,
+            })),
+            (Some(endpoint), None) => Ok(Some(DatabaseEndpoint {
+                endpoint,
+                ..other.clone()
+            })),
+            (None, Some(_)) => Err(ConfigError::PoolWithoutDatabase(name.to_owned())),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// The size of a pool, unless the variable is unset or blank.
+    fn pool_size(&self, name: &str) -> Result<Option<NonZeroU32>, ConfigError> {
+        let Some(value) = self.optional(name) else {
+            return Ok(None);
+        };
+        match value.parse() {
+            Ok(size) => Ok(Some(size)),
+            Err(err) => Err(ConfigError::InvalidPoolSize {
+                name: name.to_owned(),
+                value,
+                reason: err.to_string(),
+            }),
+        }
+    }
+
     /// `module`'s database and cache: its own, or else the central ones.
     fn module(
         &self,
         module: &str,
-        database: &Endpoints,
+        database: &Endpoints<DatabaseEndpoint>,
         cache: Option<&Endpoints>,
     ) -> Result<ModuleConfig, ConfigError> {
         let prefix = module.to_ascii_uppercase();
-        let own = |name: &str| self.endpoint(&format!("{prefix}_{name}"));
+        let writer = self.database(&format!("{prefix}_DATABASE"), &database.writer)?;
+        let its_writer = writer.as_ref().unwrap_or(&database.writer);
+        let reader = self.database(&format!("{prefix}_DATABASE_READ"), its_writer)?;
         // With the central database to fall back on, there always is one.
-        let database = Endpoints::resolve(
-            own("DATABASE_URL"),
-            own("DATABASE_READ_URL"),
-            Some(database),
-        )
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| database.clone());
+        let database = Endpoints::resolve(writer, reader, Some(database))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| database.clone());
+        let own = |name: &str| self.endpoint(&format!("{prefix}_{name}"));
         let cache = Endpoints::resolve(own("CACHE_URL"), own("CACHE_READ_URL"), cache).map_err(
             |reader| ConfigError::ReaderWithoutWriter {
                 reader: reader.variable,
@@ -1874,7 +1989,16 @@ mod tests {
         Endpoint::new(variable, url.to_owned())
     }
 
-    fn endpoints(writer: Endpoint, reader: Endpoint) -> Endpoints {
+    /// A database whose pool has the default size.
+    fn database(variable: &str, url: &str) -> DatabaseEndpoint {
+        DatabaseEndpoint {
+            endpoint: endpoint(variable, url),
+            max_connections: NonZeroU32::new(10).unwrap(),
+            sized_by: "DATABASE_MAX_CONNECTIONS".to_owned(),
+        }
+    }
+
+    fn endpoints<E>(writer: E, reader: E) -> Endpoints<E> {
         Endpoints { writer, reader }
     }
 
@@ -2060,7 +2184,6 @@ mod tests {
             },
             "requests are not limited"
         );
-        assert_eq!(config.database.max_connections.get(), 10);
         assert!(config.database.run_migrations);
         assert_eq!(config.database.read_your_writes, Duration::from_secs(5));
         assert_eq!(config.cache, None);
@@ -2230,14 +2353,161 @@ mod tests {
     #[test]
     fn a_pool_holds_at_least_one_connection() {
         let one = config(&[DATABASE, SECRET, ("DATABASE_MAX_CONNECTIONS", "1")]).unwrap();
-        let none = config(&[DATABASE, SECRET, ("DATABASE_MAX_CONNECTIONS", "0")]).unwrap_err();
+        assert_eq!(one.database.central.writer.max_connections.get(), 1);
 
-        assert_eq!(one.database.max_connections.get(), 1);
-        assert!(
-            none.to_string()
-                .starts_with("invalid value \"0\" for DATABASE_MAX_CONNECTIONS"),
-            "{none}"
+        for size in ["DATABASE_MAX_CONNECTIONS", "FILES_DATABASE_MAX_CONNECTIONS"] {
+            for value in ["0", "-1", "ten"] {
+                let url = ("FILES_DATABASE_URL", "postgres://files/app");
+                let none = config(&[DATABASE, SECRET, url, (size, value)]).unwrap_err();
+                assert!(
+                    none.to_string()
+                        .starts_with(&format!("invalid value {value:?} for {size}")),
+                    "{none}"
+                );
+            }
+        }
+    }
+
+    /// The size of the pool of each database that a variable names.
+    fn pool_sizes(vars: &[(&str, &str)]) -> Result<BTreeMap<String, u32>, ConfigError> {
+        let config = config(&[&[DATABASE, SECRET], vars].concat())?;
+        let named = config.named_databases().into_iter();
+        Ok(named
+            .map(|database| {
+                let variable = database.endpoint.variable.clone();
+                (variable, database.max_connections.get())
+            })
+            .collect())
+    }
+
+    #[test]
+    fn each_database_has_a_pool_of_its_own_size_or_of_its_writers_or_of_the_central_one() {
+        let sizes = |sizes: &[(&str, &str)]| {
+            let urls = [
+                ("DATABASE_READ_URL", "postgres://replica/app"),
+                ("FILES_DATABASE_URL", "postgres://files/app"),
+                ("FILES_DATABASE_READ_URL", "postgres://files-replica/app"),
+                ("ORDERS_DATABASE_READ_URL", "postgres://orders-replica/app"),
+            ];
+            let sizes = pool_sizes(&[&urls[..], sizes].concat()).unwrap();
+            [
+                "DATABASE_URL",
+                "DATABASE_READ_URL",
+                "FILES_DATABASE_URL",
+                "FILES_DATABASE_READ_URL",
+                "ORDERS_DATABASE_READ_URL",
+            ]
+            .map(|variable| sizes[variable])
+        };
+
+        assert_eq!(sizes(&[]), [10; 5]);
+        assert_eq!(sizes(&[("DATABASE_MAX_CONNECTIONS", "20")]), [20; 5]);
+        assert_eq!(
+            sizes(&[("DATABASE_READ_MAX_CONNECTIONS", "5")]),
+            [10, 5, 10, 10, 10]
         );
+        assert_eq!(
+            sizes(&[("FILES_DATABASE_MAX_CONNECTIONS", "30")]),
+            [10, 10, 30, 30, 10],
+            "a replica is as its writer"
+        );
+        assert_eq!(
+            sizes(&[
+                ("DATABASE_MAX_CONNECTIONS", "20"),
+                ("DATABASE_READ_MAX_CONNECTIONS", "5"),
+                ("FILES_DATABASE_MAX_CONNECTIONS", "30"),
+                ("FILES_DATABASE_READ_MAX_CONNECTIONS", "7"),
+                ("ORDERS_DATABASE_READ_MAX_CONNECTIONS", "8"),
+            ]),
+            [20, 5, 30, 7, 8]
+        );
+    }
+
+    #[test]
+    fn a_size_without_its_database_is_refused_and_a_blank_one_is_unset() {
+        for name in [
+            "DATABASE_READ",
+            "ORDERS_DATABASE",
+            "ORDERS_DATABASE_READ",
+            "FILES_DATABASE",
+        ] {
+            let (size, url) = (format!("{name}_MAX_CONNECTIONS"), format!("{name}_URL"));
+
+            let refused = pool_sizes(&[(&size, "20"), (&url, " ")]).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                format!("{size} is set, but not {url}, the database whose pool it sizes")
+            );
+            assert_eq!(
+                pool_sizes(&[(&size, " ")]).unwrap(),
+                pool_sizes(&[]).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn two_variables_that_name_one_database_give_its_pool_one_size() {
+        let own = "postgres://own/app";
+        let central_too = ("ORDERS_DATABASE_URL", DATABASE.1);
+        let replica_too = ("DATABASE_READ_URL", DATABASE.1);
+        let (files, orders) = (("FILES_DATABASE_URL", own), ("ORDERS_DATABASE_URL", own));
+
+        for (vars, one, size, other, other_size) in [
+            (
+                &[central_too, ("ORDERS_DATABASE_MAX_CONNECTIONS", "20")][..],
+                "DATABASE",
+                "10 (DATABASE_MAX_CONNECTIONS)",
+                "ORDERS_DATABASE",
+                "20 (ORDERS_DATABASE_MAX_CONNECTIONS)",
+            ),
+            (
+                &[replica_too, ("DATABASE_READ_MAX_CONNECTIONS", "5")],
+                "DATABASE",
+                "10 (DATABASE_MAX_CONNECTIONS)",
+                "DATABASE_READ",
+                "5 (DATABASE_READ_MAX_CONNECTIONS)",
+            ),
+            // Even where every module has a variable of its own.
+            (
+                &[
+                    files,
+                    central_too,
+                    ("ORDERS_DATABASE_MAX_CONNECTIONS", "20"),
+                ],
+                "DATABASE",
+                "10 (DATABASE_MAX_CONNECTIONS)",
+                "ORDERS_DATABASE",
+                "20 (ORDERS_DATABASE_MAX_CONNECTIONS)",
+            ),
+            // The size that one takes from another counts as well.
+            (
+                &[files, orders, ("ORDERS_DATABASE_MAX_CONNECTIONS", "20")],
+                "FILES_DATABASE",
+                "10 (DATABASE_MAX_CONNECTIONS)",
+                "ORDERS_DATABASE",
+                "20 (ORDERS_DATABASE_MAX_CONNECTIONS)",
+            ),
+        ] {
+            let refused = pool_sizes(vars).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "{one}_URL and {other}_URL name one database, which has one pool, with two \
+                     sizes: {size} and {other_size}. Set {one}_MAX_CONNECTIONS and \
+                     {other}_MAX_CONNECTIONS to one number"
+                )
+            );
+        }
+
+        let one_size = pool_sizes(&[
+            files,
+            orders,
+            ("FILES_DATABASE_MAX_CONNECTIONS", "20"),
+            ("ORDERS_DATABASE_MAX_CONNECTIONS", "20"),
+        ])
+        .unwrap();
+        assert_eq!(one_size["FILES_DATABASE_URL"], 20);
+        assert_eq!(one_size["ORDERS_DATABASE_URL"], 20);
     }
 
     #[test]
@@ -2372,7 +2642,7 @@ mod tests {
     fn every_module_uses_the_central_database_and_no_cache_by_default() {
         let config = config(&[DATABASE, SECRET]).unwrap();
 
-        let central = endpoint("DATABASE_URL", "postgres://central/app");
+        let central = database("DATABASE_URL", "postgres://central/app");
         assert_eq!(
             config.database.central,
             endpoints(central.clone(), central.clone())
@@ -2401,12 +2671,12 @@ mod tests {
         assert_eq!(
             module(&config, "orders").database,
             endpoints(
-                endpoint("DATABASE_URL", "postgres://central/app"),
-                endpoint("DATABASE_READ_URL", "postgres://replica/app"),
+                database("DATABASE_URL", "postgres://central/app"),
+                database("DATABASE_READ_URL", "postgres://replica/app"),
             )
         );
         // The central replica copies the central database, not this one.
-        let files = endpoint("FILES_DATABASE_URL", "postgres://files/app");
+        let files = database("FILES_DATABASE_URL", "postgres://files/app");
         assert_eq!(
             module(&config, "files").database,
             endpoints(files.clone(), files)
@@ -2427,15 +2697,15 @@ mod tests {
         assert_eq!(
             module(&config, "orders").database,
             endpoints(
-                endpoint("DATABASE_URL", "postgres://central/app"),
-                endpoint("ORDERS_DATABASE_READ_URL", "postgres://orders-replica/app"),
+                database("DATABASE_URL", "postgres://central/app"),
+                database("ORDERS_DATABASE_READ_URL", "postgres://orders-replica/app"),
             )
         );
         assert_eq!(
             module(&config, "files").database,
             endpoints(
-                endpoint("FILES_DATABASE_URL", "postgres://files/app"),
-                endpoint("FILES_DATABASE_READ_URL", "postgres://files-replica/app"),
+                database("FILES_DATABASE_URL", "postgres://files/app"),
+                database("FILES_DATABASE_READ_URL", "postgres://files-replica/app"),
             )
         );
     }
@@ -2445,7 +2715,10 @@ mod tests {
     fn a_database_goes_by_the_central_variable_or_the_first_by_the_alphabet() {
         let databases = |vars: &[(&str, &str)]| -> Vec<Endpoint> {
             let config = config(&[&[DATABASE, SECRET], vars].concat()).unwrap();
-            config.databases().into_iter().cloned().collect()
+            let databases = config.databases().into_iter();
+            databases
+                .map(|database| database.endpoint.clone())
+                .collect()
         };
         let (central, replica) = (DATABASE.1, "postgres://replica/app");
         let own = "postgres://own/app";

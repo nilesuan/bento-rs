@@ -13,8 +13,8 @@
 //! workers, warn once as they start with `MAIL_TRANSPORT=log` that no email
 //! is sent, and `serve` without them, which sends none, does not. Three
 //! `serve` started together on a new database all start, and create each
-//! built-in role and policy once. A pool of
-//! no connections is refused as every command starts, with an error rather
+//! built-in role and policy once. A pool of no connections, or of two sizes,
+//! is refused as every command starts, with an error rather
 //! than a panic. Behind a connection pooler that lends its connections for
 //! one transaction at a time, each command that would migrate, as most do
 //! unless told not to, stops before it takes a lock there. While
@@ -220,25 +220,43 @@ mod binary {
 
     #[test]
     fn a_pool_of_no_connections_stops_a_command_with_an_error() {
-        let dir = tempfile::tempdir().expect("a new directory");
-        // Nothing answers there: the setting is read before anything connects.
-        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+        let stderr = refuses_settings(&[("DATABASE_MAX_CONNECTIONS", "0")]);
 
-        let output = run_binary_with(
-            &["migrate"],
-            nowhere,
-            dir.path(),
-            dir.path(),
-            &[JWT_SECRET, ("DATABASE_MAX_CONNECTIONS", "0")],
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-
-        assert_eq!(output.status.code(), Some(1), "{stderr}");
         assert!(
             stderr.contains("invalid value \"0\" for DATABASE_MAX_CONNECTIONS"),
             "{stderr}"
         );
+    }
+
+    #[test]
+    fn a_pool_of_two_sizes_stops_a_command_with_an_error() {
+        let own = "postgres://nobody@127.0.0.1:1/own";
+
+        let stderr = refuses_settings(&[
+            ("FILES_DATABASE_URL", own),
+            ("ORDERS_DATABASE_URL", own),
+            ("ORDERS_DATABASE_MAX_CONNECTIONS", "20"),
+        ]);
+
+        let sizes = "10 (DATABASE_MAX_CONNECTIONS) and 20 (ORDERS_DATABASE_MAX_CONNECTIONS)";
+        assert!(stderr.contains(sizes), "{stderr}");
+        assert!(!stderr.contains(own), "{stderr}");
+    }
+
+    /// What a command says as it stops at the settings in `env`.
+    fn refuses_settings(env: &[(&str, &str)]) -> String {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: the settings are read before anything
+        // connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+        let env = [&[JWT_SECRET], env].concat();
+
+        let output = run_binary_with(&["migrate"], nowhere, dir.path(), dir.path(), &env);
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
         assert!(!stderr.contains("panicked"), "{stderr}");
+        stderr.into_owned()
     }
 
     #[test]

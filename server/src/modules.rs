@@ -291,10 +291,10 @@ fn retention(period: std::time::Duration) -> TimeDelta {
 }
 
 /// How many emails a process sends at once: a quarter of the
-/// `max_connections` that its pools hold and of the `jobs` that its worker
-/// runs at once, whichever is fewer, and one at least. Without a limit, a
-/// slow mail server would hold up everything else:
-/// - each send holds a connection of the notifications module's database
+/// `max_connections` of the pool that they hold and of the `jobs` that its
+/// worker runs at once, whichever is fewer, and one at least. Without a
+/// limit, a slow mail server would hold up everything else:
+/// - each send holds a connection of the notifications module's writer
 ///   until the mail server has answered
 ///   (`NotificationRepository::hold_claimed`), which requests and other jobs
 ///   would wait for;
@@ -341,6 +341,10 @@ impl Settings {
                 },
             },
         };
+        let outbox = config
+            .modules
+            .get("notifications")
+            .map_or(&config.database.central, |module| &module.database);
         Ok(Self {
             authentication,
             web_url: config.http.web_url.clone(),
@@ -348,7 +352,7 @@ impl Settings {
             checks_tokens: true,
             email_retention: retention(config.mail.retention),
             emails_at_once: emails_at_once(
-                config.database.max_connections,
+                outbox.writer.max_connections,
                 config.workers.job_concurrency,
             ),
             dead_job_retention: retention(config.jobs.dead_retention),
@@ -1439,6 +1443,32 @@ mod tests {
                 "{connections} connections, {jobs} jobs"
             );
         }
+    }
+
+    /// It is the pool that they hold the connections of.
+    #[test]
+    fn the_size_of_the_outboxs_pool_says_how_many_emails_go_at_once() {
+        let secret = "secret".repeat(6);
+        let emails = |vars: &[(&'static str, &'static str)]| {
+            let set = [
+                ("AUTH_JWT_SECRET", secret.as_str()),
+                ("JOBS_CONCURRENCY", "64"),
+                ("DATABASE_MAX_CONNECTIONS", "20"),
+                ("DATABASE_READ_URL", "postgres://replica/bento"),
+                ("DATABASE_READ_MAX_CONNECTIONS", "4"),
+            ];
+            let settings = settings_of(&[&set[..], vars].concat()).unwrap();
+            settings.emails_at_once.get()
+        };
+
+        assert_eq!(emails(&[]), 5);
+        assert_eq!(
+            emails(&[
+                ("NOTIFICATIONS_DATABASE_URL", "postgres://outbox/bento"),
+                ("NOTIFICATIONS_DATABASE_MAX_CONNECTIONS", "40"),
+            ]),
+            10
+        );
     }
 
     #[test]
