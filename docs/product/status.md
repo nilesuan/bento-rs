@@ -104,6 +104,7 @@ The next actions, in order:
 6. Run T-08's review, the last of those accepted as NOT RUN for 0.1.0 (#133).
 7. Decide, as the Maintainer, whether SECURITY.md and the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop) change their order, fixed in private, released, then published, which neither KI-27's advisories nor the fixes in 0.3.0 followed ([known issues](known-issues.md#ki-27-five-vulnerabilities-of-010)).
 8. Decide, as the Maintainer, whether to accept NFR-17's result for 0.1.0 ([nonfunctional requirements](nonfunctional-requirements.md#evidence), #136).
+9. Fix KI-45 and KI-46 (#380, #381), or decide, as the Maintainer, that they stay ([known issues](known-issues.md#known-issues)).
 
 DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are at their newest releases ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)).
 
@@ -188,6 +189,7 @@ DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are a
 **How its changes were made and reviewed.** A coding agent wrote 90 of the 94 pull requests, and Dependabot 4. They merged from 2026-12-23 at 00:58Z to 2026-12-24 at 18:39Z, and the push run of `ci.yml` on each merge passed, two of them at a second attempt: on `59cc32c`, GitHub's API had refused a call of the Workflow security job ([51238654237](https://github.com/nilesuan/bento-rs/actions/runs/51238654237)), and on `51a138b`, a test of the notifications module had failed, as it does now and then for a reason of its own, which #387 is to fix ([51496885063](https://github.com/nilesuan/bento-rs/actions/runs/51496885063)). GitHub shows no person's review on any of them. CodeRabbit, which reviewed pull requests before, is paused since 2026-12-23, and the maintainer decided that day that a coding agent reviews each pull request and merges it: a separate reviewer, which has not seen the reasoning behind the change, reads the final commit, and the agent merges once every required check passes. One is known to have merged before that review, #315, the design of the packages, which builds nothing: the review came after, and #328 corrects what it found.
 
 **Not recorded with the decision.** Each stays as it is recorded, and is pending, the Maintainer's:
+- a decision on KI-45 and KI-46 ([known issues](known-issues.md#known-issues)), found on 2026-12-24, which every release has, 0.3.0 included: one address can fill the log with refused sign-ins (#380), and a flood can fail requests on an instance that has few database connections open (#381);
 - a review of the decisions due at each release decision: those of KI-06, KI-07, KI-09, KI-18, KI-20 and KI-30 ([known issues](known-issues.md#risk-decision)), and of RISK-06, RISK-08 and RISK-10 ([risks](risks.md#acceptance-and-closure));
 - a security review of the code merged since 0.1.0's against the [threat model](threat-model.md#verification-and-security-review);
 - the reviews still NOT RUN for 0.3.0, accepted for 0.1.0 only: T-08's (#133), and NFR-17's, which #136 ran on 0.1.0's pull requests alone; and the test report's checks that CI does not run, which were not run again for 0.3.0;
