@@ -75,6 +75,26 @@ async fn nobody_signs_up_with_an_address_that_only_looks_like_someones() {
 }
 
 #[tokio::test]
+async fn a_name_never_disguises_the_address_after_it() {
+    let app = TestApp::in_memory().await;
+    // From U+202E on, a line reads from right to left: after this name, the
+    // address reads as `ada.lovelace@example.com`.
+    let disguised = json!({
+        "email": "moc.elpmaxe@ecalevol.ada",
+        "name": "Ada\u{202e}",
+        "password": PASSWORD,
+    });
+
+    let signed_up = app.post("/api/v1/auth/sign-up", disguised).await;
+    assert_eq!(signed_up.status, StatusCode::CREATED, "{signed_up:?}");
+    let token = signed_up.body["accessToken"].as_str().expect("a token");
+    let user = TestUser::with_token("moc.elpmaxe@ecalevol.ada", token.to_owned());
+    let me = app.get_as(&user, "/api/v1/users/me").await;
+
+    assert_eq!(me.body["name"], "Ada", "{me:?}");
+}
+
+#[tokio::test]
 async fn signing_in_needs_the_right_password() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;

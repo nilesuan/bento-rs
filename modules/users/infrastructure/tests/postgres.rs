@@ -24,25 +24,32 @@ mod postgres {
     #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_name_that_an_earlier_release_stored_still_loads(pool: PgPool) {
-        // Earlier releases accepted U+2028 and U+2029 inside a name.
-        let id = Uuid::now_v7();
-        sqlx::query(
-            "INSERT INTO users.users (id, email, name, created_at) \
-             VALUES ($1, 'ada@example.com', $2, now())",
-        )
-        .bind(id)
-        .bind("Ada\u{2028}Lovelace")
-        .execute(&pool)
-        .await
-        .expect("insert a row as an earlier release could");
-
-        let user = PgUserRepository::new(pool)
-            .find_by_id(UserId::from_uuid(id))
+        for (stored, read) in [
+            // Earlier releases accepted U+2028 and U+2029 inside a name, and
+            // kept the characters that turn the text after them around.
+            ("Ada\u{2028}Lovelace", "Ada Lovelace"),
+            ("Ada\u{202e}", "Ada"),
+            ("\u{202e}", "\u{fffd}"),
+        ] {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO users.users (id, email, name, created_at) \
+                 VALUES ($1, $1 || '@example.com', $2, now())",
+            )
+            .bind(id)
+            .bind(stored)
+            .execute(&pool)
             .await
-            .expect("the row loads")
-            .expect("the user is found");
+            .expect("insert a row as an earlier release could");
 
-        assert_eq!(user.name().as_str(), "Ada Lovelace");
+            let user = PgUserRepository::new(pool.clone())
+                .find_by_id(UserId::from_uuid(id))
+                .await
+                .expect("the row loads")
+                .expect("the user is found");
+
+            assert_eq!(user.name().as_str(), read);
+        }
     }
 
     #[sqlx::test(migrator = "users_infrastructure::MIGRATOR")]
