@@ -1268,6 +1268,12 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              self.last;\n                other?;\n            }\n        }",
             "match ASKED {\n            other => {\n                let _later = async { other? \
              };\n            }\n        }",
+            "match ASKED {\n            asked => (asked).map_err(hide),\n        };",
+            "match ASKED {\n            Err(refused) if refused.kind() == Late => \
+             {\n                warn!(%refused);\n                Ok(())\n            \
+             }\n            other => other,\n        }?;",
+            "if ASKED.is_err() & visible.remove(&id) {\n            return \
+             Err(denied());\n        }",
             // By one that takes every answer alike, in some build too.
             "match ASKED {\n            #[cfg(unix)]\n            Ok(()) => \
              visible.push(id),\n            _ => skip(),\n        }",
@@ -1522,6 +1528,8 @@ fn an_ask_whose_answer_is_dropped_does_not_count() {
              asked?;\n                loaded\n            }\n        }",
             "match ASKED {\n            Err(refused) if refused.kind() == Late => \
              Err(hide(refused)),\n            other => other,\n        }?;\n        LOADED",
+            "match ASKED {\n            Err(Late(_)) => Ok(()),\n            asked => \
+             asked.and(LOADED),\n        }",
             // One that gives an error serves no one, whatever it takes.
             "match futures::join!(LOADED, ASKED) {\n            (Err(error), _) => \
              Err(error),\n            (_, Err(refused)) => Err(refused),\n            (Ok(_), \
@@ -2047,6 +2055,11 @@ fn what_an_arm_gives_by_a_name_of_its_pattern_is_the_part_of_the_value_that_take
             "hidden) => Ok(vec![[hidden], [id]])",
             true,
         ),
+        (
+            "[order, ..]) => Ok(order)",
+            "[hidden, _, ..]) => Ok(hidden)",
+            true,
+        ),
         // Another part.
         (
             "(order, _)) => Ok(order)",
@@ -2089,6 +2102,16 @@ fn what_an_arm_gives_by_a_name_of_its_pattern_is_the_part_of_the_value_that_take
             "Hidden { order }) => Ok(order)",
             false,
         ),
+        (
+            "order) => Ok(vec![(order, id)])",
+            "hidden) => Ok(vec![(hidden, 0)])",
+            false,
+        ),
+        (
+            "order) => Ok(vec![id - (order - 1)])",
+            "order) => Ok(vec![(id - order - 1)])",
+            false,
+        ),
         // Any of several.
         (
             "Found(order) | Hidden(order)) => Ok(order)",
@@ -2115,6 +2138,11 @@ fn what_an_arm_gives_by_a_name_of_its_pattern_is_the_part_of_the_value_that_take
         (
             "_) if let Some(order) = self.last => Ok(order)",
             "order) => Ok(order)",
+            false,
+        ),
+        (
+            "_) if let Some(order) = self.last => Ok(order)",
+            "_) if let Some(order) = self.first => Ok(order)",
             false,
         ),
         (
@@ -2165,6 +2193,28 @@ fn what_an_arm_gives_by_a_name_of_its_pattern_is_the_part_of_the_value_that_take
     for (body, alike) in all {
         let body = body.replace("ASKED", ASK).replace("LOADED", LOAD);
         if alike {
+            assert_refused("", &body, LOAD);
+        } else {
+            assert_passes("", &body, LOAD);
+        }
+    }
+}
+
+#[test]
+fn the_default_of_what_the_authorizer_answers_is_no_refusal() {
+    let call = "Authorizer::authorize(&*self.authorizer, actor, &GET_INVOICE).await";
+    for (body, dropped) in [
+        ("Ok(ASKED.unwrap_or_default())", true),
+        ("answer(ASKED.unwrap_or_default())", true),
+        ("answer((ASKED).map_err(hide).unwrap_or_default())", true),
+        ("answer(CALL.unwrap_or_default())", true),
+        // Of what another function makes of it, or answers, it may be one.
+        ("answer(ASKED.map(allowed).unwrap_or_default())", false),
+        ("answer(self.may_read(ASKED).unwrap_or_default())", false),
+        ("answer(self.owner(id).unwrap_or_default(), ASKED?)", false),
+    ] {
+        let body = body.replace("ASKED", ASK).replace("CALL", call);
+        if dropped {
             assert_refused("", &body, LOAD);
         } else {
             assert_passes("", &body, LOAD);
@@ -2926,6 +2976,22 @@ fn a_call_whose_answer_may_be_a_refusal_that_is_no_error_counts_only_where_that_
             "if let Some(refused) = self.check(actor, id).await.err() {\n            return \
              Err(refused);\n        }",
             1,
+        ),
+        // Heeded, where what stands in for an error is a refusal too.
+        (
+            "if !self.check(actor, id).await.unwrap_or_default() {\n            return \
+             Err(denied());\n        }",
+            0,
+        ),
+        (
+            "if !self.check(actor, id).await.map_err(hide).unwrap_or_default() {\n            \
+             return Err(denied());\n        }",
+            0,
+        ),
+        (
+            "if !self.check(actor, id).await.map_or(false, readable) {\n            return \
+             Err(denied());\n        }",
+            0,
         ),
         (
             "let Ok(true) = self.check(actor, id).await else {\n            return \
