@@ -72,8 +72,9 @@ impl From<ResetPasswordRequest> for ResetPasswordInput {
     }
 }
 
-/// Body of `POST /api/v1/auth/refresh` and `POST /api/v1/auth/sign-out`.
-/// The mutations take `refreshToken` as an argument.
+/// Body of `POST /api/v1/auth/refresh`, `POST /api/v1/auth/sign-out` and
+/// `POST /api/v1/auth/sign-out-others`. The mutations take `refreshToken`
+/// as an argument.
 #[derive(Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RefreshTokenRequest {

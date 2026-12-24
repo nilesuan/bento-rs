@@ -1,5 +1,6 @@
 use async_trait::async_trait;
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest};
+use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta, Timestamp};
+use uuid::Uuid;
 
 use crate::{Email, User, UserId};
 
@@ -25,6 +26,110 @@ pub trait UserRepository: Send + Sync {
     /// there was one: deleting a user who is gone already changes nothing,
     /// and saves no record.
     async fn delete(&self, id: UserId, change: &Change) -> Result<bool, AppError>;
+}
+
+/// A deleted user's erasure, as [`Erasures`] keeps it (ADR 0094): from the
+/// moment it begins until a while after it has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Erasure {
+    /// The erasure's id, which its first pass carries: a pass of another
+    /// erasure of the same user, or of one that has ended, erases nothing.
+    pub id: Uuid,
+    /// Whether the erasure's first pass has succeeded.
+    pub first_pass_done: bool,
+    /// The last pass queued the latest, the only one that erases: none
+    /// until the first pass queues one, or, for an erasure that a first
+    /// pass of an earlier release noted, one that no job carries until a
+    /// run of that first pass queues its own ([`Erasures::begin_erasure`]).
+    pub latest_pass: Option<Uuid>,
+    /// Whether the erasure has ended: its latest last pass has succeeded
+    /// after a first pass that has, or a last pass that an earlier release
+    /// queued has, as [`Erasures::end_erasure`] says. No pass of it erases
+    /// any more, and its record is kept only to refuse the id a while
+    /// longer ([`Erasures::holds`]).
+    pub ended: bool,
+}
+
+/// A last pass of an erasure that has succeeded, as
+/// [`Erasures::end_erasure`] takes it (ADR 0094).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastPass {
+    /// One that this release queued, by the id that it carries.
+    Named(Uuid),
+    /// One that an earlier release queued, which names no pass, by when it
+    /// was due, its `lastPassAt`: it stands for an erasure that began
+    /// before then, and erases what is found by address only until then.
+    Unnamed(Timestamp),
+}
+
+/// The erasures of deleted users (ADR 0094). While one has not ended, no
+/// account is made under the user's id, since a pass of it erases by that
+/// id; and only its passes erase, its first pass and its latest last pass,
+/// so that a pass that a later one superseded, or one of an erasure that
+/// has ended, run late, changes nothing. Once it has ended, its record is
+/// kept, ended, so that the id stays refused until every try of a pass
+/// that read the record before then is over: [`holds`](Self::holds) tells,
+/// by the store's own clock, so that instances whose clocks differ agree.
+#[async_trait]
+pub trait Erasures: Send + Sync {
+    /// Notes that an erasure of the user `id` has begun, `at`, by the
+    /// caller's clock, as `erasure`, a new id, unless one has begun and not
+    /// ended, which it leaves as it is, when it began included: one that
+    /// has ended, it replaces. With `pass`, it also makes `pass` the latest
+    /// last pass of the erasure that has begun, in the same write, unless
+    /// that erasure has one already and its first pass has not succeeded:
+    /// for a first pass that an earlier release queued, a pass that no job
+    /// carries, so that no last pass that names none ends the erasure
+    /// ([`end_erasure`](Self::end_erasure)) until a run of that first pass
+    /// has succeeded and queued its own. The one that it keeps ends nothing
+    /// before then either, and, if a failed first try queued it, erases
+    /// what lands after the first pass. Returns the id of the erasure that
+    /// has begun: `erasure`, or that of the one that had, so that a
+    /// deletion tried again, or two at once, share it.
+    async fn begin_erasure(
+        &self,
+        id: UserId,
+        erasure: Uuid,
+        at: Timestamp,
+        pass: Option<Uuid>,
+    ) -> Result<Uuid, AppError>;
+
+    /// The erasure of the user `id`, whether or not it has ended, while
+    /// its record is kept.
+    async fn erasure(&self, id: UserId) -> Result<Option<Erasure>, AppError>;
+
+    /// Makes `pass` the latest last pass of the erasure `erasure` of the
+    /// user `id`, and, if `first_pass_done`, notes that its first pass has
+    /// succeeded; a first pass that has succeeded stays so. Returns whether
+    /// it did: not once that erasure has ended, or for another, which it
+    /// leaves as they are, and it never begins one.
+    async fn set_latest_pass(
+        &self,
+        id: UserId,
+        erasure: Uuid,
+        pass: Uuid,
+        first_pass_done: bool,
+    ) -> Result<bool, AppError>;
+
+    /// Ends the erasure of `id` once its last pass `pass` has succeeded, if
+    /// it has not ended: a [`LastPass::Named`] one if it is its latest last
+    /// pass and its first pass has succeeded; a [`LastPass::Unnamed`] one,
+    /// which an earlier release queued, if no last pass is its latest and
+    /// it began before that pass was due, to the microsecond. A later
+    /// erasure of the id, such as that of an account made since under it
+    /// and deleted in turn, is not the one that such a pass stands for, and
+    /// its own passes end it. Notes when, by the store's own clock, and
+    /// keeps the record. Returns whether it ended it.
+    async fn end_erasure(&self, id: UserId, pass: LastPass) -> Result<bool, AppError>;
+
+    /// Whether an erasure of the user `id` holds the id: it has not ended,
+    /// or it ended less than `window` ago, by the store's own clock.
+    async fn holds(&self, id: UserId, window: TimeDelta) -> Result<bool, AppError>;
+
+    /// Deletes the records of up to `limit` erasures that ended `window`
+    /// ago or more, by the store's own clock, and returns how many it
+    /// deleted. Several callers at once delete other records.
+    async fn forget_ended(&self, window: TimeDelta, limit: u32) -> Result<u64, AppError>;
 }
 
 /// The records of the users that were deleted (ADR 0049). Read only:

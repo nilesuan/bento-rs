@@ -155,10 +155,10 @@ mod tests {
     use super::*;
     use crate::{
         AccountUseCases, IdentityPorts, MAX_ACCESS_TOKEN_TTL, ResetPassword, ResetPasswordInput,
-        SessionSettings,
+        SessionSettings, SignIn, SignInInput,
         testing::{
-            Accounts, Harness, NotedRevocations, PASSWORD, RefusingWrites,
-            UnreachableRevokedTokens, provider_claims,
+            Accounts, HASH_WITH_OTHER_SETTINGS, Harness, InterruptedPasswords, NotedRevocations,
+            PASSWORD, RefusingWrites, UnreachableRevokedTokens, provider_claims,
         },
     };
 
@@ -371,6 +371,16 @@ mod tests {
             Err(AppError::internal("the identity database does not answer"))
         }
 
+        async fn replace_password_hash(
+            &self,
+            _: Uuid,
+            _: &PasswordHash,
+            _: PasswordHash,
+            _: Timestamp,
+        ) -> Result<bool, AppError> {
+            Err(AppError::internal("the identity database does not answer"))
+        }
+
         async fn delete(&self, _: Uuid) -> Result<(), AppError> {
             Err(AppError::internal("the identity database does not answer"))
         }
@@ -411,6 +421,18 @@ mod tests {
 
         async fn insert(&self, credential: &Credential) -> Result<bool, AppError> {
             self.inner.insert(credential).await
+        }
+
+        async fn replace_password_hash(
+            &self,
+            user_id: Uuid,
+            current: &PasswordHash,
+            new: PasswordHash,
+            at: Timestamp,
+        ) -> Result<bool, AppError> {
+            self.inner
+                .replace_password_hash(user_id, current, new, at)
+                .await
         }
 
         async fn delete(&self, user_id: Uuid) -> Result<(), AppError> {
@@ -768,6 +790,14 @@ mod tests {
             unreachable!("a reset only hashes")
         }
 
+        fn needs_rehash(&self, _: &PasswordHash) -> bool {
+            unreachable!("a reset only hashes")
+        }
+
+        async fn try_hash(&self, _: &Password) -> Result<Option<PasswordHash>, AppError> {
+            unreachable!("a reset waits for its hash")
+        }
+
         async fn verify_decoy(&self, _: &str) -> Result<(), AppError> {
             unreachable!("a reset only hashes")
         }
@@ -820,6 +850,57 @@ mod tests {
             ports.credentials.find(ada.user_id).await.unwrap(),
             None,
             "no password is written back for an account that is gone"
+        );
+    }
+
+    /// A sign-in finds the hash of her password made with other settings.
+    /// Once it has issued her session, her account goes and the pass runs,
+    /// while it hashes the password again.
+    #[tokio::test]
+    async fn a_sign_in_that_hashes_again_while_a_pass_runs_leaves_no_password() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await.user_id;
+        harness
+            .put_password_hash(ada, HASH_WITH_OTHER_SETTINGS)
+            .await;
+        let ports = harness.ports();
+        let deletion = meanwhile(&harness);
+        let sign_in = SignIn::new(
+            &IdentityPorts {
+                passwords: InterruptedPasswords::at(2, ports.passwords.clone(), async move {
+                    deletion.delete(ada).await.unwrap();
+                }),
+                ..ports.clone()
+            },
+            SessionSettings::default(),
+            &harness.limits(),
+        );
+
+        let late = sign_in
+            .execute(
+                &Actor::anonymous(),
+                SignInInput {
+                    email: "ada@example.com".to_owned(),
+                    password: PASSWORD.to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            harness.password_hash(ada).await,
+            None,
+            "the new hash is not written back for an account that is gone"
+        );
+        assert!(!harness.works(&late.access_token).await, "refused at once");
+        assert_eq!(
+            ports
+                .refresh_tokens
+                .find(&TokenHash::of(&late.refresh_token))
+                .await
+                .unwrap(),
+            None,
+            "and her session is gone"
         );
     }
 }

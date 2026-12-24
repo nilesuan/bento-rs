@@ -317,7 +317,7 @@ fn cors(origins: Vec<HeaderValue>) -> Option<CorsLayer> {
 /// measures before async-graphql checks them. Past a limit, and when it is
 /// not a GraphQL request, the caller gets a problem response, as over REST.
 /// The operations share one `web::CostlyCalls`, so the request runs one
-/// field that checks a password or sends an email.
+/// costly field, such as one that checks a password or sends an email.
 ///
 /// A request that holds a mutation says that it may write, so that its
 /// caller's next reads go to the writers ([`Follows`]): its `POST` alone does

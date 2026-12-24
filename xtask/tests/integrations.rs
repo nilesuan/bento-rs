@@ -11,7 +11,7 @@
 
 use std::{collections::BTreeSet, fs, path::Path};
 
-use xtask::integrations::{Build, INTEGRATIONS, declared, mispaired, test_roots};
+use xtask::integrations::{Build, Disk, INTEGRATIONS, declared, mispaired, test_roots};
 
 #[test]
 fn each_ignored_test_is_ignored_for_the_integration_it_is_named_after() {
@@ -29,9 +29,7 @@ fn each_ignored_test_is_ignored_for_the_integration_it_is_named_after() {
     // In any build: a test that a `cfg` leaves out on this machine runs on
     // another.
     for file in roots {
-        let found = declared(&file, Build::Any, |path| {
-            fs::read_to_string(root.join(path)).ok()
-        });
+        let found = declared(&file, Build::Any, Disk(&root));
         tests.extend(found.tests);
         unread.extend(found.unread);
     }

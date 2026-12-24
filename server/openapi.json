@@ -368,6 +368,34 @@
         }
       }
     },
+    "/api/v1/auth/sign-out-others": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Ends every other session of the user.",
+        "description": "Their access tokens included, as signing out does. The session of the\nrefresh token goes on, and the token is not spent. It must be one that\ncould be exchanged for new tokens: reused, it ends its own session.",
+        "operationId": "sign_out_others",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RefreshTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Signed out everywhere else."
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/api/v1/auth/sign-up": {
       "post": {
         "tags": [
@@ -4053,7 +4081,7 @@
       },
       "RefreshTokenRequest": {
         "type": "object",
-        "description": "Body of `POST /api/v1/auth/refresh` and `POST /api/v1/auth/sign-out`.\nThe mutations take `refreshToken` as an argument.",
+        "description": "Body of `POST /api/v1/auth/refresh`, `POST /api/v1/auth/sign-out` and\n`POST /api/v1/auth/sign-out-others`. The mutations take `refreshToken`\nas an argument.",
         "required": [
           "refreshToken"
         ],

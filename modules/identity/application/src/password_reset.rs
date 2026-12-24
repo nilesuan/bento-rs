@@ -166,7 +166,8 @@ mod tests {
 
     use async_trait::async_trait;
     use identity_domain::{
-        PasswordHash, RefreshToken, RefreshTokenRepository, SessionId, jobs::RevocationToList,
+        OtherSessions, PasswordHash, RefreshToken, RefreshTokenRepository, SessionId,
+        jobs::RevocationToList,
     };
     use kernel::{ErrorKind, TimeDelta, Timestamp};
     use uuid::Uuid;
@@ -197,6 +198,14 @@ mod tests {
 
         async fn verify(&self, _: &str, _: &PasswordHash) -> Result<bool, AppError> {
             unreachable!("a reset only hashes")
+        }
+
+        fn needs_rehash(&self, _: &PasswordHash) -> bool {
+            unreachable!("a reset only hashes")
+        }
+
+        async fn try_hash(&self, _: &Password) -> Result<Option<PasswordHash>, AppError> {
+            unreachable!("a reset waits for its hash")
         }
 
         async fn verify_decoy(&self, _: &str) -> Result<(), AppError> {
@@ -230,6 +239,14 @@ mod tests {
             unreachable!("a reset only hashes")
         }
 
+        fn needs_rehash(&self, _: &PasswordHash) -> bool {
+            unreachable!("a reset only hashes")
+        }
+
+        async fn try_hash(&self, _: &Password) -> Result<Option<PasswordHash>, AppError> {
+            unreachable!("a reset waits for its hash")
+        }
+
         async fn verify_decoy(&self, _: &str) -> Result<(), AppError> {
             unreachable!("a reset only hashes")
         }
@@ -253,6 +270,14 @@ mod tests {
 
         async fn verify(&self, _: &str, _: &PasswordHash) -> Result<bool, AppError> {
             unreachable!("a reset only hashes")
+        }
+
+        fn needs_rehash(&self, _: &PasswordHash) -> bool {
+            unreachable!("a reset only hashes")
+        }
+
+        async fn try_hash(&self, _: &Password) -> Result<Option<PasswordHash>, AppError> {
+            unreachable!("a reset waits for its hash")
         }
 
         async fn verify_decoy(&self, _: &str) -> Result<(), AppError> {
@@ -287,12 +312,13 @@ mod tests {
             Err(down())
         }
 
-        async fn revoke_all(
+        async fn revoke_others(
             &self,
             _: Uuid,
+            _: SessionId,
             _: Timestamp,
             _: Timestamp,
-        ) -> Result<Vec<SessionId>, AppError> {
+        ) -> Result<Option<OtherSessions>, AppError> {
             Err(down())
         }
 

@@ -3,10 +3,11 @@
 //! it has a job back counts as a try, whether a worker stopped or not; what
 //! comes of a job that arrives before its time by this server's clock, and of
 //! a message that holds no job; that a queue of another type is refused; that
-//! one made without connecting declares its queue when first used; and that a
-//! count which fails harms nothing. Run against the RabbitMQ of
-//! `docker-compose.yml`, each in a queue of its own, and ignored by default
-//! like the contract's RabbitMQ checks.
+//! one made without connecting declares its queue when first used; that a
+//! count which fails harms nothing; and that a claim gives up on a broker that
+//! says nothing more. Run against the RabbitMQ of `docker-compose.yml`, each
+//! in a queue of its own, and ignored by default like the contract's RabbitMQ
+//! checks.
 
 mod support;
 
@@ -24,6 +25,11 @@ use lapin::{
     types::FieldTable,
 };
 use support::{RABBITMQ, Scratch, rabbitmq_queue};
+use tokio::{
+    io::copy_bidirectional,
+    net::{TcpListener, TcpStream},
+    sync::watch,
+};
 use uuid::Uuid;
 
 // The tests are in a module named after the integration whose service
@@ -282,6 +288,61 @@ mod rabbitmq {
         };
         let asked = channel.queue_declare(name(), passive, FieldTable::default());
         assert!(asked.await.is_err(), "the count made no queue");
+    }
+
+    /// A way to the broker on which nothing more comes through once it is
+    /// told to be silent, though its connections stay open: as when the
+    /// broker hangs, or the network drops what it sends. Those opened after
+    /// it is told to speak again work. Its heartbeat is the shortest there
+    /// is, one second.
+    async fn a_way_that_goes_silent() -> (String, watch::Sender<bool>) {
+        let way = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+        let port = way.local_addr().expect("its address").port();
+        let (silence, silent) = watch::channel(false);
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = way.accept().await {
+                let mut silent = silent.clone();
+                tokio::spawn(async move {
+                    let mut far = TcpStream::connect("localhost:5672")
+                        .await
+                        .expect("RabbitMQ");
+                    let told = async {
+                        let _ = silent.wait_for(|silent| *silent).await;
+                    };
+                    tokio::select! {
+                        _ = copy_bidirectional(&mut near, &mut far) => {}
+                        () = told => std::future::pending().await,
+                    }
+                });
+            }
+        });
+        let url = format!("amqp://bento:bento@127.0.0.1:{port}?heartbeat=1");
+        (url, silence)
+    }
+
+    /// Else a worker waits for as long as its connection looks open, which
+    /// is over two minutes by the heartbeat that RabbitMQ suggests.
+    #[tokio::test]
+    #[ignore = "needs RabbitMQ on localhost:5672 (docker compose up -d); run with --include-ignored"]
+    async fn a_claim_gives_up_on_a_broker_that_says_nothing_more() {
+        let (url, silence) = a_way_that_goes_silent().await;
+        let name = format!("rabbitmq-{}", Uuid::now_v7());
+        let _scratch = Scratch(name.clone());
+        let queue = RabbitJobQueue::new(url, name, Arc::new(SystemClock));
+        let claim = || {
+            let now = SystemClock.now();
+            queue.claim(now, now + TimeDelta::minutes(1), 1)
+        };
+        assert!(claim().await.expect("claim").is_empty());
+
+        silence.send_replace(true);
+        let given_up = tokio::time::timeout(Duration::from_secs(10), claim()).await;
+
+        assert!(given_up.expect("the claim no longer waits").is_err());
+        // What comes next opens another connection.
+        silence.send_replace(false);
+        queue.push(&job_at(SystemClock.now())).await.expect("push");
+        assert_eq!(claim_soon(&queue, &SystemClock).await.len(), 1);
     }
 
     #[tokio::test]

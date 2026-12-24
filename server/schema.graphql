@@ -356,6 +356,13 @@ type Mutation {
 	"""
 	signOut(refreshToken: String!): Boolean!
 	"""
+	Ends every session of the user but the one the refresh token belongs
+	to, and stops their access tokens at once. The token is not spent. It
+	must be one that `refreshSession` would take: reused, it ends its own
+	session. Always true.
+	"""
+	signOutOtherSessions(refreshToken: String!): Boolean!
+	"""
 	Confirms the email address with the token from the emailed link.
 	Always true.
 	"""

@@ -8,9 +8,9 @@ use uuid::Uuid;
 /// Lists the access tokens of sessions that a flow ended when the list of
 /// revoked tokens could not list them as the request ran, as when its
 /// server refuses the list's script, or answers too slowly to list them
-/// all within [`LISTING_BUDGET`] (ADR 0093): a sign-out, a reused refresh
-/// token, a password reset, the revocation of a client secret. Its payload
-/// is a [`RevocationToList`].
+/// all within [`LISTING_BUDGET`] (ADR 0093): a sign-out, of one session or
+/// of every other, a reused refresh token, a password reset, the revocation
+/// of a client secret. Its payload is a [`RevocationToList`].
 ///
 /// While the list refuses, it is tried again until the revocation's
 /// entries would have expired, an hour and a minute after the flow failed
@@ -35,7 +35,8 @@ pub const LIST_REVOKED_TOKENS: JobKind =
     JobKind::new("identity:ListRevokedTokens").with_max_attempts(12);
 
 /// The most sessions that one `identity:ListRevokedTokens` job carries: a
-/// password reset that ends more queues one job for each 100.
+/// password reset, or a sign-out of every other session, that ends more
+/// queues one job for each 100.
 ///
 /// A try must list them all within the kind's timeout, 60 seconds, since a
 /// try that is cut off is tried again from the first session. The list in
@@ -87,10 +88,10 @@ pub const JOBS: &[JobKind] = &[LIST_REVOKED_TOKENS];
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RevocationToList {
-    /// The flow that revoked them, for the logs, as
-    /// [`RevocationFlow::as_str`] names it. Text rather than the enum, so
-    /// that a worker of a release that does not know a flow still lists
-    /// its sessions.
+    /// The flow that revoked them, or that found them revoked, for the
+    /// logs, as [`RevocationFlow::as_str`] names it. Text rather than the
+    /// enum, so that a worker of a release that does not know a flow still
+    /// lists its sessions.
     pub flow: String,
     /// The user or service account whose tokens they are, for the logs.
     pub principal: Uuid,
@@ -127,6 +128,8 @@ pub struct RevocationToList {
 pub enum RevocationFlow {
     /// A user signed out.
     SignOut,
+    /// A user signed out of every session but the one they asked from.
+    SignOutOthers,
     /// A refresh token came back after it was used: someone has a copy.
     RefreshTokenReuse,
     /// A user set a new password with a reset link, which signs them out
@@ -141,6 +144,7 @@ impl RevocationFlow {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SignOut => "sign_out",
+            Self::SignOutOthers => "sign_out_others",
             Self::RefreshTokenReuse => "refresh_token_reuse",
             Self::PasswordReset => "password_reset",
             Self::ClientSecretRevocation => "client_secret_revocation",

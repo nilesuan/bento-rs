@@ -78,6 +78,7 @@ EXPOSE 8080
 # change nothing; `bento work` runs the workers, and answers its probes on
 # APP_HEALTH_PORT when that is set; `bento grant-role`,
 # `bento attach-policy` and `bento detach-policy` change who may do what,
-# `bento dead-jobs` handles the jobs that died, and `bento set-rollout` sets
-# who a feature is on for, and they exit.
+# `bento dead-jobs` handles the jobs that died, `bento set-rollout` sets who a
+# feature is on for, and `bento seed` fills a development database, and they
+# exit.
 ENTRYPOINT ["/usr/local/bin/bento"]

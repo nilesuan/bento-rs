@@ -6,8 +6,9 @@ use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta, Times
 use uuid::Uuid;
 
 use crate::{
-    ClientSecret, Credential, ExternalClaims, ExternalIdentity, OneTimeToken, Password,
-    PasswordHash, RefreshToken, SecretToken, ServiceAccount, SessionId, TokenHash, TokenPurpose,
+    ClientSecret, Credential, ExternalClaims, ExternalIdentity, OneTimeToken, OtherSessions,
+    Password, PasswordHash, RefreshToken, SecretToken, ServiceAccount, SessionId, TokenHash,
+    TokenPurpose,
 };
 
 /// Where credentials are kept (Postgres and in-memory).
@@ -22,6 +23,22 @@ pub trait CredentialRepository: Send + Sync {
     /// nothing, if the user has one already: a password reset may have set
     /// it while sign-up was still running, and it must not be replaced.
     async fn insert(&self, credential: &Credential) -> Result<bool, AppError>;
+
+    /// Replaces the user's password hash with `new`, made from the same
+    /// password, while it is still `current`, atomically. Returns whether
+    /// this call did. `false`, and nothing changes, once the user has
+    /// another hash, as after a password reset, whose password must stay,
+    /// or no credential: one that their account's deletion took must not
+    /// come back. `false` too while something else is changing the
+    /// credential, which this does not wait for, and an error once the
+    /// store has taken about a second: a caller can do without.
+    async fn replace_password_hash(
+        &self,
+        user_id: Uuid,
+        current: &PasswordHash,
+        new: PasswordHash,
+        at: Timestamp,
+    ) -> Result<bool, AppError>;
 
     /// Deletes the user's credential, if they have one: their account was
     /// deleted. It waits for a password reset of the user that is being
@@ -45,17 +62,25 @@ pub trait RefreshTokenRepository: Send + Sync {
     /// Revokes every token of the session.
     async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<(), AppError>;
 
-    /// Revokes every token of every session of the user: signs them out
-    /// everywhere. Returns the sessions that issued a token at or after
-    /// `issued_since`, whether this call revoked them or an earlier one
-    /// did: those whose access tokens may still work. Pass the time
-    /// before which every access token has expired.
-    async fn revoke_all(
+    /// Revokes every token of every session of the user but `keep`: signs
+    /// them out everywhere else. Returns the other sessions that issued a
+    /// token at or after `issued_since`, those that this call ended apart
+    /// from those that had ended before: the ones whose access tokens may
+    /// still work. Pass the time before which every access token has
+    /// expired.
+    ///
+    /// `None`, having changed nothing, unless `keep` is a session of the
+    /// user's that goes on, which it checks in the same transaction, while
+    /// no other change to the user's sessions can come between. So when two
+    /// sessions each end the others at once, the first to come ends the
+    /// second, which then ends nothing: one of them always goes on.
+    async fn revoke_others(
         &self,
         user_id: Uuid,
+        keep: SessionId,
         at: Timestamp,
         issued_since: Timestamp,
-    ) -> Result<Vec<SessionId>, AppError>;
+    ) -> Result<Option<OtherSessions>, AppError>;
 
     /// Deletes every token of every session of the user, whose account was
     /// deleted. It waits for a token of the user that is being stored, as
@@ -101,9 +126,9 @@ pub trait OneTimeTokenRepository: Send + Sync {
     /// verified credential, deletes the user's other reset links, claimed
     /// or not, and revokes every token of every session of theirs. Returns
     /// the sessions that issued a token at or after `issued_since`,
-    /// whether this call revoked them or an earlier one did, as
-    /// [`RefreshTokenRepository::revoke_all`] does: those whose access
-    /// tokens may still work, for the caller to list.
+    /// whether this call revoked them or an earlier one did: those whose
+    /// access tokens may still work, for the caller to list. Pass the time
+    /// before which every access token has expired.
     ///
     /// `None`, having changed nothing, when no reset link of `hash` for
     /// `user_id` is kept any more: when another reset of the user, with
@@ -151,6 +176,18 @@ pub trait PasswordHasher: Send + Sync {
     /// Whether `password` matches `hash`. Takes any string: passwords set
     /// under an older policy still work.
     async fn verify(&self, password: &str, hash: &PasswordHash) -> Result<bool, AppError>;
+
+    /// Whether `hash` was made with other settings than
+    /// [`hash`](Self::hash) works with now, stronger or weaker: `false` for
+    /// each hash that it makes. Signing in asks it of the hash that the
+    /// password has just matched, the only time the password is at hand,
+    /// and then stores one made with the settings of now.
+    fn needs_rehash(&self, hash: &PasswordHash) -> bool;
+
+    /// As [`hash`](Self::hash), but only if it can start at once. `None`,
+    /// having done nothing, while it would have to wait for others: for a
+    /// hash that can be made another time, and must keep nobody waiting.
+    async fn try_hash(&self, password: &Password) -> Result<Option<PasswordHash>, AppError>;
 
     /// Does the work of a failed [`verify`](Self::verify) without a real
     /// hash. Signing in with an unknown email calls it, so that it takes as
@@ -410,7 +447,12 @@ pub trait UserAccounts: Send + Sync {
 
     /// Creates a user under `id`, or returns the one who has it already,
     /// unchanged: the call can be repeated, and two calls racing under one
-    /// id get the same user. Otherwise it fails like [`register`](Self::register).
+    /// id get the same user. Otherwise it fails like [`register`](Self::register),
+    /// or, with the users module, with 409 `users.erasure_pending` while the
+    /// erasure of a deleted user who had the id goes on, and for the longest
+    /// a request or a try of a job may run, and a minute, after it has ended
+    /// (ADR 0094). Callers see it as it is: the same call succeeds once that
+    /// has passed.
     async fn register_with_id(
         &self,
         id: Uuid,
