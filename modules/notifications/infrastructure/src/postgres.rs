@@ -65,10 +65,6 @@ const BEGIN_SAVE: &str = "BEGIN; \
 /// while a worker is stuck in a send, no other may send the email.
 const BEGIN_HOLD: &str = "BEGIN; SET LOCAL statement_timeout = '3s'";
 
-/// The most emails that a count reads. Every process counts at each export
-/// of its metrics: this keeps that quick, however many wait.
-const MOST_COUNTED: i64 = 100_000;
-
 /// As [`BEGIN_CLAIM`], for a count, which nothing waits for.
 const BEGIN_COUNT: &str = "BEGIN READ ONLY; \
      SET LOCAL statement_timeout = '2s'; \
@@ -424,15 +420,19 @@ impl NotificationRepository for PgNotificationRepository {
         // On notifications_due_idx, in its order. Only the channels this
         // build sends, as in take_overdue. From the writer: a replica that
         // lags would show emails that were sent since as emails that wait.
+        // It stops at 100,000, to stay quick however many wait: every
+        // process counts at each export of its metrics. The number is not
+        // bound: from a connection's sixth count on, Postgres would plan
+        // without knowing it, and fetch the emails one by one, which can
+        // take longer than the count may.
         let count = sqlx::query_as::<_, (i64, Option<PgTimestamp>)>(
             "SELECT count(*), min(created_at) FROM ( \
                  SELECT created_at FROM notifications.notifications \
                  WHERE status = 'pending' AND channel = 'email' \
                  ORDER BY next_attempt_at \
-                 LIMIT $1 \
+                 LIMIT 100000 \
              ) AS pending",
-        )
-        .bind(MOST_COUNTED);
+        );
         let writer = self.db.writer();
         let mut tx = writer
             .begin_with(BEGIN_COUNT)

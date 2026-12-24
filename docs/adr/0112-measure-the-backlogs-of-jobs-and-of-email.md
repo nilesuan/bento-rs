@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-23
-- Amends [0017](0017-observability.md), [0019](0019-background-jobs.md) and [0021](0021-jobs-on-rabbitmq.md)
+- Amends [0017](0017-observability.md), [0019](0019-background-jobs.md), [0020](0020-jobs-on-sqs.md) and [0021](0021-jobs-on-rabbitmq.md)
 
 ## Context
 

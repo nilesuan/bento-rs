@@ -192,7 +192,6 @@ mod postgres {
         assert_eq!(as_it_is_saved, "8s");
     }
 
-    /// Claims the notification `id`, which must be due at `now`.
     /// Every process counts at each export of its metrics, and most of all
     /// needs the answer when much waits.
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
@@ -259,6 +258,7 @@ mod postgres {
         assert_eq!(backlog.expect("from the writer").pending, 0);
     }
 
+    /// Claims the notification `id`, which must be due at `now`.
     async fn claim(
         outbox: &PgNotificationRepository,
         id: NotificationId,

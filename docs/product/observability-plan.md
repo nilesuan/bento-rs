@@ -138,9 +138,9 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `could not release a job's unique key; …` | `error`, `job.id`, `job.kind` | [enqueue_job.rs] |
 | ERROR | `claiming jobs failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
 | ERROR | `ending the try failed; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
-| WARN | `counting the jobs that wait failed`, at each export of the metrics until the queue answers within 6 seconds | `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [backlogs.rs] |
-| WARN | `counting the dead jobs failed`, likewise, for the database that keeps them | `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [backlogs.rs] |
-| WARN | `counting the emails that wait failed`, likewise, for the outbox's | `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [backlogs.rs] |
+| WARN | `counting the jobs that wait failed`, at each export of the metrics until the queue answers within 6 seconds, or 2 where it is in Postgres | `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [backlogs.rs] |
+| WARN | `counting the dead jobs failed`, likewise, for the database that keeps them, which has 2 seconds | `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [backlogs.rs] |
+| WARN | `counting the emails that wait failed`, likewise, for the outbox's, which has 2 seconds too | `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [backlogs.rs] |
 | WARN | `counting what waits failed: this process is too busy to do it`, at an export for which its runtime read nothing within 7 seconds; to stdout alone | | [backlogs.rs] |
 | WARN | `could not put the job off; …`, of each job put off while the queue takes none back | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [jobs.rs] |
 | WARN | `stopping before the job queue has taken every job; …`, once, as a process ends while the queue does not answer | `jobs`, how many it leaves | [jobs.rs] |
