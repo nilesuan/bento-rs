@@ -3449,6 +3449,41 @@ impl Reorder {{
     }
 
     #[test]
+    fn a_call_through_a_module_that_its_files_own_cfg_may_leave_out_does_not_ask() {
+        // The review of 31306d6: no test failed with `holds` blind to a
+        // file's own `#![cfg]`, which may leave its module out of a build
+        // without `test`, where another crate's or a macro's `lookup` may
+        // answer the path: the check then passed each of these calls.
+        for (imports, function) in [
+            ("", "crate::lookup::readable"),
+            ("use crate::lookup::readable;", "readable"),
+            ("use crate::lookup;", "lookup::readable"),
+        ] {
+            let text = calling(imports, function);
+            for (lookup, refused) in [
+                (format!("#![cfg(feature = \"x\")]\n{READABLE}"), true),
+                // One that every build without `test` keeps holds it.
+                (format!("#![cfg(not(test))]\n{READABLE}"), false),
+                (READABLE.to_owned(), false),
+            ] {
+                let found = problems(&[("get_invoice", &text), ("lookup", &lookup)]);
+                assert_eq!(
+                    found.len(),
+                    usize::from(refused),
+                    "{lookup}{text}{found:#?}"
+                );
+                assert!(
+                    found.iter().all(|problem| {
+                        problem.contains("`GetInvoice::execute` takes")
+                            && problem.contains("a module that some builds leave out or move")
+                    }),
+                    "{found:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_call_to_a_function_that_its_module_may_re_export_does_not_ask() {
         // CodeRabbit's review of 2d9cb06: `lookup::readable(…)`, where
         // lookup.rs defines `readable` under one `cfg` and brings in
@@ -3762,6 +3797,43 @@ impl Reorder {{
             1,
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_method_of_an_impl_whose_type_a_cfg_chooses_does_not_ask() {
+        // The review of 31306d6: no test failed with `methods` taking a
+        // method of an `impl` that names one of two types, as `impl Worker`
+        // does after `use`s that `cfg`s choose between, for either type's
+        // own. In a build that is not Unix, the `impl` is `b::Worker`'s, and
+        // a trait's `check` in scope answers `self.worker.check(…)` on
+        // `crate::a::Worker`: the check then passed it.
+        let worker = "pub struct Worker {\n    authorizer: Arc<dyn Authorizer>,\n}\n";
+        for (imports, refused) in [
+            (
+                "#[cfg(unix)]\nuse crate::a::Worker;\n#[cfg(not(unix))]\nuse crate::b::Worker;\n",
+                true,
+            ),
+            ("use crate::a::Worker;\n", false),
+        ] {
+            let text = format!(
+                "{}\n{}",
+                reorder_checking(
+                    &format!("{imports}use invoices_domain::Check;\n"),
+                    "    worker: crate::a::Worker,"
+                ),
+                checking("Worker", ASK)
+            );
+            let found = problems(&[("a", worker), ("b", worker), ("reorder", &text)]);
+            assert_eq!(found.len(), usize::from(refused), "{text}{found:#?}");
+            assert!(
+                found.iter().all(|problem| {
+                    problem.contains("`Reorder::execute` takes")
+                        && problem
+                            .contains("a function or a method that some builds of the caller lack")
+                }),
+                "{found:#?}"
+            );
+        }
     }
 
     #[test]
@@ -5080,6 +5152,36 @@ pub fn not_async(actor: &Actor) -> bool {
     }
 
     #[test]
+    fn an_ask_in_a_macro_statement_that_some_build_leaves_out_does_not_count() {
+        // The review of 31306d6: no test failed with the `cfg` of a macro's
+        // statement ignored, which may leave the statement, and the ask in
+        // the macro's arguments, out of a build without `test`: the check
+        // then passed each of these use cases.
+        let join = "futures::join!(self.authorizer.authorize(actor, &id));";
+        for (attribute, refused) in [
+            ("#[cfg(feature = \"x\")]", true),
+            ("#[cfg_attr(unix, cfg(test))]", true),
+            // What every build without `test` compiles counts.
+            ("#[cfg(not(test))]", false),
+            ("", false),
+        ] {
+            let text = use_case(
+                &format!("{attribute}\n        {join}\n        {LOAD}"),
+                LOAD,
+            );
+            let found = problems(&[("get_invoice", &text)]);
+            assert_eq!(found.len(), usize::from(refused), "{text}{found:#?}");
+            assert!(
+                found.iter().all(|problem| {
+                    problem.contains("`GetInvoice::execute` takes")
+                        && problem.contains("one under a `cfg` or `cfg_attr`")
+                }),
+                "{found:#?}"
+            );
+        }
+    }
+
+    #[test]
     fn an_ask_in_an_item_declared_in_the_body_is_the_items() {
         // The issue's second case and reproduction: a nested function that
         // nothing calls, and one that the body calls.
@@ -5202,6 +5304,35 @@ pub fn not_async(actor: &Actor) -> bool {
                 with_lookup("use crate::lookup::readable;", &body),
                 Vec::<String>::new(),
                 "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_a_generic_parameter_takes_is_not_the_modules_type() {
+        // The review of 31306d6: no test failed with a function's own
+        // generic parameters left out of the names that a path in its body
+        // may start with. In `execute<Checker: Check>`, `Checker::check(…)`
+        // calls the `check` of the type that the caller picks, not that of
+        // the module's `Checker`, which asks: the check then passed it.
+        let checker = "pub struct Checker;\n\nimpl Checker {\n    pub(crate) async fn check(authorizer: \
+                       &dyn Authorizer, actor: &Actor, id: u64) -> Result<(), AppError> {\n        \
+                       authorizer.authorize(actor, &GET_INVOICE.on(invoice(id))).await\n    }\n}\n";
+        let call = "Checker::check(self.authorizer.as_ref(), actor, id).await";
+        for (generics, refused) in [("<Checker: Check>", true), ("", false)] {
+            let execute = format!("pub async fn execute{generics}(&self,");
+            let text = format!(
+                "{checker}\n{}",
+                invoices(call).replace("pub async fn execute(&self,", &execute)
+            );
+            assert!(text.contains(&execute), "{text}");
+            let found = problems(&[("invoices", &text)]);
+            assert_eq!(found.len(), usize::from(refused), "{text}{found:#?}");
+            assert!(
+                found
+                    .iter()
+                    .all(|problem| problem.contains("`UseCase::execute` takes")),
+                "{found:#?}"
             );
         }
     }
