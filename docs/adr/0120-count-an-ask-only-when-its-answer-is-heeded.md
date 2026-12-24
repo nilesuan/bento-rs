@@ -27,7 +27,7 @@
 ## Consequences
 
 - **No use case of the template changes.** A project's that asks in one of these ways fails `cargo test`, and so CI, and the refusal says how to ask plainly.
-- **It refuses some code that is fine**, since it cannot tell: an ask in a closure that something runs, or whose answer a function keeps, as `answers.push(…)`; an authorizer of a generic type that only an `impl` bounds, not the struct that holds it, in a field of a type that another crate declares, or that only another trait's method gives; one of an enum's variant that a pattern names without its enum; a field alone of what a function gives that asks and tests the answer itself; and any macro that writes items, until a comment says that it writes no entry point.
+- **It refuses some code that is fine**, since it cannot tell: an ask in a closure that something runs, or whose answer a function keeps, as `answers.push(…)`; an authorizer of a generic type that only an `impl` bounds, not the struct that holds it, in a field of anything but `self`, as `this.authorizer` for a parameter `this`, or of a type that another crate declares, or that only another trait's method gives; one of an enum's variant that a pattern names without its enum; a field alone of what a function gives that asks and tests the answer itself; and any macro that writes items, until a comment says that it writes no entry point.
 - **It compares names across the whole crate, by their last name.** A type of the crate's own that is named `Actor`, or that shares a name with one that holds an `Actor`, is taken for one that does.
 - **It still does not see**:
   - whether each caller reaches the ask: one in a branch, in a loop that may not run, or after a `return`, even a `return` that only some builds have;
