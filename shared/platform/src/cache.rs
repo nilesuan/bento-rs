@@ -22,7 +22,7 @@ use redis::{
 };
 use tokio::{
     runtime::Runtime,
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
 };
 use tracing::{Instrument as _, instrument::WithSubscriber as _};
 
@@ -427,7 +427,9 @@ impl RedisCache {
     ///
     /// While it waits for its place, it goes with whoever asked for it, and
     /// is not sent once they have left. Then it runs to its end, and so does
-    /// `then`.
+    /// `then`. It waits where the connection lives, too: a runtime that a
+    /// flood keeps busy would leave a free place empty until it came to the
+    /// next in line, and the line behind it would wait for too long.
     async fn answer<T, U>(
         &self,
         connection: &RedisConnection,
@@ -440,22 +442,28 @@ impl RedisCache {
         U: Send + 'static,
     {
         let request = request.into();
-        let paused = || self.error("is paused after a failure");
         // Before it waits behind others, and again after: an outage may have
         // started since.
         if self.breaker.is_paused(self.now()) {
-            return Err(paused());
+            return Err(self.paused());
         }
-        let Some(place) = connection.place(patience).await else {
-            return Err(self.no_place(patience));
-        };
-        let probe = match self.breaker.admit(self.now()) {
-            Admission::Run => None,
-            Admission::Probe(outage) => Some(outage),
-            Admission::Skip => return Err(paused()),
-        };
         let (cache, on) = (self.clone(), connection.clone());
+        // Dropped as soon as whoever asked for it no longer waits.
+        let (_waits, left) = oneshot::channel::<()>();
         let exchange = async move {
+            let place = tokio::select! {
+                // In this order: once nobody waits for the answer, a free
+                // place is for the next in line.
+                biased;
+                _ = left => return Err(cache.error("is not asked: nobody waits for it")),
+                place = on.place(patience) => place,
+            };
+            let place = place.ok_or_else(|| cache.no_place(patience))?;
+            let probe = match cache.breaker.admit(cache.now()) {
+                Admission::Run => None,
+                Admission::Probe(outage) => Some(outage),
+                Admission::Skip => return Err(cache.paused()),
+            };
             let reply = cache.exchange(&on, &request, probe).await;
             // Not before: whoever gets it must find the pause that this
             // may have started.
@@ -476,6 +484,11 @@ impl RedisCache {
     /// The error that the cache, which is named by its variable, `did`.
     fn error(&self, did: &str) -> AppError {
         AppError::internal(format!("the cache at {} {did}", self.name))
+    }
+
+    /// The error of a command that is not sent, since an outage is not over.
+    fn paused(&self) -> AppError {
+        self.error("is paused after a failure")
     }
 
     /// Sends `request` on `connection`, as the probe of an outage when it
@@ -997,6 +1010,7 @@ impl RedisConnection {
 
     /// Waits for one of the connection's places, which is free again once
     /// what this returns is dropped: `None` when none was within `patience`.
+    /// Only in what [`run`](Self::run) runs.
     async fn place(&self, patience: Duration) -> Option<OwnedSemaphorePermit> {
         let place = Arc::clone(&self.0.places).acquire_owned();
         let place = tokio::time::timeout(patience, place).await.ok()?;
@@ -1070,11 +1084,11 @@ pub fn redis_connection(url: &str) -> Result<RedisConnection, RedisError> {
     RedisConnection::open(client(url)?, false, RedisCache::TIMEOUT)
 }
 
-/// The same, on a thread that serves no requests, for what a flood may keep
-/// asking, such as the counts of requests: refusing a flood keeps the
-/// runtime that serves requests busy, which so holds up no other caller's
-/// count. Going there and back takes each command some 0.1 to 0.2 ms
-/// (ADR 0084).
+/// The same, on a thread that serves no requests, for what a request fails
+/// without, such as whether its token is revoked, or how many its caller has
+/// made: a flood keeps the runtime that serves requests busy, and so would
+/// make every such answer late. Going there and back takes each command some
+/// 0.1 to 0.4 ms (ADR 0084, ADR 0132).
 pub fn redis_connection_apart(url: &str) -> Result<RedisConnection, RedisError> {
     RedisConnection::open(client(url)?, true, RedisCache::TIMEOUT)
 }
@@ -1174,10 +1188,11 @@ impl Cache for Namespaced {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         io::{BufRead as _, BufReader, Read as _, Write as _},
         net::{Ipv4Addr, TcpListener, TcpStream},
+        pin::pin,
         sync::{LazyLock, atomic::AtomicUsize},
     };
 
@@ -1524,9 +1539,9 @@ mod tests {
     /// whatever the password, and the `CLIENT SETINFO` that the client
     /// sends as it connects with an error, which the client ignores. It
     /// counts the other commands, and the connections.
-    struct FakeServer {
+    pub(crate) struct FakeServer {
         /// Its URL, with a user and [`PASSWORD`].
-        url: String,
+        pub(crate) url: String,
         sent: Arc<AtomicUsize>,
         connections: Arc<AtomicUsize>,
     }
@@ -1538,7 +1553,7 @@ mod tests {
             Self::answering(no_permissions)
         }
 
-        fn answering(answer: fn(&str) -> String) -> Self {
+        pub(crate) fn answering(answer: fn(&str) -> String) -> Self {
             Self::taken_over(answer, answer)
         }
 
@@ -1596,7 +1611,7 @@ mod tests {
         }
 
         /// How many connections were made to it.
-        fn connections(&self) -> usize {
+        pub(crate) fn connections(&self) -> usize {
             self.connections.load(Ordering::SeqCst)
         }
     }
@@ -2085,18 +2100,24 @@ mod tests {
     /// line is shorter for the others.
     #[tokio::test]
     async fn a_command_that_waits_for_its_place_goes_with_its_caller() {
-        let server = FakeServer::answering(as_a_primary);
-        let cache = server.cache();
-        let taken = take_every_place(&cache);
+        for apart in [false, true] {
+            let server = FakeServer::answering(as_a_primary);
+            let cache = if apart {
+                server.cache_apart()
+            } else {
+                server.cache()
+            };
+            let taken = take_every_place(&cache);
 
-        let waits = cache.command_then(get(KEY), |_: Result<String, AppError>| ());
-        let left = tokio::time::timeout(Duration::from_millis(20), waits).await;
-        drop(taken);
-        let next = cache.get(KEY).await;
+            let waits = cache.command_then(get(KEY), |_: Result<String, AppError>| ());
+            let left = tokio::time::timeout(Duration::from_millis(20), waits).await;
+            drop(taken);
+            let next = cache.get(KEY).await;
 
-        assert!(left.is_err(), "it had no place");
-        assert_eq!(next.expect("an answer").as_deref(), Some(&b"value"[..]));
-        assert_eq!(server.sent(), 1, "only the next one was sent");
+            assert!(left.is_err(), "it had no place");
+            assert_eq!(next.expect("an answer").as_deref(), Some(&b"value"[..]));
+            assert_eq!(server.sent(), 1, "only the next one was sent: {apart}");
+        }
     }
 
     /// Waits until `is_so`, for less long than a pause lasts.
@@ -2135,20 +2156,57 @@ mod tests {
         (listener, format!("redis://{address}"))
     }
 
+    /// What `work` returns on a runtime of one thread that a flood keeps
+    /// busy: before each of its turns, everything else on it waits for as
+    /// long as an answer may take. A command needs a few turns there: one to
+    /// be sent, others for its answer to be read, and to reach who asked.
+    pub(crate) async fn on_a_busy_runtime<T>(work: impl Future<Output = T>) -> T {
+        let flood = async {
+            loop {
+                std::thread::sleep(RedisCache::TIMEOUT);
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            output = work => output,
+            never = flood => never,
+        }
+    }
+
     /// What keeps the runtime that serves requests busy, such as refusing a
     /// flood, holds up no command on a connection apart.
     #[tokio::test]
     async fn a_busy_runtime_holds_up_no_command_on_a_connection_apart() {
         let server = FakeServer::answering(as_a_primary);
         let cache = on(redis_connection_apart(&server.url));
-        let command = cache.command::<String>(::redis::cmd("GET"));
 
-        // Once the command is under way, nothing else runs for a while on
-        // this runtime, which has one thread.
-        let busy = async { std::thread::sleep(RedisCache::TIMEOUT * 2) };
-        let (answer, ()) = tokio::join!(command, busy);
+        let command = cache.command::<String>(::redis::cmd("GET"));
+        let answer = on_a_busy_runtime(command).await;
 
         assert_eq!(answer.expect("the server's answer"), "value");
+    }
+
+    /// Nor one that waits there for its place: it is sent as soon as one is
+    /// free, not at the busy runtime's next turn, which would leave places
+    /// empty while a flood of commands waits for them.
+    #[tokio::test]
+    async fn a_busy_runtime_holds_up_no_command_that_waits_for_its_place() {
+        let server = FakeServer::answering(as_a_primary);
+        let cache = server.cache_apart();
+        let taken = take_every_place(&cache);
+        let (answered, answers) = std::sync::mpsc::channel();
+        let then = move |answer: Result<String, AppError>| {
+            answered.send(answer.ok()).expect("the test waits for it");
+        };
+
+        let mut waits = pin!(cache.command_then(get(KEY), then));
+        let too_early = tokio::time::timeout(Duration::from_millis(20), &mut waits).await;
+        drop(taken);
+        // The runtime has no turn meanwhile: this is its only thread.
+        let answer = answers.recv_timeout(RedisCache::PATIENCE);
+
+        assert!(too_early.is_err(), "it had no place");
+        assert_eq!(answer, Ok(Some("value".to_owned())));
     }
 
     /// Whichever runtime first uses a connection apart, and in whatever way,
@@ -2360,7 +2418,7 @@ mod tests {
     }
 
     /// How a primary answers the commands that these tests send.
-    fn as_a_primary(name: &str) -> String {
+    pub(crate) fn as_a_primary(name: &str) -> String {
         match name {
             "INFO" => info("master", RUN),
             "SET" => "+OK\r\n".to_owned(),

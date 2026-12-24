@@ -31,14 +31,21 @@ pub struct ModuleResources {
     /// The module's cache server itself, on its writer alone, for what the
     /// module keeps there that is not a cache and every instance must
     /// share: [`RedisCache::command`]. `None` without a cache server.
+    ///
+    /// It has a connection that nothing else uses, on a thread that serves
+    /// no requests ([`redis_connection_apart`]). A request fails without
+    /// such an answer, and one answer that comes too late fails every
+    /// request that needs one, for a [`RedisCache::PAUSE`]. So neither a
+    /// crowd of other commands holds it up, nor a flood that keeps the
+    /// threads that serve requests busy (ADR 0132).
     pub cache_server: Option<RedisCache>,
 }
 
 /// Every module's database and cache, as [`Config::modules`] says. There
 /// is one pool for each distinct database URL and one connection for each
 /// distinct cache URL, however many modules use it, so by default every
-/// module shares one pool of the central database. What must not share the
-/// cache's connection asks for one apart:
+/// module shares one pool of the central database. What is not a cache has
+/// connections of its own: [`ModuleResources::cache_server`], and
 /// [`cache_server_apart`](Self::cache_server_apart).
 pub struct Resources {
     modules: BTreeMap<String, ModuleResources>,
@@ -85,15 +92,25 @@ pub enum ResourceError {
          itself, and set DATABASE_RUN_MIGRATIONS=false for every other command"
     )]
     MigratesThroughAPooler(String),
+    /// At any other level, a statement can miss what was committed while it,
+    /// or one before it, waited for a lock, or fail for it (ADR 0130).
+    #[error(
+        "{variable} names a database that runs transactions at {level:?} by default, and the \
+         server's checks hold only at \"read committed\": set default_transaction_isolation to \
+         that, for the database or for the role that has another, then have any connection pooler \
+         in front of it replace its connections"
+    )]
+    Isolation { variable: String, level: String },
     #[error("no module named {0:?} was configured")]
     UnknownModule(String),
 }
 
 impl Resources {
     /// Sets up every module's database and cache, then checks that every
-    /// database answers, and that no connection pooler in front of one could
-    /// mix up its clients' statements, or, where this process `migrates`,
-    /// stands in the way of that. Caches are not checked: see
+    /// database answers, and runs transactions at `READ COMMITTED` by
+    /// default, and that no connection pooler in front of one could mix up its
+    /// clients' statements, or, where this process `migrates`, stands in the
+    /// way of that. Caches are not checked: see
     /// [`check_caches`](Self::check_caches).
     pub async fn connect(config: &Config, migrates: bool) -> Result<Self, ResourceError> {
         let resources = Self::new(config)?;
@@ -106,15 +123,23 @@ impl Resources {
                 .map(|module| &module.database.writer);
             let migrates_here = migrates && writers.any(|writer| writer.url == endpoint.url);
 
-            match database::lending(pool).await {
-                Err(err) => return Err(unavailable(variable, err)),
-                Ok(Lending::MixedStatements) => {
+            let (lending, isolation) = database::lending(pool)
+                .await
+                .map_err(|err| unavailable(variable, err))?;
+            match lending {
+                Lending::MixedStatements => {
                     return Err(ResourceError::MixesStatements(variable.clone()));
                 }
-                Ok(Lending::Transactions) if migrates_here => {
+                Lending::Transactions if migrates_here => {
                     return Err(ResourceError::MigratesThroughAPooler(variable.clone()));
                 }
-                Ok(Lending::Transactions | Lending::Sessions) => {}
+                Lending::Transactions | Lending::Sessions => {}
+            }
+            if let Some(level) = isolation {
+                return Err(ResourceError::Isolation {
+                    variable: variable.clone(),
+                    level,
+                });
             }
         }
         Ok(resources)
@@ -143,14 +168,12 @@ impl Resources {
             let (cache, cache_server): (Arc<dyn Cache>, _) = match &module.cache {
                 None => (Arc::new(MemoryCache::default()), None),
                 Some(endpoints) => {
-                    let writer = connections.cache(&endpoints.writer)?;
                     let redis = RedisCache::new(
                         &endpoints.writer.variable,
-                        writer.clone(),
+                        connections.cache(&endpoints.writer)?,
                         connections.cache(&endpoints.reader)?,
                     );
-                    let server =
-                        RedisCache::new(&endpoints.writer.variable, writer.clone(), writer);
+                    let server = cache_server(&endpoints.writer)?;
                     connections
                         .resources
                         .cache_servers
@@ -200,32 +223,21 @@ impl Resources {
             .ok_or_else(|| ResourceError::UnknownModule(name.to_owned()))
     }
 
-    /// The cache server of the module called `name`, on its writer alone,
-    /// as [`ModuleResources::cache_server`] is, but over a connection of its
-    /// own, made on first use, and with a [`RedisCache::PAUSE`] of its own.
-    /// Each call makes another. `None` without a cache server.
+    /// The cache server of the module called `name`, as
+    /// [`ModuleResources::cache_server`] is, over one more connection, made
+    /// on first use, and with a [`RedisCache::PAUSE`] of its own. Each call
+    /// makes another. `None` without a cache server.
     ///
-    /// For what may send the server far more commands than the modules do,
-    /// such as the counts of requests: on the connection they share, a
+    /// For what may send the server far more commands than the module does,
+    /// such as the counts of requests: over the same connection, the
     /// module's commands would wait behind all of those, and one of those
     /// that got no answer in time would fail the module's commands too, for
-    /// a pause. It lives on a thread of its own too, which no flood of
-    /// requests keeps busy ([`redis_connection_apart`]).
+    /// a pause.
     pub fn cache_server_apart(&self, name: &str) -> Result<Option<RedisCache>, ResourceError> {
         if !self.modules.contains_key(name) {
             return Err(ResourceError::UnknownModule(name.to_owned()));
         }
-        self.cache_servers
-            .get(name)
-            .map(|writer| {
-                let connection = cache_connection(writer, redis_connection_apart)?;
-                Ok(RedisCache::new(
-                    &writer.variable,
-                    connection.clone(),
-                    connection,
-                ))
-            })
-            .transpose()
+        self.cache_servers.get(name).map(cache_server).transpose()
     }
 
     /// Checks that every database answers, writers and readers, each
@@ -323,6 +335,17 @@ fn cache_connection(
     })
 }
 
+/// The cache server at `writer`, read and written there alone, over a new
+/// connection that nothing else uses: see [`ModuleResources::cache_server`].
+fn cache_server(writer: &Endpoint) -> Result<RedisCache, ResourceError> {
+    let connection = cache_connection(writer, redis_connection_apart)?;
+    Ok(RedisCache::new(
+        &writer.variable,
+        connection.clone(),
+        connection,
+    ))
+}
+
 fn unavailable(variable: &str, err: impl StdError + Send + Sync + 'static) -> ResourceError {
     ResourceError::Unavailable {
         variable: variable.to_owned(),
@@ -332,7 +355,10 @@ fn unavailable(variable: &str, err: impl StdError + Send + Sync + 'static) -> Re
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::pooler::{Lend, Names, pooler};
+    use crate::{
+        cache::tests::{FakeServer, as_a_primary, on_a_busy_runtime},
+        testing::pooler::{Lend, Names, pooler},
+    };
 
     use super::*;
 
@@ -568,41 +594,103 @@ mod tests {
         ));
     }
 
+    /// Commands on one connection take turns, so one that is lost, or in a
+    /// crowd, fails what else is asked over it.
+    #[tokio::test]
+    async fn each_cache_server_has_a_connection_of_its_own() {
+        let server = FakeServer::answering(as_a_primary);
+        let resources = resources(&[
+            ("DATABASE_URL", "postgres://central/app"),
+            ("CACHE_URL", &server.url),
+        ])
+        .unwrap();
+        let module = |name| resources.module(name).unwrap();
+        for name in ["orders", "files"] {
+            assert!(module(name).cache.get("a key").await.is_ok());
+        }
+        assert_eq!(server.connections(), 1, "the modules' caches share one");
+
+        let apart = || resources.cache_server_apart("orders").unwrap();
+        let cache_servers = [
+            module("orders").cache_server,
+            module("files").cache_server,
+            apart(),
+            apart(),
+        ];
+        for (opened, cache_server) in (1..).zip(cache_servers) {
+            let cache_server = cache_server.expect("a cache server");
+            // Kept between commands.
+            for _ in 0..2 {
+                let command = cache_server.command::<String>(::redis::cmd("GET"));
+                assert_eq!(command.await.expect("the server's answer"), "value");
+                assert_eq!(server.connections(), 1 + opened);
+            }
+        }
+    }
+
+    /// A flood keeps the runtime that serves requests busy. An answer that
+    /// were read there would come too late, and pause its cache server.
+    #[tokio::test]
+    async fn a_busy_runtime_holds_up_no_cache_server() {
+        let server = FakeServer::answering(as_a_primary);
+        let resources = resources(&[
+            ("DATABASE_URL", "postgres://central/app"),
+            ("CACHE_URL", &server.url),
+        ])
+        .unwrap();
+        for cache_server in [
+            resources.module("orders").unwrap().cache_server,
+            resources.cache_server_apart("orders").unwrap(),
+        ] {
+            let cache_server = cache_server.expect("a cache server");
+            let command = cache_server.command::<String>(::redis::cmd("GET"));
+
+            let answer = on_a_busy_runtime(command).await;
+
+            assert_eq!(answer.expect("the server's answer"), "value");
+        }
+    }
+
     // In a module named after the service it needs, which CI selects it by
     // (xtask/src/integrations.rs).
+    mod postgres {
+        use super::*;
+
+        #[tokio::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_database_at_another_isolation_level_stops_the_start() {
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+            let at = |level: &str| {
+                let separator = if url.contains('?') { '&' } else { '?' };
+                let level = level.replace(' ', "%5C%20");
+                format!("{url}{separator}options=-c%20default_transaction_isolation%3D{level}")
+            };
+
+            for level in ["read committed", "read uncommitted"] {
+                assert_eq!(refusal(&[("DATABASE_URL", &at(level))], false).await, None);
+            }
+            // Each database is checked, one that is only read from too.
+            for (variable, level) in [
+                ("DATABASE_URL", "repeatable read"),
+                ("ORDERS_DATABASE_URL", "serializable"),
+                ("DATABASE_READ_URL", "repeatable read"),
+            ] {
+                let vars = [("DATABASE_URL", url.as_str()), (variable, &at(level))];
+
+                let refusal = refusal(&vars, false).await.expect(variable);
+
+                let says =
+                    format!("{variable} names a database that runs transactions at {level:?}");
+                assert!(refusal.starts_with(&says), "{refusal}");
+            }
+        }
+    }
+
+    // As above.
     mod redis {
         use uuid::Uuid;
 
         use super::*;
-
-        #[tokio::test]
-        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
-        async fn a_cache_server_apart_has_a_connection_of_its_own() {
-            let resources = resources(&[
-                ("DATABASE_URL", "postgres://central/app"),
-                ("CACHE_URL", "redis://localhost:6379"),
-            ])
-            .unwrap();
-            // The server numbers the connections that it accepts.
-            let connection = async |server: &RedisCache| {
-                let mut id = ::redis::cmd("CLIENT");
-                id.arg("ID");
-                server.command::<i64>(id).await.unwrap()
-            };
-            let shared = |module| resources.module(module).unwrap().cache_server.unwrap();
-            let apart = || resources.cache_server_apart("orders").unwrap().unwrap();
-            let (one, other) = (apart(), apart());
-
-            let modules = connection(&shared("orders")).await;
-            assert_eq!(connection(&shared("files")).await, modules);
-            let first = connection(&one).await;
-            assert_eq!(connection(&one).await, first, "kept between commands");
-            let second = connection(&other).await;
-
-            assert_ne!(first, modules);
-            assert_ne!(second, modules);
-            assert_ne!(first, second);
-        }
 
         /// A caller's next request may reach another instance than the one
         /// that served their write.
@@ -627,24 +715,6 @@ mod tests {
             assert!(other.must_read_writer(ada).await);
             // Were the cache not read, hers would seem open too.
             assert!(!other.must_read_writer(grace).await);
-        }
-
-        /// It lives on a thread of its own, so what keeps the runtime that
-        /// asks it busy holds it up no more than the counts of a flood.
-        #[tokio::test]
-        #[ignore = "needs Valkey or Redis on localhost:6379 (docker compose up -d); run with --include-ignored"]
-        async fn a_busy_runtime_holds_up_no_cache_server_apart() {
-            let resources = resources(&[
-                ("DATABASE_URL", "postgres://central/app"),
-                ("CACHE_URL", "redis://localhost:6379"),
-            ])
-            .unwrap();
-            let apart = resources.cache_server_apart("orders").unwrap().unwrap();
-
-            let busy = async { std::thread::sleep(RedisCache::TIMEOUT * 2) };
-            let (answer, ()) = tokio::join!(apart.command::<String>(::redis::cmd("PING")), busy);
-
-            assert_eq!(answer.unwrap(), "PONG");
         }
     }
 
