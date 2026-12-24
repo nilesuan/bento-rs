@@ -132,24 +132,26 @@ impl Resources {
         let resources = Self::new(config)?;
         for (endpoint, pool) in &resources.pools {
             let variable = &endpoint.variable;
-            // Each module's migrations run on its writer.
+            // Each module's migrations run on its writer, whose variable is
+            // the one to change. The pool may go by another.
             let mut writers = config
                 .modules
                 .values()
                 .map(|module| &module.database.writer);
-            let migrates_here = migrates && writers.any(|writer| writer.url == endpoint.url);
+            let migrated = writers.find(|writer| migrates && writer.url == endpoint.url);
 
             let (lending, isolation) = database::lending(pool)
                 .await
                 .map_err(|err| unavailable(variable, err))?;
-            match lending {
-                Lending::MixedStatements => {
+            match (lending, migrated) {
+                (Lending::MixedStatements, _) => {
                     return Err(ResourceError::MixesStatements(variable.clone()));
                 }
-                Lending::Transactions if migrates_here => {
-                    return Err(ResourceError::MigratesThroughAPooler(variable.clone()));
+                (Lending::Transactions, Some(writer)) => {
+                    let variable = writer.variable.clone();
+                    return Err(ResourceError::MigratesThroughAPooler(variable));
                 }
-                Lending::Transactions | Lending::Sessions => {}
+                (Lending::Transactions, None) | (Lending::Sessions, _) => {}
             }
             if let Some(level) = isolation {
                 return Err(ResourceError::Isolation {
@@ -563,17 +565,30 @@ mod tests {
         ];
         assert_eq!(refusal(&vars, true).await, None);
 
-        let vars = [
-            ("DATABASE_URL", postgres.as_str()),
-            ("ORDERS_DATABASE_URL", &lending),
-        ];
-        let refusal = refusal(&vars, true)
-            .await
-            .expect("no session to migrate in");
-        assert!(
-            refusal.starts_with("ORDERS_DATABASE_URL names a connection pooler that lends"),
-            "{refusal}"
-        );
+        // The error names the variable that a module migrates on, whatever
+        // else names the pooler.
+        for vars in [
+            &[
+                ("DATABASE_URL", postgres.as_str()),
+                ("ORDERS_DATABASE_URL", &lending),
+            ][..],
+            &[
+                ("DATABASE_URL", &postgres),
+                ("ORDERS_DATABASE_URL", &lending),
+                ("ORDERS_DATABASE_READ_URL", &lending),
+            ],
+            &[
+                ("DATABASE_URL", &lending),
+                ("FILES_DATABASE_URL", &postgres),
+                ("ORDERS_DATABASE_URL", &lending),
+            ],
+        ] {
+            let refusal = refusal(vars, true).await.expect("no session of its own");
+            assert!(
+                refusal.starts_with("ORDERS_DATABASE_URL names a connection pooler that lends"),
+                "{refusal}"
+            );
+        }
     }
 
     #[tokio::test]
