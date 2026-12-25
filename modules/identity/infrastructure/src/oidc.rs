@@ -29,7 +29,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use identity_domain::{ExternalClaims, ExternalIdentity, ExternalTokens};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation,
-    jwk::{AlgorithmParameters, Jwk, PublicKeyUse},
+    jwk::{AlgorithmParameters, Jwk},
 };
 use kernel::{AppError, Timestamp};
 use reqwest::{Url, header, redirect};
@@ -151,11 +151,22 @@ struct KeyCache {
     stale: bool,
 }
 
-/// A key set as fetched: how many keys the provider published, not counting
-/// those too short to use, and the ones that can check signatures.
+/// A key set as fetched.
 struct Fetched {
-    published: usize,
+    /// The keys that can check signatures, by id.
     keys: HashMap<String, Key>,
+    /// Whether the provider published others for signatures that could not
+    /// be read.
+    unreadable: bool,
+}
+
+/// Why a published key checks no signature here.
+enum Unusable {
+    /// It cannot be read, has no id, or is for an algorithm that is not
+    /// accepted.
+    Unreadable,
+    /// It is an RSA key of fewer than [`MIN_RSA_BITS`].
+    TooShort,
 }
 
 #[derive(Clone)]
@@ -449,8 +460,9 @@ impl OidcTokens {
     }
 
     /// Fetches the keys. Keeps the old ones if that fails, or if none of
-    /// those published can be read, but not if none are published: the
-    /// provider has withdrawn them all.
+    /// those published for signatures can be read. Otherwise the new ones
+    /// take their place, even if there are none: the provider has
+    /// withdrawn them.
     async fn refetch(&self) {
         // Counted before it starts, so that a fetch whose request gives up
         // on it counts too.
@@ -470,7 +482,7 @@ impl OidcTokens {
         };
         let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
         match fetched {
-            Ok((from, Fetched { published, keys })) if published == 0 || !keys.is_empty() => {
+            Ok((from, Fetched { keys, unreadable })) if !keys.is_empty() || !unreadable => {
                 if keys.is_empty() {
                     // No key came from it: until one does, the discovery
                     // document says where they are.
@@ -536,57 +548,63 @@ struct KeySet {
     keys: Vec<Value>,
 }
 
-/// The provider's keys for checking signatures, by id. A key that cannot
-/// be read, that is for encryption, that is too short, or that has no id,
-/// is left out.
+/// The provider's keys for checking signatures. Those for encryption, those
+/// that are too short and those that cannot be read are left out.
 async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String> {
     let set: KeySet = get_json(http, url).await?;
-    let mut published = set.keys.len();
-    let keys = set
-        .keys
-        .into_iter()
-        .filter_map(|key| serde_json::from_value::<Jwk>(key).ok())
-        .filter(|jwk| !matches!(jwk.common.public_key_use, Some(PublicKeyUse::Encryption)))
-        .filter(|jwk| {
-            let long_enough = is_long_enough(jwk);
-            if !long_enough {
-                published -= 1;
-                tracing::warn!(
-                    %url,
-                    "the identity provider publishes an RSA key shorter than {MIN_RSA_BITS} bits; \
-                     no token signed with it is accepted"
-                );
+    let mut fetched = Fetched {
+        keys: HashMap::new(),
+        unreadable: false,
+    };
+    for published in set.keys {
+        if published.get("use").and_then(Value::as_str) == Some("enc") {
+            continue;
+        }
+        match read_key(published) {
+            Ok((id, key)) => {
+                fetched.keys.insert(id, key);
             }
-            long_enough
-        })
-        .filter_map(|jwk| {
-            let algorithm = match jwk.common.key_algorithm {
-                Some(algorithm) => Some(
-                    Algorithm::try_from(algorithm)
-                        .ok()
-                        .filter(|a| ALGORITHMS.contains(a))?,
-                ),
-                None => None,
-            };
-            let key = Key {
-                decoding: DecodingKey::from_jwk(&jwk).ok()?,
-                algorithm,
-            };
-            Some((jwk.common.key_id?, key))
-        })
-        .collect();
-    Ok(Fetched { published, keys })
+            Err(Unusable::Unreadable) => fetched.unreadable = true,
+            Err(Unusable::TooShort) => tracing::warn!(
+                %url,
+                "the identity provider publishes an RSA key shorter than {MIN_RSA_BITS} bits; \
+                 no token signed with it is accepted"
+            ),
+        }
+    }
+    Ok(fetched)
 }
 
-/// Whether the key has the length that its algorithm needs. The JWT library
-/// takes shorter RSA keys; the other kinds of key have one length each.
-fn is_long_enough(jwk: &Jwk) -> bool {
-    let AlgorithmParameters::RSA(key) = &jwk.algorithm else {
-        return true;
+/// A key as the provider published it, with its id. The JWT library does
+/// not check how long an RSA key is; the other kinds have one length each.
+fn read_key(published: Value) -> Result<(String, Key), Unusable> {
+    let jwk: Jwk = serde_json::from_value(published).map_err(|_| Unusable::Unreadable)?;
+    let algorithm = match jwk.common.key_algorithm {
+        Some(algorithm) => Some(
+            Algorithm::try_from(algorithm)
+                .ok()
+                .filter(|a| ALGORITHMS.contains(a))
+                .ok_or(Unusable::Unreadable)?,
+        ),
+        None => None,
     };
-    URL_SAFE_NO_PAD
-        .decode(&key.n)
-        .is_ok_and(|modulus| bit_length(&modulus) >= MIN_RSA_BITS)
+    let decoding = DecodingKey::from_jwk(&jwk).map_err(|_| Unusable::Unreadable)?;
+    if let AlgorithmParameters::RSA(key) = &jwk.algorithm {
+        let modulus = URL_SAFE_NO_PAD
+            .decode(&key.n)
+            .map_err(|_| Unusable::Unreadable)?;
+        if bit_length(&modulus) < MIN_RSA_BITS {
+            return Err(Unusable::TooShort);
+        }
+    }
+    let id = jwk.common.key_id.ok_or(Unusable::Unreadable)?;
+    Ok((
+        id,
+        Key {
+            decoding,
+            algorithm,
+        },
+    ))
 }
 
 /// How many bits a number has, from its bytes, the highest first. Zeros in
@@ -1213,17 +1231,22 @@ mod tests {
         "cSXcD6D1Qo1-BIVgd0jFYDN5KHlzeUCRO1F9m4KvwmbCCuUARAsZosPT6c7aT2p2PttDbMNQ",
     ];
 
-    #[tokio::test]
-    async fn checks_rs256_signatures() {
-        let provider = FakeProvider::start().await;
-        provider.publish(json!({
+    /// The key with this modulus, as a provider publishes it.
+    fn rsa_key(modulus: &[&str]) -> Value {
+        json!({
             "kty": "RSA",
             "use": "sig",
             "alg": "RS256",
             "kid": "rsa-fixture",
-            "n": RS256_MODULUS.concat(),
+            "n": modulus.concat(),
             "e": "AQAB",
-        }));
+        })
+    }
+
+    #[tokio::test]
+    async fn checks_rs256_signatures() {
+        let provider = FakeProvider::start().await;
+        provider.publish(rsa_key(RS256_MODULUS));
         let tokens = OidcTokens::discover(OidcSettings {
             jwks_url: Some(provider.jwks_url()),
             ..OidcSettings::new("https://issuer.example", AUDIENCE)
@@ -1265,22 +1288,11 @@ mod tests {
         "RWiK9rlIRpoxi7twbuPmaAajzg05cguEHU2V0JQlB8UPkk7WifnP5-dorVba4Nc4zQDGzXSw",
     ];
 
-    fn short_key() -> Value {
-        json!({
-            "kty": "RSA",
-            "use": "sig",
-            "alg": "RS256",
-            "kid": "rsa-fixture",
-            "n": SHORT_KEY_MODULUS.concat(),
-            "e": "AQAB",
-        })
-    }
-
     #[tokio::test]
     async fn refuses_an_rsa_key_shorter_than_2048_bits() {
         let token = SHORT_KEY_TOKEN.concat();
         let provider = FakeProvider::start().await;
-        provider.publish(short_key());
+        provider.publish(rsa_key(SHORT_KEY_MODULUS));
         let tokens = OidcTokens::discover(OidcSettings {
             jwks_url: Some(provider.jwks_url()),
             ..OidcSettings::new("https://issuer.example", AUDIENCE)
@@ -1291,7 +1303,7 @@ mod tests {
         assert_eq!(verify(&tokens, &token).await, None);
 
         // The token's signature is good: only the key's length is wrong.
-        let key = serde_json::from_value(short_key()).unwrap();
+        let key = serde_json::from_value(rsa_key(SHORT_KEY_MODULUS)).unwrap();
         let key = DecodingKey::from_jwk(&key).unwrap();
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_audience(&[AUDIENCE]);
@@ -1308,10 +1320,31 @@ mod tests {
         assert!(verify(&tokens, &token).await.is_some());
 
         provider.withdraw_every_key();
-        provider.publish(short_key());
+        provider.publish(rsa_key(SHORT_KEY_MODULUS));
+        // As Keycloak does, beside its keys for signatures.
+        let mut for_encryption = rsa_key(RS256_MODULUS);
+        for_encryption["use"] = json!("enc");
+        for_encryption["alg"] = json!("RSA-OAEP");
+        provider.publish(for_encryption);
 
         assert_eq!(verify(&tokens, &token).await, None);
         assert_eq!(verify(&tokens, &SHORT_KEY_TOKEN.concat()).await, None);
+    }
+
+    #[tokio::test]
+    async fn keeps_its_keys_when_none_of_the_new_ones_can_be_read() {
+        let provider = FakeProvider::start().await;
+        let tokens = tokens(&provider)
+            .await
+            .with_key_timing(Duration::ZERO, Duration::ZERO);
+        let token = provider.token("ada");
+
+        provider.withdraw_every_key();
+        let mut unreadable = rsa_key(RS256_MODULUS);
+        unreadable["n"] = json!(format!("{}==", RS256_MODULUS.concat()));
+        provider.publish(unreadable);
+
+        assert!(verify(&tokens, &token).await.is_some());
     }
 
     #[test]
