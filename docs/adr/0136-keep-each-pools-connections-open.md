@@ -46,7 +46,7 @@ Each idle connection is then broken. Within 10 seconds, the server finds them: t
 
 Measured on 2026-12-25 on a debug build of `serve` at `93c707e`, with a pool of 10, against the first version at `844e7e1`, with the review's scripts: a proxy in front of Postgres that refused connections, or carried nothing, and Postgres refusing the database's connections (`CONNECTION LIMIT 0`, its sessions ended).
 
-| Outage | Readiness first answered after Postgres took connections again: before | now | 10 connections open again, now | `WARN`s now: the keeper's, sqlx's |
+| Outage | Readiness first answered after Postgres took connections again: before | now | 10 connections open again, now | `WARN`s at `93c707e`: the keeper's, sqlx's |
 |---|---|---|---|---|
 | Refused at the proxy, 30 s | 12.9 s | 0.09 s | 2.4 s | 1, 0 |
 | Refused at the proxy, 100 s | 43.9 s | 0.10 s | 2.4 s | 1, 0 |
@@ -54,7 +54,7 @@ Measured on 2026-12-25 on a debug build of `serve` at `93c707e`, with a pool of 
 | Refused by Postgres alone, 30 s | 14.3 s | 0.11 s | 3.5 s | 1, 0 |
 | Nothing carried, 60 s | 0.07 s | 0.09 s | 0.67 s | 1, 1 |
 
-The first version logged no `WARN`. In each run now, the keeper also logged an `INFO` with `closed=10` and the `INFO` that the pool holds its minimum again; sqlx's one `WARN`, where there was one, said that the pass that was opening a connection as Postgres took them again had waited 3.4 and 4.4 seconds for it, and sqlx logged nothing else at `INFO` or above. In the last run, the broken connections were found 7.5 seconds after the proxy stopped carrying anything, against 52.5 seconds before. A request that comes before the pass takes a broken connection: where Postgres ended it, sqlx gets an error and opens another; where the network carries nothing, the request waits 5 seconds and fails, as it would without this change.
+The first version logged no `WARN`. `93c707e` warned once for each failure; since `b84d3a1`, the keeper warns again while passes still find the pool short, once its last `WARN` is a minute old, so the 100-second outage would now log a second, which was not measured. In each run at `93c707e`, the keeper also logged an `INFO` with `closed=10` and the `INFO` that the pool holds its minimum again; sqlx's one `WARN`, where there was one, said that the pass that was opening a connection as Postgres took them again had waited 3.4 and 4.4 seconds for it, and sqlx logged nothing else at `INFO` or above. In the last run, the broken connections were found 7.5 seconds after the proxy stopped carrying anything, against 52.5 seconds before. A request that comes before the pass takes a broken connection: where Postgres ended it, sqlx gets an error and opens another; where the network carries nothing, the request waits 5 seconds and fails, as it would without this change.
 
 With a request held up through a partition, as in `a_pool_in_use_lends_every_free_place_soon_after_a_partition` and the second review's experiment, a pool of 6 at `a22ad84`, the second version, held 6 connections with 1 idle 10 seconds after the network carried new connections again, and lent 1 of its 5 free places at once in each of three rounds; now it lends 5 of 5 in each round, the sixth place being the held-up request's.
 

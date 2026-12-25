@@ -467,7 +467,6 @@ impl Resources {
 /// was said (ADR 0136). sqlx logs nothing of the connections that this
 /// closes; what it logs otherwise, [`Resources::keep_minimums`] says.
 async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Shortfall) {
-    let now = tokio::time::Instant::now();
     // Said as soon as it is known: opening may then take as long again.
     let asked = database::close_unanswering(pool).await;
     say_closed(variable, asked.closed);
@@ -476,6 +475,9 @@ async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Shortfall) {
     let asked_each = asked.answered + asked.closed > 0;
     let (also, pass) = database::open_minimum_closing(pool, minimum, asked_each).await;
     say_closed(variable, also.closed);
+    // Taken as the pass ends, which may be many seconds after it began, so
+    // that the warnings that passes log are a minute apart at least.
+    let now = tokio::time::Instant::now();
     match pass {
         Pass::Holds => {
             if short.ends(now) {
@@ -575,7 +577,7 @@ fn say_closed(variable: &str, closed: u32) {
             closed,
             "idle connections of the pool gave no answer within 5 seconds, as when Postgres has \
              restarted or failed over, or the network to it is down: they are closed, and the \
-             pool opens others in their place at once, or warns that it cannot"
+             pool opens others in their place at once, or logs that it cannot"
         );
     }
 }
@@ -1319,10 +1321,10 @@ mod tests {
     }
 
     /// A pass that finds the pool short 10 seconds after the keeper last
-    /// warned of it, as it did again a minute into the failure, logs only at
-    /// `DEBUG`, and keeps that warning's record (ADR 0136).
+    /// warned of it, as it did again a minute into the failure, logs nothing
+    /// at `INFO` or above, and keeps that warning's record (ADR 0136).
     #[tokio::test(flavor = "current_thread")]
-    async fn a_pass_that_finds_the_pool_short_within_a_minute_of_the_last_warning_logs_at_debug() {
+    async fn a_pass_that_finds_the_pool_short_within_a_minute_of_the_last_warning_does_not_warn() {
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let pool = refusing(2).await;
