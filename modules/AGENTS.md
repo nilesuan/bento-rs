@@ -8,7 +8,7 @@ Copy from the examples: `orders` shows private data, ownership, and policies wit
 
 ```text
 modules/<module>/
-  contracts/             what the module offers others: traits and plain data, used only by server's bridges (optional)
+  contracts/             what the module offers others: traits and plain data, used only by bridges (optional)
   domain/                entities, value objects, domain errors and their codes, ports (traits),
                          authorization.rs (actions, resources, condition keys: MODULE_ACCESS),
                          features.rs (the features it is releasing: FEATURES; optional),
@@ -53,30 +53,30 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 ## Add an action or a policy
 
 1. Declare the action in the checking module's `domain/src/authorization.rs` (`pub const EXPORT_ORDERS: Action = Action::new("orders:ExportOrders");`), add it to `MODULE_ACCESS.actions`, ask for it in the use case, and add its row to `server/tests/api/refusals.rs`: CI fails without one. A new kind of resource goes in `resource_types`, with a function that names one with `kernel::urn`; a new fact that policies may test goes in `condition_keys`.
-2. To let users do it by default, allow it in a built-in policy: a JSON file in `domain/policies/`, listed in `MODULE_ACCESS.policies` with the roles it is attached to (`attach_to`). Every signed-in user holds `authenticated`, every service account `service`, and callers without a token `anonymous`. The next startup installs the change. Admins hold `AdministratorAccess`, which allows everything.
+2. To let users do it by default, allow it in a built-in policy: a JSON file in `domain/policies/`, listed in `MODULE_ACCESS.policies` with the roles it is attached to (`attach_to`), whose `revision` goes up by one. Every signed-in user holds `authenticated`, every service account `service`, and callers without a token `anonymous`. The next startup installs the change. Admins hold `AdministratorAccess`, which allows everything.
 3. The rest is run-time data: admins write policies, roles and groups, and say who holds them, through the API ([its routes](../docs/architecture.md#http-surface)). Changes apply from the caller's next request.
 
 ## Put a feature behind a flag
 
-1. **Declare it** in the module's `domain/src/features.rs`, and add it to `FEATURES`: `pub const EXPORT_ORDERS: Feature = Feature::new("orders:ExportOrders", "What turning it on changes.");`. A module's first feature also needs `pub mod features;` in `domain/src/lib.rs`, and its `FEATURES` in `feature_catalog()` in `server/src/modules.rs`.
-2. **Ask in the use case**, never in a handler, resolver or adapter. The use case takes `features: Arc<dyn FeatureFlags>`, which `server` passes to the module's `<Module>UseCases::new`, and starts with `self.features.require(actor, EXPORT_ORDERS).await?`. To change only part of what it does, branch on `self.features.is_on(actor, EXPORT_ORDERS).await`, and leave the code for off as it was.
+1. **Declare it** in the module's `domain/src/features.rs`, and add it to `FEATURES`: `pub const EXPORT_ORDERS: Feature = Feature::new("orders:ExportOrders", "What turning it on changes.");`. A module's first feature also needs `pub mod features;` in `domain/src/lib.rs`, and `.features(…)` in the `Manifest` of its file in `server/src/`.
+2. **Ask in the use case**, never in a handler, resolver or adapter. The use case takes `features: Arc<dyn FeatureFlags>`, which that file passes to the module's `<Module>UseCases::new`, as `host.features`, and starts with `self.features.require(actor, EXPORT_ORDERS).await?`. To change only part of what it does, branch on `self.features.is_on(actor, EXPORT_ORDERS).await`, and leave the code for off as it was.
 3. **Test both sides** with `kernel::testing::FakeFeatures`, and end to end, where an admin turns the feature on first, as [testing](../docs/testing.md#writing-tests) says.
 4. **Release it** at run time: an admin sets who it is on for, such as a few users, then a share of them all, then everyone ([rollouts](../docs/architecture.md#rollouts)).
 5. **Remove it** once it is on for everyone and has proved itself: delete the feature and its checks, and keep the code for on. Its name stays retired.
 
 ## Run work in the background
 
-Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is declared in the module's `domain/src/jobs.rs`, in `JOBS`, and its handler, a `kernel::JobHandler` in the application layer, is listed in `<Module>UseCases::job_handlers()`. A handler is idempotent, since a job can run twice, and returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills the job at once. A payload holds ids and values, never secrets. Whatever the queue, count on neither order nor a single run. The steps, with code and tests: [the guide](../docs/guides/run-work-in-the-background.md).
+Never `tokio::spawn` work from a use case: queue a job, once the change it follows is saved. Its kind is declared in the module's `domain/src/jobs.rs`, in `JOBS`, and its handler, a `kernel::JobHandler` in the application layer, is listed in `<Module>UseCases::job_handlers()`: the module's file in `server/src/` gives both, with `Manifest::jobs` and `Parts::job_handlers`. A handler is idempotent, since a job can run twice, and returns `Internal` only for what may pass, and `AppError::too_many_requests` to run later with no try counted: any other error kills the job at once. A payload holds ids and values, never secrets. Whatever the queue, count on neither order nor a single run. The steps, with code and tests: [the guide](../docs/guides/run-work-in-the-background.md).
 
 ## Erase a deleted user
 
-A module with users' data has an idempotent `kernel::UserEraser` in `server`'s `erasers` ([guide](../docs/guides/add-a-module.md#6-erase-a-deleted-users-data)).
+A module with users' data gives `server` an idempotent `kernel::UserEraser`, with `Parts::user_eraser` ([guide](../docs/guides/add-a-module.md#6-erase-a-deleted-users-data)).
 
 ## Add or swap an adapter
 
 1. Implement the port in `infrastructure/src/<adapter>.rs`, and export it from `lib.rs` ([those that swap today](../docs/architecture.md#swapping-an-adapter)).
 2. Add it to the port's contract (rule 12): one more line in `kernel::contract_tests!`, with the attributes it needs (for a service, [its integration's](../docs/testing.md#writing-tests) name and `#[ignore]`) and its constructor. It may replace the others once it passes every check.
-3. Choose it in `server` (rule 5). Add its settings to `platform::config` and `.env.example`.
+3. Choose it in the module's file in `server/src/`, and read its settings there, with `host.settings("ORDERS")`; for a module of Bento's own, in `framework` (rule 5), with its settings in `platform::config`. Add them to `.env.example`.
 4. Keep nothing in a Postgres session: a pooler shares it ([ADR 0113](../docs/adr/0113-size-each-database-pool-and-run-behind-a-pooler.md)).
 
 ## Cache something
@@ -85,8 +85,8 @@ Follow [the guide](../docs/guides/cache-what-a-module-reads.md): wrap the port i
 
 ## Add a module
 
-`cargo xtask new-module <module>` writes one, tested and wired into `server`. Make it yours as [the guide](../docs/guides/add-a-module.md) says. If it needs another module, give it a port and a bridge (rule 3).
+`cargo xtask new-module <module>` writes one, tested, and the file that plugs it into `server`. Make it yours as [the guide](../docs/guides/add-a-module.md) says. If it needs another module, give it a port and a bridge (rule 3).
 
 ## Record what happens
 
-Record with `tracing`, in any layer: events, and spans with `#[tracing::instrument(name = "…", skip_all, fields(…))]`. Never call a vendor's SDK, such as Sentry's: `platform::telemetry` decides where it goes. Metrics use OpenTelemetry's API, in adapters and `server` only, with attributes of few values. Never record a secret or personal data. Span and metric names are promised: [list new ones](../docs/guides/observability.md#record-your-own).
+Record with `tracing`, in any layer: events, and spans with `#[tracing::instrument(name = "…", skip_all, fields(…))]`. Never call a vendor's SDK, such as Sentry's: `platform::telemetry` decides where it goes. Metrics use OpenTelemetry's API, in adapters, `framework` and `server` only, with attributes of few values. Never record a secret or personal data. Span and metric names are promised: [list new ones](../docs/guides/observability.md#record-your-own).

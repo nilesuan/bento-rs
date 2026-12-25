@@ -30,14 +30,14 @@ use kernel::{AppError, ModuleAccess, NewJob, TimeDelta};
 use serde_json::json;
 use utoipa_axum::router::OpenApiRouter;
 
-use app::{bento, start, try_start};
+use app::{a_program, start, try_start};
 use library::{BooksOnLoan, Counter, Loans, Shelf, TAKE_STOCK};
 
 /// Its routes and its fields are the program's, with their entries in the
 /// OpenAPI document, and its own policy says who may use them.
 #[tokio::test]
 async fn a_module_serves_rest_and_graphql_to_whom_its_policy_allows() {
-    let program = bento().module(Loans::default()).build();
+    let program = a_program().module(Loans::default()).build();
     let app = start(&program).await;
     let ada = app.sign_up("ada").await;
     let bob = app.sign_up("bob").await;
@@ -70,7 +70,7 @@ async fn a_module_serves_rest_and_graphql_to_whom_its_policy_allows() {
 
 #[tokio::test]
 async fn a_modules_feature_is_off_until_an_admin_turns_it_on() {
-    let program = bento().module(Loans::default()).build();
+    let program = a_program().module(Loans::default()).build();
     let app = start(&program).await;
     let ada = app.sign_up("ada").await;
     app.borrow_book(Some(&ada), "Emma").await;
@@ -92,7 +92,7 @@ async fn a_modules_feature_is_off_until_an_admin_turns_it_on() {
 /// and the module's own settings through the host.
 #[tokio::test]
 async fn a_modules_job_sends_an_email_of_its_own() {
-    let program = bento().module(Loans::default()).build();
+    let program = a_program().module(Loans::default()).build();
     let variables = [
         ("LOANS_DAYS", "7"),
         ("LOANS_DESK", "Your friends at Main St"),
@@ -120,7 +120,7 @@ async fn a_modules_job_sends_an_email_of_its_own() {
 
 #[tokio::test]
 async fn a_modules_wrong_setting_stops_the_start_and_is_named() {
-    let program = bento().module(Loans::default()).build();
+    let program = a_program().module(Loans::default()).build();
 
     let err = try_start(&program, &[("LOANS_DAYS", "a week")])
         .await
@@ -140,7 +140,7 @@ async fn a_module_limits_how_many_of_its_jobs_run_at_once() {
     let loans = Loans {
         shelf: shelf.clone(),
     };
-    let app = start(&bento().module(loans).build()).await;
+    let app = start(&a_program().module(loans).build()).await;
     for _ in 0..2 {
         app.enqueue(NewJob::new(TAKE_STOCK, &()).unwrap()).await;
     }
@@ -156,7 +156,7 @@ async fn a_deleted_users_data_in_the_module_goes_with_them() {
     let loans = Loans {
         shelf: shelf.clone(),
     };
-    let app = start(&bento().module(loans).build()).await;
+    let app = start(&a_program().module(loans).build()).await;
     let ada = app.sign_up("ada").await;
     let bob = app.sign_up("bob").await;
     app.borrow_book(Some(&ada), "Emma").await;
@@ -174,7 +174,7 @@ async fn a_deleted_users_data_in_the_module_goes_with_them() {
 
 #[tokio::test]
 async fn a_modules_records_are_in_the_admins_one_list() {
-    let program = bento().module(Loans::default()).build();
+    let program = a_program().module(Loans::default()).build();
     let app = start(&program).await;
     let ada = app.sign_up("ada").await;
     app.borrow_book(Some(&ada), "Emma").await;
@@ -191,7 +191,7 @@ async fn a_modules_records_are_in_the_admins_one_list() {
 
 #[tokio::test]
 async fn a_modules_old_rows_are_swept_with_the_rest() {
-    let program = bento().module(Loans::default()).build();
+    let program = a_program().module(Loans::default()).build();
     let app = start(&program).await;
     let ada = app.sign_up("ada").await;
     app.borrow_book(Some(&ada), "Emma").await;
@@ -210,7 +210,7 @@ async fn a_module_seeds_something_for_each_customer() {
     let loans = Loans {
         shelf: shelf.clone(),
     };
-    let app = start(&bento().module(loans).build()).await;
+    let app = start(&a_program().module(loans).build()).await;
 
     let addresses = framework::seed(&app.modules, "a password for all of them")
         .await
@@ -223,7 +223,7 @@ async fn a_module_seeds_something_for_each_customer() {
 /// A module that needs another of the project's asks for its contract.
 #[tokio::test]
 async fn a_module_uses_what_one_listed_before_it_offers() {
-    let program = bento().module(Loans::default()).module(Counter).build();
+    let program = a_program().module(Loans::default()).module(Counter).build();
     let app = start(&program).await;
     let ada = app.sign_up("ada").await;
 
@@ -253,8 +253,8 @@ impl Module for Rival {
 #[tokio::test]
 async fn a_contract_that_nobody_offers_before_or_two_offer_stops_the_start() {
     let loans = Loans::default;
-    let too_late = bento().module(Counter).module(loans()).build();
-    let twice = bento().module(loans()).module(Rival).build();
+    let too_late = a_program().module(Counter).module(loans()).build();
+    let twice = a_program().module(loans()).module(Rival).build();
 
     for (program, reason) in [
         (
@@ -312,14 +312,14 @@ async fn a_name_that_cannot_be_used_stops_the_start() {
         )
     };
     let named = |name| {
-        let program = bento().module(Named(name, name)).build();
+        let program = a_program().module(Named(name, name)).build();
         (program, format!("a module is called {name:?}: "))
     };
-    let users = bento().module(Named("users", "users"));
-    let twice = bento()
+    let users = a_program().module(Named("users", "users"));
+    let twice = a_program()
         .module(Named("loans", "loans"))
         .module(Named("loans", "loans"));
-    let of_another = bento().module(Named("loans", "lending"));
+    let of_another = a_program().module(Named("loans", "lending"));
 
     for (program, reason) in [
         called(""),
@@ -388,7 +388,7 @@ impl SignOut {
 async fn a_graphql_field_that_two_modules_give_stops_the_start() {
     let titles = |name| Giving::<Titles, NoFields>(name, PhantomData);
     let signs_out = Giving::<NoFields, SignOut>("loans", PhantomData);
-    let twice = bento().module(titles("loans")).module(titles("sales"));
+    let twice = a_program().module(titles("loans")).module(titles("sales"));
 
     for (program, reason) in [
         (
@@ -397,7 +397,7 @@ async fn a_graphql_field_that_two_modules_give_stops_the_start() {
              gives it already: call one of them something else",
         ),
         (
-            bento().module(signs_out).build(),
+            a_program().module(signs_out).build(),
             "the loans module gives GraphQL's Mutation the field signOut, which another module \
              gives it already: call one of them something else",
         ),
@@ -453,7 +453,7 @@ fn librarian(host: MailerHost) -> anyhow::Result<Arc<dyn IdentityMailer>> {
 /// the project's.
 #[tokio::test]
 async fn the_project_writes_the_emails_that_verify_an_address_and_reset_a_password() {
-    let program = bento().identity_mailer(librarian).build();
+    let program = a_program().identity_mailer(librarian).build();
     let variables = [("MAIL_SIGNATURE", "The librarian")];
     let app = try_start(&program, &variables).await.expect("it starts");
     app.sign_up("ada").await;
@@ -496,7 +496,7 @@ async fn the_project_adds_a_route_and_a_layer_around_the_whole_api() {
         response.headers_mut().insert("x-served-by", mark);
         response
     }
-    let program = bento()
+    let program = a_program()
         .router(|router| {
             router
                 .route("/webhooks/returned", post(|| async { "Thank you." }))
@@ -530,7 +530,7 @@ async fn the_project_limits_the_requests_to_a_route() {
         per_address: 0,
         window: Duration::from_secs(60),
     };
-    let program = bento()
+    let program = a_program()
         .module(Loans::default())
         .route_limits([limit])
         .build();
@@ -551,11 +551,11 @@ async fn the_project_limits_the_requests_to_a_route() {
 /// access module's own tests show what becomes of them.
 #[test]
 fn the_project_retires_the_policies_of_a_module_that_is_gone() {
-    let gone = bento().retired_policies(["LoansSelfService"]).build();
+    let gone = a_program().retired_policies(["LoansSelfService"]).build();
     let catalog = gone.catalog().expect("a valid catalog");
     assert_eq!(catalog.retires("LoansSelfService"), Some(u32::MAX));
 
-    let still_there = bento()
+    let still_there = a_program()
         .module(Loans::default())
         .retired_policies(["LoansSelfService"])
         .build();

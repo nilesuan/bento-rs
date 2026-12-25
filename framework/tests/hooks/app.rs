@@ -27,7 +27,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 /// The program, before it is given modules and hooks.
-pub fn bento() -> Bento {
+pub fn a_program() -> Bento {
     Bento::new(Service {
         name: "my-library",
         version: "1.2.3",

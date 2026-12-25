@@ -9,7 +9,7 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
 
   Changing any of these needs an ADR.
 - **The facts about the caller come from here.** `PolicyAuthorizer` sets `principal:Id`, `principal:Role`, `principal:Group`, `request:CurrentTime` and `request:SourceIp` itself, so no request can forge them. A module's own condition keys come from its use case.
-- **`server` makes the authorizer**, a `PolicyAuthorizer` inside one that counts denials, and gives it to every module, this one included ([ADR 0133](../../docs/adr/0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md)).
+- **`framework` makes the authorizer**, a `PolicyAuthorizer` inside one that counts denials, and gives it to every module, this one included ([ADR 0133](../../docs/adr/0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md)).
 - **A policy is checked when it is written** (`Catalog::validate`).
   - An action, resource type or condition key that no module declares is an error, not a statement that never applies, which matters most in a `Deny`.
   - Never loosen the catalog to accept a document. Fix the document, or declare the name in its module.
@@ -19,7 +19,7 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
 - **Built-in roles and policies come from the code.** `InstallBuiltIns` runs at startup:
   - it creates what is missing, with its attachments in one transaction, and updates what changed;
   - servers may start at once, so a start writes with `install`, `sync` and `retire`, never `save`: each is refused, or does nothing, once what was read has changed, and the start reads it again ([ADR 0122](../../docs/adr/0122-read-a-built-in-again-when-another-server-wrote-it-first.md));
-  - it retires only what the code names, never to be reused ([ADR 0032](../../docs/adr/0032-retire-built-ins-by-name.md)): a policy in `RETIRED_BUILT_IN_POLICIES` (`server/src/modules.rs`) is detached everywhere and deleted, a role in `RETIRED_ROLES` kept as an ordinary one. What it neither ships nor retires, or later revisions wrote, stays;
+  - it retires only what the code names, never to be reused ([ADR 0032](../../docs/adr/0032-retire-built-ins-by-name.md)): a policy that its module's `retired_policies` lists, or `Bento::retired_policies` for a module that is gone, is detached everywhere and deleted, a role in `RETIRED_ROLES` kept as an ordinary one. What it neither ships nor retires, or a later revision of its module wrote, stays;
   - it attaches a built-in policy to its `attach_to` roles only when it creates one of them, so what an admin detached stays detached;
   - admins cannot write a policy under a built-in name (`access.built_in_policy`).
 - **Changes apply from the caller's next request.** Never cache a decision: it could outlive a removed permission.
