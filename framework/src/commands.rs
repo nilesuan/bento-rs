@@ -325,13 +325,16 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
     }
     // Before readiness can say yes, and before any request: a flood that
     // keeps the cores busy leaves no time to open them later (ADR 0136).
-    if command.keeps_connections_open() {
+    let keeping = if command.keeps_connections_open() {
         resources
             .open_minimums()
             .await
             .context("opening the connections that each database pool keeps open")?;
-        tokio::spawn(resources.keep_minimums());
-    }
+        // It logs the end of each pool's task, which only a panic ends.
+        Some(tokio::spawn(resources.keep_minimums()))
+    } else {
+        None
+    };
 
     // Once, as a command that uses the list of revoked tokens starts.
     if command.uses_revoked_tokens() {
@@ -425,7 +428,11 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
             // `serve` before its workers, or anything else, start.
             let request_limits = request_limits(program, config, &resources).await?;
             let modules = modules(program, config, &resources, &command).await?;
-            serve(modules, Arc::new(resources), config, request_limits).await
+            let served = serve(modules, Arc::new(resources), config, request_limits).await;
+            if let Some(keeping) = keeping {
+                keeping.abort();
+            }
+            served
         }
         Command::Work => {
             let modules = modules(program, config, &resources, &command).await?;
