@@ -211,6 +211,15 @@ impl FakeProvider {
             .clone()
     }
 
+    /// The key it signs with, as its key set publishes it.
+    pub fn key_jwk(&self) -> Value {
+        self.state()
+            .keys
+            .last()
+            .expect("the provider has a key")
+            .jwk()
+    }
+
     /// Publishes a new key and signs with it from now on. The old ones stay
     /// published.
     pub fn rotate_key(&self) {
