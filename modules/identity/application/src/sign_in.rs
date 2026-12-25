@@ -67,7 +67,7 @@ impl SignIn {
             credentials: ports.credentials.clone(),
             passwords: ports.passwords.clone(),
             clock: ports.clock.clone(),
-            attempts: Attempts::new(ports.attempts.clone(), limits),
+            attempts: Attempts::new(ports.attempts.clone(), ports.clock.clone(), limits),
             refusals: QuietPeriods::new(ports.clock.clone()),
             sessions: SessionIssuer::new(ports, settings),
         }

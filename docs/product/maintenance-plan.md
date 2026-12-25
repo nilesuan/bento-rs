@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-04 |
+| Last reviewed | 2026-12-25, for how a vulnerability is handled; 2026-12-04, in full |
 | Review trigger | At each release, when a supported version reaches its end of life, and when a vulnerability is reported |
 | Related work | [Risks](risks.md), [known issues](known-issues.md), [technical debt](tech-debt.md), [SECURITY.md](../../SECURITY.md), [changelog](../../CHANGELOG.md), [AI-assisted delivery](ai-assisted-delivery.md) |
 
@@ -53,10 +53,11 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
   - a pull request with its CI checks passing and the definition of done met ([AGENTS.md](../../AGENTS.md#definition-of-done));
   - reviewed before it merges;
   - an entry in the [changelog](../../CHANGELOG.md)'s unreleased section.
-- **An urgent change, such as a vulnerability:**
-  1. fix it in a private fork, opened from the GitHub security advisory;
-  2. release it;
-  3. publish the advisory, with the affected releases and what each project must change.
+- **An urgent change, such as a vulnerability,** in the order that the Maintainer decided on 2026-12-23, while nobody is known to run bento-rs:
+  1. fix it on `main` at once, in an ordinary, public pull request, where the required checks run. They do not run in an advisory's private fork;
+  2. record it in the [known issues](known-issues.md), and in the changelog, with what each project must change;
+  3. release it. The answers behind the OpenSSF Best Practices badge promise that a vulnerability of medium severity or more is not public for over 60 days without a release that fixes it ([schedule](#maintenance-schedule));
+  4. publish the advisory, with the affected releases, the one that fixes it, what each project must change, and who found it, unless they would rather not be named. Add it to the [register](#vulnerability-and-security-operations-loop).
 - **Projects are not updated by a release.** They copy the template, so every fix's changelog entry says what a project must port: the files and the change ([ASM-08](assumptions.md)).
 - **Rollback:** revert the commit. A release is a tag, so a bad release is followed by a fixed one rather than deleted.
 
@@ -113,8 +114,8 @@ This section is also the internal record behind [SECURITY.md](../../SECURITY.md)
   - an issue that asks for a contact, without details, for those who cannot use it.
 - **Owner:** Maintainer, with no backup.
 - **Applicability:** a report is assessed against the template's code and dependencies. A report about a project made from the template belongs to that project, and a report about a dependency to its maintainers.
-- **Deadlines:** none are promised in public. Internal targets are pending the maintainer's decision.
-- **Fixing:** in a private fork from the advisory. The advisory and the changelog then name the affected releases and what projects must change.
+- **Deadlines:** one is public. The answers behind the OpenSSF Best Practices badge say that no vulnerability of medium severity or more stays public for over 60 days with no release that fixes it ([schedule](#maintenance-schedule)). No response time is promised. Internal targets are pending the maintainer's decision.
+- **Fixing:** in public, on `main`, as [Change handling](#change-handling) says. GitHub turns a report that is accepted into the draft of its advisory, whose text everyone can read once it is published: write that text anew first, without the reporter's contact details or anything else that they want left out ([SECURITY.md](../../SECURITY.md#disclosure-and-credit)). The advisory and the changelog then name the affected releases and what projects must change.
 - **Exceptions:** recorded in [known issues](known-issues.md).
 - **Dependencies:** Dependabot's alerts and security updates are on for `main`, and there were no alerts on 2026-12-04. Since #115, CI's Dependencies job checks crates against RustSec's advisories on each push to a branch whose changes since it left `main` can affect a package, and on each push to `main` ([risks](risks.md), RISK-05). Every Monday, [`rescan.yml`](../../.github/workflows/rescan.yml) checks `main`'s crates against RustSec's advisories, and scans the newest release's image with Grype, as its release did. GitHub notifies the maintainer of a failed run, and each vulnerability with a fix in the image is an alert in code scanning, under the category `released-image` ([ADR 0066](../adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)).
 - **Secrets:** GitHub's secret scanning and push protection are on, for the patterns that GitHub knows. Since #157, CI's Secrets job scans every commit of each push with Betterleaks, whose rules also find private keys, passwords in URLs and credentials beside a name, and [CONTRIBUTING.md](../../CONTRIBUTING.md#keep-secrets-out-of-commits) installs the same scan as a pre-commit hook ([ADR 0061](../adr/0061-scan-every-commit-for-secrets-with-betterleaks.md)).
@@ -145,11 +146,11 @@ This section is also the internal record behind [SECURITY.md](../../SECURITY.md)
 
 The first five advisories (KI-27) each name 0.1.0 as affected (`<= 0.1.0`) and, since 2026-12-23, 0.2.0 as patched, and say that the fix is on `main`, at its commit, and released in 0.2.0; each fix's entry in [0.2.0's section of the changelog](../../CHANGELOG.md#020---2026-12-23) says what a project made from 0.1.0 must change. The five below them — GHSA-3pwc-g5qg-chcr, GHSA-cwx3-gmf8-v3hc, GHSA-xqv5-5mvh-x7qw, GHSA-5jj8-683x-9c37 and GHSA-95h5-w62p-6qjw — were found by a follow-up review, and all affect 0.2.0: the last four affect 0.1.0 too, in code that 0.2.0 did not change, while GHSA-3pwc-g5qg-chcr defeats the limit that 0.2.0 added. Each fix reached `main` through a public pull request before a release held it, as the Maintainer decided on 2026-12-23, and is in 0.3.0 ([KI-29](known-issues.md#known-issues), KI-33, KI-34, KI-32 and KI-31, in the same order). Each was published on 2026-12-25, with 0.3.0 as patched; each fix's entry in [0.3.0's section of the changelog](../../CHANGELOG.md#030---2026-12-25) says what a project must change to get it. KI-37, KI-39, KI-42 and KI-44, bugs that 0.1.0 and 0.2.0 have too, and KI-40, a weakness of both, were fixed on `main` the same way, as the Maintainer decided that day, and have the last five advisories, published on 2026-12-25. No CVE was requested.
 
-These five did not follow [Change handling](#change-handling)'s order, which is [SECURITY.md](../../SECURITY.md)'s too: fixed in private, released, then published.
+The first five did not follow the order that [Change handling](#change-handling) and [SECURITY.md](../../SECURITY.md) gave then: fixed in private, released, then published.
 - **Fixing:** GitHub runs no checks in an advisory's temporary private fork, so each fix written there was landed on `main` through a public pull request instead, where the required checks ran before it merged. All four fixes reached `main` that way, so each, with its changelog entry, was public before the advisories.
 - **Publishing:** on 2026-12-15, the maintainer asked for every advisory to be fixed on `main` and its temporary private fork deleted. Publishing an advisory deletes its fork, so the five were published once the four fixes were on `main`, before any release held them.
 - **Releasing:** on 2026-12-15, the maintainer decided to release the fixes as 0.2.0, once #150, #175 and #182 had merged, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28's weaknesses still open then ([status](status.md#boundary-decision-and-updates)). It is a minor, not a patch of 0.1.0, which is how [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md) ships a vulnerability's fix: releases are tagged on `main`, which also holds changes since 0.1.0 that make a project rework its code. It was released on 2026-12-23. The vulnerabilities found in 0.2.0 are fixed in 0.3.0, a minor for the same reason, which the maintainer decided on 2026-12-24 to release, and which was released on 2026-12-25. What a flood can still do, [KI-45 and KI-46](known-issues.md#known-issues), is not; #381 fixes KI-46 on `main`, in no release yet.
-- **Pending, the Maintainer's decision:** whether this plan and SECURITY.md change their order or keep to it next time. Until then, both stay as they are.
+- **The order since:** on 2026-12-23, the Maintainer decided that, while nobody is known to run bento-rs, every problem is fixed at once and in public. The fixes in 0.3.0 were, and this plan and SECURITY.md say so since 2026-12-25.
 
 ## Operational review cycles
 

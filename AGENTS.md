@@ -109,3 +109,4 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - Record a secret or personal data in a log, a span or a metric: it reaches every backend.
 - Spawn a task from a use case or a handler for work that must happen: queue a job.
 - Mix unrelated changes in one pull request.
+- Do what [waits for the maintainer](GOVERNANCE.md) unasked.

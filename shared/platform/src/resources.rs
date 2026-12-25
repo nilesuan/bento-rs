@@ -128,8 +128,8 @@ pub enum ResourceError {
         "{variable} names a server that did not prove over TLS who it is: {cause}. For a \
          certificate that an authority of your own signed, add \
          sslmode=verify-full&sslrootcert=<its file> to the URL. On a network that you trust \
-         with the password and the data, sslmode=require takes any certificate, and \
-         sslmode=disable a server without TLS"
+         with the password and the data, sslmode=require takes a certificate from anyone, \
+         for any name, and sslmode=disable a server without TLS"
     )]
     Unproven {
         variable: String,
