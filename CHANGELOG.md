@@ -63,6 +63,10 @@ Projects copy the template rather than depend on it, so they receive no change b
 
   A project takes the ZAP step of `.github/workflows/dast.yml`.
 
+- **The page on policies left out what can make one allow more than it seems to** ([what they may do](docs/architecture.md#what-they-may-do)): `files:ContentType` is the type that the uploader gives, and nothing checks the content against it. A condition with `ForAllValues:`, or with a negated operator and no prefix, such as `NotIpAddress`, holds when the request lacks its key. And a statement with a variable that the request lacks, such as `${principal:Id}` for an anonymous caller, never applies, a `Deny` included. The page now says so.
+
+  Nothing in the server changes. A project that has written policies with any of these reads them again.
+
 ### Security
 
 - **The token of an emailed link no longer reaches the web app's server** (#416, [ADR 0138](docs/adr/0138-put-the-token-of-an-emailed-link-after-the-hash.md)): the links that confirm an address and reset a password held their token in the query string, `/reset-password?token=…`. A browser sends that to the web app's server as it opens the link, and again in the `Referer` of what the page loads from there. So the logs of that server, and of a CDN or a proxy in front of it, kept the token, and so could analytics. Whoever read a reset link's there within the hour, before its user had set a new password, could set one. 0.1.0, 0.2.0 and 0.3.0 all have this. The links now hold the token after a `#`, `/reset-password#token=…`, which no browser sends to a server. The API is the same.

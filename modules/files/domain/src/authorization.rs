@@ -20,7 +20,8 @@ pub const DELETE_FILE: Action = Action::new("files:DeleteFile");
 /// Who owns the file, whose files are listed, or who uploads one.
 /// `"${principal:Id}"` in a condition means the caller.
 pub const OWNER_ID: ConditionKey = ConditionKey::new("files:OwnerId");
-/// The file's media type without parameters, lowercased: `image/png`.
+/// The file's media type without parameters, lowercased: `image/png`. It is
+/// the type that the uploader gives: nothing checks the content against it.
 pub const CONTENT_TYPE: ConditionKey = ConditionKey::new("files:ContentType");
 /// The size of the file's content, in bytes, for the `Numeric…` operators.
 pub const SIZE: ConditionKey = ConditionKey::new("files:Size");
