@@ -16,6 +16,7 @@
 //!   down to any folder fit in that, together.
 
 use std::{
+    ffi::OsStr,
     fs,
     path::{Component, Path},
 };
@@ -33,9 +34,14 @@ const IMPORT: &str = "@AGENTS.md";
 /// root to the folder it works in (`project_doc_max_bytes`).
 pub const BUDGET: usize = 32 * 1024;
 
-/// Folders that hold no instructions of this repository's: what git and
-/// the build write.
+/// Folders that hold none of the repository's files, wherever they are: what
+/// git and the build write.
 const SKIPPED: &[&str] = &[".git", "target", "node_modules"];
+
+/// The folder at the root where a server that runs from the checkout keeps
+/// what people upload (`FILES_LOCAL_DIR`). Only the user that it runs as can
+/// read it, who need not be the one who runs the checks.
+const UPLOADS: &str = "data";
 
 /// An instruction file: its path from the root, with `/` between folders,
 /// and its text.
@@ -93,7 +99,7 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<File>, unreadable: &mut Vec<
         };
         if kind.is_dir() {
             let another_checkout = entry.path().join(".git").exists();
-            if !SKIPPED.contains(&name.as_str()) && !another_checkout {
+            if !skipped(&relative) && !another_checkout {
                 collect(root, &relative, files, unreadable);
             }
         } else if kind.is_file() && (name == AGENTS || name == CLAUDE) {
@@ -106,6 +112,13 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<File>, unreadable: &mut Vec<
             }
         }
     }
+}
+
+/// Whether `dir`, a folder's path from the root, holds none of the
+/// repository's files.
+pub(crate) fn skipped(dir: &Path) -> bool {
+    let name = dir.file_name().and_then(OsStr::to_str);
+    dir == Path::new(UPLOADS) || name.is_some_and(|name| SKIPPED.contains(&name))
 }
 
 fn could_not_read(path: &Path, err: &std::io::Error) -> String {
@@ -533,11 +546,13 @@ mod tests {
     }
 
     #[test]
-    fn reading_skips_build_output_and_other_checkouts() {
+    fn reading_skips_build_output_uploads_and_other_checkouts() {
         let fixture = crate::Fixture::new();
         fixture.write("AGENTS.md", "root");
         fixture.write(".github/AGENTS.md", "workflows");
+        fixture.write("modules/data/AGENTS.md", "a module");
         fixture.write("target/debug/AGENTS.md", "build output");
+        fixture.write("data/files/AGENTS.md", "an upload");
         fixture.write(".claude/worktrees/other/.git", "gitdir: elsewhere");
         fixture.write(".claude/worktrees/other/AGENTS.md", "another checkout");
         fixture.write("modules/notes.md", "not an instruction file");
@@ -546,7 +561,10 @@ mod tests {
 
         assert_eq!(unreadable, Vec::<String>::new());
         let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
-        assert_eq!(paths, [".github/AGENTS.md", "AGENTS.md"]);
+        assert_eq!(
+            paths,
+            [".github/AGENTS.md", "AGENTS.md", "modules/data/AGENTS.md"]
+        );
     }
 
     #[test]

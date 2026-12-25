@@ -26,7 +26,7 @@
 //!
 //! Where git cannot list the files, as in a copy of the tree without its
 //! `.git`, the check reads every file of the working tree but what git and
-//! the build write, and other checkouts.
+//! the build write, what people upload, and other checkouts.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -37,11 +37,7 @@ use std::{
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
-use crate::affected::one_line;
-
-/// Folders that hold none of the repository's files, read where git cannot
-/// list them: what git and the build write.
-const SKIPPED: &[&str] = &[".git", "target", "node_modules"];
+use crate::{affected::one_line, agents::skipped};
 
 /// What GitHub adds to CommonMark that changes which links and headings a
 /// file has. Not its formulas, `$…$`: a link in one is checked.
@@ -76,7 +72,8 @@ pub fn check(root: &Path) -> Vec<String> {
 /// The repository's files, from the root, with `/` between folders: each
 /// that git tracks, and each new one that it does not ignore, that the
 /// working tree holds. Where git cannot list them, every file of the
-/// working tree but those in [`SKIPPED`] and in other checkouts.
+/// working tree but those in folders that are [`skipped`] and in other
+/// checkouts.
 pub(crate) fn files(root: &Path, unreadable: &mut Vec<String>) -> BTreeSet<String> {
     let listed = crate::affected::git(
         root,
@@ -108,8 +105,8 @@ pub(crate) fn files(root: &Path, unreadable: &mut Vec<String>) -> BTreeSet<Strin
 }
 
 /// Adds the files in `dir`, from `root`, and in the folders below it, to
-/// `files`, and what it could not read to `unreadable`. It skips the
-/// folders in [`SKIPPED`], and one with a `.git` of its own, which is
+/// `files`, and what it could not read to `unreadable`. It passes over the
+/// folders that are [`skipped`], and one with a `.git` of its own, which is
 /// another checkout. A link counts as a file, and is not followed.
 fn walk(root: &Path, dir: &Path, files: &mut BTreeSet<String>, unreadable: &mut Vec<String>) {
     let full = root.join(dir);
@@ -122,9 +119,7 @@ fn walk(root: &Path, dir: &Path, files: &mut BTreeSet<String>, unreadable: &mut 
         let relative = dir.join(entry.file_name());
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => {
-                let name = entry.file_name();
-                let skipped = name.to_str().is_some_and(|name| SKIPPED.contains(&name));
-                if !skipped && !entry.path().join(".git").exists() {
+                if !skipped(&relative) && !entry.path().join(".git").exists() {
                     walk(root, &relative, files, unreadable);
                 }
             }
@@ -1191,7 +1186,7 @@ See <a href=b.md>B</a> and `<a href=\"in-code.md\">`.
     #[test]
     fn the_check_reads_the_files_git_tracks_and_the_new_ones_it_does_not_ignore() {
         let fixture = crate::Fixture::new();
-        fixture.write(".gitignore", "/target\n/SCRATCH.md\n");
+        fixture.write(".gitignore", "/target\n/data/\n/SCRATCH.md\n");
         fixture.write(
             "README.md",
             "# Read me\n\n[The guide](docs/guide.md#guide)\n",
@@ -1200,8 +1195,10 @@ See <a href=b.md>B</a> and `<a href=\"in-code.md\">`.
         fixture.write("docs/new.md", "[Gone](gone.md)\n");
         fixture.write("SCRATCH.md", "Notes, never committed: [gone](gone.md)\n");
         fixture.write("target/debug/build.md", "[Gone](gone.md)\n");
+        fixture.write("data/files/upload.md", "[Gone](gone.md)\n");
 
-        // Without git, every file of the working tree but the build's.
+        // Without git, every file of the working tree but the build's and
+        // the uploads.
         let walked = check(&fixture.0);
         assert_eq!(walked.len(), 2, "{walked:#?}");
         assert!(walked[0].starts_with("SCRATCH.md:1: `gone.md` names gone.md"));
