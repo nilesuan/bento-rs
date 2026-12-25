@@ -69,6 +69,7 @@ mod tests {
     };
     use platform::{
         config::Config,
+        resources::Opening,
         testing::pooler::{Names, pooler},
     };
     use sqlx::{PgPool, Postgres, pool::PoolConnection};
@@ -98,7 +99,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-            let resources = Arc::new(Resources::new(&config).unwrap());
+            let resources = Arc::new(Resources::new(&config, Opening::OnFirstUse).unwrap());
             let exported = InMemoryMetricExporter::default();
             let metrics = SdkMeterProvider::builder()
                 .with_periodic_exporter(exported.clone())

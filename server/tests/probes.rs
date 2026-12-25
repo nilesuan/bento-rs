@@ -216,6 +216,92 @@ mod binary {
         assert_eq!(get(port, "/api/v1/users/me", deadline), Some(429));
     }
 
+    /// The process ids of the sessions, other than its own, that Postgres
+    /// has open to the database at `url`, once `until` holds of them or
+    /// `deadline` has passed.
+    fn sessions_until(url: &str, until: impl Fn(&[i32]) -> bool, deadline: Instant) -> Vec<i32> {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        runtime.block_on(async {
+            use sqlx::Connection as _;
+            let mut connection = sqlx::PgConnection::connect(url).await.expect("a session");
+            loop {
+                let open: Vec<i32> = sqlx::query_scalar(
+                    "SELECT pid FROM pg_stat_activity \
+                     WHERE datname = current_database() AND pid <> pg_backend_pid() \
+                     ORDER BY pid",
+                )
+                .fetch_all(&mut connection)
+                .await
+                .expect("the sessions");
+                if until(&open) || Instant::now() >= deadline {
+                    return open;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    }
+
+    /// Ends every session but its own to the database at `url`, as Postgres
+    /// does when it restarts, or an administrator does.
+    fn end_sessions(url: &str) {
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        runtime.block_on(async {
+            use sqlx::Connection as _;
+            let mut connection = sqlx::PgConnection::connect(url).await.expect("a session");
+            sqlx::query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND pid <> pg_backend_pid()",
+            )
+            .execute(&mut connection)
+            .await
+            .expect("the sessions end");
+        });
+    }
+
+    /// A flood that keeps the cores busy leaves no time to open connections,
+    /// so `serve` opens its pool's connections before readiness says yes,
+    /// and opens them again soon after they end, before anyone asks for one
+    /// (ADR 0136). By default it keeps the whole pool, of 10.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_keeps_its_pools_connections_open_from_the_start_and_after_they_end() {
+        let database = Database::create(
+            "keeps_connections",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let port = free_port();
+        let _serve = Bento::start(
+            "serve",
+            &database.url,
+            dir.path(),
+            &[
+                ("APP_PORT", &port.to_string()),
+                ("APP_RUN_WORKERS", "false"),
+            ],
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        wait_for(port, "/health/ready", 200, deadline);
+
+        // At once: they were open before readiness said yes. Only a session
+        // of the start's checks or migrations may still be ending.
+        let first = sessions_until(&database.url, |open| open.len() <= 10, deadline);
+        assert_eq!(first.len(), 10, "open as readiness says yes: {first:?}");
+
+        end_sessions(&database.url);
+        let ended = Instant::now();
+        let again = sessions_until(
+            &database.url,
+            |open| open.len() >= 10 && !open.iter().any(|pid| first.contains(pid)),
+            ended + Duration::from_secs(20),
+        );
+        assert!(
+            again.len() == 10 && !again.iter().any(|pid| first.contains(pid)),
+            "open again {:?} after Postgres ended {first:?}: {again:?}",
+            ended.elapsed()
+        );
+    }
+
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn work_answers_the_probes_on_its_own_port_and_nothing_else() {

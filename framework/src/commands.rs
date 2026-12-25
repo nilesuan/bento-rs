@@ -58,7 +58,7 @@ use platform::{
     config::{AuthConfig, Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
     database,
     environment::Environment,
-    resources::Resources,
+    resources::{Opening, Resources},
     telemetry::{self, LogOutput},
 };
 use tokio::{net::TcpListener, runtime::Runtime, sync::watch, task::JoinHandle};
@@ -105,6 +105,14 @@ impl Command {
             Self::Migrations | Self::DeadJobs(_) | Self::SetRollout(_) => false,
             _ => config.database.run_migrations,
         }
+    }
+
+    /// Whether its pools keep connections open, as `*_MIN_CONNECTIONS` say:
+    /// `serve` and `work`, which run on, and open them as they start
+    /// (ADR 0136). The others do their work once, and open a connection as a
+    /// query first needs one.
+    fn keeps_connections_open(&self) -> bool {
+        matches!(self, Self::Serve | Self::Work)
     }
 
     /// Whether it answers requests, and so checks tokens: only `serve`.
@@ -294,7 +302,12 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
         seed_password(config)?;
     }
     let migrates = command.migrates(config);
-    let resources = Resources::connect(config, migrates)
+    let opening = if command.keeps_connections_open() {
+        Opening::KeepMinimum
+    } else {
+        Opening::OnFirstUse
+    };
+    let resources = Resources::connect(config, migrates, opening)
         .await
         .context("connecting to the databases")?;
 
@@ -307,6 +320,15 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
                 .with_context(|| format!("running the {module} module's migrations"))?;
         }
         tracing::info!("migrations applied");
+    }
+    // Before readiness can say yes, and before any request: a flood that
+    // keeps the cores busy leaves no time to open them later (ADR 0136).
+    if command.keeps_connections_open() {
+        resources
+            .open_minimums()
+            .await
+            .context("opening the connections that each database pool keeps open")?;
+        tokio::spawn(resources.keep_minimums());
     }
 
     // Once, as a command that uses the list of revoked tokens starts.

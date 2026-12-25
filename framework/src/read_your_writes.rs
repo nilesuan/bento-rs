@@ -327,7 +327,8 @@ mod tests {
         // Pools that connect on first use, which these never are: the
         // route only names the host of the one it would read.
         let pool = |host: &str| {
-            database::pool(&format!("postgres://{host}/app"), NonZeroU32::MIN).expect("a valid URL")
+            database::pool(&format!("postgres://{host}/app"), NonZeroU32::MIN, 0)
+                .expect("a valid URL")
         };
         let database = Database::new(pool("writer"), pool("replica"));
         let read = move || {
