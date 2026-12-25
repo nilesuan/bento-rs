@@ -39,17 +39,38 @@ Projects copy the template rather than depend on it, so they receive no change b
   UPDATE access.roles SET built_in_revision = 1 WHERE built_in_revision > 1;
   ```
 
+- **The README shows what is in the box, and invites people to contribute**: a banner, a picture for each module, one module cut open and GraphiQL with an answer in it, each at home in light and dark mode, around a quick start that signs in as one of the customers that `seed` makes. What it listed in full has pages of its own: [what is included](docs/whats-included.md), [every command](docs/commands.md) and [a tour of the API](docs/guides/try-the-api.md). [CONTRIBUTING.md](CONTRIBUTING.md) opens with where to start.
+
+  Nothing in the binary changes. A project has a README of its own by now, so it takes none of this, unless it wants the pages.
+
 ### Fixed
 
 - **One address can no longer fill the log with attempts refused past their limits** (#380, [KI-45](docs/product/known-issues.md#known-issues), [ADR 0137](docs/adr/0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md), which amends ADR 0038 and ADR 0133): each sign-in, sign-up, request for an emailed link and request for a service account's token that was refused past its limit logged `too many attempts: refused` at INFO, however many came. On 2026-12-24, one address without an account had a server with two cores write 79 MiB of log in 15 seconds so. The event is now logged once every 5 seconds at most for each flow, in each process: `too many attempts: refused; refusals in this flow in the next 5s are not logged`, with the `flow` alone, as before. `identity.attempts.refused` still counts each refusal. The event's level, target and field stay. Log messages are not among the names that are promised ([ADR 0110](docs/adr/0110-promise-the-names-of-spans-metrics-and-attributes.md)), but a query or an alert that matches the whole old message no longer matches: match its start, or alert on the counter, since the event no longer says how many there were.
 
   A deployment that added `identity_application::attempts=warn` to `RUST_LOG`, as KI-45's workaround says, can take it out once it runs the fix. A project made from an earlier commit copies, from `modules/identity/application/src/attempts.rs`, `Attempts`, whose `new` now takes the use case's clock, with its imports and the test `a_flood_of_refusals_is_logged_once_in_a_while_for_each_flow`; the calls to `Attempts::new` in `sign_in.rs`, `sign_up.rs`, `password_reset.rs`, `verify_email.rs` and `issue_service_token.rs`, beside it; and from `testing.rs`, `TracedWarnings::down_to`, with the level that `Warnings` now keeps. One made from 0.2.0 or earlier also copies `quiet.rs`, from 0.3.0, with its line in `lib.rs`, and, for the test, `Logged`, `TracedWarnings` and what they use in `testing.rs`, which 0.3.0 added.
 
+- **The GraphQL query that the README printed failed**, in every release so far: it read `totalCents` straight from `orders`, which answers with a page that holds the orders under `nodes`. The tour now has a query that works, and a test runs what the README and the tour print.
+
+  A project whose own docs still hold the old query writes `orders { nodes { totalCents status } }`. To have the test, it copies `the_operations_that_the_docs_print_answer_as_they_say` from `server/tests/api/graphql.rs`.
+
 - **ZAP runs as its pinned image holds it, and its scan no longer fails now and then before it starts** ([ADR 0065](docs/adr/0065-test-the-running-server-from-outside.md)): the DAST workflow pins ZAP's image by digest, but at each start ZAP replaced its add-ons with their newest releases. Since 2026-12-18 the one that opens ZAP's port was among them, and once ZAP has replaced it while it starts, the port opens, closes and opens again. ZAP's script goes ahead at the first answer, so a scan of `main` failed with a connection refused. ZAP now replaces nothing (`-silent`), and its passive rules in beta, which its image lacks, come from their own release, checked against its SHA-256. The same 120 rules run as before.
 
   A project takes the ZAP step of `.github/workflows/dast.yml`.
 
 ### Security
+
+- **A Postgres server on another machine proves who it is before it gets the password** (#402, [ADR 0135](docs/adr/0135-have-a-remote-postgres-prove-who-it-is.md)): a database URL without `sslmode` took sqlx's default, `prefer`, which takes any certificate, and goes on without TLS where the server offers none. So whoever could pose as the server, from the network or through DNS, could ask for the database's password, and get it. 0.1.0, 0.2.0 and 0.3.0 all have this. The server now sends nothing until the other end has shown, over TLS, a certificate for the name in the URL, from a public authority or from one in `sslrootcert`'s file. Where it does not, every command stops as it starts, with an error that says what to add to the URL. Postgres on `localhost`, a loopback address or a Unix socket is reached as before, and an `sslmode` that the URL or `PGSSLMODE` names still counts.
+
+  **Breaking**, for a deployment whose Postgres is on another machine, a container by its name included, and whose URL names no `sslmode`. Before the upgrade, add to `DATABASE_URL`, `DATABASE_READ_URL` and each module's own:
+
+  - `?sslmode=verify-full&sslrootcert=<file>`, where the server's certificate is from an authority of your own or your provider's, as Amazon RDS's is;
+  - `?sslmode=require`, on a network that you trust with the password and the data, where the server has TLS but no certificate that can be checked. One that signed itself as an authority, as `openssl req -x509` makes it, or that has the server's name in its `CN` alone, is refused with `sslrootcert` too, though `psql` takes both;
+  - `?sslmode=disable`, on such a network, where the server has no TLS;
+  - nothing, where a public authority signed its certificate.
+
+  Until the upgrade, `sslmode=verify-full` in the URL protects the releases before this one in the same way.
+
+  A project made from an earlier commit takes #358's change first, in 0.3.0. It then copies, from `shared/platform/src/database.rs`, `must_prove_who_it_is`, `failed_over_tls` and what `pool` does with the first, and from `resources.rs`, beside it, `ResourceError::Unproven` and where `Resources::connect` returns it. `is_loopback`, in `config.rs`, becomes `pub(crate)`. For the tests, it copies `a_server_off_this_machine_must_prove_who_it_is_unless_something_says_otherwise` and, with `answered_with`, `a_server_that_offers_no_tls_is_sent_nothing` and `a_server_whose_tls_fails_is_told_neither_user_nor_password`; and `a_server_that_does_not_prove_who_it_is_stops_the_start` with `without_tls`.
 
 - **An identity provider's RSA key shorter than 2048 bits is refused** (#398): with `AUTH_PROVIDER=oidc`, the server accepted tokens signed with any RSA key that the provider publishes, down to 1024 bits, though [RFC 7518](https://www.rfc-editor.org/rfc/rfc7518#section-3.3) requires 2048 or more of each RSA algorithm that it takes. Whoever broke such a key could sign in as any of the provider's users. The server now refuses the tokens signed with a shorter key, and says so in a WARN each time it fetches the keys. The accounts that Bento keeps itself were never concerned: `AUTH_JWT_SECRET`, which signs their tokens, has 256 bits or more.
 

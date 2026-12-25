@@ -4,10 +4,13 @@
 | --- | --- |
 | [../AGENTS.md](../AGENTS.md) | work in the repository: commands, rules, definition of done, and the folders that have instructions of their own |
 | [AGENTS.md](AGENTS.md) | change these docs: decision records, guides, the product's documents |
+| [whats-included.md](whats-included.md) | see everything that a project starts with, and what each part does |
 | [architecture.md](architecture.md) | understand the design: modules, layers, the dependency rule, security, feature flags, notifications, background jobs, data, errors, HTTP surface, configuration |
 | [conventions.md](conventions.md) | write code that fits: naming, modelling, authorization, feature flags, errors, lists, jobs, logging, dependencies, git |
+| [commands.md](commands.md) | find the command for it: run, operate, test, check, and write code |
 | [testing.md](testing.md) | decide what to test where, and run it |
 | [decide-first.md](decide-first.md) | settle what a new module or feature needs before you build it: its release, who may use it, what it keeps, and how you will know that it is used |
+| [guides/try-the-api.md](guides/try-the-api.md) | try the API, one request after another: an account, an order, a file, a policy, a feature |
 | [guides/add-a-use-case.md](guides/add-a-use-case.md) | add a feature end to end: the command that writes a use case, and one written by hand (worked example) |
 | [guides/add-a-module.md](guides/add-a-module.md) | add a business capability with its own data, from the command that writes it |
 | [guides/prove-a-function.md](guides/prove-a-function.md) | prove that a function does what it promises, for every input (worked example) |
