@@ -540,7 +540,8 @@ impl RevokedTokens for RefusingWrites {
     }
 }
 
-/// A `WARN` or `ERROR` event that [`TracedWarnings`] caught.
+/// An event that [`TracedWarnings`] caught: a `WARN` or an `ERROR`, or
+/// an `INFO` too, from [`TracedWarnings::down_to`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Logged {
     pub level: tracing::Level,
@@ -571,6 +572,13 @@ pub struct TracedWarnings {
 impl TracedWarnings {
     #[must_use]
     pub fn start() -> Self {
+        Self::down_to(tracing::Level::WARN)
+    }
+
+    /// Catches the events of `level` and above: from `INFO`, the `INFO`
+    /// events too.
+    #[must_use]
+    pub fn down_to(level: tracing::Level) -> Self {
         // `kernel::testing`'s global subscriber first, unless a test set it
         // already: while tracing-core knows of one subscriber only, it asks
         // a call site that a thread reaches first only that thread's
@@ -579,7 +587,10 @@ impl TracedWarnings {
         // for this one too.
         drop(kernel::testing::TracedErrors::start());
         let caught = Arc::new(Mutex::default());
-        let default = tracing::subscriber::set_default(Warnings(caught.clone()));
+        let default = tracing::subscriber::set_default(Warnings {
+            caught: caught.clone(),
+            level,
+        });
         Self {
             caught,
             _default: default,
@@ -600,7 +611,11 @@ impl TracedWarnings {
     }
 }
 
-struct Warnings(Arc<Mutex<Vec<Logged>>>);
+struct Warnings {
+    caught: Arc<Mutex<Vec<Logged>>>,
+    /// The lowest level caught.
+    level: tracing::Level,
+}
 
 impl tracing::Subscriber for Warnings {
     fn register_callsite(
@@ -616,7 +631,7 @@ impl tracing::Subscriber for Warnings {
 
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         metadata.is_event()
-            && *metadata.level() <= tracing::Level::WARN
+            && *metadata.level() <= self.level
             && metadata.target().starts_with("identity_application")
     }
 
@@ -631,7 +646,7 @@ impl tracing::Subscriber for Warnings {
     fn event(&self, event: &tracing::Event<'_>) {
         let mut fields = Fields::default();
         event.record(&mut fields);
-        self.0.lock().unwrap().push(Logged {
+        self.caught.lock().unwrap().push(Logged {
             level: *event.metadata().level(),
             message: fields.message,
             fields: fields.others,

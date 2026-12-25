@@ -7,7 +7,8 @@ use kernel::{Clock, TimeDelta, Timestamp};
 
 /// How often one event is logged, at most, by each process, where whoever
 /// calls decides how often there is one: they must not decide how much is
-/// logged too (ADR 0133). The server's limits on requests keep as quiet.
+/// logged too (ADR 0133, ADR 0135). The server's limits on requests keep as
+/// quiet.
 pub(crate) const LOG_EVERY: TimeDelta = TimeDelta::seconds(5);
 
 /// When each event of a use case was last logged: see [`LOG_EVERY`]. The

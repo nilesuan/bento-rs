@@ -37,7 +37,7 @@ impl RequestPasswordReset {
             one_time_tokens: ports.one_time_tokens.clone(),
             mailer: ports.mailer.clone(),
             clock: ports.clock.clone(),
-            attempts: Attempts::new(ports.attempts.clone(), limits),
+            attempts: Attempts::new(ports.attempts.clone(), ports.clock.clone(), limits),
         }
     }
 

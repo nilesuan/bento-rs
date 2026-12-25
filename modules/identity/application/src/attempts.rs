@@ -3,8 +3,10 @@ use std::sync::Arc;
 use identity_domain::{
     Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter, IdentityError, Limit,
 };
-use kernel::{Actor, AppError};
+use kernel::{Actor, AppError, Clock};
 use uuid::Uuid;
+
+use crate::quiet::{LOG_EVERY, QuietPeriods};
 
 /// How often a flow may be tried in a window: from one address, and at
 /// one account, from anywhere. `None` leaves that count out.
@@ -88,13 +90,21 @@ pub(crate) enum Target<'a> {
 pub(crate) struct Attempts {
     limiter: Arc<dyn AttemptLimiter>,
     limits: AttemptLimits,
+    /// When a refusal of each flow was last logged.
+    refusals: QuietPeriods,
 }
 
 impl Attempts {
-    pub(crate) fn new(limiter: Arc<dyn AttemptLimiter>, limits: &AttemptLimits) -> Self {
+    /// `clock` tells when a refusal was last logged.
+    pub(crate) fn new(
+        limiter: Arc<dyn AttemptLimiter>,
+        clock: Arc<dyn Clock>,
+        limits: &AttemptLimits,
+    ) -> Self {
         Self {
             limiter,
             limits: limits.clone(),
+            refusals: QuietPeriods::new(clock),
         }
     }
 
@@ -102,6 +112,11 @@ impl Attempts {
     /// `target`. Fails with `identity.too_many_attempts` (429) when a limit
     /// is reached, the same whichever it is, and with the limiter's error
     /// when it cannot count: an outage never lifts the limits.
+    ///
+    /// A refusal is logged once in [`LOG_EVERY`] at most for each flow:
+    /// whoever is refused decides how often, but not how much is logged
+    /// (ADR 0135). The limiter's own count, `identity.attempts.refused` in
+    /// `framework`, counts each.
     pub(crate) async fn count(
         &self,
         flow: AttemptFlow,
@@ -132,8 +147,15 @@ impl Attempts {
         match self.limiter.attempt(flow, &counted).await? {
             Attempt::Allowed => Ok(()),
             Attempt::Refused { retry_after } => {
-                // The flow only: never the address or the account.
-                tracing::info!(flow = flow.name(), "too many attempts: refused");
+                if self.refusals.is_due(flow.name()) {
+                    // The flow only: never the address or the account.
+                    tracing::info!(
+                        flow = flow.name(),
+                        "too many attempts: refused; refusals in this flow in the next {}s are \
+                         not logged",
+                        LOG_EVERY.num_seconds()
+                    );
+                }
                 Err(IdentityError::TooManyAttempts { retry_after }.into())
             }
         }
@@ -150,9 +172,14 @@ mod tests {
 
     use async_trait::async_trait;
     use identity_domain::AttemptKey;
-    use kernel::{ErrorKind, TimeDelta};
+    use kernel::{ErrorKind, SystemClock, TimeDelta};
 
     use super::*;
+    use crate::{
+        AccountUseCases, IdentityPorts, SessionSettings, SignInInput,
+        quiet::LOG_EVERY,
+        testing::{Harness, MovingClock, PASSWORD, TracedWarnings, limit},
+    };
 
     /// Records what it is asked, and answers `answer`.
     struct Recording {
@@ -205,7 +232,7 @@ mod tests {
     #[tokio::test]
     async fn counts_the_address_and_the_account() {
         let limiter = recording(Attempt::Allowed);
-        let attempts = Attempts::new(limiter.clone(), &limits());
+        let attempts = Attempts::new(limiter.clone(), Arc::new(SystemClock), &limits());
 
         attempts
             .count(
@@ -242,7 +269,7 @@ mod tests {
     #[tokio::test]
     async fn a_flow_without_limits_asks_nothing() {
         let limiter = recording(Attempt::Allowed);
-        let attempts = Attempts::new(limiter.clone(), &limits());
+        let attempts = Attempts::new(limiter.clone(), Arc::new(SystemClock), &limits());
 
         attempts
             .count(
@@ -261,7 +288,7 @@ mod tests {
         let limiter = recording(Attempt::Refused {
             retry_after: TimeDelta::seconds(90),
         });
-        let attempts = Attempts::new(limiter, &limits());
+        let attempts = Attempts::new(limiter, Arc::new(SystemClock), &limits());
 
         let err = attempts
             .count(
@@ -275,5 +302,98 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::TooManyRequests);
         assert_eq!(err.code(), "identity.too_many_attempts");
         assert_eq!(err.retry_after(), Some(std::time::Duration::from_secs(90)));
+    }
+
+    /// What the log says of an attempt refused past its limit.
+    const TOO_MANY: &str =
+        "too many attempts: refused; refusals in this flow in the next 5s are not logged";
+
+    /// The flow of each event logged so far of an attempt refused past its
+    /// limit, oldest first.
+    fn flows_refused(traced: &TracedWarnings) -> Vec<String> {
+        traced
+            .events()
+            .into_iter()
+            .filter(|event| event.message.starts_with("too many attempts"))
+            .map(|event| event.fields["flow"].clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_refusals_is_logged_once_in_a_while_for_each_flow() {
+        let harness = Harness::new();
+        let clock = Arc::new(MovingClock::at(harness.now()));
+        let ports = IdentityPorts {
+            clock: clock.clone(),
+            ..harness.ports()
+        };
+        let once = FlowLimits {
+            per_address: limit(1),
+            per_account: None,
+        };
+        let limits = AttemptLimits {
+            sign_in: once,
+            password_reset: once,
+            ..harness.limits()
+        };
+        let accounts = AccountUseCases::new(&ports, SessionSettings::default(), &limits);
+        let from = Actor::anonymous().with_source_ip(IP);
+        // As many clones as transports have one.
+        let sign_in = async || {
+            let input = SignInInput {
+                email: "ada@example.com".to_owned(),
+                password: PASSWORD.to_owned(),
+            };
+            accounts.sign_in.clone().execute(&from, input).await
+        };
+        let ask_for_a_reset = async || {
+            let request = accounts.request_password_reset.clone();
+            request.execute(&from, "ada@example.com").await
+        };
+        let flood = async |sign_ins, resets| {
+            for _ in 0..sign_ins {
+                let refused = sign_in().await.unwrap_err();
+                assert_eq!(refused.code(), "identity.too_many_attempts");
+            }
+            for _ in 0..resets {
+                let refused = ask_for_a_reset().await.unwrap_err();
+                assert_eq!(refused.code(), "identity.too_many_attempts");
+            }
+        };
+        // Each flow's one attempt in the window.
+        assert!(sign_in().await.is_err(), "no account has the email");
+        ask_for_a_reset().await.unwrap();
+        let traced = TracedWarnings::down_to(tracing::Level::INFO);
+
+        flood(50, 5).await;
+        assert_eq!(
+            flows_refused(&traced),
+            ["sign_in", "password_reset"],
+            "once for each flow"
+        );
+        clock.advance(LOG_EVERY - TimeDelta::milliseconds(1));
+        flood(50, 5).await;
+        assert_eq!(flows_refused(&traced), ["sign_in", "password_reset"]);
+        clock.advance(TimeDelta::milliseconds(1));
+        flood(50, 5).await;
+        assert_eq!(
+            flows_refused(&traced),
+            ["sign_in", "password_reset", "sign_in", "password_reset"],
+            "again once the time has passed"
+        );
+
+        let events = traced.saying(TOO_MANY);
+        assert_eq!(events.len(), 4, "{:#?}", traced.events());
+        for event in &events {
+            assert_eq!(event.level, tracing::Level::INFO);
+            assert_eq!(
+                event.fields.keys().collect::<Vec<_>>(),
+                ["flow"],
+                "the flow alone: {event:?}"
+            );
+            for whose in ["example.com", "203.0.113.7"] {
+                assert!(!event.text().contains(whose), "{event:?}");
+            }
+        }
     }
 }
