@@ -6,6 +6,39 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ## [Unreleased]
 
+### Changed
+
+- **A module plugs into the program with one file** (#242, [ADR 0134](docs/adr/0134-plug-modules-in-through-one-trait.md), the first step of [ADR 0117](docs/adr/0117-ship-bento-as-packages.md), with what ADRs 0001, 0014, 0032, 0040, 0042, 0082, 0084 and 0129 now say of it): what every program shares has moved from `server` to a crate of its own, `framework`: the modules that come with Bento, wired to their adapters and to each other, the router, the workers and the commands. `server` keeps what is the project's: its name, its modules and the end-to-end tests. A new module took edits to four files of `server`. It now has one file there, which implements `framework::Module`, and two lines in `server/src/lib.rs`; `cargo xtask new-module` writes them, and `orders` plugs in so. The commands, the settings, the API and its snapshots are as they were.
+
+  What a project adds or changes without an edit to `framework` ([where each goes](docs/architecture.md#composition-root)):
+
+  - for a module: its routes, GraphQL fields, policies, features, kinds of job, migrations, eraser and records of changes, as before, and now also settings of its own, such as `ORDERS_PAGE_SIZE` (`host.settings("ORDERS")`), rows that the sweeper deletes after a while (`kernel::Sweep`), what `seed` adds of it, and contracts for the project's other modules;
+  - for the program, with a line on `Bento`: a sender of email or a file store of its own, its own words in the emails that verify an address and reset a password, the limits on requests to a route, and a layer or a route outside the API;
+  - for the checks: the crates that its modules' inner layers need, in the root `Cargo.toml`, under `[workspace.metadata.bento.inner-crates]`, where they went in `INNER_CRATES`, in `xtask`.
+
+  **Each module numbers its own built-in policies.** `MODULE_ACCESS` holds their `revision`, in place of the one `BUILT_INS_REVISION`, and `retired_policies`, in place of `RETIRED_BUILT_IN_POLICIES`; `Bento::retired_policies` takes those of a module that is gone. What is stored stays as it is: every module's number is 1, as the one number was. A project that had raised it sets back what is stored, as below.
+
+  **The project's name is written once**, in `server/src/lib.rs`. The issuer of access tokens and the queue on RabbitMQ, where no setting names them, the OpenAPI document's title, the token endpoint's realm and the names of the connections to RabbitMQ come from it. A message that says which command to run names the program as it was started.
+
+  **A start that fails leaves the stored roles and policies as they are.** Each start brought the built-in ones in step before it built most of the modules, so a release that then stopped, for want of a setting or while it could not reach the identity provider, had already changed what the running release goes by. It now does so last.
+
+  **For a deployment**, nothing else changes unless its `RUST_LOG` names `server`, or a dashboard reads the instrumentation scope of the metrics: both are `framework` now. The metrics' own names, which are promised, stay.
+
+  **Breaking**, for a project's own code. A project made from an earlier commit renames a copy of this one first, with `cargo xtask rename <its name>`, and takes from that copy:
+
+  - `framework/`, `xtask/`, `shared/` and the modules that come with Bento, whole. Where it had changed something in them, or in a file of `server` that moved, it uses the hook for that, or makes the change again;
+  - `server/Cargo.toml`, `server/src/lib.rs`, `server/src/main.rs` and `server/tests/`, with its own tests kept. It deletes the files of `server/src/` that moved;
+  - in the root `Cargo.toml`, the member and the dependency `framework`; and `.gitattributes`.
+
+  Then, for each module of its own, it writes `server/src/<module>.rs`, as the [guide](docs/guides/add-a-module.md#4-plug-it-into-the-program) says and `orders.rs` shows, from the module's lines in `modules.rs`, `openapi.rs`, `graphql.rs`, `seed.rs` and its bridges. It gives `MODULE_ACCESS` the `revision` 1 and `retired_policies`. What it had in `route_limits()` and `RETIRED_BUILT_IN_POLICIES` goes to `Bento`. Its tests build the program with `server::program().in_memory(InMemory { … })`. Its own calls change where they name `Config::from_env`, `RabbitJobQueue::new` or `connect`, or `identity_api::router`, which take the program's name, and `Catalog`, which no longer has `at_revision`. It has the test `built_ins` write `server/built-ins.json`, which now lists each module's, with `UPDATE_SNAPSHOTS=1`. In its docs, it copies ADR 0134, with its row in the index and what the nine others say of it, and every `AGENTS.md`, `docs/architecture.md`, `docs/conventions.md`, `docs/testing.md` and the guides, which name the new places.
+
+  **If it had raised `BUILT_INS_REVISION`**, its database holds that number beside every built-in role and policy, Bento's too, whose modules begin at 1. Each start then takes them for a newer build's: it leaves them as they are, and says so in a WARN. So a later change to one of Bento's policies, such as one that takes a permission back, does not arrive before its module's number has passed the old one. This sets the stored numbers back, in the access module's database, and the next start brings the built-ins in step. Run it once no instance of the earlier release is left, since one that starts afterwards stores its number again:
+
+  ```sql
+  UPDATE access.policies SET built_in_revision = 1 WHERE built_in_revision > 1;
+  UPDATE access.roles SET built_in_revision = 1 WHERE built_in_revision > 1;
+  ```
+
 ## [0.3.0] - 2026-12-25
 
 The fixes for five vulnerabilities, whose advisories are published with this release, GHSA-3pwc-g5qg-chcr, GHSA-5jj8-683x-9c37, GHSA-95h5-w62p-6qjw, GHSA-cwx3-gmf8-v3hc and GHSA-xqv5-5mvh-x7qw, and for KI-37, KI-39, KI-40, KI-42 and KI-44 of the [known issues](docs/product/known-issues.md), each under Security, with every change merged since 0.2.0. The maintainer decided on 2026-12-24 to release them.
@@ -524,7 +557,7 @@ It is a minor release, not a patch of 0.1.0: changes under Changed and Security 
 
   A project made from an earlier commit copies `authorize_each` into `shared/kernel/src/authorization.rs`, and `PolicyAuthorizer`'s, with `caller` and `decision`, into `modules/access/application/src/authorizer.rs`; `on_listed_order` and `on_listed_file`, with each one's `with_facts`, into the orders and files domains' `authorization.rs`; and the asks after the page is read in `ListCustomerOrders`, `ListFiles` and `ListDeadJobs`. It gives the read action to each of its own roles that has a list action, under the same conditions, and asks the same way in each list of its own whose items have facts that policies test, or a read action.
 - **The AGENTS.md files leave room for the next rule** (#265): the files from the root down to `modules/access/`, `modules/identity/`, `modules/notifications/` and `.github/` held within 150 bytes of the 32 KiB that Codex reads and `cargo xtask architecture` allows ([ADR 0031](docs/adr/0031-instructions-per-folder.md)), so a pull request that added a sentence there had to delete another. Each path now has more than 2 KiB left. No rule changed: steps and explanations moved to the guides and docs that give them, and each section links to them:
-  - `modules/AGENTS.md` keeps the rules of changing the schema, paging a list, running work in the background, caching and adding a module, and leaves their steps to [changing the schema](docs/guides/change-the-database-schema.md), [lists](docs/conventions.md#lists), [running work in the background](docs/guides/run-work-in-the-background.md), [caches](docs/architecture.md#databases-and-caches-per-module), which now also says how a cached adapter gets its module's cache, and [adding a module](docs/guides/add-a-module.md#4-wire-it-into-the-server);
+  - `modules/AGENTS.md` keeps the rules of changing the schema, paging a list, running work in the background, caching and adding a module, and leaves their steps to [changing the schema](docs/guides/change-the-database-schema.md), [lists](docs/conventions.md#lists), [running work in the background](docs/guides/run-work-in-the-background.md), [caches](docs/architecture.md#databases-and-caches-per-module), which now also says how a cached adapter gets its module's cache, and [adding a module](docs/guides/add-a-module.md#4-plug-it-into-the-program);
   - `.github/AGENTS.md` keeps its rules, and leaves what each workflow, job and release checks to [what CI runs](docs/testing.md#what-ci-runs), which now also says how the maintainer gets the rescan's notices, and to [build and deployment](docs/product/build-and-deployment.md#build-and-verification).
 
   A project made from an earlier commit copies `modules/AGENTS.md` and `.github/AGENTS.md` where it has not changed them, with the lines this adds to `docs/testing.md` and `docs/architecture.md`. One that has makes room the same way before it adds a rule: it moves steps to the guide that gives them, and keeps the rules.

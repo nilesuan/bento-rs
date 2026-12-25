@@ -134,9 +134,10 @@ pub const INTEGRATIONS: &[Integration] = &[
         services: &["postgres"],
         reason: "starts the binary",
         files: &[
+            "framework/src/",
+            "!framework/src/bridges/",
+            "!framework/src/bridges.rs",
             "server/src/",
-            "!server/src/bridges/",
-            "!server/src/bridges.rs",
             "server/tests/support/",
             "shared/platform/src/config.rs",
             "shared/platform/src/resources.rs",
@@ -2871,8 +2872,8 @@ mod tests {
                 &["platform"],
             ),
             package(
-                "server",
-                "server",
+                "framework",
+                "framework",
                 &[
                     "platform",
                     "users-infrastructure",
@@ -2881,6 +2882,7 @@ mod tests {
                     "files-infrastructure",
                 ],
             ),
+            package("server", "server", &["framework"]),
             package("xtask", "xtask", &[]),
         ]
     }
@@ -3134,6 +3136,7 @@ mod tests {
     #[test]
     fn the_binary_runs_for_its_own_files_alone() {
         for path in [
+            "framework/src/commands.rs",
             "server/src/main.rs",
             "server/tests/support/database.rs",
             "shared/platform/src/config.rs",
@@ -3155,10 +3158,12 @@ mod tests {
         );
         assert_eq!(packages(&helper), ["server"]);
         assert!(
-            changing(&["server/src/bridges/orders.rs"]).names.is_empty(),
+            changing(&["framework/src/bridges/identity.rs"])
+                .names
+                .is_empty(),
             "a bridge translates between modules: its tests need no service"
         );
-        assert!(changing(&["server/src/bridges.rs"]).names.is_empty());
+        assert!(changing(&["framework/src/bridges.rs"]).names.is_empty());
         assert!(
             !changing(&["modules/users/domain/src/user.rs"])
                 .names

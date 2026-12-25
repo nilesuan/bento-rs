@@ -1,11 +1,9 @@
 //! What `bento routes` prints: each REST operation and GraphQL root field.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
-use kernel::SystemClock;
-use notifications_infrastructure::InMemoryMailbox;
+use framework::{InMemory, routes};
 use serde_json::{Value, json};
-use server::{Modules, routes};
 
 use crate::{
     openapi::{document, operations},
@@ -16,8 +14,8 @@ use crate::{
 /// listed, once each, and nothing else is.
 #[tokio::test]
 async fn every_operation_and_every_root_field_is_listed_once() {
-    let modules =
-        Modules::in_memory(Arc::new(InMemoryMailbox::default()), Arc::new(SystemClock)).await;
+    let modules = server::program().in_memory(InMemory::default()).await;
+    let modules = modules.expect("the modules start");
     let app = TestApp::with_graphql(false, true).await;
     let query = "{ __schema { queryType { fields { name } } mutationType { fields { name } } } }";
     let schema = app.graphql(query, json!({})).await["data"]["__schema"].clone();

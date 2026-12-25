@@ -26,6 +26,7 @@ mod postgres {
         http::{Method, Request, StatusCode, header},
     };
     use files_infrastructure::InMemoryBlobStore;
+    use framework::{App, ClientIp, Health, Modules, RequestLimits, Settings};
     use http_body_util::BodyExt as _;
     use jobs_infrastructure::InMemoryJobQueue;
     use kernel::{Actor, Clock as _, SystemClock};
@@ -36,9 +37,6 @@ mod postgres {
         resources::Resources,
     };
     use serde_json::{Value, json};
-    use server::{
-        App, ClientIp, Health, Modules, RequestLimits, Settings, migrations, module_names,
-    };
     use tower::ServiceExt as _;
     use uuid::Uuid;
 
@@ -77,7 +75,8 @@ mod postgres {
                 ("DATABASE_READ_YOUR_WRITES_SECS", window),
                 ("DATABASE_MAX_CONNECTIONS", Some("4")),
             ];
-            let config = Config::from_lookup(&module_names(), |name| {
+            let program = server::program();
+            let config = Config::from_lookup("tests", &program.module_names(), |name| {
                 variables
                     .iter()
                     .find(|(variable, _)| *variable == name)
@@ -86,8 +85,8 @@ mod postgres {
             .expect("a valid configuration");
             if let Some(replica) = replica {
                 let pool = database::pool(&replica.url, NonZeroU32::MIN).expect("a pool");
-                let migrators: Vec<_> =
-                    migrations().iter().map(|(_, migrator)| *migrator).collect();
+                let migrations = program.migrations().into_iter();
+                let migrators: Vec<_> = migrations.map(|(_, migrator)| migrator).collect();
                 database::migrate(&pool, &migrators)
                     .await
                     .expect("the replica's schema");
@@ -98,22 +97,23 @@ mod postgres {
             let resources = Resources::connect(&config, migrates)
                 .await
                 .expect("the databases");
-            for (module, migrator) in migrations() {
+            for (module, migrator) in program.migrations() {
                 let module = resources.module(module).expect("a module");
                 database::migrate(module.database.writer(), &[migrator])
                     .await
                     .expect("the writer's schema");
             }
-            let modules = Modules::postgres(
-                &resources,
-                Arc::new(InMemoryMailbox::default()),
-                Arc::new(InMemoryBlobStore::default()),
-                Arc::new(InMemoryJobQueue::default()),
-                &Settings::for_tests(),
-                Arc::new(SystemClock),
-            )
-            .await
-            .expect("the modules start");
+            let modules = program
+                .postgres(
+                    &resources,
+                    Arc::new(InMemoryMailbox::default()),
+                    Arc::new(InMemoryBlobStore::default()),
+                    Arc::new(InMemoryJobQueue::default()),
+                    &Settings::for_tests(),
+                    Arc::new(SystemClock),
+                )
+                .await
+                .expect("the modules start");
             // The list of revoked tokens, kept in this process, refuses
             // every token issued in the second it began, or before: sign
             // in from the next one, as a client of a new instance would.

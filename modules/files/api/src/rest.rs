@@ -18,7 +18,7 @@ use web::{ApiResult, Bytes, CurrentActor, CurrentUser, Json, PageDto, Path, Quer
 
 use crate::dto::FileDto;
 
-/// The files REST routes, mounted by `server`. Each needs the action in
+/// The files REST routes, mounted by `framework`. Each needs the action in
 /// brackets; users get them for their own files from the built-in
 /// `FilesSelfService` policy.
 ///

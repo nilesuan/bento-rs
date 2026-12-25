@@ -1,6 +1,6 @@
 [package]
 name = "server"
-description = "The bento binary and composition root: wires every module to its adapters and serves REST and GraphQL."
+description = "The bento binary: what it is called, and the modules that it adds to the framework's own."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,80 +16,54 @@ path = "src/main.rs"
 
 [dependencies]
 kernel.workspace = true
-platform.workspace = true
-web.workspace = true
-access-api.workspace = true
+framework.workspace = true
+orders-api.workspace = true
+orders-application.workspace = true
+orders-domain.workspace = true
+orders-infrastructure.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+
+# What the tests call the program with, and look into it by. They test the
+# framework's modules too, end to end, which `src/` may not name.
+[dev-dependencies]
 access-application.workspace = true
-access-contracts.workspace = true
 access-domain.workspace = true
-access-infrastructure.workspace = true
-audit-api.workspace = true
-audit-application.workspace = true
-audit-domain.workspace = true
-features-api.workspace = true
-features-application.workspace = true
-features-domain.workspace = true
-features-infrastructure.workspace = true
-files-api.workspace = true
 files-application.workspace = true
 files-domain.workspace = true
 files-infrastructure.workspace = true
 identity-api.workspace = true
 identity-application.workspace = true
-identity-contracts.workspace = true
 identity-domain.workspace = true
-identity-infrastructure.workspace = true
-jobs-api.workspace = true
+identity-infrastructure = { workspace = true, features = ["testing"] }
 jobs-application.workspace = true
-jobs-domain.workspace = true
 jobs-infrastructure.workspace = true
+kernel = { workspace = true, features = ["testing"] }
 notifications-application.workspace = true
-notifications-contracts.workspace = true
 notifications-domain.workspace = true
 notifications-infrastructure.workspace = true
-orders-api.workspace = true
-orders-application.workspace = true
-orders-domain.workspace = true
-orders-infrastructure.workspace = true
-users-api.workspace = true
+platform = { workspace = true, features = ["testing"] }
 users-application.workspace = true
 users-contracts.workspace = true
 users-domain.workspace = true
 users-infrastructure.workspace = true
-anyhow.workspace = true
-async-trait.workspace = true
 async-graphql.workspace = true
-async-graphql-axum.workspace = true
-async-graphql-value.workspace = true
 axum.workspace = true
-dotenvy.workspace = true
-hyper-util.workspace = true
-opentelemetry.workspace = true
-rustls.workspace = true
-serde_json.workspace = true
-sqlx.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
-tower.workspace = true
-tower-http.workspace = true
-tracing.workspace = true
-utoipa.workspace = true
-utoipa-axum.workspace = true
-uuid.workspace = true
-
-[dev-dependencies]
 base64.workspace = true
 # `channel`: a request body that never ends, to run out the request's time.
 http-body-util = { workspace = true, features = ["channel"] }
-identity-infrastructure = { workspace = true, features = ["testing"] }
-kernel = { workspace = true, features = ["testing"] }
-platform = { workspace = true, features = ["testing"] }
+opentelemetry.workspace = true
+serde_json.workspace = true
 # The hash of GraphiQL's own script, which its page's policy must name.
 sha2.workspace = true
+sqlx.workspace = true
 tempfile.workspace = true
 # `test-util`: tests that stop the clock, so that what they time does not
 # hang on the machine's load.
 tokio = { workspace = true, features = ["test-util"] }
+tower.workspace = true
+tracing.workspace = true
+uuid.workspace = true
 # A tracer and a meter that keep what they record.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-opentelemetry.workspace = true

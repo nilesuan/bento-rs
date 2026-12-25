@@ -42,9 +42,9 @@ env:
 jobs:
   # The packages that the branch's change can affect, since it left main,
   # whichever push this is (ADR 0022): a change to the users module checks
-  # the users crates built from it, server, which links every module, and
-  # xtask; a change to the docs checks xtask alone, whose architecture test
-  # checks their links (ADR 0089). Called from ci.yml, every package.
+  # the users crates built from it, framework and server, which link them,
+  # and xtask; a change to the docs checks xtask alone, whose architecture
+  # test checks their links (ADR 0089). Called from ci.yml, every package.
   #
   # The other jobs are skipped when they have nothing to check, and a
   # skipped job counts as passed. Require this job too, so that a branch

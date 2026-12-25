@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amends [0009](0009-access-module.md)
+- Amended by [0134](0134-plug-modules-in-through-one-trait.md): each module adds its own data to the seed, with `Parts::seed`, in place of `server/src/seed.rs`
 
 ## Context
 

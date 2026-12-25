@@ -79,7 +79,7 @@ pub const KEY_HOLD: TimeDelta = TimeDelta::hours(1);
 /// A dispatch may stop in between, as when its instance does. No job then
 /// releases the key, which holds back the dispatches with it for this long
 /// and no longer, however far ahead the job was due. A dispatch that takes
-/// longer than this lets another with the key queue a job too, so `server`
+/// longer than this lets another with the key queue a job too, so `framework`
 /// gives up on one that does.
 pub const QUEUING_HOLD: TimeDelta = TimeDelta::minutes(1);
 
@@ -108,7 +108,7 @@ pub struct QueuedJob {
 impl QueuedJob {
     /// A job of `kind`, queued at `now`, to run from `run_at` (or at once,
     /// if that has passed). `trace` is the trace that queued it, in the
-    /// form `server` writes it, which each try links to.
+    /// form `framework` writes it, which each try links to.
     pub fn new(
         id: JobId,
         kind: impl Into<String>,

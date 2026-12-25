@@ -37,7 +37,7 @@ pub struct Config {
     pub seed: SeedConfig,
 }
 
-/// The accounts that `bento seed` makes. Nothing else reads it.
+/// The accounts that `seed` makes. Nothing else reads it.
 #[derive(Clone)]
 pub struct SeedConfig {
     /// The password of each of them, the admin's among them
@@ -78,7 +78,7 @@ pub enum JobQueueConfig {
     /// every AWS SDK reads them.
     Sqs { queue_url: String },
     /// In a quorum queue on RabbitMQ 4.4 or later (`rabbitmq`): `queue`
-    /// (`JOBS_RABBITMQ_QUEUE`, `bento-jobs` by default) on the broker at
+    /// (`JOBS_RABBITMQ_QUEUE`, `<program>-jobs` by default) on the broker at
     /// `broker` (`JOBS_RABBITMQ_URL`, `amqp://` or `amqps://`). The server
     /// declares the queue if it does not exist.
     RabbitMq { broker: Endpoint, queue: String },
@@ -106,20 +106,20 @@ impl FromStr for QueueKind {
 }
 
 /// The background workers: the one that runs the jobs the modules queue,
-/// and the one that delivers the notification outbox. `bento work` runs
-/// them, and so does `bento serve` unless told not to.
+/// and the one that delivers the notification outbox. `work` runs
+/// them, and so does `serve` unless told not to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkersConfig {
-    /// Whether `bento serve` runs them beside the API (`APP_RUN_WORKERS`,
-    /// `true` by default). Turn it off where `bento work` runs them apart,
+    /// Whether `serve` runs them beside the API (`APP_RUN_WORKERS`,
+    /// `true` by default). Turn it off where `work` runs them apart,
     /// so that each can be scaled on its own.
     pub with_server: bool,
     /// How many jobs each instance runs at once (`JOBS_CONCURRENCY`, 8 by
     /// default).
     pub job_concurrency: NonZeroU32,
-    /// The port on which `bento work` answers `GET /health/live` and
+    /// The port on which `work` answers `GET /health/live` and
     /// `GET /health/ready`, on `APP_HOST` (`APP_HEALTH_PORT`). Unset, the
-    /// default, it listens on nothing. `bento serve` answers its probes on
+    /// default, it listens on nothing. `serve` answers its probes on
     /// `APP_PORT`, and ignores this.
     pub health_port: Option<u16>,
 }
@@ -130,7 +130,7 @@ pub struct HttpConfig {
     pub port: u16,
     /// Requests running longer than this get a 503.
     pub request_timeout: Duration,
-    /// How long `bento serve` waits for a client to send a request's
+    /// How long `serve` waits for a client to send a request's
     /// headers, in full, before it closes the connection
     /// (`APP_HEADER_READ_TIMEOUT_SECS`, 30 by default; `0` turns it off).
     /// It bounds a connection that sends its headers slowly, or not at all,
@@ -142,14 +142,14 @@ pub struct HttpConfig {
     ///
     /// [GHSA-xqv5-5mvh-x7qw]: https://github.com/nilesuan/bento-rs/security/advisories/GHSA-xqv5-5mvh-x7qw
     pub header_read_timeout: Option<Duration>,
-    /// The most connections `bento serve` serves at once
+    /// The most connections `serve` serves at once
     /// (`APP_MAX_CONNECTIONS`, 1024 by default): once it holds this many, it
     /// stops accepting new ones until one ends, so a flood of slow or idle
     /// connections cannot exhaust the process's memory or file descriptors.
     /// A deployment facing the internet without a proxy that limits
     /// connections may need a higher value.
     pub max_connections: NonZeroUsize,
-    /// How long `bento serve` goes on serving after it is told to stop,
+    /// How long `serve` goes on serving after it is told to stop,
     /// while `/health/ready` answers 503, so that load balancers stop
     /// sending it requests before it stops accepting them
     /// (`APP_SHUTDOWN_DELAY_SECS`, 0 by default; the image sets 5).
@@ -945,16 +945,18 @@ impl fmt::Display for SentInClear {
 }
 
 impl Config {
-    /// Reads the configuration from the process environment, with the
-    /// database and cache of each of `modules`, which are module names
-    /// such as `files`.
-    pub fn from_env(modules: &[&str]) -> Result<Self, ConfigError> {
-        Self::from_lookup(modules, |name| std::env::var(name).ok())
+    /// Reads the configuration of `program` from the process environment,
+    /// with the database and cache of each of `modules`, which are module
+    /// names such as `files`. Two settings are named after the program
+    /// unless they are set: `AUTH_JWT_ISSUER` and `JOBS_RABBITMQ_QUEUE`.
+    pub fn from_env(program: &str, modules: &[&str]) -> Result<Self, ConfigError> {
+        Self::from_lookup(program, modules, |name| std::env::var(name).ok())
     }
 
     /// Reads the configuration through `lookup`, which returns the value of
     /// a variable if it is set. Lets tests avoid touching the real environment.
     pub fn from_lookup(
+        program: &str,
         modules: &[&str],
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
@@ -997,9 +999,10 @@ impl Config {
                 },
                 max_connections: {
                     let value: NonZeroUsize = env.parse_or("APP_MAX_CONNECTIONS", "1024")?;
-                    // `server` caps connections with a `tokio::sync::Semaphore`,
-                    // which panics above its `MAX_PERMITS` (`usize::MAX >> 3`).
-                    // Refuse such a value with a clear error, not a startup panic.
+                    // `framework` caps connections with a
+                    // `tokio::sync::Semaphore`, which panics above its
+                    // `MAX_PERMITS` (`usize::MAX >> 3`). Refuse such a value
+                    // with a clear error, not a startup panic.
                     if value.get() > usize::MAX >> 3 {
                         return Err(ConfigError::Invalid {
                             name: "APP_MAX_CONNECTIONS",
@@ -1047,7 +1050,7 @@ impl Config {
                     jwt_secret: env.optional("AUTH_JWT_SECRET"),
                     jwt_previous_secrets: env.list("AUTH_JWT_PREVIOUS_SECRETS"),
                     attempts_key: env.optional("AUTH_ATTEMPTS_KEY"),
-                    jwt_issuer: env.parse_or("AUTH_JWT_ISSUER", "bento")?,
+                    jwt_issuer: env.parse_or("AUTH_JWT_ISSUER", program)?,
                     access_token_ttl: Duration::from_secs(
                         env.parse_or("AUTH_ACCESS_TOKEN_TTL_SECS", "900")?,
                     ),
@@ -1114,7 +1117,7 @@ impl Config {
                     },
                     QueueKind::RabbitMq => JobQueueConfig::RabbitMq {
                         broker: env.rabbitmq_url()?,
-                        queue: env.optional_or("JOBS_RABBITMQ_QUEUE", "bento-jobs"),
+                        queue: env.optional_or("JOBS_RABBITMQ_QUEUE", &format!("{program}-jobs")),
                     },
                 },
                 dead_retention: env.days("JOBS_DEAD_RETENTION_DAYS", "90")?,
@@ -1980,7 +1983,9 @@ mod tests {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
-        Config::from_lookup(&["orders", "files"], |name| vars.get(name).cloned())
+        Config::from_lookup("my-api", &["orders", "files"], |name| {
+            vars.get(name).cloned()
+        })
     }
 
     const SECRET: (&str, &str) = ("AUTH_JWT_SECRET", "a-secret-of-at-least-thirty-two-bytes");
@@ -2192,7 +2197,7 @@ mod tests {
         let AuthConfig::Builtin(auth) = &config.auth else {
             panic!("this server keeps the accounts by default");
         };
-        assert_eq!(auth.jwt_issuer, "bento");
+        assert_eq!(auth.jwt_issuer, "my-api", "the program's name");
         assert!(auth.jwt_previous_secrets.is_empty(), "no previous secret");
         assert_eq!(auth.attempts_key, None, "counted by the JWT secret");
         assert_eq!(auth.access_token_ttl, Duration::from_secs(15 * 60));
@@ -2293,7 +2298,7 @@ mod tests {
                 .queue,
             JobQueueConfig::RabbitMq {
                 broker: endpoint("JOBS_RABBITMQ_URL", url),
-                queue: "bento-jobs".to_owned(),
+                queue: "my-api-jobs".to_owned(),
             }
         );
         let named = config(&[

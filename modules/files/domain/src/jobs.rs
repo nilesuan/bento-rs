@@ -28,5 +28,5 @@ pub const ERASE_OWNER_FILES_UNTIL: JobKind =
 /// payload it could not read. Never swept either.
 pub const ERASE_OWNER_FILES: JobKind = JobKind::new("files:EraseOwnerFiles").never_swept();
 
-/// Every kind of job the module runs, for `server` to collect.
+/// Every kind of job the module runs, for `framework` to collect.
 pub const JOBS: &[JobKind] = &[DELETE_CONTENT, ERASE_OWNER_FILES_UNTIL, ERASE_OWNER_FILES];

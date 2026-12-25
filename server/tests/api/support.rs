@@ -11,21 +11,23 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
 };
 use files_infrastructure::InMemoryBlobStore;
+use framework::{
+    App, Authentication, ClientIp, Health, InMemory, Modules, RequestCounters, RequestLimits,
+    RouteLimit, Settings, Sweeper, Swept, Worker,
+};
 use http_body_util::BodyExt;
 use identity_application::{AttemptLimits, ProviderSettings};
 use identity_domain::{AttemptKeys, RevokedTokens};
 use identity_infrastructure::{InMemoryRevokedTokens, testing::FakeProvider};
-use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
+use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp, UserEraser};
 use notifications_domain::{DeliveryError, Email, EmailSender, jobs::SEND_EMAIL};
 use notifications_infrastructure::InMemoryMailbox;
+use orders_application::EraseCustomerOrders;
 use orders_domain::{CustomerId, Order, OrderId, OrderRepository, OrderStatus};
 use orders_infrastructure::InMemoryOrderRepository;
 use platform::{config::RequestLimitsConfig, database::ReadYourWrites};
 use serde_json::{Value, json};
-use server::{
-    App, Authentication, ClientIp, Health, Modules, RequestCounters, RequestLimits, RouteLimit,
-    Settings, Sweeper, Swept, Worker,
-};
+use server::Orders;
 use tokio::sync::watch;
 use tower::ServiceExt;
 use uuid::Uuid;
@@ -74,8 +76,8 @@ pub fn jwt_settings(secret: &str, previous: &[&str]) -> Settings {
     settings
 }
 
-/// The limits on requests that `limits` sets, the routes' own that
-/// `server::route_limits` declares, and `routes`, counted by `counters`.
+/// The limits on requests that `limits` sets, the routes' own that the
+/// program sets, and `routes`, counted by `counters`.
 fn request_limits(
     settings: &Settings,
     limits: &RequestLimitsConfig,
@@ -87,7 +89,7 @@ fn request_limits(
         .expect("the test settings keep the accounts")
         .clone();
     RequestLimits::new(limits, keys, counters)
-        .and_then(|limits| limits.with_routes(server::route_limits()))
+        .and_then(|limits| limits.with_routes(server::program().route_limits().iter().cloned()))
         .and_then(|limits| limits.with_routes(routes))
         .expect("valid limits")
 }
@@ -238,19 +240,19 @@ impl TestUser {
 
 impl TestApp {
     pub async fn in_memory() -> Self {
-        Self::with_settings(&Settings::for_tests()).await
+        Self::with_settings(Settings::for_tests()).await
     }
 
     /// The app, with `provider` keeping the accounts.
     pub async fn with_provider(provider: &FakeProvider) -> Self {
-        Self::with_settings(&Settings::for_tests().with_provider(provider.settings())).await
+        Self::with_settings(Settings::for_tests().with_provider(provider.settings())).await
     }
 
     /// The app, with `provider` keeping the accounts, and its tokens
     /// trusted as `sign_in` says.
     pub async fn with_provider_trusted(provider: &FakeProvider, sign_in: ProviderSettings) -> Self {
         Self::with_settings(
-            &Settings::for_tests().with_provider_trusted(provider.settings(), sign_in),
+            Settings::for_tests().with_provider_trusted(provider.settings(), sign_in),
         )
         .await
     }
@@ -258,12 +260,12 @@ impl TestApp {
     /// The app, signing access tokens with `secret`, and reading those that
     /// `secret` or one of `previous` signed: see [`jwt_settings`].
     pub async fn with_jwt_secrets(secret: &str, previous: &[&str]) -> Self {
-        Self::with_settings(&jwt_settings(secret, previous)).await
+        Self::with_settings(jwt_settings(secret, previous)).await
     }
 
     /// The app, with the default limits on attempts changed by `limits`.
     pub async fn with_attempt_limits(limits: impl FnOnce(&mut AttemptLimits)) -> Self {
-        Self::with_settings(&Settings::for_tests().with_attempt_limits(limits)).await
+        Self::with_settings(Settings::for_tests().with_attempt_limits(limits)).await
     }
 
     /// The app, letting web apps on `origins` call it from a browser.
@@ -280,12 +282,12 @@ impl TestApp {
             introspection,
             ..Http::default()
         };
-        Self::build(&Settings::for_tests(), http).await
+        Self::build(Settings::for_tests(), http).await
     }
 
     /// The app, with the limits on requests that `limits` sets
     /// (`APP_RATE_LIMIT_*`), counted in memory, besides the routes' own
-    /// that `server::route_limits` declares, and `routes`.
+    /// that the program sets, and `routes`.
     pub async fn with_request_limits(limits: RequestLimitsConfig, routes: Vec<RouteLimit>) -> Self {
         Self::with_request_limits_counted_by(limits, routes, RequestCounters::in_memory()).await
     }
@@ -305,7 +307,7 @@ impl TestApp {
             ..Http::default()
         };
         let settings = Settings::for_tests().with_provider(provider.settings());
-        Self::build(&settings, http).await
+        Self::build(settings, http).await
     }
 
     /// The same as [`Self::with_request_limits`], counted by `counters`,
@@ -320,7 +322,7 @@ impl TestApp {
             request_limits: Some(request_limits(&settings, &limits, routes, counters)),
             ..Http::default()
         };
-        Self::build(&settings, http).await
+        Self::build(settings, http).await
     }
 
     /// The app, serving the REST API's OpenAPI document (`APP_OPENAPI`).
@@ -331,7 +333,7 @@ impl TestApp {
             openapi: true,
             ..Http::default()
         };
-        Self::build(&Settings::for_tests(), http).await
+        Self::build(Settings::for_tests(), http).await
     }
 
     /// The app, keeping callers' windows of read-your-writes in `windows`,
@@ -343,7 +345,7 @@ impl TestApp {
             read_your_writes: Some(windows),
             ..Http::default()
         };
-        Self::build(&Settings::for_tests(), http).await
+        Self::build(Settings::for_tests(), http).await
     }
 
     /// The same, with the limits on requests that `limits` sets too,
@@ -359,7 +361,7 @@ impl TestApp {
             request_limits: Some(request_limits(&settings, &limits, Vec::new(), counters)),
             ..Http::default()
         };
-        Self::build(&settings, http).await
+        Self::build(settings, http).await
     }
 
     /// The app, with explicit timeout and CORS settings.
@@ -379,45 +381,48 @@ impl TestApp {
             cors_allowed_origins: origins,
             ..Http::default()
         };
-        Self::build(&settings, http).await
+        Self::build(settings, http).await
     }
 
     /// The app, with `revoked` as its list of revoked access tokens, which
     /// a test may make fail.
     pub async fn with_revoked_tokens(revoked: Arc<dyn RevokedTokens>) -> Self {
-        Self::build_with(&Settings::for_tests(), Http::default(), revoked).await
+        Self::build_with(Settings::for_tests(), Http::default(), revoked).await
     }
 
-    async fn with_settings(settings: &Settings) -> Self {
+    async fn with_settings(settings: Settings) -> Self {
         Self::build(settings, Http::default()).await
     }
 
     /// The app, whose requests time out after `settings.request_timeout`,
     /// as the erasure of a deleted user's data expects.
-    async fn build(settings: &Settings, http: Http) -> Self {
+    async fn build(settings: Settings, http: Http) -> Self {
         Self::build_with(settings, http, Arc::new(InMemoryRevokedTokens::default())).await
     }
 
-    async fn build_with(settings: &Settings, http: Http, revoked: Arc<dyn RevokedTokens>) -> Self {
+    async fn build_with(settings: Settings, http: Http, revoked: Arc<dyn RevokedTokens>) -> Self {
         let mail_server = Arc::new(MailServer::default());
         let clock = Arc::new(TestClock::default());
         let blobs = InMemoryBlobStore::default();
         let orders = Arc::new(InMemoryOrderRepository::default());
-        let modules = Modules::in_memory_with_revoked_tokens(
+        let request_timeout = settings.request_timeout;
+        let modules = server::program_with(Orders {
+            in_memory: orders.clone(),
+        })
+        .in_memory(InMemory {
             settings,
-            mail_server.clone(),
-            Arc::new(blobs.clone()),
-            clock.clone(),
-            orders.clone(),
-            revoked,
-        )
+            email: mail_server.clone(),
+            blobs: Arc::new(blobs.clone()),
+            clock: clock.clone(),
+            revoked_tokens: revoked,
+        })
         .await
         .expect("the modules start");
         let health = Health::default();
         let router = App {
             modules: modules.clone(),
             health: health.clone(),
-            request_timeout: settings.request_timeout,
+            request_timeout,
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
             max_upload_bytes: MAX_UPLOAD_BYTES,
             cors_allowed_origins: http.cors_allowed_origins,
@@ -453,7 +458,8 @@ impl TestApp {
         self.health.stop();
     }
 
-    /// Seed an order as if it were stored before totals were bounded.
+    /// Stores an order, as a request does once it is past every check. The
+    /// total may be over what they allow, as one stored before they did.
     pub async fn seed_order(&self, customer: &TestUser, total_cents: i64) -> Uuid {
         let id = OrderId::generate();
         let order = Order::restore(
@@ -464,8 +470,13 @@ impl TestApp {
             self.clock.now(),
             None,
         );
-        self.orders.insert(&order).await.expect("seed order");
+        self.orders.insert(&order).await.expect("stored");
         id.as_uuid()
+    }
+
+    /// What erases a deleted user's orders in this app.
+    pub fn orders_eraser(&self) -> Arc<dyn UserEraser> {
+        Arc::new(EraseCustomerOrders::new(self.orders.clone()))
     }
 
     /// Moves the app's clock `by` further into the future, as time passing

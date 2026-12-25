@@ -80,6 +80,7 @@ const HEARTBEAT_SECS: u16 = 10;
 /// stay in Postgres, whatever the queue. The URL may hold a password, so
 /// this has no `Debug`.
 pub struct RabbitJobQueue {
+    program: String,
     url: String,
     queue: String,
     clock: Arc<dyn Clock>,
@@ -148,14 +149,15 @@ enum Taken {
 impl RabbitJobQueue {
     /// Connects to the broker at `url` (`amqp://` or `amqps://`), and
     /// declares `queue` as a durable quorum queue unless it exists. A queue
-    /// of that name of another type is an error. `clock` says whether a job
-    /// is due.
+    /// of that name of another type is an error. The broker lists the
+    /// connections as `program`'s. `clock` says whether a job is due.
     pub async fn connect(
+        program: impl Into<String>,
         url: impl Into<String>,
         queue: impl Into<String>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, AppError> {
-        let jobs = Self::new(url, queue, clock);
+        let jobs = Self::new(program, url, queue, clock);
         // Declares the queue, and checks its type, before the server starts.
         jobs.session(&jobs.publisher).await?;
         Ok(jobs)
@@ -165,8 +167,14 @@ impl RabbitJobQueue {
     /// for a process that may never queue or claim a job, which then starts
     /// while the broker is down. The first call connects and declares the
     /// queue, and fails as [`connect`](Self::connect) would.
-    pub fn new(url: impl Into<String>, queue: impl Into<String>, clock: Arc<dyn Clock>) -> Self {
+    pub fn new(
+        program: impl Into<String>,
+        url: impl Into<String>,
+        queue: impl Into<String>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         Self {
+            program: program.into(),
             url: url.into(),
             queue: queue.into(),
             clock,
@@ -191,7 +199,8 @@ impl RabbitJobQueue {
                 "the channel to RabbitMQ closed; opening another"
             );
         }
-        let fresh = Arc::new(Session::open(&self.url, &self.queue, link.role).await?);
+        let fresh = Session::open(&self.program, &self.url, &self.queue, link.role);
+        let fresh = Arc::new(fresh.await?);
         if let Some(stale) = current.replace(Arc::clone(&fresh)) {
             close(&stale.connection).await;
         }
@@ -531,9 +540,9 @@ struct Session {
 }
 
 impl Session {
-    async fn open(url: &str, queue: &str, role: Role) -> Result<Self, AppError> {
+    async fn open(program: &str, url: &str, queue: &str, role: Role) -> Result<Self, AppError> {
         let properties = ConnectionProperties::default()
-            .with_connection_name(format!("bento jobs ({})", role.name()).into());
+            .with_connection_name(format!("{program} jobs ({})", role.name()).into());
         let broker = broker(url)?;
         let connection =
             tokio::time::timeout(CONNECT_TIMEOUT, Connection::connect_uri(broker, properties))
@@ -708,7 +717,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_queue_made_with_new_reaches_the_broker_only_when_first_used() {
-        let jobs = RabbitJobQueue::new(nowhere(), "bento-jobs", Arc::new(SystemClock));
+        let jobs = RabbitJobQueue::new("tests", nowhere(), "jobs", Arc::new(SystemClock));
 
         let now = Timestamp::now();
         let job = QueuedJob::new(
@@ -721,7 +730,7 @@ mod tests {
         );
         assert!(jobs.push(&job).await.is_err(), "the broker is down");
         assert!(
-            RabbitJobQueue::connect(nowhere(), "bento-jobs", Arc::new(SystemClock))
+            RabbitJobQueue::connect("tests", nowhere(), "jobs", Arc::new(SystemClock))
                 .await
                 .is_err(),
             "connect reaches it at once"
@@ -744,7 +753,7 @@ mod tests {
             let url = format!("amqp://bento:bento@localhost:5672{query}");
             let queue = format!("rabbitmq-{}", Uuid::now_v7());
 
-            let session = Session::open(&url, &queue, Role::Consume)
+            let session = Session::open("tests", &url, &queue, Role::Consume)
                 .await
                 .expect("RabbitMQ");
 

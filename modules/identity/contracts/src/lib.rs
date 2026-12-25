@@ -4,7 +4,7 @@
 //! `identity`. Keep it small and stable: plain data and traits, no domain
 //! types. The identity application layer implements it
 //! (`ServiceAccountDirectoryService`, `TokenRevocationService`), and
-//! `server` hands the implementation to the modules that need it.
+//! `framework` hands the implementation to the modules that need it.
 //!
 //! These are calls between modules inside one process, so they carry no
 //! actor: the calling module has already decided that its caller may do

@@ -2,9 +2,9 @@
 //! over REST, and what it refuses.
 
 use axum::http::StatusCode;
+use framework::seed;
 use identity_infrastructure::testing::FakeProvider;
 use serde_json::Value;
-use server::seed;
 
 use crate::support::{PASSWORD, TestApp, TestUser};
 

@@ -502,7 +502,8 @@ impl PolicyRepository for PgAccessStore {
              FOR UPDATE",
         )
         .bind(name.as_str())
-        .bind(revision_column(Some(revision))?)
+        // As a `bigint`, which holds a revision later than the column can.
+        .bind(i64::from(revision))
         .fetch_optional(&mut *tx)
         .await
         .map_err(AppError::internal)?;

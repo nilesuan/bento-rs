@@ -59,7 +59,7 @@ pub fn write(
     if !root.join(&folder).is_dir() {
         return Err(format!(
             "the module `{module}` keeps no data: it has no {}. Its first migration also needs a \
-             `sqlx.toml`, a `build.rs` and a place in the server's `migrations()`: follow \
+             `sqlx.toml`, a `build.rs` and a place in the module's `Manifest`: follow \
              \"Own the data\" and \"Wire it into the server\" in docs/guides/add-a-module.md.",
             folder.display()
         ));

@@ -149,7 +149,7 @@ pub trait ChangeLog: Send + Sync {
 ///
 /// Users states what it needs in its own terms; it does not depend on the
 /// module that signs users in. In the server, the identity module answers,
-/// through a bridge (`server/src/bridges/users.rs`).
+/// through a bridge (`framework/src/bridges/users.rs`).
 #[async_trait]
 pub trait UserSessions: Send + Sync {
     /// Ends every session of the user: each access token they hold is

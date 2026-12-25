@@ -12,13 +12,12 @@ use std::{
 
 use axum::http::{StatusCode, header};
 use files_application::UploadFileInput;
+use framework::{Handlers, Settings, Worker};
 use identity_infrastructure::testing::FakeProvider;
 use kernel::{Actor, AppError, ErasedUser, ErrorKind, NewJob, TimeDelta, UserEraser};
 use notifications_application::QueueEmailInput;
 use notifications_domain::DeliveryError;
-use orders_application::PlaceOrderInput;
 use serde_json::{Value, json};
-use server::{Handlers, Settings, Worker};
 use users_application::{RegisterUserInput, UserErasers, UserView};
 use users_domain::jobs::ERASE_USER_DATA;
 
@@ -33,7 +32,8 @@ const ADMIN_CHECK: &str = "/api/v1/jobs/dead?limit=1";
 
 /// The longest a request or a try of a job may run.
 fn longest_run() -> std::time::Duration {
-    let longest_try = server::job_catalog()
+    let longest_try = server::program()
+        .job_catalog()
         .expect("the modules' jobs")
         .longest_timeout();
     Settings::for_tests().request_timeout.max(longest_try)
@@ -857,12 +857,7 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
     app.refuse_emails(DeliveryError::temporary);
     let as_her = Actor::user(ada.uuid());
     let modules = app.modules();
-    let order = modules
-        .orders
-        .place_order
-        .execute(&as_her, PlaceOrderInput { total_cents: 100 })
-        .await
-        .expect("past its check of the customer");
+    let order = app.seed_order(&ada, 100).await;
     let file = modules
         .files
         .upload_file
@@ -914,7 +909,7 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
 
     assert_eq!(dead_jobs(&app, &admin).await, json!([]), "nothing failed");
     for uri in [
-        format!("/api/v1/orders/{}", order.id),
+        format!("/api/v1/orders/{order}"),
         format!("/api/v1/files/{}", file.id),
     ] {
         let found = app.get_as(&admin, &uri).await;
@@ -975,7 +970,7 @@ fn worker_with_identity_step(app: &TestApp, identity: Arc<RefusingTheScript>) ->
     let modules = app.modules();
     let erasers: UserErasers = vec![
         ("identity", identity),
-        ("orders", modules.orders.user_eraser()),
+        ("orders", app.orders_eraser()),
         ("files", modules.files.user_eraser()),
         ("notifications", modules.notifications.user_eraser()),
     ];
@@ -1194,15 +1189,7 @@ async fn a_dead_pass_keeps_the_id_refused_and_its_retry_changes_nothing_once_the
         .expect("the erasure has finished");
     assert_eq!(back.id, ada.uuid());
     app.give_role(ada.uuid(), "admin").await;
-    let order = modules
-        .orders
-        .place_order
-        .execute(
-            &Actor::user(ada.uuid()),
-            PlaceOrderInput { total_cents: 100 },
-        )
-        .await
-        .expect("an order of the account made again");
+    let order = app.seed_order(&ada, 100).await;
 
     let retried = app.post_empty_as(&admin, &retry(earlier)).await;
     assert_eq!(retried.status, StatusCode::ACCEPTED, "{retried:?}");
@@ -1212,7 +1199,7 @@ async fn a_dead_pass_keeps_the_id_refused_and_its_retry_changes_nothing_once_the
         "the dead last pass, retried"
     );
 
-    for uri in [user_uri(&ada), format!("/api/v1/orders/{}", order.id)] {
+    for uri in [user_uri(&ada), format!("/api/v1/orders/{order}")] {
         let found = app.get_as(&admin, &uri).await;
         assert_eq!(found.status, StatusCode::OK, "{uri}: {found:?}");
     }

@@ -65,18 +65,16 @@ impl CustomerDirectory for CachedCustomerDirectory {
 - **The value** is as little as the use case needs, here a `1`. For more, store a type of the wrapper's own, which derives serde's traits: the domain's types do not. While a release rolls out, it shares the cache server with the one before, and each reads the other's entries: when you change what a value holds, change its key too, and take a value that you cannot read for a miss.
 - **The time to live** is how long the answer may be wrong. Ask what the worst is that a wrong answer does meanwhile, and write it in the wrapper's doc, beside the constant: `CachedCustomerDirectory` says that a user who was deleted still counts as a customer for up to 10 minutes, and why that does no harm. Short is enough: for a key read once a second, one minute saves 59 loads of 60, and an hour hardly more. For personal data, it is also how long the entry outlives an erasure. The longest is a year (`MAX_TTL`).
 
-## 3. Wire it in the server
+## 3. Wire it where the module is plugged in
 
-Only `server` picks the wrapper (rule 5), in [`server/src/modules.rs`](../../server/src/modules.rs):
+Only the module's file in `server/src/` picks the wrapper (rule 5), as [`orders.rs`](../../server/src/orders.rs) does in `build`:
 
 ```rust
-let customers: Arc<dyn CustomerDirectory> = Arc::new(CachedCustomerDirectory::new(
-    Arc::new(UsersCustomerDirectory::new(user_directory.clone())),
-    adapters.orders_cache,
-));
+let customers = UsersCustomerDirectory::new(host.users);
+let customers = CachedCustomerDirectory::new(Arc::new(customers), host.cache);
 ```
 
-A module's first cache needs a field like `orders_cache` in `Adapters`: `resources.module("orders")?.cache` in `Modules::postgres`, and a `MemoryCache` where everything is in memory.
+`host.cache` is the module's own: on the cache server that `ORDERS_CACHE_URL` names, or else on the central one, or in this process's memory where there is neither, as in tests.
 
 ## 4. Test it
 

@@ -7,19 +7,23 @@ use uuid::Uuid;
 
 use crate::support::{TestApp, names};
 
-/// The built-in policies, by name, that `server/built-ins.json` holds and
-/// `attached` says yes to, given the roles that each is attached to. The
-/// test `built_ins` keeps that file in step with what the modules ship, so
-/// a module's new policy is reviewed there and listed nowhere else.
+/// The names, in order, of the built-in policies that
+/// `server/built-ins.json` holds and `attached` says yes to, given the roles
+/// that each is attached to. The test `built_ins` keeps that file in step
+/// with what the modules ship, so a module's new policy is reviewed there
+/// and listed nowhere else.
 fn built_in_policies(attached: impl Fn(&[Value]) -> bool) -> Vec<String> {
     let built_ins: Value =
         serde_json::from_str(include_str!("../../built-ins.json")).expect("JSON");
-    let policies = built_ins["policies"].as_array().expect("a list");
-    policies
-        .iter()
+    let modules = built_ins.as_object().expect("an entry for each module");
+    let mut names: Vec<String> = modules
+        .values()
+        .flat_map(|module| module["policies"].as_array().expect("a list"))
         .filter(|policy| attached(policy["attachTo"].as_array().expect("a list")))
         .map(|policy| policy["name"].as_str().expect("a name").to_owned())
-        .collect()
+        .collect();
+    names.sort();
+    names
 }
 
 #[tokio::test]

@@ -234,13 +234,13 @@ return 0
 /// The script, `ATTEMPT`, runs through `EVAL`, so the server must allow
 /// `EVAL`, and the `GET`, `INCR`, `PTTL` and `PEXPIRE` that it runs, on
 /// the counts' keys. As `serve` and `work` start, where this server keeps
-/// the accounts and a limit on attempts is on, `server` runs it once, and
+/// the accounts and a limit on attempts is on, `framework` runs it once, and
 /// stops them when the server refuses it ([`RedisAttemptLimiter::check`]).
 ///
 /// An attempt whose answer alone was lost, with the connection, is sent
 /// again, and so counts twice ([`RedisCache`]).
 ///
-/// `server` counts requests with one of its own too, once a limit on them
+/// `framework` counts requests with one of its own too, once a limit on them
 /// is on, under `server:requests:<hex>` (ADR 0084): `serve` runs the script
 /// there as it starts, and stops when the server refuses it. A
 /// [`RememberingAttemptLimiter`] asks that one.
@@ -258,7 +258,7 @@ impl RedisAttemptLimiter {
     }
 
     /// The same, with keys that start with `prefix`: counts of their own on
-    /// a server that another one uses, such as the requests' in `server`,
+    /// a server that another one uses, such as the requests' in `framework`,
     /// or each test's.
     pub fn with_prefix(server: RedisCache, prefix: impl Into<String>) -> Self {
         Self {
@@ -269,7 +269,7 @@ impl RedisAttemptLimiter {
 
     /// Runs the script that counts attempts once, as an attempt runs it,
     /// on one key of the kind that the counts use, `<prefix>:<hex>`,
-    /// `identity:attempts:<hex>` in `server`: a keyed hash under a key of
+    /// `identity:attempts:<hex>` in `framework`: a keyed hash under a key of
     /// its own, which no caller's attempts are counted by, allowed one
     /// attempt in a window of a second, outside the pause after failures.
     /// So it runs each command of the script, and its count expires within

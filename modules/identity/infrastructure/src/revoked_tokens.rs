@@ -276,7 +276,7 @@ impl RevokedTokens for InMemoryRevokedTokens {
 /// `PTTL` and `SET` on both kinds of key. To read the list, which nothing
 /// does behind an identity provider: `INFO`, which must name a `run_id`,
 /// `MGET` on every key, and `EVAL`, `GET` and `SET` on the two above, to
-/// begin it. As `serve` and `work` start, `server` tries them, and stops
+/// begin it. As `serve` and `work` start, `framework` tries them, and stops
 /// where one is refused ([`RedisRevokedTokens::check`] and
 /// [`RedisRevokedTokens::check_reads`]).
 ///
@@ -290,7 +290,7 @@ impl RevokedTokens for InMemoryRevokedTokens {
 ///
 /// An entry must outlive the tokens it refuses, so the server must not
 /// evict keys when it runs out of memory: `maxmemory-policy noeviction`.
-/// `server` warns as `serve` and `work` start when
+/// `framework` warns as `serve` and `work` start when
 /// [`RedisCache::eviction_policy`] says otherwise, and when it cannot
 /// tell, as on ElastiCache and MemoryDB, which refuse `CONFIG`.
 #[derive(Debug, Clone)]
@@ -381,7 +381,7 @@ impl RedisRevokedTokens {
 
     /// Runs the script that lists an entry on one key of each kind that
     /// the list writes, `<prefix>:session:<id>` and
-    /// `<prefix>:principal:<id>`, `identity:revoked:…` in `server`: each
+    /// `<prefix>:principal:<id>`, `identity:revoked:…` in `framework`: each
     /// for a fresh id that no token carries, and for a second, outside the
     /// pause after failures. `serve` and `work` call it as they start, so
     /// that a server that refuses `EVAL`, a command that the script runs,

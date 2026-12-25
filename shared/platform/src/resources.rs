@@ -222,7 +222,7 @@ impl Resources {
         Ok(connections.resources)
     }
 
-    /// Where callers' windows of read-your-writes are kept, for `server` to
+    /// Where callers' windows of read-your-writes are kept, for `framework` to
     /// send a caller's reads to the writers for
     /// `DATABASE_READ_YOUR_WRITES_SECS` after they write. `None` when no
     /// module reads from a replica, since every read is then the writer's,
@@ -401,7 +401,7 @@ mod tests {
 
     fn config(vars: &[(&str, &str)]) -> Config {
         let vars: HashMap<&str, &str> = vars.iter().copied().collect();
-        Config::from_lookup(&["orders", "files"], |name| match name {
+        Config::from_lookup("my-api", &["orders", "files"], |name| match name {
             "AUTH_JWT_SECRET" => Some("a-secret-of-at-least-thirty-two-bytes".to_owned()),
             _ => vars.get(name).map(|value| (*value).to_owned()),
         })

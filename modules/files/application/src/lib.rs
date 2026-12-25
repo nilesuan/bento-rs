@@ -47,7 +47,7 @@ impl FilesUseCases {
     /// `authorizer` decides what each caller may do: the access module's,
     /// in the server. `changes` reads the records that `files` saves with
     /// each deletion of someone else's file. `blobs` keeps the contents,
-    /// wherever `server` decided. `jobs` queues the module's jobs: the jobs
+    /// wherever `framework` decided. `jobs` queues the module's jobs: the jobs
     /// module's, in the server.
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
@@ -76,14 +76,14 @@ impl FilesUseCases {
     }
 
     /// The records of the files that someone deleted from another user:
-    /// `server` gives them to the audit module, for admins' one list of
+    /// `framework` gives them to the audit module, for admins' one list of
     /// changes (ADR 0047). The module has no list of its own.
     pub fn change_records(&self) -> Arc<dyn ChangeRecords> {
         Arc::new(Records(self.changes.clone()))
     }
 
     /// The handler of each kind of job the module runs, as
-    /// `files_domain::jobs::JOBS` lists them: `server` gives them to the
+    /// `files_domain::jobs::JOBS` lists them: `framework` gives them to the
     /// worker.
     pub fn job_handlers(&self) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
         vec![
@@ -99,7 +99,7 @@ impl FilesUseCases {
         ]
     }
 
-    /// What erases a deleted user's data in the module: `server` gives it
+    /// What erases a deleted user's data in the module: `framework` gives it
     /// to the users module (ADR 0042).
     pub fn user_eraser(&self) -> Arc<dyn UserEraser> {
         Arc::new(self.erase_owner_files.clone())

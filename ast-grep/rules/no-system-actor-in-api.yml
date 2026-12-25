@@ -5,7 +5,8 @@ message: A handler or resolver acts as the system, which may do anything.
 note: |
   AGENTS.md: never build `Actor::system()` from anything a request sent.
   Handlers pass `CurrentActor`, resolvers `graphql_actor(ctx)`. Work that the
-  system does is a use case that only `server` or a job calls.
+  system does is a use case that only a command, a job or the code that wires
+  the modules calls.
 files:
   - modules/*/api/src/**/*.rs
   - shared/web/src/**/*.rs

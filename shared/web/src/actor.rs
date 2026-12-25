@@ -1,4 +1,4 @@
-//! The caller, as `server` resolved it from the request's access token.
+//! The caller, as `framework` resolved it from the request's access token.
 
 use std::convert::Infallible;
 
@@ -10,7 +10,7 @@ use crate::ApiError;
 /// The actor making the request: pass it to the use case and let the use
 /// case decide what it may do.
 ///
-/// `server` resolves the `Authorization: Bearer` token and stores the actor
+/// `framework` resolves the `Authorization: Bearer` token and stores the actor
 /// in the request’s extensions. A missing or invalid token yields
 /// [`Actor::anonymous`]; the handler still runs, and each use case decides
 /// whether the anonymous caller may proceed.
@@ -59,7 +59,7 @@ impl<S: Send + Sync> FromRequestParts<S> for CurrentUser {
     }
 }
 
-/// The actor of a GraphQL operation. `server` adds it to each request's
+/// The actor of a GraphQL operation. `framework` adds it to each request's
 /// data; without one the caller is anonymous.
 pub fn graphql_actor<'a>(ctx: &'a async_graphql::Context<'_>) -> &'a Actor {
     static ANONYMOUS: Actor = Actor::anonymous();

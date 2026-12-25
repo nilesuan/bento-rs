@@ -256,7 +256,9 @@ mod rabbitmq {
             .await
             .expect("a classic queue");
 
-        let Err(err) = RabbitJobQueue::connect(RABBITMQ, name, Arc::new(SystemClock)).await else {
+        let Err(err) =
+            RabbitJobQueue::connect("tests", RABBITMQ, name, Arc::new(SystemClock)).await
+        else {
             panic!("a classic queue is refused");
         };
 
@@ -328,7 +330,7 @@ mod rabbitmq {
         let (url, silence) = a_way_that_goes_silent().await;
         let name = format!("rabbitmq-{}", Uuid::now_v7());
         let _scratch = Scratch(name.clone());
-        let queue = RabbitJobQueue::new(url, name, Arc::new(SystemClock));
+        let queue = RabbitJobQueue::new("tests", url, name, Arc::new(SystemClock));
         let claim = || {
             let now = SystemClock.now();
             queue.claim(now, now + TimeDelta::minutes(1), 1)
@@ -351,7 +353,7 @@ mod rabbitmq {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let name = format!("rabbitmq-{}", Uuid::now_v7());
         let _scratch = Scratch(name.clone());
-        let queue = RabbitJobQueue::new(RABBITMQ, name, clock.clone());
+        let queue = RabbitJobQueue::new("tests", RABBITMQ, name, clock.clone());
         let job = job_at(clock.now());
 
         queue
@@ -386,7 +388,7 @@ mod rabbitmq {
             )
             .await
             .expect("a classic queue");
-        let queue = RabbitJobQueue::new(RABBITMQ, name, Arc::new(SystemClock));
+        let queue = RabbitJobQueue::new("tests", RABBITMQ, name, Arc::new(SystemClock));
 
         let Err(err) = queue.push(&job_at(Timestamp::now())).await else {
             panic!("a classic queue is refused");

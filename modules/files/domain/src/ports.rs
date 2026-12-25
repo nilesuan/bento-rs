@@ -56,7 +56,7 @@ pub trait ChangeLog: Send + Sync {
 }
 
 /// Where file contents are kept: in a directory, in an S3 bucket, or in
-/// memory. Implemented in `files-infrastructure`; `server` picks one, from
+/// memory. Implemented in `files-infrastructure`; `framework` picks one, from
 /// `FILES_STORAGE`.
 ///
 /// Every implementation passes the same contract

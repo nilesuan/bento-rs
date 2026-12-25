@@ -1,8 +1,17 @@
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::{
+    any::type_name,
+    borrow::Cow,
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
+    marker::PhantomData,
+    sync::Arc,
+};
 
 use access_api::{AccessMutation, AccessQuery};
+use anyhow::ensure;
 use async_graphql::{
-    BatchRequest, EmptySubscription, MergedObject, Name, Schema, Value as ConstValue, Variables,
+    BatchRequest, BatchResponse, ContainerType, Context, ContextSelectionSet, EmptySubscription,
+    MergedObject, Name, ObjectType, OutputType, Request, Response, Schema, ServerResult,
+    Value as ConstValue, Variables,
     parser::{
         Positioned, parse_query,
         types::{
@@ -10,6 +19,8 @@ use async_graphql::{
             SelectionSet,
         },
     },
+    registry::{MetaType, MetaTypeId, Registry},
+    resolver_utils::resolve_container,
 };
 use async_graphql_value::Value;
 use audit_api::AuditQuery;
@@ -19,19 +30,22 @@ use identity_api::{IdentityMutation, IdentityQuery};
 use jobs_api::{JobsMutation, JobsQuery};
 use kernel::AppError;
 use opentelemetry::{global, metrics::Meter};
-use orders_api::{OrdersMutation, OrdersQuery};
 use users_api::{UsersMutation, UsersQuery};
 
 use crate::{
-    Modules,
+    Modules, NoFields,
     graphql_telemetry::{DoesNotParse, ObservedOperations},
+    module::List,
 };
+
+// The schema prints the comments of both roots, and their fields in this
+// order. `P` holds those of the project's modules.
 
 /// The GraphQL `Query` root: each module contributes its own fields.
 #[derive(MergedObject)]
-pub struct Query(
+struct Query<P: ObjectType>(
     UsersQuery,
-    OrdersQuery,
+    P,
     FilesQuery,
     FeaturesQuery,
     AccessQuery,
@@ -42,17 +56,63 @@ pub struct Query(
 
 /// The GraphQL `Mutation` root: each module contributes its own fields.
 #[derive(MergedObject)]
-pub struct Mutation(
+struct Mutation<P: ObjectType>(
     IdentityMutation,
     UsersMutation,
-    OrdersMutation,
+    P,
     FilesMutation,
     FeaturesMutation,
     AccessMutation,
     JobsMutation,
 );
 
-pub type AppSchema = Schema<Query, Mutation, EmptySubscription>;
+/// The GraphQL schema of every module, whichever a project adds.
+#[derive(Clone)]
+pub struct AppSchema(Arc<dyn Execute>);
+
+impl AppSchema {
+    /// Runs one operation.
+    pub async fn execute(&self, request: impl Into<Request> + Send) -> Response {
+        self.0.execute(request.into()).await
+    }
+
+    /// Runs one operation, or a batch of them.
+    pub async fn execute_batch(&self, batch: BatchRequest) -> BatchResponse {
+        self.0.execute_batch(batch).await
+    }
+
+    /// The schema as text, in GraphQL's definition language.
+    pub fn sdl(&self) -> String {
+        self.0.sdl()
+    }
+}
+
+/// What the server asks of a schema, whose type names each module's roots.
+#[async_trait::async_trait]
+trait Execute: Send + Sync {
+    async fn execute(&self, request: Request) -> Response;
+    async fn execute_batch(&self, batch: BatchRequest) -> BatchResponse;
+    fn sdl(&self) -> String;
+}
+
+#[async_trait::async_trait]
+impl<Q, M> Execute for Schema<Q, M, EmptySubscription>
+where
+    Q: ObjectType + 'static,
+    M: ObjectType + 'static,
+{
+    async fn execute(&self, request: Request) -> Response {
+        Self::execute(self, request).await
+    }
+
+    async fn execute_batch(&self, batch: BatchRequest) -> BatchResponse {
+        Self::execute_batch(self, batch).await
+    }
+
+    fn sdl(&self) -> String {
+        Self::sdl(self)
+    }
+}
 
 /// The most operations one `POST /graphql` may hold. Each runs within the
 /// depth and complexity limits below, so a batch multiplies them.
@@ -646,7 +706,8 @@ fn text_size(len: usize) -> u64 {
     u64::try_from(len / 1024).map_or(u64::MAX, |kib| kib.saturating_add(1))
 }
 
-/// Builds the schema. Field names must be unique across modules.
+/// Builds the schema. Field names are unique across modules
+/// ([`check_fields`]).
 ///
 /// Resolvers find the caller with `web::graphql_actor`: the `/graphql`
 /// handler in `app.rs` adds it to every request's data.
@@ -655,7 +716,7 @@ fn text_size(len: usize) -> u64 {
 /// `__schema` and `__type` answer `null`, and the error of a field or an
 /// argument that a type lacks suggests no name, so that a caller cannot read
 /// the schema from the API. The types are the same either way, and so is
-/// [`Schema::sdl`].
+/// [`AppSchema::sdl`].
 ///
 /// Each operation gets a span, and a point in
 /// `api.graphql.operation.duration` ([`ObservedOperations`]).
@@ -676,10 +737,194 @@ pub(crate) fn build_schema_with(
     introspection: bool,
     meter: &Meter,
 ) -> AppSchema {
+    (modules.plugged.schema)(modules, introspection, meter)
+}
+
+/// The names of the fields that a module gives `Query` and `Mutation`.
+pub(crate) struct FieldNames {
+    query: Vec<String>,
+    mutation: Vec<String>,
+}
+
+impl FieldNames {
+    pub fn of<Q: ObjectType, M: ObjectType>() -> Self {
+        Self {
+            query: names::<Q>(),
+            mutation: names::<M>(),
+        }
+    }
+}
+
+fn names<T: ObjectType>() -> Vec<String> {
+    match Registry::default().create_fake_output_type::<T>() {
+        MetaType::Object { fields, .. } => fields.into_keys().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Fails when one of the project's modules gives `Query` or `Mutation` a
+/// field that another module gives too, the framework's included.
+/// async-graphql would answer with one of the two, and never say so.
+pub(crate) fn check_fields(project: &[(&'static str, FieldNames)]) -> anyhow::Result<()> {
+    let own = FieldNames::of::<Query<NoFields>, Mutation<NoFields>>();
+    let mut queries: BTreeSet<&String> = own.query.iter().collect();
+    let mut mutations: BTreeSet<&String> = own.mutation.iter().collect();
+    for (module, fields) in project {
+        for (root, given, taken) in [
+            ("Query", &fields.query, &mut queries),
+            ("Mutation", &fields.mutation, &mut mutations),
+        ] {
+            for field in given {
+                ensure!(
+                    taken.insert(field),
+                    "the {module} module gives GraphQL's {root} the field {field}, which another \
+                     module gives it already: call one of them something else"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a module gives one of the roots, whatever its type.
+#[async_trait::async_trait]
+pub(crate) trait Fields: Send + Sync {
+    /// What the field that `ctx` is for answers, if it is one of these.
+    async fn field(&self, ctx: &Context<'_>) -> ServerResult<Option<ConstValue>>;
+
+    /// The entity that `params` name, for a gateway that joins schemas, if
+    /// one of these finds it.
+    async fn entity(
+        &self,
+        ctx: &Context<'_>,
+        params: &ConstValue,
+    ) -> ServerResult<Option<ConstValue>>;
+}
+
+#[async_trait::async_trait]
+impl<T: ObjectType> Fields for T {
+    async fn field(&self, ctx: &Context<'_>) -> ServerResult<Option<ConstValue>> {
+        self.resolve_field(ctx).await
+    }
+
+    async fn entity(
+        &self,
+        ctx: &Context<'_>,
+        params: &ConstValue,
+    ) -> ServerResult<Option<ConstValue>> {
+        self.find_entity(ctx, params).await
+    }
+}
+
+/// What the modules in a project's list `L` give one of the roots:
+/// `Mutation`, or else `Query`.
+///
+/// It is what `MergedObject` would make of them, but flat. That one puts each
+/// module inside the next, and its futures and calls with it: rustc gives up
+/// on ten modules so nested, and 25 would take a thread's whole stack.
+struct ProjectFields<L, const MUTATION: bool> {
+    modules: Vec<Arc<dyn Fields>>,
+    list: PhantomData<fn() -> L>,
+}
+
+impl<L, const MUTATION: bool> ProjectFields<L, MUTATION> {
+    fn new(modules: &[Arc<dyn Fields>]) -> Self {
+        Self {
+            modules: modules.to_vec(),
+            list: PhantomData,
+        }
+    }
+}
+
+impl<L: List, const MUTATION: bool> ContainerType for ProjectFields<L, MUTATION> {
+    async fn resolve_field(&self, ctx: &Context<'_>) -> ServerResult<Option<ConstValue>> {
+        for module in &self.modules {
+            if let Some(value) = module.field(ctx).await? {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn find_entity(
+        &self,
+        ctx: &Context<'_>,
+        params: &ConstValue,
+    ) -> ServerResult<Option<ConstValue>> {
+        for module in &self.modules {
+            if let Some(entity) = module.entity(ctx, params).await? {
+                return Ok(Some(entity));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl<L: List, const MUTATION: bool> OutputType for ProjectFields<L, MUTATION> {
+    /// The schema does not show it, since its fields are the roots' own. No
+    /// type of a module's can be called this.
+    fn type_name() -> Cow<'static, str> {
+        Cow::Borrowed(if MUTATION {
+            "the project's Mutation"
+        } else {
+            "the project's Query"
+        })
+    }
+
+    /// Only the modules' fields count. What a module says of its whole
+    /// object, such as how long an answer may be cached, does not: every
+    /// answer of `/graphql` is `no-store`.
+    fn create_type_info(registry: &mut Registry) -> String {
+        registry.create_output_type::<Self, _>(MetaTypeId::Object, |registry| {
+            let mut project = registry.create_fake_output_type::<NoFields>();
+            if let MetaType::Object {
+                name,
+                fields,
+                rust_typename,
+                ..
+            } = &mut project
+            {
+                *name = Self::type_name().into_owned();
+                *rust_typename = Some(type_name::<Self>());
+                for types in L::types() {
+                    let describe = if MUTATION {
+                        types.mutation
+                    } else {
+                        types.query
+                    };
+                    if let MetaType::Object { fields: given, .. } = describe(registry) {
+                        fields.extend(given);
+                    }
+                }
+            }
+            project
+        })
+    }
+
+    async fn resolve(
+        &self,
+        ctx: &ContextSelectionSet<'_>,
+        _: &Positioned<Field>,
+    ) -> ServerResult<ConstValue> {
+        resolve_container(ctx, self).await
+    }
+}
+
+impl<L: List, const MUTATION: bool> ObjectType for ProjectFields<L, MUTATION> {}
+
+/// Makes the schema of a program: [`schema_of`] its list of modules.
+pub(crate) type BuildSchema = fn(&Modules, bool, &Meter) -> AppSchema;
+
+/// [`build_schema_with`], for a project whose list of modules is `L`.
+pub(crate) fn schema_of<L: List>(
+    modules: &Modules,
+    introspection: bool,
+    meter: &Meter,
+) -> AppSchema {
     let schema = Schema::build(
         Query(
             UsersQuery::new(modules.users.clone()),
-            OrdersQuery::new(modules.orders.clone()),
+            ProjectFields::<L, false>::new(&modules.plugged.queries),
             FilesQuery::new(modules.files.clone()),
             FeaturesQuery::new(modules.features.clone()),
             AccessQuery::new(modules.access.clone()),
@@ -690,7 +935,7 @@ pub(crate) fn build_schema_with(
         Mutation(
             IdentityMutation::new(modules.identity.clone()),
             UsersMutation::new(modules.users.clone()),
-            OrdersMutation::new(modules.orders.clone()),
+            ProjectFields::<L, true>::new(&modules.plugged.mutations),
             FilesMutation::new(modules.files.clone()),
             FeaturesMutation::new(modules.features.clone()),
             AccessMutation::new(modules.access.clone()),
@@ -704,14 +949,14 @@ pub(crate) fn build_schema_with(
     .limit_complexity(1_000)
     .extension(ObservedOperations::new(meter))
     .extension(web::NullableIntPropagation);
-    if introspection {
+    AppSchema(Arc::new(if introspection {
         schema.finish()
     } else {
         schema
             .disable_introspection()
             .disable_suggestions()
             .finish()
-    }
+    }))
 }
 
 #[cfg(test)]

@@ -209,7 +209,7 @@ impl OidcTokens {
 
     /// The same tokens, without reaching the provider until the first token
     /// is checked: for a process that may never check one, such as
-    /// `bento work`, which then starts while the provider is down. Fails
+    /// `work`, which then starts while the provider is down. Fails
     /// only when the settings are wrong. The first token makes it read the
     /// discovery document and fetch the keys; until that works, a token is
     /// an error, never an anonymous caller, and each fetch reads the

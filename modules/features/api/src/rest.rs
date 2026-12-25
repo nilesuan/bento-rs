@@ -5,7 +5,7 @@ use web::{ApiResult, CurrentActor, Json, Path};
 
 use crate::dto::{FeatureDto, RolloutRequest};
 
-/// The features REST routes, mounted by `server`. Each needs the action in
+/// The features REST routes, mounted by `framework`. Each needs the action in
 /// brackets.
 ///
 /// - `GET /api/v1/features` lists every feature and who it is on for

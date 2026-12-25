@@ -17,7 +17,6 @@ use axum::{
 };
 use kernel::APP;
 use serde_json::{Value, json};
-use server::catalog;
 use tokio::task::JoinSet;
 
 use crate::{
@@ -1095,7 +1094,8 @@ fn assert_same(what: &str, has: &BTreeSet<String>, listed: &BTreeSet<String>, fi
 
 #[test]
 fn every_action_has_a_request_that_is_refused() {
-    let declared = catalog()
+    let declared = server::program()
+        .catalog()
         .expect("the catalog")
         .actions()
         .map(|action| action.name().to_owned())

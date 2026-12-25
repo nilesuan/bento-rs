@@ -1,4 +1,4 @@
 # GraphiQL's page: its Content Security Policy runs the page's own script by
-# the hash of its bytes (server/src/graphiql.rs), which a checkout with CRLF
+# the hash of its bytes (framework/src/graphiql.rs), which a checkout with CRLF
 # line endings would change, leaving the page blank.
-server/src/graphiql.html text eol=lf
+framework/src/graphiql.html text eol=lf

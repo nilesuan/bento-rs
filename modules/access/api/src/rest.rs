@@ -11,7 +11,7 @@ use crate::dto::{
     GroupDto, MemberDto, PolicyDto, PutGroupRequest, PutPolicyRequest, PutRoleRequest, RoleDto,
 };
 
-/// The access REST routes, mounted by `server`. Each needs the action in
+/// The access REST routes, mounted by `framework`. Each needs the action in
 /// brackets, which the built-in `AdministratorAccess` policy allows admins.
 ///
 /// - `GET    /api/v1/policies` every policy (`access:ListPolicies`, then `access:ListPolicies` and `access:GetPolicy` for each policy: one refused refuses the list)

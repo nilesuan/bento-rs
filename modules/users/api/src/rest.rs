@@ -9,7 +9,7 @@ use web::{ApiResult, CurrentActor, Json, PageDto, Path, Query};
 
 use crate::dto::UserDto;
 
-/// The users REST routes, mounted by `server`. People sign up through the
+/// The users REST routes, mounted by `framework`. People sign up through the
 /// identity module (`POST /api/v1/auth/sign-up`).
 ///
 /// - `GET /api/v1/users/me` the signed-in user

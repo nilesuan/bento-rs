@@ -3,7 +3,7 @@
 //! A file is two things, kept by two ports: its record (who owns it, its
 //! name, type and size), in a [`FileRepository`], and its content, in a
 //! [`BlobStore`]. Content can live in a directory or in S3 without the rest
-//! of the module knowing which: `server` picks the adapter.
+//! of the module knowing which: `framework` picks the adapter.
 //!
 //! Deleting a file removes its record at once and queues the removal of
 //! its content as a job ([`jobs::DELETE_CONTENT`]), which is tried again

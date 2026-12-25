@@ -140,7 +140,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | ERROR | `queuing jobs for overdue emails failed` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [retention.rs] |
 | WARN | `could not give back the overdue emails that no job could be queued for; they are looked for again after twice as long` | `emails` (how many), `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [requeue_overdue.rs] |
 | INFO | `email (not sent: MAIL_TRANSPORT=log)` | `to`, `subject`; never exported | [senders.rs] |
-| WARN | `no email is sent (MAIL_TRANSPORT=log): …`, once at each start of `work`, and of `serve` while it runs the workers | none | [main.rs] |
+| WARN | `no email is sent (MAIL_TRANSPORT=log): …`, once at each start of `work`, and of `serve` while it runs the workers | none | [commands.rs] |
 | WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
 | DEBUG | `the job cannot run yet; it is put off` | `reason`, `retry_at` | [finish_job.rs] |
 | ERROR | `the job died; an admin can retry it` | after a try, `error` (an internal error's cause, else the error) and `details` (the text admins read, with its code and causes); at claim time, `error` (the reason), `job.id` and `job.kind` | [finish_job.rs], [claim_jobs.rs] |
@@ -184,8 +184,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `could not note the erasure of a deleted user, so the account stays until a try notes it; …`, for a first pass that the earlier release queued | `user.id`, `error` | [erase_user_data.rs] |
 | INFO | `a last pass of a deleted user's erasure is queued, though a step failed; …`, once the account is gone, on the first pass's first try, or on a later one while the erasure's record names no last pass | `user.id`, `last_pass_at` | [erase_user_data.rs] |
 | WARN | `could not queue the last pass of a deleted user's erasure; …`, on a try of the first pass that queues one though a step failed, when queuing it failed too | `user.id`, `error` | [erase_user_data.rs] |
-| INFO | `deleted rows kept past their retention period`, when a sweep deleted any | how many, for each table: `identity.refresh_tokens`, `identity.one_time_tokens`, `identity.client_secrets`, `notifications.notifications`, `jobs.dead_jobs`, `users.erasures` | [retention.rs] |
-| ERROR | `deleting rows past their retention period failed` | `module`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [retention.rs] |
+| INFO | `deleted rows kept past their retention period`, when a sweep deleted any | how many, for each table: `identity.refresh_tokens`, `identity.one_time_tokens`, `identity.client_secrets`, `notifications.notifications`, `jobs.dead_jobs`, `users.erasures`; for a project's module, an event for each kind of row, with `module`, `rows` and `deleted` | [retention.rs] |
+| ERROR | `deleting rows past their retention period failed` | `module`, for a project's also `rows`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [retention.rs] |
 | WARN | `the cache failed; …`, when a command gets no answer, until INFO `the cache answers again` | `cache` (its variable), `error` | [cache.rs] |
 | WARN | `the cache refused a command; …`, when the server answers a command with an error, such as an ACL's `NOPERM`, or `OOM` or `MISCONF` for a write, once every 5 s at most for each module's cache, for the identity module's cache server, and for the callers' windows of read-your-writes; the cache is not skipped | `cache` (its variable), `error` (what the server answered) | [cache.rs] |
 | WARN | `a command waited … behind others for the cache, and was not sent; …`, when 256 were under way on its connection for all of 50 ms, for a cached value, or 2 s, for any other command: the server is slow, or is asked for more than it keeps up with; once every 5 s at most for each cache; the cache is not skipped | `cache` (its variable) | [cache.rs] |
@@ -208,7 +208,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `accepting a connection failed; pausing briefly`, as when the process has run out of file descriptors | `error` | [serve.rs] |
 | WARN | `could not send the last traces` (or `metrics`, `logs`) | `error` | [telemetry.rs] |
 
-Startup and shutdown events are in [main.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`. The table does not hold every event: for the others, such as some of what the RabbitMQ and SQS adapters log, read the code.
+Startup and shutdown events are in [commands.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`. The table does not hold every event: for the others, such as some of what the RabbitMQ and SQS adapters log, read the code.
 
 ### What is not measured
 
@@ -358,20 +358,20 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [service attributes]: https://opentelemetry.io/docs/specs/semconv/resource/service/
 [VCS attributes]: https://opentelemetry.io/docs/specs/semconv/registry/attributes/vcs/
 [guide]: ../guides/observability.md
-[observability.rs]: ../../server/src/observability.rs
-[graphql_telemetry.rs]: ../../server/src/graphql_telemetry.rs
-[jobs.rs]: ../../server/src/jobs.rs
-[backlogs.rs]: ../../server/src/backlogs.rs
-[pools.rs]: ../../server/src/pools.rs
-[health.rs]: ../../server/src/health.rs
-[attempts.rs]: ../../server/src/attempts.rs
-[authorizer.rs]: ../../server/src/authorizer.rs
-[rate_limits.rs]: ../../server/src/rate_limits.rs
-[app.rs]: ../../server/src/app.rs
-[serve.rs]: ../../server/src/serve.rs
-[auth.rs]: ../../server/src/auth.rs
-[main.rs]: ../../server/src/main.rs
-[modules.rs]: ../../server/src/modules.rs
+[observability.rs]: ../../framework/src/observability.rs
+[graphql_telemetry.rs]: ../../framework/src/graphql_telemetry.rs
+[jobs.rs]: ../../framework/src/jobs.rs
+[backlogs.rs]: ../../framework/src/backlogs.rs
+[pools.rs]: ../../framework/src/pools.rs
+[health.rs]: ../../framework/src/health.rs
+[attempts.rs]: ../../framework/src/attempts.rs
+[authorizer.rs]: ../../framework/src/authorizer.rs
+[rate_limits.rs]: ../../framework/src/rate_limits.rs
+[app.rs]: ../../framework/src/app.rs
+[serve.rs]: ../../framework/src/serve.rs
+[auth.rs]: ../../framework/src/auth.rs
+[commands.rs]: ../../framework/src/commands.rs
+[modules.rs]: ../../framework/src/modules.rs
 [telemetry.rs]: ../../shared/platform/src/telemetry.rs
 [telemetry_names.rs]: ../../server/tests/telemetry_names.rs
 [config.rs]: ../../shared/platform/src/config.rs
@@ -393,7 +393,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [rabbitmq.rs]: ../../modules/jobs/infrastructure/src/rabbitmq.rs
 [upload_file.rs]: ../../modules/files/application/src/upload_file.rs
 [delete_file.rs]: ../../modules/files/application/src/delete_file.rs
-[features.rs]: ../../server/src/features.rs
+[features.rs]: ../../framework/src/features.rs
 [flags.rs]: ../../modules/features/application/src/flags.rs
 [update_feature.rs]: ../../modules/features/application/src/update_feature.rs
 [audit.rs]: ../../shared/kernel/src/audit.rs
@@ -402,7 +402,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [identity counts]: ../../modules/identity/infrastructure/src/attempts.rs
 [requeue_overdue.rs]: ../../modules/notifications/application/src/requeue_overdue.rs
 [send_email.rs]: ../../modules/notifications/application/src/send_email.rs
-[retention.rs]: ../../server/src/retention.rs
+[retention.rs]: ../../framework/src/retention.rs
 [delete_user.rs]: ../../modules/users/application/src/delete_user.rs
 [erase_user_data.rs]: ../../modules/users/application/src/erase_user_data.rs
 [identity erase_user.rs]: ../../modules/identity/application/src/erase_user.rs

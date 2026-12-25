@@ -43,4 +43,6 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
             attach_to: &["support"],
         },
     ],
+    revision: 1,
+    retired_policies: &[],
 };

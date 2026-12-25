@@ -94,14 +94,16 @@ pub struct BuiltInRole {
     pub description: &'static str,
 }
 
-/// The roles that ship with the code. Built-in policies attach to them
-/// when first installed (see each module's `BuiltInPolicy::attach_to`).
 /// The built-in roles that the code no longer ships, by name, never to be
 /// reused: `InstallBuiltIns` keeps each as an ordinary role. A built-in role
 /// that is neither shipped nor retired, such as one a newer release made, is
 /// left as it is.
 pub const RETIRED_ROLES: &[&str] = &[];
 
+/// The roles that ship with the code. Built-in policies attach to them
+/// when first installed (see each module's `BuiltInPolicy::attach_to`).
+/// The revision of [`MODULE_ACCESS`] is theirs too: it goes up by one
+/// whenever one of them is added, changed or retired.
 pub const BUILT_IN_ROLES: &[BuiltInRole] = &[
     BuiltInRole {
         name: "admin",
@@ -181,4 +183,6 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
             attach_to: &["authenticated"],
         },
     ],
+    revision: 1,
+    retired_policies: &[],
 };

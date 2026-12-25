@@ -79,7 +79,7 @@ pub const LISTING_BUDGET: TimeDelta = TimeDelta::seconds(5);
 /// longer than that, the list fails, and a job lists them.
 pub const SESSIONS_PER_LISTING: usize = 10;
 
-/// Every kind of job the module runs, for `server` to collect.
+/// Every kind of job the module runs, for `framework` to collect.
 pub const JOBS: &[JobKind] = &[LIST_REVOKED_TOKENS];
 
 /// What an `identity:ListRevokedTokens` job carries: ids and times only,

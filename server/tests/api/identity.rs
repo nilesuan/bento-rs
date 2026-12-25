@@ -7,6 +7,7 @@ use std::sync::{
 
 use async_trait::async_trait;
 use axum::http::{Method, StatusCode, header};
+use framework::InMemory;
 use identity_domain::{RevokedTokens, SessionId};
 use identity_infrastructure::InMemoryRevokedTokens;
 use kernel::{AppError, TimeDelta, Timestamp};
@@ -572,16 +573,15 @@ async fn a_previous_jwt_secret_that_cannot_be_one_stops_the_server_unshown() {
         ("hunter2", "number 1 must be at least 32 bytes long"),
         (published, "number 1 is the example once published"),
     ] {
-        let err = server::Modules::in_memory_with(
-            &jwt_settings(&secret, &[previous]),
-            std::sync::Arc::new(notifications_infrastructure::LogEmailSender),
-            std::sync::Arc::new(files_infrastructure::InMemoryBlobStore::default()),
-            std::sync::Arc::new(kernel::SystemClock),
-        )
-        .await
-        .err()
-        .map(|err| format!("{err:#}"))
-        .unwrap_or_default();
+        let err = server::program()
+            .in_memory(InMemory {
+                settings: jwt_settings(&secret, &[previous]),
+                ..InMemory::default()
+            })
+            .await
+            .err()
+            .map(|err| format!("{err:#}"))
+            .unwrap_or_default();
 
         assert!(
             err.starts_with("invalid AUTH_JWT_PREVIOUS_SECRETS: previous JWT secret"),

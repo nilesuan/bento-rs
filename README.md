@@ -11,8 +11,8 @@ One box, separate compartments: every module owns its code and its data, and no 
 
 ## What you get
 
-- **One binary, many modules.** Each module is a set of crates, one per layer: `contracts`, `domain`, `application`, `infrastructure`, `api`. The `server` crate wires them into a single `bento` binary.
-- **Dependency inversion, enforced.** The domain declares ports (traits), infrastructure implements them, and only `server` chooses the implementations. `cargo test` fails when a dependency points the wrong way or a framework leaks into an inner layer.
+- **One binary, many modules.** Each module is a set of crates, one per layer: `contracts`, `domain`, `application`, `infrastructure`, `api`. The `framework` crate wires those that come with Bento, and serves every module; your own plug into the `bento` binary with one file each.
+- **Dependency inversion, enforced.** The domain declares ports (traits), infrastructure implements them, and only `server` and `framework` choose the implementations. `cargo test` fails when a dependency points the wrong way or a framework leaks into an inner layer.
 - **Adapters you can swap.** Each port has one contract suite that every adapter of it must pass: in memory, Postgres, a local directory, S3. Passing it is what lets one adapter replace another.
 - **REST and GraphQL over the same use cases.** axum 0.8 and async-graphql 7 share one set of wire types. GraphiQL is included for development, where `.env.example` turns it on with introspection; a deployment serves neither unless it sets `APP_GRAPHIQL` and `APP_GRAPHQL_INTROSPECTION`. The GraphQL schema is committed as a snapshot that the tests compare against.
 - **PostgreSQL, partitioned by module.** sqlx 0.9; each module has its own schema and its own migration history; migrations are embedded in the binary.
@@ -161,10 +161,11 @@ Inside, every module has the same layers. Here is `orders` using `users`:
 
 ```mermaid
 flowchart TB
-    clients(["REST and GraphQL clients"]) --> server["server<br/>the bento binary: router, GraphQL schema, wiring"]
-    server --> users
-    server --> orders
-    server --> bridge["server/src/bridges/orders.rs<br/>UsersCustomerDirectory"]
+    clients(["REST and GraphQL clients"]) --> server["server<br/>the bento binary, and its own modules"]
+    server --> framework["framework<br/>router, GraphQL schema, wiring of Bento's modules"]
+    server --> plug["server/src/orders.rs<br/>plugs orders in, and bridges it to users:<br/>UsersCustomerDirectory"]
+    framework --> users
+    plug --> orders
     subgraph users["modules/users"]
         uapi["api"] --> uapp["application"] --> udom["domain"]
         uapp --> ucon["contracts"]
@@ -174,8 +175,7 @@ flowchart TB
         oapi["api"] --> oapp["application"] --> odom["domain"]
         oinf["infrastructure"] --> odom
     end
-    bridge --> odom
-    bridge --> ucon
+    plug --> ucon
     uinf --> pgu[("Postgres schema users")]
     oinf --> pgo[("Postgres schema orders")]
 ```
@@ -187,7 +187,8 @@ Arrows are compile-time dependencies, and they point inward: the domain depends 
 The design is described in [docs/architecture.md](docs/architecture.md), and the reasoning behind each choice in the [decision records](docs/adr/).
 
 ```text
-server/                  the bento binary: composition root, bridges between modules, router, auth middleware, background workers, end-to-end tests
+server/                  the bento binary: its name, your modules plugged in, one file each, and the end-to-end tests
+framework/               what every program shares: the modules that come with Bento, wired and bridged, router, auth middleware, background workers, commands
 shared/kernel/           AppError, Actor, the Authorizer, FeatureFlags and Jobs ports, Clock, pages of lists (no I/O)
 shared/platform/         configuration, telemetry, each module's database and cache, migrations
 shared/web/              error mapping for REST and GraphQL, request extractors, the caller
@@ -228,7 +229,7 @@ docs/                    architecture, conventions, testing, guides, decision re
 | `cargo xtask prove` | Prove, with Verus, the contracts that some functions state, such as the matcher of policies' wildcards ([guide](docs/guides/prove-a-function.md)) |
 | `cargo xtask copy-dependencies <checkout>` | Copy the compiled dependencies to another checkout, such as a new git worktree, which then compiles only its own crates ([contributing](CONTRIBUTING.md#work-in-more-than-one-checkout)) |
 | `cargo xtask migrations` | Check that your new migrations keep the running release working, and that merged ones are unchanged |
-| `cargo xtask new-module <module>` | Write a new module that keeps one kind of thing, such as invoices, wired into the server and tested, for you to make yours ([guide](docs/guides/add-a-module.md)) |
+| `cargo xtask new-module <module>` | Write a new module that keeps one kind of thing, such as invoices, plugged into the server and tested, for you to make yours ([guide](docs/guides/add-a-module.md)) |
 | `cargo xtask new-use-case <module> <UseCase>` | Write a use case, such as `GetInvoice`, with its REST route, its GraphQL field and its tests ([guide](docs/guides/add-a-use-case.md)) |
 | `cargo xtask new-migration <module> <description>` | Start a new migration of a module, named by the current time in UTC, for you to fill in ([guide](docs/guides/change-the-database-schema.md)) |
 | `cargo xtask rename <name>` | Turn the template into your project |

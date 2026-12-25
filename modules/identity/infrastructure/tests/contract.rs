@@ -1632,7 +1632,7 @@ mod revoked_tokens {
     }
 
     /// The Valkey of `docker-compose.yml`, on the writer alone, as
-    /// `server` gives it, with keys of the check's own: a server that has
+    /// `framework` gives it, with keys of the check's own: a server that has
     /// no list yet, as one that lost its data.
     fn redis() -> RedisRevokedTokens {
         let connection = patient_redis_connection("redis://localhost:6379").expect("a valid URL");
@@ -1856,7 +1856,7 @@ mod attempts {
     }
 
     /// The Valkey of `docker-compose.yml`, on the writer alone, as
-    /// `server` gives it, with keys that start with `prefix`.
+    /// `framework` gives it, with keys that start with `prefix`.
     fn redis(prefix: &str) -> RedisAttemptLimiter {
         let connection = patient_redis_connection("redis://localhost:6379").expect("a valid URL");
         RedisAttemptLimiter::with_prefix(

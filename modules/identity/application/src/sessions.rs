@@ -50,7 +50,7 @@ pub(crate) fn deleted_user_revocation(request_timeout: Duration) -> TimeDelta {
         .unwrap_or(TimeDelta::MAX)
 }
 
-/// How long tokens live, and are kept once they stop working. `server`
+/// How long tokens live, and are kept once they stop working. `framework`
 /// reads them from the configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionSettings {

@@ -1,0 +1,1308 @@
+//! The commands of a program ([`Program::run`]).
+//!
+//! - `serve`, or no command, serves the API, and runs the background
+//!   workers (jobs, emails among them, and the sweep of old rows) unless
+//!   `APP_RUN_WORKERS` is `false`. Told to stop, it answers readiness with
+//!   503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves, then stops
+//!   accepting connections and finishes the requests in flight.
+//! - `work` runs only the background workers, for deployments that scale
+//!   them apart from the API, and answers the health probes on
+//!   `APP_HEALTH_PORT` when that is set.
+//! - `migrate` applies pending migrations and exits.
+//! - `migrations` lists each module's migrations, and which have run. It
+//!   only reads, and fails where `migrate` would refuse what it finds.
+//! - `routes` lists the REST routes and the GraphQL fields. It reads no
+//!   configuration but the settings of the project's own modules, and
+//!   reaches nothing.
+//! - `grant-role <user-id> <role>` gives a user a role, such as the first
+//!   `admin`. The person reads their id with their own token, from
+//!   `GET /api/v1/users/me`.
+//! - `attach-policy <role> <policy>` and `detach-policy <role> <policy>`:
+//!   the way back when admins have locked themselves out, by detaching
+//!   `AdministratorAccess` from `admin` or attaching a `Deny`.
+//! - `dead-jobs` lists the jobs that died, and shows, retries or deletes
+//!   one ([`DeadJobs`]). It never migrates.
+//! - `set-rollout <feature> '<rollout>'` sets who a feature is on for
+//!   ([`SetRollout`]). It never migrates either.
+//! - `seed` fills an empty development database with an admin, some
+//!   customers and what the project's modules add ([`seed()`]).
+//!   `SEED_PASSWORD` is the password of each account.
+//!
+//! The wiring lives in `modules.rs`, so that tests build the same app. This
+//! file reads configuration, builds the adapters that it chooses
+//! (`blob_store`, `email_sender`, `job_queue`: rule 5), and runs the process.
+
+use std::{
+    error::Error as _,
+    fmt::{self, Display},
+    net::SocketAddr,
+    sync::Arc,
+};
+
+use access_application::Principal;
+use access_domain::RoleName;
+use anyhow::{Context, bail};
+use axum::http::{HeaderName, HeaderValue};
+use files_domain::BlobStore;
+use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
+use identity_domain::AttemptKeys;
+use jobs_domain::JobQueue;
+use jobs_infrastructure::{PgJobQueue, RabbitJobQueue, SqsJobQueue};
+use kernel::{Actor, AppError, Clock, SystemClock};
+use notifications_domain::EmailSender;
+use notifications_infrastructure::{
+    ApiEmailSender, EmailApi, EmailApiSettings, LogEmailSender, RefusingEmailSender,
+    SesEmailSender, SesSettings, SmtpEmailSender,
+};
+use platform::{
+    config::{AuthConfig, Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
+    database,
+    environment::Environment,
+    resources::Resources,
+    telemetry::{self, LogOutput},
+};
+use tokio::{net::TcpListener, runtime::Runtime, sync::watch, task::JoinHandle};
+use uuid::Uuid;
+
+use crate::{
+    App, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, InMemory, Modules, Program,
+    RequestCounters, RequestLimits, SetRollout, Settings, Sweeper, Worker, check_attempt_script,
+    check_eviction_policy, check_request_script, check_revocation_reads, check_revocation_script,
+    invoked_as::invoked_as, report_backlogs, report_pools, routes, seed,
+};
+
+enum Command {
+    Serve,
+    Work,
+    Migrate,
+    Migrations,
+    Routes,
+    GrantRole { user: Uuid, role: RoleName },
+    AttachPolicy { role: String, policy: String },
+    DetachPolicy { role: String, policy: String },
+    DeadJobs(DeadJobs),
+    SetRollout(SetRollout),
+    Seed,
+}
+
+impl Command {
+    /// Where it logs: `serve` and `work` on standard output, and the others,
+    /// which print what they answer there, on standard error.
+    fn log_output(&self) -> LogOutput {
+        match self {
+            Self::Serve | Self::Work => LogOutput::Stdout,
+            _ => LogOutput::Stderr,
+        }
+    }
+
+    /// Whether it applies the pending migrations as it starts: `migrate`,
+    /// and, while `DATABASE_RUN_MIGRATIONS` is true, the others, but for
+    /// `migrations`, which only reads, and `dead-jobs` and `set-rollout`,
+    /// which a script may run while a deployment migrates.
+    fn migrates(&self, config: &Config) -> bool {
+        match self {
+            Self::Migrate => true,
+            Self::Migrations | Self::DeadJobs(_) | Self::SetRollout(_) => false,
+            _ => config.database.run_migrations,
+        }
+    }
+
+    /// Whether it answers requests, and so checks tokens: only `serve`.
+    /// The others start while the identity provider cannot be reached.
+    fn checks_tokens(&self) -> bool {
+        matches!(self, Self::Serve)
+    }
+
+    /// Whether it claims jobs, or queues them for as long as it runs:
+    /// `work` and `serve`. The others start while the job queue cannot be
+    /// reached. `dead-jobs retry` and `seed` reach it only once they have a
+    /// job to queue, and `seed` goes on without it: its emails wait in the
+    /// outbox.
+    fn uses_job_queue(&self) -> bool {
+        matches!(self, Self::Serve | Self::Work)
+    }
+
+    /// Whether it sends email: `work`, and `serve` while it runs the
+    /// workers (`APP_RUN_WORKERS`), since only the job worker sends it. They
+    /// make the configured sender as they start, and stop where it refuses
+    /// a mail setting; the others start whatever it would refuse. A new
+    /// command that sends email says so here: otherwise a sender that
+    /// refuses each one gets it.
+    fn sends_email(&self, config: &Config) -> bool {
+        match self {
+            Self::Work => true,
+            Self::Serve => config.workers.with_server,
+            _ => false,
+        }
+    }
+
+    /// Whether it uses the list of revoked access tokens: `serve`, which
+    /// asks it about each access token it signed, and `work`, whose erasure
+    /// of a deleted user puts the user on it. They ask the identity
+    /// module's cache server, as they start, whether it may evict the
+    /// list's entries, and run the list's script once, and, where this
+    /// server keeps the accounts, what reads the list, and, where a limit on
+    /// attempts is on too (`AttemptLimitsConfig::counts_attempts`), the
+    /// script that counts attempts once, to stop where the server refuses
+    /// one of them; the others send it no `CONFIG`, `EVAL` or `INFO` as they
+    /// start. `seed`'s sign-ups ask it whether the list has begun, and go on
+    /// where it refuses to say.
+    fn uses_revoked_tokens(&self) -> bool {
+        matches!(self, Self::Serve | Self::Work)
+    }
+
+    fn from_args() -> anyhow::Result<Self> {
+        let program = invoked_as();
+        let mut args = std::env::args().skip(1);
+        Ok(match args.next().as_deref() {
+            None | Some("serve") => Self::Serve,
+            Some("work") => Self::Work,
+            Some("migrate") => match args.next() {
+                None => Self::Migrate,
+                Some(_) => bail!(
+                    "usage: {program} migrate (to list the migrations instead: {program} \
+                     migrations)"
+                ),
+            },
+            Some("migrations") => match args.next() {
+                None => Self::Migrations,
+                Some(_) => bail!("usage: {program} migrations"),
+            },
+            Some("routes") => match args.next() {
+                None => Self::Routes,
+                Some(_) => bail!("usage: {program} routes"),
+            },
+            Some("grant-role") => match (args.next(), args.next()) {
+                (Some(user), Some(role)) => Self::GrantRole {
+                    user: user_id(&user)?,
+                    role: RoleName::parse(&role)
+                        .context("the second argument is not the name of a role")?,
+                },
+                _ => bail!("usage: {program} grant-role <user-id> <role>"),
+            },
+            Some("attach-policy") => match (args.next(), args.next()) {
+                (Some(role), Some(policy)) => Self::AttachPolicy { role, policy },
+                _ => bail!("usage: {program} attach-policy <role> <policy>"),
+            },
+            Some("detach-policy") => match (args.next(), args.next()) {
+                (Some(role), Some(policy)) => Self::DetachPolicy { role, policy },
+                _ => bail!("usage: {program} detach-policy <role> <policy>"),
+            },
+            Some("dead-jobs") => Self::DeadJobs(
+                DeadJobs::from_args(args).with_context(|| DeadJobs::usage(&program))?,
+            ),
+            Some("set-rollout") => Self::SetRollout(SetRollout::from_args(&program, args)?),
+            Some("seed") => match args.next() {
+                None => Self::Seed,
+                Some(_) => bail!(
+                    "usage: {program} seed (SEED_PASSWORD is the password of the accounts it \
+                     makes)"
+                ),
+            },
+            Some(other) => bail!(
+                "unknown command {other:?}; expected `serve` (default), `work`, `migrate`, \
+                 `migrations`, `routes`, `grant-role <user-id> <role>`, \
+                 `attach-policy <role> <policy>`, `detach-policy <role> <policy>`, \
+                 `dead-jobs list|show|retry|delete`, `set-rollout <feature> <rollout>` or `seed`"
+            ),
+        })
+    }
+}
+
+/// The user that `text` names, by id. An address is refused, and the user
+/// who has it is never looked up: anyone can sign up with an address before
+/// its owner does, so it does not say whose account it is (ADR 0100). The
+/// error does not quote `text`, which a log may keep: it could be the
+/// person's access token, given by mistake.
+fn user_id(text: &str) -> anyhow::Result<Uuid> {
+    Uuid::parse_str(text).ok().context(
+        "the first argument is not a user's id. Roles are given by id, never by address, \
+         since anyone can sign up with an address before its owner does. The person reads \
+         their id with their own token, from GET /api/v1/users/me",
+    )
+}
+
+/// Does what the command line asks of `program`.
+pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
+    let command = Command::from_args()?;
+    program.check()?;
+    // A missing .env is fine: deployments set real environment variables.
+    dotenvy::dotenv().ok();
+    // Before the configuration, which it does not need.
+    if matches!(command, Command::Routes) {
+        return list_routes(program);
+    }
+
+    let service = program.service();
+    let config =
+        Config::from_env(service.name, &program.module_names()).context("reading configuration")?;
+
+    // It comes first because telemetry's exporters connect with rustls too.
+    choose_crypto_provider();
+
+    // Telemetry starts before the async runtime, so that every thread of it
+    // reports errors, and stops after it, so that what was recorded until
+    // the end is sent.
+    let telemetry = telemetry::init(
+        &config.log,
+        command.log_output(),
+        &config.telemetry,
+        service,
+    )
+    .context("setting up telemetry")?;
+    tracing::info!(
+        version = service.version,
+        commit = service.commit.unwrap_or("unknown"),
+        "starting"
+    );
+    let runtime = runtime()?;
+    let result = runtime.block_on(run_with(program, command, &config));
+    drop(runtime);
+    drop(telemetry);
+    result
+}
+
+/// Makes aws-lc-rs the process's crypto provider for rustls, unless one is
+/// set already. Two are compiled in: ring, which sqlx and lettre use, and
+/// aws-lc-rs, which the S3 client uses. Each of those names its own, but the
+/// Redis client asks rustls for the process's default, as a client that a
+/// project's module makes may, and rustls panics rather than choose between
+/// two. So this runs before anything of a project's is made, in tests too.
+pub(crate) fn choose_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+/// The runtime that every command does its work on.
+fn runtime() -> anyhow::Result<Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")
+}
+
+async fn run_with(program: &Program, command: Command, config: &Config) -> anyhow::Result<()> {
+    // Only `serve` serves GraphQL: the other commands run whatever
+    // APP_GRAPHIQL says.
+    if matches!(command, Command::Serve) {
+        config.check_graphiql()?;
+    }
+    if matches!(command, Command::Serve | Command::Work) && program.hooks.blob_store.is_none() {
+        check_file_storage(config)?;
+    }
+    // Before it migrates a database that it could not fill.
+    if matches!(command, Command::Seed) {
+        seed_password(config)?;
+    }
+    let migrates = command.migrates(config);
+    let resources = Resources::connect(config, migrates)
+        .await
+        .context("connecting to the databases")?;
+
+    if migrates {
+        // Each module's migrations run on its database: the central one,
+        // unless the module has one of its own.
+        for (module, migrator) in program.migrations() {
+            database::migrate(resources.module(module)?.database.writer(), &[migrator])
+                .await
+                .with_context(|| format!("running the {module} module's migrations"))?;
+        }
+        tracing::info!("migrations applied");
+    }
+
+    // Once, as a command that uses the list of revoked tokens starts.
+    if command.uses_revoked_tokens() {
+        let identity = resources.module("identity")?;
+        check_eviction_policy(identity.cache_server.as_ref()).await;
+        check_revocation_script(identity.cache_server.as_ref())
+            .await
+            .context(
+                "the identity module's cache server must run the script that lists revoked \
+                 access tokens: allow EVAL, and PTTL and SET on identity:revoked:*, to the user \
+                 that its URL signs in as (docs/guides/run-the-image.md)",
+            )?;
+        // Behind an identity provider, nothing reads the list, and nothing
+        // counts attempts, nor where every limit is off.
+        if let AuthConfig::Builtin(auth) = &config.auth {
+            check_revocation_reads(identity.cache_server.as_ref())
+                .await
+                .context(
+                    "the identity module's cache server must run what reads the list of revoked \
+                     access tokens, and say which run of the server answers: use one without \
+                     cluster mode, whose INFO has a run_id, and allow INFO, and EVAL, MGET, GET \
+                     and SET on identity:revoked:*, to the user that its URL signs in as \
+                     (docs/guides/run-the-image.md)",
+                )?;
+            if auth.limits.counts_attempts() {
+                check_attempt_script(identity.cache_server.as_ref())
+                    .await
+                    .context(
+                        "the identity module's cache server must run the script that counts \
+                         attempts: allow EVAL, and GET, INCR, PTTL and PEXPIRE on \
+                         identity:attempts:*, to the user that its URL signs in as \
+                         (docs/guides/run-the-image.md)",
+                    )?;
+            }
+        }
+    }
+
+    match &command {
+        // Done by now: the one above, the other in `run`.
+        Command::Migrate | Command::Routes => Ok(()),
+        Command::Migrations => list_migrations(program, &resources).await,
+        Command::GrantRole { user, role } => {
+            grant_role(
+                &modules(program, config, &resources, &command).await?,
+                *user,
+                role,
+            )
+            .await
+        }
+        Command::AttachPolicy { role, policy } => {
+            attach_policy(
+                &modules(program, config, &resources, &command).await?,
+                role,
+                policy,
+            )
+            .await
+        }
+        Command::DetachPolicy { role, policy } => {
+            detach_policy(
+                &modules(program, config, &resources, &command).await?,
+                role,
+                policy,
+            )
+            .await
+        }
+        Command::DeadJobs(call) => {
+            let modules = modules(program, config, &resources, &command).await?;
+            let answer = call.run(&modules.jobs, config.http.request_timeout).await;
+            print!("{}", answer.map_err(Failure)?);
+            Ok(())
+        }
+        Command::SetRollout(call) => {
+            let modules = modules(program, config, &resources, &command).await?;
+            let answer = call
+                .run(&modules.features, config.http.request_timeout)
+                .await;
+            print!("{}", answer.map_err(Failure)?);
+            Ok(())
+        }
+        Command::Seed => {
+            let modules = modules(program, config, &resources, &command).await?;
+            let seeded = seed(&modules, seed_password(config)?).await;
+            // The jobs of the emails that its sign-ups queued.
+            modules.queue.settled().await;
+            print!("{}", seeded.map_err(Failure)?);
+            Ok(())
+        }
+        Command::Serve => {
+            // First, so that limits it refuses, such as a window out of
+            // range, or a cache server that refuses to count requests, stop
+            // `serve` before its workers, or anything else, start.
+            let request_limits = request_limits(program, config, &resources).await?;
+            let modules = modules(program, config, &resources, &command).await?;
+            serve(modules, Arc::new(resources), config, request_limits).await
+        }
+        Command::Work => {
+            let modules = modules(program, config, &resources, &command).await?;
+            work(&modules, Arc::new(resources), config).await
+        }
+    }
+}
+
+/// The modules, wired to their databases and caches, and to the configured
+/// mail transport, file storage and job queue. Installs the built-in roles
+/// and policies once they are built. Reaches the identity provider and the
+/// job queue, and makes the configured email sender, only for a `command`
+/// that uses them, so that `work` and the commands that repair access run
+/// while a service that they do not use is down, and those commands while
+/// the sender would refuse a mail setting.
+async fn modules(
+    program: &Program,
+    config: &Config,
+    resources: &Resources,
+    command: &Command,
+) -> anyhow::Result<Modules> {
+    // Once, as the process starts: each names its variable, never its
+    // value, which may hold a password.
+    for setting in config.sent_in_clear() {
+        tracing::warn!(variable = %setting.variable, "{setting}");
+    }
+    let mut settings = Settings::from_config(config)?;
+    if !command.checks_tokens() {
+        settings = settings.checking_no_tokens();
+    }
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let uses_queue = command.uses_job_queue();
+    let modules = program.postgres(
+        resources,
+        email_sender(program, config, command.sends_email(config)).await?,
+        blob_store(program, config).await?,
+        job_queue(program, config, resources, clock.clone(), uses_queue).await?,
+        &settings,
+        clock,
+    );
+    modules.await
+}
+
+/// Stops `serve` and `work` before they start when they could not store
+/// files, rather than let each upload fail. The one-off commands store no
+/// files, and must also run where nothing can be written, such as a
+/// read-only container without a volume, so they do not check.
+fn check_file_storage(config: &Config) -> anyhow::Result<()> {
+    if let FileStorage::Local { dir } = &config.files.storage {
+        LocalBlobStore::new(dir).check_writable().with_context(|| {
+            format!(
+                "FILES_LOCAL_DIR {} cannot be written. Mount a writable volume there, or \
+                     keep files in S3 (FILES_STORAGE=s3)",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Where jobs wait for a worker: `JOBS_QUEUE`. Every queue passes the same
+/// contract, so choosing another changes nothing else. Dead jobs stay in
+/// the jobs module's database whatever the queue. A process that `uses`
+/// it reaches RabbitMQ as it starts, and does not start while it cannot;
+/// any other reaches it only if it ever queues a job.
+async fn job_queue(
+    program: &Program,
+    config: &Config,
+    resources: &Resources,
+    clock: Arc<dyn Clock>,
+    uses: bool,
+) -> anyhow::Result<Arc<dyn JobQueue>> {
+    Ok(match &config.jobs.queue {
+        JobQueueConfig::Postgres => Arc::new(PgJobQueue::new(resources.module("jobs")?.database)),
+        JobQueueConfig::Sqs { queue_url } => {
+            Arc::new(SqsJobQueue::from_env(queue_url.clone(), clock).await)
+        }
+        JobQueueConfig::RabbitMq { broker, queue } if !uses => {
+            let program = program.service().name;
+            Arc::new(RabbitJobQueue::new(program, &broker.url, queue, clock))
+        }
+        JobQueueConfig::RabbitMq { broker, queue } => Arc::new(
+            RabbitJobQueue::connect(program.service().name, &broker.url, queue, clock)
+                .await
+                .with_context(|| {
+                    format!(
+                        "opening the job queue {queue} on RabbitMQ ({})",
+                        broker.variable
+                    )
+                })?,
+        ),
+    })
+}
+
+/// How email leaves: through the project's own sender
+/// ([`Bento::email_sender`]), or else by `MAIL_TRANSPORT`. The notifications
+/// module sees only its `EmailSender` port, so choosing another changes
+/// nothing else. A command that `sends` no email gets a sender that refuses
+/// each, made from no setting, whatever the transport (ADR 0101): it starts
+/// while the configured sender would refuse a mail setting, and warns of
+/// none.
+///
+/// [`Bento::email_sender`]: crate::Bento::email_sender
+async fn email_sender(
+    program: &Program,
+    config: &Config,
+    sends: bool,
+) -> anyhow::Result<Arc<dyn EmailSender>> {
+    if !sends {
+        return Ok(Arc::new(RefusingEmailSender));
+    }
+    if let Some(make) = &program.hooks.email_sender {
+        return make(Environment::process())
+            .await
+            .context("setting up the project's own email sender");
+    }
+    let from = &config.mail.from;
+    Ok(match &config.mail.transport {
+        MailTransport::Smtp { url } => Arc::new(
+            SmtpEmailSender::new(url, from)
+                .context("setting up email (MAIL_SMTP_URL, MAIL_FROM)")?,
+        ),
+        MailTransport::Ses(ses) => {
+            let settings = SesSettings {
+                region: ses.region.clone(),
+                configuration_set: ses.configuration_set.clone(),
+            };
+            Arc::new(
+                SesEmailSender::from_env(settings, from)
+                    .await
+                    .context("setting up email through Amazon SES (MAIL_SES_REGION, MAIL_FROM)")?,
+            )
+        }
+        MailTransport::Api(api) => {
+            let settings = EmailApiSettings {
+                api: match &api.provider {
+                    MailProvider::Mailgun { domain } => EmailApi::Mailgun {
+                        domain: domain.clone(),
+                    },
+                    MailProvider::Mailchimp => EmailApi::Mailchimp,
+                    MailProvider::SendGrid => EmailApi::SendGrid,
+                    MailProvider::Postmark { message_stream } => EmailApi::Postmark {
+                        message_stream: message_stream.clone(),
+                    },
+                    MailProvider::Resend => EmailApi::Resend,
+                },
+                api_key: api.api_key.clone(),
+                url: api.api_url.clone(),
+            };
+            let provider = settings.api.name();
+            Arc::new(ApiEmailSender::new(settings, from).with_context(|| {
+                format!(
+                    "setting up email through {provider} (MAIL_API_KEY, MAIL_API_URL, MAIL_FROM)"
+                )
+            })?)
+        }
+        MailTransport::Log => {
+            // Once, as the process starts: a deployment that chose it by
+            // mistake would otherwise look healthy while nobody gets email.
+            tracing::warn!(
+                "no email is sent (MAIL_TRANSPORT=log): each is logged without its body and \
+                 counted as sent, so no verification or password-reset link reaches anyone. \
+                 This transport is for development; anywhere else, set MAIL_TRANSPORT to smtp \
+                 or a provider's API"
+            );
+            Arc::new(LogEmailSender)
+        }
+    })
+}
+
+/// Where file contents are kept: in the project's own store
+/// ([`Bento::blob_store`]), or else by `FILES_STORAGE`. Swapping one for
+/// another changes nothing else; every store passes the same contract.
+///
+/// [`Bento::blob_store`]: crate::Bento::blob_store
+async fn blob_store(program: &Program, config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
+    if let Some(make) = &program.hooks.blob_store {
+        return make(Environment::process())
+            .await
+            .context("setting up the project's own file storage");
+    }
+    Ok(match &config.files.storage {
+        FileStorage::Local { dir } => Arc::new(LocalBlobStore::new(dir)),
+        FileStorage::S3(s3) => Arc::new(
+            S3BlobStore::from_env(&S3Settings {
+                bucket: s3.bucket.clone(),
+                prefix: s3.prefix.clone(),
+                endpoint: s3.endpoint.clone(),
+            })
+            .context("setting up S3 file storage (FILES_S3_*, AWS_*)")?,
+        ),
+    })
+}
+
+/// The background workers, running until `stopped` turns true: the one
+/// that runs the modules' jobs, and the one that deletes what is kept past
+/// its retention period, and finds the emails that no job sends. With them,
+/// the heartbeats of the loops that liveness watches. Each instance may run
+/// them; leases and skipped locks keep two instances from doing the same
+/// work.
+fn start_workers(
+    modules: &Modules,
+    config: &Config,
+    stopped: &watch::Receiver<bool>,
+) -> (Vec<(&'static str, JoinHandle<()>)>, Vec<Heartbeat>) {
+    let jobs = Worker::new(
+        &modules.jobs,
+        modules.job_handlers.clone(),
+        config.workers.job_concurrency,
+    );
+    let sweeper = Sweeper::new(modules);
+    let heartbeats = vec![jobs.heartbeat(), sweeper.heartbeat()];
+    tracing::info!(
+        concurrency = config.workers.job_concurrency.get(),
+        "running background jobs"
+    );
+    let workers = vec![
+        ("the job worker", tokio::spawn(jobs.run(stopped.clone()))),
+        (
+            "the retention sweeper",
+            tokio::spawn(sweeper.run(stopped.clone())),
+        ),
+    ];
+    (workers, heartbeats)
+}
+
+/// Waits for each of `workers` to end what it has in hand.
+async fn stop_workers(workers: Vec<(&'static str, JoinHandle<()>)>) -> anyhow::Result<()> {
+    for (name, worker) in workers {
+        worker.await.with_context(|| format!("{name} crashed"))?;
+    }
+    Ok(())
+}
+
+/// Runs the background workers until Ctrl-C or SIGTERM, and with
+/// `APP_HEALTH_PORT`, answers the health probes on that port, and nothing
+/// else: liveness fails when the job worker, or the search for overdue
+/// emails, is stuck or has ended, readiness when a database does not
+/// answer, or the job worker has not reached its queue yet or could not the
+/// last time it tried. Readiness answers 503 from the signal on, and the
+/// probes are answered until the workers have stopped.
+async fn work(modules: &Modules, resources: Arc<Resources>, config: &Config) -> anyhow::Result<()> {
+    // Bound before the workers start, so that a port in use stops the
+    // command before it claims anything.
+    let listener = match config.workers.health_port {
+        Some(port) => {
+            let addr = SocketAddr::new(config.http.host, port);
+            let listener = TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("binding {addr} for the probes (APP_HEALTH_PORT)"))?;
+            Some((addr, listener))
+        }
+        None => None,
+    };
+    report_pools(&resources);
+    report_backlogs(modules);
+    // Before the workers start, so that a signal from then on stops them.
+    let shutdown = shutdown_signal();
+    let (stop, stopped) = watch::channel(false);
+    let (workers, heartbeats) = start_workers(modules, config, &stopped);
+    let health = Health::new(Some(resources), heartbeats);
+    let (probes_done, probes_stop) = watch::channel(false);
+    let probes = listener.map(|(addr, listener)| {
+        tracing::info!(%addr, "answering the health probes");
+        let mut probes_stop = probes_stop;
+        // Serve the probes through the same `serve` as the API, so the probe
+        // listener too has a header-read timeout, an accept-to-first-request
+        // deadline and a connection cap, rather than the bare `axum::serve`
+        // that left it open to the same slow-connection denial of service
+        // ([GHSA-xqv5-5mvh-x7qw], [ADR 0098], [ADR 0123]).
+        let limits = ConnectionLimits {
+            header_read_timeout: config.http.header_read_timeout,
+            max_connections: config.http.max_connections,
+        };
+        tokio::spawn(crate::serve(
+            listener,
+            health.router(),
+            limits,
+            async move {
+                let _ = probes_stop.wait_for(|done| *done).await;
+            },
+        ))
+    });
+
+    shutdown.await;
+    health.stop();
+    stop.send_replace(true);
+    stop_workers(workers).await?;
+    modules.queue.settled().await;
+    probes_done.send_replace(true);
+    if let Some(probes) = probes {
+        probes
+            .await
+            .context("the health probes crashed")?
+            .context("answering the health probes")?;
+    }
+    tracing::info!("stopped");
+    Ok(())
+}
+
+/// The limits on requests that `APP_RATE_LIMIT_*` set for every route,
+/// and the routes' own (`Bento::route_limits`), counted on the identity
+/// module's cache server beside the attempts, or in memory without one
+/// (ADR 0084). Their keys are the attempts': derived from
+/// `AUTH_ATTEMPTS_KEY`, or from `AUTH_JWT_SECRET` while it is unset, which
+/// every instance shares. Behind an identity provider there is no such
+/// secret, so no two instances could share a count: each draws keys of its
+/// own and counts in its memory, whatever cache server is set, whose outage
+/// would fail every request counted there and which no provider's token
+/// needs. With a limit on, the server that keeps the counts runs the script
+/// that counts requests once, and one that refuses it is an error: every
+/// request counted would fail there.
+async fn request_limits(
+    program: &Program,
+    config: &Config,
+    resources: &Resources,
+) -> anyhow::Result<RequestLimits> {
+    let shared_keys = Settings::from_config(config)?.attempt_keys().cloned();
+    let cache_server = || match &shared_keys {
+        Some(_) => resources.cache_server_apart("identity"),
+        None => Ok(None),
+    };
+    // One for each kind of caller: see `RequestCounters`.
+    let cache_servers = cache_server()?.zip(cache_server()?);
+    let counters = match cache_servers.clone() {
+        Some((principals, addresses)) => {
+            RequestCounters::on_the_cache_server(principals, addresses)
+        }
+        None => RequestCounters::in_memory(),
+    };
+    let limits = RequestLimits::new(
+        &config.http.request_limits,
+        shared_keys.clone().unwrap_or_else(AttemptKeys::random),
+        counters,
+    )?
+    .with_routes(program.route_limits().iter().cloned())?;
+    if !limits.is_on() {
+        return Ok(limits);
+    }
+
+    let either = cache_servers.as_ref().map(|(_, addresses)| addresses);
+    check_request_script(either).await.context(
+        "the identity module's cache server must run the script that counts requests: allow \
+         EVAL, and GET, INCR, PTTL and PEXPIRE on server:requests:*, to the user that its URL \
+         signs in as (docs/guides/run-the-image.md)",
+    )?;
+    if shared_keys.is_none() {
+        // Whether or not they share a cache server.
+        tracing::info!(
+            "requests are counted in this process, as an identity provider keeps the accounts, \
+             and instances share no secret to count under: with more than one instance, each \
+             counts its own"
+        );
+    } else if cache_servers.is_none() {
+        tracing::info!(
+            "requests are counted in this process: with more than one instance, each counts its \
+             own, so set CACHE_URL or IDENTITY_CACHE_URL"
+        );
+    }
+    tracing::info!(
+        per_principal = config.http.request_limits.per_principal,
+        per_address = config.http.request_limits.per_address,
+        window_secs = config.http.request_limits.window.as_secs(),
+        "requests are limited (APP_RATE_LIMIT_*)"
+    );
+    Ok(limits)
+}
+
+/// Serves HTTP, holding callers to `request_limits`, and runs the
+/// background workers unless `APP_RUN_WORKERS` is false, until Ctrl-C or
+/// SIGTERM.
+async fn serve(
+    modules: Modules,
+    resources: Arc<Resources>,
+    config: &Config,
+    request_limits: RequestLimits,
+) -> anyhow::Result<()> {
+    // A cache only saves work: without one, the server is slower, not
+    // broken, so it serves anyway.
+    if let Err(err) = resources.check_caches().await {
+        tracing::warn!(
+            error = %err,
+            "a cache does not answer; the modules that use it go without until it does"
+        );
+    }
+
+    report_pools(&resources);
+    // Whether or not this process runs jobs: more and more wait just when
+    // none does.
+    report_backlogs(&modules);
+    // Before the workers start, so that a signal from then on stops them.
+    let shutdown = shutdown_signal();
+    let (stop, stopped) = watch::channel(false);
+    // The probes report on the process and its databases, as before:
+    // workers that run beside the API do not take it out of service.
+    // Run them apart, with `work`, to have them probed.
+    let workers = if config.workers.with_server {
+        start_workers(&modules, config, &stopped).0
+    } else {
+        tracing::info!(
+            "background workers off (APP_RUN_WORKERS=false): run `{} work`",
+            invoked_as()
+        );
+        Vec::new()
+    };
+    let read_your_writes = resources.read_your_writes();
+    if let Some(windows) = &read_your_writes {
+        tracing::info!(
+            "a signed-in caller's reads go to the writers for {:?} after they write \
+             (DATABASE_READ_YOUR_WRITES_SECS), and other reads to the replicas",
+            windows.window()
+        );
+    }
+    let health = Health::new(Some(resources), Vec::new());
+
+    let client_ip = match &config.http.client_ip_header {
+        None => ClientIp::Peer,
+        Some(name) => ClientIp::Header(
+            HeaderName::try_from(name.as_str())
+                .with_context(|| format!("APP_CLIENT_IP_HEADER {name:?} is not a header name"))?,
+        ),
+    };
+    let cors_allowed_origins = config
+        .http
+        .cors_allowed_origins
+        .iter()
+        .map(|origin| {
+            HeaderValue::from_str(origin).with_context(|| {
+                format!("APP_CORS_ALLOWED_ORIGINS: {origin:?} is not a header value")
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+    if !config.http.cors_allowed_origins.is_empty() {
+        tracing::info!(
+            origins = %config.http.cors_allowed_origins.join(", "),
+            "CORS allows web apps on these origins"
+        );
+    }
+    if config.http.graphql_introspection {
+        tracing::info!("GraphQL answers introspection (APP_GRAPHQL_INTROSPECTION=true)");
+    }
+    if config.http.graphiql {
+        tracing::info!("GET /graphql serves GraphiQL (APP_GRAPHIQL=true)");
+    }
+    let queue = modules.queue.clone();
+    let app = App {
+        modules,
+        health: health.clone(),
+        request_timeout: config.http.request_timeout,
+        client_ip,
+        max_upload_bytes: config.files.max_bytes,
+        cors_allowed_origins,
+        graphiql: config.http.graphiql,
+        introspection: config.http.graphql_introspection,
+        openapi: config.http.openapi,
+        request_limits,
+        read_your_writes,
+    };
+    let addr = config.http.addr();
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding {addr}"))?;
+    tracing::info!(%addr, "listening");
+
+    let delay = config.http.shutdown_delay;
+    let limits = ConnectionLimits {
+        header_read_timeout: config.http.header_read_timeout,
+        max_connections: config.http.max_connections,
+    };
+    // Unlike `axum::serve`, this gives hyper a timer and a header-read
+    // timeout, so a connection that sends its headers slowly or not at all is
+    // dropped, and caps how many connections are served at once
+    // (GHSA-xqv5-5mvh-x7qw). The shutdown future keeps the same drain.
+    crate::serve(listener, app.router(), limits, async move {
+        shutdown.await;
+        // The workers need no delay: they take no more work from now on,
+        // and end what they have in hand while it runs.
+        stop.send_replace(true);
+        health.drain(delay).await;
+    })
+    .await
+    .context("serving HTTP")?;
+    stop_workers(workers).await?;
+    queue.settled().await;
+    tracing::info!("stopped");
+    Ok(())
+}
+
+/// Prints each REST route, and each field of GraphQL's `Query` and
+/// `Mutation` ([`routes()`]). The modules it lists them from are in memory,
+/// so it reaches nothing, and the only settings it reads are those that the
+/// project's modules are built with: one that is missing, or wrong, stops it
+/// too.
+fn list_routes(program: &Program) -> anyhow::Result<()> {
+    let modules = runtime()?.block_on(program.in_memory(InMemory {
+        settings: Settings {
+            environment: Environment::process(),
+            ..Settings::for_tests()
+        },
+        email: Arc::new(RefusingEmailSender),
+        ..InMemory::default()
+    }))?;
+    print!("{}", routes(&modules));
+    Ok(())
+}
+
+/// Prints each module's migrations, oldest first, a line each: the module,
+/// the version, where it stands ([`database::MigrationState`]) and what it
+/// does, with a tab between them. Then fails if `migrate` would refuse any of
+/// them, so that a deployment can ask before it migrates.
+async fn list_migrations(program: &Program, resources: &Resources) -> anyhow::Result<()> {
+    let mut lines = String::new();
+    let mut refused = Vec::new();
+    for (module, migrator) in program.migrations() {
+        let found = database::migration_status(
+            resources.module(module)?.database.writer(),
+            migrator,
+            &format!("{module}._sqlx_migrations"),
+        )
+        .await
+        .with_context(|| format!("reading which of the {module} module's migrations have run"))?;
+        for migration in &found {
+            let description = migration.description.as_deref().unwrap_or_default();
+            lines.push_str(&format!(
+                "{module}\t{}\t{}\t{description}\n",
+                migration.version, migration.state
+            ));
+        }
+        if found
+            .iter()
+            .any(|migration| migration.state.stops_migrate())
+        {
+            refused.push(module);
+        }
+    }
+    print!("{lines}");
+    if !refused.is_empty() {
+        bail!(
+            "`{} migrate` would refuse the migrations of {}: those listed above as changed, \
+             failed or not in this build",
+            invoked_as(),
+            refused.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// The password of the accounts that `seed` makes. It is a setting, since
+/// every user of the machine can list the arguments of a command that runs.
+fn seed_password(config: &Config) -> anyhow::Result<&str> {
+    config.seed.password.as_deref().with_context(|| {
+        format!(
+            "`{} seed` needs SEED_PASSWORD, the password of the accounts that it makes",
+            invoked_as()
+        )
+    })
+}
+
+/// Gives the user with this id a role, acting as the system. This is how
+/// the first admin is made; after that, admins can use the API. It prints
+/// the user's address, so that an id that is another user's shows.
+async fn grant_role(modules: &Modules, id: Uuid, role: &RoleName) -> anyhow::Result<()> {
+    let user = modules
+        .user_directory
+        .find_user(id)
+        .await?
+        .with_context(|| {
+            format!(
+                "no user has the id {id}. The person signs up first, then reads theirs \
+                 with their own token, from GET /api/v1/users/me"
+            )
+        })?;
+    let address = spelled_out(&user.email);
+    let role = role.as_str();
+    modules
+        .access
+        .assign_role
+        .execute(&Actor::system(), Principal::User(user.id), role)
+        .await
+        .with_context(|| format!("giving {address} the {role} role"))?;
+    println!("{address} has the {role} role, from their next request.");
+    Ok(())
+}
+
+/// `address`, with each character that is not plain ASCII by its number, as
+/// `\u{200b}`. Anyone may have signed up with it: a character that is
+/// invisible, or looks like another, would make it pass for someone else's.
+fn spelled_out(address: &str) -> String {
+    address
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() {
+                c.to_string()
+            } else {
+                c.escape_unicode().to_string()
+            }
+        })
+        .collect()
+}
+
+/// Attaches a policy to a role, acting as the system: the way back when
+/// `AdministratorAccess` was detached from `admin`.
+async fn attach_policy(modules: &Modules, role: &str, policy: &str) -> anyhow::Result<()> {
+    modules
+        .access
+        .attach_role_policy
+        .execute(&Actor::system(), role, policy)
+        .await
+        .with_context(|| format!("attaching {policy:?} to {role:?}"))?;
+    println!("{policy} is attached to {role}, from its holders' next request.");
+    Ok(())
+}
+
+/// Detaches a policy from a role, acting as the system: the way back when
+/// a `Deny` attached to `admin` locks admins out.
+async fn detach_policy(modules: &Modules, role: &str, policy: &str) -> anyhow::Result<()> {
+    modules
+        .access
+        .detach_role_policy
+        .execute(&Actor::system(), role, policy)
+        .await
+        .with_context(|| format!("detaching {policy:?} from {role:?}"))?;
+    println!("{policy} is detached from {role}, from its holders' next request.");
+    Ok(())
+}
+
+/// A use case's error as a command prints it: its code first, which a script
+/// can tell it by, then its message, and below them what caused it.
+#[derive(Debug)]
+struct Failure(AppError);
+
+impl Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.0.code(), self.0)
+    }
+}
+
+impl std::error::Error for Failure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// Resolves on Ctrl-C or SIGTERM, so in-flight requests and tries can
+/// finish. On Unix, both are listened for from this call on, not from the
+/// first wait: `serve` and `work` call it before they start anything,
+/// since a signal that nothing listens for ends the process on the spot.
+fn shutdown_signal() -> impl Future<Output = ()> {
+    #[cfg(unix)]
+    let (interrupt, terminate) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let listen = |kind, name: &str| {
+            signal(kind)
+                .inspect_err(|err| {
+                    tracing::error!(
+                        error = err.source().unwrap_or(err),
+                        details = ?err,
+                        "cannot listen for {name}"
+                    );
+                })
+                .ok()
+        };
+        (
+            listen(SignalKind::interrupt(), "Ctrl-C"),
+            listen(SignalKind::terminate(), "SIGTERM"),
+        )
+    };
+    async move {
+        #[cfg(unix)]
+        {
+            /// Resolves when `signal` comes; never when it is not listened
+            /// for.
+            async fn received(signal: Option<tokio::signal::unix::Signal>) {
+                match signal {
+                    Some(mut signal) => {
+                        signal.recv().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }
+            tokio::select! {
+                () = received(interrupt) => {}
+                () = received(terminate) => {}
+            }
+        }
+        #[cfg(not(unix))]
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::error!(
+                error = err.source().unwrap_or(&err),
+                details = ?err,
+                "cannot listen for Ctrl-C"
+            );
+            std::future::pending::<()>().await;
+        }
+        tracing::info!("shutting down");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
+
+    use files_domain::BlobKey;
+    use files_infrastructure::InMemoryBlobStore;
+    use notifications_domain::{Email, EmailAddress, Subject};
+    use notifications_infrastructure::InMemoryMailbox;
+    use utoipa_axum::router::OpenApiRouter;
+
+    use super::*;
+    use crate::{
+        Host, Manifest, Module, NoFields, Parts,
+        testing::{config, program},
+    };
+
+    fn email() -> Email {
+        Email::new(
+            EmailAddress::parse("ada@example.com").expect("an address"),
+            Subject::parse("Hello").expect("a subject"),
+            "Hello, Ada.",
+        )
+    }
+
+    /// A path under a file: nobody can make a directory there, not even
+    /// root.
+    const NOT_A_DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml/files");
+
+    /// It is made only for a command that sends email, with the process's
+    /// environment to read its settings from.
+    #[tokio::test]
+    async fn a_projects_own_email_sender_sends_whatever_the_transport() {
+        let mailbox = InMemoryMailbox::default();
+        let sender = mailbox.clone();
+        let program = program()
+            .email_sender(move |environment| {
+                let sender = sender.clone();
+                async move {
+                    let settings = environment.settings("CARGO");
+                    settings.required::<PathBuf>("MANIFEST_DIR")?;
+                    Ok(Arc::new(sender) as Arc<dyn EmailSender>)
+                }
+            })
+            .build();
+        let config = config(&[("MAIL_TRANSPORT", "log")]).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let sends = email_sender(&program, &config, true).await.unwrap();
+        let sent = sends.send(&email(), deadline).await;
+        let sends_none = email_sender(&program, &config, false).await.unwrap();
+        let refused = sends_none.send(&email(), deadline).await;
+
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(mailbox.take().len(), 1);
+        assert!(refused.is_err(), "a command that sends no email sent one");
+    }
+
+    #[tokio::test]
+    async fn a_projects_own_sender_that_cannot_be_made_stops_only_what_sends_email() {
+        let program = program()
+            .email_sender(|_| async { bail!("no API key") })
+            .build();
+        let config = config(&[]).unwrap();
+
+        let sends = email_sender(&program, &config, true).await;
+        let sends_none = email_sender(&program, &config, false).await;
+
+        let said = format!("{:#}", sends.err().expect("it has no sender"));
+        assert_eq!(
+            said,
+            "setting up the project's own email sender: no API key"
+        );
+        assert!(sends_none.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_projects_own_file_store_keeps_files_whatever_the_storage() {
+        let store = InMemoryBlobStore::default();
+        let own = store.clone();
+        let program = program()
+            .blob_store(move |_| {
+                let own: Arc<dyn BlobStore> = Arc::new(own.clone());
+                async { Ok(own) }
+            })
+            .build();
+        let local = [
+            ("FILES_STORAGE", "local"),
+            ("FILES_LOCAL_DIR", NOT_A_DIRECTORY),
+        ];
+        let config = config(&local).unwrap();
+        let key = BlobKey::parse("a-file").unwrap();
+
+        let used = blob_store(&program, &config).await.unwrap();
+        used.put(&key, b"ada".to_vec()).await.expect("it is kept");
+
+        let kept = store.get(&key).await.expect("the store answers");
+        assert_eq!(kept.as_deref(), Some(&b"ada"[..]));
+    }
+
+    /// The directory that `serve` and `work` check is then never written.
+    #[tokio::test]
+    async fn a_projects_own_file_store_needs_no_directory() {
+        let local = [
+            ("FILES_STORAGE", "local"),
+            ("FILES_LOCAL_DIR", NOT_A_DIRECTORY),
+        ];
+        let config = config(&local).unwrap();
+        let own = program().blob_store(|_| async { bail!("not asked for yet") });
+
+        let work = async |program: Program| {
+            let stopped = run_with(&program, Command::Work, &config).await;
+            format!("{:#}", stopped.expect_err("nothing answers"))
+        };
+        let without = work(program().build()).await;
+        let with = work(own.build()).await;
+
+        assert!(without.contains("cannot be written"), "{without}");
+        assert!(with.starts_with("connecting to the databases"), "{with}");
+    }
+
+    /// A module that is not built without its key.
+    struct Keyed;
+
+    impl Module for Keyed {
+        type Query = NoFields;
+        type Mutation = NoFields;
+
+        fn manifest(&self) -> Manifest {
+            Manifest::new("keyed")
+        }
+
+        async fn build(&self, host: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+            let _key: String = host.settings("KEYED").required("API_KEY")?;
+            Ok(Parts::new(OpenApiRouter::new(), NoFields(), NoFields()))
+        }
+    }
+
+    #[test]
+    fn listing_the_routes_builds_the_projects_modules_from_their_settings() {
+        let program = program().module(Keyed).build();
+
+        let err = list_routes(&program).expect_err("its key is not set");
+
+        assert_eq!(
+            format!("{err:#}"),
+            "building the keyed module: missing required environment variable KEYED_API_KEY"
+        );
+    }
+
+    /// A module that blocks its thread while it is built, as a client that
+    /// is not async does. Tokio panics at that but on a runtime with threads
+    /// to spare.
+    struct Blocks;
+
+    impl Module for Blocks {
+        type Query = NoFields;
+        type Mutation = NoFields;
+
+        fn manifest(&self) -> Manifest {
+            Manifest::new("blocks")
+        }
+
+        async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+            tokio::task::block_in_place(|| {});
+            Ok(Parts::new(OpenApiRouter::new(), NoFields(), NoFields()))
+        }
+    }
+
+    #[test]
+    fn listing_the_routes_builds_the_modules_on_the_runtime_that_serving_does() {
+        let program = program().module(Blocks).build();
+
+        list_routes(&program).unwrap();
+    }
+
+    #[test]
+    fn an_address_that_only_looks_like_anothers_is_spelled_out() {
+        for (address, printed) in [
+            ("o'brien+ops@example.com", "o'brien+ops@example.com"),
+            // A zero-width space, and a Cyrillic letter that looks like an a.
+            ("ada\u{200b}@example.com", r"ada\u{200b}@example.com"),
+            ("\u{430}da@example.com", r"\u{430}da@example.com"),
+        ] {
+            assert_eq!(spelled_out(address), printed);
+        }
+    }
+
+    #[tokio::test]
+    async fn listens_for_sigterm_from_the_call_on() {
+        let shutdown = shutdown_signal();
+        // Sent before the first wait: were it listened for only from then,
+        // it would end this process.
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(sent.success(), "SIGTERM was not sent");
+
+        tokio::time::timeout(Duration::from_secs(10), shutdown)
+            .await
+            .expect("the signal was heard");
+    }
+}

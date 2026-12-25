@@ -1,6 +1,6 @@
-//! What `bento dead-jobs` does: the four use cases that the API gives admins
-//! for the jobs that died, called as the system, so that an operator or a
-//! script needs no token, and no instance that serves.
+//! What the `dead-jobs` command does: the four use cases that the API gives
+//! admins for the jobs that died, called as the system, so that an operator
+//! or a script needs no token, and no instance that serves.
 
 use std::time::Duration;
 
@@ -27,11 +27,16 @@ pub enum DeadJobs {
 }
 
 impl DeadJobs {
-    pub const USAGE: &str = "usage: bento dead-jobs list [--kind <kind>] [--limit <n>] \
-                             [--after <cursor>], or bento dead-jobs show|retry|delete <id>";
+    /// How to call it, where the program was started as `program`.
+    pub fn usage(program: &str) -> String {
+        format!(
+            "usage: {program} dead-jobs list [--kind <kind>] [--limit <n>] [--after <cursor>], \
+             or {program} dead-jobs show|retry|delete <id>"
+        )
+    }
 
     /// Reads what follows `dead-jobs` on the command line. `None` for
-    /// anything but one of [`USAGE`](Self::USAGE)'s calls, whole: an id that
+    /// anything but one of [`usage`](Self::usage)'s calls, whole: an id that
     /// is ignored would look as if it had been acted on.
     pub fn from_args(args: impl IntoIterator<Item = String>) -> Option<Self> {
         let mut args = args.into_iter();

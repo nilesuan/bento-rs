@@ -173,6 +173,12 @@ pub(crate) struct Names {
 }
 
 impl Names {
+    /// The module's name alone, whatever it keeps.
+    pub fn of_module(module: &Name) -> Self {
+        let warehouse = Name::snake("warehouse").expect("lower-case words");
+        Self::default().with(&warehouse, module)
+    }
+
     /// The names that every template has a stand-in for: the module's, the
     /// entity's, of which the module keeps many, and the project's.
     pub fn of(root: &Path, module: &Name, entity: &Name) -> Result<Self, String> {
@@ -181,11 +187,10 @@ impl Names {
             .map_err(|err| format!("could not read {manifest}: {err}"))?;
         let app = binary_name(&text)
             .ok_or_else(|| format!("could not find the [[bin]] name in {manifest}"))?;
-        let word = |text| Name::snake(text).expect("lower-case words");
-        Ok(Self::default()
+        let tiny_widget = Name::snake("tiny_widget").expect("lower-case words");
+        Ok(Self::of_module(module)
             .with_text("<app>", &app)
-            .with(&word("warehouse"), module)
-            .with_noun(&word("tiny_widget"), entity))
+            .with_noun(&tiny_widget, entity))
     }
 
     /// Puts `name` in place of `stand_in`, in every way of writing it.
@@ -270,6 +275,9 @@ pub(crate) enum At {
     After(&'static [&'static str], &'static str),
     /// Above the line that the last text starts on, and its comments.
     Above(&'static [&'static str]),
+    /// With the file's `mod …;` lines, last, or where it has none, above its
+    /// first import.
+    Mods,
     /// At the end of the file, but above its tests.
     EndOfFile,
     /// Below the last line that holds the text, in a file that is no Rust
@@ -409,9 +417,16 @@ fn add(text: &str, at: At, addition: &str, names: &Names) -> Result<Option<Strin
         let found = text.rfind(&names.fill(holding));
         return Ok(found.map(|at| insert(next_line(text, at), &lines)));
     }
+    if at == At::Mods {
+        return Ok(match add(text, At::After(&[], "mod "), addition, names)? {
+            Some(with_it) => Some(with_it),
+            // A paragraph of its own.
+            None => add(text, At::Above(&["use "]), &lines, names)?,
+        });
+    }
     let code = Code::read(text)?;
     Ok(match at {
-        At::BelowLine(_) => None,
+        At::BelowLine(_) | At::Mods => None,
         At::Start(texts) => code
             .inside(&fill(texts))
             .map(|inside| insert(inside.range.start, &format!("\n{addition}"))),
@@ -747,6 +762,7 @@ impl std::fmt::Display for At {
             Self::End(texts) | Self::EndOfBlock(texts) => write!(f, "last in `{} …`", last(texts)),
             Self::After(_, holding) => write!(f, "after the last `{}`", holding.trim()),
             Self::Above(texts) => write!(f, "above `{}`", last(texts)),
+            Self::Mods => write!(f, "with its other modules, above its imports"),
             Self::EndOfFile => write!(f, "at the end"),
             Self::BelowLine(holding) => write!(f, "below the last line with `{}`", holding.trim()),
         }
@@ -839,16 +855,7 @@ fn run_cargo(root: &Path, arguments: &[&str]) -> Result<(), String> {
 /// that its own files do not have count, without its name.
 #[cfg(test)]
 pub(crate) fn stand_in_left(copy: &crate::Fixture, written: &Written) -> Option<String> {
-    let stand_ins = [
-        "warehouse",
-        "tiny",
-        "buff",
-        "<app>",
-        "<use_cases>",
-        "<field>",
-        "<tests>",
-        "<row-id>",
-    ];
+    let stand_ins = ["warehouse", "tiny", "buff", "<app>", "<tests>", "<row-id>"];
     let app = binary_name(&copy.read("server/Cargo.toml")).expect("the project has a name");
     written.new.iter().chain(&written.changed).find_map(|path| {
         let known = fs::read_to_string(crate::workspace_root().join(path)).unwrap_or_default();
@@ -1074,6 +1081,25 @@ mod tests {
             added(text, At::Above(&["fn f() {", "b()"]), "    z();").as_deref(),
             Some("fn f() {\n    a();\n    z();\n    // Why b.\n    #[allow(x)]\n    b();\n}\n")
         );
+    }
+
+    /// The program's list of its modules, which starts empty in a project
+    /// that has removed the example.
+    #[test]
+    fn a_module_goes_below_the_files_others_or_above_its_imports() {
+        for (text, with_it) in [
+            (
+                "//! The modules.\n\nmod a;\nmod b;\n\nuse c::D;\n",
+                "//! The modules.\n\nmod a;\nmod b;\nmod z;\n\nuse c::D;\n",
+            ),
+            (
+                "//! The modules.\n\n// Why c.\nuse c::D;\nuse e::F;\n",
+                "//! The modules.\n\nmod z;\n\n// Why c.\nuse c::D;\nuse e::F;\n",
+            ),
+        ] {
+            assert_eq!(added(text, At::Mods, "mod z;").as_deref(), Some(with_it));
+        }
+        assert_eq!(added("fn f() {}\n", At::Mods, "mod z;"), None);
     }
 
     #[test]

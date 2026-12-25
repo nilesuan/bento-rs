@@ -359,8 +359,8 @@ fn new_use_case(root: &Path, module: &str, use_case: &str) -> ExitCode {
     let mut next = if made.new_action {
         format!(
             "Only admins may do it, until a policy allows `{action}`: add it to one in \
-             modules/{module}/domain/policies/, and raise BUILT_INS_REVISION in \
-             server/src/modules.rs."
+             modules/{module}/domain/policies/, and raise `revision` in \
+             modules/{module}/domain/src/authorization.rs."
         )
     } else {
         format!("It asks for `{action}`, which the module's policies may allow already.")

@@ -5,7 +5,7 @@ use notifications_contracts::{EmailMessage, Notifier};
 use crate::{QueueEmail, QueueEmailInput};
 
 /// The notifications module's implementation of its public contract,
-/// [`Notifier`]. `server` passes it to the modules that need it.
+/// [`Notifier`]. `framework` passes it to the modules that need it.
 #[derive(Clone)]
 pub struct NotifierService {
     queue_email: QueueEmail,

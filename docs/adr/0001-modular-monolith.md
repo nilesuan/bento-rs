@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-04
 - Amended by [0014](0014-independent-modules.md): modules never depend on each other; the server bridges them
+- Amended by [0134](0134-plug-modules-in-through-one-trait.md): two crates are composition roots, `framework` for the modules that come with Bento and `server` for the project's
 
 ## Context
 

@@ -10,8 +10,8 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use framework::build_schema;
 use serde_json::{Value, json};
-use server::build_schema;
 use sha2::{Digest, Sha256};
 
 use crate::support::TestApp;
@@ -224,8 +224,8 @@ async fn graphiql_serves_the_pinned_page_under_its_policy() {
     assert_eq!(
         sources("script-src"),
         expected,
-        "the policy runs exactly the page's scripts: give POLICY, in server/src/graphiql.rs, \
-         the hash of each of its own"
+        "the policy runs exactly the page's scripts: give POLICY, in \
+         framework/src/graphiql.rs, the hash of each of its own"
     );
     let mut styles: BTreeSet<&str> = stylesheets.into_iter().collect();
     styles.insert("'unsafe-inline'");

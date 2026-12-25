@@ -72,6 +72,8 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
             attach_to: &[],
         },
     ],
+    revision: 1,
+    retired_policies: &[],
 };
 
 #[cfg(test)]

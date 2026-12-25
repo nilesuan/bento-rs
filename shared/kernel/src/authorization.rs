@@ -168,7 +168,7 @@ impl Decision {
 }
 
 /// Decides what callers may do. The access module implements it with
-/// IAM-style policies; `server` gives the implementation to every module.
+/// IAM-style policies; `framework` gives the implementation to every module.
 ///
 /// Implementations must allow [`Actor::system`] everything, and must deny
 /// anything their policies do not allow.
@@ -204,7 +204,7 @@ pub trait Authorizer: Send + Sync {
     /// Told of each request of `actor`'s that a method below refuses, once,
     /// whatever the caller is told: a 401, a 403, or an error that hides
     /// what the request acts on, or that it does not exist. It does nothing
-    /// by default; `server`'s implementation counts them (ADR 0133).
+    /// by default; `framework`'s implementation counts them (ADR 0133).
     ///
     /// It is not told of a question whose answer only chooses that error,
     /// such as whether the caller may read what they may not change.
@@ -345,6 +345,17 @@ pub struct ModuleAccess {
     pub resource_types: &'static [&'static str],
     pub condition_keys: &'static [ConditionKey],
     pub policies: &'static [BuiltInPolicy],
+    /// The revision of `policies`, 1 for a new module's: it goes up by one
+    /// whenever one of them is added, changed or retired. Each stored policy
+    /// records the revision that wrote it, and an older build, during a
+    /// rollout or after a rollback, leaves what a later revision wrote as it
+    /// is (ADR 0040). So a policy that moves here from another module needs a
+    /// revision no lower than that one's, and a higher one if it changes too.
+    pub revision: u32,
+    /// The built-in policies that the module no longer ships, by name, never
+    /// to be reused: the access module detaches and deletes them at startup
+    /// (ADR 0032).
+    pub retired_policies: &'static [&'static str],
 }
 
 #[cfg(test)]

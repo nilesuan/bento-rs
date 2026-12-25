@@ -16,7 +16,7 @@ pub struct AuditUseCases {
 
 impl AuditUseCases {
     /// `sources` are the records of every module that records changes,
-    /// which `server` collects (ADR 0047).
+    /// which `framework` collects (ADR 0047).
     pub fn new(authorizer: Arc<dyn Authorizer>, sources: ChangeSources) -> Self {
         Self {
             list_changes: ListChanges::new(authorizer, sources),

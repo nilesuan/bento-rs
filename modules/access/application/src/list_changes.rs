@@ -42,7 +42,7 @@ impl ListChanges {
     }
 
     /// The module's records, for the admins' one list of every module's
-    /// (ADR 0047): `server` gives them to the audit module, which asks the
+    /// (ADR 0047): `framework` gives them to the audit module, which asks the
     /// authorizer itself.
     pub fn records(&self) -> Arc<dyn ChangeRecords> {
         Arc::new(Records(self.changes.clone()))

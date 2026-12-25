@@ -57,8 +57,8 @@ pub trait ChangeLog: Send + Sync {
 ///
 /// Orders states what it needs in its own terms; it does not depend on the
 /// users module. In the server, the users module answers, through a bridge
-/// (`server/src/bridges/orders.rs`), and `orders-infrastructure` can cache
-/// the answers.
+/// (`server/src/orders.rs`), and `orders-infrastructure` can cache the
+/// answers.
 #[async_trait]
 pub trait CustomerDirectory: Send + Sync {
     async fn exists(&self, id: CustomerId) -> Result<bool, AppError>;

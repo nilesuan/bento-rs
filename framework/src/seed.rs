@@ -1,12 +1,11 @@
-//! What `bento seed` does: it fills an empty development database with an
-//! admin, five customers and their orders, through the use cases that the
-//! API calls, so that a developer can sign in and try the routes at once
-//! (ADR 0129).
+//! What the `seed` command does: it fills an empty development database with
+//! an admin and five customers, through the use cases that the API calls, so
+//! that a developer can sign in and try the routes at once (ADR 0129), and
+//! has the project's modules add what is theirs ([`Seed`](crate::Seed)).
 
 use access_application::Principal;
 use identity_application::SignUpInput;
 use kernel::{Actor, AppError, PageRequest};
-use orders_application::PlaceOrderInput;
 use platform::database::reading_from_writer;
 
 use crate::Modules;
@@ -15,19 +14,19 @@ use crate::Modules;
 /// examples (RFC 2606), so an email to it reaches nobody.
 const ADMIN: (&str, &str) = ("admin@example.com", "Admin");
 
-/// The customers, and what each of their orders comes to, in cents. None is
-/// `ada@example.com`, whom the README's quick start signs up by hand.
-const CUSTOMERS: [(&str, &str, &[i64]); 5] = [
-    ("alice@example.com", "Alice Martin", &[4_200, 12_900, 1_550]),
-    ("bruno@example.com", "Bruno Costa", &[2_350, 8_990]),
-    ("chen@example.com", "Chen Wei", &[19_900, 640, 3_275]),
-    ("dana@example.com", "Dana Cohen", &[5_400, 7_750]),
-    ("emeka@example.com", "Emeka Okafor", &[990, 26_000]),
+/// The customers. None is `ada@example.com`, whom the README's quick start
+/// signs up by hand.
+const CUSTOMERS: [(&str, &str); 5] = [
+    ("alice@example.com", "Alice Martin"),
+    ("bruno@example.com", "Bruno Costa"),
+    ("chen@example.com", "Chen Wei"),
+    ("dana@example.com", "Dana Cohen"),
+    ("emeka@example.com", "Emeka Okafor"),
 ];
 
 /// Signs them up, each with `password`, gives the admin the `admin` role,
-/// places the orders and cancels the last. Returns what to print: the
-/// addresses to sign in with, a line each, the admin's first.
+/// and has each of the project's modules make what it seeds. Returns what to
+/// print: the addresses to sign in with, a line each, the admin's first.
 ///
 /// It makes nothing where an identity provider keeps the accounts, where
 /// there is a user already, or when `password` breaks the rules. What stops
@@ -41,7 +40,7 @@ pub async fn seed(modules: &Modules, password: &str) -> Result<String, AppError>
     if !users.items().is_empty() {
         return Err(AppError::conflict(
             "seed.users_exist",
-            "there are users already, and `bento seed` fills only a database that has none",
+            "there are users already, and `seed` fills only a database that has none",
         ));
     }
 
@@ -65,25 +64,16 @@ pub async fn seed(modules: &Modules, password: &str) -> Result<String, AppError>
         .await?;
     let mut addresses = format!("{email}\n");
 
-    let mut last = None;
-    for (email, name, orders) in CUSTOMERS {
-        // Only a user can place an order. This one was made just above, so
-        // the command may act as them (ADR 0129).
-        let customer = Actor::user(sign_up(email, name).await?);
-        for &total_cents in orders {
-            let input = PlaceOrderInput { total_cents };
-            let order = modules.orders.place_order.execute(&customer, input).await?;
-            last = Some((customer.clone(), order.id));
-        }
+    let mut customers = Vec::new();
+    for (email, name) in CUSTOMERS {
+        // Some things only a user can make. This one was made just above,
+        // so the command may act as them (ADR 0129).
+        customers.push(Actor::user(sign_up(email, name).await?));
         addresses.push_str(email);
         addresses.push('\n');
     }
-    if let Some((customer, order)) = last {
-        modules
-            .orders
-            .cancel_order
-            .execute(&customer, order)
-            .await?;
+    for seed in &modules.plugged.seeds {
+        seed.seed(&customers).await?;
     }
     Ok(addresses)
 }

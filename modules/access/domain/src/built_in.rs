@@ -1,11 +1,11 @@
 //! What a stored role or policy records of the built-ins that wrote it.
 //!
-//! The built-in roles and policies of one build are one revision of them,
-//! a number that the code declares and raises whenever one of them changes
-//! ([`Catalog::at_revision`](crate::Catalog::at_revision)). Each built-in
-//! records the revision that last wrote it, so that an older build, during
-//! a rollout or after a rollback, leaves alone what a newer one wrote
-//! (ADR 0040).
+//! The built-in policies that a module has in one build are one revision of
+//! them, a number that the module declares and raises whenever one of them
+//! changes ([`ModuleAccess::revision`](kernel::ModuleAccess::revision)); the access
+//! module's is that of the built-in roles too. Each built-in records the
+//! revision that last wrote it, so that an older build, during a rollout or
+//! after a rollback, leaves alone what a newer one wrote (ADR 0040).
 
 /// What bringing a stored role or policy in step with one revision of the
 /// built-ins changed.

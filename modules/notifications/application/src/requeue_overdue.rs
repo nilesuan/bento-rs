@@ -21,7 +21,7 @@ use crate::send_email::job_for;
 /// ([`Notification::is_overdue`](notifications_domain::Notification::is_overdue)),
 /// so a queue that is a day behind holds 8 more jobs for it, not 144.
 ///
-/// Each run takes at most [`Self::BATCH_SIZE`] emails; `server` runs it
+/// Each run takes at most [`Self::BATCH_SIZE`] emails; `framework` runs it
 /// again while a batch is full, and every minute. Only the system runs it,
 /// so it takes no actor (ADR 0033). Several instances may run it at once:
 /// each takes other emails.

@@ -8,7 +8,7 @@ use kernel::{AppError, Clock, NewJob, Timestamp};
 use uuid::Uuid;
 
 /// Queues a job that a module asks for: the jobs module's side of
-/// `kernel::Jobs`, which `server` implements with it.
+/// `kernel::Jobs`, which `framework` implements with it.
 ///
 /// It takes no actor. Modules queue jobs from use cases that have already
 /// authorized their caller, and every job runs as the system.
@@ -48,7 +48,7 @@ impl EnqueueJob {
     /// The key is taken for [`QUEUING_HOLD`], and kept until its
     /// [`key_expiry`] once the job is queued. If queuing fails, the key is
     /// released again. If this is dropped before it ends, nothing releases
-    /// the key: `server` runs it in a task of its own, so that a request
+    /// the key: `framework` runs it in a task of its own, so that a request
     /// that ends early does not drop it.
     pub async fn execute(&self, job: NewJob, trace: Option<String>) -> Result<Uuid, AppError> {
         let kind = job.kind().name();

@@ -9,7 +9,7 @@ use web::{ApiResult, CurrentActor, Json, PageDto, Path, Query};
 
 use crate::dto::DeadJobDto;
 
-/// The jobs REST routes, mounted by `server`. Each needs the action in
+/// The jobs REST routes, mounted by `framework`. Each needs the action in
 /// brackets. Only admins have them by default, through
 /// `AdministratorAccess`: payloads can name people. Attach
 /// `JobsReadOnlyAccess` or `JobsFullAccess` to a role to share them.

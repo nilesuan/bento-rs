@@ -2,7 +2,7 @@
 //!
 //! Other modules may depend on this crate and on nothing else from
 //! `notifications`. The notifications application layer implements it
-//! (`NotifierService`) and `server` hands the implementation to the modules
+//! (`NotifierService`) and `framework` hands the implementation to the modules
 //! that need it.
 
 use std::fmt;

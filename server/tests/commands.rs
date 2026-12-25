@@ -83,7 +83,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{Arc, Mutex, mpsc},
@@ -233,12 +233,12 @@ mod binary {
         let own = "postgres://nobody@127.0.0.1:1/own";
 
         let stderr = refuses_settings(&[
-            ("FILES_DATABASE_URL", own),
-            ("ORDERS_DATABASE_URL", own),
-            ("ORDERS_DATABASE_MAX_CONNECTIONS", "20"),
+            ("IDENTITY_DATABASE_URL", own),
+            ("USERS_DATABASE_URL", own),
+            ("USERS_DATABASE_MAX_CONNECTIONS", "20"),
         ]);
 
-        let sizes = "10 (DATABASE_MAX_CONNECTIONS) and 20 (ORDERS_DATABASE_MAX_CONNECTIONS)";
+        let sizes = "10 (DATABASE_MAX_CONNECTIONS) and 20 (USERS_DATABASE_MAX_CONNECTIONS)";
         assert!(stderr.contains(sizes), "{stderr}");
         assert!(!stderr.contains(own), "{stderr}");
     }
@@ -331,6 +331,26 @@ mod binary {
         }
     }
 
+    /// As where an image calls it something else.
+    #[test]
+    fn a_message_that_names_a_command_calls_the_program_what_it_was_started_by() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        let shop = dir.path().join("shop");
+        symlink(env!("CARGO_BIN_EXE_bento"), &shop).expect("a link to the binary");
+
+        let output = Command::new(&shop)
+            .env_clear()
+            .current_dir(dir.path())
+            .args(["migrate", "--status"])
+            .output()
+            .expect("the binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        let usage = "usage: shop migrate (to list the migrations instead: shop migrations)";
+        assert!(stderr.contains(usage), "{stderr}");
+    }
+
     #[test]
     fn routes_runs_with_no_configuration() {
         let dir = tempfile::tempdir().expect("a new directory");
@@ -375,7 +395,8 @@ mod binary {
     /// Every module's migrations, as `migrations` lists them where all of
     /// them stand at `state`.
     fn all_at(state: &str) -> Vec<[String; 4]> {
-        server::migrations()
+        server::program()
+            .migrations()
             .iter()
             .flat_map(|(module, migrator)| {
                 migrator.iter().map(|migration| {

@@ -3,7 +3,7 @@
 //!
 //! The module holds no data. Each module that records changes keeps its
 //! records in its own schema, in the transaction of each change
-//! (ADR 0041), and offers them as `kernel::ChangeRecords`, which `server`
+//! (ADR 0041), and offers them as `kernel::ChangeRecords`, which `framework`
 //! hands to this module.
 
 pub mod authorization;

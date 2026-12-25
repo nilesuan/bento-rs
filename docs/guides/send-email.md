@@ -174,6 +174,25 @@ Characters such as `@`, `:`, `/` and `#` in a user name or password must be perc
 python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(), safe=""))'
 ```
 
+## Send an email of your own
+
+A module of your project's declares a port for the emails that it sends, in its own words, such as `Reminders`, and never names the notifications module. Its file in `server/src/` answers the port with a bridge to `host.notifier`, which writes the email ([plug it in](add-a-module.md#4-plug-it-into-the-program)):
+
+```rust
+self.notifier
+    .send_email(EmailMessage {
+        account_id: Some(user.id),
+        to: user.email,
+        subject: "Your book is due back".to_owned(),
+        body: format!("{}: see {}/loans.", user.name, self.web_url),
+    })
+    .await
+```
+
+`framework::notifications` has both types, and `host.web_url` is `APP_WEB_URL`. Name the account that the email is about: its erasure then takes the email out of the outbox too. The email waits in the outbox, and a job sends it a moment later.
+
+The emails that verify an address and reset a password are the identity module's. To write them yourself, in your words or your users' language, give the program an `IdentityMailer` of your own, with `.identity_mailer(|host| …)` in `server/src/lib.rs`: it gets the same `notifier` and `web_url`.
+
 ## When sending fails
 
 Every transport sorts failures the same way.
@@ -223,11 +242,22 @@ Some providers refuse the sender with a status that says only that the email was
 
 ## Add a provider
 
-A provider with an HTTP API like these takes four changes:
+If only your project uses it, write an `EmailSender` in a file of `server/src/`, with the types of `framework::notifications`, and have the program send with it, whatever `MAIL_TRANSPORT` says:
+
+```rust
+.email_sender(|environment| async move {
+    let key: String = environment.settings("POSTAL").required("API_KEY")?;
+    Ok(Arc::new(PostalSender::new(key)) as Arc<dyn EmailSender>)
+})
+```
+
+Say in its `DeliveryError` what each failure means, as the table [above](#when-sending-fails) does: whether to try again, and whether it is about the sender.
+
+In the template itself, a provider with an HTTP API like these takes four changes:
 
 1. A variant of `EmailApi` (`modules/notifications/infrastructure/src/api.rs`), with its name, usual address and path. Add a match arm in `ApiEmailSender::request` that calls the new request builder.
 2. A file in `src/api/` that builds its request, with tests against `FakeApi`. Declare the module in `api.rs` alongside the existing providers. Look at `resend.rs` for the simplest example.
 3. A variant of `MailProvider` and `TransportKind` in `platform::config`. Recognize its name in `MAIL_TRANSPORT` parsing and add a match arm for the new `TransportKind` where `Config` constructs the mail transport.
-4. A line in `email_sender`, in `server/src/main.rs`.
+4. A line in `email_sender`, in `framework/src/commands.rs`.
 
 If the provider answers in a way the shared rule does not read, give it an `outcome` of its own, as `mailchimp.rs` does for Mailchimp's 200s. Anything that is not such an API is a new `EmailSender` adapter, as `SesEmailSender` (`src/ses.rs`) is for SES, whose requests the AWS SDK signs. It takes the rule for failures from `api.rs`, and its tests use `FakeApi`.

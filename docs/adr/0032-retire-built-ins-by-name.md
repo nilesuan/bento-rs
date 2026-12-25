@@ -5,6 +5,7 @@
 - Amends [0009](0009-access-module.md)
 - Amended by [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md): each built-in records the revision of the built-ins that wrote it, and a build leaves what a later revision wrote as it is
 - Amended by [0126](0126-a-modules-migrations-go-with-the-module.md): the built-in policies of a module that is removed are listed in a later release, since the one before still needs them
+- Amended by [0134](0134-plug-modules-in-through-one-trait.md): each module lists the policies that it retired, in its `MODULE_ACCESS`, and the program those of a module that is gone, with `Bento::retired_policies`
 
 ## Context
 

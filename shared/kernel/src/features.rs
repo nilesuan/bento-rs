@@ -47,7 +47,7 @@ impl fmt::Display for Feature {
 }
 
 /// Says whether a feature is on for a caller. The features module
-/// implements it; `server` gives the implementation to every module.
+/// implements it; `framework` gives the implementation to every module.
 ///
 /// Implementations must answer off unless the feature was turned on for the
 /// caller: off for a feature they do not know, and off when they cannot

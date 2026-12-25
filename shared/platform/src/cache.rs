@@ -1120,7 +1120,7 @@ fn client(url: &str) -> Result<redis::Client, RedisError> {
 }
 
 /// A cheap round trip. `Resources::check_caches` sends it to each cache
-/// server once, as `bento serve` starts. Readiness leaves caches out.
+/// server once, as `serve` starts. Readiness leaves caches out.
 pub async fn ping_redis(connection: &RedisConnection) -> Result<(), RedisError> {
     let pinged = connection.clone();
     let ping = async move { pinged.send(&redis::cmd("PING").into()).await };
@@ -1152,7 +1152,7 @@ impl Cache for RedisCache {
 }
 
 /// Puts `<namespace>:` in front of every key, so that modules sharing a
-/// cache server never read or overwrite each other's entries. `server`
+/// cache server never read or overwrite each other's entries. `framework`
 /// gives each module its cache this way, in the module's name.
 pub struct Namespaced {
     inner: Arc<dyn Cache>,
@@ -1594,7 +1594,7 @@ pub(crate) mod tests {
             }
         }
 
-        /// A cache on it, named by its variable, as `server` names one, over
+        /// A cache on it, named by its variable, as `framework` names one, over
         /// a [`patient_redis_connection`].
         fn cache(&self) -> RedisCache {
             on(patient_redis_connection(&self.url))

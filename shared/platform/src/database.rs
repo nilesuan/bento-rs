@@ -41,7 +41,7 @@ use crate::cache::{Cache, Namespaced};
 ///   date, such as lists. It is a replica (`DATABASE_READ_URL`, or the
 ///   module's own `<MODULE>_DATABASE_READ_URL`) when one is configured, and
 ///   the writer otherwise. Within [`reading_from_writer`], it is the writer
-///   too: `server` runs a request there while its caller has just written,
+///   too: `framework` runs a request there while its caller has just written,
 ///   so that their lists show what they wrote ([`ReadYourWrites`]).
 ///
 /// Cloning is cheap: both are handles to shared pools.
@@ -99,7 +99,7 @@ pub async fn reading_from_writer<F: Future>(future: F) -> F::Output {
 /// while the replicas catch up, and the other callers' reads still go to
 /// the replicas ([ADR 0087](../../../docs/adr/0087-send-a-callers-reads-to-the-writers-after-they-write.md)).
 ///
-/// `server` opens a caller's window after each request of theirs that may
+/// `framework` opens a caller's window after each request of theirs that may
 /// have written ([`wrote`](Self::wrote)), and asks about it before each
 /// other request ([`must_read_writer`](Self::must_read_writer)), which it
 /// then runs within [`reading_from_writer`] while the window is open. The
@@ -667,7 +667,7 @@ pub struct MigrationStatus {
 }
 
 /// Where a migration stands, between this build and a module's history. It
-/// displays as `bento migrations` prints it.
+/// displays as `migrations` prints it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationState {
     /// The history holds it, as this build has it.

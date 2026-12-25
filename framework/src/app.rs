@@ -28,7 +28,7 @@ use crate::{
     graphql::{holds_mutation, read_operations},
     observability::{self, HttpMetrics},
     openapi::{self, OPENAPI_PATH, openapi_json},
-    rate_limits::{self, RequestLimits, RouteLimit},
+    rate_limits::{self, RequestLimits},
     read_your_writes::{self, Follows, GRAPHQL_PATH},
 };
 
@@ -40,32 +40,6 @@ use crate::{
 /// inputs, a feature's rollout to 1,000 users, is about 40 KB. Raise it when
 /// one of yours needs more.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
-
-/// The routes whose requests count apart, against limits of their own, in
-/// place of the default that `APP_RATE_LIMIT_PER_PRINCIPAL` and
-/// `APP_RATE_LIMIT_PER_ADDRESS` set for every route (ADR 0084). A route
-/// with neither limit is never counted. None by default: declare one here,
-/// beside the routes [`App::router`] mounts, by its method and its route as
-/// the router declares it, such as uploads, which cost the most:
-///
-/// ```text
-/// RouteLimit {
-///     method: Method::POST,
-///     route: "/api/v1/files",
-///     per_principal: 10,
-///     per_address: 10,
-///     window: Duration::from_secs(60),
-/// },
-/// ```
-///
-/// It replaces both of the default's limits on its route, so one left at
-/// `0` lifts the default's there: nothing counts those callers' requests to
-/// the route. It applies whatever the settings say: declaring it turns it
-/// on. One whose method or route is no route's would apply to no request,
-/// so `tests/api/rate_limits.rs` fails on it.
-pub fn route_limits() -> Vec<RouteLimit> {
-    Vec::new()
-}
 
 /// Everything the HTTP layer needs.
 pub struct App {
@@ -94,8 +68,10 @@ pub struct App {
     /// `request.unknown_route`, as a path no route has.
     pub openapi: bool,
     /// How many requests each caller may make to each route
-    /// (`APP_RATE_LIMIT_*` and [`route_limits`]), and where they are
+    /// (`APP_RATE_LIMIT_*` and [`Bento::route_limits`]), and where they are
     /// counted. [`RequestLimits::off`] limits none.
+    ///
+    /// [`Bento::route_limits`]: crate::Bento::route_limits
     pub request_limits: RequestLimits,
     /// Where callers' windows of read-your-writes are kept
     /// (`DATABASE_READ_YOUR_WRITES_SECS`), from
@@ -137,9 +113,14 @@ impl App {
     /// not take (405 `request.method_not_allowed`, with `Allow`), and a
     /// request that runs out of time (503 `request.timeout`). The OAuth
     /// token endpoint's own errors keep OAuth's format.
+    ///
+    /// Around all of that comes what the project adds with
+    /// [`Bento::router`](crate::Bento::router).
+    ///
     /// Serve it with `into_make_service_with_connect_info::<SocketAddr>()`
     /// so that the peer's address is known.
     pub fn router(self) -> Router {
+        let outermost = self.modules.outermost.clone();
         let schema = build_schema(&self.modules, self.introspection);
         let cors = cors(self.cors_allowed_origins);
         // Off, the route takes only POST, so `GET /graphql` answers 405.
@@ -161,7 +142,8 @@ impl App {
             );
         }
 
-        rest.route(GRAPHQL_PATH, graphql_route.with_state(schema))
+        let router = rest
+            .route(GRAPHQL_PATH, graphql_route.with_state(schema))
             // Inside the limits on requests, so that a request past one
             // asks no cache about its caller's window, and opens none.
             .route_layer(middleware::from_fn(read_your_writes::follow_writes))
@@ -215,7 +197,11 @@ impl App {
                         self.request_timeout,
                         time_out,
                     )),
-            )
+            );
+        match outermost {
+            Some(change) => change(router),
+            None => router,
+        }
     }
 }
 

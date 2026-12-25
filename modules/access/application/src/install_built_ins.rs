@@ -3,12 +3,14 @@ use std::sync::Arc;
 use access_domain::{
     AccessError, Catalog, Policy, PolicyDocument, PolicyName, PolicyRepository, Role, RoleName,
     RoleRepository, Synced,
-    authorization::{self, BUILT_IN_ROLES, DELETE_POLICY, PUT_POLICY, PUT_ROLE, RETIRED_ROLES},
+    authorization::{
+        self, BUILT_IN_ROLES, DELETE_POLICY, MODULE_ACCESS, PUT_POLICY, PUT_ROLE, RETIRED_ROLES,
+    },
 };
 use kernel::{Action, Actor, AppError, BuiltInPolicy, Change, Clock, Timestamp};
 
 /// Installs the roles and policies that ship with the code, and keeps the
-/// stored ones in step with it. `server` runs it at startup, before it
+/// stored ones in step with it. `framework` runs it at startup, before it
 /// serves anything; running it again changes nothing.
 ///
 /// - Built-in roles are created when missing, together with the built-in
@@ -18,19 +20,20 @@ use kernel::{Action, Actor, AppError, BuiltInPolicy, Change, Clock, Timestamp};
 /// - Built-in policies are created when missing and attached to their
 ///   `attach_to` roles then, so a policy an admin detached from a role stays
 ///   detached. A policy whose description or document changed in the code
-///   is updated. One the catalog retires is detached from every role, group
-///   and principal, and deleted.
+///   is updated. One the catalog retires ([`Catalog::retires`]) is detached
+///   from every role, group and principal, and deleted.
 /// - A built-in role or policy that this code neither ships nor retires is
 ///   left as it is, and reported: a newer release made it, and an older
 ///   build, during a rollout or after a rollback, must not undo it.
-/// - Each records the revision of the built-ins that last wrote it
-///   ([`Catalog::revision`]). One that a later revision wrote, or a role
-///   that a later revision retired, is left as it is too, and reported: an
-///   older build does not put its own version back. A policy that a later
-///   revision retired is the exception: retiring deleted it, so it is
-///   created again, as a missing one is, until that revision retires it
-///   again at its next start. What this revision ships, an older one
-///   wrote, is stamped with this revision.
+/// - Each records the revision that last wrote it: a policy its module's
+///   ([`ModuleAccess::revision`](kernel::ModuleAccess::revision)), a role
+///   the access module's. One that a later revision wrote, or a role that a
+///   later revision retired, is left as it is too, and reported: an older
+///   build does not put its own version back. A policy that a later revision
+///   retired is the exception: retiring deleted it, so it is created again,
+///   as a missing one is, until that revision retires it again at its next
+///   start. What this revision ships, an older one wrote, is stamped with
+///   this revision.
 /// - A role or a policy that an admin made under a built-in name stops the
 ///   install: taking it over could silently widen what its holders may do.
 ///
@@ -54,6 +57,9 @@ pub struct InstallBuiltIns {
     clock: Arc<dyn Clock>,
     /// [`RETIRED_ROLES`], but in a test.
     retired_roles: &'static [&'static str],
+    /// The revision of [`BUILT_IN_ROLES`], [`MODULE_ACCESS`]'s, but in a
+    /// test.
+    roles_revision: u32,
 }
 
 /// What [`InstallBuiltIns`] changed, by resource name
@@ -69,7 +75,7 @@ pub struct InstalledBuiltIns {
     /// left as they are: a newer release made them.
     pub unknown: Vec<String>,
     /// Roles and policies that this code ships or retires, left as a later
-    /// revision of the built-ins wrote them: a newer release runs, or ran.
+    /// revision of their module's wrote them: a newer release runs, or ran.
     pub newer: Vec<String>,
     /// Policies that admins wrote and that the catalog no longer accepts,
     /// such as one naming an action a release renamed: statements that may
@@ -124,6 +130,7 @@ impl InstallBuiltIns {
             roles,
             clock,
             retired_roles: RETIRED_ROLES,
+            roles_revision: MODULE_ACCESS.revision,
         }
     }
 
@@ -131,8 +138,12 @@ impl InstallBuiltIns {
         let mut report = InstalledBuiltIns::default();
         let shipped = self
             .catalog
-            .built_in_policies()
-            .map(|built_in| self.parse(built_in))
+            .modules()
+            .iter()
+            .flat_map(|module| {
+                let parse = |built_in| self.parse(built_in, module.revision);
+                module.policies.iter().map(parse)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         self.install_roles(&mut report, &shipped).await?;
         self.install_policies(&mut report, &shipped).await?;
@@ -184,7 +195,7 @@ impl InstallBuiltIns {
         description: &str,
         shipped: &[Parsed],
     ) -> Result<Installed, AppError> {
-        let revision = self.catalog.revision();
+        let revision = self.roles_revision;
         let change = recorded(
             PUT_ROLE,
             &authorization::role(name.as_str()),
@@ -239,7 +250,7 @@ impl InstallBuiltIns {
         let Some(mut role) = self.roles.find(name).await?.filter(Role::is_built_in) else {
             return Ok(Synced::Unchanged);
         };
-        let synced = role.sync_built_in(None, self.catalog.revision());
+        let synced = role.sync_built_in(None, self.roles_revision);
         if synced.needs_saving() {
             let change = recorded(
                 PUT_ROLE,
@@ -275,22 +286,18 @@ impl InstallBuiltIns {
                 }
             } else if shipped.iter().any(|shipped| &shipped.name == name) {
                 // Installed above.
-            } else if policy
-                .built_in_revision()
-                .is_some_and(|written| written > self.catalog.revision())
-            {
-                // A later revision wrote it: never this one's to remove.
-                if self.catalog.retired_policies().contains(&name.as_str()) {
+            } else if let Some(revision) = self.catalog.retires(name.as_str()) {
+                let written = policy.built_in_revision();
+                if written.is_some_and(|written| written > revision) {
+                    // A later revision ships it again: never this one's to
+                    // remove.
                     report.newer.push(urn);
                 } else {
-                    report.unknown.push(urn);
-                }
-            } else if self.catalog.retired_policies().contains(&name.as_str()) {
-                let change = recorded(DELETE_POLICY, &urn, self.clock.now());
-                let revision = self.catalog.revision();
-                if self.policies.retire(name, revision, &change).await? {
-                    change.trace();
-                    report.removed.push(urn);
+                    let change = recorded(DELETE_POLICY, &urn, self.clock.now());
+                    if self.policies.retire(name, revision, &change).await? {
+                        change.trace();
+                        report.removed.push(urn);
+                    }
                 }
             } else {
                 report.unknown.push(urn);
@@ -304,7 +311,7 @@ impl InstallBuiltIns {
     async fn install_policy(&self, shipped: &Parsed) -> Result<Installed, AppError> {
         let name = &shipped.name;
         let now = self.clock.now();
-        let revision = self.catalog.revision();
+        let revision = shipped.revision;
         let change = recorded(PUT_POLICY, &authorization::policy(name.as_str()), now);
         match self.policies.find(name).await? {
             None => {
@@ -340,8 +347,8 @@ impl InstallBuiltIns {
     }
 
     /// Reports what the roles that this start created lack, of the policies
-    /// that are stored as this revision ships them: a later one that wrote
-    /// or retired a policy may have taken it from the role. It attaches
+    /// that are stored as this build ships them: a later one that wrote or
+    /// retired a policy may have taken it from the role. It attaches
     /// nothing: a policy that an admin has detached since looks the same as
     /// one that another server created without the role (ADR 0122).
     async fn find_unattached(
@@ -351,9 +358,10 @@ impl InstallBuiltIns {
     ) -> Result<(), AppError> {
         let roles = self.roles.list().await?;
         let stored = self.policies.list().await?;
-        let as_it_ships = |name: &PolicyName| {
+        let as_it_ships = |shipped: &Parsed| {
             stored.iter().any(|policy| {
-                policy.name() == name && policy.built_in_revision() == Some(self.catalog.revision())
+                policy.name() == &shipped.name
+                    && policy.built_in_revision() == Some(shipped.revision)
             })
         };
         for role in roles {
@@ -365,7 +373,7 @@ impl InstallBuiltIns {
                 .iter()
                 .filter(|policy| policy.attach_to.contains(name))
                 .filter(|policy| !role.policies().contains(&policy.name))
-                .filter(|policy| as_it_ships(&policy.name))
+                .filter(|policy| as_it_ships(policy))
                 .map(|policy| (name.clone(), policy.name.clone()));
             report.unattached.extend(lacks);
         }
@@ -375,7 +383,7 @@ impl InstallBuiltIns {
     /// A built-in policy that does not parse, names something that does not
     /// exist, or attaches to a role that is not built in is a bug in the
     /// code: the server refuses to start.
-    fn parse(&self, built_in: &BuiltInPolicy) -> Result<Parsed, AppError> {
+    fn parse(&self, built_in: &BuiltInPolicy, revision: u32) -> Result<Parsed, AppError> {
         let name = PolicyName::parse(built_in.name)
             .map_err(|err| broken(format!("the built-in policy {:?}: {err}", built_in.name)))?;
         let document = PolicyDocument::parse(built_in.document)
@@ -391,15 +399,18 @@ impl InstallBuiltIns {
             description: built_in.description,
             document,
             attach_to,
+            revision,
         })
     }
 }
 
+/// A policy that ships, and the revision of its module's that it belongs to.
 struct Parsed {
     name: PolicyName,
     description: &'static str,
     document: PolicyDocument,
     attach_to: Vec<RoleName>,
+    revision: u32,
 }
 
 /// What a start did with a role or a policy that ships.
@@ -483,7 +494,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::testing::{Harness, by_system, catalog_with};
+    use crate::testing::{Harness, by_system, catalog_with, modules_with};
 
     #[tokio::test]
     async fn installs_once_and_attaches_only_when_it_creates() {
@@ -529,28 +540,35 @@ mod tests {
                     attach_to: &["admin"],
                 },
             ],
+            revision: 1,
+            retired_policies: &[],
         };
-        const V2_POLICIES: &[BuiltInPolicy] = &[BuiltInPolicy {
-            name: "ReportsRead",
-            description: "v2",
-            document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:*", "Resource": "*" } }"#,
-            attach_to: &["support"],
-        }];
+        const V2: ModuleAccess = ModuleAccess {
+            policies: &[BuiltInPolicy {
+                name: "ReportsRead",
+                description: "v2",
+                document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:*", "Resource": "*" } }"#,
+                attach_to: &["support"],
+            }],
+            revision: 2,
+            ..V1
+        };
+        const V3: ModuleAccess = ModuleAccess {
+            revision: 3,
+            retired_policies: &["ReportsWrite"],
+            ..V2
+        };
         let harness = Harness::new().await;
-        let install = |catalog: Catalog| {
+        let install = |reports| {
             InstallBuiltIns::new(
-                Arc::new(catalog),
+                Arc::new(catalog_with(reports)),
                 Arc::new(harness.store.clone()),
                 Arc::new(harness.store.clone()),
                 Arc::new(SystemClock),
             )
         };
-        let v2 = ModuleAccess {
-            policies: V2_POLICIES,
-            ..V1
-        };
 
-        let first = install(catalog_with(V1)).execute().await.unwrap();
+        let first = install(V1).execute().await.unwrap();
         assert_eq!(
             first.created,
             [
@@ -560,13 +578,10 @@ mod tests {
         );
         // Dropped without being retired: left alone, as an older build
         // leaves what a newer one made.
-        let unnamed = install(catalog_with(v2)).execute().await.unwrap();
+        let unnamed = install(V2).execute().await.unwrap();
         assert_eq!(unnamed.unknown, ["urn:bento::access:policy/ReportsWrite"]);
         assert!(unnamed.removed.is_empty());
-        let second = install(catalog_with(v2).retiring(&["ReportsWrite"]).unwrap())
-            .execute()
-            .await
-            .unwrap();
+        let second = install(V3).execute().await.unwrap();
 
         assert_eq!(unnamed.updated, ["urn:bento::access:policy/ReportsRead"]);
         assert!(second.updated.is_empty());
@@ -594,6 +609,8 @@ mod tests {
                 document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:Read", "Resource": "*" } }"#,
                 attach_to: &["support", "admin"],
             }],
+            revision: 1,
+            retired_policies: &[],
         };
         let harness = Harness::new().await;
         let install = InstallBuiltIns::new(
@@ -641,6 +658,8 @@ mod tests {
                 document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:Read", "Resource": "*" } }"#,
                 attach_to: &["support"],
             }],
+            revision: 1,
+            retired_policies: &[],
         };
         let harness = Harness::new().await;
         InstallBuiltIns::new(
@@ -687,6 +706,8 @@ mod tests {
             document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:Read", "Resource": "*" } }"#,
             attach_to: &["support"],
         }],
+        revision: 1,
+        retired_policies: &[],
     };
     const REPORTS_V2: ModuleAccess = ModuleAccess {
         policies: &[BuiltInPolicy {
@@ -698,14 +719,34 @@ mod tests {
         ..REPORTS_V1
     };
 
-    /// The install of a build whose built-ins are `catalog`.
-    fn install(harness: &Harness, catalog: Catalog) -> InstallBuiltIns {
-        InstallBuiltIns::new(
-            Arc::new(catalog),
-            Arc::new(harness.store.clone()),
-            Arc::new(harness.store.clone()),
-            Arc::new(SystemClock),
-        )
+    /// What a release ships: its modules', and its roles, which are the
+    /// access module's.
+    struct Release {
+        catalog: Catalog,
+        roles_revision: u32,
+    }
+
+    /// A release with `reports` beside the other modules, each of which is
+    /// at `revision` of its built-ins.
+    fn release(revision: u32, reports: ModuleAccess) -> Release {
+        let modules = modules_with(reports).map(|module| ModuleAccess { revision, ..module });
+        Release {
+            catalog: Catalog::new(modules).expect("a valid catalog"),
+            roles_revision: revision,
+        }
+    }
+
+    /// The install of a build that ships `release`.
+    fn install(harness: &Harness, release: Release) -> InstallBuiltIns {
+        InstallBuiltIns {
+            roles_revision: release.roles_revision,
+            ..InstallBuiltIns::new(
+                Arc::new(release.catalog),
+                Arc::new(harness.store.clone()),
+                Arc::new(harness.store.clone()),
+                Arc::new(SystemClock),
+            )
+        }
     }
 
     /// Every change recorded, the newest first.
@@ -726,8 +767,8 @@ mod tests {
     #[tokio::test]
     async fn an_older_catalog_leaves_a_built_in_that_a_newer_one_wrote() {
         let harness = Harness::new().await;
-        let older = || install(&harness, catalog_with(REPORTS_V1).at_revision(1));
-        let newer = || install(&harness, catalog_with(REPORTS_V2).at_revision(2));
+        let older = || install(&harness, release(1, REPORTS_V1));
+        let newer = || install(&harness, release(2, REPORTS_V2));
         older().execute().await.unwrap();
         let upgrade = newer().execute().await.unwrap();
         assert_eq!(upgrade.updated, ["urn:bento::access:policy/ReportsRead"]);
@@ -758,19 +799,8 @@ mod tests {
     #[tokio::test]
     async fn a_rollback_recreates_a_deleted_policy_with_its_default_roles() {
         let harness = Harness::new().await;
-        let older = || install(&harness, catalog_with(REPORTS_V1).at_revision(1));
-        let newer = || {
-            install(
-                &harness,
-                catalog_with(ModuleAccess {
-                    policies: &[],
-                    ..REPORTS_V1
-                })
-                .retiring(&["ReportsRead"])
-                .unwrap()
-                .at_revision(2),
-            )
-        };
+        let older = || install(&harness, release(1, REPORTS_V1));
+        let newer = || install(&harness, retiring());
         let policy = "urn:bento::access:policy/ReportsRead";
         older().execute().await.unwrap();
         harness
@@ -799,18 +829,40 @@ mod tests {
         assert!(harness.policies_of("support").await.is_empty());
     }
 
+    /// A build removes a policy that it retires when its own revision wrote
+    /// it or an earlier one did. One that a later revision ships again stays,
+    /// and the build says so.
+    #[tokio::test]
+    async fn a_policy_that_is_shipped_again_outlives_the_build_that_retired_it() {
+        let policy = "urn:bento::access:policy/ReportsRead";
+        for (written_at, removed) in [(1, true), (2, true), (3, false)] {
+            let harness = Harness::new().await;
+            install(&harness, release(written_at, REPORTS_V1))
+                .execute()
+                .await
+                .unwrap();
+
+            let did = install(&harness, retiring()).execute().await.unwrap();
+
+            let left = harness.policies_of("support").await;
+            assert_eq!(did.removed.contains(&policy.to_owned()), removed, "{did:?}");
+            assert_eq!(did.newer.contains(&policy.to_owned()), !removed, "{did:?}");
+            assert_eq!(left.is_empty(), removed, "at {written_at}: {left:?}");
+        }
+    }
+
     /// A newer build that ships a built-in as an older one did still records
     /// that it wrote it, so that the older one, started again, leaves it.
     #[tokio::test]
     async fn a_newer_catalog_records_its_revision_on_what_it_did_not_change() {
         let harness = Harness::new().await;
-        install(&harness, catalog_with(REPORTS_V1).at_revision(1))
+        install(&harness, release(1, REPORTS_V1))
             .execute()
             .await
             .unwrap();
         let before = records(&harness.store).await.len();
 
-        let unchanged = install(&harness, catalog_with(REPORTS_V1).at_revision(2))
+        let unchanged = install(&harness, release(2, REPORTS_V1))
             .execute()
             .await
             .unwrap();
@@ -842,7 +894,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(admin.built_in_revision(), Some(2));
-        let older = install(&harness, catalog_with(REPORTS_V1).at_revision(1))
+        let older = install(&harness, release(1, REPORTS_V1))
             .execute()
             .await
             .unwrap();
@@ -852,6 +904,68 @@ mod tests {
                 .contains(&"urn:bento::access:role/admin".to_owned()),
             "{older:?}"
         );
+    }
+
+    /// Each module's built-ins change with its own number: a build that has a
+    /// newer `reports` and an older access module than another updates the one
+    /// module's policy, and leaves the other's policies, and the roles.
+    #[tokio::test]
+    async fn each_module_is_as_new_as_its_own_revision() {
+        let harness = Harness::new().await;
+        install(&harness, release(2, REPORTS_V1))
+            .execute()
+            .await
+            .unwrap();
+        let mixed = Release {
+            catalog: catalog_with(ModuleAccess {
+                revision: 3,
+                ..REPORTS_V2
+            }),
+            roles_revision: MODULE_ACCESS.revision,
+        };
+
+        let did = install(&harness, mixed).execute().await.unwrap();
+
+        assert_eq!(did.updated, ["urn:bento::access:policy/ReportsRead"]);
+        assert_eq!(harness.get_policy("ReportsRead").await.description, "v2");
+        let mut newer = did.newer;
+        newer.sort();
+        let mut shipped: Vec<String> = BUILT_IN_ROLES
+            .iter()
+            .map(|role| authorization::role(role.name))
+            .chain(
+                MODULE_ACCESS
+                    .policies
+                    .iter()
+                    .map(|policy| authorization::policy(policy.name)),
+            )
+            .collect();
+        shipped.sort();
+        assert_eq!(newer, shipped);
+    }
+
+    /// A project takes a module out, and lists its policies for the program:
+    /// no code knows that module's revisions any more, so they go whichever
+    /// it had come to.
+    #[tokio::test]
+    async fn the_policies_of_a_module_that_is_gone_go_at_any_revision() {
+        let harness = Harness::new().await;
+        install(&harness, release(7, REPORTS_V1))
+            .execute()
+            .await
+            .unwrap();
+        let without = Catalog::new(modules_with(REPORTS_V1).into_iter().take(3))
+            .and_then(|catalog| catalog.retiring(&["ReportsRead"]))
+            .unwrap();
+        let gone = Release {
+            catalog: without,
+            roles_revision: 7,
+        };
+
+        let did = install(&harness, gone).execute().await.unwrap();
+
+        assert_eq!(did.removed, ["urn:bento::access:policy/ReportsRead"]);
+        assert!(harness.policies_of("support").await.is_empty());
     }
 
     /// A newer build retired a role, and kept it as an ordinary role, under
@@ -891,6 +1005,8 @@ mod tests {
             resource_types: &["report"],
             condition_keys: &[],
             policies: &[],
+            revision: 1,
+            retired_policies: &[],
         };
         let harness = Harness::new().await;
         let deny = Policy::create(
@@ -935,6 +1051,8 @@ mod tests {
                 document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:Read", "Resource": "*" } }"#,
                 attach_to: &[],
             }],
+            revision: 1,
+            retired_policies: &[],
         };
 
         let err = InstallBuiltIns::new(
@@ -990,6 +1108,8 @@ mod tests {
                 resource_types: &[],
                 condition_keys: &[],
                 policies,
+                revision: 1,
+                retired_policies: &[],
             };
 
             let err = InstallBuiltIns::new(
@@ -1138,26 +1258,29 @@ mod tests {
         }
     }
 
-    /// The start of a server whose built-ins are `catalog`, on `store`. Every
-    /// start has the same time, so that what two of them store compares.
-    fn start<S>(store: Arc<S>, catalog: Catalog) -> InstallBuiltIns
+    /// The start of a server of `release`, on `store`. Every start has the
+    /// same time, so that what two of them store compares.
+    fn start<S>(store: Arc<S>, release: Release) -> InstallBuiltIns
     where
         S: PolicyRepository + RoleRepository + 'static,
     {
         let now = Timestamp::parse_from_rfc3339("2026-12-23T07:00:00Z").unwrap();
-        InstallBuiltIns::new(
-            Arc::new(catalog),
-            store.clone(),
-            store,
-            Arc::new(FixedClock(now)),
-        )
+        InstallBuiltIns {
+            roles_revision: release.roles_revision,
+            ..InstallBuiltIns::new(
+                Arc::new(release.catalog),
+                store.clone(),
+                store,
+                Arc::new(FixedClock(now)),
+            )
+        }
     }
 
     /// As [`start`], with each of `meanwhile` right after the read of its
     /// number.
     fn interrupted_start<const N: usize>(
         store: &InMemoryAccessStore,
-        catalog: Catalog,
+        release: Release,
         meanwhile: [(usize, Meanwhile); N],
     ) -> InstallBuiltIns {
         let store = Interrupted {
@@ -1165,7 +1288,7 @@ mod tests {
             reads: AtomicUsize::new(0),
             meanwhile: Mutex::new(meanwhile.into()),
         };
-        start(Arc::new(store), catalog)
+        start(Arc::new(store), release)
     }
 
     /// Runs `round` once for each moment of a start, until it gives nothing,
@@ -1195,10 +1318,10 @@ mod tests {
         Some((did, told.await.ok()?))
     }
 
-    /// A store that a server whose built-ins are `catalog` has served.
-    async fn served_by(catalog: Catalog) -> InMemoryAccessStore {
+    /// A store that a server of `release` has served.
+    async fn served_by(release: Release) -> InMemoryAccessStore {
         let store = InMemoryAccessStore::default();
-        start(Arc::new(store.clone()), catalog)
+        start(Arc::new(store.clone()), release)
             .execute()
             .await
             .unwrap();
@@ -1210,7 +1333,7 @@ mod tests {
     /// What each did, or none when the first reads fewer times.
     async fn start_at_once(
         store: &InMemoryAccessStore,
-        [first, second]: [Catalog; 2],
+        [first, second]: [Release; 2],
         moment: usize,
     ) -> Option<[InstalledBuiltIns; 2]> {
         let second = start(Arc::new(store.clone()), second);
@@ -1289,7 +1412,7 @@ mod tests {
     /// is what one server alone does, each creation recorded once.
     async fn check_that_two_leave_what_one_does(
         prepared: impl AsyncFn() -> InMemoryAccessStore,
-        release: fn() -> Catalog,
+        release: fn() -> Release,
     ) {
         // What was recorded on the resources `of` since `before`.
         let recorded = async |store: &InMemoryAccessStore, before: &[Change], of: &[String]| {
@@ -1348,7 +1471,7 @@ mod tests {
     #[tokio::test]
     async fn servers_that_upgrade_at_once_create_each_new_built_in_once() {
         let served_by_an_earlier_release = async || {
-            let store = served_by(catalog_with(REPORTS_V1).at_revision(1)).await;
+            let store = served_by(release(1, REPORTS_V1)).await;
             // As if `support` were new in the later release.
             let support = RoleName::parse("support").unwrap();
             RoleRepository::delete(&store, &support, &by_system())
@@ -1371,7 +1494,7 @@ mod tests {
 
     /// Two releases: the later one attaches `ReportsRead` to `admin` too, and
     /// `ReportsWrite` no longer.
-    fn older() -> Catalog {
+    fn older() -> Release {
         const OLDER: ModuleAccess = ModuleAccess {
             policies: &[
                 BuiltInPolicy {
@@ -1389,10 +1512,10 @@ mod tests {
             ],
             ..REPORTS_V1
         };
-        catalog_with(OLDER).at_revision(1)
+        release(1, OLDER)
     }
 
-    fn newer() -> Catalog {
+    fn newer() -> Release {
         const NEWER: ModuleAccess = ModuleAccess {
             policies: &[
                 BuiltInPolicy {
@@ -1410,18 +1533,18 @@ mod tests {
             ],
             ..REPORTS_V1
         };
-        catalog_with(NEWER).at_revision(2)
+        release(2, NEWER)
     }
 
     /// A release before both.
-    fn oldest() -> Catalog {
-        catalog_with(REPORTS_V1).at_revision(0)
+    fn oldest() -> Release {
+        release(0, REPORTS_V1)
     }
 
     /// What is stored once a server of each release has started in turn.
     async fn stored_in_turn(
         store: InMemoryAccessStore,
-        releases: impl IntoIterator<Item = Catalog>,
+        releases: impl IntoIterator<Item = Release>,
     ) -> (Vec<Role>, Vec<Policy>) {
         for release in releases {
             start(Arc::new(store.clone()), release)
@@ -1686,20 +1809,18 @@ mod tests {
         }
     }
 
-    fn retiring() -> Catalog {
+    fn retiring() -> Release {
         const WITHOUT: ModuleAccess = ModuleAccess {
             policies: &[],
+            retired_policies: &["ReportsRead"],
             ..REPORTS_V1
         };
-        catalog_with(WITHOUT)
-            .retiring(&["ReportsRead"])
-            .unwrap()
-            .at_revision(2)
+        release(2, WITHOUT)
     }
 
     /// A store that a release which ships both has served.
     async fn served_before_retiring() -> InMemoryAccessStore {
-        let store = served_by(catalog_with(REPORTS_V1).at_revision(1)).await;
+        let store = served_by(release(1, REPORTS_V1)).await;
         RoleRepository::install(&store, &auditor(1), &[], &by_system())
             .await
             .unwrap();
@@ -1798,10 +1919,7 @@ mod tests {
         let again = at_each_moment(async |moment| {
             let store = served_before_retiring().await;
             let theirs = store.clone();
-            let last = start(
-                Arc::new(store.clone()),
-                catalog_with(REPORTS_V2).at_revision(3),
-            );
+            let last = start(Arc::new(store.clone()), release(3, REPORTS_V2));
             let (did, again) = run(
                 |meanwhile| retiring_start(&store, [(moment, meanwhile)]),
                 async move {
@@ -1880,7 +1998,7 @@ mod tests {
                 start(theirs.clone(), oldest()),
                 retiring_start(&store, []),
                 start(theirs.clone(), oldest()),
-                start(theirs, catalog_with(REPORTS_V2).at_revision(3)),
+                start(theirs, release(3, REPORTS_V2)),
             ]
             .map(|other| async move {
                 other.execute().await.expect("the other server starts");

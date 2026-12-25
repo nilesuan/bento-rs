@@ -88,7 +88,7 @@ mod tests {
         async fn new() -> Self {
             // Answers whoever connects, as Postgres would.
             let postgres = pooler(|client, _| client, Names::KeptApart).await;
-            let config = Config::from_lookup(&["orders"], |name| match name {
+            let config = Config::from_lookup("my-api", &["orders"], |name| match name {
                 "DATABASE_URL" => Some(postgres.clone()),
                 // Nothing connects to it.
                 "DATABASE_READ_URL" => Some("postgres://bento:password@replica/app".to_owned()),

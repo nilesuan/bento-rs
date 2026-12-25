@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use files_domain::jobs::DELETE_CONTENT;
+use framework::DeadJobs;
 use kernel::{AppError, NewJob, TimeDelta};
 use serde_json::{Value, json};
-use server::DeadJobs;
 use users_domain::jobs::ERASE_USER_DATA;
 use uuid::Uuid;
 
