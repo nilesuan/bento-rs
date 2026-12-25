@@ -378,9 +378,11 @@ impl Resources {
     /// [`database::open_minimum`], for each pool, in a task of its own, so
     /// that a pool that Postgres or the network holds up holds up no other.
     /// A pool that cannot open them all is logged at `WARN` once as that
-    /// starts, and at `INFO` once it holds them again in a pass in which
-    /// Postgres answers the keeper: a pass in which requests use the pool,
-    /// and it counts them all, says nothing; idle connections that
+    /// starts, and at `INFO` once a pass ends with them idle again, each
+    /// having answered in it: never while Postgres refuses them, but maybe
+    /// late, and, while requests use the pool, once its load drops. A pass
+    /// that cannot tell, as where requests use the pool and it counts them
+    /// all, says nothing; idle connections that
     /// gave no answer, and were closed, at `INFO`; the end of a pool's task,
     /// which only a panic ends, at `ERROR`. sqlx logs nothing of those that
     /// the keeper closes, but warns of each wait for a connection that takes
