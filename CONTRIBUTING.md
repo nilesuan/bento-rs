@@ -1,6 +1,6 @@
 # Contributing
 
-This repository is AI-first: most changes are expected to be written by coding agents and reviewed by people. The same rules apply to both.
+This repository is AI-first: coding agents write most of its changes. The same rules apply to them and to people.
 
 ## Before you start
 
@@ -20,7 +20,8 @@ This repository is AI-first: most changes are expected to be written by coding a
    ```
 4. Add an entry to the Unreleased section of [CHANGELOG.md](CHANGELOG.md) for a notable change. A fix says what a project made from the template must change to get it.
 5. Open a pull request with the template and link the issue.
-6. CI must be green. On a pull request, it checks the packages your change can affect, and builds the image when the binary can change ([testing](docs/testing.md#what-ci-runs)). A push to `main` checks everything. A person reviews every pull request, including those written by AI.
+6. CI must be green. On a pull request, it checks the packages your change can affect, and builds the image when the binary can change ([testing](docs/testing.md#what-ci-runs)). A push to `main` checks everything.
+7. Every pull request is reviewed before it merges, whoever wrote it. In this repository, coding agents have reviewed and merged since 2026-12-23, as the maintainer decided. The reviewer has not seen the reasoning behind the change, and reads it at its final commit. The change merges once every required check has passed.
 
 ## Work in more than one checkout
 

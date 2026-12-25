@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Rust 1.95.0+](https://img.shields.io/badge/rust-1.95.0%2B-orange.svg)
 
-A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies, feature flags, email and file storage ready to use. It is designed to be extended by AI coding agents, with people reviewing.
+A Rust API boilerplate: a **modular monolith** built with **clean architecture**, serving **REST and GraphQL** from one binary, with accounts, IAM-style access policies, feature flags, email and file storage ready to use. It is designed to be extended by AI coding agents.
 
 One box, separate compartments: every module owns its code and its data, and no module depends on another. Only the server connects them, and the compiler and an architecture test keep it that way.
 
@@ -248,7 +248,7 @@ The full steps are in [docs/guides/new-project.md](docs/guides/new-project.md).
 
 ## Working with AI agents
 
-This repository is built to be changed by coding agents and reviewed by people:
+This repository is built to be changed by coding agents:
 
 - **[AGENTS.md](AGENTS.md)** holds the commands, rules and definition of done. Each folder with rules of its own has an AGENTS.md too, such as [modules/AGENTS.md](modules/AGENTS.md), with the recipes for work in a module. Codex, Cursor, Copilot, Gemini and others read them directly; Claude Code reads each through the CLAUDE.md beside it.
 - **Rules are executable.** Layer dependencies, framework-free inner layers, migration names, migrations that would break or block the running release, actions and images that a workflow does not pin, `unwrap`, indexing, slicing and `panic!` outside tests, the contracts of the functions that state one, and changes to the GraphQL schema are all checked by `cargo test`, `cargo xtask`, clippy and CI, with messages that explain the fix.
@@ -256,7 +256,7 @@ This repository is built to be changed by coding agents and reviewed by people:
 - **There are patterns to copy.** Eight complete modules, commands that write a new module and a new use case, and guides for [adding a use case](docs/guides/add-a-use-case.md), [adding a module](docs/guides/add-a-module.md) and [running work in the background](docs/guides/run-work-in-the-background.md) whose code has been compiled and tested.
 - **Decisions are written down** in [docs/adr/](docs/adr/), so they are not undone by accident.
 
-To hand work to an agent, open an issue with the **Task** template (goal, acceptance criteria, what is out of scope), then tell the agent: *"Implement issue #12, following AGENTS.md."*
+To hand work to an agent, open an issue with the **Task** template (goal, acceptance criteria, what is out of scope), then tell the agent: *"Implement issue #12, following AGENTS.md."* Another agent reviews each pull request before it merges ([workflow](CONTRIBUTING.md#workflow)).
 
 ## Documentation
 
