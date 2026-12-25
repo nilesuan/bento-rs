@@ -30,7 +30,10 @@ use sqlx::{
     types::Uuid,
 };
 use time::{OffsetDateTime, macros::format_description};
-use tokio::time::{Instant, timeout};
+use tokio::{
+    task::JoinSet,
+    time::{Instant, timeout, timeout_at},
+};
 
 use crate::{
     cache::{Cache, Namespaced},
@@ -247,11 +250,17 @@ impl fmt::Debug for ReadYourWrites {
 /// not a valid connection string, or has `statement-cache-capacity=0`;
 /// [`ping`] it to know that it answers.
 ///
-/// It keeps `min_connections` open once [`open_minimum`] has opened them:
-/// sqlx then opens one in place of each that it closes, as it does one that
-/// nobody used for 10 minutes, or that has lived for 30, or that broke while
-/// a query used it, and [`keep_minimum`] does the rest (ADR 0136). With 0, it
-/// opens each as a query first needs it, and keeps none.
+/// With a `minimum` above 0, it is a pool whose caller keeps that many of
+/// its connections open, with [`open_minimum`] and [`close_unanswering`]
+/// (ADR 0136): sqlx closes none of its connections for being idle then.
+/// With 0, it opens each as a query first needs it, and closes one that
+/// nobody used for 10 minutes. Either way, as in any pool, sqlx closes each
+/// that has lived for 30 minutes as it is given back, and sqlx's own
+/// minimum stays 0: with one, each connection that it closes starts a task
+/// that opens others up to that minimum, and while Postgres refuses them,
+/// each task holds a place of the pool for up to 5 minutes, asleep between
+/// tries for up to a minute, so that requests may find no place free for
+/// that long after Postgres takes connections again.
 ///
 /// A server off this machine must prove over TLS that it is the one that
 /// `url` names, unless the URL or `PGSSLMODE` names another `sslmode`
@@ -270,11 +279,7 @@ impl fmt::Debug for ReadYourWrites {
 ///   another client may prepare its own on the same connection. That one
 ///   then runs, with the first client's values, and without an error where
 ///   both take the same types.
-pub fn pool(
-    url: &str,
-    max_connections: NonZeroU32,
-    min_connections: u32,
-) -> Result<PgPool, sqlx::Error> {
+pub fn pool(url: &str, max_connections: NonZeroU32, minimum: u32) -> Result<PgPool, sqlx::Error> {
     let mut options = PgConnectOptions::from_str(url)?.extra_float_digits(None);
     if turns_statement_names_off(url) {
         return Err(sqlx::Error::Configuration(
@@ -286,116 +291,115 @@ pub fn pool(
     if must_prove_who_it_is(url, &options, |name| env::var(name).ok()) {
         options = options.ssl_mode(PgSslMode::VerifyFull);
     }
-    Ok(PgPoolOptions::new()
+    let mut pool = PgPoolOptions::new()
         .max_connections(max_connections.get())
-        .min_connections(min_connections.min(max_connections.get()))
-        .acquire_timeout(Duration::from_secs(5))
-        .connect_lazy_with(options))
+        .acquire_timeout(Duration::from_secs(5));
+    if minimum > 0 {
+        // The keeper asks idle connections only while nobody uses the pool,
+        // which counts as use: sqlx would otherwise close those that
+        // requests leave idle for 10 minutes while they keep the pool in
+        // use, for the keeper to open again.
+        pool = pool.idle_timeout(None);
+    }
+    Ok(pool.connect_lazy_with(options))
 }
 
-/// Opens connections of `pool` until it holds its minimum, one after
-/// another, each within the time that a request waits for one (ADR 0136):
-/// as `serve` and `work` start, before readiness says yes, since a lazy pool
-/// opens none by itself, and a flood can leave it no time to later; and when
-/// [`keep_minimum`] finds it short. Fails with the first that does not open,
-/// and says how many the pool held then.
+/// Opens connections of `pool` until it holds `minimum`, one after another,
+/// each within the time that a request waits for one, and lends each as
+/// soon as it is open (ADR 0136): as `serve` starts, before readiness says
+/// yes, since a pool opens none by itself, and a flood can leave it no time
+/// to later; and every [`KEEP_EVERY`] while it runs. Fails with the first
+/// that does not open, and says how many the pool held then. Within that
+/// time, sqlx tries again where Postgres refuses the connection, or answers
+/// that it is starting or takes no more connections. So, while Postgres
+/// takes none, this holds one place of the pool, for that time at most, and
+/// leaves the others to requests.
 ///
-/// The pool lends an idle connection before it opens one. So this holds
-/// each connection that it opens until it has them all, and the idle ones
-/// only until the next has started to open, which takes no waiting: while
-/// it opens, however long that takes, requests take the idle ones, as they
-/// would otherwise open their own, and fail where Postgres takes no more
-/// connections, or where a flood leaves no time to open one.
-pub async fn open_minimum(pool: &PgPool) -> Result<(), (u32, sqlx::Error)> {
-    let minimum = pool.options().get_min_connections();
-    let mut opened = Vec::new();
-    while pool.size() < minimum {
+/// The pool lends an idle connection before it opens one. So, as each
+/// starts to open, this takes the idle ones, and gives them back once it has
+/// started, which takes no waiting: while it opens, however long that
+/// takes, requests take the idle ones, as they would otherwise open their
+/// own, and fail where Postgres takes no more connections, or where a flood
+/// leaves no time to open one.
+pub async fn open_minimum(pool: &PgPool, minimum: u32) -> Result<(), (u32, sqlx::Error)> {
+    let minimum = minimum.min(pool.options().get_max_connections());
+    // Bounded: one that sqlx gives back just as another starts to open is
+    // lent to it, and none opens.
+    for _ in 0..minimum {
+        if pool.size() >= minimum {
+            break;
+        }
         let idle: Vec<_> = iter::from_fn(|| pool.try_acquire()).collect();
         let mut opening = pin!(pool.acquire());
         // Once: it takes a place in the pool, finds no idle connection, and
         // starts to open one.
         let started = poll_fn(|context| Poll::Ready(opening.as_mut().poll(context))).await;
         drop(idle);
-        let result = match started {
-            Poll::Ready(result) => result,
+        let opened = match started {
+            Poll::Ready(opened) => opened,
             Poll::Pending => opening.await,
         };
-        match result {
-            Ok(connection) => opened.push(connection),
-            Err(err) => return Err((pool.size(), err)),
+        // Lent as soon as it is open: the next to open takes the idle ones
+        // first.
+        if let Err(err) = opened {
+            return Err((pool.size(), err));
         }
     }
     Ok(())
 }
 
-/// What [`keep_minimum`] found, and did.
-#[derive(Debug)]
-pub enum Kept {
-    /// The pool is in use, or holds more than its minimum, and is left to
-    /// its requests and to sqlx: requests open, test and replace what they
-    /// take, and sqlx closes what nobody uses.
-    Left,
-    /// The pool holds its minimum, and each idle connection answered.
-    Held,
-    /// It closed these idle connections, which did not answer: sqlx opens
-    /// others in their place.
-    Replaced(u32),
-    /// The pool held fewer than its minimum, and these, and could not open
-    /// one more.
-    Short(u32, sqlx::Error),
-}
-
-/// Keeps `pool`'s minimum open, once: `Resources` runs it every
-/// [`KEEP_EVERY`] for each pool of `serve` and `work` (ADR 0136). sqlx
-/// opens a connection in place of each that it closes, but sees nothing of
-/// one that Postgres ends while it waits, as when Postgres restarts or fails
-/// over, until a request takes it; and one that it was opening when a
-/// request gave up waiting is gone, with none in its place. So, while the
-/// pool holds no more than its minimum, and none of its connections is in
-/// use:
+/// Asks each idle connection of `pool` for an answer, as sqlx does before
+/// it lends one, all at once, while nobody uses the pool, and closes those
+/// that give none within the time that a request waits for a connection;
+/// returns how many it closed. `Resources` runs it every [`KEEP_EVERY`], then
+/// [`open_minimum`], for each pool of `serve` that keeps a minimum
+/// (ADR 0136).
 ///
-/// - it asks each idle connection for an answer, as sqlx does before it
-///   lends one, and closes those that give none within the time that a
-///   request waits for a connection;
-/// - then, if it holds fewer than its minimum, it opens the others, with
-///   [`open_minimum`].
+/// sqlx sees nothing of a connection that Postgres ends while it waits in
+/// the pool, as when Postgres restarts or fails over, nor of one that the
+/// network no longer carries, until a request takes it: then sqlx asks it
+/// for an answer, and opens another in its place where it gets an error,
+/// but where the network carries nothing, the request waits for that
+/// answer until it gives up. A pool in use is left to its requests, which
+/// take its idle connections in turn, and have sqlx ask each first.
 ///
-/// A pool in use is left alone: its requests open what they need, and sqlx
-/// tests each connection before it lends it. One that holds more than its
-/// minimum is left to sqlx, which closes each that nobody used for 10
-/// minutes.
-pub async fn keep_minimum(pool: &PgPool) -> Kept {
-    let minimum = pool.options().get_min_connections();
+/// Returns once each that it asked is back in the pool, or closed, as is
+/// each that has lived for 30 minutes as it comes back, so that
+/// [`open_minimum`] then opens what is missing; or once that time has
+/// passed again, where a request took one meanwhile.
+pub async fn close_unanswering(pool: &PgPool) -> u32 {
     let patience = pool.options().get_acquire_timeout();
-    let in_use = u32::try_from(pool.num_idle()).ok() != Some(pool.size());
-    if minimum == 0 || pool.size() > minimum || in_use {
-        return Kept::Left;
+    if u32::try_from(pool.num_idle()).ok() != Some(pool.size()) {
+        return 0;
     }
-
-    let mut replaced = 0;
-    for _ in 0..pool.num_idle() {
-        // Never waits: none is left once requests take them.
-        let Some(mut connection) = pool.try_acquire() else {
-            break;
-        };
-        if !matches!(timeout(patience, connection.ping()).await, Ok(Ok(()))) {
+    let deadline = Instant::now() + patience;
+    let mut asked = JoinSet::new();
+    for mut connection in iter::from_fn(|| pool.try_acquire()) {
+        asked.spawn(async move {
+            let answered = matches!(timeout_at(deadline, connection.ping()).await, Ok(Ok(())));
+            (connection, answered)
+        });
+    }
+    let mut closed = 0;
+    // A task that panics gives its connection back as it ends.
+    while let Some(asked) = asked.join_next().await {
+        if let Ok((mut connection, false)) = asked {
             // Broken, or still waiting for its answer: sqlx closes it in a
-            // task, then opens connections up to the pool's minimum.
+            // task, within 5 seconds.
             connection.close_on_drop();
-            replaced += 1;
+            closed += 1;
         }
     }
-    if replaced > 0 {
-        return Kept::Replaced(replaced);
+    // Each goes back to the pool, or is closed, in a task of sqlx's.
+    let deadline = Instant::now() + patience;
+    while u32::try_from(pool.num_idle()).ok() != Some(pool.size()) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    match open_minimum(pool).await {
-        Ok(()) => Kept::Held,
-        Err((held, err)) => Kept::Short(held, err),
-    }
+    closed
 }
 
 /// How often `Resources` keeps each pool's minimum open, with
-/// [`keep_minimum`].
+/// [`close_unanswering`] and [`open_minimum`].
 pub const KEEP_EVERY: Duration = Duration::from_secs(5);
 
 /// Whether `url` turns off sqlx's cache of prepared statements, and so
@@ -482,11 +486,11 @@ pub enum Lending {
 /// session mode does with only one left.
 ///
 /// Each connection here is a new one, of a pool of its own with `pool`'s
-/// settings, and does not go back: `pool` lends none, and opens none in place
-/// of those, as one that keeps connections open would (ADR 0136). One stays,
-/// while eight others come and go. So many come since several poolers may
-/// share one address: of nine connections to eight poolers, two reach the
-/// same one.
+/// settings, and does not go back: the checks leave `pool` as it was, with
+/// no connection that they opened, nor one less of those that it keeps open
+/// (ADR 0136). One stays, while eight others come and go. So many come
+/// since several poolers may share one address: of nine connections to
+/// eight poolers, two reach the same one.
 pub async fn lending(pool: &PgPool) -> Result<(Lending, Option<String>), sqlx::Error> {
     let pool = &PgPoolOptions::new()
         .max_connections(1)
@@ -1257,7 +1261,7 @@ pub async fn list_changes(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
@@ -1330,15 +1334,34 @@ mod tests {
         }
     }
 
-    /// What `platform::database` logs at `INFO` and above, in a future that
-    /// has it as its subscriber: each event's level, message and error.
-    #[derive(Clone, Default)]
-    struct Logged(Arc<Mutex<Vec<String>>>);
+    /// What a module of this crate logs at `INFO` and above, in a future
+    /// that has it as its subscriber, or in the tasks that it spawns with
+    /// that subscriber: each event's level and fields. By default, what
+    /// `platform::database` logs.
+    #[derive(Clone)]
+    pub(crate) struct Logged {
+        target: &'static str,
+        lines: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Default for Logged {
+        fn default() -> Self {
+            Self::of("platform::database")
+        }
+    }
 
     impl Logged {
+        /// What the module at `target` logs.
+        pub(crate) fn of(target: &'static str) -> Self {
+            Self {
+                target,
+                lines: Arc::default(),
+            }
+        }
+
         /// What was logged since the last call.
-        fn take(&self) -> Vec<String> {
-            mem::take(&mut *self.0.lock().expect("no test panicked holding it"))
+        pub(crate) fn take(&self) -> Vec<String> {
+            mem::take(&mut *self.lines.lock().expect("no test panicked holding it"))
         }
     }
 
@@ -1359,12 +1382,10 @@ mod tests {
             _: tracing_subscriber::layer::Context<'_, S>,
         ) {
             let metadata = event.metadata();
-            if metadata.target() == "platform::database"
-                && *metadata.level() <= tracing::Level::INFO
-            {
+            if metadata.target() == self.target && *metadata.level() <= tracing::Level::INFO {
                 let mut fields = Fields::default();
                 event.record(&mut fields);
-                self.0
+                self.lines
                     .lock()
                     .expect("no test panicked holding it")
                     .push(format!("{}{}", metadata.level(), fields.0));
@@ -1590,6 +1611,34 @@ mod tests {
                 "user"
             ]
         );
+    }
+
+    /// sqlx's own minimum stays 0, so that no task of sqlx's holds a place
+    /// of the pool while Postgres refuses connections; a pool that keeps a
+    /// minimum closes none for being idle, only each that has lived for 30
+    /// minutes (ADR 0136).
+    #[tokio::test]
+    async fn sqlx_opens_no_connection_by_itself_and_a_kept_pool_closes_none_for_being_idle() {
+        let size = NonZeroU32::new(4).unwrap();
+        let url = "postgres://bento@localhost/app";
+        let lazy = pool(url, size, 0).unwrap();
+        let kept = pool(url, size, 3).unwrap();
+
+        for pool in [&lazy, &kept] {
+            let options = pool.options();
+            assert_eq!(options.get_min_connections(), 0);
+            assert_eq!(
+                options.get_max_lifetime(),
+                Some(Duration::from_secs(30 * 60))
+            );
+            assert!(options.get_test_before_acquire());
+        }
+        assert_eq!(
+            lazy.options().get_idle_timeout(),
+            Some(Duration::from_secs(10 * 60))
+        );
+        assert_eq!(kept.options().get_idle_timeout(), None);
+        assert_eq!((lazy.size(), kept.size()), (0, 0), "neither opens one");
     }
 
     #[tokio::test]
