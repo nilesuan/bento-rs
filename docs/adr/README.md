@@ -153,4 +153,5 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0135](0135-have-a-remote-postgres-prove-who-it-is.md) | Have a Postgres server on another machine prove who it is over TLS, unless its URL or `PGSSLMODE` says otherwise (amends 0012) | accepted |
 | [0136](0136-keep-each-pools-connections-open.md) | Keep each database pool's connections open in `serve` (amends 0113) | accepted |
 | [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md) | Log the attempts refused past their limits once every 5 seconds at most for each flow (amends 0038 and 0133) | accepted |
+| [0138](0138-put-the-token-of-an-emailed-link-after-the-hash.md) | Put the token of an emailed link after the `#`, where no server gets it | accepted |
 | [0139](0139-pass-over-uploads-in-the-checks-of-the-working-tree.md) | Pass over what people upload in the checks that read the working tree (amends 0031 and 0089) | accepted |

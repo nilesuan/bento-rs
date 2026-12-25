@@ -285,14 +285,14 @@ mod postgres {
         let outbox = PgNotificationRepository::new(pool.clone());
         let sent = email(
             "ada@example.com",
-            "https://example.com/reset?token=secret-1",
+            "https://example.com/reset#token=secret-1",
         );
         let refused = email(
             "bob@example.com",
-            "https://example.com/reset?token=secret-2",
+            "https://example.com/reset#token=secret-2",
         );
-        let retried = email("cy@example.com", "https://example.com/reset?token=secret-3");
-        let out_of_tries = email("dee@example.com", "https://example.com/reset?token=secret");
+        let retried = email("cy@example.com", "https://example.com/reset#token=secret-3");
+        let out_of_tries = email("dee@example.com", "https://example.com/reset#token=secret");
         for notification in [&sent, &refused, &retried, &out_of_tries] {
             outbox.insert(notification).await.expect("insert");
         }
@@ -334,7 +334,7 @@ mod postgres {
         );
         assert_eq!(
             stored_body(&pool, &retried).await,
-            "https://example.com/reset?token=secret-3",
+            "https://example.com/reset#token=secret-3",
             "an email still to be retried keeps its body"
         );
     }

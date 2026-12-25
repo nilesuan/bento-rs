@@ -991,13 +991,14 @@ pub enum ConfigError {
 }
 
 /// A setting that the server accepts, though it would put a secret on the
-/// network in clear, to a host off this machine: see
-/// [`Config::sent_in_clear`]. It shows its variable, never its value.
+/// network in clear, to a host off this machine, or let someone there read
+/// one: see [`Config::sent_in_clear`]. It shows its variable, never its
+/// value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SentInClear {
     /// The variable, such as `FILES_CACHE_URL`.
     pub variable: String,
-    /// What would cross the network in clear, and what to use instead.
+    /// What the network would see or could change, and what to use instead.
     pub why: &'static str,
 }
 
@@ -1296,12 +1297,14 @@ impl Config {
     }
 
     /// The settings that would put a secret on the network in clear, to a
-    /// host off this machine, each named once, in the order of their names:
+    /// host off this machine, or let someone on the way read one, each named
+    /// once, in the order of their names:
     /// the URL of each cache server that a module uses, or that keeps
     /// callers' windows of read-your-writes, when it is
     /// `redis://` or `valkey://` and holds a password, which then goes with
-    /// every entry; and `APP_WEB_URL` when it is `http`, since each link in
-    /// an email carries a token there. `unix://`, `redis+unix://` and
+    /// every entry; and `APP_WEB_URL` when it is `http`, since whoever is on
+    /// the way can then change the page that a link in an email opens, and
+    /// have it send them the link's token. `unix://`, `redis+unix://` and
     /// `valkey+unix://` name sockets, on this machine. The server warns of
     /// these, and starts: the cache's client trusts only public certificate
     /// authorities, so a cache under a private name could take TLS only with
@@ -1341,8 +1344,9 @@ impl Config {
         if web_url_in_clear {
             found.insert(
                 "APP_WEB_URL".to_owned(),
-                "is http, to a web app off this machine: each verification and password-reset \
-                 link puts its token on the network in clear when it is opened. Use https",
+                "is http, to a web app off this machine: whoever is on the way can change the \
+                 page that a verification or password-reset link opens, and read the link's \
+                 token there. Use https",
             );
         }
         found

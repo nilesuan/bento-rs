@@ -426,7 +426,7 @@ mod tests {
         Email::new(
             EmailAddress::parse("ada@example.com").unwrap(),
             Subject::parse("Confirm your address").unwrap(),
-            "Open https://app.example/verify-email?token=s3cr3t",
+            "Open https://app.example/verify-email#token=s3cr3t",
         )
     }
 
@@ -487,7 +487,7 @@ mod tests {
                 "Content": {"Simple": {
                     "Subject": {"Data": "Confirm your address", "Charset": "UTF-8"},
                     "Body": {"Text": {
-                        "Data": "Open https://app.example/verify-email?token=s3cr3t",
+                        "Data": "Open https://app.example/verify-email#token=s3cr3t",
                         "Charset": "UTF-8",
                     }},
                 }},

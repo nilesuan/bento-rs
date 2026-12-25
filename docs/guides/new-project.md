@@ -44,7 +44,21 @@ Then add your own modules, which `cargo xtask new-module <module>` writes: [add-
 
 - **Who keeps the accounts**: this server, by default, or an identity provider such as Firebase, Auth0, Cognito, Entra ID or Okta (`AUTH_PROVIDER=oidc`). Decide before real users arrive: switching later means linking every existing user to their identity at the provider. See [use-an-identity-provider.md](use-an-identity-provider.md).
 - **`AUTH_JWT_SECRET`** signs access tokens, when this server keeps the accounts. `.env.example` holds none, and the server refuses the example it once held, since that one is public. Give each environment its own, at least 32 bytes (`openssl rand -base64 48`), kept in your secret store, and an `AUTH_ATTEMPTS_KEY` of its own too, so that [rotating the secret](#rotate-auth_jwt_secret) keeps the limits' counts.
-- **`APP_WEB_URL`** is your web app. Verification and password-reset emails link to its `/verify-email?token=…` and `/reset-password?token=…` pages, which post the token to `POST /api/v1/auth/verify-email` and `POST /api/v1/auth/reset-password`.
+- **`APP_WEB_URL`** is your web app. Verification and password-reset emails link to its `/verify-email#token=…` and `/reset-password#token=…` pages. No browser sends what follows the `#` to a server, so your web app's logs never hold the token ([ADR 0138](../adr/0138-put-the-token-of-an-emailed-link-after-the-hash.md)). The page's scripts do get it, so have any analytics or monitoring in your web app leave what follows a `#` out of each address that it reports: some report the one that the browser opened, even once the page has changed it. The page takes the token out of its address, where people could copy it. In a single-page app, have a script of its own do that, ahead of the app's and without `type="module"`, so that it runs before the router reads the address, and the app's code can read `token` by that name:
+
+  ```js
+  const token = new URLSearchParams(location.hash.slice(1)).get("token");
+  if (token !== null) history.replaceState(history.state, "", location.pathname);
+  // A newer link opened in the same tab changes only that part of the
+  // address, which loads nothing.
+  addEventListener("hashchange", () => {
+    if (location.hash.startsWith("#token=")) location.reload();
+  });
+  ```
+
+  Then post it to the API as JSON: `{"token": "…"}` to `POST /api/v1/auth/verify-email`, or `{"token": "…", "password": "…"}`, with the new password, to `POST /api/v1/auth/reset-password`. Loaded again, the page has no token: have it ask for the link to be opened again, which works until it is used or expires.
+
+  If your router keeps its route after the `#`, set `APP_WEB_URL=https://app.example.com/#`. The links are then `https://app.example.com/#/reset-password?token=…`, with the token after the `#` too. Whenever the route's query holds a token, take it from there, and replace the route by the same one without it: a newer link opened in the same tab changes only the route.
 - **A web app on another origin**, such as `https://app.example.com` calling `https://api.example.com`, needs CORS, or browsers refuse its calls. List each origin that calls the API, in each environment, in `APP_CORS_ALLOWED_ORIGINS` (`https://app.example.com,http://localhost:3000`), as browsers write it: no path, no trailing slash, and no `*`, which the server refuses. A web app served from the API's own origin, through a proxy, needs none. The web app sends its access token in `Authorization`: the API reads no cookie, so CORS allows no credentials.
 - **GraphiQL and introspection** are off unless `APP_GRAPHIQL` and `APP_GRAPHQL_INTROSPECTION` are `true`, as `.env.example` sets them for development. Leave both unset wherever those who can reach the API should not read its schema: a tool that generates client code reads `server/schema.graphql` instead ([ADR 0076](../adr/0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md)).
 - **The OpenAPI document** of the REST API is served at `GET /api/openapi.json` only when `APP_OPENAPI` is `true`, as `.env.example` sets it for development. Leave it unset wherever those who can reach the API should not read its map: a tool that generates client code reads `server/openapi.json`.

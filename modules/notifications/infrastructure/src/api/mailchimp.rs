@@ -81,7 +81,7 @@ mod tests {
                     "from_email": "no-reply@shop.example",
                     "to": [{ "email": "ada@example.com", "type": "to" }],
                     "subject": "Confirm your address",
-                    "text": "Open https://app.example/verify-email?token=s3cr3t",
+                    "text": "Open https://app.example/verify-email#token=s3cr3t",
                     "from_name": "Shop",
                 },
             })

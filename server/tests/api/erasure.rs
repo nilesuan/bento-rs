@@ -381,7 +381,7 @@ async fn a_deleted_user_leaves_nothing_behind_in_any_module() {
     assert!(
         emails
             .iter()
-            .all(|email| !email.body().contains("/reset-password?token=")),
+            .all(|email| !email.body().contains("/reset-password")),
         "the reset link was not sent"
     );
     // Access: out of the group, and her policy is attached to no one.
