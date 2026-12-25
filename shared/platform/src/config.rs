@@ -2016,7 +2016,7 @@ fn percent_decode(value: &str) -> Option<Vec<u8>> {
 }
 
 /// Whether `host`, as a URL writes it, names this machine.
-fn is_loopback(host: &str) -> bool {
+pub(crate) fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host
             .trim_start_matches('[')

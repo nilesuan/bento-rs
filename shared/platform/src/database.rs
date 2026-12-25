@@ -2,9 +2,10 @@
 
 use std::{
     collections::BTreeMap,
-    fmt,
+    env, fmt,
     future::{Future, poll_fn},
     io, iter, mem,
+    net::IpAddr,
     num::NonZeroU32,
     pin::pin,
     str::FromStr as _,
@@ -23,15 +24,18 @@ use sqlx::{
     error::BoxDynError,
     migrate::{Migrate as _, MigrateError, Migrator},
     postgres::{
-        PgArgumentBuffer, PgConnectOptions, PgDatabaseError, PgPoolOptions, PgSeverity, PgTypeInfo,
-        PgValueFormat, PgValueRef,
+        PgArgumentBuffer, PgConnectOptions, PgDatabaseError, PgPoolOptions, PgSeverity, PgSslMode,
+        PgTypeInfo, PgValueFormat, PgValueRef,
     },
     types::Uuid,
 };
 use time::{OffsetDateTime, macros::format_description};
 use tokio::time::{Instant, timeout};
 
-use crate::cache::{Cache, Namespaced};
+use crate::{
+    cache::{Cache, Namespaced},
+    config::is_loopback,
+};
 
 /// A module's database, as its Postgres adapters see it: a writer, and a
 /// reader that may lag behind it.
@@ -249,6 +253,10 @@ impl fmt::Debug for ReadYourWrites {
 /// a query used it, and [`keep_minimum`] does the rest (ADR 0136). With 0, it
 /// opens each as a query first needs it, and keeps none.
 ///
+/// A server off this machine must prove over TLS that it is the one that
+/// `url` names, unless the URL or `PGSSLMODE` names another `sslmode`
+/// (ADR 0135): without that proof, the pool sends it nothing.
+///
 /// A connection pooler, such as PgBouncer, may stand between the pool and
 /// Postgres, and give each connection of its own to another client after
 /// each transaction (ADR 0113). So:
@@ -267,13 +275,16 @@ pub fn pool(
     max_connections: NonZeroU32,
     min_connections: u32,
 ) -> Result<PgPool, sqlx::Error> {
-    let options = PgConnectOptions::from_str(url)?.extra_float_digits(None);
+    let mut options = PgConnectOptions::from_str(url)?.extra_float_digits(None);
     if turns_statement_names_off(url) {
         return Err(sqlx::Error::Configuration(
             "statement-cache-capacity=0 leaves statements without a name, and through a \
              connection pooler a request could then run another request's statement: leave it out"
                 .into(),
         ));
+    }
+    if must_prove_who_it_is(url, &options, |name| env::var(name).ok()) {
+        options = options.ssl_mode(PgSslMode::VerifyFull);
     }
     Ok(PgPoolOptions::new()
         .max_connections(max_connections.get())
@@ -394,6 +405,54 @@ fn turns_statement_names_off(url: &str) -> bool {
         url.query_pairs()
             .any(|(name, value)| name == "statement-cache-capacity" && value.parse() == Ok(0_usize))
     })
+}
+
+/// Whether the server at `url`, which sqlx reads as `options`, is off this
+/// machine, and nothing says how far to trust it: no `sslmode` in the URL,
+/// nor in `PGSSLMODE`, which `environment` reads, as sqlx does. sqlx's own
+/// default there, `prefer`, takes any certificate, and goes on in clear with
+/// a server that offers no TLS, so whoever is on the way could pose as the
+/// server, and ask for the password.
+///
+/// This machine is a Unix socket, or a loopback host: one whose `hostaddr`,
+/// the address that sqlx then connects to in its place, is another machine's
+/// is not.
+fn must_prove_who_it_is(
+    url: &str,
+    options: &PgConnectOptions,
+    environment: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let url = reqwest::Url::parse(url).ok();
+    // sqlx takes the parameters in turn, so the last of a name counts.
+    let parameter = |names: &[&str]| {
+        let parameters = url.iter().flat_map(reqwest::Url::query_pairs);
+        parameters
+            .filter(|(name, _)| names.contains(&name.as_ref()))
+            .last()
+            .map(|(_, value)| value.into_owned())
+    };
+    // sqlx passes over a PGSSLMODE that it cannot read.
+    let named = parameter(&["sslmode", "ssl-mode"]).is_some()
+        || environment("PGSSLMODE").is_some_and(|mode| mode.parse::<PgSslMode>().is_ok());
+
+    let host = options.get_host();
+    let socket = options.get_socket().is_some() || host.starts_with('/');
+    // It passes over such a PGHOSTADDR too.
+    let address = parameter(&["hostaddr"])
+        .or_else(|| environment("PGHOSTADDR").filter(|address| address.parse::<IpAddr>().is_ok()));
+    let loopback = is_loopback(host) && address.is_none_or(|address| is_loopback(&address));
+    !(named || socket || loopback)
+}
+
+/// Whether a connection failed with `err` for want of TLS: the server offers
+/// none, or did not prove who it is.
+pub fn failed_over_tls(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Tls(_) => true,
+        // What rustls says of the server's certificate, or of its answers.
+        sqlx::Error::Io(err) => err.kind() == io::ErrorKind::InvalidData,
+        _ => false,
+    }
 }
 
 /// How connections to a database reach Postgres, as [`lending`] finds it.
@@ -1203,7 +1262,10 @@ mod tests {
 
     use async_trait::async_trait;
     use kernel::CursorKey as _;
-    use tokio::{io::AsyncReadExt as _, net::TcpListener};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
     use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::layer::SubscriberExt as _;
     use uuid::Uuid;
@@ -1528,6 +1590,117 @@ mod tests {
                 "user"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_off_this_machine_must_prove_who_it_is_unless_something_says_otherwise() {
+        // Read as `pool` does, with these variables set.
+        let must = |url: &str, variables: &[(&str, &str)]| {
+            let options = PgConnectOptions::from_str(url).expect(url);
+            must_prove_who_it_is(url, &options, |name| {
+                let mut set = variables.iter();
+                set.find(|(set, _)| *set == name)
+                    .map(|(_, value)| (*value).to_owned())
+            })
+        };
+
+        for url in [
+            "postgres://db.example.com/app",
+            "postgres://postgres/app",
+            "postgres://10.0.0.5/app",
+            "postgres://[fd00::5]/app",
+            "postgres://db.example.com/app?sslrootcert=ca.pem",
+            // Another host, or another address, than the URL begins with.
+            "postgres://localhost/app?host=db.example.com",
+            "postgres://localhost/app?hostaddr=10.0.0.5",
+            "postgres://localhost/app?hostaddr=127.0.0.1&hostaddr=10.0.0.5",
+            // The end of a tunnel, which the server is not.
+            "postgres://db.example.com/app?hostaddr=127.0.0.1",
+        ] {
+            assert!(must(url, &[]), "{url}");
+        }
+        for url in [
+            "postgres://localhost/app",
+            "postgres://127.0.0.1/app",
+            "postgres://[::1]/app",
+            "postgres://localhost/app?hostaddr=127.0.0.1",
+            "postgres://%2Fvar%2Frun%2Fpostgresql/app",
+            "postgres://db.example.com/app?host=/var/run/postgresql",
+        ] {
+            assert!(!must(url, &[]), "{url} is this machine");
+        }
+        for mode in ["disable", "prefer", "require", "verify-ca", "verify-full"] {
+            for name in ["sslmode", "ssl-mode"] {
+                let url = format!("postgres://db.example.com/app?{name}={mode}");
+                assert!(!must(&url, &[]), "{url} says how");
+            }
+        }
+
+        // The environment, as sqlx reads it.
+        let elsewhere = "postgres://db.example.com/app";
+        assert!(!must(elsewhere, &[("PGSSLMODE", "disable")]));
+        assert!(must(elsewhere, &[("PGSSLMODE", "verify_full")]), "no mode");
+        let here = "postgres://localhost/app";
+        assert!(must(here, &[("PGHOSTADDR", "10.0.0.5")]));
+        assert!(!must(here, &[("PGHOSTADDR", "")]), "no address");
+        let named_twice = "postgres://localhost/app?hostaddr=10.0.0.5";
+        assert!(must(named_twice, &[("PGHOSTADDR", "127.0.0.1")]));
+        let socket = PgConnectOptions::new().host("/var/run/postgresql");
+        assert!(!must_prove_who_it_is("postgres:///app", &socket, |_| None));
+
+        // What the pool then goes by.
+        let mode = |url: &str| {
+            let pool = pool(url, NonZeroU32::MIN, 0).expect(url);
+            pool.connect_options().get_ssl_mode()
+        };
+        assert!(matches!(mode(elsewhere), PgSslMode::VerifyFull));
+        assert!(matches!(mode(here), PgSslMode::Prefer));
+        assert!(matches!(
+            mode("postgres://db.example.com/app?sslmode=require"),
+            PgSslMode::Require
+        ));
+    }
+
+    /// How connecting to a server on another machine fails when it answers
+    /// the request for TLS with `answer`, and what it is sent after that.
+    async fn answered_with(answer: &[u8]) -> (sqlx::Error, Vec<u8>) {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        // `hostaddr` stands in for a name server that names this machine.
+        let url = format!("postgres://bento:password@db.example.com:{port}/app?hostaddr=127.0.0.1");
+        let pool = pool(&url, NonZeroU32::MIN, 0).unwrap();
+        let connecting = tokio::spawn(async move { pool.acquire().await.map(drop) });
+
+        let (mut connection, _) = server.accept().await.unwrap();
+        let mut asked = [0; 8];
+        connection.read_exact(&mut asked).await.unwrap();
+        assert_eq!(asked, [0, 0, 0, 8, 4, 210, 22, 47], "an SSLRequest");
+        connection.write_all(answer).await.unwrap();
+
+        let mut sent = Vec::new();
+        connection.read_to_end(&mut sent).await.unwrap();
+        (connecting.await.unwrap().expect_err("no proof"), sent)
+    }
+
+    #[tokio::test]
+    async fn a_server_that_offers_no_tls_is_sent_nothing() {
+        let (err, sent) = answered_with(b"N").await;
+
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(failed_over_tls(&err), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_server_whose_tls_fails_is_told_neither_user_nor_password() {
+        let (err, sent) = answered_with(b"S, but no TLS").await;
+
+        // The handshake began, and names the server that it asks for.
+        let sent = String::from_utf8_lossy(&sent);
+        assert!(sent.contains("db.example.com"), "{sent}");
+        for secret in ["bento", "password"] {
+            assert!(!sent.contains(secret), "{sent}");
+        }
+        assert!(failed_over_tls(&err), "{err}");
     }
 
     #[tokio::test]
