@@ -60,12 +60,13 @@ Projects copy the template rather than depend on it, so they receive no change b
   **Breaking**, for a deployment whose Postgres is on another machine, a container by its name included, and whose URL names no `sslmode`. Before the upgrade, add to `DATABASE_URL`, `DATABASE_READ_URL` and each module's own:
 
   - `?sslmode=verify-full&sslrootcert=<file>`, where the server's certificate is from an authority of your own or your provider's, as Amazon RDS's is;
-  - `?sslmode=disable`, where the server has no TLS, on a network that you trust with the password and the data;
+  - `?sslmode=require`, on a network that you trust with the password and the data, where the server has TLS but no certificate that can be checked. One that signed itself as an authority, as `openssl req -x509` makes it, or that has the server's name in its `CN` alone, is refused with `sslrootcert` too, though `psql` takes both;
+  - `?sslmode=disable`, on such a network, where the server has no TLS;
   - nothing, where a public authority signed its certificate.
 
   Until the upgrade, `sslmode=verify-full` in the URL protects the releases before this one in the same way.
 
-  A project made from an earlier commit copies, from `shared/platform/src/database.rs`, `must_prove_who_it_is`, `failed_over_tls` and what `pool` does with the first, and from `resources.rs`, beside it, `ResourceError::Unproven` and where `Resources::connect` returns it. `is_loopback`, in `config.rs`, becomes `pub(crate)`. For the tests, it copies `a_server_off_this_machine_must_prove_who_it_is_unless_something_says_otherwise` and `a_server_that_offers_no_tls_is_sent_nothing`, and `a_server_that_does_not_prove_who_it_is_stops_the_start` with `without_tls`.
+  A project made from an earlier commit takes #358's change first, in 0.3.0. It then copies, from `shared/platform/src/database.rs`, `must_prove_who_it_is`, `failed_over_tls` and what `pool` does with the first, and from `resources.rs`, beside it, `ResourceError::Unproven` and where `Resources::connect` returns it. `is_loopback`, in `config.rs`, becomes `pub(crate)`. For the tests, it copies `a_server_off_this_machine_must_prove_who_it_is_unless_something_says_otherwise` and, with `answered_with`, `a_server_that_offers_no_tls_is_sent_nothing` and `a_server_whose_tls_fails_is_told_neither_user_nor_password`; and `a_server_that_does_not_prove_who_it_is_stops_the_start` with `without_tls`.
 
 - **An identity provider's RSA key shorter than 2048 bits is refused** (#398): with `AUTH_PROVIDER=oidc`, the server accepted tokens signed with any RSA key that the provider publishes, down to 1024 bits, though [RFC 7518](https://www.rfc-editor.org/rfc/rfc7518#section-3.3) requires 2048 or more of each RSA algorithm that it takes. Whoever broke such a key could sign in as any of the provider's users. The server now refuses the tokens signed with a shorter key, and says so in a WARN each time it fetches the keys. The accounts that Bento keeps itself were never concerned: `AUTH_JWT_SECRET`, which signs their tokens, has 256 bits or more.
 

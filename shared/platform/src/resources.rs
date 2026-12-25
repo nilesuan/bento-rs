@@ -97,8 +97,9 @@ pub enum ResourceError {
     #[error(
         "{variable} names a server that did not prove over TLS who it is: {cause}. For a \
          certificate that an authority of your own signed, add \
-         sslmode=verify-full&sslrootcert=<its file> to the URL; for a server without TLS, on a \
-         network that you trust with the password and the data, sslmode=disable"
+         sslmode=verify-full&sslrootcert=<its file> to the URL. On a network that you trust \
+         with the password and the data, sslmode=require takes any certificate, and \
+         sslmode=disable a server without TLS"
     )]
     Unproven {
         variable: String,
@@ -622,7 +623,11 @@ mod tests {
                 .starts_with("DATABASE_URL names a server that did not prove over TLS who it is: "),
             "{refusal}"
         );
-        for advice in ["sslmode=verify-full&sslrootcert=", "sslmode=disable"] {
+        for advice in [
+            "sslmode=verify-full&sslrootcert=",
+            "sslmode=require",
+            "sslmode=disable",
+        ] {
             assert!(refusal.contains(advice), "{refusal}");
         }
         assert!(!refusal.contains("password@"), "{refusal}");

@@ -5,6 +5,7 @@ use std::{
     env, fmt,
     future::Future,
     io, mem,
+    net::IpAddr,
     num::NonZeroU32,
     str::FromStr as _,
     sync::{Arc, Mutex, PoisonError},
@@ -318,7 +319,9 @@ fn must_prove_who_it_is(
 
     let host = options.get_host();
     let socket = options.get_socket().is_some() || host.starts_with('/');
-    let address = parameter(&["hostaddr"]).or_else(|| environment("PGHOSTADDR"));
+    // It passes over such a PGHOSTADDR too.
+    let address = parameter(&["hostaddr"])
+        .or_else(|| environment("PGHOSTADDR").filter(|address| address.parse::<IpAddr>().is_ok()));
     let loopback = is_loopback(host) && address.is_none_or(|address| is_loopback(&address));
     !(named || socket || loopback)
 }
@@ -1486,6 +1489,7 @@ mod tests {
             // Another host, or another address, than the URL begins with.
             "postgres://localhost/app?host=db.example.com",
             "postgres://localhost/app?hostaddr=10.0.0.5",
+            "postgres://localhost/app?hostaddr=127.0.0.1&hostaddr=10.0.0.5",
             // The end of a tunnel, which the server is not.
             "postgres://db.example.com/app?hostaddr=127.0.0.1",
         ] {
@@ -1514,6 +1518,11 @@ mod tests {
         assert!(must(elsewhere, &[("PGSSLMODE", "verify_full")]), "no mode");
         let here = "postgres://localhost/app";
         assert!(must(here, &[("PGHOSTADDR", "10.0.0.5")]));
+        assert!(!must(here, &[("PGHOSTADDR", "")]), "no address");
+        let named_twice = "postgres://localhost/app?hostaddr=10.0.0.5";
+        assert!(must(named_twice, &[("PGHOSTADDR", "127.0.0.1")]));
+        let socket = PgConnectOptions::new().host("/var/run/postgresql");
+        assert!(!must_prove_who_it_is("postgres:///app", &socket, |_| None));
 
         // What the pool then goes by.
         let mode = |url: &str| {
@@ -1528,8 +1537,9 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn a_server_that_offers_no_tls_is_sent_nothing() {
+    /// How connecting to a server on another machine fails when it answers
+    /// the request for TLS with `answer`, and what it is sent after that.
+    async fn answered_with(answer: &[u8]) -> (sqlx::Error, Vec<u8>) {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = server.local_addr().unwrap().port();
         // `hostaddr` stands in for a name server that names this machine.
@@ -1537,18 +1547,35 @@ mod tests {
         let pool = pool(&url, NonZeroU32::MIN).unwrap();
         let connecting = tokio::spawn(async move { pool.acquire().await.map(drop) });
 
-        // It asks for TLS, and is told that there is none.
         let (mut connection, _) = server.accept().await.unwrap();
         let mut asked = [0; 8];
         connection.read_exact(&mut asked).await.unwrap();
         assert_eq!(asked, [0, 0, 0, 8, 4, 210, 22, 47], "an SSLRequest");
-        connection.write_all(b"N").await.unwrap();
+        connection.write_all(answer).await.unwrap();
 
-        // Neither the user nor the password follows.
-        let mut rest = Vec::new();
-        connection.read_to_end(&mut rest).await.unwrap();
-        assert!(rest.is_empty(), "{rest:?}");
-        let err = connecting.await.unwrap().expect_err("a server without TLS");
+        let mut sent = Vec::new();
+        connection.read_to_end(&mut sent).await.unwrap();
+        (connecting.await.unwrap().expect_err("no proof"), sent)
+    }
+
+    #[tokio::test]
+    async fn a_server_that_offers_no_tls_is_sent_nothing() {
+        let (err, sent) = answered_with(b"N").await;
+
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(failed_over_tls(&err), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_server_whose_tls_fails_is_told_neither_user_nor_password() {
+        let (err, sent) = answered_with(b"S, but no TLS").await;
+
+        // The handshake began, and names the server that it asks for.
+        let sent = String::from_utf8_lossy(&sent);
+        assert!(sent.contains("db.example.com"), "{sent}");
+        for secret in ["bento", "password"] {
+            assert!(!sent.contains(secret), "{sent}");
+        }
         assert!(failed_over_tls(&err), "{err}");
     }
 
