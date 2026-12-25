@@ -144,7 +144,7 @@ Run any test that this page names with `cargo test --workspace <its name>`. CI r
 
 ## What this does not claim
 
-- **Nobody independent has checked it.** There has been no outside review, no penetration test and no load test. One review compared the code with the threat model, a coding agent's, on 2026-12-11 and 2026-12-12, and it read 0.1.0's code. By 2026-12-16, coding agents had reviewed `main`'s code again; what has merged since then was reviewed one change at a time. The first review found four high vulnerabilities, and the work after it found more: [the register](maintenance-plan.md#vulnerability-and-security-operations-loop) lists each, with its fix.
+- **Nobody independent has checked it.** There has been no outside review, no penetration test and no load test. One review compared the code with the threat model, a coding agent's, on 2026-12-11 and 2026-12-12, and it read 0.1.0's code: what has merged since has not been compared with it as a whole. Coding agents read `main`'s code again by 2026-12-16. Changes after that were reviewed one at a time, but for [those that record no review](ai-assisted-delivery.md#adoption-evidence). The first review found four high vulnerabilities, and the work after it found more: [the register](maintenance-plan.md#vulnerability-and-security-operations-loop) lists each, with its fix.
 - **It is not free of known problems.** Those that are open, with a way around each, are in [known issues](known-issues.md#known-issues). Those that count here:
   - many large transfers at once can use up the memory (KI-06);
   - with several instances and no shared cache, a signed-out access token works on the others until it expires (KI-20);

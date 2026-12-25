@@ -16,7 +16,7 @@ In short: bento-rs has one maintainer, who has the last word on everything in th
 ## How decisions are made
 
 - **What to work on:** the maintainer decides, from the roadmap and the [open issues](https://github.com/nilesuan/bento-rs/issues), and security comes first. A proposal is an issue that says what it is for, and how to know that it works.
-- **Whether a change goes in:** a pull request merges once every required check has passed, and a reviewer that did not write it has found nothing in its final commit that must be fixed first. GitHub refuses one whose checks have not passed, and lets nobody around that, the maintainer included, for as long as the ruleset of `main` says so. The review is a rule: GitHub does not ask for one.
+- **Whether a change goes in:** a pull request merges once every required check has passed, and a reviewer that did not write it has found nothing in its final commit that must be fixed first. GitHub refuses one whose checks have not passed, and lets nobody around that, the maintainer included, for as long as the ruleset of `main` says so. The review is a rule: GitHub does not require one.
 - **What shapes the architecture:** a [decision record](docs/adr/README.md) gives the problem, the options and the choice, and merges with the change. A later record replaces it; nobody edits the decision away.
 - **What waits for the maintainer,** whoever wrote it:
   - a release: its version tag, its notes on GitHub, and its security advisories;

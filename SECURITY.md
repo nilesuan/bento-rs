@@ -45,7 +45,7 @@ If the problem lies in a dependency, or in a project made from the template, you
 
 ## Disclosure and credit
 
-Your report stays private until its advisory is published. GitHub makes the advisory from the report, so its text is written anew before that, without what you ask us to leave out. The fix is public from the start:
+Your report stays private until its advisory is published. GitHub makes the advisory from the report, so its text is written anew before that, without your contact details or anything else that you ask us to leave out. The fix is public from the start:
 
 1. **A confirmed vulnerability is fixed at once, in public:** in an ordinary pull request, where every check runs. The problem is public from then on, before a release holds the fix. That order suits a project that nobody is known to run yet. If you know of a server that runs bento-rs, please say so in your report.
 2. **A release follows, with the fix in it.**
