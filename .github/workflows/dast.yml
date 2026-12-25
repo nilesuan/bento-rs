@@ -241,14 +241,32 @@ jobs:
       # An active scan of the GraphQL API, with the user's token, which ZAP
       # adds to each request. A warning does not fail the step (-I); an
       # error of ZAP's own does. ZAP reads the schema from its work folder.
+      #
+      # ZAP runs as its image holds it (-silent). Otherwise it replaces its
+      # add-ons with their newest releases as it starts, and once the one that
+      # opens its port is among them, the port opens, closes and opens again:
+      # the script goes ahead at the first answer, and may find it closed.
+      # -silent also leaves out ZAP's passive rules in beta, which the image
+      # lacks, so they come from their own release, checked against the
+      # SHA-256 that ZAP's list of add-ons gives. Move it by hand, with the
+      # image.
       - name: ZAP
         if: github.event_name != 'pull_request'
+        env:
+          BETA_RULES: 50
+          BETA_RULES_SHA256: a979f7cd5d8be10e0338b417e006ec1e2f6ec79101010d570ddb5199892e921b
         run: |
+          beta="pscanrulesBeta-beta-$BETA_RULES.zap"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/$beta" \
+            "https://github.com/zaproxy/zap-extensions/releases/download/pscanrulesBeta-v$BETA_RULES/$beta"
+          echo "$BETA_RULES_SHA256  $RUNNER_TEMP/$beta" | sha256sum --check --strict
           cp server/schema.graphql dast/zap/
           ZAP_AUTH_HEADER_VALUE="Bearer $DAST_TOKEN" docker run --rm --network host \
-            -e ZAP_AUTH_HEADER_VALUE -v "$PWD/dast/zap:/zap/wrk:rw" "$ZAP" \
+            -e ZAP_AUTH_HEADER_VALUE -v "$PWD/dast/zap:/zap/wrk:rw" \
+            -v "$RUNNER_TEMP/$beta:/zap/plugin/$beta:ro" "$ZAP" \
             zap-api-scan.py -t "$SERVER/graphql" -f graphql --schema schema.graphql -I \
-            -J zap.json -w zap.md -r zap.html
+            -z "-silent" -J zap.json -w zap.md -r zap.html
           cat dast/zap/zap.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name != 'pull_request' && !cancelled()

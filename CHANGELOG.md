@@ -39,6 +39,12 @@ Projects copy the template rather than depend on it, so they receive no change b
   UPDATE access.roles SET built_in_revision = 1 WHERE built_in_revision > 1;
   ```
 
+### Fixed
+
+- **ZAP runs as its pinned image holds it, and its scan no longer fails now and then before it starts** ([ADR 0065](docs/adr/0065-test-the-running-server-from-outside.md)): the DAST workflow pins ZAP's image by digest, but at each start ZAP replaced its add-ons with their newest releases. Since 2026-12-18 the one that opens ZAP's port was among them, and once ZAP has replaced it while it starts, the port opens, closes and opens again. ZAP's script goes ahead at the first answer, so a scan of `main` failed with a connection refused. ZAP now replaces nothing (`-silent`), and its passive rules in beta, which its image lacks, come from their own release, checked against its SHA-256. The same 120 rules run as before.
+
+  A project takes the ZAP step of `.github/workflows/dast.yml`.
+
 ## [0.3.0] - 2026-12-25
 
 The fixes for five vulnerabilities, whose advisories are published with this release, GHSA-3pwc-g5qg-chcr, GHSA-5jj8-683x-9c37, GHSA-95h5-w62p-6qjw, GHSA-cwx3-gmf8-v3hc and GHSA-xqv5-5mvh-x7qw, and for KI-37, KI-39, KI-40, KI-42 and KI-44 of the [known issues](docs/product/known-issues.md), each under Security, with every change merged since 0.2.0. The maintainer decided on 2026-12-24 to release them.
