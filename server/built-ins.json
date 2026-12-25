@@ -91,6 +91,10 @@
       }
     ]
   },
+  "audit": {
+    "revision": 1,
+    "policies": []
+  },
   "features": {
     "revision": 1,
     "policies": [

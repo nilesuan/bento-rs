@@ -345,11 +345,12 @@ pub struct ModuleAccess {
     pub resource_types: &'static [&'static str],
     pub condition_keys: &'static [ConditionKey],
     pub policies: &'static [BuiltInPolicy],
-    /// The revision of `policies`, 1 for a module's first: it goes up by one
+    /// The revision of `policies`, 1 for a new module's: it goes up by one
     /// whenever one of them is added, changed or retired. Each stored policy
     /// records the revision that wrote it, and an older build, during a
     /// rollout or after a rollback, leaves what a later revision wrote as it
-    /// is (ADR 0040).
+    /// is (ADR 0040). So a policy that moves here from another module needs a
+    /// revision no lower than that one's.
     pub revision: u32,
     /// The built-in policies that the module no longer ships, by name, never
     /// to be reused: the access module detaches and deletes them at startup
