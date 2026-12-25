@@ -5,6 +5,9 @@ target
 rust-toolchain.toml
 # Configuration for the development services of docker-compose.yml.
 docker
+# What people upload to a server that runs here (FILES_LOCAL_DIR), which only
+# the user it runs as can read.
+data
 # A private signing key, which cosign writes where it runs, as cosign.key,
 # import-cosign.key or new-cosign.key: never sent to a build. Any other name
 # needs a line of its own, as in .gitignore.
