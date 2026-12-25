@@ -49,7 +49,7 @@ docker run --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   "$IMAGE@sha256:<digest>"
 ```
 
-The volume goes where the files are kept, `FILES_LOCAL_DIR`, which is `/data/files` unless `prod.env` names another directory: then mount it there, such as `-v bento-files:/var/bento-files`. With `FILES_STORAGE=s3`, leave the volume out.
+The volume goes where the files are kept, `FILES_LOCAL_DIR`, which is `/data/files` unless `prod.env` names another directory: then mount it there, such as `-v bento-files:/var/bento-files`. Only root and user 65532 can read the files that the server keeps in it, so a backup runs as one of the two. With `FILES_STORAGE=s3`, leave the volume out.
 
 `prod.env` holds secrets, such as the database's password. Keep it outside the checkout, where neither git nor a build of the image leaves out a file of that name, and let nobody else read it. Docker takes `--env-file` more than once, so the secrets can have a file of their own, apart from the other settings.
 

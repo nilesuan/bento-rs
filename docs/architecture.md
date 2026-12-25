@@ -431,6 +431,7 @@ The files module keeps what users upload. A file is a record in Postgres (`files
 - **Policies can test what is uploaded.** `files:ContentType` is the media type without parameters, lowercased, so a `Deny` on `text/html` also stops `Text/HTML; charset=utf-8`. `files:Size` is the size in bytes, for limits per role.
 - **Downloads cannot act as pages.** `GET /api/v1/files/{id}/content` answers with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox`, so an uploaded HTML or SVG file is saved, not run. It also carries `Cache-Control: private, no-store`, so no shared cache keeps a copy.
 - **Names** are what downloads are saved as: 1 to 255 characters, with no slashes, control characters or invisible text-direction controls, U+061C ARABIC LETTER MARK among them since #187 (an override, U+202E, between `invoice` and `fdp.exe` makes the name display as `invoiceexe.pdf`). Non-ASCII names reach the browser through `filename*` (RFC 8187).
+- **In a directory, the files are the server's alone.** With `FILES_STORAGE=local`, on Unix, only root and the user that the server runs as can read what it stores, since no policy stops the machine's other users. Nor can they enter a directory that the server made; one that was there before, such as a mounted volume, keeps its mode. So instances that share the directory run as the same user.
 
 ## Erasing a user
 
@@ -760,7 +761,7 @@ Environment variables, read once at startup by `platform::config` (a `.env` file
 | `MAIL_FROM` | `no-reply@example.com` | The sender, such as `Shop <no-reply@shop.example>`, on a domain the provider has verified |
 | `MAIL_RETENTION_DAYS` | `30` | How long an email is kept, with its address, once it was sent or given up on, in days from 1 to 3650 |
 | `FILES_STORAGE` | `local` | Where file contents are kept: `local` (a directory) or `s3` |
-| `FILES_LOCAL_DIR` | `data/files` | The directory, for `local`. `serve` and `work` create it at startup if it is missing, and do not start unless they can write in it; the other commands neither create it nor write in it (the Docker image uses `/data/files`: mount a volume there). With more than one instance, it must be shared |
+| `FILES_LOCAL_DIR` | `data/files` | The directory, for `local`. `serve` and `work` create it at startup if it is missing, and do not start unless they can write in it; the other commands neither create it nor write in it (the Docker image uses `/data/files`: mount a volume there). With more than one instance, it must be shared, and each must run as the same user: only that user and root can read the files ([above](#files)) |
 | `FILES_S3_BUCKET` | required for `s3` | The bucket |
 | `FILES_S3_PREFIX` | empty | Put in front of every key, such as `uploads/` |
 | `FILES_S3_ENDPOINT` | unset (AWS) | A service other than AWS that speaks the S3 API: `http://localhost:9090` for the S3Mock of `docker-compose.yml`, or MinIO, Garage, R2 |
