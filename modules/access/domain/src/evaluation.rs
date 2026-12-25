@@ -217,23 +217,25 @@ mod tests {
     }
 
     #[test]
-    fn a_deny_with_a_variable_does_not_stop_anonymous_callers_and_one_with_null_does() {
-        let denies = |condition: serde_json::Value, context: &Context| {
-            let everything = policy(
+    fn a_deny_of_what_is_not_the_callers_own_stops_anonymous_callers_too() {
+        let policies = [
+            policy(
                 "Everything",
                 json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*" }] }),
-            );
-            let deny = policy(
-                "Deny",
+            ),
+            policy(
+                "NotOfOthers",
                 json!({ "Statement": [{
                     "Effect": "Deny",
-                    "Action": "*",
+                    "Action": "orders:*",
                     "Resource": "*",
-                    "Condition": condition
+                    "Condition": { "StringNotEquals": { "orders:CustomerId": "${principal:Id}" } }
                 }] }),
-            );
+            ),
+        ];
+        let denied = |context: &Context| {
             let verdict = evaluate(
-                &[everything, deny],
+                &policies,
                 "orders:GetOrder",
                 "urn:bento::orders:order/1",
                 context,
@@ -243,16 +245,8 @@ mod tests {
         let mut anonymous = Context::new();
         anonymous.set("orders:CustomerId", vec!["ada".to_owned()]);
 
-        let of_others = json!({ "StringNotEquals": { "orders:CustomerId": "${principal:Id}" } });
-        assert!(denies(of_others.clone(), &context("bob")));
-        assert!(!denies(of_others.clone(), &context("ada")));
-        assert!(
-            !denies(of_others, &anonymous),
-            "IAM's would: docs/architecture.md says that this one does not"
-        );
-
-        let without_an_id = json!({ "Null": { "principal:Id": "true" } });
-        assert!(denies(without_an_id.clone(), &anonymous));
-        assert!(!denies(without_an_id, &context("bob")));
+        assert!(!denied(&context("ada")));
+        assert!(denied(&context("bob")));
+        assert!(denied(&anonymous));
     }
 }

@@ -5,6 +5,7 @@ These instructions add to [modules/AGENTS.md](../AGENTS.md) and [the root's AGEN
 - **Decisions follow IAM's rules** (`domain/src/evaluation.rs`):
   - everything is denied unless a statement allows it;
   - a statement that denies it wins over any that allows it;
+  - a variable that the request has no value for, such as `${principal:Id}` for an anonymous caller, matches nothing in a `Deny`, and an `Allow` that uses it never applies, which is stricter than IAM ([ADR 0140](../../docs/adr/0140-follow-iam-in-a-deny-whose-variable-has-no-value.md));
   - `Actor::system()` is allowed everything.
 
   Changing any of these needs an ADR.
