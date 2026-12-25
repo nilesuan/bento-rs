@@ -39,7 +39,15 @@ Projects copy the template rather than depend on it, so they receive no change b
   UPDATE access.roles SET built_in_revision = 1 WHERE built_in_revision > 1;
   ```
 
+- **The README shows what is in the box, and invites people to contribute**: a banner, a picture for each module, one module cut open and GraphiQL with an answer in it, each at home in light and dark mode, around a quick start that signs in as one of the customers that `seed` makes. What it listed in full has pages of its own: [what is included](docs/whats-included.md), [every command](docs/commands.md) and [a tour of the API](docs/guides/try-the-api.md). [CONTRIBUTING.md](CONTRIBUTING.md) opens with where to start.
+
+  Nothing in the binary changes. A project has a README of its own by now, so it takes none of this, unless it wants the pages.
+
 ### Fixed
+
+- **The GraphQL query that the README printed failed**, in every release so far: it read `totalCents` straight from `orders`, which answers with a page that holds the orders under `nodes`. The tour now has a query that works, and a test runs what the README and the tour print.
+
+  A project whose own docs still hold the old query writes `orders { nodes { totalCents status } }`. To have the test, it copies `the_operations_that_the_docs_print_answer_as_they_say` from `server/tests/api/graphql.rs`.
 
 - **ZAP runs as its pinned image holds it, and its scan no longer fails now and then before it starts** ([ADR 0065](docs/adr/0065-test-the-running-server-from-outside.md)): the DAST workflow pins ZAP's image by digest, but at each start ZAP replaced its add-ons with their newest releases. Since 2026-12-18 the one that opens ZAP's port was among them, and once ZAP has replaced it while it starts, the port opens, closes and opens again. ZAP's script goes ahead at the first answer, so a scan of `main` failed with a connection refused. ZAP now replaces nothing (`-silent`), and its passive rules in beta, which its image lacks, come from their own release, checked against its SHA-256. The same 120 rules run as before.
 

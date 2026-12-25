@@ -1,0 +1,53 @@
+# Commands
+
+What you can run from the root of the repository. The server's commands read their settings from environment variables, and in development from `.env` ([configuration](architecture.md#configuration)). Where the server is deployed, the program is `bento`: `bento migrate` does there what `cargo run -p server -- migrate` does here.
+
+## Run it
+
+| Command | What it does |
+| --- | --- |
+| `docker compose up -d` | Start Postgres, Mailpit (sent email at <http://localhost:8025>), S3Mock (an S3 API on localhost:9090), ElasticMQ (an SQS API on localhost:9324), RabbitMQ (on localhost:5672, with its UI at <http://localhost:15672>) and Valkey (a Redis-compatible cache on localhost:6379) |
+| `docker compose --profile observability up -d` | Also start Grafana, with OTLP on localhost:4318 and its UI at <http://localhost:3001> ([guide](guides/observability.md)) |
+| `cargo run -p server` | Run the API and the background workers: jobs and email |
+| `cargo run -p server -- work` | Run only the background workers, to scale them apart from the API (`APP_RUN_WORKERS=false` there) |
+| `SEED_PASSWORD='<password>' cargo run -p server -- seed` | Fill an empty development database with an admin, five customers and their orders. Each signs in with that password |
+| `docker build -t bento .` | Build the production image |
+
+## Operate it
+
+| Command | What it does |
+| --- | --- |
+| `cargo run -p server -- migrate` | Apply migrations and exit |
+| `cargo run -p server -- migrations` | List each module's migrations, and which have run. It runs none, and exits 1 where `migrate` would refuse what it finds |
+| `cargo run -p server -- routes` | List the REST routes and the GraphQL fields. It needs no database and no `.env` |
+| `cargo run -p server -- grant-role <user-id> <role>` | Give a user a role, such as the first `admin`, by the id they read with their own token at `GET /api/v1/users/me` |
+| `cargo run -p server -- attach-policy <role> <policy>` | Attach a policy to a role; `detach-policy` takes it off. The way back after a lockout |
+| `cargo run -p server -- dead-jobs list` | List the background jobs that died. `dead-jobs show`, `retry` or `delete <id>` handles one |
+| `cargo run -p server -- set-rollout <feature> '{"percent": 10}'` | Set who a feature is on for, such as `orders:Reorder`; `'{}'` turns it off |
+
+## Test and check it
+
+| Command | What it does |
+| --- | --- |
+| `cargo test --workspace` | Every test that needs no service, as CI runs them on each push |
+| `cargo test -p 'users-*'` | One module's tests: every crate whose name starts with `users-` |
+| `cargo xtask affected` | The packages your change can affect, which CI checks on each push: `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi`, which tests nothing when nothing is affected. On stderr, the integration tests a pull request runs for it, and the commands that run them |
+| `cargo test --workspace -- --include-ignored` | Every test, as CI runs them on `main`, with `DATABASE_URL` set to a running Postgres, and S3Mock, ElasticMQ, RabbitMQ and Valkey running |
+| `cargo fmt --all` | Format the code, as CI checks |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Lint, as CI does |
+| `cargo xtask architecture` | Check the dependency rule, the migration layout, the AGENTS.md files, that the Markdown files' relative links resolve, anchors included ([ADR 0089](adr/0089-check-that-markdown-links-resolve.md)), and that each job's and step's `uses:` names its action, reusable workflow or `docker://` image by commit or digest, or a path in the repository. The images that `container:`, `services:` or a script start, and what a step's local action runs, are left to review ([ADR 0075](adr/0075-check-that-workflows-pin-what-they-run.md), [ADR 0081](adr/0081-pass-a-local-step-action-until-the-repository-has-one.md)). Also that each step that runs ClusterFuzzLite's images ends its listing of the repository's artifacts at the last page ([ADR 0095](adr/0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md)) |
+| `cargo xtask migrations` | Check that your new migrations keep the running release working, and that merged ones are unchanged |
+| `cargo xtask prove` | Prove, with Verus, the contracts that some functions state, such as the matcher of policies' wildcards ([guide](guides/prove-a-function.md)) |
+
+[Testing](testing.md) says what to test where, and what CI runs.
+
+## Write code
+
+| Command | What it does |
+| --- | --- |
+| `cargo xtask new-module <module>` | Write a new module that keeps one kind of thing, such as invoices, plugged into the server and tested, for you to make yours ([guide](guides/add-a-module.md)) |
+| `cargo xtask new-use-case <module> <UseCase>` | Write a use case, such as `GetInvoice`, with its REST route, its GraphQL field and its tests ([guide](guides/add-a-use-case.md)) |
+| `cargo xtask new-migration <module> <description>` | Start a new migration of a module, named by the current time in UTC, for you to fill in ([guide](guides/change-the-database-schema.md)) |
+| `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` | Update `server/schema.graphql` and `server/openapi.json`, once a route, a field or a wire type changed |
+| `cargo xtask copy-dependencies <checkout>` | Copy the compiled dependencies to another checkout, such as a new git worktree, which then compiles only its own crates ([contributing](../CONTRIBUTING.md#work-in-more-than-one-checkout)) |
+| `cargo xtask rename <name>` | Turn the template into your project |

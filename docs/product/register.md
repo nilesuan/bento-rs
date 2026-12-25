@@ -61,7 +61,7 @@ Every document here is owned by the Maintainer, and was last reviewed on 2026-12
 | DOC-29 | Developer guides | [guides/](../guides/) | Current | Contributors, agents | With the code they describe |
 | DOC-30 | Agent context, commands, rules and definition of done | [AGENTS.md](../../AGENTS.md), and an AGENTS.md in each folder that it lists; Claude Code reads each through the [CLAUDE.md](../../CLAUDE.md) beside it | Current | Agents, contributors | With every command, rule or layout change |
 | DOC-31 | Contribution guide, what to decide before building, and pull request and issue templates | [CONTRIBUTING.md](../../CONTRIBUTING.md), [decide-first.md](../decide-first.md), [pull request template](../../.github/pull_request_template.md), [issue templates](../../.github/ISSUE_TEMPLATE/) | Current | Contributors | When the process changes |
-| DOC-32 | Repository README, with the environment guide | [README.md](../../README.md), [.env.example](../../.env.example), [docker-compose.yml](../../docker-compose.yml) | Current | Everyone | With each command or setting |
+| DOC-32 | Repository README, with what is included, the commands and the environment guide | [README.md](../../README.md), [whats-included.md](../whats-included.md), [commands.md](../commands.md), [.env.example](../../.env.example), [docker-compose.yml](../../docker-compose.yml) | Current | Everyone | With each command or setting |
 | DOC-33 | Licence | [LICENSE](../../LICENSE), MIT | Current | Everyone | If the licence changes |
 
 "Current" marks a document that existed before this register and is kept up to date by the definition of done. It was not re-assessed line by line for this release.
@@ -76,7 +76,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 | User research | Missing | No research beyond the maintainer's own need ([product brief](product-brief.md)) | A second adopter |
 | UX design and design specifications | N/A | No user interface; GraphiQL is a developer tool | A project adds a user interface |
 | Security design | Combined | In the [threat model](threat-model.md), with [architecture.md](../architecture.md#security); the limits on attempts at the account flows and the token endpoint in [ADR 0038](../adr/0038-limit-attempts.md) | None |
-| Build notes and environment guide | Combined | In the [README](../../README.md), `.env.example` and [build and deployment](build-and-deployment.md) | None |
+| Build notes and environment guide | Combined | In the [README](../../README.md), [commands](../commands.md), `.env.example` and [build and deployment](build-and-deployment.md) | None |
 | Alert catalog, dashboard catalog, SLOs and error budgets, service tier, service ownership | N/A for the template; conditional for a project | Nothing is deployed. The [observability plan](observability-plan.md) holds the signals a project builds them from | A project deploys |
 | Incident response, backup and recovery | N/A for the template; conditional for a project | No service and no data. The [runbook](runbook.md) holds the template's procedures | A project deploys |
 | Analytics tracking | N/A | No product analytics | A project needs them |

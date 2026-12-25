@@ -1,5 +1,11 @@
 # Contributing
 
+Thank you for coming by. Whether you fix a typo or add a module, by hand or with a coding agent, you are welcome here, and this page takes you from the idea to the merge.
+
+- **Looking for somewhere to start?** Take a [good first issue](https://github.com/nilesuan/bento-rs/labels/good%20first%20issue). Each says what to change, where, and how you will know that it works. Say in it that you are on it, so that nobody does the same work.
+- **You don't need to know the whole repository.** Each module can be read, changed and tested on its own (`cargo test -p 'orders-*'`), and a check that fails says how to fix what it found.
+- **Stuck?** Ask in the issue, or open a draft pull request and say where. Half a change with a question is a fine way to start.
+
 This repository is AI-first: coding agents write most of its changes. The same rules apply to them and to people.
 
 ## Before you start
