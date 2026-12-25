@@ -4,6 +4,7 @@
 - Date: 2026-12-23
 - Amends [0012](0012-module-resources.md)
 - Amended by [0125](0125-refuse-to-start-where-requests-could-run-each-others-statements.md): a command stops as it starts where a pooler could mix up its clients' statements
+- Amended by [0136](0136-keep-each-pools-connections-open.md): a pool of `serve` and `work` keeps connections open, all of them by default, where "no connection kept open for nothing" stood
 
 ## Context
 

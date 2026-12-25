@@ -206,6 +206,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `a feature that no module declares is off; …`, each time a use case asks for it | `feature` | [flags.rs] |
 | INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
 | WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |
+| WARN | `the pool holds fewer connections than it keeps open, and cannot open more: …`, from `serve` and `work`, as a pool that nobody uses first cannot open the connections that it keeps open (`*_MIN_CONNECTIONS`), checked every 5 s, until INFO `the pool holds the connections that it keeps open again` ([ADR 0136](../adr/0136-keep-each-pools-connections-open.md)) | `pool` (its variable), `held`, `minimum`, `error` | [resources.rs] |
+| INFO | `idle connections of the pool did not answer, …`, from `serve` and `work`, when the pool's idle connections did not answer within 5 s, as after Postgres restarts or fails over: they are closed, and the pool opens others in their place | `pool`, `closed` | [resources.rs] |
 | WARN | `accepting a connection failed; pausing briefly`, as when the process has run out of file descriptors | `error` | [serve.rs] |
 | WARN | `could not send the last traces` (or `metrics`, `logs`) | `error` | [telemetry.rs] |
 
