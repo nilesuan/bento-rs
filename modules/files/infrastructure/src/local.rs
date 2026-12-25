@@ -191,13 +191,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn only_the_servers_user_can_enter_the_directory_that_the_check_creates() {
-        let parent = tempfile::tempdir().expect("a temporary directory");
-        let dir = parent.path().join("files");
+        let above = tempfile::tempdir().expect("a temporary directory");
+        let parent = above.path().join("data");
+        let dir = parent.join("files");
 
         LocalBlobStore::new(&dir)
             .check_writable()
             .expect("the directory can be made");
         assert_eq!(mode(&dir), "700");
+        assert_eq!(mode(&parent), "700", "a parent that was missing too");
     }
 
     /// Its mode may be how the server's own user gets in, as a member of
