@@ -398,7 +398,7 @@ mod tests {
         Email::new(
             EmailAddress::parse("ada@example.com").unwrap(),
             Subject::parse("Confirm your address").unwrap(),
-            "Open https://app.example/verify-email?token=s3cr3t",
+            "Open https://app.example/verify-email#token=s3cr3t",
         )
     }
 

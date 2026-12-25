@@ -62,7 +62,7 @@ mod tests {
             account_id: account,
             to: to.to_owned(),
             subject: "Confirm your email address".to_owned(),
-            body: "https://app.example/verify?token=secret".to_owned(),
+            body: "https://app.example/verify#token=secret".to_owned(),
         })
         .await
         .unwrap();

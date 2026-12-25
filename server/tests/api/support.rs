@@ -832,7 +832,7 @@ impl TestApp {
     /// The token in the last `page` link (`verify-email`, `reset-password`)
     /// emailed to `to`.
     pub async fn emailed_token(&self, to: &str, page: &str) -> String {
-        let marker = format!("/{page}?token=");
+        let marker = format!("/{page}#token=");
         self.emails()
             .await
             .iter()

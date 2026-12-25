@@ -439,7 +439,7 @@ mod tests {
                 account_id: None,
                 to: to.to_owned(),
                 subject: "Reset your password".to_owned(),
-                body: "https://app.example/reset-password?token=secret".to_owned(),
+                body: "https://app.example/reset-password#token=secret".to_owned(),
             })
             .await
             .unwrap();
@@ -1489,7 +1489,7 @@ mod tests {
         let email = Email::new(
             EmailAddress::parse(ADA).unwrap(),
             Subject::parse("Reset your password").unwrap(),
-            "https://app.example/reset-password?token=secret",
+            "https://app.example/reset-password#token=secret",
         );
         let mut tried = Notification::new(Message::Email(email), clock.now());
         for _ in 0..Notification::MAX_ATTEMPTS {

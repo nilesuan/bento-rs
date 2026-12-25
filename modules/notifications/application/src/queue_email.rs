@@ -209,7 +209,7 @@ mod tests {
             account_id: None,
             to: "ada@example.com".to_owned(),
             subject: "Reset your password".to_owned(),
-            body: "https://app.example/reset-password?token=s3cr3t".to_owned(),
+            body: "https://app.example/reset-password#token=s3cr3t".to_owned(),
         };
 
         let debug = format!("{input:?}");

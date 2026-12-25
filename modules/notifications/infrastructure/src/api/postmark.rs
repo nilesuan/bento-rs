@@ -65,7 +65,7 @@ mod tests {
                 "From": FROM,
                 "To": "ada@example.com",
                 "Subject": "Confirm your address",
-                "TextBody": "Open https://app.example/verify-email?token=s3cr3t",
+                "TextBody": "Open https://app.example/verify-email#token=s3cr3t",
                 "MessageStream": "outbound",
             })
         );
