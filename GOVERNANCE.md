@@ -1,0 +1,37 @@
+# Governance
+
+Who decides what in bento-rs, how, and what happens when people disagree.
+
+In short: bento-rs has one maintainer, who has the last word on everything in this repository. Coding agents do most of the work on the maintainer's behalf, inside rules that checks enforce. Anyone may report a problem, propose a change, or send one.
+
+## Roles
+
+| Role | Who has it | What they do |
+| --- | --- | --- |
+| Maintainer | [@nilesuan](https://github.com/nilesuan) | Owns the repository. Sets the direction and the [roadmap](docs/product/roadmap.md); decides what a release holds and when it is made; answers [vulnerability reports](SECURITY.md); holds the repository's access, settings and secrets; sets the rules that coding agents follow, and answers for what they do |
+| Coding agents | Claude, which the maintainer starts, and which acts on GitHub through the maintainer's account | Write most changes, with their tests and documents. Review each pull request, whoever wrote it, and merge it once it passes ([workflow](CONTRIBUTING.md#workflow)). What they may do, and what stops them, is in [AI-assisted delivery](docs/product/ai-assisted-delivery.md) |
+| Contributors | Everyone who opens an issue or a pull request | Report problems, propose changes, and send them as [CONTRIBUTING.md](CONTRIBUTING.md) says |
+| Community Moderator | The maintainer | Receives reports under the [code of conduct](CODE_OF_CONDUCT.md), and acts on them |
+
+## How decisions are made
+
+- **What to work on:** the maintainer decides, from the roadmap and the [open issues](https://github.com/nilesuan/bento-rs/issues), and security comes first. A proposal is an issue that says what it is for, and how to know that it works.
+- **Whether a change goes in:** a pull request merges once every required check has passed, and a reviewer that did not write it has found nothing in its final commit that must be fixed first. GitHub refuses one whose checks have not passed, and lets nobody around that, the maintainer included.
+- **What shapes the architecture:** a [decision record](docs/adr/README.md) gives the problem, the options and the choice, and merges with the change. A later record replaces it; nobody edits the decision away.
+- **What waits for the maintainer,** whoever wrote it:
+  - a release: its version tag, its notes on GitHub, and its security advisories;
+  - the repository's access, settings and secrets, and how releases are built and signed;
+  - a [proved contract](AGENTS.md#rules) that would promise less, and an exception for a security scan, but for an alert in test code;
+  - the license, the code of conduct, and this page.
+
+  A coding agent does one of these only when the maintainer asks for that step.
+
+## When people disagree
+
+Say so where the change is discussed, in its issue or its pull request, with the reason. If that does not settle it, the maintainer decides there, and says why. A decision can be opened again by anyone who brings something new, such as a case that fails, a measurement, or a need that nobody had named.
+
+How people treat each other is not decided this way: the [code of conduct](CODE_OF_CONDUCT.md) says what to do.
+
+## If the maintainer is away
+
+There is no second maintainer yet. Until the maintainer is back, nothing that waits for them moves, a release included ([RISK-06](docs/product/risks.md#risks)). What was made from bento-rs keeps working: a project holds its own copy of the code, and the published images stay where they are. The [MIT License](LICENSE) lets anyone carry the code on in a repository of their own.

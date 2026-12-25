@@ -97,11 +97,13 @@ Done on 2026-12-24: the maintainer decided to release every change merged since 
 
 Done on 2026-12-25: 0.3.0 released. The decision merged, the release gates passed on its commit, the tag published the image, and the GitHub release was published; so were the advisories of what it fixes, ten, KI-40's and KI-42's among them, each of which names 0.3.0 as patched ([below](#boundary-decision-and-updates)).
 
+Done on 2026-12-25: SECURITY.md and the [maintenance plan](maintenance-plan.md#change-handling) give the order that the maintainer decided on 2026-12-23 for a vulnerability, while nobody is known to run bento-rs: fixed at once and in public, released, then published ([known issues](known-issues.md#ki-27-five-vulnerabilities-of-010)). The same day, [GOVERNANCE.md](../../GOVERNANCE.md) says who decides what, and the [security assurance case](assurance-case.md) why each promise about security should hold.
+
 The next actions, in order:
 1. Run T-08's review, the last of those accepted as NOT RUN for 0.1.0 (#133).
-2. Decide, as the Maintainer, whether SECURITY.md and the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop) change their order, fixed in private, released, then published, which neither KI-27's advisories nor the fixes in 0.3.0 followed ([known issues](known-issues.md#ki-27-five-vulnerabilities-of-010)).
-3. Decide, as the Maintainer, whether to accept NFR-17's result for 0.1.0 ([nonfunctional requirements](nonfunctional-requirements.md#evidence), #136).
-4. Fix KI-45 and KI-46 (#380, #381), or decide, as the Maintainer, that they stay ([known issues](known-issues.md#known-issues)).
+2. Decide, as the Maintainer, whether to accept NFR-17's result for 0.1.0 ([nonfunctional requirements](nonfunctional-requirements.md#evidence), #136).
+3. Fix KI-45 and KI-46 (#380, #381), or decide, as the Maintainer, that they stay ([known issues](known-issues.md#known-issues)).
+4. Release the fix of KI-47 (#402), which is on `main`, and publish its advisory, before 2027-02-23: by then it will have been public for 60 days ([maintenance plan](maintenance-plan.md#maintenance-schedule)).
 
 DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are at their newest releases ([ADR 0023](../adr/0023-minimum-rust-1-94-1.md)).
 
@@ -139,7 +141,7 @@ DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are a
 - **Published on 2026-12-15:** each advisory named 0.1.0 as affected and no patched version, and said that its fix was on `main`, at its commit, and in no release yet. No CVE was requested. Since 2026-12-23, each names 0.2.0 as patched, and says that its fix is released in it.
 - **Not in the order of SECURITY.md,** fixed in private, released, then published, which the maintenance plan follows. GitHub runs no checks in an advisory's temporary private fork, so each fix written there was landed on `main` through a public pull request; and the maintainer asked, on 2026-12-15, for every advisory to be fixed on `main` and its fork deleted, which publishing it does.
 - **Decided on 2026-12-15, and done on 2026-12-23:** the fixes are released as 0.2.0, as recorded below.
-- **Pending, the Maintainer's decision:** whether SECURITY.md and the maintenance plan change their order.
+- **Decided on 2026-12-23:** while nobody is known to run bento-rs, every problem is fixed at once and in public. SECURITY.md and the maintenance plan give that order since 2026-12-25.
 
 **Release 0.2.0: decided by the maintainer on 2026-12-15, with what it waits for decided on 2026-12-16.** The decisions:
 - **The release:** KI-27's fixes, with every change merged into `main` since 0.1.0. The commit of `main` that holds this record is the one to tag `v0.2.0`, once the push run of `ci.yml` on it passes, since those checks are the release gates ([delivery plan](delivery-plan.md#ready-and-done)).
@@ -159,7 +161,7 @@ DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are a
 **Not recorded with the decisions.** Each stays as it is recorded, and is pending, the Maintainer's:
 - a review of the decisions due at the next release decision: those of KI-06, KI-07, KI-09, KI-18 and KI-20 ([known issues](known-issues.md#risk-decision)), and of RISK-06, RISK-08 and RISK-10 ([risks](risks.md#acceptance-and-closure));
 - the reviews still NOT RUN for 0.2.0, accepted for 0.1.0 only: T-08's (#133), and NFR-17's, which #136 ran on 0.1.0's pull requests alone; and the test report's checks that CI does not run, which were not run again for 0.2.0;
-- whether SECURITY.md and the maintenance plan change their order.
+- whether SECURITY.md and the maintenance plan change their order, as they did on 2026-12-25 ([above](#blockers-and-next-actions)).
 
 **Checks before the release, on 2026-12-22 at 23:22Z.** The [maintenance plan](maintenance-plan.md#maintenance-schedule) lists them before each release, in a schedule that is still a proposal. They were read from GitHub's API while `main` was at `810457a`, and no CI run makes them:
 - **Access:** each ruleset lists one bypass actor, a repository role: `main` only in pull requests, `release tags` always, as on 2026-12-11. `main` requires 16 checks and code scanning's results. NOT RUN: the collaborators, outside collaborators, pending invitations and deploy keys, and the secrets of the repository and of the `release` environment, which the coding agent's access could not read; and the review of the GitHub credentials that agents use, and of unused tokens.
@@ -190,7 +192,7 @@ DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are a
 - a review of the decisions due at each release decision: those of KI-06, KI-07, KI-09, KI-18, KI-20 and KI-30 ([known issues](known-issues.md#risk-decision)), and of RISK-06, RISK-08 and RISK-10 ([risks](risks.md#acceptance-and-closure));
 - a security review of the code merged since 0.1.0's against the [threat model](threat-model.md#verification-and-security-review);
 - the reviews still NOT RUN for 0.3.0, accepted for 0.1.0 only: T-08's (#133), and NFR-17's, which #136 ran on 0.1.0's pull requests alone; and the test report's checks that CI does not run, which were not run again for 0.3.0;
-- whether SECURITY.md and the maintenance plan change their order.
+- whether SECURITY.md and the maintenance plan change their order, as they did on 2026-12-25 ([above](#blockers-and-next-actions)).
 
 **Checks before the release, on 2026-12-24 at 22:14Z.** The [maintenance plan](maintenance-plan.md#maintenance-schedule) lists them before each release, in a schedule that is still a proposal. They were read from GitHub's API while `main` was at `abfc20a`, and no CI run makes them:
 - **Access:** the rulesets `main` and `release tags` each list one bypass actor, a repository role: `main` only in pull requests, `release tags` always, as on 2026-12-22. `main` requires 18 checks and code scanning's results. A third ruleset, `Copilot review for default branch`, was added on 2026-12-23 at 14:58Z, and lists none. NOT RUN: the collaborators, outside collaborators, pending invitations and deploy keys, and the secrets of the repository and of the `release` environment, which the coding agent's access could not read; and the review of the GitHub credentials that agents use, and of unused tokens.

@@ -15,6 +15,8 @@ cosign verify "$IMAGE@$DIGEST" \
   && echo "$IMAGE@$DIGEST"
 ```
 
+There is no public key to get first. Each release makes a key of its own, in memory, and [Sigstore](https://docs.sigstore.dev/about/security/) certifies that it is the release workflow's. The private half is never stored. The signature, which is in the registry beside the image, holds the certificate, and cosign checks that against Sigstore's own keys, which it gets by itself.
+
 The identity says that this repository's release workflow built the image, from a version tag. cosign matches the pattern anywhere in the identity, so it ends with `$`: without it, a tag such as `v1/x` would pass too, which a ruleset for `v*` alone does not protect. A project that signs with a key, as a private one does, checks with `cosign verify --key cosign.pub -a ref=refs/tags/v<version> "$IMAGE@$DIGEST"` instead, where the `ref` says which version signed this digest. Only a job in the `release` environment can read the key, and only a run on a `v*` tag, which only an admin may push, can use that environment, so a key signature means a version tag's run made it. That holds only while the key lives in that environment alone: a copy kept as a repository or organization secret can be read by a run on any branch, which could sign anything with it ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)).
 
 Use cosign 3.0.4 or later. cosign 2 looks elsewhere for a signature, and answers `no signatures found` for an image that the release signed. cosign 3.0.0 to 3.0.2 ignore `-a ref=`: they accept a key's signature of any other version, and record no `ref` in those they make. 3.0.4 also fixes a flaw in how cosign checks a signature's log entry ([GHSA-whqx-f9j3-ch6m](https://github.com/sigstore/cosign/security/advisories/GHSA-whqx-f9j3-ch6m)).
@@ -26,7 +28,7 @@ docker buildx imagetools inspect "$IMAGE@sha256:<digest>" --format '{{ json .SBO
 docker buildx imagetools inspect "$IMAGE@sha256:<digest>" --format '{{ json .Provenance }}'
 ```
 
-The SBOM, in SPDX, lists Debian's packages and the crates compiled into the binary, which `cargo auditable` records inside it. The provenance names the commit, the workflow and the build's inputs. A scanner reads the crates too: `grype "$IMAGE@sha256:<digest>"`, or `trivy image`.
+The SBOM, in SPDX, lists Debian's packages and the crates compiled into the binary, which `cargo auditable` records inside it. The provenance names the commit, the workflow and the build's inputs. That commit is the release's source, whatever its tag says now: a tag that was moved shows as another one, with `git rev-parse 'v<version>^{commit}'`. A scanner reads the crates too: `grype "$IMAGE@sha256:<digest>"`, or `trivy image`.
 
 ### Replace the signing key
 
@@ -269,3 +271,31 @@ NOT RUN: this is what AWS's pages, read on 2026-12-23, ask for.
 ## 6. Build it yourself
 
 `docker build --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t bento .` builds from the same pinned base images as a release, and names the commit in the binary's telemetry and Sentry release, as CI and a release do ([name the commit](observability.md#name-the-commit)). Without the argument, the binary names no commit. CI builds and scans the image on every change that can change it. A release, run by a version tag (`git tag v0.1.0 && git push origin v0.1.0`), builds from nothing, scans, publishes and signs ([`release.yml`](../../.github/workflows/release.yml)). The first release of a private repository needs a signing key first, kept in the `release` environment alone: section 7 of the [new project guide](new-project.md#7-protect-the-repository) sets it, and says what a private repository on GitHub Free does instead.
+
+### Compare a release with its source
+
+The signature says which workflow made an image. To see for yourself that the program in it is what the source makes, build the source again on a machine of your own, and compare the two. The same commit makes the same program, bit for bit: the Dockerfile names its compiler by digest, and `Cargo.lock` every crate by its checksum.
+
+With `IMAGE` and `DIGEST` as [section 1](#1-check-the-image) sets them:
+
+```sh
+git clone --branch v<version> https://github.com/<owner>/<repo> rebuild && cd rebuild
+docker build --no-cache --platform linux/amd64 --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t bento:rebuilt .
+
+released=$(docker create --platform linux/amd64 "$IMAGE@$DIGEST")
+rebuilt=$(docker create --platform linux/amd64 bento:rebuilt)
+docker cp "$released:/usr/local/bin/bento" ../released
+docker cp "$rebuilt:/usr/local/bin/bento" ../rebuilt
+docker rm "$released" "$rebuilt"
+cmp ../released ../rebuilt && echo "The program is what this source makes"
+```
+
+- **Compare the programs, not the images.** An image also records when it was made, so the digests of two are never the same.
+- **`--no-cache` starts from nothing,** without the crates that an earlier build compiled, which the Dockerfile keeps between builds.
+- **It takes time:** 7 to 8 minutes on 4 cores. A release is built for amd64, which a machine of another kind emulates, and that takes longer (Not measured).
+
+**Checked** on 2026-12-25, with Docker 29.10.2 on Linux, on amd64:
+
+- **The same program twice:** two builds of `d3aa5fb` from nothing, 20 minutes apart, made the same one, SHA-256 `d243ef7fd80046f27ac6bb5a421f2f038530504dfb75b226eb424889e18798ce`. The commands above said so, and named the first byte that differs once one was changed.
+- **0.3.0:** its source makes a program whose SHA-256 is `df7e256d9adca6468c700b8ffd68605fcc72e51c6c17e73a06af8cffac76d09e`.
+- **NOT RUN:** the comparison with a published image, since the machine could not read the registry's files.

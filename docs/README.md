@@ -25,5 +25,9 @@
 | [adr/](adr/) | learn why things are the way they are, and record new decisions |
 | [product/status.md](product/status.md) | see where the release stands, what blocks it and what comes next |
 | [product/register.md](product/register.md) | find every product document: requirements, plans, risks, designs, the test report, operations |
+| [product/assurance-case.md](product/assurance-case.md) | see what bento-rs promises about security, and why each promise should hold |
 | [../SECURITY.md](../SECURITY.md) | report a vulnerability |
+| [../CONTRIBUTING.md](../CONTRIBUTING.md) | take a change from the idea to the merge |
+| [../GOVERNANCE.md](../GOVERNANCE.md) | learn who decides what, and what happens when people disagree |
+| [../CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md) | know how people treat each other here, and how to report it when someone does not |
 | [../CHANGELOG.md](../CHANGELOG.md) | see what changed in each release, and what a project must port |

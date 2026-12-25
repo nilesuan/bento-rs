@@ -19,6 +19,11 @@ The template is meant to be the starting point for the maintainer's future Rust 
 - **Next** holds what a project is likely to need before it faces the internet or grows.
 - **Later** holds the rest of what [architecture.md](../architecture.md#not-included-yet) lists as not included yet. What it [leaves out by design](../architecture.md#left-out-by-design) is not planned, so no horizon holds it.
 
+**For the next year, until the end of 2027,** the project intends:
+- **to do** what Next holds; to fix the vulnerabilities and the bugs that are found, and release the fixes; and to keep the Rust version, the crates and the images up to date ([maintenance plan](maintenance-plan.md#maintenance-schedule));
+- **to do only when a project needs it** what Later holds;
+- **not to do** what is left out by design: server-rendered pages, cookie sessions, another database than PostgreSQL, an ORM and numbered pages. Nor to run bento-rs as a service for others.
+
 No date on this page is a commitment. The order of Next and Later is a forecast, and it changes when a real project needs something first.
 
 ## Roadmap
@@ -87,6 +92,8 @@ No date on this page is a commitment. The order of Next and Later is a forecast,
 | 2026-12-23 | The outbox move is done, and goes from Next to Now. It was taken up after 0.2.0, with the other open issues that could be built at once | The maintainer's request of 2026-12-23; [ADR 0103](../adr/0103-send-email-through-jobs.md) | Maintainer | Issue #56 |
 | 2026-12-24 | The telemetry that dashboards and alerts can rely on is done, and goes from Next to Now. It was taken up after 0.2.0, with the other open issues that could be built at once | The maintainer's request of 2026-12-23; the decision records that answer the [PRD's question](prd.md#open-questions-and-decision) | Maintainer | Issue #61 |
 | 2026-12-24 | 0.3.0 added to Now: the maintainer decided to release every change merged since 0.2.0, with the fixes of KI-29 and KI-31 to KI-44. The outbox move and the telemetry, set for 0.2.0 on 2026-12-06 and not in it, are in 0.3.0 | [Known issues](known-issues.md#known-issues); [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md) for the number | Maintainer | The pull request with the release's changelog section |
+
+| 2026-12-25 | The page says what the next year holds, and what it does not. It adds nothing to Next, to Later or to what is left out | The maintainer asked for the OpenSSF Best Practices silver badge, which asks for a roadmap of at least a year | Maintainer | The pull request that adds GOVERNANCE.md |
 
 ## Links
 

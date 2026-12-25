@@ -1,5 +1,7 @@
 # Security policy
 
+What bento-rs promises about security, and why each promise should hold, is in the [security assurance case](docs/product/assurance-case.md).
+
 ## Reporting a vulnerability
 
 Please report a suspected vulnerability in bento-rs privately, through GitHub. On the repository's **Security** tab, choose **Report a vulnerability**, or open the [form](https://github.com/nilesuan/bento-rs/security/advisories/new) directly. Only the maintainer, and anyone they add to work on the fix, can read your report.
@@ -19,7 +21,7 @@ Don't send passwords, tokens, personal data or anyone else's data. If your evide
 
 | Product | Supported | Testing | Not covered |
 |---|---|---|---|
-| bento-rs, the template in this repository | `main`, and the latest release once there is one | This policy authorizes no testing of any system. Test a copy that you run yourself | Projects made from the template, which belong to their own maintainers. The crates it depends on, whose maintainers or the [RustSec advisory database](https://rustsec.org/) take reports. The services it connects to, such as AWS, RabbitMQ, and mail and identity providers, which take reports through their vendors |
+| bento-rs, the template in this repository | `main`, and the latest release | This policy authorizes no testing of any system. Test a copy that you run yourself | Projects made from the template, which belong to their own maintainers. The crates it depends on, whose maintainers or the [RustSec advisory database](https://rustsec.org/) take reports. The services it connects to, such as AWS, RabbitMQ, and mail and identity providers, which take reports through their vendors |
 
 This project runs no service of its own, so there is nothing live to test. Reporting here gives no one rights over anybody else's systems. If you are not sure whether something is covered, ask in a private report before you go further.
 
@@ -43,6 +45,12 @@ If the problem lies in a dependency, or in a project made from the template, you
 
 ## Disclosure and credit
 
-A confirmed vulnerability is fixed in private and released. It is then published as a GitHub security advisory, which names the affected releases. Projects made from the template do not receive fixes by themselves, so the advisory and the [changelog](CHANGELOG.md) also say what such a project must change.
+Your report stays private. The fix does not:
 
-Please keep the details private until the advisory is published, or until a date we agree on. If you wish, the advisory names you; or it leaves you out. There is no bug bounty.
+1. **A confirmed vulnerability is fixed at once, in public:** in an ordinary pull request, where every check runs. The problem is public from then on, before a release holds the fix. That order suits a project that nobody is known to run yet. If you know of a server that runs bento-rs, please say so in your report.
+2. **A release follows, with the fix in it.**
+3. **The vulnerability is then published** as a [GitHub security advisory](https://github.com/nilesuan/bento-rs/security/advisories), which names the affected releases and the one that fixes it.
+
+Projects made from the template do not receive fixes by themselves, so the advisory and the [changelog](CHANGELOG.md) also say what such a project must change.
+
+Please keep the details private until the fix is public, or until a date we agree on. The advisory credits you by name, unless you would rather it did not. There is no bug bounty.
