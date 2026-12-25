@@ -13,7 +13,7 @@ mod library;
 
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 
-use async_graphql::{Object, ObjectType};
+use async_graphql::{ID, Object, ObjectType, SimpleObject};
 use async_trait::async_trait;
 use axum::{
     http::{HeaderValue, Method, StatusCode},
@@ -301,6 +301,44 @@ impl Module for Named {
     }
 }
 
+/// Each module nests the type of the program's list one deeper, and rustc
+/// gives up at 128. So nothing else may nest with it, such as the futures
+/// that look for a GraphQL field.
+#[tokio::test]
+async fn a_program_may_have_a_hundred_modules() {
+    let mut names = (1..).map(|number| &*format!("module_{number}").leak());
+    let mut next = || {
+        let name = names.next().expect("the names never end");
+        Named(name, name)
+    };
+    macro_rules! and_eleven {
+        ($program:expr) => {
+            $program
+                .module(next())
+                .module(next())
+                .module(next())
+                .module(next())
+                .module(next())
+                .module(next())
+                .module(next())
+                .module(next())
+                .module(next())
+                .module(next())
+                .module(next())
+        };
+    }
+    let program = and_eleven!(a_program().module(Loans::default()));
+    let program = and_eleven!(and_eleven!(and_eleven!(and_eleven!(program))));
+    let program = and_eleven!(and_eleven!(and_eleven!(and_eleven!(program))));
+
+    let app = start(&program.build()).await;
+
+    let ada = app.sign_up("ada").await;
+    app.borrow_book(Some(&ada), "Emma").await;
+    let loans = app.graphql(Some(&ada), "{ loans }").await;
+    assert_eq!(loans, json!({ "loans": ["Emma"] }));
+}
+
 #[tokio::test]
 async fn a_name_that_cannot_be_used_stops_the_start() {
     let called = |name| {
@@ -409,6 +447,40 @@ async fn a_graphql_field_that_two_modules_give_stops_the_start() {
         let said = format!("{:#}", err.expect("it does not start"));
         assert_eq!(said, reason);
     }
+}
+
+#[derive(SimpleObject)]
+struct Book {
+    isbn: ID,
+}
+
+#[derive(Default)]
+struct Books;
+
+#[Object]
+impl Books {
+    #[graphql(entity)]
+    async fn book_by_isbn(&self, isbn: ID) -> Book {
+        Book { isbn }
+    }
+}
+
+/// A gateway that joins schemas (Apollo Federation) asks each of them for
+/// the entities that it has.
+#[tokio::test]
+async fn a_gateway_finds_a_modules_entity() {
+    let books = Giving::<Books, NoFields>("books", PhantomData);
+    let program = a_program().module(Loans::default()).module(books).build();
+    let app = start(&program).await;
+
+    let query = r#"{
+        _entities(representations: [{ __typename: "Book", isbn: "0141439580" }]) {
+            ... on Book { isbn }
+        }
+    }"#;
+    let found = app.graphql(None, query).await;
+
+    assert_eq!(found, json!({ "_entities": [{ "isbn": "0141439580" }] }));
 }
 
 /// Writes in the project's own words.

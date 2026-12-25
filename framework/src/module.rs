@@ -8,13 +8,15 @@
 
 use std::{
     any::{Any, type_name},
-    borrow::Cow,
     num::NonZeroU32,
     sync::Arc,
 };
 
 use anyhow::{Context as _, ensure};
-use async_graphql::{MergedObject, ObjectType, TypeName};
+use async_graphql::{
+    MergedObject, ObjectType,
+    registry::{MetaType, Registry},
+};
 use kernel::{
     Actor, AppError, Authorizer, ChangeRecords, Clock, Feature, FeatureFlags, JobHandler, JobKind,
     Jobs, ModuleAccess, Sweep, UserEraser,
@@ -29,7 +31,7 @@ use sqlx::migrate::Migrator;
 use users_contracts::UserDirectory;
 use utoipa_axum::router::OpenApiRouter;
 
-use crate::graphql::{Fields, ProjectRoots, Roots};
+use crate::graphql::{BuildSchema, FieldNames, Fields};
 
 /// One module of a project's, which its program lists with
 /// [`Bento::module`](crate::Bento::module).
@@ -321,14 +323,17 @@ pub trait Seed: Send + Sync {
 #[derive(Debug, Clone, Copy, Default, MergedObject)]
 pub struct NoFields();
 
-/// What a project's modules gave, but for the types of their GraphQL
-/// fields, which no other code has to know.
+/// What a project's modules gave.
 #[derive(Clone)]
 pub(crate) struct Plugged {
     /// Each module's routes.
     pub routes: Vec<OpenApiRouter>,
-    /// The modules' GraphQL fields.
-    pub roots: Arc<dyn Roots>,
+    /// Each module's fields of GraphQL's `Query`.
+    pub queries: Vec<Arc<dyn Fields>>,
+    /// Each module's fields of GraphQL's `Mutation`.
+    pub mutations: Vec<Arc<dyn Fields>>,
+    /// Makes the GraphQL schema that has them.
+    pub schema: BuildSchema,
     pub sweeps: Vec<ModuleSweep>,
     pub seeds: Vec<Arc<dyn Seed>>,
 }
@@ -348,171 +353,151 @@ pub(crate) struct Collected {
     pub job_handlers: Vec<(&'static str, ModuleHandlers)>,
     pub erasers: Vec<(&'static str, Arc<dyn UserEraser>)>,
     pub changes: Vec<(&'static str, Arc<dyn ChangeRecords>)>,
-    /// The names of the module's GraphQL fields.
-    pub fields: Vec<(&'static str, Fields)>,
+    pub fields: Vec<(&'static str, FieldNames)>,
 }
 
 /// What makes the [`Host`] of the module that it is given the name of.
-pub type Hosts<'a> = dyn Fn(&'static str) -> anyhow::Result<Host> + Send + Sync + 'a;
+pub(crate) type Hosts<'a> = dyn Fn(&'static str) -> anyhow::Result<Host> + Send + Sync + 'a;
 
-/// A project's modules, whatever their types.
-#[async_trait::async_trait]
-pub(crate) trait Project: Send + Sync {
-    /// What each declares, in the order of the project's list.
-    fn manifests(&self) -> Vec<Manifest>;
-
-    /// Builds them, in the same order.
-    async fn build(&self, hosts: &Hosts<'_>) -> anyhow::Result<(Plugged, Collected)>;
+/// A project's modules, in the order of its list.
+pub(crate) struct Project {
+    pub modules: Vec<Box<dyn AnyModule>>,
+    pub schema: BuildSchema,
 }
 
-#[async_trait::async_trait]
-impl<L: List> Project for L {
-    fn manifests(&self) -> Vec<Manifest> {
-        List::manifests(self)
+impl Project {
+    /// What each module declares.
+    pub fn manifests(&self) -> impl Iterator<Item = Manifest> {
+        self.modules.iter().map(|module| module.manifest())
     }
 
-    async fn build(&self, hosts: &Hosts<'_>) -> anyhow::Result<(Plugged, Collected)> {
-        let mut built = Vec::new();
-        let (query, mutation) = List::build(self, hosts, &mut built).await?;
-        let mut collected = Collected::default();
+    /// Builds the modules, one after the other.
+    pub async fn build(&self, hosts: &Hosts<'_>) -> anyhow::Result<(Plugged, Collected)> {
         let mut plugged = Plugged {
             routes: Vec::new(),
-            roots: Arc::new(ProjectRoots::new(query, mutation)),
+            queries: Vec::new(),
+            mutations: Vec::new(),
+            schema: self.schema,
             sweeps: Vec::new(),
             seeds: Vec::new(),
         };
-        for Built {
-            module,
-            fields,
-            routes,
-            plugs,
-        } in built
-        {
-            collected.fields.push((module, fields));
+        let mut collected = Collected::default();
+        let mut offered: Vec<Offer> = Vec::new();
+        for module in &self.modules {
+            let name = module.manifest().name;
+            let host = Host {
+                contracts: offered.clone(),
+                ..hosts(name)?
+            };
+            let Built {
+                routes,
+                query,
+                mutation,
+                fields,
+                plugs,
+            } = module
+                .build(host)
+                .await
+                .with_context(|| format!("building the {name} module"))?;
+            for offer in plugs.contracts {
+                ensure!(
+                    !offered.iter().any(|before| before.is_as(&offer)),
+                    "the {name} module offers {}, which it, or a module that is listed before \
+                     it, offers already",
+                    offer.name
+                );
+                offered.push(offer);
+            }
             plugged.routes.push(routes);
+            plugged.queries.push(query);
+            plugged.mutations.push(mutation);
             plugged
                 .sweeps
                 .extend(plugs.sweeps.into_iter().map(|(rows, sweep)| ModuleSweep {
-                    module,
+                    module: name,
                     rows,
                     sweep,
                 }));
             plugged.seeds.extend(plugs.seed);
+            collected.fields.push((name, fields));
             let handlers = plugs.job_handlers.into_iter();
             collected
                 .job_handlers
-                .extend(handlers.map(|handlers| (module, handlers)));
+                .extend(handlers.map(|handlers| (name, handlers)));
             collected
                 .erasers
-                .extend(plugs.user_eraser.map(|eraser| (module, eraser)));
+                .extend(plugs.user_eraser.map(|eraser| (name, eraser)));
             collected
                 .changes
-                .extend(plugs.change_records.map(|records| (module, records)));
+                .extend(plugs.change_records.map(|records| (name, records)));
         }
         Ok((plugged, collected))
     }
 }
 
-/// What one module gave, but for the types of its GraphQL fields.
-pub struct Built {
-    module: &'static str,
-    fields: Fields,
+/// A [`Module`], whatever its types.
+#[async_trait::async_trait]
+pub(crate) trait AnyModule: Send + Sync {
+    fn manifest(&self) -> Manifest;
+    async fn build(&self, host: Host) -> anyhow::Result<Built>;
+}
+
+/// The [`Parts`] of a module, whatever the types of its GraphQL fields.
+pub(crate) struct Built {
     routes: OpenApiRouter,
+    query: Arc<dyn Fields>,
+    mutation: Arc<dyn Fields>,
+    fields: FieldNames,
     plugs: Plugs,
+}
+
+#[async_trait::async_trait]
+impl<M: Module> AnyModule for M {
+    fn manifest(&self) -> Manifest {
+        Module::manifest(self)
+    }
+
+    async fn build(&self, host: Host) -> anyhow::Result<Built> {
+        let parts = Module::build(self, host).await?;
+        Ok(Built {
+            routes: parts.routes,
+            query: Arc::new(parts.query),
+            mutation: Arc::new(parts.mutation),
+            fields: FieldNames::of::<M::Query, M::Mutation>(),
+            plugs: parts.plugs,
+        })
+    }
 }
 
 /// A project's list of modules, as a type: `()`, then the list so far with
 /// one more, `((), Orders)`. async-graphql reads the fields of the roots off
-/// their types, so the list has to keep each module's.
-pub trait List: Send + Sync + 'static {
-    type Query: ObjectType + 'static;
-    type Mutation: ObjectType + 'static;
+/// their types, so the program has to name each module's. Nothing else about
+/// a module needs its type.
+pub trait List: 'static {
+    /// The types of each module's GraphQL fields, in the order of the list.
+    fn types() -> Vec<FieldTypes>;
+}
 
-    fn manifests(&self) -> Vec<Manifest>;
-
-    fn build(
-        &self,
-        hosts: &Hosts<'_>,
-        built: &mut Vec<Built>,
-    ) -> impl Future<Output = anyhow::Result<(Self::Query, Self::Mutation)>> + Send;
+/// The types of a module's GraphQL fields: each function enters one, and
+/// those that its fields need, in a schema's types.
+pub struct FieldTypes {
+    pub(crate) query: fn(&mut Registry) -> MetaType,
+    pub(crate) mutation: fn(&mut Registry) -> MetaType,
 }
 
 impl List for () {
-    type Query = NoFields;
-    type Mutation = NoFields;
-
-    fn manifests(&self) -> Vec<Manifest> {
+    fn types() -> Vec<FieldTypes> {
         Vec::new()
-    }
-
-    async fn build(
-        &self,
-        _: &Hosts<'_>,
-        _: &mut Vec<Built>,
-    ) -> anyhow::Result<(Self::Query, Self::Mutation)> {
-        Ok((NoFields(), NoFields()))
     }
 }
 
 impl<L: List, M: Module> List for (L, M) {
-    type Query = Both<L::Query, M::Query>;
-    type Mutation = Both<L::Mutation, M::Mutation>;
-
-    fn manifests(&self) -> Vec<Manifest> {
-        let mut manifests = self.0.manifests();
-        manifests.push(self.1.manifest());
-        manifests
-    }
-
-    async fn build(
-        &self,
-        hosts: &Hosts<'_>,
-        built: &mut Vec<Built>,
-    ) -> anyhow::Result<(Self::Query, Self::Mutation)> {
-        let (query, mutation) = self.0.build(hosts, built).await?;
-        let module = self.1.manifest().name;
-        let mut offered: Vec<Offer> = built
-            .iter()
-            .flat_map(|before| before.plugs.contracts.iter().cloned())
-            .collect();
-        let host = Host {
-            contracts: offered.clone(),
-            ..hosts(module)?
-        };
-        let parts = self
-            .1
-            .build(host)
-            .await
-            .with_context(|| format!("building the {module} module"))?;
-        for offer in &parts.plugs.contracts {
-            ensure!(
-                !offered.iter().any(|before| before.is_as(offer)),
-                "the {module} module offers {}, which it, or a module that is listed before it, \
-                 offers already",
-                offer.name
-            );
-            offered.push(offer.clone());
-        }
-        built.push(Built {
-            module,
-            fields: Fields::of::<M::Query, M::Mutation>(),
-            routes: parts.routes,
-            plugs: parts.plugs,
+    fn types() -> Vec<FieldTypes> {
+        let mut types = L::types();
+        types.push(FieldTypes {
+            query: Registry::create_fake_output_type::<M::Query>,
+            mutation: Registry::create_fake_output_type::<M::Mutation>,
         });
-        Ok((Both(query, parts.query), Both(mutation, parts.mutation)))
-    }
-}
-
-/// The GraphQL fields of `A`, then those of `B`.
-#[derive(MergedObject)]
-#[graphql(name_type)]
-pub struct Both<A: ObjectType, B: ObjectType>(A, B);
-
-/// async-graphql refuses two types of one name in a schema, so each pair is
-/// named after what it holds. The schema does not show it: the names of the
-/// roots are `Query` and `Mutation`.
-impl<A: ObjectType, B: ObjectType> TypeName for Both<A, B> {
-    fn type_name() -> Cow<'static, str> {
-        Cow::Owned(format!("Both_{}_{}", A::type_name(), B::type_name()))
+        types
     }
 }

@@ -1,7 +1,7 @@
 //! A project's program: what it is called, which modules it adds to the
 //! framework's, and what it answers in the framework's place (ADR 0134).
 
-use std::{collections::BTreeSet, pin::Pin, sync::Arc};
+use std::{collections::BTreeSet, marker::PhantomData, pin::Pin, sync::Arc};
 
 use access_domain::Catalog;
 use anyhow::{Context as _, bail, ensure};
@@ -20,7 +20,8 @@ use sqlx::migrate::Migrator;
 
 use crate::{
     RouteLimit,
-    module::{List, Manifest, Module, Project},
+    graphql::schema_of,
+    module::{AnyModule, List, Manifest, Module, Project},
     modules,
 };
 
@@ -46,7 +47,9 @@ use crate::{
 #[must_use = "a program does nothing until it is built and run"]
 pub struct Bento<Modules = ()> {
     hooks: Hooks,
-    modules: Modules,
+    modules: Vec<Box<dyn AnyModule>>,
+    /// Their types, for GraphQL.
+    list: PhantomData<fn() -> Modules>,
 }
 
 /// Makes something of the project's, from its settings.
@@ -115,7 +118,8 @@ impl Bento {
                 identity_mailer: None,
                 router: None,
             },
-            modules: (),
+            modules: Vec::new(),
+            list: PhantomData,
         }
     }
 }
@@ -124,10 +128,12 @@ impl<Modules: List> Bento<Modules> {
     /// Adds a module of the project's. What modules have in common, such as
     /// migrations and the erasure of a user's data, runs in the order of
     /// this list, after the framework's own.
-    pub fn module<M: Module>(self, module: M) -> Bento<(Modules, M)> {
+    pub fn module<M: Module>(mut self, module: M) -> Bento<(Modules, M)> {
+        self.modules.push(Box::new(module));
         Bento {
             hooks: self.hooks,
-            modules: (self.modules, module),
+            modules: self.modules,
+            list: PhantomData,
         }
     }
 
@@ -236,7 +242,10 @@ impl<Modules: List> Bento<Modules> {
     pub fn build(self) -> Program {
         Program {
             hooks: self.hooks,
-            project: Box::new(self.modules),
+            project: Project {
+                modules: self.modules,
+                schema: schema_of::<Modules>,
+            },
         }
     }
 }
@@ -248,7 +257,7 @@ impl<Modules: List> Bento<Modules> {
 /// [in memory]: Self::in_memory
 pub struct Program {
     pub(crate) hooks: Hooks,
-    pub(crate) project: Box<dyn Project>,
+    pub(crate) project: Project,
 }
 
 impl Program {

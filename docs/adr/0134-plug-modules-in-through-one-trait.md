@@ -46,6 +46,7 @@ That record sketched the trait, and tried it in a scratch folder. It left open w
 
 - But for the root `Cargo.toml`, a project's own code and Bento's no longer share a file.
 - What a module needs to be whole is in one file. A kind of job without a handler, a name or a field that another module has, and a missing contract each stop the start, with a message that says what to do.
+- A program can have a hundred modules of its own, which a test makes sure of. The limit is rustc's: async-graphql reads the fields of `Query` and `Mutation` off their types, so the list of modules is a type, and those may nest 128 deep.
 - `framework` has an interface to keep, though nobody outside this repository depends on it yet. A new hook breaks no project: `Manifest` and `Parts` are filled through functions, `Host` can gain a field, and a method of `Module` can have a default. Changing one, or taking it away, breaks them all.
 - Two modules of a project's cannot each need the other, since only one of them can come first. Some of Bento's own do, and are wired by hand.
 - A built-in policy that moves to another module is written again only once its new module's revision is no lower than the old one's. In the same way, a project that had raised `BUILT_INS_REVISION` starts each module at that number: at a lower one, the next start takes the policies that it finds stored for a newer release's, and leaves them as they are.
