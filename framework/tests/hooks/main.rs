@@ -277,6 +277,31 @@ async fn a_module_uses_what_one_listed_before_it_offers() {
     assert_eq!(counted, json!({ "booksOnLoan": 1 }));
 }
 
+/// The module that sends books by courier, whom it reaches over TLS with
+/// what rustls takes for the process's own cryptography.
+struct Couriers;
+
+impl Module for Couriers {
+    type Query = NoFields;
+    type Mutation = NoFields;
+
+    fn manifest(&self) -> Manifest {
+        Manifest::new("couriers")
+    }
+
+    async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+        // It panics where the process has set none, since two are compiled in.
+        let _client = rustls::ClientConfig::builder();
+        Ok(Parts::new(OpenApiRouter::new(), NoFields(), NoFields()))
+    }
+}
+
+/// `bento routes` builds the modules as this does.
+#[tokio::test]
+async fn a_module_may_make_a_tls_client_wherever_it_is_built() {
+    start(&a_program().module(Couriers).build()).await;
+}
+
 /// The module that loans books too, or says so, as often as this.
 struct Rival(usize);
 

@@ -67,6 +67,7 @@ use crate::{
         identity::{AccessPrincipalGrants, NotificationsEmailOutbox, UsersAccounts},
         users::IdentityUserSessions,
     },
+    commands::choose_crypto_provider,
     features::CountedFlags,
     graphql,
     invoked_as::invoked_as,
@@ -570,6 +571,7 @@ impl Program {
     /// not start, as when the settings name an identity provider that
     /// cannot be reached.
     pub async fn in_memory(&self, with: InMemory) -> anyhow::Result<Modules> {
+        choose_crypto_provider();
         let InMemory {
             settings,
             email,

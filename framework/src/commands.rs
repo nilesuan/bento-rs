@@ -61,7 +61,7 @@ use platform::{
     resources::Resources,
     telemetry::{self, LogOutput},
 };
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{net::TcpListener, runtime::Runtime, sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
 use crate::{
@@ -237,13 +237,8 @@ pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
     let config =
         Config::from_env(service.name, &program.module_names()).context("reading configuration")?;
 
-    // Two crypto providers for rustls are compiled in: ring, which sqlx and
-    // lettre use, and aws-lc-rs, which the S3 client uses. Each of those
-    // names its own, but the Redis client asks rustls for the process's
-    // default, which rustls cannot choose between two. This makes it
-    // aws-lc-rs. It fails only if a default is already set. It comes first
-    // because telemetry's exporters connect with rustls too.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // It comes first because telemetry's exporters connect with rustls too.
+    choose_crypto_provider();
 
     // Telemetry starts before the async runtime, so that every thread of it
     // reports errors, and stops after it, so that what was recorded until
@@ -260,14 +255,29 @@ pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
         commit = service.commit.unwrap_or("unknown"),
         "starting"
     );
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("starting the async runtime")?;
+    let runtime = runtime()?;
     let result = runtime.block_on(run_with(program, command, &config));
     drop(runtime);
     drop(telemetry);
     result
+}
+
+/// Makes aws-lc-rs the process's crypto provider for rustls, unless one is
+/// set already. Two are compiled in: ring, which sqlx and lettre use, and
+/// aws-lc-rs, which the S3 client uses. Each of those names its own, but the
+/// Redis client asks rustls for the process's default, as a client that a
+/// project's module makes may, and rustls panics rather than choose between
+/// two. So this runs before anything of a project's is made, in tests too.
+pub(crate) fn choose_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
+/// The runtime that every command does its work on.
+fn runtime() -> anyhow::Result<Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")
 }
 
 async fn run_with(program: &Program, command: Command, config: &Config) -> anyhow::Result<()> {
@@ -886,18 +896,14 @@ async fn serve(
 /// project's modules are built with: one that is missing, or wrong, stops it
 /// too.
 fn list_routes(program: &Program) -> anyhow::Result<()> {
-    let modules = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .context("starting the async runtime")?
-        .block_on(program.in_memory(InMemory {
-            settings: Settings {
-                environment: Environment::process(),
-                ..Settings::for_tests()
-            },
-            email: Arc::new(RefusingEmailSender),
-            ..InMemory::default()
-        }))?;
+    let modules = runtime()?.block_on(program.in_memory(InMemory {
+        settings: Settings {
+            environment: Environment::process(),
+            ..Settings::for_tests()
+        },
+        email: Arc::new(RefusingEmailSender),
+        ..InMemory::default()
+    }))?;
     print!("{}", routes(&modules));
     Ok(())
 }
@@ -1244,6 +1250,32 @@ mod tests {
             format!("{err:#}"),
             "building the keyed module: missing required environment variable KEYED_API_KEY"
         );
+    }
+
+    /// A module that blocks its thread while it is built, as a client that
+    /// is not async does. Tokio panics at that but on a runtime with threads
+    /// to spare.
+    struct Blocks;
+
+    impl Module for Blocks {
+        type Query = NoFields;
+        type Mutation = NoFields;
+
+        fn manifest(&self) -> Manifest {
+            Manifest::new("blocks")
+        }
+
+        async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+            tokio::task::block_in_place(|| {});
+            Ok(Parts::new(OpenApiRouter::new(), NoFields(), NoFields()))
+        }
+    }
+
+    #[test]
+    fn listing_the_routes_builds_the_modules_on_the_runtime_that_serving_does() {
+        let program = program().module(Blocks).build();
+
+        list_routes(&program).unwrap();
     }
 
     #[test]

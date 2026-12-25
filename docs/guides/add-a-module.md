@@ -94,7 +94,7 @@ impl Module for Billing {
 ```
 
 - `manifest()` says what the module declares. Its name gives it a database and a cache of its own once a setting names one: `BILLING_DATABASE_URL`, `BILLING_CACHE_URL`. What is not listed there does not exist for the rest: policies cannot name billing's actions, and its tables are not made.
-- `build(host)` builds the module with what `Host` holds, and returns its API and what else it has for the framework. There is no database in tests, nor for `bento routes`: the module then keeps everything in memory.
+- `build(host)` builds the module with what `Host` holds, and returns its API and what else it has for the framework. There is no database in tests, nor for `bento routes`: the module then keeps everything in memory. Each command builds the modules, `bento grant-role` too, so `build` reaches no service: a client of one connects at its first use.
 
 The command added billing to each of these too. Add a module that you write by hand to the same places:
 

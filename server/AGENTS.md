@@ -43,7 +43,7 @@ tests/support/         what the tests that run the binary share: a database of t
 - **No business rule lives here.** `server` names, chooses, wires and translates.
 - **Each of the project's modules has a file in `src/`**, which implements `framework::Module` for it, and a `mod` and a `.module(…)` line in `src/lib.rs`: `cargo xtask new-module` writes them. The file has:
   - `manifest()`: what the module declares, its `MODULE_ACCESS`, `FEATURES`, `JOBS` and `MIGRATOR`. Nothing knows of one that is left out: policies may not name its actions, or its tables are never made;
-  - `build(host)`: its adapters, on Postgres where `host.database` is `Some`, and in memory where it is `None`, as in tests and for `routes`; its use cases; and its `Parts`: the API, and the hooks that it uses;
+  - `build(host)`: its adapters, on Postgres where `host.database` is `Some`, and in memory where it is `None`, as in tests and for `routes`; its use cases; and its `Parts`: the API, and the hooks that it uses. It reaches no service, since every command that uses the modules builds them;
   - its bridges: a port of its own answered with a contract, `host.users`, `host.notifier` or that of another module of the project's (`host.contract`). A bridge translates and delegates, nothing more, and is tested there, against the module it calls.
 - **`src/` names no crate of Bento's own modules**, only what `framework` passes on of them: `cargo xtask architecture` refuses one. The tests may name any.
 - **A module that keeps users' data gives its `UserEraser`** (`Parts::user_eraser`, [ADR 0042](../docs/adr/0042-erase-a-user-in-every-module.md)). Only `tests/api/erasure.rs` would notice a module that gives none, and only for the data it creates: add yours to it.

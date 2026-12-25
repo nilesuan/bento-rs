@@ -46,8 +46,10 @@ pub trait Module: Send + Sync + 'static {
     /// however often it is asked.
     fn manifest(&self) -> Manifest;
 
-    /// Builds the module, as every command that uses the modules starts.
-    /// An error stops the command. Write it as an `async fn`.
+    /// Builds the module, as every command that uses the modules starts,
+    /// those that repair who may do what among them: so have it reach no
+    /// service, whose outage would stop them too. An error stops the
+    /// command. Write it as an `async fn`.
     fn build(
         &self,
         host: Host,
