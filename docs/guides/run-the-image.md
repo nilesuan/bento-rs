@@ -68,11 +68,14 @@ Without a volume, `/data/files` is part of the read-only root, so `serve` and `w
 
 One-off commands run with the same settings, and need no volume but the file of Postgres's certificates, where a database URL names one: `docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --env-file prod.env "$IMAGE@sha256:<digest>" migrate`. Where `migrate` connects as a role of its own ([two database roles](../product/build-and-deployment.md#two-database-roles)), give it, and `migrations`, which reads what it wrote, an env file of its own instead, with that role's database URLs, which are all the two need; the other one-off commands keep the instances' settings, `DATABASE_RUN_MIGRATIONS=false` among them.
 
+**To remove it,** delete the container, then its image, and the volume that holds the uploaded files: `docker rm --force <container>`, `docker image rm "$IMAGE@sha256:<digest>"` and `docker volume rm bento-files`. What it kept in Postgres stays there, in a schema for each module.
+
 Checked on 2026-12-05 with Docker's defaults:
 
 - **The server:** it ran with the settings above and a volume, answered 200 on `/health/live` and `/health/ready`, and left nothing in the volume.
 - **`serve` and `work`, without a volume:** each stopped at once, with `FILES_LOCAL_DIR /data/files cannot be written` and "Read-only file system (os error 30)".
 - **One-off commands, without a volume:** `migrate` applied the migrations, and `grant-role` got through startup to its own error.
+- **Removing it,** on 2026-12-25, with a small image in place of Bento's: the container, the image and the volume were gone.
 - **Not checked:** AppArmor and SELinux hosts.
 
 ## 3. Run it in Kubernetes
