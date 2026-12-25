@@ -8,7 +8,7 @@
 
 Two checks of `cargo xtask architecture`, which `cargo test` runs, read the working tree, untracked files included. The one of the instruction files always does, since that is what an agent reads ([ADR 0031](0031-instructions-per-folder.md)). The one of the Markdown links does where git cannot list the files ([ADR 0089](0089-check-that-markdown-links-resolve.md)). Both passed over `.git`, `target`, `node_modules` and other checkouts, and reported any other folder that they could not read.
 
-`data`, at the root, is where a server that runs from the checkout keeps what people upload: `FILES_LOCAL_DIR` is `data/files` unless it is set. Git ignores it. Since #415, only the server's user can enter the folders that the server makes there, and the [guide](../guides/run-the-image.md#2-run-it-with-docker) has a directory that is mounted in the container belong to user 65532, with mode 700. Where that directory is in the checkout, the first check failed for whoever else ran it, as the second would without git, and said to make the folder readable, or to remove it.
+`data`, at the root, is where a server that runs from the checkout keeps what people upload: `FILES_LOCAL_DIR` is `data/files` unless it is set. Git ignores it. Since #415, only the server's user can enter the folders that the server makes there, and the [guide](../guides/run-the-image.md#2-run-it-with-docker) has a directory that is mounted in the container belong to user 65532, with mode 700. Where that directory is in the checkout, the first check failed for whoever else ran it, and said to make the folder readable, or to remove it. The second walked the same folders where git cannot list the files.
 
 Alternatives:
 

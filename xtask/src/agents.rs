@@ -552,6 +552,7 @@ mod tests {
         fixture.write(".github/AGENTS.md", "workflows");
         fixture.write("modules/data/AGENTS.md", "a module");
         fixture.write("target/debug/AGENTS.md", "build output");
+        fixture.write("docs/site/node_modules/AGENTS.md", "a package");
         fixture.write("data/files/AGENTS.md", "an upload");
         fixture.write(".claude/worktrees/other/.git", "gitdir: elsewhere");
         fixture.write(".claude/worktrees/other/AGENTS.md", "another checkout");
