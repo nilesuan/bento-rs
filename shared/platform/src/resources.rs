@@ -10,7 +10,7 @@ use std::{
 
 use redis::RedisError;
 use sqlx::PgPool;
-use tokio::task::JoinSet;
+use tokio::task::{self, JoinSet};
 use tracing::instrument::WithSubscriber as _;
 
 use crate::{
@@ -415,19 +415,7 @@ impl Resources {
                 let id = keepers.spawn(keeper.with_current_subscriber()).id();
                 variables.insert(id, variable);
             }
-            // Each runs as long as the process: only a panic ends one.
-            while let Some(ended) = keepers.join_next_with_id().await {
-                let (id, error) = match ended {
-                    Ok((id, ())) => (id, None),
-                    Err(err) => (err.id(), Some(err)),
-                };
-                tracing::error!(
-                    pool = variables.get(&id).map_or("", String::as_str),
-                    error = error.as_ref().map(tracing::field::display),
-                    "the task that keeps the pool's connections open has ended: the pool keeps \
-                     none open from now on, until the process restarts"
-                );
-            }
+            say_each_end(keepers, &variables).await;
         }
     }
 
@@ -514,6 +502,24 @@ fn say_closed(variable: &str, closed: u32) {
             "idle connections of the pool gave no answer within 5 seconds, as when Postgres has \
              restarted or failed over, or the network to it is down: they are closed, and the \
              pool opens others in their place at once, or warns that it cannot"
+        );
+    }
+}
+
+/// Waits for each task of `keepers` to end, and logs each end, naming its
+/// pool by its variable in `variables`: each runs as long as the process,
+/// and only a panic ends one. Dropped, it ends them.
+async fn say_each_end(mut keepers: JoinSet<()>, variables: &HashMap<task::Id, String>) {
+    while let Some(ended) = keepers.join_next_with_id().await {
+        let (id, error) = match ended {
+            Ok((id, ())) => (id, None),
+            Err(err) => (err.id(), Some(err)),
+        };
+        tracing::error!(
+            pool = variables.get(&id).map_or("", String::as_str),
+            error = error.as_ref().map(tracing::field::display),
+            "the task that keeps the pool's connections open has ended: the pool keeps none open \
+             from now on, until the process restarts"
         );
     }
 }
@@ -1052,6 +1058,31 @@ mod tests {
 
             assert_eq!(answer.expect("the server's answer"), "value");
         }
+    }
+
+    /// The end of a keeper's task is logged, with its pool's variable, since
+    /// the pool keeps none open from then on (ADR 0136).
+    #[tokio::test]
+    async fn the_end_of_a_keepers_task_is_logged() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let logged = crate::database::tests::Logged::of("platform::resources");
+        let mut keepers = JoinSet::new();
+        let id = keepers.spawn(async { panic!("the keeper's own") }).id();
+        let variables = HashMap::from([(id, "ORDERS_DATABASE_URL".to_owned())]);
+
+        say_each_end(keepers, &variables)
+            .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+            .await;
+
+        let lines = logged.take();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(
+            lines[0].starts_with("ERROR")
+                && lines[0].contains(r#"pool="ORDERS_DATABASE_URL""#)
+                && lines[0].contains("panicked with message \"the keeper's own\""),
+            "{lines:#?}"
+        );
     }
 
     // In a module named after the service it needs, which CI selects it by
@@ -1656,6 +1687,25 @@ mod tests {
                     .all(|two| two[1] - two[0] >= apart - Duration::from_millis(100)),
                 "closed apart: {closed_after:?}"
             );
+        }
+
+        /// Opening fails where the pool holds fewer than its minimum as it
+        /// ends, though each connection opened: here, each closes as it goes
+        /// back, as one does that has lived its time. The keeper then warns,
+        /// rather than say that the pool holds its minimum again.
+        #[tokio::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn opening_fails_where_the_pool_holds_fewer_than_its_minimum_as_it_ends() {
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+            let size = NonZeroU32::new(3).expect("3 is not 0");
+            let at_once = Retiring::new(Duration::ZERO, Duration::ZERO);
+            let pool = database::pool_retiring(&url, size, 3, at_once).expect("a pool");
+
+            let (closed, opened) = database::open_minimum_closing(&pool, 3).await;
+
+            assert_eq!(closed, 0, "none was idle");
+            let (held, _) = opened.expect_err("each closed as it went back");
+            assert_eq!((held, pool.size()), (0, 0));
         }
 
         /// A pass of the keeper on a runtime that a flood keeps busy, whose

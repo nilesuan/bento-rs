@@ -390,13 +390,16 @@ impl Retiring {
 /// each within the time that a request waits for one, and lends each as
 /// soon as it is open (ADR 0136): as `serve` starts, before readiness says
 /// yes, since a pool opens none by itself, and a flood can leave it no time
-/// to later; and every [`KEEP_EVERY`] while it runs. Fails with the first
-/// that does not open, or where requests give connections back as fast as
-/// it tries to open others, and says how many the pool held then. Within
-/// that time, sqlx tries again where Postgres refuses the connection, or
-/// answers that it is starting or takes no more connections. So, while
-/// Postgres takes none, this holds one place of the pool, for that time at
-/// most, and leaves the others to requests.
+/// to later; and every [`KEEP_EVERY`] while it runs. Within that time, sqlx
+/// tries again where Postgres refuses the connection, or answers that it is
+/// starting or takes no more connections. So, while Postgres takes none,
+/// this holds one place of the pool, for that time at most, and leaves the
+/// others to requests.
+///
+/// Fails with the first that does not open, or where the pool holds fewer
+/// than `minimum` as it ends, as where connections close, or requests give
+/// them back to be lent again, as fast as it opens others; and says how many
+/// the pool held then.
 ///
 /// The pool lends an idle connection before it opens one. So, as each
 /// starts to open, this takes the idle ones, and once it has started, asks
@@ -428,7 +431,8 @@ pub(crate) async fn open_minimum_closing(
         Ok(()) if held < minimum => Err((
             held,
             sqlx::Error::Io(io::Error::other(
-                "requests gave connections back as fast as it tried to open others",
+                "connections closed, or requests gave them back to be lent again, as fast as it \
+                 opened others",
             )),
         )),
         Ok(()) => Ok(()),
