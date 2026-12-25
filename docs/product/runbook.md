@@ -18,7 +18,7 @@ None of these procedures, written from the code at `c615b15`, has been exercised
 
 RB-01 to RB-10 follow, each with its trigger. RB-07 is urgent, and so are RB-06 when every email fails, and RB-10. RB-01, RB-02 and RB-09 are planned, and RB-03 and RB-04 only diagnose.
 
-The commands are for 0.1.0 on Docker. In development, use `cargo run -p server -- <command>`. C-SERVE, C-WORK and C-CLI are the [C4 model](c4.md)'s `bento serve`, `bento work` and one-off commands. No alerts ship ([observability plan](observability-plan.md)). For a suspected security incident, start with [Cybersecurity procedure selection](#cybersecurity-procedure-selection). The owner is the project's operator, and the Maintainer in the template. Backup: Unknown.
+The commands are for 0.3.0 on Docker. In development, use `cargo run -p server -- <command>`. C-SERVE, C-WORK and C-CLI are the [C4 model](c4.md)'s `bento serve`, `bento work` and one-off commands. No alerts ship ([observability plan](observability-plan.md)). For a suspected security incident, start with [Cybersecurity procedure selection](#cybersecurity-procedure-selection). The owner is the project's operator, and the Maintainer in the template. Backup: Unknown.
 
 ## Prerequisites and safety boundaries
 
