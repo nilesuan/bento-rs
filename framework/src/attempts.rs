@@ -138,7 +138,7 @@ pub async fn check_attempt_script(cache_server: Option<&RedisCache>) -> Result<(
 /// An [`AttemptLimiter`] that counts what it refuses, by flow: the
 /// `identity.attempts.refused` metric. Never the address or the account.
 /// It counts each refusal, which the identity module logs once in a while
-/// for each flow (ADR 0135).
+/// for each flow (ADR 0137).
 pub struct CountedAttempts {
     inner: Arc<dyn AttemptLimiter>,
     refused: Counter<u64>,
@@ -247,7 +247,7 @@ mod tests {
     }
 
     /// Each refusal of a flood, which the identity module logs once in a
-    /// while for each flow (ADR 0135), is counted.
+    /// while for each flow (ADR 0137), is counted.
     #[tokio::test]
     async fn every_refusal_is_counted_by_flow() {
         let exporter = InMemoryMetricExporter::default();

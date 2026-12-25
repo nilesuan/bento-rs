@@ -5,7 +5,7 @@
 - Amends [0017](0017-observability.md): a refresh token used twice, a refused sign-in and a denial are recorded
 - Amends [0071](0071-ask-about-each-item-a-list-returns.md): `PolicyAuthorizer` decides a whole page with one read of the policies in `first_denied`, which `authorize_each` asks, no longer in an `authorize_each` of its own
 - Amends [0080](0080-check-that-use-cases-authorize.md): so `PolicyAuthorizer` names its exception for `decide` and `first_denied`
-- Amended by [0135](0135-log-refused-attempts-once-every-5-seconds-for-each-flow.md): of the events that its last consequence leaves as they were, `too many attempts: refused` is now logged once every 5 seconds at most for each flow
+- Amended by [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md): of the events that its last consequence leaves as they were, `too many attempts: refused` is now logged once every 5 seconds at most for each flow
 
 ## Context
 

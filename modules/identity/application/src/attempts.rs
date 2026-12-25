@@ -115,7 +115,7 @@ impl Attempts {
     ///
     /// A refusal is logged once in [`LOG_EVERY`] at most for each flow:
     /// whoever is refused decides how often, but not how much is logged
-    /// (ADR 0135). The limiter's own count, `identity.attempts.refused` in
+    /// (ADR 0137). The limiter's own count, `identity.attempts.refused` in
     /// `framework`, counts each.
     pub(crate) async fn count(
         &self,
