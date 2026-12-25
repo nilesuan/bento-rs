@@ -168,7 +168,7 @@ impl Decision {
 }
 
 /// Decides what callers may do. The access module implements it with
-/// IAM-style policies; `server` gives the implementation to every module.
+/// IAM-style policies; `framework` gives the implementation to every module.
 ///
 /// Implementations must allow [`Actor::system`] everything, and must deny
 /// anything their policies do not allow.
@@ -204,7 +204,7 @@ pub trait Authorizer: Send + Sync {
     /// Told of each request of `actor`'s that a method below refuses, once,
     /// whatever the caller is told: a 401, a 403, or an error that hides
     /// what the request acts on, or that it does not exist. It does nothing
-    /// by default; `server`'s implementation counts them (ADR 0133).
+    /// by default; `framework`'s implementation counts them (ADR 0133).
     ///
     /// It is not told of a question whose answer only chooses that error,
     /// such as whether the caller may read what they may not change.

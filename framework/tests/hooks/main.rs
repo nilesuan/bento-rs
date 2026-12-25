@@ -233,8 +233,8 @@ async fn a_module_uses_what_one_listed_before_it_offers() {
     assert_eq!(counted, json!({ "booksOnLoan": 1 }));
 }
 
-/// The module that loans books too, or says so.
-struct Rival;
+/// The module that loans books too, or says so, as often as this.
+struct Rival(usize);
 
 impl Module for Rival {
     type Query = NoFields;
@@ -245,16 +245,22 @@ impl Module for Rival {
     }
 
     async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
-        let parts = Parts::new(OpenApiRouter::new(), NoFields(), NoFields());
-        Ok(parts.contract::<dyn BooksOnLoan>(Arc::new(Shelf::default())))
+        let mut parts = Parts::new(OpenApiRouter::new(), NoFields(), NoFields());
+        for _ in 0..self.0 {
+            parts = parts.contract::<dyn BooksOnLoan>(Arc::new(Shelf::default()));
+        }
+        Ok(parts)
     }
 }
 
 #[tokio::test]
-async fn a_contract_that_nobody_offers_before_or_two_offer_stops_the_start() {
+async fn a_contract_that_nobody_offers_before_or_is_offered_twice_stops_the_start() {
     let loans = Loans::default;
     let too_late = a_program().module(Counter).module(loans()).build();
-    let twice = a_program().module(loans()).module(Rival).build();
+    let by_two = a_program().module(loans()).module(Rival(1)).build();
+    let by_one = a_program().module(Rival(2)).build();
+    let twice = "the rival module offers dyn hooks::library::BooksOnLoan, which it, or a module \
+                 that is listed before it, offers already";
 
     for (program, reason) in [
         (
@@ -262,11 +268,8 @@ async fn a_contract_that_nobody_offers_before_or_two_offer_stops_the_start() {
             "building the counter module: no module that is listed before this one offers dyn \
              hooks::library::BooksOnLoan: list the one that does first",
         ),
-        (
-            twice,
-            "the rival module offers dyn hooks::library::BooksOnLoan, which a module listed \
-             before it offers too",
-        ),
+        (by_two, twice),
+        (by_one, twice),
     ] {
         let err = try_start(&program, &[]).await.err();
         let said = format!("{:#}", err.expect("it does not start"));

@@ -2,7 +2,7 @@
 //!
 //! Other modules queue messages through the public contract
 //! ([`NotifierService`]), and a job sends each one ([`SendEmail`]).
-//! `server` runs [`RequeueOverdueEmails`] and [`DeleteOldNotifications`] on
+//! `framework` runs [`RequeueOverdueEmails`] and [`DeleteOldNotifications`] on
 //! timers, and exports what [`MeasureOutbox`] says as metrics.
 //! [`EraseRecipient`] erases a deleted user's emails.
 
@@ -58,13 +58,13 @@ impl NotificationsUseCases {
         }
     }
 
-    /// What runs each kind of the module's jobs. `server` gives them to the
+    /// What runs each kind of the module's jobs. `framework` gives them to the
     /// worker.
     pub fn job_handlers(&self) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
         vec![(SEND_EMAIL, Arc::new(self.send_email.clone()))]
     }
 
-    /// What erases a deleted user's data in the module: `server` gives it
+    /// What erases a deleted user's data in the module: `framework` gives it
     /// to the users module (ADR 0042).
     pub fn user_eraser(&self) -> Arc<dyn UserEraser> {
         Arc::new(self.erase_recipient.clone())

@@ -7,7 +7,7 @@ use access_domain::{
 use async_trait::async_trait;
 use kernel::{AccessRequest, Actor, AppError, Authorizer, Clock, Decision, SecondsFormat};
 
-/// The access module's [`Authorizer`], which `server` gives to every module.
+/// The access module's [`Authorizer`], which `framework` gives to every module.
 ///
 /// It evaluates the policies that apply to the caller the way AWS IAM does:
 /// everything is denied unless a statement allows it, and a statement that

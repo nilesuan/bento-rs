@@ -235,7 +235,7 @@ async fn charge(&self, id: OrderId, amount: Money) -> Result<Receipt, AppError> 
   - **`details` keeps the whole error in the logs**, code and causes included: its kind, code and message, and each cause's message. JSON logs and OpenTelemetry keep only an error value's message.
   - **Log the `AppError`, `?err`, never `?` of its cause, nor of a database error that you have not made an `AppError` of yet.** An `AppError`'s `Debug` prints each cause's message, never the cause's own `Debug`, which may hold what no log may: sqlx's prints Postgres's detail, which quotes the row that broke a unique, check or not-null constraint, such as `Key (email)=(ada@example.com) already exists.` A message that quotes an input, such as Postgres's `invalid input syntax for type uuid: "…"`, is still logged as it is ([KI-18](../product/known-issues.md)).
 
-**Metrics** come from OpenTelemetry's API, which inner layers may not use (the architecture test says so). Count where the I/O is: in an adapter, or in `server` from what a use case returns, as `server/src/jobs.rs` times each try of a job by its outcome.
+**Metrics** come from OpenTelemetry's API, which inner layers may not use (the architecture test says so). Count where the I/O is: in an adapter, or in the module's file in `server/src/`, from what a use case returns, as `framework/src/jobs.rs` times each try of a job by its outcome.
 
 ```rust
 use opentelemetry::{KeyValue, global};

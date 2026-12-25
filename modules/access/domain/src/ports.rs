@@ -279,7 +279,7 @@ pub struct CallerPolicies {
 /// Tells the access module which principals exist, so that roles, groups
 /// and policies are only given to real ones. In the server, the users module
 /// answers for users and the identity module for service accounts, through
-/// a bridge (`server/src/bridges/access.rs`).
+/// a bridge (`framework/src/bridges/access.rs`).
 #[async_trait]
 pub trait KnownPrincipals: Send + Sync {
     /// The principal with this id, if a user or a service account has it.

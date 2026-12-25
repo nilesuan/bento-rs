@@ -29,7 +29,7 @@ pub enum AttemptFlow {
     EmailVerification,
     /// Exchanging a client secret for an access token: a database read.
     ClientCredentials,
-    /// Any request to the API, which `server` counts against its limits on
+    /// Any request to the API, which `framework` counts against its limits on
     /// requests, with keys of its own ([`AttemptKeys::requests_by`] and
     /// [`AttemptKeys::requests_from`]), not identity's use cases (ADR 0084).
     Request,
@@ -96,7 +96,7 @@ impl fmt::Debug for AttemptKey {
 /// A plain hash would hide nothing: there are only 2³² IPv4 addresses,
 /// and a list of emails is easily had, so anyone who could read the store
 /// could hash them all and match. Every instance of the server must make
-/// the same keys, or each counts apart: `server` derives them from
+/// the same keys, or each counts apart: `framework` derives them from
 /// `AUTH_ATTEMPTS_KEY`, or, while it is unset, from the secret that signs
 /// access tokens, which they all share (ADR 0085).
 #[derive(Clone)]

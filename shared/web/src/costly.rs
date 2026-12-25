@@ -18,13 +18,13 @@ use crate::graphql_error;
 /// those writes many times, past a rate limit that counts requests. Over
 /// REST, each request already makes one call.
 ///
-/// Put it on the field: `#[graphql(guard = "Costly")]`. `server` gives
+/// Put it on the field: `#[graphql(guard = "Costly")]`. `framework` gives
 /// every `POST /graphql` request its own [`CostlyCalls`]. A guarded field
 /// run without one fails, so no other way of running the schema skips the
 /// limit.
 pub struct Costly;
 
-/// Whether an HTTP request has run its one costly field. `server` puts a
+/// Whether an HTTP request has run its one costly field. `framework` puts a
 /// new one in the data of every operation of a request, so a batch's
 /// operations share it.
 #[derive(Debug, Clone, Default)]

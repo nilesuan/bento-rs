@@ -186,7 +186,7 @@ impl NewJob {
     }
 }
 
-/// Queues jobs. The jobs module implements it, and `server` gives the
+/// Queues jobs. The jobs module implements it, and `framework` gives the
 /// implementation to every module that queues jobs.
 ///
 /// Queue a job once the change it follows is saved: modules keep their data
@@ -287,7 +287,7 @@ impl Job {
 }
 
 /// Runs the jobs of one kind. A module implements it in its application
-/// layer, and `server` gives each handler, with its kind, to the worker.
+/// layer, and `framework` gives each handler, with its kind, to the worker.
 #[async_trait]
 pub trait JobHandler: Send + Sync {
     /// Runs `job`, as the system: a handler that calls use cases passes

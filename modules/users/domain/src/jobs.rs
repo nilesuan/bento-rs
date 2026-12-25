@@ -15,5 +15,5 @@ pub const ERASE_USER_DATA: JobKind = JobKind::new("users:EraseUserData")
     .with_max_attempts(20)
     .never_swept();
 
-/// Every kind of job the module runs, for `server` to collect.
+/// Every kind of job the module runs, for `framework` to collect.
 pub const JOBS: &[JobKind] = &[ERASE_USER_DATA];

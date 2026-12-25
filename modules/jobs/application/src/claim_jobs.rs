@@ -230,7 +230,7 @@ impl Claim {
         self.job.to_job(self.kind)
     }
 
-    /// The trace that queued the job, as `server` wrote it.
+    /// The trace that queued the job, as `framework` wrote it.
     pub fn trace(&self) -> Option<&str> {
         self.job.job().trace()
     }

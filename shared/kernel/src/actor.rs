@@ -61,7 +61,7 @@ impl Actor {
         }
     }
 
-    /// The same actor, calling from `ip`. `server` sets it for each request,
+    /// The same actor, calling from `ip`. `framework` sets it for each request,
     /// so policies can test `request:SourceIp`.
     #[must_use]
     pub fn with_source_ip(mut self, ip: IpAddr) -> Self {

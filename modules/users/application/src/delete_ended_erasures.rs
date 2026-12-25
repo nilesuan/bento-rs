@@ -14,7 +14,7 @@ use crate::erase_user_data::settle;
 /// has not ended is kept, however old: its erasure has yet to finish.
 ///
 /// Each run deletes at most [`Self::BATCH_SIZE`], so that no statement
-/// holds its locks for long; `server` runs it again while a batch is full,
+/// holds its locks for long; `framework` runs it again while a batch is full,
 /// and every hour. Only the system runs it, so it takes no actor (ADR
 /// 0033). Several instances may run it at once: each deletes other rows.
 #[derive(Clone)]

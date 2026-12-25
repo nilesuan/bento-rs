@@ -4,6 +4,7 @@
 - Date: 2026-12-22
 - Amends [0002](0002-layers-as-crates.md)
 - Amended by [0107](0107-refuse-stds-own-io-in-inner-layers.md): std's own I/O, which this check does not read, is refused by an ast-grep rule
+- Amended by [0134](0134-plug-modules-in-through-one-trait.md): a project lists the crates that its own modules' inner layers need in its root `Cargo.toml`, beside `INNER_CRATES`
 
 ## Context
 

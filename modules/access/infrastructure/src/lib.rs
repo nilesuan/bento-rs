@@ -1,5 +1,5 @@
 //! Adapters for the access domain's ports. `KnownPrincipals` is answered by
-//! the users and identity modules, through a bridge in `server`: this crate
+//! the users and identity modules, through a bridge in `framework`: this crate
 //! depends on no other module.
 
 mod memory;

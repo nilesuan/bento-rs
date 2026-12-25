@@ -2,7 +2,7 @@
 //! the records of the users that were deleted, for the audit module.
 //!
 //! A use case takes its ports as `Arc<dyn Trait>` and is built once, by the
-//! composition root (`server`), which decides what implements each port.
+//! composition root (`framework`), which decides what implements each port.
 
 mod change_records;
 mod delete_ended_erasures;
@@ -34,7 +34,7 @@ pub use view::UserView;
 ///
 /// `register_user` is not exposed by the users api: people sign up through
 /// the identity module, which calls it through [`UserRegistryService`].
-/// `delete_ended_erasures` is the system's: `server`'s sweep runs it.
+/// `delete_ended_erasures` is the system's: `framework`'s sweep runs it.
 #[derive(Clone)]
 pub struct UsersUseCases {
     pub register_user: RegisterUser,
@@ -62,7 +62,7 @@ impl UsersUseCases {
     /// erasure runs again once what was running when the account went has
     /// ended (ADR 0042), and the id stays refused as long after the erasure
     /// has ended (ADR 0094).
-    // One argument for each port, and the longest run, which `server` names.
+    // One argument for each port, and the longest run, which `framework` names.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
@@ -101,21 +101,21 @@ impl UsersUseCases {
         }
     }
 
-    /// The records of the users that were deleted: `server` gives them to
+    /// The records of the users that were deleted: `framework` gives them to
     /// the audit module, for admins' one list of changes (ADR 0047).
     pub fn change_records(&self) -> Arc<dyn ChangeRecords> {
         Arc::new(Records(self.changes.clone()))
     }
 
     /// What deletes the account when a deleted user's data is erased:
-    /// `server` bounds it as it bounds the modules' erasers, and gives it
+    /// `framework` bounds it as it bounds the modules' erasers, and gives it
     /// back to [`job_handlers`](Self::job_handlers).
     pub fn account_eraser(&self) -> Arc<dyn UserEraser> {
         Arc::new(EraseAccount::new(self.users.clone(), self.clock.clone()))
     }
 
     /// The handler of each kind of job the module runs, as
-    /// `users_domain::jobs::JOBS` lists them: `server` gives them to the
+    /// `users_domain::jobs::JOBS` lists them: `framework` gives them to the
     /// worker. `account` deletes the account first: the
     /// [`account_eraser`](Self::account_eraser), bounded. `erasers` erase a
     /// deleted user's data in every module, and run in the order given:

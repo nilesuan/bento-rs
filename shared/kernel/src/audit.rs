@@ -198,7 +198,7 @@ impl ChangeFilter {
 /// A module's records of changes, as the admins' one list of every
 /// module's reads them (ADR 0047). Each module that records changes
 /// implements it in its application layer, over its own records, and
-/// `server` gives every implementation to the audit module, which merges
+/// `framework` gives every implementation to the audit module, which merges
 /// their pages with [`PageRequest::merge`].
 ///
 /// It takes no actor: the audit module has asked the authorizer whether

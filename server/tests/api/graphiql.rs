@@ -224,8 +224,8 @@ async fn graphiql_serves_the_pinned_page_under_its_policy() {
     assert_eq!(
         sources("script-src"),
         expected,
-        "the policy runs exactly the page's scripts: give POLICY, in server/src/graphiql.rs, \
-         the hash of each of its own"
+        "the policy runs exactly the page's scripts: give POLICY, in \
+         framework/src/graphiql.rs, the hash of each of its own"
     );
     let mut styles: BTreeSet<&str> = stylesheets.into_iter().collect();
     styles.insert("'unsafe-inline'");

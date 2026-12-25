@@ -5,7 +5,7 @@
 //! to erase theirs, through [`UserEraser`]: at once, and again once nothing
 //! that began while the account existed can still be writing. A module
 //! implements it in its application layer and lists it as
-//! `<Module>UseCases::user_eraser()`; `server` collects them, in order, and
+//! `<Module>UseCases::user_eraser()`; `framework` collects them, in order, and
 //! gives them to the users module (ADR 0042). No module learns of another.
 
 use std::fmt;
@@ -62,7 +62,7 @@ impl fmt::Debug for ErasedUser {
 /// Erases what one module holds about a user who was deleted: their rows,
 /// their place in other rows, and what can still act for them, such as
 /// sessions. A module that holds data about users implements it in its
-/// application layer; `server` gives every implementation to the users
+/// application layer; `framework` gives every implementation to the users
 /// module, which runs them from a background job, as the system.
 ///
 /// An eraser must be idempotent: the job runs every eraser at least twice,

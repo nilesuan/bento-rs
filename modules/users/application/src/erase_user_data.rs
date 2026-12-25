@@ -82,7 +82,7 @@ pub type UserErasers = Vec<(&'static str, Arc<dyn UserEraser>)>;
 
 /// The users module's own step of the erasure: deletes the account, if it
 /// is still there. [`EraseUserData`] takes it first, through the
-/// [`UserEraser`] port, so that `server` can bound it as it bounds the
+/// [`UserEraser`] port, so that `framework` can bound it as it bounds the
 /// modules' erasers. A pass of this release reads the erasure's record in
 /// [`Erasures`] before any step: while the users database does not answer,
 /// it fails its try there, and no module erases. Only a pass that an
@@ -142,7 +142,7 @@ impl UserEraser for EraseAccount {
 /// Runs `users:EraseUserData` jobs, which [`DeleteUser`](crate::DeleteUser)
 /// queues: deletes the account, if it is still there, through
 /// [`EraseAccount`], then asks every module's [`UserEraser`] to erase what
-/// it holds about the user, in the order `server` gives them. Identity
+/// it holds about the user, in the order `framework` gives them. Identity
 /// comes first, so that the user's tokens stop before the rest is erased.
 ///
 /// Every step runs, even after one fails, so that a module that does not
@@ -234,7 +234,7 @@ pub struct EraseUserData {
 }
 
 impl EraseUserData {
-    /// `account` deletes the account: [`EraseAccount`], bounded by `server`
+    /// `account` deletes the account: [`EraseAccount`], bounded by `framework`
     /// as the modules' erasers are. `erasures` keeps the users' erasures.
     /// `longest_run` is the longest a request or a job may run before it is
     /// stopped: the request timeout, or the longest timeout of a kind of

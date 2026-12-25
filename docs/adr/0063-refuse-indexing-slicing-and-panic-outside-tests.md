@@ -8,8 +8,8 @@
 A panic fails what it happens in:
 
 - in a request, the client gets no answer, since no layer turns a panic into a response, and the request leaves no data point ([the observability plan](../product/observability-plan.md#what-is-not-measured));
-- in a job's handler, the worker counts it as a failed try ([`server/src/jobs.rs`](../../server/src/jobs.rs)), so a panic that every try meets kills the job;
-- in a worker's loop, the loop ends, and the process fails its liveness probe ([`server/src/health.rs`](../../server/src/health.rs)).
+- in a job's handler, the worker counts it as a failed try ([`server/src/jobs.rs`](../../framework/src/jobs.rs)), so a panic that every try meets kills the job;
+- in a worker's loop, the loop ends, and the process fails its liveness probe ([`server/src/health.rs`](../../framework/src/health.rs)).
 
 Clippy already refused `unwrap()` outside tests (rule 11), `todo!` and `dbg!`. Three common ways to panic were still open:
 

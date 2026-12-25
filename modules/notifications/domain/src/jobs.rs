@@ -15,5 +15,5 @@ use crate::Notification;
 pub const SEND_EMAIL: JobKind =
     JobKind::new("notifications:SendEmail").with_max_attempts(Notification::MAX_ATTEMPTS);
 
-/// Every kind of job the module runs, for `server` to collect.
+/// Every kind of job the module runs, for `framework` to collect.
 pub const JOBS: &[JobKind] = &[SEND_EMAIL];

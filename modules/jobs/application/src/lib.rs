@@ -2,7 +2,7 @@
 //! of `kernel::Jobs`. [`ClaimJobs`] and [`FinishJob`] are what the server's
 //! worker runs each try with. [`MeasureBacklog`] and [`CountDeadJobs`] are
 //! what its metrics read. The rest is what admins do with dead jobs, and
-//! [`DeleteOldDeadJobs`], which `server` runs to forget those that no admin
+//! [`DeleteOldDeadJobs`], which `framework` runs to forget those that no admin
 //! acted on. What admins did is recorded, for the audit module.
 
 mod change_records;
@@ -110,7 +110,7 @@ impl JobsUseCases {
         }
     }
 
-    /// The records of what admins did with dead jobs: `server` gives them
+    /// The records of what admins did with dead jobs: `framework` gives them
     /// to the audit module, for admins' one list of changes (ADR 0047).
     pub fn change_records(&self) -> Arc<dyn ChangeRecords> {
         Arc::new(Records(self.changes.clone()))

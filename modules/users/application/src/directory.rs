@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::{RegisterUser, RegisterUserInput};
 
 /// The users module's implementation of [`UserDirectory`], part of its
-/// public contract. `server` passes it to the modules that need it.
+/// public contract. `framework` passes it to the modules that need it.
 #[derive(Clone)]
 pub struct UserDirectoryService {
     users: Arc<dyn UserRepository>,

@@ -20,7 +20,7 @@ pub struct FlowLimits {
 }
 
 /// How often each flow that costs the service something real may be tried
-/// (ADR 0038), and the keys its attempts are counted by. `server` builds it
+/// (ADR 0038), and the keys its attempts are counted by. `framework` builds it
 /// from the `AUTH_LIMIT_*` settings.
 #[derive(Debug, Clone)]
 pub struct AttemptLimits {

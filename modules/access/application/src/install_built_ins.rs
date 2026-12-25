@@ -10,7 +10,7 @@ use access_domain::{
 use kernel::{Action, Actor, AppError, BuiltInPolicy, Change, Clock, Timestamp};
 
 /// Installs the roles and policies that ship with the code, and keeps the
-/// stored ones in step with it. `server` runs it at startup, before it
+/// stored ones in step with it. `framework` runs it at startup, before it
 /// serves anything; running it again changes nothing.
 ///
 /// - Built-in roles are created when missing, together with the built-in

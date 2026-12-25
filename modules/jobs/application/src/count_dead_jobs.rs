@@ -4,7 +4,7 @@ use jobs_domain::DeadJobRepository;
 use kernel::AppError;
 
 /// Says how many dead jobs are kept: those that wait for an admin, until
-/// their retention period ends. `server` exports it as a metric (ADR 0112).
+/// their retention period ends. `framework` exports it as a metric (ADR 0112).
 /// Only the system asks, so it takes no actor (ADR 0033).
 #[derive(Clone)]
 pub struct CountDeadJobs {

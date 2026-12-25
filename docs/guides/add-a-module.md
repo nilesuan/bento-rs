@@ -18,9 +18,9 @@ The command writes these, then formats them, updates the API's snapshots and che
 - **`application/`**: `CreateInvoice`, `ListInvoices`, and `EraseOwnerInvoices`, which erases a deleted user's invoices (step 6). A use case takes `actor: &Actor` first, and asks its `Authorizer` before it returns or changes anything ([Security](../architecture.md#security)).
 - **`infrastructure/`**: the migration that makes `billing.invoices`; the adapters `PgInvoiceRepository` and `InMemoryInvoiceRepository`; and the contract that both pass.
 - **`api/`**: `POST` and `GET /api/v1/invoices`, and in GraphQL `createInvoice` and `invoices`.
-- **In the server**: the lines that step 4 lists, and end-to-end tests of all this, in `server/tests/api/billing.rs`.
+- **In the program**: `server/src/billing.rs`, which plugs the module in, the lines that step 4 lists, and end-to-end tests of all this, in `server/tests/api/billing.rs`.
 
-Where the project has changed a file of the server so much that a line has no place in it any more, the command writes the rest, then lists what to add by hand, and where.
+Where the project has changed a file so much that a line has no place in it any more, the command writes the rest, then lists what to add by hand, and where.
 
 ## 2. Make it yours
 
@@ -33,7 +33,7 @@ What most modules do not start with, the command leaves out. Take it from the ex
 | If billing… | Take it from |
 | --- | --- |
 | releases something behind a feature | `Reorder` in `modules/orders`, and [put a feature behind a flag](../../modules/AGENTS.md#put-a-feature-behind-a-flag) |
-| needs another module, such as users for the names of its customers | The port `CustomerDirectory` in `modules/orders`, the adapter `CachedCustomerDirectory` that remembers its answers, and its bridge, `server/src/bridges/orders.rs` (step 4). Never add another module's crate to billing's `Cargo.toml`: the architecture test refuses it, even as a dev-dependency |
+| needs another module, such as users for the names of its customers | The port `CustomerDirectory` in `modules/orders`, the adapter `CachedCustomerDirectory` that remembers its answers, and its bridge, `UsersCustomerDirectory` in `server/src/orders.rs` (step 4). Never add another module's crate to billing's `Cargo.toml`: the architecture test refuses it, even as a dev-dependency |
 | does work in the background | `modules/files`, and [run work in the background](run-work-in-the-background.md) |
 | lets someone change another user's data, or admins change what no one else may | Step 7, which records who did |
 | is needed by another module | Step 8 |
@@ -58,28 +58,59 @@ Keep its `build.rs`. `sqlx::migrate!` embeds the migrations, and the settings in
 
 The first migration is `migrations/<UTC timestamp>_create_invoices.sql`. Every table goes in the module's schema, and its primary key is made of UUIDs (`CREATE TABLE billing.invoices (id UUID PRIMARY KEY, ...)`; [ADR 0028](../adr/0028-uuid-primary-keys.md)). `cargo xtask migrations` checks both. Once it is on `main`, it never changes: the next change to the schema is another migration, which `cargo xtask new-migration billing <description>` starts ([guide](change-the-database-schema.md)).
 
-## 4. Wire it into the server
+## 4. Plug it into the program
 
-The command added billing to each of these. Add a module that you write by hand to the same places:
+The program, `server`, holds one file for each of the project's modules, which implements `framework::Module` for it ([Composition root](../architecture.md#composition-root)). The command wrote billing's, `server/src/billing.rs`:
+
+```rust
+/// The billing module: each invoice belongs to the user who created it.
+pub struct Billing;
+
+impl Module for Billing {
+    type Query = BillingQuery;
+    type Mutation = BillingMutation;
+
+    fn manifest(&self) -> Manifest {
+        Manifest::new("billing")
+            .access(billing_domain::authorization::MODULE_ACCESS)
+            .migrations(&billing_infrastructure::MIGRATOR)
+    }
+
+    async fn build(&self, host: Host) -> anyhow::Result<Parts<BillingQuery, BillingMutation>> {
+        let invoices: Arc<dyn InvoiceRepository> = match host.database {
+            Some(database) => Arc::new(PgInvoiceRepository::new(database)),
+            None => Arc::new(InMemoryInvoiceRepository::default()),
+        };
+        let use_cases = BillingUseCases::new(host.authorizer, invoices, host.clock);
+
+        Ok(Parts::new(
+            billing_api::router(use_cases.clone()),
+            BillingQuery::new(use_cases.clone()),
+            BillingMutation::new(use_cases.clone()),
+        )
+        .user_eraser(use_cases.user_eraser()))
+    }
+}
+```
+
+- `manifest()` says what the module declares. Its name gives it a database and a cache of its own once a setting names one: `BILLING_DATABASE_URL`, `BILLING_CACHE_URL`. What is not listed there does not exist for the rest: policies cannot name billing's actions, and its tables are not made.
+- `build(host)` builds the module with what `Host` holds, and returns its API and what else it has for the framework. There is no database in tests, nor for `bento routes`: the module then keeps everything in memory.
+
+The command added billing to each of these too. Add a module that you write by hand to the same places:
 
 - The root `Cargo.toml`: its four crates, in `members` and in `[workspace.dependencies]`. `server/Cargo.toml` depends on them.
-- `server/src/modules.rs`:
-  - its repository, in `Adapters` (`invoices: Arc<dyn InvoiceRepository>`), created in `Modules::postgres` on the module's database (`PgInvoiceRepository::new(database("billing")?)`) and in `Modules::in_memory_with_revoked_tokens`, which every in-memory start goes through (`InMemoryInvoiceRepository::default()`);
-  - its use cases, `BillingUseCases::new(authorizer.clone(), ...)` in `wire`, returned in the field `billing` of `Modules`;
-  - `billing_domain::authorization::MODULE_ACCESS`, in `catalog()`, so that policies may name billing's actions and the module's built-in policies are installed, with `BUILT_INS_REVISION` raised by one, since the built-in policies changed;
-  - `("billing", billing.user_eraser())`, in `erasers`, after identity's (step 6);
-  - `("billing", &billing_infrastructure::MIGRATOR)`, in `migrations()`, whose array is one longer. The name gives the module its database and cache, and its own settings: `BILLING_DATABASE_URL`, `BILLING_CACHE_URL`.
-- `server/src/openapi.rs`: `.merge(billing_api::router(modules.billing.clone()))` in `rest`, which gives `App::router` billing's routes and `openapi()` their part of the [OpenAPI document](../adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md).
-- `server/src/graphql.rs`: `BillingQuery` in `Query(...)` and `BillingMutation` in `Mutation(...)`, both in the struct definitions and in `build_schema`.
+- `server/src/lib.rs`: `mod billing;`, and `.module(billing::Billing)` below the modules that are there. Their order is that in which migrations run, users' data is erased and `bento seed` fills them.
 - The tests that go over every module (step 9).
 
-These are for you to add, all but the last in `server/src/modules.rs`, if billing needs them:
+These are for you to add, in `server/src/billing.rs`, if billing needs them:
 
-- **Another module**: implement billing's port in a bridge, `server/src/bridges/billing.rs` (with `pub mod billing;` in `server/src/bridges.rs`), using that module's contract, as `bridges/orders.rs` does for orders, and give it to `BillingUseCases::new`.
-- **Features**: add `billing_domain::features::FEATURES` to `feature_catalog()`, and pass the flags to `BillingUseCases::new` as orders gets them.
-- **Background jobs**: add `billing_domain::jobs::JOBS` to `job_catalog()`, pass `queue` (the `kernel::Jobs`) to `BillingUseCases::new`, and add `billing.job_handlers()` to `job_handlers`, as files does ([guide](run-work-in-the-background.md)).
-- **Records of changes** (step 7): add its `ChangeLog` to `Adapters` beside the repository, from the same adapter, as `feature_changes` is, pass it to `BillingUseCases::new`, and add `("billing", billing.change_records())` to `changes`.
-- **Deleting rows that pile up** with use and stop being needed: have the `Sweeper`, in `server/src/retention.rs`, run the use case that deletes them ([retention](../conventions.md#retention)).
+- **Another module**: implement billing's port in a bridge, with that module's contract, as `UsersCustomerDirectory` does for orders with `host.users`, and give it to `BillingUseCases::new`. `host.notifier` queues an email in the same way ([guide](send-email.md)), and `host.contract::<dyn …>()?` is what another module of the project's offers (step 8).
+- **Features**: `.features(billing_domain::features::FEATURES)` in the manifest, and `host.features` for `BillingUseCases::new`, as orders gets it.
+- **Background jobs**: `.jobs(billing_domain::jobs::JOBS)` in the manifest, `host.jobs` for `BillingUseCases::new`, and `.job_handlers(use_cases.job_handlers())` on the parts ([guide](run-work-in-the-background.md)).
+- **Records of changes** (step 7): its `ChangeLog`, from the same adapter as the repository, as in orders' file, for `BillingUseCases::new`, and `.change_records(use_cases.change_records())` on the parts.
+- **Deleting rows that pile up** with use and stop being needed: `.sweep("invoice drafts", use_cases.sweep_drafts())` on the parts, whose use case implements `kernel::Sweep` ([retention](../conventions.md#retention)).
+- **Settings of its own**: `host.settings("BILLING").or("PAGE_SIZE", 20)?` reads `BILLING_PAGE_SIZE`. One that is wrong, or that `required` does not find, stops the start with an error that names it. Tell of it in `.env.example`.
+- **Sample data**: what `bento seed` puts in a new development database, with `.seed(…)`, as orders does.
 
 ## 5. Decide who may use it
 
@@ -106,7 +137,7 @@ Admins may do everything already, through `AdministratorAccess`. Everyone else m
 }
 ```
 
-Take out what users may not do themselves, such as create an invoice. To let `support` read them all, add a read-only policy attached to it, as orders does. Service accounts hold `service`, not `authenticated`, so they get none of it until an admin gives them a role, a group or a policy. Each change to a built-in policy raises `BUILT_INS_REVISION`, once in a pull request ([server/AGENTS.md](../../server/AGENTS.md#rules)): the test `built_ins` fails until you raise it, and step 9 updates its snapshot.
+Take out what users may not do themselves, such as create an invoice. To let `support` read them all, add a read-only policy attached to it, as orders does. Service accounts hold `service`, not `authenticated`, so they get none of it until an admin gives them a role, a group or a policy. Each change to a built-in policy raises `revision` in billing's `MODULE_ACCESS`, once in a pull request ([server/AGENTS.md](../../server/AGENTS.md#rules)): the test `built_ins` fails until you raise it, and step 9 updates its snapshot.
 
 The next startup installs them, and the access module refuses any that names an action, resource type or condition key that `MODULE_ACCESS` does not declare. Admins can write more policies at run time (`PUT /api/v1/policies/{name}`).
 
@@ -130,8 +161,8 @@ When an admin deletes a user (`DELETE /api/v1/users/{id}`), a `users:EraseUserDa
   }
   ```
 
-  It runs as the system, with no actor and no authorizer: the users module authorized the deletion. It must be idempotent, since the job runs every eraser at least twice: at once, and again once the requests and jobs that were running have ended, for what they wrote meanwhile; and again when any fails. It must not need another module's data, which may be gone already: `user.id`, `user.email` and `user.until` are all it needs; `user.deleted_by`, who deleted the user, is for the users module's record of the deletion ([ADR 0052](../adr/0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md)). Find data by id where you can: someone may sign up again with the address before the job has run, so what you find by the address alone, erase only up to `until`, as the notifications module does with emails that are about no account. It has an equal share of half of each try, as every module's eraser does: 30 seconds divided by the number of erasers in `erasers`, 5 seconds with the template's six, about 4.3 once billing's is the seventh. Much to erase goes through a job of the module's own, queued first, so that a step cut short still leaves the rest to it, as `files` does past 100 files. The erasure does not wait for that job, which may run after it has ended, late, or as a copy handed out twice, or a dead one that an admin retries; and, behind an identity provider, the same id comes back: the identity that signs in again after the erasure gets a new account under it. So the job carries `user.until`, and erases only what was created until then, as `files:EraseOwnerFilesUntil` does, with an index that finds it, as `files_owner_idx (owner_id, created_at, id)` does; by the id alone, it would erase what the new account made ([ADR 0094](../adr/0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md)). Return `Internal` only for what may pass; the job is tried again, up to 20 times, then waits for an admin at `/api/v1/jobs/dead`. A job of the module's that writes about a user, and may run after the erasure has ended, checks that the user still exists.
-- **Offer it** from `BillingUseCases::user_eraser()`, in `erasers` in `server/src/modules.rs` (step 4). Test it with the in-memory adapters, and check end to end that nothing of a deleted user is left, as `server/tests/api/billing.rs` does.
+  It runs as the system, with no actor and no authorizer: the users module authorized the deletion. It must be idempotent, since the job runs every eraser at least twice: at once, and again once the requests and jobs that were running have ended, for what they wrote meanwhile; and again when any fails. It must not need another module's data, which may be gone already: `user.id`, `user.email` and `user.until` are all it needs; `user.deleted_by`, who deleted the user, is for the users module's record of the deletion ([ADR 0052](../adr/0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md)). Find data by id where you can: someone may sign up again with the address before the job has run, so what you find by the address alone, erase only up to `until`, as the notifications module does with emails that are about no account. It has an equal share of half of each try, as every module's eraser does: 30 seconds divided by the number of modules that give one, 5 seconds with the template's six, about 4.3 once billing's is the seventh. Much to erase goes through a job of the module's own, queued first, so that a step cut short still leaves the rest to it, as `files` does past 100 files. The erasure does not wait for that job, which may run after it has ended, late, or as a copy handed out twice, or a dead one that an admin retries; and, behind an identity provider, the same id comes back: the identity that signs in again after the erasure gets a new account under it. So the job carries `user.until`, and erases only what was created until then, as `files:EraseOwnerFilesUntil` does, with an index that finds it, as `files_owner_idx (owner_id, created_at, id)` does; by the id alone, it would erase what the new account made ([ADR 0094](../adr/0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md)). Return `Internal` only for what may pass; the job is tried again, up to 20 times, then waits for an admin at `/api/v1/jobs/dead`. A job of the module's that writes about a user, and may run after the erasure has ended, checks that the user still exists.
+- **Give it to the framework**: `BillingUseCases::user_eraser()`, with `.user_eraser(…)` in `server/src/billing.rs` (step 4). Test it with the in-memory adapters, and check end to end that nothing of a deleted user is left, as `server/tests/api/billing.rs` does.
 
 ## 7. Record who changes what
 
@@ -165,13 +196,15 @@ The command writes none of this. If billing has a use case of either kind, do wh
 
   Where every success is recorded, there is no `then`: the use case always makes the `Change`, and the port takes it as `&Change`. Once the record is saved, `trace` copies it to the logs.
 - **Save it with the change**, in one transaction, so that neither is ever there without the other: the Postgres adapter calls `platform::database::record_change(&mut tx, CHANGES, change)` before it commits, where `CHANGES` is `"billing.changes"`. The port's contract checks both adapters, as orders' `records_who_cancelled_each_order` and `a_duplicate_record_leaves_the_order_as_it_was` do.
-- **Show it to admins**: `BillingUseCases::change_records()` gives what the `ChangeLog` port reads to `changes`, in `server/src/modules.rs` (step 4), and so to the one list ([ADR 0047](../adr/0047-one-list-of-every-modules-changes.md)). Check it end to end in `server/tests/api/changes.rs`: that an admin's act on a user's invoice is in the list, and the user's own is not.
+- **Show it to admins**: `BillingUseCases::change_records()` gives what the `ChangeLog` port reads to the one list, once `server/src/billing.rs` passes it on (step 4) ([ADR 0047](../adr/0047-one-list-of-every-modules-changes.md)). Check it end to end in `server/tests/api/changes.rs`: that an admin's act on a user's invoice is in the list, and the user's own is not.
 
 A record outlives the user it names, and an erasure leaves it as it is. So it holds ids and resource names only, never an address, a name or an amount, and a resource's name never holds any of these.
 
 ## 8. Expose a contract (optional)
 
-If another module will need billing, add `modules/billing/contracts` (start from `modules/users/contracts`): a trait plus plain data types, never domain types. Contract methods take no actor: the calling module has already checked its caller. Implement the trait in `billing-application`, the way `UserDirectoryService` does, and add the crate to the root `Cargo.toml` and to `server/Cargo.toml`, beside billing's others. Only `server` uses it: the consuming module defines its own port, and a bridge in `server/src/bridges/` implements that port with billing's contract. See [Talking to another module](../architecture.md#talking-to-another-module).
+If another module will need billing, add `modules/billing/contracts` (start from `modules/users/contracts`): a trait plus plain data types, never domain types, such as `InvoiceTotals`. Contract methods take no actor: the calling module has already checked its caller. Implement the trait in `billing-application`, the way `UserDirectoryService` does, and add the crate to the root `Cargo.toml` and to `server/Cargo.toml`, beside billing's others.
+
+Only `server` uses it. Billing offers it on its parts, `.contract::<dyn InvoiceTotals>(use_cases.invoice_totals())` in `server/src/billing.rs`. The module that needs it defines a port of its own, and a bridge in its own file there implements that port with `host.contract::<dyn InvoiceTotals>()?`. `server/src/lib.rs` lists billing first: the start stops if it does not. See [Talking to another module](../architecture.md#talking-to-another-module).
 
 ## 9. Test and check
 

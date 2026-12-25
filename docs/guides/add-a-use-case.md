@@ -23,7 +23,7 @@ Each finds the invoice by its id, and asks for an action of its own, such as `bi
 **What is left to you**, for a use case that changes something:
 
 1. **What it does**, at the `TODO` in `application/src/cancel_invoice.rs`. Until then it answers with an internal error, and so its row in `server/tests/api/refusals.rs` fails. The rule goes in the entity, as in [step 1](#1-domain-the-behaviour-and-the-action), and a new method of the port saves the change in every adapter, as in steps [2](#2-domain-the-port) and [3](#3-infrastructure-both-adapters-and-a-test). `CancelOrder`, in `modules/orders`, shows two things that a change often needs: it refuses one that raced another, and [records](add-a-module.md#7-record-who-changes-what) one of someone else's order.
-2. **Who may do it.** Only admins may, until you add the action to a policy in `domain/policies/`, and raise `BUILT_INS_REVISION`, as step 1 does too.
+2. **Who may do it.** Only admins may, until you add the action to a policy in `domain/policies/`, and raise the module's `revision`, as step 1 does too.
 3. **What it takes**, if it needs more than an id: a wire type for the body, as in [step 5](#5-api-rest-and-graphql).
 4. **Its end-to-end tests**, as in [step 6](#6-end-to-end-tests), and the documents that [step 7](#7-snapshot-and-checks) ends with.
 
@@ -81,7 +81,7 @@ Then decide who may do it by default. Every signed-in user holds `UsersSelfServi
 }
 ```
 
-and in `MODULE_ACCESS`, its description becomes `"Read and rename yourself."`. The next startup installs the changed policy. A built-in policy changed, so raise `BUILT_INS_REVISION` in `server/src/modules.rs` by one: an older release then leaves the new version as it is ([ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)), and the test `built_ins` fails until you do. Step 7 updates its snapshot. Admins may rename anyone already, through `AdministratorAccess`. To let another role do it, an admin writes a policy and attaches it to that role at run time; see "Add an action or a policy" in [modules/AGENTS.md](../../modules/AGENTS.md#add-an-action-or-a-policy).
+and in `MODULE_ACCESS`, its description becomes `"Read and rename yourself."`. The next startup installs the changed policy. A built-in policy changed, so raise `revision`, in the same `MODULE_ACCESS`, by one: an older release then leaves the new version as it is ([ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)), and the test `built_ins` fails until you do. Step 7 updates its snapshot. Admins may rename anyone already, through `AdministratorAccess`. To let another role do it, an admin writes a policy and attaches it to that role at run time; see "Add an action or a policy" in [modules/AGENTS.md](../../modules/AGENTS.md#add-an-action-or-a-policy).
 
 ## 2. Domain: the port
 
@@ -590,16 +590,7 @@ impl UsersMutation {
 
 Renaming is cheap. A field whose use case hashes or checks a password, or sends an email, would also take `#[graphql(guard = "Costly")]` (from `web`), so that one HTTP request runs only one such field, however many aliases or batched operations ask for it.
 
-`UsersMutation` is already in the `Mutation` root, in `server/src/graphql.rs`. A module's first mutation needs its own object there, as each module's is:
-
-```rust
-pub struct Mutation(
-    IdentityMutation,
-    UsersMutation,
-    OrdersMutation,
-    // ...
-);
-```
+`UsersMutation` is already in the schema's `Mutation`. The first mutation of a module of yours needs an object of its own, `BillingMutation`, which the module's file in `server/src/` names as its `type Mutation`, in place of `NoFields`, and gives to `Parts::new` ([plug it in](add-a-module.md#4-plug-it-into-the-program)).
 
 ## 6. End-to-end tests
 

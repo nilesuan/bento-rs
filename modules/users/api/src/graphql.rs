@@ -6,7 +6,7 @@ use web::{connection, graphql_actor, graphql_error, graphql_page};
 
 use crate::dto::UserDto;
 
-/// The users fields of the GraphQL `Query` root. `server` merges it with the
+/// The users fields of the GraphQL `Query` root. `framework` merges it with the
 /// other modules', so field names must be unique across modules.
 pub struct UsersQuery {
     use_cases: UsersUseCases,

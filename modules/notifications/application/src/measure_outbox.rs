@@ -4,7 +4,7 @@ use kernel::{AppError, Clock};
 use notifications_domain::{Backlog, NotificationRepository};
 
 /// Says how many emails are pending in the outbox, and for how long the one
-/// queued first has waited. `server` exports both as metrics (ADR 0112):
+/// queued first has waited. `framework` exports both as metrics (ADR 0112):
 /// the queue's own backlog hides most emails that wait, since the job of
 /// one that waits for its turn is not due. Only the system asks, so it
 /// takes no actor (ADR 0033).

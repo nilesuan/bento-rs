@@ -3,7 +3,7 @@
 //! Other modules may depend on this crate and on nothing else from `users`.
 //! Keep it small and stable: plain data and traits, no domain types. The
 //! users application layer implements it (`UserDirectoryService`,
-//! `UserRegistryService`) and `server` hands the implementations to the
+//! `UserRegistryService`) and `framework` hands the implementations to the
 //! modules that need them.
 //!
 //! These are calls between modules inside one process, so they carry no

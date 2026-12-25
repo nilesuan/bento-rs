@@ -77,7 +77,7 @@ pub use view::{GroupView, MemberView, PolicyView, RoleView};
 /// service account.
 pub use access_domain::Principal;
 
-/// The ports the access use cases need; `server` picks the adapters.
+/// The ports the access use cases need; `framework` picks the adapters.
 #[derive(Clone)]
 pub struct AccessPorts {
     pub policies: Arc<dyn PolicyRepository>,
@@ -91,7 +91,7 @@ pub struct AccessPorts {
 }
 
 /// Every access use case, cloned into each transport (REST, GraphQL), and
-/// the authorizer that `server` gives to every module.
+/// the authorizer that `framework` gives to every module.
 #[derive(Clone)]
 pub struct AccessUseCases {
     /// The one that these use cases ask too.
@@ -134,7 +134,7 @@ impl AccessUseCases {
     }
 
     /// `authorizer` is a [`PolicyAuthorizer`] over the policies that `ports`
-    /// change, or one that asks it, such as `server`'s, which counts what it
+    /// change, or one that asks it, such as `framework`'s, which counts what it
     /// denies. `catalog` holds what every module declared about itself: the
     /// names policies may use, and the policies that ship with the code.
     pub fn new(authorizer: Arc<dyn Authorizer>, ports: AccessPorts, catalog: Catalog) -> Self {

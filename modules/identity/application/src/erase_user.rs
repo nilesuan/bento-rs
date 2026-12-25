@@ -11,7 +11,7 @@ use crate::sessions::deleted_user_revocation;
 
 /// Every store in which the identity module keeps something about a user,
 /// whoever keeps the accounts: a project that moved from passwords to an
-/// identity provider, or back, still holds what the other kept. `server`
+/// identity provider, or back, still holds what the other kept. `framework`
 /// builds it from the same adapters as the use cases.
 #[derive(Clone)]
 pub struct IdentityStores {

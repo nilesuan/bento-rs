@@ -999,9 +999,10 @@ impl Config {
                 },
                 max_connections: {
                     let value: NonZeroUsize = env.parse_or("APP_MAX_CONNECTIONS", "1024")?;
-                    // `server` caps connections with a `tokio::sync::Semaphore`,
-                    // which panics above its `MAX_PERMITS` (`usize::MAX >> 3`).
-                    // Refuse such a value with a clear error, not a startup panic.
+                    // `framework` caps connections with a
+                    // `tokio::sync::Semaphore`, which panics above its
+                    // `MAX_PERMITS` (`usize::MAX >> 3`). Refuse such a value
+                    // with a clear error, not a startup panic.
                     if value.get() > usize::MAX >> 3 {
                         return Err(ConfigError::Invalid {
                             name: "APP_MAX_CONNECTIONS",

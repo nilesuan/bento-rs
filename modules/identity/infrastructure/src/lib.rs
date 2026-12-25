@@ -15,7 +15,7 @@
 //!   `EmailOutbox` port.
 //!
 //! The ports that other modules answer (`UserAccounts`, `EmailOutbox`,
-//! `PrincipalGrants`) are implemented in `server`, which bridges modules:
+//! `PrincipalGrants`) are implemented in `framework`, which bridges modules:
 //! this crate depends on no other module.
 
 mod attempts;

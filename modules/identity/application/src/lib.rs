@@ -1,12 +1,12 @@
 //! Identity use cases, one file each.
 //!
 //! [`Authenticate`] turns a request's access token into the
-//! [`kernel::Actor`] every other use case checks; `server` calls it for each
+//! [`kernel::Actor`] every other use case checks; `framework` calls it for each
 //! request. The rest are the account flows behind `/api/v1/auth/...`
 //! ([`AccountUseCases`]), and service accounts: programs that exchange a
 //! client secret for an access token ([`ServiceAccountUseCases`]).
 //!
-//! Who keeps the accounts is chosen once, by `server`: this server, with
+//! Who keeps the accounts is chosen once, by `framework`: this server, with
 //! passwords and its own access tokens ([`IdentityUseCases::new`]), or an
 //! identity provider such as Auth0 or Firebase, whose tokens it checks
 //! ([`IdentityUseCases::with_provider`]). Then the account flows are the
@@ -102,7 +102,7 @@ pub use token_revocation::TokenRevocationService;
 pub use verify_email::{ResendEmailVerification, VerifyEmail};
 
 /// Every port the identity use cases need when this server keeps the
-/// accounts, chosen by `server`.
+/// accounts, chosen by `framework`.
 #[derive(Clone)]
 pub struct IdentityPorts {
     pub credentials: Arc<dyn CredentialRepository>,
@@ -134,7 +134,7 @@ pub struct IdentityPorts {
 }
 
 /// Every port the identity use cases need when an identity provider keeps
-/// the accounts, chosen by `server`.
+/// the accounts, chosen by `framework`.
 #[derive(Clone)]
 pub struct ProviderPorts {
     /// Checks the provider's tokens.
@@ -202,7 +202,7 @@ impl IdentityUseCases {
     }
 
     /// The sweep of the tokens that stopped working long ago, which
-    /// `server` runs every hour; `None` when an identity provider keeps the
+    /// `framework` runs every hour; `None` when an identity provider keeps the
     /// accounts, since this server then issues no tokens.
     pub fn delete_expired_tokens(&self) -> Option<&DeleteExpiredTokens> {
         self.delete_expired_tokens.as_ref()
@@ -282,7 +282,7 @@ impl AccountUseCases {
 }
 
 /// The handlers of the module's jobs, `identity_domain::jobs::JOBS`, for
-/// `server` to give its worker: the same whoever keeps the accounts, so
+/// `framework` to give its worker: the same whoever keeps the accounts, so
 /// that the jobs queued before a project moved to an identity provider
 /// still run.
 pub fn job_handlers(

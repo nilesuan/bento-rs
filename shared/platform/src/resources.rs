@@ -222,7 +222,7 @@ impl Resources {
         Ok(connections.resources)
     }
 
-    /// Where callers' windows of read-your-writes are kept, for `server` to
+    /// Where callers' windows of read-your-writes are kept, for `framework` to
     /// send a caller's reads to the writers for
     /// `DATABASE_READ_YOUR_WRITES_SECS` after they write. `None` when no
     /// module reads from a replica, since every read is then the writer's,

@@ -20,7 +20,7 @@ use crate::{
     oauth::{self, Challenge},
 };
 
-/// The identity REST routes, mounted by `server`. When an identity provider
+/// The identity REST routes, mounted by `framework`. When an identity provider
 /// keeps the accounts, each answers 404 `identity.provider_managed`.
 ///
 /// None of the account flows needs an access token, except

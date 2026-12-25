@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use features_domain::{FeatureCatalog, FeatureStore};
 use kernel::{Actor, Feature, FeatureFlags};
 
-/// The features module's [`FeatureFlags`], which `server` gives to every
+/// The features module's [`FeatureFlags`], which `framework` gives to every
 /// module: a feature is on for a caller when the rollout an admin set for
 /// it includes them.
 ///

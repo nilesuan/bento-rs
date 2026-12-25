@@ -14,7 +14,7 @@ use kernel::JobKind;
 /// Removes the content of a deleted file. ...
 pub const DELETE_CONTENT: JobKind = JobKind::new("files:DeleteContent");
 
-/// Every kind of job the module runs, for `server` to collect.
+/// Every kind of job the module runs, for its manifest.
 pub const JOBS: &[JobKind] = &[DELETE_CONTENT];
 ```
 
@@ -26,7 +26,7 @@ pub const SEND_REPORT: JobKind = JobKind::new("orders:SendReport")
     .with_timeout(Duration::from_secs(300));
 ```
 
-Then list the module's `JOBS` in `job_catalog()`, in `server/src/modules.rs`. The server refuses to queue a job of a kind that no module declares.
+Then list the module's `JOBS` in its manifest: for a module of your project's, `.jobs(orders_domain::jobs::JOBS)` in `server/src/orders.rs`. The server refuses to queue a job of a kind that no module declares.
 
 ## 2. Write the handler
 
@@ -81,11 +81,11 @@ pub fn job_handlers(&self) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
 }
 ```
 
-`Modules::wire` adds each module's `job_handlers()`. The server does not start unless every kind in the catalog has one handler, and every handler a kind. For handlers that hold something scarce while they run, such as a database connection, it adds them with `job_handlers.add_at_most(at_once, …)` instead of `add`, as it does the one that sends emails. At most `at_once` of their jobs then run at a time in each process, and hold as many of the worker's slots. Any other is [put off](#put-a-job-off) at once, and those come back one after another, 50 a second for each that may run at once. So the other slots run other jobs, however many of these wait.
+Then give it to the framework, on the parts that the module's file returns: `.job_handlers(use_cases.job_handlers())`. The server does not start unless every kind in the catalog has one handler, and every handler a kind. For handlers that hold something scarce while they run, such as a database connection, use `.job_handlers_at_most(at_once, …)` instead, as the framework does for the one that sends emails. At most `at_once` of their jobs then run at a time in each process, and hold as many of the worker's slots. Any other is [put off](#put-a-job-off) at once, and those come back one after another, 50 a second for each that may run at once. So the other slots run other jobs, however many of these wait.
 
 ## 3. Queue jobs from a use case
 
-The use case takes `jobs: Arc<dyn kernel::Jobs>`, which `server` passes to the module's `<Module>UseCases::new`. `DeleteFile` queues the job once the record is deleted, with `change`, the record of the deletion when someone other than the file's owner deletes it ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)):
+The use case takes `jobs: Arc<dyn kernel::Jobs>`, `host.jobs` in the module's file, which that passes to the module's `<Module>UseCases::new`. `DeleteFile` queues the job once the record is deleted, with `change`, the record of the deletion when someone other than the file's owner deletes it ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)):
 
 ```rust
 self.files.delete(id, change.as_ref()).await?;

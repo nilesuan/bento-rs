@@ -4,7 +4,7 @@ use jobs_domain::{Backlog, JobQueue};
 use kernel::{AppError, Clock};
 
 /// Says how many jobs are due and wait for a worker, and for how long the
-/// one due the longest has waited. `server` exports both as metrics (ADR
+/// one due the longest has waited. `framework` exports both as metrics (ADR
 /// 0112). Only the system asks, so it takes no actor (ADR 0033).
 #[derive(Clone)]
 pub struct MeasureBacklog {

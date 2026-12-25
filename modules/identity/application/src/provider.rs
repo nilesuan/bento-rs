@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::ProviderPorts;
 
-/// What `server` reads from the configuration when an identity provider
+/// What `framework` reads from the configuration when an identity provider
 /// keeps the accounts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProviderSettings {

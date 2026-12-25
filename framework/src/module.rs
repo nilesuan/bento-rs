@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context as _, bail};
+use anyhow::{Context as _, ensure};
 use async_graphql::{MergedObject, ObjectType, TypeName};
 use kernel::{
     Actor, AppError, Authorizer, ChangeRecords, Clock, Feature, FeatureFlags, JobHandler, JobKind,
@@ -293,8 +293,8 @@ impl<Query, Mutation> Parts<Query, Mutation> {
 
     /// Offers the modules listed after this one a trait of the module's
     /// `contracts` crate, which they ask for by it ([`Host::contract`]):
-    /// `parts.contract::<dyn InvoiceTotals>(totals)`. One module, at most,
-    /// may offer it.
+    /// `parts.contract::<dyn InvoiceTotals>(totals)`. The program does not
+    /// start while a trait is offered twice.
     pub fn contract<Contract>(mut self, contract: Arc<Contract>) -> Self
     where
         Contract: ?Sized + Send + Sync + 'static,
@@ -471,7 +471,7 @@ impl<L: List, M: Module> List for (L, M) {
     ) -> anyhow::Result<(Self::Query, Self::Mutation)> {
         let (query, mutation) = self.0.build(hosts, built).await?;
         let module = self.1.manifest().name;
-        let offered: Vec<Offer> = built
+        let mut offered: Vec<Offer> = built
             .iter()
             .flat_map(|before| before.plugs.contracts.iter().cloned())
             .collect();
@@ -484,12 +484,14 @@ impl<L: List, M: Module> List for (L, M) {
             .build(host)
             .await
             .with_context(|| format!("building the {module} module"))?;
-        let mut offers = parts.plugs.contracts.iter();
-        if let Some(twice) = offers.find(|offer| offered.iter().any(|before| before.is_as(offer))) {
-            bail!(
-                "the {module} module offers {}, which a module listed before it offers too",
-                twice.name
+        for offer in &parts.plugs.contracts {
+            ensure!(
+                !offered.iter().any(|before| before.is_as(offer)),
+                "the {module} module offers {}, which it, or a module that is listed before it, \
+                 offers already",
+                offer.name
             );
+            offered.push(offer.clone());
         }
         built.push(Built {
             module,

@@ -3,7 +3,7 @@ use axum::extract::State;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use web::{ApiResult, ChangeDto, ChangeQuery, CurrentActor, Json, PageDto, Query};
 
-/// The audit REST route, mounted by `server`:
+/// The audit REST route, mounted by `framework`:
 ///
 /// - `GET /api/v1/audit/changes?actor&principal&resource&limit&after&before`
 ///   who changed what in every module that records changes, and when: one

@@ -1,5 +1,5 @@
 //! Features use cases, one file each, [`RolloutFlags`]: the
-//! `kernel::FeatureFlags` that `server` gives to every module,
+//! `kernel::FeatureFlags` that `framework` gives to every module,
 //! [`RemoveFromRollouts`], which erases a deleted user, and the records of
 //! the rollouts that were set, for the audit module.
 
@@ -35,7 +35,7 @@ pub struct FeaturesUseCases {
     pub list_features: ListFeatures,
     pub update_feature: UpdateFeature,
     pub list_enabled_features: ListEnabledFeatures,
-    /// Whether a feature is on for a caller: `server` wraps it, to count
+    /// Whether a feature is on for a caller: `framework` wraps it, to count
     /// what is asked, and gives it to every module that has use cases behind
     /// a feature.
     pub flags: Arc<dyn FeatureFlags>,
@@ -74,13 +74,13 @@ impl FeaturesUseCases {
         }
     }
 
-    /// The records of the rollouts that were set: `server` gives them to
+    /// The records of the rollouts that were set: `framework` gives them to
     /// the audit module, for admins' one list of changes (ADR 0047).
     pub fn change_records(&self) -> Arc<dyn ChangeRecords> {
         Arc::new(Records(self.changes.clone()))
     }
 
-    /// What erases a deleted user's data in the module: `server` gives it
+    /// What erases a deleted user's data in the module: `framework` gives it
     /// to the users module (ADR 0042).
     pub fn user_eraser(&self) -> Arc<dyn UserEraser> {
         Arc::new(self.remove_from_rollouts.clone())

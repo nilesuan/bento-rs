@@ -109,7 +109,7 @@ audit-api = { path = "modules/audit/api" }
 anyhow = "1.0.105"
 argon2 = "0.6.0"
 # No `graphiql`: its page loads scripts by version ranges, with no
-# `integrity`. The server serves its own (server/src/graphiql.rs, ADR 0076).
+# `integrity`. The server serves its own (framework/src/graphiql.rs, ADR 0076).
 async-graphql = { version = "7.2.1", default-features = false, features = ["uuid"] }
 async-graphql-axum = "7.2.1"
 # The values a GraphQL query is written with, which may name variables: the
@@ -216,7 +216,8 @@ redis = { version = "1.8.3", default-features = false, features = [
     "tokio-rustls-comp",
     "tls-rustls-webpki-roots",
 ] }
-# Only to choose rustls's crypto provider at startup; see server/src/main.rs.
+# Only to choose rustls's crypto provider at startup, in
+# framework/src/commands.rs.
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 # Error reporting, when SENTRY_DSN is set, over rustls like the rest.
 sentry = { version = "0.49.6", default-features = false, features = [
@@ -265,8 +266,9 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 # Which characters GitHub keeps in a heading's anchor (ADR 0089).
 unicode-properties = { version = "0.1.5", default-features = false, features = ["general-category"] }
 # The OpenAPI document of the REST API, generated from the handlers and the
-# wire types (ADR 0078). Only `web`, the modules' `api` crates and `server`
-# may use them: `cargo xtask architecture` refuses them in an inner layer.
+# wire types (ADR 0078). Only `web`, the modules' `api` crates, `framework`
+# and `server` may use them: `cargo xtask architecture` refuses them in an
+# inner layer.
 # No `chrono`: the wire types' times are web's `DateTime` (ADR 0058). No
 # viewer: no `utoipa-swagger-ui`, `utoipa-redoc`, `utoipa-rapidoc` or
 # `utoipa-scalar`.
