@@ -216,9 +216,10 @@ mod binary {
         assert_eq!(get(port, "/api/v1/users/me", deadline), Some(429));
     }
 
-    /// The process ids of the sessions, other than its own, that Postgres
-    /// has open to the database at `url`, once `until` holds of them or
-    /// `deadline` has passed.
+    /// The process ids of the clients' sessions, other than its own, that
+    /// Postgres has open to the database at `url`, once `until` holds of
+    /// them or `deadline` has passed: an autovacuum worker that visits the
+    /// database is no client.
     fn sessions_until(url: &str, until: impl Fn(&[i32]) -> bool, deadline: Instant) -> Vec<i32> {
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
         runtime.block_on(async {
@@ -228,6 +229,7 @@ mod binary {
                 let open: Vec<i32> = sqlx::query_scalar(
                     "SELECT pid FROM pg_stat_activity \
                      WHERE datname = current_database() AND pid <> pg_backend_pid() \
+                     AND backend_type = 'client backend' \
                      ORDER BY pid",
                 )
                 .fetch_all(&mut connection)
@@ -241,8 +243,8 @@ mod binary {
         })
     }
 
-    /// Ends every session but its own to the database at `url`, as Postgres
-    /// does when it restarts, or an administrator does.
+    /// Ends every client's session but its own to the database at `url`, as
+    /// Postgres does when it restarts, or an administrator does.
     fn end_sessions(url: &str) {
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
         runtime.block_on(async {
@@ -250,7 +252,8 @@ mod binary {
             let mut connection = sqlx::PgConnection::connect(url).await.expect("a session");
             sqlx::query(
                 "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                 WHERE datname = current_database() AND pid <> pg_backend_pid()",
+                 WHERE datname = current_database() AND pid <> pg_backend_pid() \
+                 AND backend_type = 'client backend'",
             )
             .execute(&mut connection)
             .await
