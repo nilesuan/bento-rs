@@ -63,7 +63,7 @@ impl Module for Orders {
 }
 
 /// Orders' [`CustomerDirectory`], answered by the users module: a customer
-/// is a user. A bridge: it only translates and delegates (ADR 0032).
+/// is a user. A bridge: it only translates and delegates (ADR 0014).
 struct UsersCustomerDirectory {
     users: Arc<dyn UserDirectory>,
 }
