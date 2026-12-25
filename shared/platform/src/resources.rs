@@ -476,7 +476,7 @@ async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Shortfall) {
     let (also, pass) = database::open_minimum_closing(pool, minimum, asked_each).await;
     say_closed(variable, also.closed);
     // Taken as the pass ends, which may be many seconds after it began, so
-    // that the warnings that passes log are a minute apart at least.
+    // that the warnings of one shortfall are a minute apart at least.
     let now = tokio::time::Instant::now();
     match pass {
         Pass::Holds => {
@@ -1291,8 +1291,9 @@ mod tests {
 
     /// A pass that finds the pool short warns again where the keeper last
     /// warned of it a minute ago or more: a failure that no pass saw end,
-    /// as where requests use the pool, does not keep a later outage quiet
-    /// (ADR 0136).
+    /// as where requests use the pool, does not keep a later outage quiet.
+    /// The warning is recorded as it is logged, as the pass ends, so that
+    /// the next is a minute after it (ADR 0136).
     #[tokio::test(flavor = "current_thread")]
     async fn a_pass_that_finds_the_pool_short_a_minute_after_the_last_warning_warns_again() {
         use tracing_subscriber::layer::SubscriberExt as _;
@@ -1304,6 +1305,7 @@ mod tests {
             .checked_sub(Duration::from_secs(61))
             .expect("the clock has run for 61 seconds");
         assert!(short.warns(earlier), "a failure begins, and is warned of");
+        let started = tokio::time::Instant::now();
 
         keep("DATABASE_URL", &pool, 2, &short)
             .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
@@ -1317,7 +1319,14 @@ mod tests {
                 && lines[0].contains("holds fewer connections than it keeps open"),
             "{lines:#?}"
         );
-        assert!(warned(&short) > Some(earlier), "the warning is recorded");
+        // The pass waits 100 ms for a connection before it finds the pool
+        // short: half of that tells its end from its start.
+        let recorded = warned(&short).expect("the warning is recorded");
+        assert!(
+            recorded >= started + Duration::from_millis(50),
+            "recorded {:?} into the pass",
+            recorded.duration_since(started)
+        );
     }
 
     /// A pass that finds the pool short 10 seconds after the keeper last
