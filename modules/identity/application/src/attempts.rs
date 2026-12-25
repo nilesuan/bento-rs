@@ -320,6 +320,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_flow_has_its_own_quiet_period() {
+        let limiter = recording(Attempt::Refused {
+            retry_after: TimeDelta::seconds(90),
+        });
+        let both = FlowLimits {
+            per_address: Some(LIMIT),
+            per_account: Some(LIMIT),
+        };
+        let limits = AttemptLimits {
+            sign_in: both,
+            password_reset: both,
+            ..AttemptLimits::unlimited(AttemptKeys::random())
+        };
+        // One `Attempts` for both flows, so that only their names keep their
+        // quiet periods apart: each use case has one of its own.
+        let clock = Arc::new(MovingClock::at(Harness::new().now()));
+        let attempts = Attempts::new(limiter, clock, &limits);
+        let traced = TracedWarnings::down_to(tracing::Level::INFO);
+
+        for flow in [
+            AttemptFlow::SignIn,
+            AttemptFlow::PasswordReset,
+            AttemptFlow::SignIn,
+            AttemptFlow::PasswordReset,
+        ] {
+            let refused = attempts
+                .count(flow, &Actor::anonymous(), Target::Email("ada@example.com"))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code(), "identity.too_many_attempts");
+        }
+
+        assert_eq!(
+            flows_refused(&traced),
+            ["sign_in", "password_reset"],
+            "once for each flow"
+        );
+    }
+
+    #[tokio::test]
     async fn a_flood_of_refusals_is_logged_once_in_a_while_for_each_flow() {
         let harness = Harness::new();
         let clock = Arc::new(MovingClock::at(harness.now()));

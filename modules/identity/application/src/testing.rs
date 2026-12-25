@@ -560,10 +560,11 @@ impl Logged {
 }
 
 /// Catches the `WARN` and `ERROR` events that this crate logs on this
-/// thread while it is held. A `#[tokio::test]` runs on one thread, so it
-/// catches what the use cases it awaits log, and nothing from the tests
-/// beside it. It is the thread's own subscriber, which takes the thread's
-/// events from `kernel::testing`'s global one while it is held.
+/// thread while it is held, or those from the level given to `down_to`. A
+/// `#[tokio::test]` runs on one thread, so it catches what the use cases it
+/// awaits log, and nothing from the tests beside it. It is the thread's own
+/// subscriber, which takes the thread's events from `kernel::testing`'s
+/// global one while it is held.
 pub struct TracedWarnings {
     caught: Arc<Mutex<Vec<Logged>>>,
     _default: tracing::subscriber::DefaultGuard,
