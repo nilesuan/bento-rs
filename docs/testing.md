@@ -112,7 +112,7 @@ CI checks in three tiers, one workflow each, and each checks only what a change 
 
 On the same pushes as Commit, [Secrets](../.github/workflows/secrets.yml) scans every commit of the history for secrets, with Betterleaks, in a workflow of its own: a push stops the Commit run of the push before it, but never a scan ([ADR 0061](adr/0061-scan-every-commit-for-secrets-with-betterleaks.md)).
 
-**REST compatibility**, in Pull request, compares the base's `server/openapi.json` with the change's, with oasdiff 1.46.0, and fails on each breaking change of oasdiff's level ERR, such as a route removed or an input made required, that [`server/openapi-breaking.md`](../server/openapi-breaking.md) does not declare. A pull request is compared with the base it merges into, and a push to `main` with the commit before it, never a branch with its own previous commit; with no document in the base, it passes ([ADR 0090](adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)). It does not catch all that [ADR 0037](adr/0037-what-the-api-promises-its-clients.md) calls breaking, such as a deprecated route removed too soon, so review still reads the document's diff; an optional field removed from a response, and a request's parameter or field removed without deprecation, fail, as [`server/openapi-levels.txt`](../server/openapi-levels.txt) raises them to ERR. It is not a required check until the maintainer adds it to the ruleset.
+**REST compatibility**, in Pull request, compares the base's `server/openapi.json` with the change's, with oasdiff 1.46.0, and fails on each breaking change of oasdiff's level ERR, such as a route removed or an input made required, that [`server/openapi-breaking.md`](../server/openapi-breaking.md) does not declare. A pull request is compared with the base it merges into, and a push to `main` with the commit before it, never a branch with its own previous commit; with no document in the base, it passes ([ADR 0090](adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)). It does not catch all that [ADR 0037](adr/0037-what-the-api-promises-its-clients.md) calls breaking, such as a deprecated route removed too soon, so review still reads the document's diff; an optional field removed from a response, and a request's parameter or field removed without deprecation, fail, as [`server/openapi-levels.txt`](../server/openapi-levels.txt) raises them to ERR. It is a required check since 2026-12-23.
 
 **A renamed copy.** A new project starts with `cargo xtask rename` ([guide](guides/new-project.md#2-rename)), which puts its name wherever the template's stands. Code that counts on the length of that name, or holds it in an identifier, where a project's may have a dash, compiles here and not there. So, in the template's own repository, which GitHub marks as a template, Format and lint ends by renaming its checkout to `my-api`, and runs `cargo check` on the affected packages, tests included (#312). It also checks that the rename left the migrations as they were, since the template's are merged already, and one that changed would fail Migrations on the project's first push, and runs the architecture check (#324). A test of xtask checks that the AGENTS.md files fit in what Codex reads with a name of 64 characters too, the most that `rename` takes (#338). The step runs none of the copy's tests: one that makes a secret of the name, say, fails only for a short name. To run them, on what you have committed, for a name of your choice:
 
@@ -216,6 +216,22 @@ libFuzzer keeps the inputs that reach new code in the first directory it is give
 A new target is a file in the project's `fuzz_targets/`, named after its crate and what it parses, such as `users_email.rs`, with its `[[bin]]` in the project's `Cargo.toml`. `build.sh` builds every one it finds, in a `fuzz/` beside a crate of `shared/` or of a module.
 
 A crash leaves its input in `fuzz/artifacts/`, which git ignores, or in the run's artifacts on CI. Treat it as a vulnerability: never put the input or the stack trace anywhere public, such as an issue, a pull request or a commit. On CI, download the input and keep it privately, then delete the run. Follow [SECURITY.md](../SECURITY.md).
+
+## Coverage
+
+The tests run **93% of the lines of the code that ships**: 20,040 of 21,550, on 2026-12-25, at `e664541`. CI does not measure this. This command does. It runs every test of the crates that ship, those that need a service too, but no doc test:
+
+```sh
+rustup component add llvm-tools                         # once
+cargo install cargo-llvm-cov --version 0.9.4 --locked   # once
+docker compose up -d
+DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
+  cargo llvm-cov --workspace --exclude xtask --locked --summary-only -- --include-ignored
+```
+
+Its own total is 96%, because it also counts the lines of the tests that are beside the code. The 93% leaves out what `#[cfg(test)]` or the `testing` feature compiles: a script that is not in the repository counted it, from the report that `--lcov` writes.
+
+That a test runs a line does not say that it checks what the line does. The [mutants](#commands) of your change that no test catches say where one is missing.
 
 ## Writing tests
 

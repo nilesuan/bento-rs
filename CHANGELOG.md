@@ -6,7 +6,17 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ## [Unreleased]
 
+### Added
+
+- **Who decides, how people treat each other, and why the security should hold, are written down**: [GOVERNANCE.md](GOVERNANCE.md); [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), the Contributor Covenant 3.0; and a [security assurance case](docs/product/assurance-case.md), which takes each promise about security and names the tests and the checks behind it. [Run the image](docs/guides/run-the-image.md#compare-a-release-with-its-source) says how to build a release again, and compare its program with the published one. Two builds of one commit, on one machine, came out the same, bit for bit; nobody has compared one with a published image yet.
+
+  Nothing in the binary changes but the text of one error. A project that takes these pages writes a GOVERNANCE.md of its own, and says who receives its reports ([make it yours](docs/guides/new-project.md#5-make-it-yours)).
+
 ### Changed
+
+- **SECURITY.md says what happens to a vulnerability now**: it is fixed at once and in public, then released, then published as an advisory, as has been done since 2026-12-23. It said that a vulnerability is fixed in private, and published once a release holds the fix. The new order suits a template that nobody is known to run yet.
+
+  A project keeps the old order once people run it: [make it yours](docs/guides/new-project.md#5-make-it-yours) says why.
 
 - **A module plugs into the program with one file** (#242, [ADR 0134](docs/adr/0134-plug-modules-in-through-one-trait.md), the first step of [ADR 0117](docs/adr/0117-ship-bento-as-packages.md), with what ADRs 0001, 0014, 0032, 0040, 0042, 0082, 0084 and 0129 now say of it): what every program shares has moved from `server` to a crate of its own, `framework`: the modules that come with Bento, wired to their adapters and to each other, the router, the workers and the commands. `server` keeps what is the project's: its name, its modules and the end-to-end tests. A new module took edits to four files of `server`. It now has one file there, which implements `framework::Module`, and two lines in `server/src/lib.rs`; `cargo xtask new-module` writes them, and `orders` plugs in so. The commands, the settings, the API and its snapshots are as they were.
 

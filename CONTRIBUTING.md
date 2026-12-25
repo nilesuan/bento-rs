@@ -6,7 +6,7 @@ Thank you for coming by. Whether you fix a typo or add a module, by hand or with
 - **You don't need to know the whole repository.** Each module can be read, changed and tested on its own (`cargo test -p 'orders-*'`), and a check that fails says how to fix what it found.
 - **Stuck?** Ask in the issue, or open a draft pull request and say where. Half a change with a question is a fine way to start.
 
-This repository is AI-first: coding agents write most of its changes. The same rules apply to them and to people.
+This repository is AI-first: coding agents write most of its changes. The same rules apply to them and to people. The [code of conduct](CODE_OF_CONDUCT.md) says how we treat each other, and [GOVERNANCE.md](GOVERNANCE.md) who decides what.
 
 ## Before you start
 
@@ -18,6 +18,8 @@ This repository is AI-first: coding agents write most of its changes. The same r
 
 1. Branch from `main`: `<type>/<short-description>`, for example `feat/order-refunds`. If you can't push to this repository, do it in [your own fork](https://github.com/nilesuan/bento-rs/fork).
 2. Make the change, following AGENTS.md and the AGENTS.md of each folder you change.
+   - **Style:** code follows the [Rust Style Guide](https://doc.rust-lang.org/style-guide/), which `cargo fmt` applies, clippy's lints, and the [conventions](docs/conventions.md) of this repository.
+   - **Tests:** new behaviour comes with its tests, in the same pull request, at the lowest level that can show it ([testing](docs/testing.md)). The fix of a bug comes with a test that fails without it.
 3. Run the definition-of-done checks locally:
    ```sh
    cargo fmt --all
@@ -100,4 +102,4 @@ Decisions that change the architecture, a rule, or the stack get an ADR in [docs
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).
+By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE), and you say that you have the right to license them so: you wrote them, by hand or with a coding agent, or whoever owns them lets you. [GitHub's terms](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#6-contributions-under-repository-license) ask the same of everyone who adds to a repository that has a license.

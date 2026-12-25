@@ -1,8 +1,10 @@
 # Security policy
 
+What bento-rs promises about security, and why each promise should hold, is in the [security assurance case](docs/product/assurance-case.md).
+
 ## Reporting a vulnerability
 
-Please report a suspected vulnerability in bento-rs privately, through GitHub. On the repository's **Security** tab, choose **Report a vulnerability**, or open the [form](https://github.com/nilesuan/bento-rs/security/advisories/new) directly. Only the maintainer, and anyone they add to work on the fix, can read your report.
+Please report a suspected vulnerability in bento-rs privately, through GitHub. On the repository's **Security** tab, choose **Report a vulnerability**, or open the [form](https://github.com/nilesuan/bento-rs/security/advisories/new) directly. Only the maintainer, and whoever they have work on the fix, coding agents included, can read your report.
 
 Please don't open a public issue, discussion or pull request about it. If you cannot use GitHub's form, open an issue that asks for another way to send a report, and leave every detail of the problem out of it.
 
@@ -19,7 +21,7 @@ Don't send passwords, tokens, personal data or anyone else's data. If your evide
 
 | Product | Supported | Testing | Not covered |
 |---|---|---|---|
-| bento-rs, the template in this repository | `main`, and the latest release once there is one | This policy authorizes no testing of any system. Test a copy that you run yourself | Projects made from the template, which belong to their own maintainers. The crates it depends on, whose maintainers or the [RustSec advisory database](https://rustsec.org/) take reports. The services it connects to, such as AWS, RabbitMQ, and mail and identity providers, which take reports through their vendors |
+| bento-rs, the template in this repository | `main`, and the latest release | This policy authorizes no testing of any system. Test a copy that you run yourself | Projects made from the template, which belong to their own maintainers. The crates it depends on, whose maintainers or the [RustSec advisory database](https://rustsec.org/) take reports. The services it connects to, such as AWS, RabbitMQ, and mail and identity providers, which take reports through their vendors |
 
 This project runs no service of its own, so there is nothing live to test. Reporting here gives no one rights over anybody else's systems. If you are not sure whether something is covered, ask in a private report before you go further.
 
@@ -29,7 +31,7 @@ This project runs no service of its own, so there is nothing live to test. Repor
 - If you come across someone else's data, stop. Don't keep it or share it, and tell us in the report.
 - Don't run load or denial-of-service tests, or anything that harms a service or its users.
 
-Your report and your contact details stay in GitHub's private advisory, where only the people working on it can see them.
+Until the advisory is published, only those who work on it can see your report, and your contact details if you give them. What is written in its comments stays with them after that too.
 
 ## What to expect
 
@@ -43,6 +45,12 @@ If the problem lies in a dependency, or in a project made from the template, you
 
 ## Disclosure and credit
 
-A confirmed vulnerability is fixed in private and released. It is then published as a GitHub security advisory, which names the affected releases. Projects made from the template do not receive fixes by themselves, so the advisory and the [changelog](CHANGELOG.md) also say what such a project must change.
+Your report stays private until its advisory is published. GitHub makes the advisory from the report, so its text is written anew before that, without your contact details or anything else that you ask us to leave out. The fix is public from the start:
 
-Please keep the details private until the advisory is published, or until a date we agree on. If you wish, the advisory names you; or it leaves you out. There is no bug bounty.
+1. **A confirmed vulnerability is fixed at once, in public:** in an ordinary pull request, where every check runs. The problem is public from then on, before a release holds the fix. That order suits a project that nobody is known to run yet. If you know of a server that runs bento-rs, please say so in your report.
+2. **A release follows, with the fix in it.**
+3. **The vulnerability is then published** as a [GitHub security advisory](https://github.com/nilesuan/bento-rs/security/advisories), which names the affected releases and the one that fixes it.
+
+Projects made from the template do not receive fixes by themselves, so the advisory and the [changelog](CHANGELOG.md) also say what such a project must change.
+
+Please keep the details private until the fix is public, or until a date we agree on. The advisory credits you by name, unless you would rather it did not. There is no bug bounty.
