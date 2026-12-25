@@ -49,7 +49,9 @@ docker run --read-only --cap-drop ALL --security-opt no-new-privileges:true \
   "$IMAGE@sha256:<digest>"
 ```
 
-The volume goes where the files are kept, `FILES_LOCAL_DIR`, which is `/data/files` in the image, where a new volume belongs to user 65532, as that directory does. Anywhere else, Docker gives a new volume to root, and `serve` and `work` stop as they start: so leave `FILES_LOCAL_DIR` out of `prod.env`, or mount a directory that belongs to user 65532 there. What the server stores in it, only root and user 65532 can read, so a backup runs as user 65532, in a container that mounts the volume. With `FILES_STORAGE=s3`, leave the volume out.
+The volume goes where the files are kept, `FILES_LOCAL_DIR`, which is `/data/files` in the image. A new volume that is mounted there belongs to user 65532, as that directory does. Anywhere else, Docker gives a new volume to root, and `serve` and `work` stop as they start, so leave `FILES_LOCAL_DIR` out of `prod.env`. What the server stores, only root and user 65532 can read, so a backup runs as user 65532, in a container that mounts the volume. With `FILES_STORAGE=s3`, leave the volume out.
+
+To keep the files in a directory of the machine, mount that at `/data/files` instead. It must belong to user 65532, and have mode 700: everyone who can enter it can read what 0.3.0 and the releases before stored there ([KI-49](../product/known-issues.md#known-issues)).
 
 `prod.env` holds secrets, such as the database's password. Keep it outside the checkout, where neither git nor a build of the image leaves out a file of that name, and let nobody else read it. Docker takes `--env-file` more than once, so the secrets can have a file of their own, apart from the other settings.
 
