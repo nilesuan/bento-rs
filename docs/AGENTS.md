@@ -12,4 +12,5 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
   - Name roles, such as Maintainer, never people.
 - **Dates are absolute, and in UTC** (2026-12-05, from `date -u +%F`), as everywhere ([the root's AGENTS.md](../AGENTS.md#definition-of-done)): never "last week" or the writer's local date. A time names its zone, as in 07:16Z.
 - **Links are relative, and must resolve**, anchors included: `cargo xtask architecture`, which `cargo test` runs, names each one that does not ([ADR 0089](adr/0089-check-that-markdown-links-resolve.md)).
+- **Pictures** are in `assets/`. Each has an `alt` text that says what it shows, or an empty one if it only decorates. One with a background comes twice, `-light` and `-dark`, in a `<picture>`. GitHub runs no script in an SVG and loads no font for it, so draw its text as outlines. No check looks for a picture that is missing: open the page after you move one.
 - **CHANGELOG.md** gets an entry under Unreleased for each notable change. A fix says what a project made from the template must change to get it.
