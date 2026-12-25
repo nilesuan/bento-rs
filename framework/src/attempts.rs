@@ -137,6 +137,8 @@ pub async fn check_attempt_script(cache_server: Option<&RedisCache>) -> Result<(
 
 /// An [`AttemptLimiter`] that counts what it refuses, by flow: the
 /// `identity.attempts.refused` metric. Never the address or the account.
+/// It counts each refusal, which the identity module logs once in a while
+/// for each flow (ADR 0137).
 pub struct CountedAttempts {
     inner: Arc<dyn AttemptLimiter>,
     refused: Counter<u64>,
@@ -244,8 +246,10 @@ mod tests {
         }
     }
 
+    /// Each refusal of a flood, which the identity module logs once in a
+    /// while for each flow (ADR 0137), is counted.
     #[tokio::test]
-    async fn refusals_are_counted_by_flow() {
+    async fn every_refusal_is_counted_by_flow() {
         let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
             .with_periodic_exporter(exporter.clone())
@@ -254,20 +258,19 @@ mod tests {
             Arc::new(InMemoryAttemptLimiter::default()),
             &provider.meter("test"),
         );
-        let once = [AttemptLimit {
-            key: AttemptKeys::derived_from(b"a secret")
-                .principal(AttemptFlow::PasswordReset, Uuid::now_v7()),
-            limit: Limit {
-                max: std::num::NonZeroU32::MIN,
-                window: TimeDelta::minutes(1),
-            },
-        }];
+        let keys = AttemptKeys::random();
 
-        for _ in 0..3 {
-            limiter
-                .attempt(AttemptFlow::PasswordReset, &once)
-                .await
-                .unwrap();
+        for (flow, attempts) in [(AttemptFlow::SignIn, 51), (AttemptFlow::PasswordReset, 6)] {
+            let once = [AttemptLimit {
+                key: keys.principal(flow, Uuid::now_v7()),
+                limit: Limit {
+                    max: std::num::NonZeroU32::MIN,
+                    window: TimeDelta::minutes(1),
+                },
+            }];
+            for _ in 0..attempts {
+                limiter.attempt(flow, &once).await.unwrap();
+            }
         }
         provider.force_flush().unwrap();
 
@@ -289,6 +292,13 @@ mod tests {
                 }
             }
         }
-        assert_eq!(counts, [("flow=password_reset".to_owned(), 2)]);
+        counts.sort();
+        assert_eq!(
+            counts,
+            [
+                ("flow=password_reset".to_owned(), 5),
+                ("flow=sign_in".to_owned(), 50)
+            ]
+        );
     }
 }
