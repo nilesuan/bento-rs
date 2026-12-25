@@ -11,15 +11,15 @@
 //! starts while the provider is down. It fetches them again when a token
 //! is signed with a key it does not know, as when the provider rotates its
 //! keys, and once they are an hour old, so that a key the provider
-//! withdraws stops working, even where those left are for encryption: at
-//! most once a minute, so that tokens naming made-up keys cannot make it
-//! hammer the provider. While the provider
+//! withdraws stops working, even where those left are for encryption or
+//! cannot be read: at most once a minute, so that tokens naming made-up
+//! keys cannot make it hammer the provider. While the provider
 //! cannot be reached, it keeps the keys it has, and a token signed with a
 //! key it does not have fails with an internal error rather than making its
 //! caller anonymous.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{PoisonError, RwLock},
     time::Duration,
@@ -209,11 +209,12 @@ struct KeyCache {
 }
 
 /// A key set as fetched: how many keys the provider published that may
-/// check signatures ([`may_check_signatures`]), how many of those could be
-/// read, and those that can check signatures, which leave out the ones
-/// that are too short.
+/// check signatures ([`may_check_signatures`]), and their ids, how many of
+/// those could be read, and those that can check signatures, which leave
+/// out the ones that are too short.
 struct Fetched {
     published: usize,
+    ids: HashSet<String>,
     read: usize,
     keys: HashMap<String, Key>,
 }
@@ -508,10 +509,12 @@ impl OidcTokens {
             .is_none_or(|refetched| refetched.elapsed() >= self.refetch_after)
     }
 
-    /// Fetches the keys. Keeps the old ones if that fails, or if none of
-    /// those published for signatures can be read, but not if none are
-    /// published for signatures: the provider has withdrawn them all, even
-    /// where it still publishes keys for encryption.
+    /// Fetches the keys. Keeps the old ones if that fails. If none of those
+    /// published for signatures can be read, keeps those of the old ones
+    /// whose ids are still published, and drops the others, which the
+    /// provider has withdrawn. If none are published for signatures, drops
+    /// them all: the provider has withdrawn them all, even where it still
+    /// publishes keys for encryption.
     async fn refetch(&self) {
         // Counted before it starts, so that a fetch whose request gives up
         // on it counts too.
@@ -537,6 +540,7 @@ impl OidcTokens {
                     published,
                     read,
                     keys,
+                    ..
                 },
             )) if published == 0 || read > 0 => {
                 if keys.is_empty() {
@@ -557,10 +561,15 @@ impl OidcTokens {
                 cache.fetched = Instant::now();
                 cache.stale = false;
             }
-            Ok(_) => {
+            Ok((_, Fetched { ids, .. })) => {
+                // It may still sign with a key that it publishes in a form
+                // that cannot be read here, but not with one whose id it no
+                // longer publishes.
+                cache.keys.retain(|id, _| ids.contains(id));
                 tracing::warn!(
                     %url,
-                    "none of the identity provider's keys could be read; the ones it had are kept"
+                    "none of the identity provider's keys could be read; the ones it had that it \
+                     still publishes are kept"
                 );
                 cache.stale = true;
             }
@@ -606,11 +615,17 @@ struct KeySet {
 
 /// The provider's keys for checking signatures, by id. A key that is for
 /// encryption is neither counted nor read. One that cannot be read, that
-/// has no id, or that is too short, is counted, and left out.
+/// has no id, or that is too short, is counted, with its id if it has one,
+/// and left out.
 async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String> {
     let set: KeySet = get_json(http, url).await?;
     let for_signatures: Vec<Value> = set.keys.into_iter().filter(may_check_signatures).collect();
     let published = for_signatures.len();
+    let ids = for_signatures
+        .iter()
+        .filter_map(|key| key.get("kid").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
     let mut read = 0;
     let keys = for_signatures
         .into_iter()
@@ -644,6 +659,7 @@ async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String
         .collect();
     Ok(Fetched {
         published,
+        ids,
         read,
         keys,
     })
@@ -1410,6 +1426,9 @@ mod tests {
         assert_eq!(verify(&tokens, &SHORT_KEY_TOKEN.concat()).await, None);
     }
 
+    /// A provider that still publishes the id of the key it signs with,
+    /// but in a form that this server cannot read, has not withdrawn it:
+    /// the key is kept.
     #[tokio::test]
     async fn keeps_its_keys_when_none_of_the_new_ones_can_be_read() {
         let provider = FakeProvider::start().await;
@@ -1419,58 +1438,99 @@ mod tests {
         let token = provider.token("ada");
 
         provider.withdraw_every_key();
-        let mut unreadable = rsa_key(RS256_MODULUS);
-        unreadable["n"] = json!(format!("{}==", RS256_MODULUS.concat()));
-        provider.publish(unreadable);
-
-        assert!(verify(&tokens, &token).await.is_some());
-    }
-
-    /// A key for signatures that it cannot read, as one for an algorithm
-    /// that it does not know, counts as published: the old keys are kept
-    /// until it can read a new one.
-    #[tokio::test]
-    async fn keeps_its_keys_when_the_new_one_is_for_an_algorithm_it_does_not_know() {
-        let provider = FakeProvider::start().await;
-        let tokens = tokens(&provider)
-            .await
-            .with_key_timing(Duration::ZERO, Duration::ZERO);
-        let token = provider.token("ada");
-
-        provider.withdraw_every_key();
         provider.publish(json!({
-            "kty": "AKP",
-            "alg": "ML-DSA-65",
-            "kid": "post-quantum",
-            "pub": "AAAA",
+            "kty": "EC",
+            "crv": "P-256",
+            "alg": "ES256",
+            "use": "sig",
+            "kid": provider.key_id(),
+            "x": "not base64!",
+            "y": "not base64!",
         }));
 
         assert!(verify(&tokens, &token).await.is_some());
     }
 
+    /// A key that the provider withdraws stops working at the next fetch,
+    /// even where none of the keys that it publishes in its place can be
+    /// read here: for an algorithm that this server does not take, or
+    /// without an id. A token signed with it is then an internal error, as
+    /// one signed with a key that the server does not have is while the
+    /// keys cannot be fetched: the provider may sign with one of those that
+    /// cannot be read. Before #399's review, the old keys were kept.
+    #[tokio::test]
+    async fn a_key_withdrawn_while_the_new_ones_cannot_be_read_stops_working() {
+        let mut without_an_id = rsa_key(RS256_MODULUS);
+        without_an_id
+            .as_object_mut()
+            .expect("a key is an object")
+            .remove("kid");
+        let mut misread = rsa_key(RS256_MODULUS);
+        misread["n"] = json!(format!("{}==", RS256_MODULUS.concat()));
+        let mut still_taken = Vec::new();
+        for (case, new_key) in [
+            (
+                "ML-DSA",
+                json!({"kty": "AKP", "alg": "ML-DSA-65", "kid": "post-quantum", "pub": "AAAA"}),
+            ),
+            (
+                "ES512",
+                json!({"kty": "EC", "crv": "P-521", "alg": "ES512", "kid": "p-521", "x": "AAAA", "y": "AAAA"}),
+            ),
+            ("without an id", without_an_id),
+            ("misread", misread),
+        ] {
+            let provider = FakeProvider::start().await;
+            let tokens = tokens(&provider)
+                .await
+                .with_key_timing(Duration::ZERO, Duration::ZERO);
+            let token = provider.token("ada");
+            assert!(verify(&tokens, &token).await.is_some(), "{case}");
+
+            provider.withdraw_every_key();
+            provider.publish(new_key);
+
+            if tokens.verify(&token).await.is_ok() {
+                still_taken.push(case);
+            }
+        }
+        assert_eq!(still_taken, Vec::<&str>::new());
+    }
+
     /// A provider that withdraws its last key for signatures, and publishes
     /// keys for encryption alone, has withdrawn every key, whatever says
-    /// that a key is for encryption: its `use`, as Keycloak's says, its
-    /// `alg` alone, or its `key_ops`, here on a key that cannot be read
-    /// (RFC 7517, sections 4.2 to 4.4). Before #399, the old keys were kept.
+    /// that a key is for encryption: its `use`, its `alg` alone, its
+    /// `key_ops`, or its curve (RFC 7517, sections 4.2 to 4.4; RFC 8037),
+    /// on a key that can be read or not. A token signed with the withdrawn
+    /// key is then refused, as one signed with a key that the provider does
+    /// not publish. Before #399, the old keys were kept.
     #[tokio::test]
     async fn a_provider_left_with_keys_for_encryption_has_withdrawn_the_others() {
-        let mut by_use = rsa_key(RS256_MODULUS);
-        by_use["use"] = json!("enc");
-        by_use["alg"] = json!("RSA-OAEP");
+        let mut keycloaks = rsa_key(RS256_MODULUS);
+        keycloaks["use"] = json!("enc");
+        keycloaks["alg"] = json!("RSA-OAEP");
         let mut by_algorithm = rsa_key(RS256_MODULUS);
         by_algorithm
             .as_object_mut()
             .expect("a key is an object")
             .remove("use");
         by_algorithm["alg"] = json!("RSA-OAEP-256");
-        let by_operations = json!({"kty": "unknown", "kid": "unknown", "key_ops": ["encrypt"]});
-
-        let mut still_taken = Vec::new();
+        let mut not_taken = Vec::new();
         for (case, for_encryption) in [
-            ("use", by_use),
+            ("Keycloak's", keycloaks),
+            (
+                "use",
+                json!({"kty": "unknown", "kid": "unknown", "use": "enc"}),
+            ),
             ("alg", by_algorithm),
-            ("key_ops", by_operations),
+            (
+                "key_ops",
+                json!({"kty": "unknown", "kid": "unknown", "key_ops": ["encrypt"]}),
+            ),
+            (
+                "crv",
+                json!({"kty": "OKP", "crv": "X25519", "kid": "agreement", "x": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08"}),
+            ),
         ] {
             let provider = FakeProvider::start().await;
             let tokens = tokens(&provider)
@@ -1482,29 +1542,36 @@ mod tests {
             provider.withdraw_every_key();
             provider.publish(for_encryption);
 
-            if verify(&tokens, &token).await.is_some() {
-                still_taken.push(case);
+            match tokens.verify(&token).await {
+                Ok(None) => {}
+                Ok(Some(_)) => not_taken.push((case, "taken")),
+                Err(_) => not_taken.push((case, "an internal error")),
             }
         }
-        assert_eq!(still_taken, Vec::<&str>::new());
+        assert_eq!(not_taken, Vec::<(&str, &str)>::new());
     }
 
-    /// A key whose `key_ops` leaves out `verify` checks no signature, though
-    /// the JWT library can read it (RFC 7517, section 4.3).
+    /// A key for encryption checks no signature, though the JWT library
+    /// can read it: one whose `use` is `enc`, or whose `key_ops` leaves out
+    /// `verify` (RFC 7517, sections 4.2 and 4.3).
     #[tokio::test]
-    async fn a_key_not_for_verifying_checks_no_signature() {
-        let provider = FakeProvider::start().await;
-        let mut not_for_verifying = rsa_key(RS256_MODULUS);
-        not_for_verifying["key_ops"] = json!(["encrypt"]);
-        provider.publish(not_for_verifying);
-        let tokens = OidcTokens::discover(OidcSettings {
-            jwks_url: Some(provider.jwks_url()),
-            ..OidcSettings::new("https://issuer.example", AUDIENCE)
-        })
-        .await
-        .unwrap();
+    async fn a_key_for_encryption_checks_no_signature() {
+        let mut by_use = rsa_key(RS256_MODULUS);
+        by_use["use"] = json!("enc");
+        let mut by_operations = rsa_key(RS256_MODULUS);
+        by_operations["key_ops"] = json!(["encrypt"]);
+        for (case, for_encryption) in [("use", by_use), ("key_ops", by_operations)] {
+            let provider = FakeProvider::start().await;
+            provider.publish(for_encryption);
+            let tokens = OidcTokens::discover(OidcSettings {
+                jwks_url: Some(provider.jwks_url()),
+                ..OidcSettings::new("https://issuer.example", AUDIENCE)
+            })
+            .await
+            .unwrap();
 
-        assert_eq!(verify(&tokens, &RS256_TOKEN.concat()).await, None);
+            assert_eq!(verify(&tokens, &RS256_TOKEN.concat()).await, None, "{case}");
+        }
     }
 
     /// What says that a key is for encryption, and that no algorithm for
