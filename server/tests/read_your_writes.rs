@@ -34,7 +34,7 @@ mod postgres {
     use platform::{
         config::Config,
         database::{self, ReadYourWrites},
-        resources::Resources,
+        resources::{Opening, Resources},
     };
     use serde_json::{Value, json};
     use tower::ServiceExt as _;
@@ -84,7 +84,7 @@ mod postgres {
             })
             .expect("a valid configuration");
             if let Some(replica) = replica {
-                let pool = database::pool(&replica.url, NonZeroU32::MIN).expect("a pool");
+                let pool = database::pool(&replica.url, NonZeroU32::MIN, 0).expect("a pool");
                 let migrations = program.migrations().into_iter();
                 let migrators: Vec<_> = migrations.map(|(_, migrator)| migrator).collect();
                 database::migrate(&pool, &migrators)
@@ -94,7 +94,7 @@ mod postgres {
             }
             // It runs the migrations next.
             let migrates = true;
-            let resources = Resources::connect(&config, migrates)
+            let resources = Resources::connect(&config, migrates, Opening::OnFirstUse)
                 .await
                 .expect("the databases");
             for (module, migrator) in program.migrations() {

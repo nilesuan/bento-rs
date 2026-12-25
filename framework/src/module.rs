@@ -179,8 +179,9 @@ impl Host {
     ///
     /// With the module's name in capitals, these suffixes are taken, by the
     /// module's own database and cache: `DATABASE_URL`,
-    /// `DATABASE_MAX_CONNECTIONS`, `DATABASE_READ_URL`,
-    /// `DATABASE_READ_MAX_CONNECTIONS`, `CACHE_URL` and `CACHE_READ_URL`.
+    /// `DATABASE_MAX_CONNECTIONS`, `DATABASE_MIN_CONNECTIONS`,
+    /// `DATABASE_READ_URL`, `DATABASE_READ_MAX_CONNECTIONS`,
+    /// `DATABASE_READ_MIN_CONNECTIONS`, `CACHE_URL` and `CACHE_READ_URL`.
     pub fn settings(&self, prefix: &str) -> ProjectSettings {
         self.environment.settings(prefix)
     }

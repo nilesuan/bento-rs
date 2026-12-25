@@ -17,7 +17,7 @@ tests/commands.rs      serve and work stop at start where they cannot store file
                        it stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION, and before its workers start with APP_RATE_LIMIT_WINDOW_SECS out of range;
                        processes that migrate at once take turns; grant-role takes an id, and refuses an address; migrations lists what has run; it, dead-jobs and set-rollout never migrate, and only dead-jobs retry needs RabbitMQ; seed fills a new database once, and prints no password; no command starts on a database at another isolation level
 tests/mail_transport.rs  a start that sends no email does not warn of MAIL_TRANSPORT=log; each but migrate warns, once, of an http APP_WEB_URL off this machine
-tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue; serve limits requests once APP_RATE_LIMIT_* sets a limit, but never the probes
+tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue; serve limits requests once APP_RATE_LIMIT_* sets a limit, but never the probes; serve holds its pool's connections open from the start, and again after Postgres ends them
 tests/read_your_writes.rs  on Postgres, with a replica that lags: a caller lists their own write at once, others read the replica
 tests/support/         what the tests that run the binary share: a database of their own, requests over TCP
 ```

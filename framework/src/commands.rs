@@ -58,7 +58,7 @@ use platform::{
     config::{AuthConfig, Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
     database,
     environment::Environment,
-    resources::Resources,
+    resources::{Opening, Resources},
     telemetry::{self, LogOutput},
 };
 use tokio::{net::TcpListener, runtime::Runtime, sync::watch, task::JoinHandle};
@@ -105,6 +105,16 @@ impl Command {
             Self::Migrations | Self::DeadJobs(_) | Self::SetRollout(_) => false,
             _ => config.database.run_migrations,
         }
+    }
+
+    /// Whether its pools keep connections open, as `*_MIN_CONNECTIONS` say:
+    /// `serve`, which opens them as it starts, so that a flood of requests
+    /// finds them open (ADR 0136). Its workers, where it runs them, share
+    /// its pools. The others open a connection as a query first needs one:
+    /// `work`, whose jobs are tried again when they fail, and the commands
+    /// that do their work once.
+    fn keeps_connections_open(&self) -> bool {
+        matches!(self, Self::Serve)
     }
 
     /// Whether it answers requests, and so checks tokens: only `serve`.
@@ -294,7 +304,12 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
         seed_password(config)?;
     }
     let migrates = command.migrates(config);
-    let resources = Resources::connect(config, migrates)
+    let opening = if command.keeps_connections_open() {
+        Opening::KeepMinimum
+    } else {
+        Opening::OnFirstUse
+    };
+    let resources = Resources::connect(config, migrates, opening)
         .await
         .context("connecting to the databases")?;
 
@@ -308,6 +323,18 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
         }
         tracing::info!("migrations applied");
     }
+    // Before readiness can say yes, and before any request: a flood that
+    // keeps the cores busy leaves no time to open them later (ADR 0136).
+    let keeping = if command.keeps_connections_open() {
+        resources
+            .open_minimums()
+            .await
+            .context("opening the connections that each database pool keeps open")?;
+        // It logs the end of each pool's task, which only a panic ends.
+        Some(tokio::spawn(resources.keep_minimums()))
+    } else {
+        None
+    };
 
     // Once, as a command that uses the list of revoked tokens starts.
     if command.uses_revoked_tokens() {
@@ -401,7 +428,11 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
             // `serve` before its workers, or anything else, start.
             let request_limits = request_limits(program, config, &resources).await?;
             let modules = modules(program, config, &resources, &command).await?;
-            serve(modules, Arc::new(resources), config, request_limits).await
+            let served = serve(modules, Arc::new(resources), config, request_limits).await;
+            if let Some(keeping) = keeping {
+                keeping.abort();
+            }
+            served
         }
         Command::Work => {
             let modules = modules(program, config, &resources, &command).await?;
@@ -1276,6 +1307,27 @@ mod tests {
         let program = program().module(Blocks).build();
 
         list_routes(&program).unwrap();
+    }
+
+    /// `work`'s jobs are tried again when they fail, and the other commands
+    /// do their work once (ADR 0136).
+    #[test]
+    fn only_serve_keeps_connections_open() {
+        let commands = [
+            Command::Serve,
+            Command::Work,
+            Command::Migrate,
+            Command::Migrations,
+            Command::Routes,
+            Command::Seed,
+        ];
+
+        let keeping: Vec<bool> = commands
+            .iter()
+            .map(Command::keeps_connections_open)
+            .collect();
+
+        assert_eq!(keeping, [true, false, false, false, false, false]);
     }
 
     #[test]

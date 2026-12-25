@@ -271,10 +271,11 @@ impl fmt::Debug for Endpoint {
     }
 }
 
-/// A database, and how large the pool of connections to it may grow. Each
-/// distinct URL has one pool, so a module with its own database adds one, and
-/// a replica another. Two variables that name one URL give it one size
-/// ([`ConfigError::PoolOfTwoSizes`]).
+/// A database, how large the pool of connections to it may grow, and how
+/// many of them it keeps open. Each distinct URL has one pool, so a module
+/// with its own database adds one, and a replica another. Two variables that
+/// name one URL give it one size and one minimum
+/// ([`ConfigError::PoolOfTwoSizes`], [`ConfigError::PoolOfTwoMinimums`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatabaseEndpoint {
     pub endpoint: Endpoint,
@@ -284,6 +285,39 @@ pub struct DatabaseEndpoint {
     /// for `FILES_DATABASE_URL`, or, without it, `DATABASE_MAX_CONNECTIONS`;
     /// for a replica without a size of its own, that of its writer.
     pub sized_by: String,
+    /// The connections that its pool keeps open while `serve` runs, where a
+    /// variable sets them: `FILES_DATABASE_MIN_CONNECTIONS` for
+    /// `FILES_DATABASE_URL`, or, without it, the one that its size would come
+    /// from. `None` while none does: the pool then keeps all of them open
+    /// ([`min_connections`](Self::min_connections), ADR 0136).
+    pub minimum: Option<PoolMinimum>,
+}
+
+/// The connections that a pool keeps open, as a variable sets them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolMinimum {
+    /// At most the pool's size; 0 keeps none open.
+    pub connections: u32,
+    /// The variable that says so, such as `DATABASE_MIN_CONNECTIONS`.
+    pub set_by: String,
+}
+
+impl DatabaseEndpoint {
+    /// How many connections its pool keeps open while `serve` runs:
+    /// [`minimum`](Self::minimum), or else all that it may hold.
+    pub fn min_connections(&self) -> u32 {
+        self.minimum
+            .as_ref()
+            .map_or(self.max_connections.get(), |minimum| minimum.connections)
+    }
+
+    /// The minimum, and the variable that sets it, for errors.
+    fn minimum_set_by(&self) -> String {
+        match &self.minimum {
+            Some(minimum) => format!("{} ({})", minimum.connections, minimum.set_by),
+            None => format!("all {} ({})", self.max_connections, self.sized_by),
+        }
+    }
 }
 
 /// A server to write to, and one to read from that may lag behind it: a
@@ -902,6 +936,35 @@ pub enum ConfigError {
         other: String,
         other_size: String,
     },
+    /// Holds what both names begin with, such as `FILES_DATABASE`.
+    #[error(
+        "{0}_MIN_CONNECTIONS is set, but not {0}_URL, the database that it keeps connections \
+         open to"
+    )]
+    MinimumWithoutDatabase(String),
+    /// As [`PoolOfTwoSizes`](Self::PoolOfTwoSizes), for the connections that
+    /// the pool keeps open.
+    #[error(
+        "{one}_URL and {other}_URL name one database, which has one pool, with two minimums: \
+         {minimum} and {other_minimum}. Set {one}_MIN_CONNECTIONS and {other}_MIN_CONNECTIONS to \
+         one number"
+    )]
+    PoolOfTwoMinimums {
+        one: String,
+        minimum: String,
+        other: String,
+        other_minimum: String,
+    },
+    /// A pool cannot keep open more connections than it may hold.
+    #[error(
+        "{pool}_URL's pool may hold {size} connections, and would keep {minimum} open. Set \
+         {pool}_MIN_CONNECTIONS to at most its size"
+    )]
+    MinimumAboveSize {
+        pool: String,
+        size: String,
+        minimum: String,
+    },
     /// As [`Invalid`](Self::Invalid), for a variable that a module may have
     /// given its name.
     #[error("invalid value {value:?} for {name}: {reason}")]
@@ -966,6 +1029,7 @@ impl Config {
             endpoint: Endpoint::new("DATABASE_URL", env.required("DATABASE_URL")?),
             max_connections: env.parse_or("DATABASE_MAX_CONNECTIONS", "10")?,
             sized_by: "DATABASE_MAX_CONNECTIONS".to_owned(),
+            minimum: env.pool_minimum("DATABASE_MIN_CONNECTIONS")?,
         };
         let reader = env.database("DATABASE_READ", &writer)?;
         let database = Endpoints::new(writer, reader);
@@ -1138,8 +1202,9 @@ impl Config {
         Ok(config)
     }
 
-    /// Refuses two variables that name one database, and give its one pool
-    /// two sizes.
+    /// Refuses a pool that would keep open more connections than it may
+    /// hold, and two variables that name one database, and give its one pool
+    /// two sizes, or two minimums.
     fn check_pool_sizes(&self) -> Result<(), ConfigError> {
         let name = |database: &DatabaseEndpoint| {
             let variable = &database.endpoint.variable;
@@ -1150,13 +1215,19 @@ impl Config {
         };
         let mut pools: Vec<&DatabaseEndpoint> = Vec::new();
         for database in self.named_databases() {
+            if database.min_connections() > database.max_connections.get() {
+                return Err(ConfigError::MinimumAboveSize {
+                    pool: name(database),
+                    size: size(database),
+                    minimum: database.minimum_set_by(),
+                });
+            }
             let known = pools
                 .iter()
                 .find(|known| known.endpoint.url == database.endpoint.url);
             match known {
                 None => pools.push(database),
-                Some(known) if known.max_connections == database.max_connections => {}
-                Some(known) => {
+                Some(known) if known.max_connections != database.max_connections => {
                     return Err(ConfigError::PoolOfTwoSizes {
                         one: name(known),
                         size: size(known),
@@ -1164,6 +1235,15 @@ impl Config {
                         other_size: size(database),
                     });
                 }
+                Some(known) if known.min_connections() != database.min_connections() => {
+                    return Err(ConfigError::PoolOfTwoMinimums {
+                        one: name(known),
+                        minimum: known.minimum_set_by(),
+                        other: name(database),
+                        other_minimum: database.minimum_set_by(),
+                    });
+                }
+                Some(_) => {}
             }
         }
         Ok(())
@@ -1661,7 +1741,8 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
     }
 
     /// The database that `<name>_URL` names, if it is set, with a pool of
-    /// `<name>_MAX_CONNECTIONS`, or else as large as that of `other`.
+    /// `<name>_MAX_CONNECTIONS`, or else as large as that of `other`, which
+    /// keeps `<name>_MIN_CONNECTIONS` open, or else what `other` keeps.
     fn database(
         &self,
         name: &str,
@@ -1669,18 +1750,42 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
     ) -> Result<Option<DatabaseEndpoint>, ConfigError> {
         let sized_by = format!("{name}_MAX_CONNECTIONS");
         let max_connections = self.pool_size(&sized_by)?;
-        match (self.endpoint(&format!("{name}_URL")), max_connections) {
-            (Some(endpoint), Some(max_connections)) => Ok(Some(DatabaseEndpoint {
-                endpoint,
-                max_connections,
-                sized_by,
+        let minimum = self.pool_minimum(&format!("{name}_MIN_CONNECTIONS"))?;
+        let Some(endpoint) = self.endpoint(&format!("{name}_URL")) else {
+            return match (max_connections, minimum) {
+                (Some(_), _) => Err(ConfigError::PoolWithoutDatabase(name.to_owned())),
+                (None, Some(_)) => Err(ConfigError::MinimumWithoutDatabase(name.to_owned())),
+                (None, None) => Ok(None),
+            };
+        };
+        let (max_connections, sized_by) = match max_connections {
+            Some(size) => (size, sized_by),
+            None => (other.max_connections, other.sized_by.clone()),
+        };
+        Ok(Some(DatabaseEndpoint {
+            endpoint,
+            max_connections,
+            sized_by,
+            minimum: minimum.or_else(|| other.minimum.clone()),
+        }))
+    }
+
+    /// The connections that a pool keeps open, unless the variable is unset
+    /// or blank: a number, 0 or more.
+    fn pool_minimum(&self, name: &str) -> Result<Option<PoolMinimum>, ConfigError> {
+        let Some(value) = self.optional(name) else {
+            return Ok(None);
+        };
+        match value.parse() {
+            Ok(connections) => Ok(Some(PoolMinimum {
+                connections,
+                set_by: name.to_owned(),
             })),
-            (Some(endpoint), None) => Ok(Some(DatabaseEndpoint {
-                endpoint,
-                ..other.clone()
-            })),
-            (None, Some(_)) => Err(ConfigError::PoolWithoutDatabase(name.to_owned())),
-            (None, None) => Ok(None),
+            Err(err) => Err(ConfigError::InvalidPoolSize {
+                name: name.to_owned(),
+                value,
+                reason: format!("{err}"),
+            }),
         }
     }
 
@@ -1999,12 +2104,13 @@ mod tests {
         Endpoint::new(variable, url.to_owned())
     }
 
-    /// A database whose pool has the default size.
+    /// A database whose pool has the default size, and keeps it all open.
     fn database(variable: &str, url: &str) -> DatabaseEndpoint {
         DatabaseEndpoint {
             endpoint: endpoint(variable, url),
             max_connections: NonZeroU32::new(10).unwrap(),
             sized_by: "DATABASE_MAX_CONNECTIONS".to_owned(),
+            minimum: None,
         }
     }
 
@@ -2518,6 +2624,186 @@ mod tests {
         .unwrap();
         assert_eq!(one_size["FILES_DATABASE_URL"], 20);
         assert_eq!(one_size["ORDERS_DATABASE_URL"], 20);
+    }
+
+    /// The connections that the pool of each database that a variable names
+    /// keeps open.
+    fn pool_minimums(vars: &[(&str, &str)]) -> Result<BTreeMap<String, u32>, ConfigError> {
+        let config = config(&[&[DATABASE, SECRET], vars].concat())?;
+        let named = config.named_databases().into_iter();
+        Ok(named
+            .map(|database| {
+                let variable = database.endpoint.variable.clone();
+                (variable, database.min_connections())
+            })
+            .collect())
+    }
+
+    #[test]
+    fn each_pool_keeps_all_its_connections_open_unless_a_minimum_says_fewer() {
+        let minimums = |vars: &[(&str, &str)]| {
+            let urls = [
+                ("DATABASE_READ_URL", "postgres://replica/app"),
+                ("DATABASE_READ_MAX_CONNECTIONS", "5"),
+                ("FILES_DATABASE_URL", "postgres://files/app"),
+                ("FILES_DATABASE_MAX_CONNECTIONS", "30"),
+                ("FILES_DATABASE_READ_URL", "postgres://files-replica/app"),
+                ("ORDERS_DATABASE_READ_URL", "postgres://orders-replica/app"),
+            ];
+            let minimums = pool_minimums(&[&urls[..], vars].concat()).unwrap();
+            [
+                "DATABASE_URL",
+                "DATABASE_READ_URL",
+                "FILES_DATABASE_URL",
+                "FILES_DATABASE_READ_URL",
+                "ORDERS_DATABASE_READ_URL",
+            ]
+            .map(|variable| minimums[variable])
+        };
+
+        assert_eq!(minimums(&[]), [10, 5, 30, 30, 10], "each its own size");
+        assert_eq!(
+            minimums(&[("DATABASE_MIN_CONNECTIONS", "2")]),
+            [2; 5],
+            "taken as a size is"
+        );
+        assert_eq!(
+            minimums(&[("DATABASE_MIN_CONNECTIONS", "0")]),
+            [0; 5],
+            "none: each opens them on first use"
+        );
+        assert_eq!(
+            minimums(&[
+                ("DATABASE_READ_MIN_CONNECTIONS", "1"),
+                ("FILES_DATABASE_MIN_CONNECTIONS", "4"),
+                ("ORDERS_DATABASE_READ_MIN_CONNECTIONS", "3"),
+            ]),
+            [10, 1, 4, 4, 3],
+            "a replica keeps what its writer keeps"
+        );
+    }
+
+    #[test]
+    fn a_pool_keeps_open_no_more_than_it_may_hold() {
+        for (vars, pool, size, minimum) in [
+            (
+                &[("DATABASE_MIN_CONNECTIONS", "11")][..],
+                "DATABASE",
+                "10 (DATABASE_MAX_CONNECTIONS)",
+                "11 (DATABASE_MIN_CONNECTIONS)",
+            ),
+            // One that it takes from another counts as well.
+            (
+                &[
+                    ("DATABASE_MIN_CONNECTIONS", "8"),
+                    ("DATABASE_READ_URL", "postgres://replica/app"),
+                    ("DATABASE_READ_MAX_CONNECTIONS", "5"),
+                ],
+                "DATABASE_READ",
+                "5 (DATABASE_READ_MAX_CONNECTIONS)",
+                "8 (DATABASE_MIN_CONNECTIONS)",
+            ),
+            (
+                &[
+                    ("FILES_DATABASE_URL", "postgres://files/app"),
+                    ("FILES_DATABASE_MAX_CONNECTIONS", "4"),
+                    ("FILES_DATABASE_MIN_CONNECTIONS", "5"),
+                ],
+                "FILES_DATABASE",
+                "4 (FILES_DATABASE_MAX_CONNECTIONS)",
+                "5 (FILES_DATABASE_MIN_CONNECTIONS)",
+            ),
+        ] {
+            let refused = pool_minimums(vars).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "{pool}_URL's pool may hold {size} connections, and would keep {minimum} \
+                     open. Set {pool}_MIN_CONNECTIONS to at most its size"
+                )
+            );
+        }
+
+        for value in ["-1", "ten", "1.5"] {
+            let refused = pool_minimums(&[("DATABASE_MIN_CONNECTIONS", value)]).unwrap_err();
+            assert!(
+                refused.to_string().starts_with(&format!(
+                    "invalid value {value:?} for DATABASE_MIN_CONNECTIONS"
+                )),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_minimum_without_its_database_is_refused_and_a_blank_one_is_unset() {
+        for name in [
+            "DATABASE_READ",
+            "ORDERS_DATABASE",
+            "ORDERS_DATABASE_READ",
+            "FILES_DATABASE",
+        ] {
+            let (minimum, url) = (format!("{name}_MIN_CONNECTIONS"), format!("{name}_URL"));
+
+            let refused = pool_minimums(&[(&minimum, "2"), (&url, " ")]).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "{minimum} is set, but not {url}, the database that it keeps connections \
+                     open to"
+                )
+            );
+            assert_eq!(
+                pool_minimums(&[(&minimum, " ")]).unwrap(),
+                pool_minimums(&[]).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn two_variables_that_name_one_database_give_its_pool_one_minimum() {
+        let own = "postgres://own/app";
+        let central_too = ("ORDERS_DATABASE_URL", DATABASE.1);
+        let (files, orders) = (("FILES_DATABASE_URL", own), ("ORDERS_DATABASE_URL", own));
+
+        for (vars, one, minimum, other, other_minimum) in [
+            (
+                &[central_too, ("ORDERS_DATABASE_MIN_CONNECTIONS", "2")][..],
+                "DATABASE",
+                "all 10 (DATABASE_MAX_CONNECTIONS)",
+                "ORDERS_DATABASE",
+                "2 (ORDERS_DATABASE_MIN_CONNECTIONS)",
+            ),
+            // The minimum that one takes from another counts as well.
+            (
+                &[
+                    files,
+                    orders,
+                    ("DATABASE_MIN_CONNECTIONS", "3"),
+                    ("ORDERS_DATABASE_MIN_CONNECTIONS", "2"),
+                ],
+                "FILES_DATABASE",
+                "3 (DATABASE_MIN_CONNECTIONS)",
+                "ORDERS_DATABASE",
+                "2 (ORDERS_DATABASE_MIN_CONNECTIONS)",
+            ),
+        ] {
+            let refused = pool_minimums(vars).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "{one}_URL and {other}_URL name one database, which has one pool, with two \
+                     minimums: {minimum} and {other_minimum}. Set {one}_MIN_CONNECTIONS and \
+                     {other}_MIN_CONNECTIONS to one number"
+                )
+            );
+        }
+
+        // The same number, however it is set.
+        let one_minimum =
+            pool_minimums(&[central_too, ("ORDERS_DATABASE_MIN_CONNECTIONS", "10")]).unwrap();
+        assert_eq!(one_minimum["DATABASE_URL"], 10);
+        assert_eq!(one_minimum["ORDERS_DATABASE_URL"], 10);
     }
 
     #[test]

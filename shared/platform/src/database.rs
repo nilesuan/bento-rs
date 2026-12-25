@@ -3,12 +3,15 @@
 use std::{
     collections::BTreeMap,
     env, fmt,
-    future::Future,
-    io, mem,
+    future::{Future, poll_fn},
+    io, iter, mem,
     net::IpAddr,
     num::NonZeroU32,
+    ops,
+    pin::pin,
     str::FromStr as _,
     sync::{Arc, Mutex, PoisonError},
+    task::Poll,
     time::Duration,
 };
 
@@ -21,6 +24,7 @@ use sqlx::{
     encode::IsNull,
     error::BoxDynError,
     migrate::{Migrate as _, MigrateError, Migrator},
+    pool::PoolConnection,
     postgres::{
         PgArgumentBuffer, PgConnectOptions, PgDatabaseError, PgPoolOptions, PgSeverity, PgSslMode,
         PgTypeInfo, PgValueFormat, PgValueRef,
@@ -28,7 +32,11 @@ use sqlx::{
     types::Uuid,
 };
 use time::{OffsetDateTime, macros::format_description};
-use tokio::time::{Instant, timeout};
+use tokio::{
+    task::JoinSet,
+    time::{Instant, timeout},
+};
+use tracing::instrument::WithSubscriber as _;
 
 use crate::{
     cache::{Cache, Namespaced},
@@ -207,7 +215,7 @@ impl ReadYourWrites {
 /// next success as the end, whoever sends the most requests would decide
 /// how much is logged.
 #[derive(Debug, Default)]
-struct Failing {
+pub(crate) struct Failing {
     /// When it last failed, until it has ended.
     last: Mutex<Option<Instant>>,
 }
@@ -216,7 +224,7 @@ impl Failing {
     const QUIET: Duration = Duration::from_secs(5);
 
     /// Whether the failure at `now` is the first.
-    fn starts(&self, now: Instant) -> bool {
+    pub(crate) fn starts(&self, now: Instant) -> bool {
         self.last
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -225,7 +233,7 @@ impl Failing {
     }
 
     /// Whether the success at `now` is its end.
-    fn ends(&self, now: Instant) -> bool {
+    pub(crate) fn ends(&self, now: Instant) -> bool {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         last.take_if(|last| now.duration_since(*last) >= Self::QUIET)
             .is_some()
@@ -245,6 +253,19 @@ impl fmt::Debug for ReadYourWrites {
 /// not a valid connection string, or has `statement-cache-capacity=0`;
 /// [`ping`] it to know that it answers.
 ///
+/// With a `minimum` above 0, it is a pool whose caller keeps that many of
+/// its connections open, with [`open_minimum`] and [`close_unanswering`]
+/// (ADR 0136): sqlx closes none of its connections for being idle then.
+/// With 0, it opens each as a query first needs it, and closes one that
+/// nobody used for 10 minutes. Either way, a connection that has lived for
+/// 30 minutes is closed as it is given back, but no more than one of the
+/// pool's every 5 seconds, so that those opened together are not all closed
+/// together. sqlx's own minimum stays 0: with one, each connection that it
+/// closes starts a task that opens others up to that minimum, and while
+/// Postgres refuses them, each task holds a place of the pool for up to 5
+/// minutes, asleep between tries for up to a minute, so that requests may
+/// find no place free for that long after Postgres takes connections again.
+///
 /// A server off this machine must prove over TLS that it is the one that
 /// `url` names, unless the URL or `PGSSLMODE` names another `sslmode`
 /// (ADR 0135): without that proof, the pool sends it nothing.
@@ -262,7 +283,28 @@ impl fmt::Debug for ReadYourWrites {
 ///   another client may prepare its own on the same connection. That one
 ///   then runs, with the first client's values, and without an error where
 ///   both take the same types.
-pub fn pool(url: &str, max_connections: NonZeroU32) -> Result<PgPool, sqlx::Error> {
+pub fn pool(url: &str, max_connections: NonZeroU32, minimum: u32) -> Result<PgPool, sqlx::Error> {
+    pool_retiring(
+        url,
+        max_connections,
+        minimum,
+        Retiring::new(LIFETIME, KEEP_EVERY),
+    )
+}
+
+/// How long a connection lives before its pool closes it as it is given
+/// back, as sqlx's own `max_lifetime` would: Postgres then frees what a
+/// session gathers over time.
+const LIFETIME: Duration = Duration::from_secs(30 * 60);
+
+/// [`pool`], whose connections `retiring` closes once they have lived their
+/// time.
+pub(crate) fn pool_retiring(
+    url: &str,
+    max_connections: NonZeroU32,
+    minimum: u32,
+    retiring: Retiring,
+) -> Result<PgPool, sqlx::Error> {
     let mut options = PgConnectOptions::from_str(url)?.extra_float_digits(None);
     if turns_statement_names_off(url) {
         return Err(sqlx::Error::Configuration(
@@ -274,11 +316,335 @@ pub fn pool(url: &str, max_connections: NonZeroU32) -> Result<PgPool, sqlx::Erro
     if must_prove_who_it_is(url, &options, |name| env::var(name).ok()) {
         options = options.ssl_mode(PgSslMode::VerifyFull);
     }
-    Ok(PgPoolOptions::new()
+    let retiring = Arc::new(retiring);
+    let mut pool = PgPoolOptions::new()
         .max_connections(max_connections.get())
         .acquire_timeout(Duration::from_secs(5))
-        .connect_lazy_with(options))
+        // sqlx's own would close at once every connection opened together,
+        // as a pool that keeps a minimum opens them as `serve` starts: for a
+        // while then, a request may find none idle, and open its own.
+        .max_lifetime(None)
+        .after_release(move |_, released| {
+            let keeps = !retiring.retires(released.age);
+            Box::pin(async move { Ok(keeps) })
+        });
+    if minimum > 0 {
+        // The keeper asks idle connections only while nobody uses the pool,
+        // which counts as use: sqlx would otherwise close those that
+        // requests leave idle for 10 minutes while they keep the pool in
+        // use, for the keeper to open again.
+        pool = pool.idle_timeout(None);
+    }
+    Ok(pool.connect_lazy_with(options))
 }
+
+/// A pool of one connection with `pool`'s settings, the proof of who the
+/// server is included, for checks that take connections of their own and
+/// leave `pool` as it was, as [`lending`] does. Every pool is made here or
+/// by [`pool`].
+fn pool_of_one_like(pool: &PgPool) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(pool.options().get_acquire_timeout())
+        .connect_lazy_with((*pool.connect_options()).clone())
+}
+
+/// When a pool closes its connections that have lived their time, as they
+/// are given back: one at a time, `apart` from each other, so that those
+/// opened together, as a pool that keeps a minimum opens them, are replaced
+/// one after another (ADR 0136).
+#[derive(Debug)]
+pub(crate) struct Retiring {
+    /// How long a connection lives before it may be closed.
+    lifetime: Duration,
+    /// How long after one is closed the next may be.
+    apart: Duration,
+    /// When the last was closed.
+    last: Mutex<Option<Instant>>,
+}
+
+impl Retiring {
+    pub(crate) fn new(lifetime: Duration, apart: Duration) -> Self {
+        Self {
+            lifetime,
+            apart,
+            last: Mutex::new(None),
+        }
+    }
+
+    /// Whether a connection of `age`, given back now, is closed.
+    fn retires(&self, age: Duration) -> bool {
+        if age < self.lifetime {
+            return false;
+        }
+        let now = Instant::now();
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|last| now.duration_since(last) < self.apart) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+/// Opens connections of `pool` until it holds `minimum`, one after another,
+/// each within the time that a request waits for one, and lends each as
+/// soon as it is open (ADR 0136): as `serve` starts, before readiness says
+/// yes, since a pool opens none by itself, and a flood can leave it no time
+/// to later; and every [`KEEP_EVERY`] while it runs. Within that time, sqlx
+/// tries again where Postgres refuses the connection, or answers that it is
+/// starting or takes no more connections. So, while Postgres takes none,
+/// this holds one place of the pool, for that time at most, and leaves the
+/// others to requests.
+///
+/// Fails where the pool holds fewer than `minimum` as it ends, and says how
+/// many it held then: with the error of the first that did not open, or,
+/// where each opened, because connections closed, or requests gave them
+/// back to be lent again, as fast as it opened others. sqlx counts a place
+/// from before its connection opens, so a pool that requests fill holds its
+/// minimum as far as this can tell, though Postgres may refuse each.
+///
+/// The pool lends an idle connection before it opens one. So, as each
+/// starts to open, this takes the idle ones, and once it has started, asks
+/// each for an answer and gives it back, or closes it, as
+/// [`close_unanswering`] does, which takes a round trip: while it opens,
+/// however long that takes, requests take the idle ones, as they would
+/// otherwise open their own, and fail where Postgres takes no more
+/// connections, or where a flood leaves no time to open one. Each that it
+/// opens goes back within the time that a request waits for a connection,
+/// or is dropped: none of them waits on sqlx's own question without end.
+pub async fn open_minimum(pool: &PgPool, minimum: u32) -> Result<(), (u32, sqlx::Error)> {
+    match open_minimum_closing(pool, minimum, false).await.1 {
+        Pass::Short(held, error) => Err((held, error)),
+        Pass::Holds | Pass::Unknown(..) => Ok(()),
+    }
+}
+
+/// What a pass of the keeper found of its pool (ADR 0136).
+#[derive(Debug)]
+pub(crate) enum Pass {
+    /// The pool holds its minimum: as the pass ends, at least that many of
+    /// its connections are idle, each of which answered in the pass, and
+    /// the pass's own attempt, if it made one, did not fail.
+    Holds,
+    /// The pool holds fewer than its minimum as the pass ends: how many,
+    /// and why.
+    Short(u32, sqlx::Error),
+    /// The pool counts its minimum, but the pass cannot tell whether it
+    /// holds it: requests used the pool, so that fewer than the minimum of
+    /// its connections are idle as the pass ends, or the keeper did not ask
+    /// each of the idle ones, or its own attempt failed. sqlx counts a
+    /// place from before its connection opens, so that requests that
+    /// Postgres refuses fill it as well as open connections do. How many it
+    /// counts, and the error of the pass's own attempt, if it made one,
+    /// such as one that gave up waiting for a place behind requests.
+    Unknown(u32, Option<sqlx::Error>),
+}
+
+/// How many of the idle connections that the keeper asked for an answer
+/// gave one, and how many gave none, and were closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// Those that answered, and went back to the pool.
+    pub answered: u32,
+    /// Those that gave no answer, and were closed.
+    pub closed: u32,
+}
+
+impl ops::AddAssign for Asked {
+    fn add_assign(&mut self, other: Self) {
+        self.answered += other.answered;
+        self.closed += other.closed;
+    }
+}
+
+/// [`open_minimum`], what it asked of the idle connections that it took,
+/// and what the pass found: `asked_each` says whether
+/// [`close_unanswering`], just before, took each idle connection of the
+/// pool, and asked it.
+///
+/// The pass holds the minimum ([`Pass::Holds`]) only where it ends with at
+/// least that many connections idle, each of which answered in the pass,
+/// and its own attempt, if it made one, did not fail. sqlx makes a
+/// connection idle only once it answered: as it opened, or as it was given
+/// back, when sqlx asks it before it lends it again. But one that sat idle
+/// through the pass answered before it, maybe before Postgres ended it, or
+/// the network stopped carrying it: so the idle connections count only
+/// where the pass took each, and asked it, as [`close_unanswering`] does
+/// where nobody uses the pool, or as this does as it starts to open one.
+/// Once this has waited for what it asked, nothing that the pass took is
+/// out. Places that requests hold, in use or still opening, prove nothing.
+pub(crate) async fn open_minimum_closing(
+    pool: &PgPool,
+    minimum: u32,
+    asked_each: bool,
+) -> (Asked, Pass) {
+    let minimum = minimum.min(pool.options().get_max_connections());
+    let mut asking = JoinSet::new();
+    let mut asked = Asked::default();
+    let mut opened = 0;
+    let result = open_until(pool, minimum, &mut asking, &mut asked, &mut opened).await;
+    asked += answers(&mut asking).await;
+    let held = pool.size();
+    let idle = u32::try_from(pool.num_idle()).unwrap_or(u32::MAX);
+    let pass = if held < minimum {
+        Pass::Short(
+            held,
+            result.err().unwrap_or_else(|| {
+                sqlx::Error::Io(io::Error::other(
+                    "connections closed, or requests gave them back to be lent again, as fast \
+                     as it opened others",
+                ))
+            }),
+        )
+    } else if result.is_ok() && (asked_each || opened > 0) && idle >= minimum {
+        // Where it opened one, it took each idle connection as it started.
+        Pass::Holds
+    } else {
+        // Requests used the pool, and it counted its minimum, or a request
+        // took a place that freed up before the keeper did, and the pass
+        // gave up behind it: whether their connections open, or Postgres
+        // refuses each, the pool counts the same.
+        Pass::Unknown(held, result.err())
+    };
+    (asked, pass)
+}
+
+/// What [`open_minimum`] does: each idle connection that it takes is asked,
+/// and given back or closed, in a task of `asking`; `asked` counts what
+/// those that ended said, and `opened` the connections that it opened.
+async fn open_until(
+    pool: &PgPool,
+    minimum: u32,
+    asking: &mut JoinSet<bool>,
+    asked: &mut Asked,
+    opened: &mut u32,
+) -> Result<(), sqlx::Error> {
+    let patience = pool.options().get_acquire_timeout();
+    // Bounded: one that sqlx gives back just as another starts to open is
+    // lent to it, and none opens.
+    for _ in 0..minimum.saturating_mul(2) {
+        // The pool counts each that the last took until it is back or
+        // closed: most often, it is by now, since a question takes fewer
+        // round trips than opening a connection.
+        *asked += answers(asking).await;
+        if pool.size() >= minimum {
+            break;
+        }
+        let idle: Vec<_> = iter::from_fn(|| pool.try_acquire()).collect();
+        let mut opening = pin!(pool.acquire());
+        // Once: it takes a place in the pool, finds no idle connection, and
+        // starts to open one.
+        let started = poll_fn(|context| Poll::Ready(opening.as_mut().poll(context))).await;
+        for connection in idle {
+            asking.spawn(ask_and_give_back(connection, patience).with_current_subscriber());
+        }
+        let connection = match started {
+            Poll::Ready(connection) => connection,
+            Poll::Pending => opening.await,
+        }?;
+        *opened += 1;
+        // Lent as soon as it is open: the next to open takes the idle ones
+        // first.
+        give_back(connection, patience).await;
+    }
+    Ok(())
+}
+
+/// Waits for each task of `asking` to end, and says how many of the
+/// connections that they asked answered, and how many gave no answer, and
+/// were closed.
+async fn answers(asking: &mut JoinSet<bool>) -> Asked {
+    let mut asked = Asked::default();
+    while let Some(answered) = asking.join_next().await {
+        match answered {
+            Ok(true) => asked.answered += 1,
+            Ok(false) => asked.closed += 1,
+            // A task that panics drops its connection, which sqlx gives
+            // back: it says nothing of Postgres.
+            Err(_) => {}
+        }
+    }
+    asked
+}
+
+/// Asks each idle connection of `pool` for an answer, as sqlx does before
+/// it lends one, all at once, while nobody uses the pool, and closes those
+/// that give none within the time that a request waits for a connection;
+/// returns how many answered, and how many it closed. `Resources` runs it
+/// every [`KEEP_EVERY`], then
+/// [`open_minimum`], for each pool of `serve` that keeps a minimum
+/// (ADR 0136).
+///
+/// sqlx sees nothing of a connection that Postgres ends while it waits in
+/// the pool, as when Postgres restarts or fails over, nor of one that the
+/// network no longer carries, until a request takes it: then sqlx asks it
+/// for an answer, and opens another in its place where it gets an error,
+/// but where the network carries nothing, the request waits for that
+/// answer until it gives up. A pool in use is left to its requests, which
+/// take its idle connections in turn, and have sqlx ask each first.
+///
+/// Each that answers goes back to the pool, or is closed where it has lived
+/// its time, so that [`open_minimum`] then opens what is missing: never to
+/// wait on sqlx's own question without end. Returns once each is back or
+/// closed: on a runtime that a flood keeps busy, maybe long after it began,
+/// since each connection's time starts as its question goes.
+pub async fn close_unanswering(pool: &PgPool) -> Asked {
+    let patience = pool.options().get_acquire_timeout();
+    if u32::try_from(pool.num_idle()).ok() != Some(pool.size()) {
+        return Asked::default();
+    }
+    let mut asking = JoinSet::new();
+    for connection in iter::from_fn(|| pool.try_acquire()) {
+        asking.spawn(ask_and_give_back(connection, patience).with_current_subscriber());
+    }
+    answers(&mut asking).await
+}
+
+/// Asks `connection`, which the keeper took idle from its pool, for an
+/// answer, as sqlx does before it lends one, within `patience` of asking,
+/// and gives it back where it answers, with [`give_back`]; otherwise closes
+/// it, within `patience` again, with nothing logged: once this returns, the
+/// pool no longer counts it. Returns whether it answered.
+///
+/// Its time starts as it asks, not as it is called: on a runtime that a
+/// flood keeps busy, a task may wait to run for longer than that, and a
+/// connection that answers at once would seem to answer nothing.
+async fn ask_and_give_back(mut connection: PoolConnection<Postgres>, patience: Duration) -> bool {
+    let answered = matches!(timeout(patience, connection.ping()).await, Ok(Ok(())));
+    if answered {
+        give_back(connection, patience).await;
+    } else {
+        // Broken, or still waiting for its answer: what it says as it closes
+        // tells nothing more. Dropped, unclosed, past `patience`.
+        let _closed = timeout(patience, connection.close()).await;
+    }
+    answered
+}
+
+/// Gives `connection`, which the keeper holds, back to its pool, as sqlx
+/// does when one is dropped, but within `patience`: past it, the connection
+/// is dropped, and its place is free. sqlx first asks it for an answer, with
+/// no time limit, and, where the network carries nothing, would keep its
+/// place in the pool until the operating system gives up on it, after about
+/// 15 minutes.
+async fn give_back(mut connection: PoolConnection<Postgres>, patience: Duration) {
+    // What dropping it runs in a task of sqlx's (`PoolConnection`'s `Drop`),
+    // run here instead: it takes the connection from the handle, which does
+    // nothing more as it is dropped; dropped before it ends, it drops the
+    // connection, and the place with it. sqlx's listener gives its
+    // connections back so.
+    if timeout(patience, connection.return_to_pool())
+        .await
+        .is_err()
+    {
+        tracing::debug!("a connection that the keeper gave back gave no answer: it is closed");
+    }
+}
+
+/// How often `Resources` keeps each pool's minimum open, with
+/// [`close_unanswering`] and [`open_minimum`].
+pub const KEEP_EVERY: Duration = Duration::from_secs(5);
 
 /// Whether `url` turns off sqlx's cache of prepared statements, and so
 /// their names, which only the cache uses.
@@ -363,11 +729,14 @@ pub enum Lending {
 /// an answer for as long as `pool` waits for a connection, as a pooler in
 /// session mode does with only one left.
 ///
-/// `pool` must be new: each connection here is a new one of it, and does not
-/// go back. One stays, while eight others come and go. So many come since
-/// several poolers may share one address: of nine connections to eight
-/// poolers, two reach the same one.
+/// Each connection here is a new one, of a pool of its own with `pool`'s
+/// settings, and does not go back: the checks leave `pool` as it was, with
+/// no connection that they opened, nor one less of those that it keeps open
+/// (ADR 0136). One stays, while eight others come and go. So many come
+/// since several poolers may share one address: of nine connections to
+/// eight poolers, two reach the same one.
 pub async fn lending(pool: &PgPool) -> Result<(Lending, Option<String>), sqlx::Error> {
+    let pool = &pool_of_one_like(pool);
     let mut stays = Client::connect(pool).await?;
     let (lending, mut isolation) = stays.lending().await?;
     if lending == Lending::MixedStatements {
@@ -1133,7 +1502,7 @@ pub async fn list_changes(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use async_trait::async_trait;
@@ -1142,7 +1511,6 @@ mod tests {
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::TcpListener,
     };
-    use tracing::instrument::WithSubscriber as _;
     use tracing_subscriber::layer::SubscriberExt as _;
     use uuid::Uuid;
 
@@ -1206,15 +1574,35 @@ mod tests {
         }
     }
 
-    /// What `platform::database` logs at `INFO` and above, in a future that
-    /// has it as its subscriber: each event's level, message and error.
-    #[derive(Clone, Default)]
-    struct Logged(Arc<Mutex<Vec<String>>>);
+    /// What a module of this crate logs at `INFO` and above, in a future
+    /// that has it as its subscriber, or in the tasks that it spawns with
+    /// that subscriber: each event's level and fields. By default, what
+    /// `platform::database` logs.
+    #[derive(Clone)]
+    pub(crate) struct Logged {
+        target: &'static str,
+        lines: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Default for Logged {
+        fn default() -> Self {
+            Self::of("platform::database")
+        }
+    }
 
     impl Logged {
+        /// What the module at `target` logs, and every module whose target
+        /// starts so: `sqlx` takes each of sqlx's crates.
+        pub(crate) fn of(target: &'static str) -> Self {
+            Self {
+                target,
+                lines: Arc::default(),
+            }
+        }
+
         /// What was logged since the last call.
-        fn take(&self) -> Vec<String> {
-            mem::take(&mut *self.0.lock().expect("no test panicked holding it"))
+        pub(crate) fn take(&self) -> Vec<String> {
+            mem::take(&mut *self.lines.lock().expect("no test panicked holding it"))
         }
     }
 
@@ -1235,12 +1623,12 @@ mod tests {
             _: tracing_subscriber::layer::Context<'_, S>,
         ) {
             let metadata = event.metadata();
-            if metadata.target() == "platform::database"
+            if metadata.target().starts_with(self.target)
                 && *metadata.level() <= tracing::Level::INFO
             {
                 let mut fields = Fields::default();
                 event.record(&mut fields);
-                self.0
+                self.lines
                     .lock()
                     .expect("no test panicked holding it")
                     .push(format!("{}{}", metadata.level(), fields.0));
@@ -1434,7 +1822,7 @@ mod tests {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = server.local_addr().unwrap();
         let url = format!("postgres://bento@{address}/app?sslmode=disable");
-        let pool = pool(&url, NonZeroU32::MIN).unwrap();
+        let pool = pool(&url, NonZeroU32::MIN, 0).unwrap();
         let connecting = tokio::spawn(async move { pool.acquire().await.map(drop) });
 
         // The first message: its length, itself included, the protocol's
@@ -1465,6 +1853,56 @@ mod tests {
                 "database",
                 "user"
             ]
+        );
+    }
+
+    /// sqlx's own minimum stays 0, so that no task of sqlx's holds a place
+    /// of the pool while Postgres refuses connections; a pool that keeps a
+    /// minimum closes none for being idle; and none closes all those that
+    /// have lived their time at once (ADR 0136).
+    #[tokio::test]
+    async fn sqlx_opens_no_connection_by_itself_and_a_kept_pool_closes_none_for_being_idle() {
+        let size = NonZeroU32::new(4).unwrap();
+        let url = "postgres://bento@localhost/app";
+        let lazy = pool(url, size, 0).unwrap();
+        let kept = pool(url, size, 3).unwrap();
+
+        for pool in [&lazy, &kept] {
+            let options = pool.options();
+            assert_eq!(options.get_min_connections(), 0);
+            assert_eq!(options.get_max_lifetime(), None, "its own: `Retiring`");
+            assert!(options.get_test_before_acquire());
+        }
+        assert_eq!(
+            lazy.options().get_idle_timeout(),
+            Some(Duration::from_secs(10 * 60))
+        );
+        assert_eq!(kept.options().get_idle_timeout(), None);
+        assert_eq!((lazy.size(), kept.size()), (0, 0), "neither opens one");
+    }
+
+    /// Connections opened together, as a pool that keeps a minimum opens
+    /// them, reach their lifetime together: the pool closes one of them,
+    /// then none until `apart` has passed, so that each is replaced before
+    /// the next is closed (ADR 0136).
+    #[tokio::test]
+    async fn a_pool_closes_its_connections_that_have_lived_their_time_one_at_a_time() {
+        tokio::time::pause();
+        let (lifetime, apart) = (Duration::from_secs(60), Duration::from_secs(5));
+        let retiring = Retiring::new(lifetime, apart);
+        let lived = lifetime + Duration::from_millis(1);
+
+        let young = retiring.retires(lifetime - Duration::from_millis(1));
+        let first = retiring.retires(lived);
+        let second = retiring.retires(lived);
+        tokio::time::advance(apart - Duration::from_millis(1)).await;
+        let too_soon = retiring.retires(lived);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let then = retiring.retires(lived);
+
+        assert_eq!(
+            (young, first, second, too_soon, then),
+            (false, true, false, false, true)
         );
     }
 
@@ -1526,7 +1964,7 @@ mod tests {
 
         // What the pool then goes by.
         let mode = |url: &str| {
-            let pool = pool(url, NonZeroU32::MIN).expect(url);
+            let pool = pool(url, NonZeroU32::MIN, 0).expect(url);
             pool.connect_options().get_ssl_mode()
         };
         assert!(matches!(mode(elsewhere), PgSslMode::VerifyFull));
@@ -1544,7 +1982,7 @@ mod tests {
         let port = server.local_addr().unwrap().port();
         // `hostaddr` stands in for a name server that names this machine.
         let url = format!("postgres://bento:password@db.example.com:{port}/app?hostaddr=127.0.0.1");
-        let pool = pool(&url, NonZeroU32::MIN).unwrap();
+        let pool = pool(&url, NonZeroU32::MIN, 0).unwrap();
         let connecting = tokio::spawn(async move { pool.acquire().await.map(drop) });
 
         let (mut connection, _) = server.accept().await.unwrap();
@@ -1581,7 +2019,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_url_that_leaves_statements_unnamed_is_refused() {
-        let pool = |query: &str| pool(&format!("postgres://db/app{query}"), NonZeroU32::MIN);
+        let pool = |query: &str| pool(&format!("postgres://db/app{query}"), NonZeroU32::MIN, 0);
 
         for query in [
             "?statement-cache-capacity=0",
@@ -1634,7 +2072,7 @@ mod tests {
             (moves, Names::PassedOn, Lending::MixedStatements),
             (moves, Names::Shared, Lending::MixedStatements),
         ] {
-            let pool = pool(&pooler(lend, names).await, NonZeroU32::MIN).unwrap();
+            let pool = pool(&pooler(lend, names).await, NonZeroU32::MIN, 0).unwrap();
 
             assert_eq!(lending(&pool).await.unwrap(), (expected, None));
         }
@@ -1648,7 +2086,7 @@ mod tests {
         let last: Lend = |client, trip| if trip == 25 { SERIALIZABLE } else { client };
         let last_visitors: Lend = |client, _| if client == 8 { SERIALIZABLE } else { client };
         for lend in [first, last, last_visitors] {
-            let pool = pool(&pooler(lend, Names::KeptApart).await, NonZeroU32::MIN).unwrap();
+            let pool = pool(&pooler(lend, Names::KeptApart).await, NonZeroU32::MIN, 0).unwrap();
 
             let level = Some("serializable".to_owned());
             assert_eq!(
@@ -1659,7 +2097,12 @@ mod tests {
 
         // That statements mix comes first: it does more harm.
         let one_for_all: Lend = |_, _| SERIALIZABLE;
-        let pool = pool(&pooler(one_for_all, Names::PassedOn).await, NonZeroU32::MIN).unwrap();
+        let pool = pool(
+            &pooler(one_for_all, Names::PassedOn).await,
+            NonZeroU32::MIN,
+            0,
+        )
+        .unwrap();
         assert_eq!(
             lending(&pool).await.unwrap(),
             (Lending::MixedStatements, None)
@@ -1703,7 +2146,7 @@ mod tests {
             no_row,
             no_text,
         ] {
-            let pool = pool(&pooler(lend, Names::PassedOn).await, NonZeroU32::MIN).unwrap();
+            let pool = pool(&pooler(lend, Names::PassedOn).await, NonZeroU32::MIN, 0).unwrap();
 
             assert_eq!(
                 lending(&pool).await.unwrap(),
@@ -1729,7 +2172,12 @@ mod tests {
     #[tokio::test]
     async fn a_pooler_that_gives_up_on_a_client_does_not_mix_statements() {
         let gives_up: Lend = |_, _| GIVES_UP;
-        let pool = pool(&pooler(gives_up, Names::KeptApart).await, NonZeroU32::MIN).unwrap();
+        let pool = pool(
+            &pooler(gives_up, Names::KeptApart).await,
+            NonZeroU32::MIN,
+            0,
+        )
+        .unwrap();
 
         let err = lending(&pool).await.unwrap_err().to_string();
 

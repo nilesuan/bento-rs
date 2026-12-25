@@ -35,7 +35,10 @@ use opentelemetry_sdk::{
     },
     trace::{InMemorySpanExporter, SdkTracerProvider, SpanData},
 };
-use platform::{config::Config, resources::Resources};
+use platform::{
+    config::Config,
+    resources::{Opening, Resources},
+};
 use serde_json::json;
 use tracing_subscriber::layer::SubscriberExt;
 use users_domain::{
@@ -200,7 +203,7 @@ async fn do_what_is_recorded() {
         _ => None,
     })
     .expect("a valid configuration");
-    let resources = Resources::new(&config).expect("a pool");
+    let resources = Resources::new(&config, Opening::OnFirstUse).expect("a pool");
     report_pools(&Arc::new(resources));
 
     // A request that the server fails: a readiness check while it stops.

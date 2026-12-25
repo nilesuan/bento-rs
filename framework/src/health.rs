@@ -286,7 +286,7 @@ mod tests {
     use std::io::{Read, Write};
 
     use axum::{body::Body, http::Request};
-    use platform::config::Config;
+    use platform::{config::Config, resources::Opening};
     use tokio::sync::Notify;
     use tower::ServiceExt;
 
@@ -478,7 +478,10 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        (Arc::new(Resources::new(&config).unwrap()), queried)
+        (
+            Arc::new(Resources::new(&config, Opening::OnFirstUse).unwrap()),
+            queried,
+        )
     }
 
     #[tokio::test]
