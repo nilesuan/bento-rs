@@ -43,7 +43,7 @@ impl IssueServiceToken {
             access_tokens: ports.access_tokens.clone(),
             revoked: ports.revoked_tokens.clone(),
             clock: ports.clock.clone(),
-            attempts: Attempts::new(ports.attempts.clone(), limits),
+            attempts: Attempts::new(ports.attempts.clone(), ports.clock.clone(), limits),
             settings,
         }
     }
