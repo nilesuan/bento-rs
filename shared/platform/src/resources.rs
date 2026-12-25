@@ -1646,7 +1646,9 @@ mod tests {
         /// close them one at a time, apart, as they give them back, and open
         /// another in each one's place at once, so that the pool is short of
         /// one at most, and never for longer than a pass (ADR 0136). Here,
-        /// they live for a second, and are closed half a second apart.
+        /// they live for two seconds, and are closed half a second apart:
+        /// all three before the first opened in their place has lived its
+        /// time, and is closed in turn.
         #[tokio::test]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         async fn connections_that_have_lived_their_time_are_replaced_one_at_a_time() {
@@ -1655,7 +1657,8 @@ mod tests {
             let named = with(&url, &format!("application_name={name}"));
             let size = NonZeroU32::new(4).expect("4 is not 0");
             let apart = Duration::from_millis(500);
-            let retiring = Retiring::new(Duration::from_secs(1), apart);
+            let lifetime = Duration::from_secs(2);
+            let retiring = Retiring::new(lifetime, apart);
             let pool = database::pool_retiring(&named, size, 3, retiring).expect("a pool");
             let mut observer = PgConnection::connect(&url).await.expect("Postgres answers");
             let by_name = "application_name = $1";
@@ -1665,7 +1668,7 @@ mod tests {
             let first = sessions_until(&mut observer, by_name, &name, |open| open.len() == 3).await;
             idle(&pool).await;
 
-            tokio::time::sleep(Duration::from_millis(1100)).await;
+            tokio::time::sleep(lifetime + Duration::from_millis(100)).await;
             let began = Instant::now();
             let (mut passes, mut closed_after) = (Vec::new(), Vec::new());
             while closed_after.len() < 3 && began.elapsed() < Duration::from_secs(3) {
