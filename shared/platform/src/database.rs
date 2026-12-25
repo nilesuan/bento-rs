@@ -399,13 +399,14 @@ impl Retiring {
 /// most, and leaves the others to requests.
 ///
 /// The pool lends an idle connection before it opens one. So, as each
-/// starts to open, this takes the idle ones, and gives them back once it has
-/// started, which takes no waiting: while it opens, however long that
-/// takes, requests take the idle ones, as they would otherwise open their
-/// own, and fail where Postgres takes no more connections, or where a flood
-/// leaves no time to open one. Each that it takes, and each that it opens,
-/// goes back as [`close_unanswering`] gives them back: within that time, or
-/// closed, never to wait on sqlx's own question without end.
+/// starts to open, this takes the idle ones, and once it has started, asks
+/// each for an answer and gives it back, or closes it, as
+/// [`close_unanswering`] does, which takes a round trip: while it opens,
+/// however long that takes, requests take the idle ones, as they would
+/// otherwise open their own, and fail where Postgres takes no more
+/// connections, or where a flood leaves no time to open one. Each that it
+/// opens goes back within that time too, or closed: none of them waits on
+/// sqlx's own question without end.
 pub async fn open_minimum(pool: &PgPool, minimum: u32) -> Result<(), (u32, sqlx::Error)> {
     open_minimum_closing(pool, minimum).await.1
 }
