@@ -645,7 +645,7 @@ async fn listing_policies_needs_the_right_to_read_them() {
 }
 
 #[tokio::test]
-async fn a_user_who_may_not_list_users_is_refused_as_the_readme_shows() {
+async fn a_user_who_may_not_list_users_is_refused_as_the_tour_shows() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
 
@@ -665,7 +665,7 @@ async fn a_user_who_may_not_list_users_is_refused_as_the_readme_shows() {
             "detail": "you may not perform users:ListUsers on urn:bento::users:user/*: no policy allows it",
             "code": "authorization.denied"
         }),
-        "README.md shows this answer: the list action is asked first"
+        "docs/guides/try-the-api.md shows this answer: the list action is asked first"
     );
 }
 

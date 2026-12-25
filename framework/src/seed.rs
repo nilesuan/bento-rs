@@ -14,8 +14,8 @@ use crate::Modules;
 /// examples (RFC 2606), so an email to it reaches nobody.
 const ADMIN: (&str, &str) = ("admin@example.com", "Admin");
 
-/// The customers. None is `ada@example.com`, whom the README's quick start
-/// signs up by hand.
+/// The customers. None is `ada@example.com`, whom the tour in
+/// `docs/guides/try-the-api.md` signs up by hand.
 const CUSTOMERS: [(&str, &str); 5] = [
     ("alice@example.com", "Alice Martin"),
     ("bruno@example.com", "Bruno Costa"),

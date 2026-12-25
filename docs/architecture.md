@@ -24,6 +24,31 @@ The [decision records](adr/) explain why each of these choices was made.
 | `users` | Who the users are: email, name. Other modules refer to users by id. Deleting a user erases what every module holds about them ([Erasing a user](#erasing-a-user)). | Usually; extend it. |
 | `orders` | An example business module: private data, ownership, and policies with conditions. | Delete it once you have your own. |
 
+None of them depends on another. Where one needs another, a bridge answers it, which is what the dotted arrows show ([Talking to another module](#talking-to-another-module)):
+
+```mermaid
+flowchart LR
+    clients(["REST and GraphQL clients"]) --> program["the bento binary<br/>server and framework"]
+    program --> identity["identity<br/>sign-up, sign-in, sessions,<br/>service accounts,<br/>or a provider's tokens"]
+    program --> access["access<br/>policies, roles, groups"]
+    program --> features["features<br/>feature flags"]
+    program --> notifications["notifications<br/>email outbox"]
+    program --> files["files<br/>uploads, local or S3"]
+    program --> jobs["jobs<br/>background jobs, dead jobs"]
+    program --> audit["audit<br/>one list of changes"]
+    program --> users["users<br/>profiles, erasing a user"]
+    program --> orders["orders<br/>example"]
+    identity -.-> users
+    identity -.-> notifications
+    identity -.-> access
+    access -.-> users
+    access -.-> identity
+    users -.-> identity
+    orders -.-> users
+```
+
+Left out of the drawing is what every module can use, through a port in the shared kernel: `access` decides what a caller may do, `features` says what is released, `jobs` runs work in the background, and `audit` reads the changes that the modules record. No module depends on those either.
+
 The first three are named after what they manage, not after the verbs "authenticate" and "authorize". "Authorization" is also a reserved word in PostgreSQL, so it could not name the module's schema without quoting every query. Identity and access are the usual halves of identity and access management (IAM).
 
 ## Building blocks

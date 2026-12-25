@@ -55,6 +55,51 @@ async fn signs_up_places_an_order_and_reads_it_back() {
     assert_eq!(read["data"]["orders"]["nodes"][0]["totalCents"], 1500);
 }
 
+/// What README.md and `docs/guides/try-the-api.md` print, for people to paste:
+/// change it there too.
+#[tokio::test]
+async fn the_operations_that_the_docs_print_answer_as_they_say() {
+    let app = TestApp::in_memory().await;
+    app.sign_up("alice@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+
+    let signed_in = app
+        .graphql(
+            "mutation {
+                signIn(input: { email: \"alice@example.com\", password: \"correct horse battery staple\" }) {
+                    accessToken
+                }
+            }",
+            json!({}),
+        )
+        .await;
+    assert!(signed_in.get("errors").is_none(), "{signed_in}");
+    assert!(signed_in["data"]["signIn"]["accessToken"].is_string());
+
+    let place = "mutation { placeOrder(input: { totalCents: 4200 }) { id status } }";
+    for _ in 0..2 {
+        let placed = app.graphql_as(&ada, place, json!({})).await;
+        assert_eq!(placed["data"]["placeOrder"]["status"], "PLACED", "{placed}");
+    }
+    let asked = app
+        .graphql_as(
+            &ada,
+            "{ me { email name } orders { nodes { totalCents status } } }",
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        asked,
+        json!({ "data": {
+            "me": { "email": "ada@example.com", "name": "Ada Lovelace" },
+            "orders": { "nodes": [
+                { "totalCents": 4200, "status": "PLACED" },
+                { "totalCents": 4200, "status": "PLACED" }
+            ] }
+        } })
+    );
+}
+
 #[tokio::test]
 async fn an_order_total_graphqls_int_cannot_hold_is_refused() {
     let app = TestApp::in_memory().await;
