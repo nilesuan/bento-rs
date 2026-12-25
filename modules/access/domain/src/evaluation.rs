@@ -215,4 +215,44 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn a_deny_with_a_variable_does_not_stop_anonymous_callers_and_one_with_null_does() {
+        let denies = |condition: serde_json::Value, context: &Context| {
+            let everything = policy(
+                "Everything",
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*" }] }),
+            );
+            let deny = policy(
+                "Deny",
+                json!({ "Statement": [{
+                    "Effect": "Deny",
+                    "Action": "*",
+                    "Resource": "*",
+                    "Condition": condition
+                }] }),
+            );
+            let verdict = evaluate(
+                &[everything, deny],
+                "orders:GetOrder",
+                "urn:bento::orders:order/1",
+                context,
+            );
+            matches!(verdict, Verdict::Denied { .. })
+        };
+        let mut anonymous = Context::new();
+        anonymous.set("orders:CustomerId", vec!["ada".to_owned()]);
+
+        let of_others = json!({ "StringNotEquals": { "orders:CustomerId": "${principal:Id}" } });
+        assert!(denies(of_others.clone(), &context("bob")));
+        assert!(!denies(of_others.clone(), &context("ada")));
+        assert!(
+            !denies(of_others, &anonymous),
+            "IAM's would: docs/architecture.md says that this one does not"
+        );
+
+        let without_an_id = json!({ "Null": { "principal:Id": "true" } });
+        assert!(denies(without_an_id.clone(), &anonymous));
+        assert!(!denies(without_an_id, &context("bob")));
+    }
 }

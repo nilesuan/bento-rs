@@ -179,7 +179,7 @@ A cancel of someone else's order, by an admin or anyone else a policy lets cance
 
 ### Files
 
-[rest.rs](../../modules/files/api/src/rest.rs) ([files](../architecture.md#files)). An upload's `Content-Type` defaults to `application/octet-stream`.
+[rest.rs](../../modules/files/api/src/rest.rs) ([files](../architecture.md#files)). An upload's `Content-Type` defaults to `application/octet-stream`. It is the uploader's word: the server never checks the content against it.
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|

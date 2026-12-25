@@ -112,7 +112,7 @@ The [25 most dangerous software weaknesses](https://cwe.mitre.org/top25/archive/
 | SQL injection (CWE-89) | A05, above |
 | Missing or incorrect authorization, and ways around it (CWE-862, CWE-863, CWE-284, CWE-269, CWE-288, CWE-306) | Complete mediation, above. REST and GraphQL call the same use cases, so neither is a way around the other |
 | Improper authentication (CWE-287) | A07, above |
-| Path traversal and dangerous uploads (CWE-22, CWE-434) | The server names each stored file by an id that it made. A file's name may hold no separator, and is only ever sent back. Nothing that is uploaded is run. It is **not scanned for malware** |
+| Path traversal and dangerous uploads (CWE-22, CWE-434) | The server names each stored file by an id that it made. A file's name may hold no separator, and is only ever sent back. Nothing that is uploaded is run. It is **not scanned for malware**, nor is its content checked against the type that its uploader gives |
 | Deserialization of untrusted data (CWE-502) | What comes in is read as JSON or form fields, into plain data types, which name no code to run. Its size and its nesting are limited |
 | Memory errors (CWE-416, CWE-787, CWE-125, CWE-122, CWE-121) | Safe Rust: `unsafe` is forbidden in every crate of the workspace. The crates it uses do hold some, and are updated and checked as A03 says |
 | Improper input validation (CWE-20) | Allowlists for what comes in, above. Text with a NUL is refused before it reaches the database (`a_nul_in_text_is_refused_before_it_reaches_the_database`) |

@@ -22,8 +22,9 @@ pub struct UploadFileInput {
 ///
 /// Needs `files:UploadFile` on `urn:bento::files:file/<id>` of the new file, with its
 /// owner (`files:OwnerId`), media type (`files:ContentType`) and size
-/// (`files:Size`), so that a policy can, for example, accept only images,
-/// or cap the size for a role.
+/// (`files:Size`), so that a policy can, for example, accept only what is
+/// sent as an image, or cap the size for a role. The media type is the
+/// uploader's word: nothing checks the content against it.
 ///
 /// The content is stored before the record. A failure in between leaves
 /// content that no record points to, never a record without content. If
