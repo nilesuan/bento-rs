@@ -108,11 +108,10 @@ impl PolicyDocument {
 impl Statement {
     /// Whether the statement applies to `action` on `resource`.
     ///
-    /// Where the request gives a variable no value, as an anonymous caller
-    /// gives `${principal:Id}` none, the caller gets nothing by it: an
-    /// `Allow` that uses the variable does not apply. A `Deny` does what
-    /// IAM's does: the patterns that use it match nothing, so that one with
-    /// `StringNotEquals` or `NotResource` denies (ADR 0140).
+    /// Where the request has no value for a variable, as an anonymous caller
+    /// has none for `${principal:Id}`, an `Allow` that uses it does not
+    /// apply. In a `Deny`, the patterns that use it match nothing, so that
+    /// one with `StringNotEquals` or `NotResource` denies (ADR 0140).
     pub(crate) fn applies(&self, action: &str, resource: &str, context: &Context) -> bool {
         (self.effect == Effect::Deny || self.variables_resolve(context))
             && self.actions.matches(action, context, true)
@@ -504,6 +503,31 @@ mod tests {
             (customer("StringNotEquals", json!(["bob", ID])), true),
             (json!({ "Resource": [orders, own] }), true),
             (json!({ "NotResource": [orders, own] }), false),
+            // A pattern needs a value for each of its variables.
+            (
+                customer(
+                    "StringNotEquals",
+                    json!("${orders:CustomerId}${principal:Id}"),
+                ),
+                true,
+            ),
+            (
+                json!({ "NotResource": "urn:bento::orders:order/${orders:CustomerId}${principal:Id}" }),
+                true,
+            ),
+            // Where the request lacks the condition's key too, that decides.
+            (
+                json!({ "Resource": "*", "Condition": { "StringEquals": { "orders:Status": ID } } }),
+                false,
+            ),
+            (
+                json!({ "Resource": "*", "Condition": { "StringEqualsIfExists": { "orders:Status": ID } } }),
+                true,
+            ),
+            (
+                json!({ "Resource": "*", "Condition": { "ForAllValues:StringEquals": { "orders:Status": ID } } }),
+                true,
+            ),
         ] {
             let applies = |effect: &str, context: &Context| {
                 let mut statement = rest.clone();

@@ -38,7 +38,7 @@ An `Allow` that uses such a variable still never applies, which is stricter than
 
 ## Consequences
 
-- Whoever gives a variable no value may do no more than someone whose value nothing else has. A property test and the [fuzz target](../../modules/access/domain/fuzz/fuzz_targets/access_policy_evaluation.rs) of evaluation check that.
-- **Breaking,** for a project with a `Deny` that uses a variable: it may now stop requests that it let past, those of anonymous callers above all. None of Bento's own policies has a `Deny`.
+- Whoever has no value for a variable may do no more than someone whose value nothing else has, unless a condition tests the variable's own key. A property test and the [fuzz target](../../modules/access/domain/fuzz/fuzz_targets/access_policy_evaluation.rs) of evaluation check that.
+- **Breaking,** for a project with a `Deny` that uses a variable: it may now stop requests that it let past, those of anonymous callers above all, and those of signed-in ones, admins included, where the variable is a fact that some requests lack, such as `${orders:CustomerId}`. With `"Null": { "<the variable's key>": "false" }` in its `Condition`, a `Deny` applies only where there is a value, as before. None of Bento's own policies has a `Deny`.
 - The rule is the same for every variable, such as `${request:SourceIp}` where the caller's address is not known, and for a key that has several values, which can give a variable none.
 - NOT RUN: the same policies on AWS. Its page shows the `Deny` with `StringNotEquals`. That `NotResource` then leaves nothing out, and that a list's other values still count, is how we read the rest of it. A simulator that is not AWS's, `@cloud-copilot/iam-simulate` 0.1.173, went against that page on 2026-12-25: there, neither `Deny` applied.

@@ -4,9 +4,10 @@
 //!
 //! Whatever the policy and the request, evaluation keeps IAM's rules:
 //! nothing is allowed unless a statement allows it, and a statement that
-//! denies it wins over any that allows it. And a request that gives a
-//! variable no value may do no more than one that gives it a value which
-//! nothing else has.
+//! denies it wins over any that allows it. A statement that allows gives
+//! nothing where the request has no value for its variable. And a request
+//! without a value may do no more than one whose value nothing else has,
+//! unless a condition tests the variable's own key.
 #![no_main]
 
 use std::{collections::BTreeSet, net::IpAddr};
@@ -57,8 +58,9 @@ fn check(u: &mut Unstructured<'_>) -> Result<()> {
     let Ok(document) = PolicyDocument::from_value(&json!({ "Statement": statements })) else {
         return Ok(());
     };
+    let written = document.to_value();
     // The same statements, each of them denying.
-    let mut denying = document.to_value();
+    let mut denying = written.clone();
     for statement in denying["Statement"].as_array_mut().expect("statements") {
         statement["Effect"] = Value::from("Deny");
     }
@@ -109,6 +111,17 @@ fn check(u: &mut Unstructured<'_>) -> Result<()> {
             Verdict::NotAllowed,
             "nothing applies, so nothing is allowed"
         );
+    }
+
+    // One that allows and whose variable has no value gives nothing.
+    for statement in written["Statement"].as_array().expect("statements") {
+        let one = json!({ "Statement": [statement] });
+        let (variables, _) = keys(&one);
+        if statement["Effect"] == "Allow" && missing.iter().any(|key| variables.contains(*key)) {
+            let one = PolicyDocument::from_value(&one).expect("one of the statements");
+            let verdict = request(&context, &[&named("FuzzOne", one)]);
+            assert_eq!(verdict, Verdict::NotAllowed, "a variable has no value");
+        }
     }
 
     // The same request, with a value that nothing else has in place of each
