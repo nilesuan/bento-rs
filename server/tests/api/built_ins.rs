@@ -42,10 +42,11 @@ fn built_ins_match_their_revision_and_the_committed_snapshot() {
 }
 
 /// Why the snapshot may not go from `committed` to `current`, if it may not:
-/// a module's revision is wrong. A module that is gone has none any more.
+/// a module's revision is too low. A module that is gone has none any more.
 fn refusal(committed: &Map<String, Value>, current: &Map<String, Value>) -> Option<String> {
     let revision = |built_ins: &Value| built_ins["revision"].as_u64().unwrap_or_default();
-    current.iter().find_map(|(module, built_ins)| {
+    let shipped = |built_ins: &Value| (built_ins["roles"].clone(), built_ins["policies"].clone());
+    for (module, built_ins) in current {
         let now = revision(built_ins);
         let declared = format!("modules/{module}/domain/src/authorization.rs");
         if let Some(committed) = committed.get(module) {
@@ -56,8 +57,6 @@ fn refusal(committed: &Map<String, Value>, current: &Map<String, Value>) -> Opti
                      {declared}: a revision only grows"
                 ));
             }
-            let shipped =
-                |built_ins: &Value| (built_ins["roles"].clone(), built_ins["policies"].clone());
             if now == before && shipped(committed) != shipped(built_ins) {
                 return Some(format!(
                     "the built-ins of {module} changed, but their revision is still {before}. An \
@@ -68,57 +67,69 @@ fn refusal(committed: &Map<String, Value>, current: &Map<String, Value>) -> Opti
                 ));
             }
         }
-        committed.iter().find_map(|(from, committed)| {
+        for (from, committed) in committed {
             let before = revision(committed);
-            let moved = names(built_ins).find(|name| names(committed).any(|was| was == *name))?;
-            (before > now).then(|| {
-                format!(
-                    "the built-in policy {moved} moved from {from}, whose revision is {before}, \
-                     to {module}, whose revision is {now}: a start would take the stored one for \
-                     a later revision's, and leave it as it is. Raise `revision` to {before} in \
-                     {declared}"
-                )
-            })
-        })
-    })
+            for policy in policies_of(built_ins) {
+                let name = &policy["name"];
+                let Some(was) = policies_of(committed).find(|was| was["name"] == *name) else {
+                    continue;
+                };
+                let needed = if was == policy { before } else { before + 1 };
+                if now < needed {
+                    return Some(format!(
+                        "the built-in policy {name} moved from {from}, whose revision is \
+                         {before}, to {module}, whose revision is {now}. Raise `revision` to \
+                         {needed} in {declared}, so that a start writes the policy, and an older \
+                         build does not put its own version back"
+                    ));
+                }
+            }
+        }
+    }
+    None
 }
 
-/// The names of the policies that a module ships, as the snapshot has them.
-fn names(built_ins: &Value) -> impl Iterator<Item = &str> {
-    let policies = built_ins["policies"].as_array().into_iter().flatten();
-    policies.filter_map(|policy| policy["name"].as_str())
+/// The policies that a module ships, as the snapshot has them.
+fn policies_of(built_ins: &Value) -> impl Iterator<Item = &Value> {
+    built_ins["policies"].as_array().into_iter().flatten()
 }
 
-/// A start takes back a policy that its module retired only if the module's
-/// revision is no lower than the one that wrote it. So a module that ships
-/// no policy any more is compared as well.
+/// A start brings a stored policy in step, or takes back one that its module
+/// retired, only if the module's revision is no lower than the one that wrote
+/// it. So a module that ships no policy any more is compared as well, and so
+/// is a policy that moved to another module.
 #[test]
 fn a_revision_never_goes_down_nor_stays_while_the_built_ins_change() {
-    let snapshot = |module: &str, revision: u32, policies: &[&str]| {
+    let snapshot = |module: &str, revision: u32, policies: &[(&str, &str)]| {
         let policies: Vec<_> = policies
             .iter()
-            .map(|name| json!({ "name": name }))
+            .map(|(name, document)| json!({ "name": name, "document": document }))
             .collect();
         let built_ins = json!({ "revision": revision, "policies": policies });
         Map::from_iter([(module.to_owned(), built_ins)])
     };
-    let committed = snapshot("loans", 3, &["Borrow"]);
-    let refused = |current| refusal(&committed, &current).unwrap_or_default();
+    let (borrow, tighter) = (("Borrow", "any book"), ("Borrow", "one's own"));
+    let committed = snapshot("loans", 3, &[borrow]);
 
-    let lowered = refused(snapshot("loans", 1, &[]));
-    let kept = refused(snapshot("loans", 3, &[]));
-    let moved = refused(snapshot("books", 2, &["Lend", "Borrow"]));
-
-    assert!(lowered.contains("went down, from 3 to 1"), "{lowered}");
-    assert!(kept.contains("Raise `revision` to 4"), "{kept}");
-    assert!(moved.contains("Borrow moved from loans"), "{moved}");
-    for right in [
-        snapshot("loans", 4, &[]),
-        snapshot("loans", 3, &["Borrow"]),
-        snapshot("books", 3, &["Borrow"]),
-        snapshot("books", 1, &["Lend"]),
+    for (current, reason) in [
+        (snapshot("loans", 1, &[]), "went down, from 3 to 1"),
+        (snapshot("loans", 3, &[]), "Raise `revision` to 4"),
+        (snapshot("loans", 3, &[tighter]), "Raise `revision` to 4"),
+        (snapshot("books", 2, &[borrow]), "Raise `revision` to 3"),
+        (snapshot("books", 3, &[tighter]), "Raise `revision` to 4"),
     ] {
-        assert_eq!(refused(right), "");
+        let said = refusal(&committed, &current).unwrap_or_default();
+        assert!(said.contains(reason), "{reason}: {said}");
+    }
+    for current in [
+        snapshot("loans", 3, &[borrow]),
+        snapshot("loans", 4, &[]),
+        snapshot("loans", 4, &[tighter]),
+        snapshot("books", 3, &[borrow]),
+        snapshot("books", 4, &[tighter]),
+        snapshot("books", 1, &[("Lend", "any book")]),
+    ] {
+        assert_eq!(refusal(&committed, &current), None);
     }
 }
 

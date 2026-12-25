@@ -412,11 +412,11 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
 
 /// The modules, wired to their databases and caches, and to the configured
 /// mail transport, file storage and job queue. Installs the built-in roles
-/// and policies. Reaches the identity provider and the job queue, and makes
-/// the configured email sender, only for a `command` that uses them, so
-/// that `work` and the commands that repair access run while a service that
-/// they do not use is down, and those commands while the sender would
-/// refuse a mail setting.
+/// and policies once they are built. Reaches the identity provider and the
+/// job queue, and makes the configured email sender, only for a `command`
+/// that uses them, so that `work` and the commands that repair access run
+/// while a service that they do not use is down, and those commands while
+/// the sender would refuse a mail setting.
 async fn modules(
     program: &Program,
     config: &Config,

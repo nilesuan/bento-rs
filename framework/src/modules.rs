@@ -500,7 +500,7 @@ impl Program {
     /// with the recommended settings, `email` to send email, `blobs` to
     /// keep file contents and `job_queue` for jobs to wait in (dead jobs
     /// stay in the jobs module's database). Installs the built-in roles and
-    /// policies, so the migrations must have run.
+    /// policies once every module is built, so the migrations must have run.
     pub async fn postgres(
         &self,
         resources: &Resources,
@@ -571,6 +571,17 @@ impl Program {
     /// not start, as when the settings name an identity provider that
     /// cannot be reached.
     pub async fn in_memory(&self, with: InMemory) -> anyhow::Result<Modules> {
+        self.in_memory_with(InMemoryAccessStore::default(), with)
+            .await
+    }
+
+    /// [`Program::in_memory`], with the roles and policies that `access`
+    /// holds.
+    async fn in_memory_with(
+        &self,
+        access: InMemoryAccessStore,
+        with: InMemory,
+    ) -> anyhow::Result<Modules> {
         choose_crypto_provider();
         let InMemory {
             settings,
@@ -579,7 +590,6 @@ impl Program {
             clock,
             revoked_tokens,
         } = with;
-        let access = InMemoryAccessStore::default();
         let features = InMemoryFeatureStore::default();
         // Its erasures end, and stop holding their ids, by the clock the
         // tests set, as a database's would.
@@ -666,56 +676,6 @@ impl Program {
             },
             self.catalog()?,
         );
-        let installed = access
-            .install_built_ins
-            .execute()
-            .await
-            .context("installing the built-in roles and policies")?;
-        if !installed.is_empty() {
-            tracing::info!(
-                created = ?installed.created,
-                updated = ?installed.updated,
-                removed = ?installed.removed,
-                "built-in roles and policies brought in step with the code"
-            );
-        }
-        if !installed.unknown.is_empty() {
-            tracing::warn!(
-                unknown = ?installed.unknown,
-                "built-in roles and policies that this build does not know are left as they \
-                 are: a newer build made them. If the code dropped a policy, retire it by name: \
-                 in the retired_policies of its module's MODULE_ACCESS, or with \
-                 Bento::retired_policies once the module is gone"
-            );
-        }
-        if !installed.newer.is_empty() {
-            tracing::warn!(
-                newer = ?installed.newer,
-                "built-in roles and policies that a later revision of them wrote are left as \
-                 they are, with what they allow: a newer build runs, or ran. To withdraw what \
-                 one of its policies allows, detach it from every role ({} detach-policy), \
-                 group, user and service account it is attached to, or roll forward",
-                invoked_as()
-            );
-        }
-        if !installed.stale.is_empty() {
-            tracing::warn!(
-                stale = ?installed.stale,
-                "stored policies name actions, resources or keys that no module declares any \
-                 more, so a statement in them may never apply: fix or delete them"
-            );
-        }
-        for (role, policy) in &installed.unattached {
-            tracing::warn!(
-                %role,
-                %policy,
-                "a role that this start created lacks a policy that ships with it: a server of \
-                 an older release, which does not attach it to that role, started at the same \
-                 moment and created it. Attach it ({} attach-policy <role> <policy>), \
-                 unless an admin has just detached it",
-                invoked_as()
-            );
-        }
         let authorizer = access.authorizer.clone();
 
         // jobs: modules queue work through kernel::Jobs, which this module
@@ -974,6 +934,10 @@ impl Program {
         changes.extend(project.changes);
         let audit = AuditUseCases::new(authorizer.clone(), changes);
 
+        // Last, once nothing above can stop the start any more: the release
+        // that serves meanwhile goes by the same roles and policies.
+        install_built_ins(&access).await?;
+
         Ok(Modules {
             users,
             files,
@@ -1012,6 +976,62 @@ impl Program {
         })
         .context("making the project's identity mailer")
     }
+}
+
+/// Brings the stored built-in roles and policies in step with the code, and
+/// logs what that changed, and what it left as it is.
+async fn install_built_ins(access: &AccessUseCases) -> anyhow::Result<()> {
+    let installed = access
+        .install_built_ins
+        .execute()
+        .await
+        .context("installing the built-in roles and policies")?;
+    if !installed.is_empty() {
+        tracing::info!(
+            created = ?installed.created,
+            updated = ?installed.updated,
+            removed = ?installed.removed,
+            "built-in roles and policies brought in step with the code"
+        );
+    }
+    if !installed.unknown.is_empty() {
+        tracing::warn!(
+            unknown = ?installed.unknown,
+            "built-in roles and policies that this build does not know are left as they \
+             are: a newer build made them. If the code dropped a policy, retire it by name: \
+             in the retired_policies of its module's MODULE_ACCESS, or with \
+             Bento::retired_policies once the module is gone"
+        );
+    }
+    if !installed.newer.is_empty() {
+        tracing::warn!(
+            newer = ?installed.newer,
+            "built-in roles and policies that a later revision of them wrote are left as \
+             they are, with what they allow: a newer build runs, or ran. To withdraw what \
+             one of its policies allows, detach it from every role ({} detach-policy), \
+             group, user and service account it is attached to, or roll forward",
+            invoked_as()
+        );
+    }
+    if !installed.stale.is_empty() {
+        tracing::warn!(
+            stale = ?installed.stale,
+            "stored policies name actions, resources or keys that no module declares any \
+             more, so a statement in them may never apply: fix or delete them"
+        );
+    }
+    for (role, policy) in &installed.unattached {
+        tracing::warn!(
+            %role,
+            %policy,
+            "a role that this start created lacks a policy that ships with it: a server of \
+             an older release, which does not attach it to that role, started at the same \
+             moment and created it. Attach it ({} attach-policy <role> <policy>), \
+             unless an admin has just detached it",
+            invoked_as()
+        );
+    }
+    Ok(())
 }
 
 /// The list of revoked access tokens (ADR 0026): on the identity module's
@@ -1148,8 +1168,13 @@ pub async fn check_revocation_reads(cache_server: Option<&RedisCache>) -> Result
 mod tests {
     use std::time::Duration;
 
+    use utoipa_axum::router::OpenApiRouter;
+
     use super::*;
-    use crate::testing::{config, program};
+    use crate::{
+        Module, NoFields, Parts,
+        testing::{config, program},
+    };
 
     /// A step of the erasure that never returns.
     struct Stalled;
@@ -1320,6 +1345,56 @@ mod tests {
             ..InMemory::default()
         };
         program().build().in_memory(with).await
+    }
+
+    /// A module that stops the start: as it is built, for want of a setting,
+    /// or once every module is, for want of a handler of its jobs.
+    enum Stops {
+        WithoutSetting,
+        WithoutHandler,
+    }
+
+    const WORK: kernel::JobKind = kernel::JobKind::new("stops:Work");
+
+    impl Module for Stops {
+        type Query = NoFields;
+        type Mutation = NoFields;
+
+        fn manifest(&self) -> Manifest {
+            Manifest::new("stops").jobs(&[WORK])
+        }
+
+        async fn build(&self, host: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+            if matches!(self, Self::WithoutSetting) {
+                host.settings("STOPS").required::<String>("API_KEY")?;
+            }
+            Ok(Parts::new(OpenApiRouter::new(), NoFields(), NoFields()))
+        }
+    }
+
+    /// Whoever holds a policy that the new release retires, or changes, needs
+    /// it while the old release serves: until the new one starts.
+    #[tokio::test]
+    async fn a_start_that_fails_leaves_the_stored_policies_as_they_are() {
+        let store = InMemoryAccessStore::default();
+        let start = async |program: Program| {
+            let started = program.in_memory_with(store.clone(), InMemory::default());
+            let said = started.await.err().map(|err| format!("{err:#}"));
+            (said, PolicyRepository::list(&store).await.unwrap().len())
+        };
+
+        let unset = start(program().module(Stops::WithoutSetting).build()).await;
+        let unhandled = start(program().module(Stops::WithoutHandler).build()).await;
+        let started = start(program().build()).await;
+
+        let (said, installed) = (unset.0.unwrap_or_default(), unset.1);
+        assert!(said.contains("STOPS_API_KEY"), "{said}");
+        assert_eq!(installed, 0);
+        let (said, installed) = (unhandled.0.unwrap_or_default(), unhandled.1);
+        assert!(said.contains("stops:Work"), "{said}");
+        assert_eq!(installed, 0);
+        assert_eq!(started.0, None);
+        assert!(started.1 > 0, "a start installs them");
     }
 
     /// ADR 0085, from the environment to the identity module: the access

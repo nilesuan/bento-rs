@@ -20,7 +20,9 @@ Projects copy the template rather than depend on it, so they receive no change b
 
   **The project's name is written once**, in `server/src/lib.rs`. The issuer of access tokens and the queue on RabbitMQ, where no setting names them, the OpenAPI document's title, the token endpoint's realm and the names of the connections to RabbitMQ come from it. A message that says which command to run names the program as it was started.
 
-  **For a deployment**, nothing changes unless its `RUST_LOG` names `server`, or a dashboard reads the instrumentation scope of the metrics: both are `framework` now. The metrics' own names, which are promised, stay.
+  **A start that fails leaves the stored roles and policies as they are.** Each start brought the built-in ones in step before it built most of the modules, so a release that then stopped, for want of a setting or while it could not reach the identity provider, had already changed what the running release goes by. It now does so last.
+
+  **For a deployment**, nothing else changes unless its `RUST_LOG` names `server`, or a dashboard reads the instrumentation scope of the metrics: both are `framework` now. The metrics' own names, which are promised, stay.
 
   **Breaking**, for a project's own code. A project made from an earlier commit renames a copy of this one first, with `cargo xtask rename <its name>`, and takes from that copy:
 
