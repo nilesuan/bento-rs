@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     error::Error as StdError,
     future::Future,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -377,17 +377,19 @@ impl Resources {
     /// every [`KEEP_EVERY`], [`database::close_unanswering`], then
     /// [`database::open_minimum`], for each pool, in a task of its own, so
     /// that a pool that Postgres or the network holds up holds up no other.
-    /// A pool that cannot open them all is logged at `WARN` once as that
-    /// starts, and at `INFO` once a pass ends with them idle again, each
-    /// having answered in it: never while Postgres refuses them, but maybe
-    /// late, and, while requests use the pool, once its load drops. A pass
-    /// that cannot tell, as where requests use the pool and it counts them
-    /// all, says nothing; idle connections that
-    /// gave no answer, and were closed, at `INFO`; the end of a pool's task,
-    /// which only a panic ends, at `ERROR`. sqlx logs nothing of those that
-    /// the keeper closes, but warns of each wait for a connection that takes
-    /// more than 2 seconds, the keeper's as a request's: as when Postgres
-    /// takes connections again 2 seconds or more into a pass (ADR 0136).
+    /// A pool that cannot open them all is logged at `WARN` at the first
+    /// pass that finds it short, and again at most once a minute while
+    /// passes still find it short; at `INFO` at the first pass that ends
+    /// with them idle again, each having answered in it: never while
+    /// Postgres refuses them, but maybe late, and, while requests use the
+    /// pool, not until its load drops. A pass that cannot tell, as where
+    /// requests use the pool and it counts them all, logs only at `DEBUG`;
+    /// idle connections that gave no answer, and were closed, are logged at
+    /// `INFO`; the end of a pool's task, which only a panic ends, at
+    /// `ERROR`. sqlx logs nothing of those that the keeper closes, but warns
+    /// of each wait for a connection that takes more than 2 seconds, the
+    /// keeper's as a request's: as when Postgres takes connections again 2
+    /// seconds or more into a pass (ADR 0136).
     /// Runs until it is dropped; `serve` spawns it once it has opened them.
     pub fn keep_minimums(&self) -> impl Future<Output = ()> + Send + 'static {
         self.keep_minimums_every(KEEP_EVERY)
@@ -410,7 +412,7 @@ impl Resources {
             for (variable, pool, minimum) in pools {
                 let keeping = variable.clone();
                 let keeper = async move {
-                    let short = Failing::default();
+                    let short = Shortfall::default();
                     loop {
                         tokio::time::sleep(every).await;
                         keep(&keeping, &pool, minimum, &short).await;
@@ -453,17 +455,18 @@ impl Resources {
 
 /// Keeps `minimum` of `pool`'s connections open, once, and logs what that
 /// found: idle connections that gave no answer, as when Postgres has
-/// restarted or failed over, and a pool that stays short, as that starts
-/// and once it is over: only a pass that ends with `minimum` connections
-/// idle, each of which answered in it, and whose own attempt did not fail,
-/// ends that. So the end can be said late, never while Postgres refuses
-/// connections, and, for a pool in use, maybe only once its load drops. A
-/// pass in which requests use the pool, and it counts `minimum`, but that
-/// cannot tell whether it holds it, since sqlx counts a place from before
-/// its connection opens, changes nothing that was said (ADR 0136). sqlx
-/// logs nothing of the connections that this closes; what it logs
-/// otherwise, [`Resources::keep_minimums`] says.
-async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Failing) {
+/// restarted or failed over, and a pool that stays short: as that starts,
+/// again at most once a minute while passes still find it short
+/// ([`Shortfall`]), and once it is over: only a pass that ends with
+/// `minimum` connections idle, each of which answered in it, and whose own
+/// attempt did not fail, ends that. So the end can be said late, never
+/// while Postgres refuses connections, and, for a pool in use, maybe not
+/// until its load drops. A pass in which requests use the pool, and it
+/// counts `minimum`, but that cannot tell whether it holds it, since sqlx
+/// counts a place from before its connection opens, changes nothing that
+/// was said (ADR 0136). sqlx logs nothing of the connections that this
+/// closes; what it logs otherwise, [`Resources::keep_minimums`] says.
+async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Shortfall) {
     let now = tokio::time::Instant::now();
     // Said as soon as it is known: opening may then take as long again.
     let asked = database::close_unanswering(pool).await;
@@ -494,7 +497,7 @@ async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Failing) {
             );
         }
         Pass::Short(held, error) => {
-            if short.starts(now) {
+            if short.warns(now) {
                 tracing::warn!(
                     pool = variable,
                     held,
@@ -514,6 +517,52 @@ async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Failing) {
                 );
             }
         }
+    }
+}
+
+/// How long a pool's keeper waits, while its passes still find the pool
+/// short, before it warns of that again (ADR 0136).
+const WARN_AGAIN: Duration = Duration::from_secs(60);
+
+/// What a pool's keeper has said of the pool's shortfall: when a pass last
+/// found the pool short, as [`Failing`] keeps it, and when the keeper last
+/// warned of that.
+///
+/// Only a pass that ends with the pool's minimum idle, each having answered
+/// in it, ends a shortfall, and a pool in use may have none until its load
+/// drops: so the keeper warns again, at most once a minute, while passes
+/// still find the pool short, and an outage whose end no pass saw does not
+/// keep a later one quiet.
+#[derive(Debug, Default)]
+struct Shortfall {
+    failing: Failing,
+    /// When the keeper last warned of the shortfall, until it ends.
+    warned: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl Shortfall {
+    /// Records that a pass found the pool short at `now`, and says whether
+    /// to warn of it: where no shortfall was on record, or the last warning
+    /// is [`WARN_AGAIN`] old or more. A warning is recorded as given.
+    fn warns(&self, now: tokio::time::Instant) -> bool {
+        let first = self.failing.starts(now);
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        let due = first || warned.is_none_or(|last| now.duration_since(last) >= WARN_AGAIN);
+        if due {
+            *warned = Some(now);
+        }
+        due
+    }
+
+    /// Whether a pass that found the pool holding its minimum at `now` ends
+    /// the shortfall, as [`Failing::ends`] says: that also ends the record
+    /// of its last warning.
+    fn ends(&self, now: tokio::time::Instant) -> bool {
+        let ended = self.failing.ends(now);
+        if ended {
+            *self.warned.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        ended
     }
 }
 
@@ -1149,11 +1198,11 @@ mod tests {
 
         let (pool, requests) = held_by_refused_requests(2).await;
         let logged = crate::database::tests::Logged::of("platform::resources");
-        let short = Failing::default();
+        let short = Shortfall::default();
         let earlier = tokio::time::Instant::now()
             .checked_sub(Duration::from_secs(10))
             .expect("the clock has run for 10 seconds");
-        assert!(short.starts(earlier), "a failure begins");
+        assert!(short.warns(earlier), "a failure begins, and is warned of");
 
         keep("DATABASE_URL", &pool, 2, &short)
             .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
@@ -1164,6 +1213,7 @@ mod tests {
         let lines = logged.take();
         assert!(lines.is_empty(), "{lines:#?}");
         assert_eq!(held, 2, "the requests held both places");
+        assert_eq!(warned(&short), Some(earlier), "the warning stands");
         assert!(
             short.ends(tokio::time::Instant::now()),
             "the failure stands"
@@ -1178,7 +1228,7 @@ mod tests {
 
         let (pool, requests) = held_by_refused_requests(2).await;
         let logged = crate::database::tests::Logged::of("platform::resources");
-        let short = Failing::default();
+        let short = Shortfall::default();
 
         keep("DATABASE_URL", &pool, 2, &short)
             .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
@@ -1187,9 +1237,115 @@ mod tests {
 
         let lines = logged.take();
         assert!(lines.is_empty(), "{lines:#?}");
+        assert_eq!(warned(&short), None, "no warning");
+        assert!(short.warns(tokio::time::Instant::now()), "no failure began");
+    }
+
+    /// A pool of `size` connections to a port that nothing listens on,
+    /// which refuses at once: a pass finds it short, holding none, once its
+    /// attempt gives up, a tenth of a second in.
+    async fn refusing(size: u32) -> PgPool {
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port")
+            .local_addr()
+            .expect("its address");
+        sqlx::postgres::PgPoolOptions::new()
+            .max_connections(size)
+            .acquire_timeout(Duration::from_millis(100))
+            .connect_lazy(&format!("postgres://{closed}/app?sslmode=disable"))
+            .expect("a pool")
+    }
+
+    /// When the keeper last warned of the shortfall that `short` records.
+    fn warned(short: &Shortfall) -> Option<tokio::time::Instant> {
+        *short.warned.lock().expect("no test panicked holding it")
+    }
+
+    /// A shortfall is warned of as it starts, then at most once a minute
+    /// until a pass ends it, which ends the record of its warnings: the next
+    /// is warned of at once (ADR 0136).
+    #[test]
+    fn a_shortfall_is_warned_of_as_it_starts_then_at_most_once_a_minute() {
+        let start = tokio::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let short = Shortfall::default();
+
+        let warnings: Vec<_> = [0, 10, 59, 60, 61, 119, 120]
+            .into_iter()
+            .map(|seconds| short.warns(at(seconds)))
+            .collect();
+        assert_eq!(
+            warnings,
+            [true, false, false, true, false, false, true],
+            "at 0, 10, 59, 60, 61, 119 and 120 seconds"
+        );
+        assert!(!short.ends(at(124)), "too soon after the last failure");
+        assert!(!short.warns(at(125)), "warned of 5 seconds ago");
+        assert!(short.ends(at(130)), "a pass ends it");
+        assert_eq!(warned(&short), None, "the end clears the warning");
+        assert!(short.warns(at(131)), "the next is warned of at once");
+    }
+
+    /// A pass that finds the pool short warns again where the keeper last
+    /// warned of it a minute ago or more: a failure that no pass saw end,
+    /// as where requests use the pool, does not keep a later outage quiet
+    /// (ADR 0136).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pass_that_finds_the_pool_short_a_minute_after_the_last_warning_warns_again() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let pool = refusing(2).await;
+        let logged = crate::database::tests::Logged::of("platform::resources");
+        let short = Shortfall::default();
+        let earlier = tokio::time::Instant::now()
+            .checked_sub(Duration::from_secs(61))
+            .expect("the clock has run for 61 seconds");
+        assert!(short.warns(earlier), "a failure begins, and is warned of");
+
+        keep("DATABASE_URL", &pool, 2, &short)
+            .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+            .await;
+
+        let lines = logged.take();
+        assert_eq!(lines.len(), 1, "{lines:#?}");
         assert!(
-            short.starts(tokio::time::Instant::now()),
-            "no failure began"
+            lines[0].starts_with("WARN")
+                && lines[0].contains("held=0")
+                && lines[0].contains("holds fewer connections than it keeps open"),
+            "{lines:#?}"
+        );
+        assert!(warned(&short) > Some(earlier), "the warning is recorded");
+    }
+
+    /// A pass that finds the pool short 10 seconds after the keeper last
+    /// warned of it, as it did again a minute into the failure, logs only at
+    /// `DEBUG`, and keeps that warning's record (ADR 0136).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pass_that_finds_the_pool_short_within_a_minute_of_the_last_warning_logs_at_debug() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let pool = refusing(2).await;
+        let logged = crate::database::tests::Logged::of("platform::resources");
+        let short = Shortfall::default();
+        let now = tokio::time::Instant::now();
+        let ago = |seconds| {
+            now.checked_sub(Duration::from_secs(seconds))
+                .expect("the clock has run for 70 seconds")
+        };
+        assert!(short.warns(ago(70)), "a failure begins, and is warned of");
+        assert!(short.warns(ago(10)), "a minute on, it is warned of again");
+
+        keep("DATABASE_URL", &pool, 2, &short)
+            .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+            .await;
+
+        let lines = logged.take();
+        assert!(lines.is_empty(), "{lines:#?}");
+        assert_eq!(warned(&short), Some(ago(10)), "the warning stands");
+        assert!(
+            !short.ends(tokio::time::Instant::now()),
+            "the pass found the pool short a moment ago"
         );
     }
 
@@ -1517,7 +1673,8 @@ mod tests {
         /// a while, as while it restarts or fails over, the pool answers as
         /// soon as Postgres takes connections again, and holds its minimum
         /// again within one pass of the keeper, which warned once that it
-        /// could not, and says once that it does (ADR 0136).
+        /// could not, in the 12 seconds, under a minute, that Postgres took
+        /// none, and says once that it does (ADR 0136).
         #[tokio::test]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         async fn a_pool_answers_at_once_and_soon_holds_its_minimum_once_postgres_takes_connections_again()
@@ -1731,7 +1888,7 @@ mod tests {
             end(&mut observer, &name).await;
 
             let logged = Logged::of("platform::resources");
-            keep("DATABASE_URL", &pool, 3, &Failing::default())
+            keep("DATABASE_URL", &pool, 3, &Shortfall::default())
                 .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
                 .await;
             let held = pool.size();
@@ -1972,7 +2129,7 @@ mod tests {
             let subscriber = tracing_subscriber::registry()
                 .with(keeper.clone())
                 .with(sqlx.clone());
-            keep("DATABASE_URL", &pool, 6, &Failing::default())
+            keep("DATABASE_URL", &pool, 6, &Shortfall::default())
                 .with_subscriber(subscriber)
                 .await;
             let held = (pool.size(), pool.num_idle());
@@ -2016,7 +2173,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 limited.limit(-1).await;
             };
-            let short = Failing::default();
+            let short = Shortfall::default();
             tokio::join!(
                 keep("DATABASE_URL", &pool, 3, &short).with_subscriber(subscriber),
                 lifting,
@@ -2143,13 +2300,13 @@ mod tests {
             to.shutdown().await.ok();
         }
 
-        /// A failure of the keeper's that began `ago`.
-        fn failing_since(ago: Duration) -> Failing {
-            let short = Failing::default();
+        /// A failure of the keeper's that began, and was warned of, `ago`.
+        fn failing_since(ago: Duration) -> Shortfall {
+            let short = Shortfall::default();
             let then = tokio::time::Instant::now()
                 .checked_sub(ago)
                 .expect("the clock has run that long");
-            assert!(short.starts(then), "a failure begins");
+            assert!(short.warns(then), "a failure begins, and is warned of");
             short
         }
 
@@ -2329,13 +2486,13 @@ mod tests {
             idle_but(&pool, 1).await;
 
             far.cut();
-            keep("DATABASE_URL", &pool, 6, &Failing::default()).await;
+            keep("DATABASE_URL", &pool, 6, &Shortfall::default()).await;
             far.heal();
             let healed = Instant::now();
             let keeping = tokio::spawn({
                 let pool = pool.clone();
                 async move {
-                    let short = Failing::default();
+                    let short = Shortfall::default();
                     loop {
                         tokio::time::sleep(KEEP_EVERY).await;
                         keep("DATABASE_URL", &pool, 6, &short).await;
