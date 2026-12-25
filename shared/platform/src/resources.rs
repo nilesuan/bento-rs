@@ -379,9 +379,12 @@ impl Resources {
     /// that a pool that Postgres or the network holds up holds up no other.
     /// A pool that cannot open them all is logged at `WARN` once as that
     /// starts, and at `INFO` once it holds them again; idle connections that
-    /// gave no answer, and were closed, at `INFO`: sqlx logs its own failures
-    /// at `DEBUG` only. Runs until it is dropped; `serve` spawns it once it
-    /// has opened them.
+    /// gave no answer, and were closed, at `INFO`; the end of a pool's task,
+    /// which only a panic ends, at `ERROR`. sqlx logs nothing of those that
+    /// the keeper closes, but warns of each wait for a connection that takes
+    /// more than 2 seconds, the keeper's as a request's: as when Postgres
+    /// takes connections again 2 seconds or more into a pass (ADR 0136).
+    /// Runs until it is dropped; `serve` spawns it once it has opened them.
     pub fn keep_minimums(&self) -> impl Future<Output = ()> + Send + 'static {
         self.keep_minimums_every(KEEP_EVERY)
     }
@@ -399,17 +402,32 @@ impl Resources {
         async move {
             // Dropped, it ends them.
             let mut keepers = JoinSet::new();
+            let mut variables = HashMap::new();
             for (variable, pool, minimum) in pools {
+                let keeping = variable.clone();
                 let keeper = async move {
                     let short = Failing::default();
                     loop {
                         tokio::time::sleep(every).await;
-                        keep(&variable, &pool, minimum, &short).await;
+                        keep(&keeping, &pool, minimum, &short).await;
                     }
                 };
-                keepers.spawn(keeper.with_current_subscriber());
+                let id = keepers.spawn(keeper.with_current_subscriber()).id();
+                variables.insert(id, variable);
             }
-            while keepers.join_next().await.is_some() {}
+            // Each runs as long as the process: only a panic ends one.
+            while let Some(ended) = keepers.join_next_with_id().await {
+                let (id, error) = match ended {
+                    Ok((id, ())) => (id, None),
+                    Err(err) => (err.id(), Some(err)),
+                };
+                tracing::error!(
+                    pool = variables.get(&id).map_or("", String::as_str),
+                    error = error.as_ref().map(tracing::field::display),
+                    "the task that keeps the pool's connections open has ended: the pool keeps \
+                     none open from now on, until the process restarts"
+                );
+            }
         }
     }
 
@@ -444,20 +462,15 @@ impl Resources {
 /// Keeps `minimum` of `pool`'s connections open, once, and logs what that
 /// found: idle connections that gave no answer, as when Postgres has
 /// restarted or failed over, and a pool that stays short, as that starts
-/// and once it is over. sqlx logs its own failures at `DEBUG` only.
+/// and once it is over. sqlx logs nothing of the connections that this
+/// closes; what it logs otherwise, [`Resources::keep_minimums`] says.
 async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Failing) {
     let now = tokio::time::Instant::now();
-    let closed = database::close_unanswering(pool).await;
-    if closed > 0 {
-        tracing::info!(
-            pool = variable,
-            closed,
-            "idle connections of the pool gave no answer within 5 seconds, as when Postgres has \
-             restarted or failed over, or the network to it is down: they are closed, and the \
-             pool opens others in their place at once, or warns that it cannot"
-        );
-    }
-    match database::open_minimum(pool, minimum).await {
+    // Said as soon as it is known: opening may then take as long again.
+    say_closed(variable, database::close_unanswering(pool).await);
+    let (closed, opened) = database::open_minimum_closing(pool, minimum).await;
+    say_closed(variable, closed);
+    match opened {
         Ok(()) => {
             if short.ends(now) {
                 tracing::info!(
@@ -488,6 +501,20 @@ async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Failing) {
                 );
             }
         }
+    }
+}
+
+/// Logs that `closed` idle connections of the pool of `variable` gave no
+/// answer, and were closed, where there were any.
+fn say_closed(variable: &str, closed: u32) {
+    if closed > 0 {
+        tracing::info!(
+            pool = variable,
+            closed,
+            "idle connections of the pool gave no answer within 5 seconds, as when Postgres has \
+             restarted or failed over, or the network to it is down: they are closed, and the \
+             pool opens others in their place at once, or warns that it cannot"
+        );
     }
 }
 
@@ -1047,7 +1074,7 @@ mod tests {
         use uuid::Uuid;
 
         use super::*;
-        use crate::database::tests::Logged;
+        use crate::database::{Retiring, tests::Logged};
 
         /// `url`, with `parameters` added to its query.
         fn with(url: &str, parameters: &str) -> String {
@@ -1583,23 +1610,71 @@ mod tests {
             );
         }
 
-        /// sqlx closes each connection once it has lived for 30 minutes
-        /// (`max_lifetime`); those of a pool that keeps a minimum were opened
-        /// together. One pass of the keeper closes them, as it gives them
-        /// back, and opens others in their place: the pool holds its minimum
-        /// as the pass ends. Here, they live for a second.
+        /// The connections of a pool that keeps a minimum are opened
+        /// together, and reach their lifetime together: the keeper's passes
+        /// close them one at a time, apart, as they give them back, and open
+        /// another in each one's place at once, so that the pool is short of
+        /// one at most, and never for longer than a pass (ADR 0136). Here,
+        /// they live for a second, and are closed half a second apart.
         #[tokio::test]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        async fn one_pass_replaces_the_connections_that_have_lived_their_time() {
+        async fn connections_that_have_lived_their_time_are_replaced_one_at_a_time() {
             let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
             let name = format!("lived-{}", Uuid::new_v4().simple());
             let named = with(&url, &format!("application_name={name}"));
-            // As `database::pool` makes one that keeps a minimum.
+            let size = NonZeroU32::new(4).expect("4 is not 0");
+            let apart = Duration::from_millis(500);
+            let retiring = Retiring::new(Duration::from_secs(1), apart);
+            let pool = database::pool_retiring(&named, size, 3, retiring).expect("a pool");
+            let mut observer = PgConnection::connect(&url).await.expect("Postgres answers");
+            let by_name = "application_name = $1";
+            database::open_minimum(&pool, 3)
+                .await
+                .expect("Postgres takes them");
+            let first = sessions_until(&mut observer, by_name, &name, |open| open.len() == 3).await;
+            idle(&pool).await;
+
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            let began = Instant::now();
+            let (mut passes, mut closed_after) = (Vec::new(), Vec::new());
+            while closed_after.len() < 3 && began.elapsed() < Duration::from_secs(3) {
+                passes.push((pass(&pool, 3).await, pool.size()));
+                let open = sessions_until(&mut observer, by_name, &name, |_| true).await;
+                let gone = first.iter().filter(|pid| !open.contains(pid)).count();
+                closed_after.resize(gone, began.elapsed());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            assert!(
+                passes.iter().all(|kept| *kept == ((0, true), 3)),
+                "each pass held the minimum as it ended: {passes:?}"
+            );
+            assert_eq!(closed_after.len(), 3, "each closed: {closed_after:?}");
+            assert!(
+                closed_after
+                    .windows(2)
+                    .all(|two| two[1] - two[0] >= apart - Duration::from_millis(100)),
+                "closed apart: {closed_after:?}"
+            );
+        }
+
+        /// A pass of the keeper on a runtime that a flood keeps busy, whose
+        /// tasks wait to run for longer than the pool waits for an answer,
+        /// closes no connection that answers: the time of each question
+        /// starts as it is asked (ADR 0136). Here, the pool waits a second,
+        /// and each turn of the runtime a second and a half.
+        #[tokio::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_busy_runtime_has_the_keeper_close_no_connection_that_answers() {
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+            let name = format!("busy-{}", Uuid::new_v4().simple());
+            let named = with(&url, &format!("application_name={name}"));
+            // As `database::pool` makes one that keeps a minimum, but waits a
+            // second.
             let pool = PgPoolOptions::new()
-                .max_connections(4)
-                .acquire_timeout(Duration::from_secs(5))
+                .max_connections(3)
+                .acquire_timeout(Duration::from_secs(1))
                 .idle_timeout(None)
-                .max_lifetime(Duration::from_secs(1))
                 .connect_lazy(&named)
                 .expect("a pool");
             let mut observer = PgConnection::connect(&url).await.expect("Postgres answers");
@@ -1610,16 +1685,133 @@ mod tests {
             let first = sessions_until(&mut observer, by_name, &name, |open| open.len() == 3).await;
             idle(&pool).await;
 
-            tokio::time::sleep(Duration::from_millis(1100)).await;
-            let kept = pass(&pool, 3).await;
-            let held = pool.size();
-            let replaced =
-                |open: &[i32]| open.len() == 3 && !open.iter().any(|pid| first.contains(pid));
-            let open = sessions_until(&mut observer, by_name, &name, replaced).await;
+            let flood = async {
+                loop {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    tokio::task::yield_now().await;
+                }
+            };
+            // The flood takes its turn as soon as the pass has spawned what
+            // asks each connection.
+            let closed = tokio::select! {
+                biased;
+                closed = database::close_unanswering(&pool) => closed,
+                never = flood => never,
+            };
+            let open = sessions_until(&mut observer, by_name, &name, |open| open == first).await;
 
-            assert_eq!(kept, (0, true), "they answered");
-            assert_eq!(held, 3, "as the pass ends");
-            assert!(replaced(&open), "{first:?}, then {open:?}");
+            assert_eq!(closed, 0, "each answered");
+            assert_eq!(open, first, "none was closed");
+        }
+
+        /// After Postgres ends the idle connections of a pool in use, as when
+        /// it restarts or fails over while requests come, one pass of the
+        /// keeper closes them, says so once, and opens others in their
+        /// place, and sqlx logs nothing at `INFO` or above (ADR 0136).
+        #[tokio::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn after_a_restart_while_in_use_a_pass_says_once_what_it_closed() {
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+            let name = format!("restart-{}", Uuid::new_v4().simple());
+            let named = with(&url, &format!("application_name={name}"));
+            let size = NonZeroU32::new(6).expect("6 is not 0");
+            let pool = database::pool(&named, size, 6).expect("a pool");
+            database::open_minimum(&pool, 6)
+                .await
+                .expect("Postgres takes them");
+            idle(&pool).await;
+            let mut in_flight = pool.acquire().await.expect("a connection");
+            let busy: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *in_flight)
+                .await
+                .expect("Postgres answers");
+            let broken = pool.acquire().await.expect("a connection");
+            broken.close().await.expect("it closes");
+            idle_but(&pool, 1).await;
+            let mut observer = PgConnection::connect(&url).await.expect("Postgres answers");
+            sqlx::query(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                 WHERE application_name = $1 AND pid <> $2",
+            )
+            .bind(&name)
+            .bind(busy)
+            .execute(&mut observer)
+            .await
+            .expect("Postgres ends them");
+            let by_name = "application_name = $1";
+            sessions_until(&mut observer, by_name, &name, |open| open == [busy]).await;
+
+            let (keeper, sqlx) = (Logged::of("platform::resources"), Logged::of("sqlx"));
+            let subscriber = tracing_subscriber::registry()
+                .with(keeper.clone())
+                .with(sqlx.clone());
+            keep("DATABASE_URL", &pool, 6, &Failing::default())
+                .with_subscriber(subscriber)
+                .await;
+            let held = (pool.size(), pool.num_idle());
+            drop(in_flight);
+
+            let lines = sqlx.take();
+            assert!(lines.is_empty(), "sqlx logged {lines:#?}");
+            let lines = keeper.take();
+            assert!(
+                matches!(&lines[..], [line] if line.starts_with("INFO"))
+                    && closed(&lines, "DATABASE_URL") == 4,
+                "{lines:#?}"
+            );
+            assert_eq!(held, (6, 5), "the pass opened 5 in their place");
+        }
+
+        /// A pass of the keeper that waits for more than 2 seconds to open a
+        /// connection, as when Postgres takes connections again 3 seconds
+        /// into it, has sqlx warn once that it waited, as sqlx does of every
+        /// such wait, a request's too; the keeper says only what it closed
+        /// (ADR 0136).
+        #[tokio::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_pass_that_waits_over_2_seconds_to_open_one_has_sqlx_warn_once() {
+            let mut limited = Limited::to(-1).await;
+            let size = NonZeroU32::new(3).expect("3 is not 0");
+            let pool = database::pool(&limited.url, size, 3).expect("a pool");
+            database::open_minimum(&pool, 3)
+                .await
+                .expect("Postgres takes them");
+            idle(&pool).await;
+            limited.limit(0).await;
+            limited.end_sessions().await;
+            limited.unused().await;
+
+            let (keeper, sqlx) = (Logged::of("platform::resources"), Logged::of("sqlx"));
+            let subscriber = tracing_subscriber::registry()
+                .with(keeper.clone())
+                .with(sqlx.clone());
+            let lifting = async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                limited.limit(-1).await;
+            };
+            let short = Failing::default();
+            tokio::join!(
+                keep("DATABASE_URL", &pool, 3, &short).with_subscriber(subscriber),
+                lifting,
+            );
+            let held = pool.size();
+            pool.close().await;
+            limited.remove().await;
+
+            let lines = keeper.take();
+            assert!(
+                matches!(&lines[..], [line] if line.starts_with("INFO"))
+                    && closed(&lines, "DATABASE_URL") == 3,
+                "{lines:#?}"
+            );
+            let lines = sqlx.take();
+            assert!(
+                matches!(&lines[..], [line] if line.starts_with("WARN") && line.contains(
+                    "acquired connection, but time to acquire exceeded slow threshold"
+                )),
+                "{lines:#?}"
+            );
+            assert_eq!(held, 3);
         }
 
         /// Carries connections to the Postgres at a URL until it is cut: then
