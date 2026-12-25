@@ -83,7 +83,7 @@ struct State {
     keys_path: String,
     /// Whether requests for the key set are answered.
     keys_up: bool,
-    /// Publishes an empty key set.
+    /// Leaves its own keys out of the key set.
     withdrawn: bool,
 }
 
@@ -107,11 +107,12 @@ impl State {
             }
             _ if path == self.keys_path => {
                 self.jwks_requests += 1;
-                let mut keys: Vec<Value> = self.keys.iter().map(TestKey::jwk).collect();
+                let mut keys: Vec<Value> = if self.withdrawn {
+                    Vec::new()
+                } else {
+                    self.keys.iter().map(TestKey::jwk).collect()
+                };
                 keys.extend(self.extra.iter().cloned());
-                if self.withdrawn {
-                    keys.clear();
-                }
                 ("200 OK", json!({ "keys": keys }).to_string())
             }
             _ => ("404 Not Found", "{}".to_owned()),
@@ -226,12 +227,15 @@ impl FakeProvider {
         state.extra.clear();
     }
 
-    /// Publishes no key at all from now on. It still signs with its key.
+    /// Publishes no key from now on, but one given to
+    /// [`publish`](Self::publish) later. It still signs with its key.
     pub fn withdraw_every_key(&self) {
-        self.state().withdrawn = true;
+        let mut state = self.state();
+        state.withdrawn = true;
+        state.extra.clear();
     }
 
-    /// Publishes its keys again, after
+    /// Publishes its own keys again, after
     /// [`withdraw_every_key`](Self::withdraw_every_key).
     pub fn republish_keys(&self) {
         self.state().withdrawn = false;

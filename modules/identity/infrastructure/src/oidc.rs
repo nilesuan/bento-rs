@@ -151,8 +151,8 @@ struct KeyCache {
     stale: bool,
 }
 
-/// A key set as fetched: how many keys the provider published, and those
-/// that can check signatures.
+/// A key set as fetched: how many keys the provider published, not counting
+/// those too short to use, and the ones that can check signatures.
 struct Fetched {
     published: usize,
     keys: HashMap<String, Key>,
@@ -476,7 +476,8 @@ impl OidcTokens {
                     // document says where they are.
                     tracing::warn!(
                         %url,
-                        "the identity provider published no keys; every token is refused until it does"
+                        "the identity provider published no keys that can be used; every token is \
+                         refused until it does"
                     );
                 } else {
                     // Keys came from it: it is where they are from now on.
@@ -540,7 +541,7 @@ struct KeySet {
 /// is left out.
 async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String> {
     let set: KeySet = get_json(http, url).await?;
-    let published = set.keys.len();
+    let mut published = set.keys.len();
     let keys = set
         .keys
         .into_iter()
@@ -549,6 +550,7 @@ async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String
         .filter(|jwk| {
             let long_enough = is_long_enough(jwk);
             if !long_enough {
+                published -= 1;
                 tracing::warn!(
                     %url,
                     "the identity provider publishes an RSA key shorter than {MIN_RSA_BITS} bits; \
@@ -1263,19 +1265,22 @@ mod tests {
         "RWiK9rlIRpoxi7twbuPmaAajzg05cguEHU2V0JQlB8UPkk7WifnP5-dorVba4Nc4zQDGzXSw",
     ];
 
-    #[tokio::test]
-    async fn refuses_an_rsa_key_shorter_than_2048_bits() {
-        let token = SHORT_KEY_TOKEN.concat();
-        let jwk = json!({
+    fn short_key() -> Value {
+        json!({
             "kty": "RSA",
             "use": "sig",
             "alg": "RS256",
             "kid": "rsa-fixture",
             "n": SHORT_KEY_MODULUS.concat(),
             "e": "AQAB",
-        });
+        })
+    }
+
+    #[tokio::test]
+    async fn refuses_an_rsa_key_shorter_than_2048_bits() {
+        let token = SHORT_KEY_TOKEN.concat();
         let provider = FakeProvider::start().await;
-        provider.publish(jwk.clone());
+        provider.publish(short_key());
         let tokens = OidcTokens::discover(OidcSettings {
             jwks_url: Some(provider.jwks_url()),
             ..OidcSettings::new("https://issuer.example", AUDIENCE)
@@ -1286,10 +1291,27 @@ mod tests {
         assert_eq!(verify(&tokens, &token).await, None);
 
         // The token's signature is good: only the key's length is wrong.
-        let key = DecodingKey::from_jwk(&serde_json::from_value(jwk).unwrap()).unwrap();
+        let key = serde_json::from_value(short_key()).unwrap();
+        let key = DecodingKey::from_jwk(&key).unwrap();
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_audience(&[AUDIENCE]);
         jsonwebtoken::decode::<Value>(&token, &key, &validation).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_provider_left_with_a_short_rsa_key_has_withdrawn_the_others() {
+        let provider = FakeProvider::start().await;
+        let tokens = tokens(&provider)
+            .await
+            .with_key_timing(Duration::ZERO, Duration::ZERO);
+        let token = provider.token("ada");
+        assert!(verify(&tokens, &token).await.is_some());
+
+        provider.withdraw_every_key();
+        provider.publish(short_key());
+
+        assert_eq!(verify(&tokens, &token).await, None);
+        assert_eq!(verify(&tokens, &SHORT_KEY_TOKEN.concat()).await, None);
     }
 
     #[test]

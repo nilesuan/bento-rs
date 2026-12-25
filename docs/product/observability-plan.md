@@ -128,7 +128,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `the counts kept in memory are full, so each starts again: …`, once a limit on requests is on, where they are counted in memory: an instance had over 100,000 signed-in callers, or as many anonymous ones' addresses, in one window ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | `open`, `most` | [identity counts] |
 | INFO | `change recorded`: a copy of each record of a change to who may do what, once it is saved | `change.id`, `actor.kind`, `actor.id`, `action`, `resource`, `related`, `principal.id` | [audit.rs] |
 | WARN | `could not fetch the identity provider's keys; …` | `url`, `reason` | [oidc.rs] |
-| WARN | `the identity provider published no keys; …` | `url` | [oidc.rs] |
+| WARN | `the identity provider published no keys that can be used; …` | `url` | [oidc.rs] |
+| WARN | `the identity provider publishes an RSA key shorter than 2048 bits; …`, for each such key, each time the keys are fetched | `url` | [oidc.rs] |
 | WARN | `none of the identity provider's keys could be read; …` | `url` | [oidc.rs] |
 | ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
 | ERROR | `could not queue the job that sends an email; the email waits in the outbox, and gets its job within 11 minutes, or once the queue answers again` | `notification`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [queue_email.rs] |
