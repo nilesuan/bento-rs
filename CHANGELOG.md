@@ -47,6 +47,18 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ### Security
 
+- **A Postgres server on another machine proves who it is before it gets the password** (#402, [ADR 0135](docs/adr/0135-have-a-remote-postgres-prove-who-it-is.md)): a database URL without `sslmode` took sqlx's default, `prefer`, which takes any certificate, and goes on without TLS where the server offers none. So whoever could pose as the server, from the network or through DNS, could ask for the database's password, and get it. 0.1.0, 0.2.0 and 0.3.0 all have this. The server now sends nothing until the other end has shown, over TLS, a certificate for the name in the URL, from a public authority or from one in `sslrootcert`'s file. Where it does not, every command stops as it starts, with an error that says what to add to the URL. Postgres on `localhost`, a loopback address or a Unix socket is reached as before, and an `sslmode` that the URL or `PGSSLMODE` names still counts.
+
+  **Breaking**, for a deployment whose Postgres is on another machine, a container by its name included, and whose URL names no `sslmode`. Before the upgrade, add to `DATABASE_URL`, `DATABASE_READ_URL` and each module's own:
+
+  - `?sslmode=verify-full&sslrootcert=<file>`, where the server's certificate is from an authority of your own or your provider's, as Amazon RDS's is;
+  - `?sslmode=disable`, where the server has no TLS, on a network that you trust with the password and the data;
+  - nothing, where a public authority signed its certificate.
+
+  Until the upgrade, `sslmode=verify-full` in the URL protects the releases before this one in the same way.
+
+  A project made from an earlier commit copies, from `shared/platform/src/database.rs`, `must_prove_who_it_is`, `failed_over_tls` and what `pool` does with the first, and from `resources.rs`, beside it, `ResourceError::Unproven` and where `Resources::connect` returns it. `is_loopback`, in `config.rs`, becomes `pub(crate)`. For the tests, it copies `a_server_off_this_machine_must_prove_who_it_is_unless_something_says_otherwise` and `a_server_that_offers_no_tls_is_sent_nothing`, and `a_server_that_does_not_prove_who_it_is_stops_the_start` with `without_tls`.
+
 - **An identity provider's RSA key shorter than 2048 bits is refused** (#398): with `AUTH_PROVIDER=oidc`, the server accepted tokens signed with any RSA key that the provider publishes, down to 1024 bits, though [RFC 7518](https://www.rfc-editor.org/rfc/rfc7518#section-3.3) requires 2048 or more of each RSA algorithm that it takes. Whoever broke such a key could sign in as any of the provider's users. The server now refuses the tokens signed with a shorter key, and says so in a WARN each time it fetches the keys. The accounts that Bento keeps itself were never concerned: `AUTH_JWT_SECRET`, which signs their tokens, has 256 bits or more.
 
   **Breaking**, for a deployment whose provider signs with such a key: its tokens stop working, and `bento serve` does not start where the provider publishes no other key. Have the provider sign with a key of 2048 bits or more before the upgrade.
