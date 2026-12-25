@@ -16,7 +16,7 @@ Projects copy the template rather than depend on it, so they receive no change b
   - for the program, with a line on `Bento`: a sender of email or a file store of its own, its own words in the emails that verify an address and reset a password, the limits on requests to a route, and a layer or a route outside the API;
   - for the checks: the crates that its modules' inner layers need, in the root `Cargo.toml`, under `[workspace.metadata.bento.inner-crates]`, where they went in `INNER_CRATES`, in `xtask`.
 
-  **Each module numbers its own built-in policies.** `MODULE_ACCESS` holds their `revision`, in place of the one `BUILT_INS_REVISION`, and `retired_policies`, in place of `RETIRED_BUILT_IN_POLICIES`; `Bento::retired_policies` takes those of a module that is gone. What is stored stays as it is: every module's number is 1, as the one number was.
+  **Each module numbers its own built-in policies.** `MODULE_ACCESS` holds their `revision`, in place of the one `BUILT_INS_REVISION`, and `retired_policies`, in place of `RETIRED_BUILT_IN_POLICIES`; `Bento::retired_policies` takes those of a module that is gone. What is stored stays as it is: every module's number is 1, as the one number was. A project that had raised it sets back what is stored, as below.
 
   **The project's name is written once**, in `server/src/lib.rs`. The issuer of access tokens and the queue on RabbitMQ, where no setting names them, the OpenAPI document's title, the token endpoint's realm and the names of the connections to RabbitMQ come from it. A message that says which command to run names the program as it was started.
 
@@ -28,7 +28,14 @@ Projects copy the template rather than depend on it, so they receive no change b
   - `server/Cargo.toml`, `server/src/lib.rs`, `server/src/main.rs` and `server/tests/`, with its own tests kept. It deletes the files of `server/src/` that moved;
   - in the root `Cargo.toml`, the member and the dependency `framework`; and `.gitattributes`.
 
-  Then, for each module of its own, it writes `server/src/<module>.rs`, as the [guide](docs/guides/add-a-module.md#4-plug-it-into-the-program) says and `orders.rs` shows, from the module's lines in `modules.rs`, `openapi.rs`, `graphql.rs`, `seed.rs` and its bridges. It gives `MODULE_ACCESS` a `revision`, 1 or the number that it had raised `BUILT_INS_REVISION` to, and `retired_policies`. What it had in `route_limits()` and `RETIRED_BUILT_IN_POLICIES` goes to `Bento`. Its tests build the program with `server::program().in_memory(InMemory { … })`. Its own calls change where they name `Config::from_env`, `RabbitJobQueue::new` or `connect`, or `identity_api::router`, which take the program's name, and `Catalog`, which no longer has `at_revision`. In its docs, it copies ADR 0134, with its row in the index and what the nine others say of it, and every `AGENTS.md`, `docs/architecture.md`, `docs/conventions.md`, `docs/testing.md` and the guides, which name the new places.
+  Then, for each module of its own, it writes `server/src/<module>.rs`, as the [guide](docs/guides/add-a-module.md#4-plug-it-into-the-program) says and `orders.rs` shows, from the module's lines in `modules.rs`, `openapi.rs`, `graphql.rs`, `seed.rs` and its bridges. It gives `MODULE_ACCESS` the `revision` 1 and `retired_policies`. What it had in `route_limits()` and `RETIRED_BUILT_IN_POLICIES` goes to `Bento`. Its tests build the program with `server::program().in_memory(InMemory { … })`. Its own calls change where they name `Config::from_env`, `RabbitJobQueue::new` or `connect`, or `identity_api::router`, which take the program's name, and `Catalog`, which no longer has `at_revision`. It has the test `built_ins` write `server/built-ins.json`, which now lists each module's, with `UPDATE_SNAPSHOTS=1`. In its docs, it copies ADR 0134, with its row in the index and what the nine others say of it, and every `AGENTS.md`, `docs/architecture.md`, `docs/conventions.md`, `docs/testing.md` and the guides, which name the new places.
+
+  **If it had raised `BUILT_INS_REVISION`**, its database holds that number beside every built-in role and policy, Bento's too, whose modules begin at 1. Each start then takes them for a newer build's: it leaves them as they are, and says so in a WARN. So a later change to one of Bento's policies, such as one that takes a permission back, does not arrive before its module's number has passed the old one. This sets the stored numbers back, in the access module's database, and the next start brings the built-ins in step. Run it once no instance of the earlier release is left, since one that starts afterwards stores its number again:
+
+  ```sql
+  UPDATE access.policies SET built_in_revision = 1 WHERE built_in_revision > 1;
+  UPDATE access.roles SET built_in_revision = 1 WHERE built_in_revision > 1;
+  ```
 
 ## [0.3.0] - 2026-12-25
 

@@ -17,7 +17,8 @@ use crate::AppError;
 /// `FOR UPDATE SKIP LOCKED` does. One call deletes one batch of a bounded
 /// size, so that no statement holds its locks for long. Only the system
 /// runs it, so it takes no actor (ADR 0033). A call that fails is logged,
-/// and the next hour's tries again.
+/// and the next hour's tries again. So is one that takes longer than a
+/// minute, which is stopped at the `.await` that it has reached.
 #[async_trait]
 pub trait Sweep: Send + Sync {
     /// Deletes a batch, and tells whether there may be more to delete.

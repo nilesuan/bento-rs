@@ -27,8 +27,10 @@ use crate::{
 
 /// Puts a project's program together: its name first, then a line for each
 /// of its modules, and for each thing that it answers in the framework's
-/// place. A project's `src/lib.rs` returns what this [builds](Self::build),
-/// so that its `main.rs` runs it and its tests call it:
+/// place. The lines add up, but a program has one sender of email, one file
+/// store and one [`IdentityMailer`]: the last that it is given. A project's
+/// `src/lib.rs` returns what this [builds](Self::build), so that its
+/// `main.rs` runs it and its tests call it:
 ///
 /// ```
 /// use framework::{Bento, Program, Service, commit};
@@ -225,7 +227,7 @@ impl<Modules: List> Bento<Modules> {
 
     /// Changes the finished router: adds a route outside any module, such
     /// as a webhook that another service calls, or a layer around every
-    /// request.
+    /// request. A second call changes what the first one returned.
     ///
     /// What it adds is outermost, so it gets nothing of what the framework
     /// does for its own routes: the caller, the request id, the time limit,
@@ -234,7 +236,10 @@ impl<Modules: List> Bento<Modules> {
     /// health probes included. Neither is in the OpenAPI document. A route
     /// that a caller of the API uses belongs in a module.
     pub fn router(mut self, change: impl Fn(Router) -> Router + Send + Sync + 'static) -> Self {
-        self.hooks.router = Some(Arc::new(change));
+        self.hooks.router = Some(match self.hooks.router.take() {
+            Some(before) => Arc::new(move |router| change(before(router))),
+            None => Arc::new(change),
+        });
         self
     }
 
@@ -324,7 +329,7 @@ impl Program {
     /// admin turns it on.
     pub fn feature_catalog(&self) -> anyhow::Result<FeatureCatalog> {
         let declared = self.manifests();
-        FeatureCatalog::new(declared.iter().flat_map(|module| module.features).copied())
+        FeatureCatalog::new(declared.into_iter().flat_map(|module| module.features))
             .map_err(anyhow::Error::msg)
             .context("the modules' feature declarations are inconsistent")
     }
@@ -332,7 +337,7 @@ impl Program {
     /// Every kind of job that the modules run in the background.
     pub fn job_catalog(&self) -> anyhow::Result<JobCatalog> {
         let declared = self.manifests();
-        JobCatalog::new(declared.iter().flat_map(|module| module.jobs).copied())
+        JobCatalog::new(declared.into_iter().flat_map(|module| module.jobs))
             .map_err(anyhow::Error::msg)
             .context("the modules' job declarations are inconsistent")
     }

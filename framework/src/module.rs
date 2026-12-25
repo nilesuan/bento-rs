@@ -55,14 +55,16 @@ pub trait Module: Send + Sync + 'static {
 }
 
 /// What a module declares: its name, and what its `domain` and
-/// `infrastructure` crates list of it.
+/// `infrastructure` crates list of it. Features and kinds of job add up over
+/// several calls. Of `access` and of `migrations` a module has one: the last
+/// that it is given.
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct Manifest {
     pub(crate) name: &'static str,
     pub(crate) access: Option<ModuleAccess>,
-    pub(crate) features: &'static [Feature],
-    pub(crate) jobs: &'static [JobKind],
+    pub(crate) features: Vec<Feature>,
+    pub(crate) jobs: Vec<JobKind>,
     pub(crate) migrations: Option<&'static Migrator>,
 }
 
@@ -76,8 +78,8 @@ impl Manifest {
         Self {
             name,
             access: None,
-            features: &[],
-            jobs: &[],
+            features: Vec::new(),
+            jobs: Vec::new(),
             migrations: None,
         }
     }
@@ -93,14 +95,14 @@ impl Manifest {
     /// The features that the module releases, each off until an admin turns
     /// it on: its `features::FEATURES`.
     pub fn features(mut self, features: &'static [Feature]) -> Self {
-        self.features = features;
+        self.features.extend_from_slice(features);
         self
     }
 
     /// The kinds of job that the module runs in the background: its
     /// `jobs::JOBS`. Each needs a handler ([`Parts::job_handlers`]).
     pub fn jobs(mut self, jobs: &'static [JobKind]) -> Self {
-        self.jobs = jobs;
+        self.jobs.extend_from_slice(jobs);
         self
     }
 
@@ -181,7 +183,9 @@ impl Host {
     }
 }
 
-/// What a module gives the framework once it is built.
+/// What a module gives the framework once it is built. Each method adds to
+/// what it was given before: a module that keeps users' data in two places
+/// may give an eraser for each.
 #[must_use]
 pub struct Parts<Query, Mutation> {
     routes: OpenApiRouter,
@@ -194,10 +198,10 @@ pub struct Parts<Query, Mutation> {
 #[derive(Default)]
 struct Plugs {
     job_handlers: Vec<ModuleHandlers>,
-    user_eraser: Option<Arc<dyn UserEraser>>,
-    change_records: Option<Arc<dyn ChangeRecords>>,
+    user_erasers: Vec<Arc<dyn UserEraser>>,
+    change_records: Vec<Arc<dyn ChangeRecords>>,
     sweeps: Vec<(&'static str, Arc<dyn Sweep>)>,
-    seed: Option<Arc<dyn Seed>>,
+    seeds: Vec<Arc<dyn Seed>>,
     contracts: Vec<Offer>,
 }
 
@@ -268,19 +272,21 @@ impl<Query, Mutation> Parts<Query, Mutation> {
     /// What erases a deleted user's data in the module (ADR 0042). A module
     /// that keeps any about users has to give one: nothing else erases it.
     pub fn user_eraser(mut self, eraser: Arc<dyn UserEraser>) -> Self {
-        self.plugs.user_eraser = Some(eraser);
+        self.plugs.user_erasers.push(eraser);
         self
     }
 
     /// The module's records of who changed what, for the admins' one list
     /// of every module's (ADR 0047).
     pub fn change_records(mut self, records: Arc<dyn ChangeRecords>) -> Self {
-        self.plugs.change_records = Some(records);
+        self.plugs.change_records.push(records);
         self
     }
 
     /// Deletes `rows`, as the log names them, once the module has kept them
-    /// for long enough (ADR 0039). Call it once for each kind of row.
+    /// for long enough (ADR 0039). Call it once for each kind of row. A
+    /// batch that takes longer than a minute is stopped, and logged as one
+    /// that failed is.
     pub fn sweep(mut self, rows: &'static str, sweep: Arc<dyn Sweep>) -> Self {
         self.plugs.sweeps.push((rows, sweep));
         self
@@ -289,7 +295,7 @@ impl<Query, Mutation> Parts<Query, Mutation> {
     /// What the `seed` command adds of the module's to an empty database
     /// (ADR 0129).
     pub fn seed(mut self, seed: Arc<dyn Seed>) -> Self {
-        self.plugs.seed = Some(seed);
+        self.plugs.seeds.push(seed);
         self
     }
 
@@ -418,18 +424,20 @@ impl Project {
                     rows,
                     sweep,
                 }));
-            plugged.seeds.extend(plugs.seed);
+            plugged.seeds.extend(plugs.seeds);
             collected.fields.push((name, fields));
             let handlers = plugs.job_handlers.into_iter();
             collected
                 .job_handlers
                 .extend(handlers.map(|handlers| (name, handlers)));
+            let erasers = plugs.user_erasers.into_iter();
             collected
                 .erasers
-                .extend(plugs.user_eraser.map(|eraser| (name, eraser)));
+                .extend(erasers.map(|eraser| (name, eraser)));
+            let records = plugs.change_records.into_iter();
             collected
                 .changes
-                .extend(plugs.change_records.map(|records| (name, records)));
+                .extend(records.map(|records| (name, records)));
         }
         Ok((plugged, collected))
     }
@@ -499,5 +507,27 @@ impl<L: List, M: Module> List for (L, M) {
             mutation: Registry::create_fake_output_type::<M::Mutation>,
         });
         types
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn features_and_kinds_of_job_given_in_two_parts_add_up() {
+        const HOLDS: Feature = Feature::new("books:Holds", "Hold a book that is on loan.");
+        const FINES: Feature = Feature::new("books:Fines", "Pay a fine online.");
+        const REMIND: JobKind = JobKind::new("books:Remind");
+        const COUNT: JobKind = JobKind::new("books:Count");
+
+        let manifest = Manifest::new("books")
+            .features(&[HOLDS])
+            .jobs(&[REMIND])
+            .features(&[FINES])
+            .jobs(&[COUNT]);
+
+        assert_eq!(manifest.features, [HOLDS, FINES]);
+        assert_eq!(manifest.jobs, [REMIND, COUNT]);
     }
 }

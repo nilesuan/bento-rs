@@ -1,6 +1,6 @@
-//! Two modules of a project's: a library lends books, and counts those on
-//! loan. A real one keeps its layers in crates of its own
-//! (`docs/guides/add-a-module.md`). Here each is one type that needs no
+//! Three modules of a project's: a library lends books, counts those on
+//! loan, and gives some away. A real one keeps its layers in crates of its
+//! own (`docs/guides/add-a-module.md`). Here each is one type that needs no
 //! more than the hook that it is there to show.
 
 use std::{
@@ -324,6 +324,44 @@ impl LoansMutation {
             .await
             .map_err(graphql_error)?;
         Ok(title)
+    }
+}
+
+/// The module that gives books away, and writes down who took one in two
+/// places. It gives the framework what each of them has, one by one.
+pub struct Giveaways(pub [Arc<Shelf>; 2]);
+
+impl Module for Giveaways {
+    type Query = NoFields;
+    type Mutation = NoFields;
+
+    fn manifest(&self) -> Manifest {
+        Manifest::new("giveaways")
+    }
+
+    async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+        let parts = Parts::new(OpenApiRouter::new(), NoFields(), NoFields());
+        Ok(self.0.iter().fold(parts, |parts, shelf| {
+            parts
+                .user_eraser(shelf.clone())
+                .change_records(shelf.clone())
+                .seed(shelf.clone())
+        }))
+    }
+}
+
+/// Gives each customer a book.
+#[async_trait]
+impl Seed for Shelf {
+    async fn seed(&self, customers: &[Actor]) -> Result<(), AppError> {
+        for customer in customers {
+            self.loans().push(Loan {
+                borrower: customer.require_user()?,
+                title: "Emma".to_owned(),
+                since: Timestamp::UNIX_EPOCH,
+            });
+        }
+        Ok(())
     }
 }
 

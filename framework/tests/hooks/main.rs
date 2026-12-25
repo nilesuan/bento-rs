@@ -22,16 +22,16 @@ use axum::{
     routing::post,
 };
 use framework::{
-    Bento, Host, MailerHost, Manifest, Module, NoFields, Parts, RouteLimit, Service,
+    Bento, Host, MailerHost, Manifest, Module, NoFields, Parts, RouteLimit, Seed, Service,
     identity::{Account, IdentityMailer, SecretToken},
     notifications::{EmailMessage, Notifier},
 };
-use kernel::{AppError, ModuleAccess, NewJob, TimeDelta};
+use kernel::{Actor, AppError, ModuleAccess, NewJob, TimeDelta};
 use serde_json::json;
 use utoipa_axum::router::OpenApiRouter;
 
 use app::{a_program, start, try_start};
-use library::{BooksOnLoan, Counter, Loans, Shelf, TAKE_STOCK};
+use library::{BooksOnLoan, Counter, Giveaways, Loans, Shelf, TAKE_STOCK};
 
 /// Its routes and its fields are the program's, with their entries in the
 /// OpenAPI document, and its own policy says who may use them.
@@ -218,6 +218,50 @@ async fn a_module_seeds_something_for_each_customer() {
 
     // Its first line is the admin's.
     assert_eq!(shelf.loans().len(), addresses.lines().count() - 1);
+}
+
+/// As when it keeps them in two databases. None is dropped for the next.
+#[tokio::test]
+async fn a_module_may_give_two_erasers_and_two_lists_of_records() {
+    let places: [Arc<Shelf>; 2] = Default::default();
+    let program = a_program().module(Giveaways(places.clone())).build();
+    let app = start(&program).await;
+    let ada = app.sign_up("ada").await;
+    let bob = app.sign_up("bob").await;
+    let customers = [Actor::user(ada.id), Actor::user(bob.id)];
+    for place in &places {
+        place.seed(&customers).await.unwrap();
+    }
+    let admin = app.admin().await;
+
+    let uri = format!("/api/v1/audit/changes?actor={}", ada.id);
+    let changes = app.get(&uri, Some(&admin)).await;
+    let user = format!("/api/v1/users/{}", ada.id);
+    let deleted = app.send(Method::DELETE, &user, Some(&admin), None).await;
+    app.run_jobs().await;
+
+    let recorded = changes.body["items"].as_array().map(Vec::len);
+    assert_eq!(recorded, Some(2), "{}", changes.body);
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    for place in &places {
+        let left: Vec<_> = place.loans().iter().map(|loan| loan.borrower).collect();
+        assert_eq!(left, [bob.id]);
+    }
+}
+
+#[tokio::test]
+async fn a_module_may_seed_in_two_parts() {
+    let places: [Arc<Shelf>; 2] = Default::default();
+    let program = a_program().module(Giveaways(places.clone())).build();
+    let app = start(&program).await;
+
+    let addresses = framework::seed(&app.modules, "a password for all of them")
+        .await
+        .expect("it seeds");
+
+    // Its first line is the admin's.
+    let customers = addresses.lines().count() - 1;
+    assert_eq!(places.map(|place| place.loans().len()), [customers; 2]);
 }
 
 /// A module that needs another of the project's asks for its contract.
@@ -563,20 +607,18 @@ async fn the_project_writes_the_emails_that_verify_an_address_and_reset_a_passwo
 }
 
 /// What it adds is around everything else: the route gets no caller, and the
-/// layer sees each answer, a probe's too.
+/// layer sees each answer, a probe's too, and that of the route, which was
+/// added before it.
 #[tokio::test]
-async fn the_project_adds_a_route_and_a_layer_around_the_whole_api() {
+async fn the_project_adds_a_route_and_then_a_layer_around_the_whole_api() {
     async fn marked(mut response: Response) -> Response {
         let mark = HeaderValue::from_static("a library");
         response.headers_mut().insert("x-served-by", mark);
         response
     }
     let program = a_program()
-        .router(|router| {
-            router
-                .route("/webhooks/returned", post(|| async { "Thank you." }))
-                .layer(middleware::map_response(marked))
-        })
+        .router(|router| router.route("/webhooks/returned", post(|| async { "Thank you." })))
+        .router(|router| router.layer(middleware::map_response(marked)))
         .build();
     let app = start(&program).await;
 

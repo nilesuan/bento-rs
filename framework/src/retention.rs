@@ -4,16 +4,18 @@
 //! its own rows, through a use case only the system runs; the sweeper runs
 //! them.
 
-use std::{collections::BTreeMap, error::Error as _, time::Duration};
+use std::{collections::BTreeMap, error::Error as _, sync::Arc, time::Duration};
 
 use identity_application::{DeleteExpiredTokens, DeletedTokens};
 use jobs_application::DeleteOldDeadJobs;
-use kernel::{AppError, SweptBatch};
+use kernel::{AppError, Sweep, SweptBatch};
 use notifications_application::{DeleteOldNotifications, RequeueOverdueEmails};
+use platform::telemetry;
 use tokio::{
     sync::watch,
     time::{Interval, MissedTickBehavior},
 };
+use tracing::Instrument;
 use users_application::DeleteEndedErasures;
 
 use crate::{Heartbeat, Modules, module::ModuleSweep};
@@ -21,6 +23,12 @@ use crate::{Heartbeat, Modules, module::ModuleSweep};
 /// How often each instance deletes what is past its retention period, the
 /// first time as it starts.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// How long one batch of a project's module may take: what it waits for may
+/// never come, and meanwhile no other module's rows would go, nor could the
+/// process stop. As long as a job gets by default, so that a grace period
+/// that covers those covers it too.
+const PROJECT_BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How often each instance looks for emails that no job has sent, the first
 /// time as it starts.
@@ -105,9 +113,10 @@ impl Sweeper {
 
     /// Sweeps every [`SWEEP_INTERVAL`], and looks for overdue emails every
     /// [`REQUEUE_INTERVAL`], until `shutdown` turns true. It then stops once
-    /// the batch it is deleting has gone, and the job it is queuing is in
-    /// the queue, or has taken [`ENQUEUE_TIMEOUT`] without getting there.
-    /// The two run side by side, so that a long sweep holds up no email.
+    /// the batch it is deleting has gone, or, if it is a project's, has had
+    /// its minute, and the job it is queuing is in the queue, or has taken
+    /// [`ENQUEUE_TIMEOUT`] without getting there. The two run side by side,
+    /// so that a long sweep holds up no email.
     ///
     /// [`ENQUEUE_TIMEOUT`]: crate::jobs::ENQUEUE_TIMEOUT
     pub async fn run(self, shutdown: watch::Receiver<bool>) {
@@ -191,7 +200,7 @@ impl Sweeper {
                 },
             )
             .await;
-            failed("identity", result);
+            failed("identity", None, result);
         }
         let result = drain(
             shutdown,
@@ -200,7 +209,7 @@ impl Sweeper {
             |batch| swept.notifications += batch,
         )
         .await;
-        failed("notifications", result);
+        failed("notifications", None, result);
         let result = drain(
             shutdown,
             || async { self.dead_jobs.execute().await.map_err(|err| (0, err)) },
@@ -208,7 +217,7 @@ impl Sweeper {
             |batch| swept.dead_jobs += batch,
         )
         .await;
-        failed("jobs", result);
+        failed("jobs", None, result);
         let result = drain(
             shutdown,
             || async { self.erasures.execute().await.map_err(|err| (0, err)) },
@@ -216,7 +225,7 @@ impl Sweeper {
             |batch| swept.erasures += batch,
         )
         .await;
-        failed("users", result);
+        failed("users", None, result);
 
         if !swept.is_empty() {
             tracing::info!(
@@ -250,7 +259,7 @@ impl Sweeper {
             let result = drain(
                 shutdown,
                 || async {
-                    let batch = sweep.sweep().await;
+                    let batch = a_projects_batch(Arc::clone(sweep)).await;
                     batch.map_err(|err| (SweptBatch::new(0, 1), err))
                 },
                 // One that deletes nothing has nothing more to delete,
@@ -259,7 +268,7 @@ impl Sweeper {
                 |batch| deleted += batch.deleted,
             )
             .await;
-            failed(module, result);
+            failed(module, Some(rows), result);
             if deleted > 0 {
                 tracing::info!(
                     module,
@@ -269,6 +278,26 @@ impl Sweeper {
                 );
                 *swept.entry((module, rows)).or_default() += deleted;
             }
+        }
+    }
+}
+
+/// Deletes a batch of a project's module, in a task of its own, so that a
+/// panic fails the batch rather than the sweeper, and stops it once it has
+/// taken [`PROJECT_BATCH_TIMEOUT`].
+async fn a_projects_batch(sweep: Arc<dyn Sweep>) -> Result<SweptBatch, AppError> {
+    let task = tokio::spawn(
+        telemetry::in_current_reports(async move { sweep.sweep().await }).in_current_span(),
+    );
+    let abort = task.abort_handle();
+    match tokio::time::timeout(PROJECT_BATCH_TIMEOUT, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => Err(AppError::internal(format!("the batch failed: {err}"))),
+        Err(_) => {
+            abort.abort();
+            Err(AppError::internal(format!(
+                "the batch took longer than {PROJECT_BATCH_TIMEOUT:?}"
+            )))
         }
     }
 }
@@ -331,10 +360,13 @@ where
     Ok(())
 }
 
-fn failed(module: &'static str, result: Result<(), AppError>) {
+/// Logs that `module`'s rows could not be deleted, and which, if it has more
+/// than one kind and tells them apart.
+fn failed(module: &'static str, rows: Option<&'static str>, result: Result<(), AppError>) {
     if let Err(err) = result {
         tracing::error!(
             module,
+            rows,
             error = err.source().unwrap_or(&err),
             details = ?err,
             "deleting rows past their retention period failed"
@@ -371,7 +403,10 @@ mod tests {
     use users_infrastructure::InMemoryUserRepository;
     use uuid::Uuid;
 
-    use super::{REQUEUE_INTERVAL, REQUEUE_STALL, Sweeper, Swept, drain};
+    use super::{
+        PROJECT_BATCH_TIMEOUT, REQUEUE_INTERVAL, REQUEUE_STALL, SWEEP_INTERVAL, Sweeper, Swept,
+        drain,
+    };
     use crate::{Heartbeat, jobs::ENQUEUE_TIMEOUT, module::ModuleSweep};
 
     #[tokio::test]
@@ -577,13 +612,18 @@ mod tests {
         }
     }
 
+    /// A project's rows: the module, what it calls them, and what deletes
+    /// them.
+    type Kind = (&'static str, &'static str, Arc<dyn Sweep>);
+
     /// A sweeper of a project's modules, in the order given.
-    fn sweeps(project: &[(&'static str, &'static str, &Arc<Rows>)]) -> Sweeper {
+    fn sweeps(project: impl IntoIterator<Item = Kind>) -> Sweeper {
         let none = FullBatches::empty();
-        let project = project.iter().map(|(module, rows, sweep)| ModuleSweep {
+        let project = project.into_iter();
+        let project = project.map(|(module, rows, sweep)| ModuleSweep {
             module,
             rows,
-            sweep: Arc::clone(sweep) as Arc<dyn Sweep>,
+            sweep,
         });
         Sweeper {
             project: project.collect(),
@@ -596,10 +636,10 @@ mod tests {
         let (_stop, stopped) = watch::channel(false);
         let (holds, notices, fines) = (Rows::new(23), Rows::new(20), Rows::new(0));
 
-        let swept = sweeps(&[
-            ("books", "holds", &holds),
-            ("books", "notices", &notices),
-            ("members", "fines", &fines),
+        let swept = sweeps([
+            ("books", "holds", holds.clone() as Arc<dyn Sweep>),
+            ("books", "notices", notices.clone()),
+            ("members", "fines", fines.clone()),
         ])
         .sweep(&stopped)
         .await;
@@ -624,16 +664,92 @@ mod tests {
         let (_stop, stopped) = watch::channel(false);
         let (broken, fines) = (Rows::down(), Rows::new(7));
 
-        let swept = sweeps(&[("books", "holds", &broken), ("members", "fines", &fines)])
-            .sweep(&stopped)
-            .await;
+        let swept = sweeps([
+            ("books", "holds", broken.clone() as Arc<dyn Sweep>),
+            ("members", "fines", fines.clone()),
+        ])
+        .sweep(&stopped)
+        .await;
 
         assert_eq!(broken.now(), (1, 1), "not tried again before the next hour");
         assert_eq!(swept.project, [(("members", "fines"), 7)].into());
         let events = traced.events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].fields["module"], "books");
+        assert_eq!(events[0].fields["rows"], "holds");
         assert_eq!(events[0].errors["error"], ["the database does not answer"]);
+    }
+
+    /// Never answers.
+    struct Stalls;
+
+    #[async_trait]
+    impl Sweep for Stalls {
+        async fn sweep(&self) -> Result<SweptBatch, AppError> {
+            std::future::pending().await
+        }
+    }
+
+    struct Panics;
+
+    #[async_trait]
+    impl Sweep for Panics {
+        async fn sweep(&self) -> Result<SweptBatch, AppError> {
+            panic!("a bug of the project's");
+        }
+    }
+
+    /// The clock moves only while every task waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_projects_sweep_that_stalls_or_panics_holds_up_no_other() {
+        let traced = TracedErrors::start();
+        let (_stop, stopped) = watch::channel(false);
+        let fines = Rows::new(7);
+        let sweeper = sweeps([
+            ("books", "holds", Arc::new(Stalls) as Arc<dyn Sweep>),
+            ("books", "notices", Arc::new(Panics)),
+            ("members", "fines", fines.clone()),
+        ]);
+        let started = tokio::time::Instant::now();
+
+        let swept = tokio::time::timeout(SWEEP_INTERVAL, sweeper.sweep(&stopped))
+            .await
+            .expect("it ends before the next is due");
+
+        assert_eq!(swept.project, [(("members", "fines"), 7)].into());
+        assert_eq!(started.elapsed(), PROJECT_BATCH_TIMEOUT);
+        let events = traced.events();
+        let [stalled, panicked] = events.as_slice() else {
+            panic!("an error for each: {events:?}");
+        };
+        assert_eq!(stalled.fields["rows"], "holds");
+        assert_eq!(stalled.errors["error"], ["the batch took longer than 60s"]);
+        assert_eq!(panicked.fields["rows"], "notices");
+        let cause = &panicked.errors["error"][0];
+        assert!(cause.starts_with("the batch failed: task "), "{cause}");
+    }
+
+    /// The clock moves only while every task waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_sweeper_whose_project_stalls_still_stops() {
+        let (stop, stopped) = watch::channel(false);
+        let fines = Rows::new(7);
+        let sweeper = sweeps([
+            ("books", "holds", Arc::new(Stalls) as Arc<dyn Sweep>),
+            ("members", "fines", fines.clone()),
+        ]);
+        let running = tokio::spawn(sweeper.run(stopped));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let told = tokio::time::Instant::now();
+
+        stop.send_replace(true);
+        tokio::time::timeout(SWEEP_INTERVAL, running)
+            .await
+            .expect("it stops")
+            .unwrap();
+
+        assert!(told.elapsed() < PROJECT_BATCH_TIMEOUT);
+        assert_eq!(fines.now(), (7, 0), "it starts no other");
     }
 
     #[tokio::test]
@@ -641,7 +757,9 @@ mod tests {
         let (_stop, stopped) = watch::channel(true);
         let holds = Rows::new(23);
 
-        let swept = sweeps(&[("books", "holds", &holds)]).sweep(&stopped).await;
+        let swept = sweeps([("books", "holds", holds.clone() as Arc<dyn Sweep>)])
+            .sweep(&stopped)
+            .await;
 
         assert_eq!(swept, Swept::default());
         assert_eq!(holds.now(), (23, 0));
@@ -666,15 +784,7 @@ mod tests {
 
         let (_stop, stopped) = watch::channel(false);
         let says_more = Arc::new(SaysMore(AtomicU32::new(0)));
-        let none = FullBatches::empty();
-        let sweeper = Sweeper {
-            project: vec![ModuleSweep {
-                module: "books",
-                rows: "holds",
-                sweep: says_more.clone(),
-            }],
-            ..sweeper(&none, &none)
-        };
+        let sweeper = sweeps([("books", "holds", says_more.clone() as Arc<dyn Sweep>)]);
 
         let swept = tokio::time::timeout(Duration::from_secs(5), sweeper.sweep(&stopped))
             .await
