@@ -4,7 +4,7 @@ What bento-rs promises about security, and why each promise should hold, is in t
 
 ## Reporting a vulnerability
 
-Please report a suspected vulnerability in bento-rs privately, through GitHub. On the repository's **Security** tab, choose **Report a vulnerability**, or open the [form](https://github.com/nilesuan/bento-rs/security/advisories/new) directly. Only the maintainer, and anyone they add to work on the fix, can read your report.
+Please report a suspected vulnerability in bento-rs privately, through GitHub. On the repository's **Security** tab, choose **Report a vulnerability**, or open the [form](https://github.com/nilesuan/bento-rs/security/advisories/new) directly. Only the maintainer, and whoever they have work on the fix, coding agents included, can read your report.
 
 Please don't open a public issue, discussion or pull request about it. If you cannot use GitHub's form, open an issue that asks for another way to send a report, and leave every detail of the problem out of it.
 
@@ -31,7 +31,7 @@ This project runs no service of its own, so there is nothing live to test. Repor
 - If you come across someone else's data, stop. Don't keep it or share it, and tell us in the report.
 - Don't run load or denial-of-service tests, or anything that harms a service or its users.
 
-Your report and your contact details stay in GitHub's private advisory, where only the people working on it can see them.
+Your report and your contact details stay in GitHub's private advisory, where only those who work on it can see them.
 
 ## What to expect
 

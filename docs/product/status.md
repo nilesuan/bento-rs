@@ -139,7 +139,7 @@ DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are a
 - **Found:** GHSA-r57r-8c2p-xv38, GHSA-r598-5v6v-7f8r, GHSA-q2hr-6j4q-g892 and GHSA-x5pw-28xf-8h9f, high, by the security review of the code against the [threat model](threat-model.md#verification-and-security-review) (#132); GHSA-xvcc-xjrq-j87w, low, on 2026-12-13.
 - **Fixed on `main`,** each by a public pull request, squash-merged on 2026-12-15: #183 at 14:24Z, as `facf2f3`, for GHSA-r57r-8c2p-xv38 and GHSA-r598-5v6v-7f8r; #184, as `e28cce6`, for GHSA-q2hr-6j4q-g892; #185, as `1e9cc7e`, for GHSA-x5pw-28xf-8h9f; and #187, as `b34ebf9`, for GHSA-xvcc-xjrq-j87w. Each fix's changelog entry says what a project made from 0.1.0 must change.
 - **Published on 2026-12-15:** each advisory named 0.1.0 as affected and no patched version, and said that its fix was on `main`, at its commit, and in no release yet. No CVE was requested. Since 2026-12-23, each names 0.2.0 as patched, and says that its fix is released in it.
-- **Not in the order of SECURITY.md,** fixed in private, released, then published, which the maintenance plan follows. GitHub runs no checks in an advisory's temporary private fork, so each fix written there was landed on `main` through a public pull request; and the maintainer asked, on 2026-12-15, for every advisory to be fixed on `main` and its fork deleted, which publishing it does.
+- **Not in the order that SECURITY.md and the maintenance plan gave then,** fixed in private, released, then published. GitHub runs no checks in an advisory's temporary private fork, so each fix written there was landed on `main` through a public pull request; and the maintainer asked, on 2026-12-15, for every advisory to be fixed on `main` and its fork deleted, which publishing it does.
 - **Decided on 2026-12-15, and done on 2026-12-23:** the fixes are released as 0.2.0, as recorded below.
 - **Decided on 2026-12-23:** while nobody is known to run bento-rs, every problem is fixed at once and in public. SECURITY.md and the maintenance plan give that order since 2026-12-25.
 
@@ -161,7 +161,7 @@ DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are a
 **Not recorded with the decisions.** Each stays as it is recorded, and is pending, the Maintainer's:
 - a review of the decisions due at the next release decision: those of KI-06, KI-07, KI-09, KI-18 and KI-20 ([known issues](known-issues.md#risk-decision)), and of RISK-06, RISK-08 and RISK-10 ([risks](risks.md#acceptance-and-closure));
 - the reviews still NOT RUN for 0.2.0, accepted for 0.1.0 only: T-08's (#133), and NFR-17's, which #136 ran on 0.1.0's pull requests alone; and the test report's checks that CI does not run, which were not run again for 0.2.0;
-- whether SECURITY.md and the maintenance plan change their order, as they did on 2026-12-25 ([above](#blockers-and-next-actions)).
+- whether SECURITY.md and the maintenance plan change their order: no longer pending, since they did on 2026-12-25 ([above](#blockers-and-next-actions)).
 
 **Checks before the release, on 2026-12-22 at 23:22Z.** The [maintenance plan](maintenance-plan.md#maintenance-schedule) lists them before each release, in a schedule that is still a proposal. They were read from GitHub's API while `main` was at `810457a`, and no CI run makes them:
 - **Access:** each ruleset lists one bypass actor, a repository role: `main` only in pull requests, `release tags` always, as on 2026-12-11. `main` requires 16 checks and code scanning's results. NOT RUN: the collaborators, outside collaborators, pending invitations and deploy keys, and the secrets of the repository and of the `release` environment, which the coding agent's access could not read; and the review of the GitHub credentials that agents use, and of unused tokens.
@@ -192,7 +192,7 @@ DEBT-02 is done in #21: the minimum Rust is 1.94.1, and the AWS SDK crates are a
 - a review of the decisions due at each release decision: those of KI-06, KI-07, KI-09, KI-18, KI-20 and KI-30 ([known issues](known-issues.md#risk-decision)), and of RISK-06, RISK-08 and RISK-10 ([risks](risks.md#acceptance-and-closure));
 - a security review of the code merged since 0.1.0's against the [threat model](threat-model.md#verification-and-security-review);
 - the reviews still NOT RUN for 0.3.0, accepted for 0.1.0 only: T-08's (#133), and NFR-17's, which #136 ran on 0.1.0's pull requests alone; and the test report's checks that CI does not run, which were not run again for 0.3.0;
-- whether SECURITY.md and the maintenance plan change their order, as they did on 2026-12-25 ([above](#blockers-and-next-actions)).
+- whether SECURITY.md and the maintenance plan change their order: no longer pending, since they did on 2026-12-25 ([above](#blockers-and-next-actions)).
 
 **Checks before the release, on 2026-12-24 at 22:14Z.** The [maintenance plan](maintenance-plan.md#maintenance-schedule) lists them before each release, in a schedule that is still a proposal. They were read from GitHub's API while `main` was at `abfc20a`, and no CI run makes them:
 - **Access:** the rulesets `main` and `release tags` each list one bypass actor, a repository role: `main` only in pull requests, `release tags` always, as on 2026-12-22. `main` requires 18 checks and code scanning's results. A third ruleset, `Copilot review for default branch`, was added on 2026-12-23 at 14:58Z, and lists none. NOT RUN: the collaborators, outside collaborators, pending invitations and deploy keys, and the secrets of the repository and of the `release` environment, which the coding agent's access could not read; and the review of the GitHub credentials that agents use, and of unused tokens.
@@ -217,7 +217,7 @@ This record is maintained by hand. Update it when evidence, ownership, requireme
 
 | Field | Current value |
 |---|---|
-| Assistance boundary | Bounded implementation: a coding agent writes each pull request, and since 2026-12-23, as the maintainer decided, reviews and merges it too ([above](#boundary-decision-and-updates)). Only the maintainer tags and publishes a release |
+| Assistance boundary | Bounded implementation: a coding agent writes each pull request, and since 2026-12-23, as the maintainer decided, reviews and merges it too ([above](#boundary-decision-and-updates)). A release waits for the maintainer, who tags and publishes it, or asks an agent for that step |
 | Task, context and implementation baseline | The maintainer's requests; [AGENTS.md](../../AGENTS.md); the stack's pull requests |
 | Accountable owner and action authority | Maintainer. The standing authority and its gaps are in [AI-assisted delivery](ai-assisted-delivery.md) |
 | Applicable control and evaluation evidence | CI on every pull request; no control stops a merge ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)) |

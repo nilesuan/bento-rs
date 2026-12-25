@@ -28,7 +28,7 @@ docker buildx imagetools inspect "$IMAGE@sha256:<digest>" --format '{{ json .SBO
 docker buildx imagetools inspect "$IMAGE@sha256:<digest>" --format '{{ json .Provenance }}'
 ```
 
-The SBOM, in SPDX, lists Debian's packages and the crates compiled into the binary, which `cargo auditable` records inside it. The provenance names the commit, the workflow and the build's inputs. That commit is the release's source, whatever its tag says now: a tag that was moved shows as another one, with `git rev-parse 'v<version>^{commit}'`. A scanner reads the crates too: `grype "$IMAGE@sha256:<digest>"`, or `trivy image`.
+The SBOM, in SPDX, lists Debian's packages and the crates compiled into the binary, which `cargo auditable` records inside it. The provenance names the commit, the workflow and the build's inputs. That commit is the release's source, whatever its tag says now: a tag that was moved shows as another one, with `git rev-parse 'v<version>^{commit}'` in a new clone, since git does not move a tag that a clone already has. A scanner reads the crates too: `grype "$IMAGE@sha256:<digest>"`, or `trivy image`.
 
 ### Replace the signing key
 
@@ -274,28 +274,31 @@ NOT RUN: this is what AWS's pages, read on 2026-12-23, ask for.
 
 ### Compare a release with its source
 
-The signature says which workflow made an image. To see for yourself that the program in it is what the source makes, build the source again on a machine of your own, and compare the two. The same commit makes the same program, bit for bit: the Dockerfile names its compiler by digest, and `Cargo.lock` every crate by its checksum.
+The signature says which workflow made an image. To see for yourself that the program in it is what the source makes, build the source again on a machine of your own, and compare the two. The same commit should make the same program, bit for bit: the Dockerfile names its compiler by digest, and `Cargo.lock` every crate by its checksum.
 
 With `IMAGE` and `DIGEST` as [section 1](#1-check-the-image) sets them:
 
 ```sh
-git clone --branch v<version> https://github.com/<owner>/<repo> rebuild && cd rebuild
-docker build --no-cache --platform linux/amd64 --build-arg GIT_COMMIT=$(git rev-parse HEAD) -t bento:rebuilt .
-
-released=$(docker create --platform linux/amd64 "$IMAGE@$DIGEST")
-rebuilt=$(docker create --platform linux/amd64 bento:rebuilt)
-docker cp "$released:/usr/local/bin/bento" ../released
-docker cp "$rebuilt:/usr/local/bin/bento" ../rebuilt
-docker rm "$released" "$rebuilt"
-cmp ../released ../rebuilt && echo "The program is what this source makes"
+cd "$(mktemp -d)" &&
+  git clone --branch v<version> https://github.com/<owner>/<repo> source &&
+  docker build --no-cache --platform linux/amd64 \
+    --build-arg GIT_COMMIT=$(git -C source rev-parse HEAD) -t bento:rebuilt source &&
+  released=$(docker create --platform linux/amd64 "$IMAGE@$DIGEST") &&
+  rebuilt=$(docker create --platform linux/amd64 bento:rebuilt) &&
+  docker cp "$released:/usr/local/bin/bento" released &&
+  docker cp "$rebuilt:/usr/local/bin/bento" rebuilt &&
+  cmp released rebuilt && echo "The program is what this source makes"
 ```
 
+- **What it says.** Only the last line says that the two are the same. When `cmp` says that they `differ`, check that you built the commit that the provenance names, with `git -C source rev-parse HEAD`. If you did, don't run the image, and report it as [SECURITY.md](../../SECURITY.md) says. After any other error, nothing was compared.
 - **Compare the programs, not the images.** An image also records when it was made, so the digests of two are never the same.
 - **`--no-cache` starts from nothing,** without the crates that an earlier build compiled, which the Dockerfile keeps between builds.
+- **It leaves** the folder that it made, two stopped containers, which `docker rm "$released" "$rebuilt"` takes away, and the image `bento:rebuilt`.
 - **It takes time:** 7 to 8 minutes on 4 cores. A release is built for amd64, which a machine of another kind emulates, and that takes longer (Not measured).
 
 **Checked** on 2026-12-25, with Docker 29.10.2 on Linux, on amd64:
 
-- **The same program twice:** two builds of `d3aa5fb` from nothing, 20 minutes apart, made the same one, SHA-256 `d243ef7fd80046f27ac6bb5a421f2f038530504dfb75b226eb424889e18798ce`. The commands above said so, and named the first byte that differs once one was changed.
-- **0.3.0:** its source makes a program whose SHA-256 is `df7e256d9adca6468c700b8ffd68605fcc72e51c6c17e73a06af8cffac76d09e`.
+- **The same program twice:** two builds of `d3aa5fb` from nothing, 20 minutes apart, made the same one, SHA-256 `d243ef7fd80046f27ac6bb5a421f2f038530504dfb75b226eb424889e18798ce`: `cmp` found no difference.
+- **The commands above,** in bash, on small images in place of Bento's: they said that the same program is the same, named the first byte that differs in another, and stopped at a tag and at a digest that were not there.
+- **The template's 0.3.0,** `ddb6b1d`: its source makes a program whose SHA-256 is `df7e256d9adca6468c700b8ffd68605fcc72e51c6c17e73a06af8cffac76d09e`.
 - **NOT RUN:** the comparison with a published image, since the machine could not read the registry's files.

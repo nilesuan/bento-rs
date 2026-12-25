@@ -43,7 +43,7 @@ We agree to restrict the following behaviors in our community. Instances, threat
 
 Tensions can occur between community members even when they are trying their best to collaborate. Not every conflict represents a code of conduct violation, and this Code of Conduct reinforces encouraged behaviors and norms that can help avoid conflicts and minimize harm.
 
-When an incident does occur, it is important to report it promptly. To report a possible violation, write to the maintainer in private, through GitHub's [report form](https://github.com/nilesuan/bento-rs/security/advisories/new): begin its title with "Code of conduct", describe what happened, and leave its other fields as they are. Only the maintainer, and anyone they ask for help with it, can read your report. If it is about the maintainer, or you would rather not go through them, [report it to GitHub](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam), which acts by its own rules.
+When an incident does occur, it is important to report it promptly. To report a possible violation, write to the maintainer in private, through GitHub's [report form](https://github.com/nilesuan/bento-rs/security/advisories/new): begin its title with "Code of conduct", describe what happened, and leave its other fields as they are. Only the maintainer, and whoever they ask for help with it, which may be a coding agent, can read your report. If it is about the maintainer, or you would rather not go through them, [report it to GitHub](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam), which acts by its own rules.
 
 bento-rs has one Community Moderator today, its maintainer ([governance](GOVERNANCE.md#roles)).
 

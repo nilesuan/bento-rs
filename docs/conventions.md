@@ -2,7 +2,7 @@
 
 How code is written here. [architecture.md](architecture.md) covers what goes where; this page covers style.
 
-Rust code follows the [Rust Style Guide](https://doc.rust-lang.org/style-guide/), which `cargo fmt` applies with its default settings, and passes the lints that [clippy](https://doc.rust-lang.org/clippy/) turns on by default, with those that the root `Cargo.toml` adds. CI refuses code that does not. What they leave open is below.
+Rust code follows the [Rust Style Guide](https://doc.rust-lang.org/style-guide/), which `cargo fmt` applies with its default settings, and passes the lints that [clippy](https://doc.rust-lang.org/clippy/) turns on by default, with those that the root `Cargo.toml` adds. CI refuses code of the workspace that does not, which leaves out only the fuzz targets. What they leave open is below.
 
 ## Naming
 

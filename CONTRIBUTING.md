@@ -102,4 +102,4 @@ Decisions that change the architecture, a rule, or the stack get an ADR in [docs
 
 ## License
 
-By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE), and you say that you have the right to license them so: you wrote them, or whoever owns them lets you. [GitHub's terms](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#6-contributions-under-repository-license) ask the same of everyone who adds to a repository that has a license.
+By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE), and you say that you have the right to license them so: you wrote them, by hand or with a coding agent, or whoever owns them lets you. [GitHub's terms](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#6-contributions-under-repository-license) ask the same of everyone who adds to a repository that has a license.

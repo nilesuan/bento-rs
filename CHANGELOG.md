@@ -8,9 +8,9 @@ Projects copy the template rather than depend on it, so they receive no change b
 
 ### Added
 
-- **Who decides, how people treat each other, and why the security should hold, are written down**: [GOVERNANCE.md](GOVERNANCE.md); [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), the Contributor Covenant 3.0; and a [security assurance case](docs/product/assurance-case.md), which takes each promise about security and names the tests and the checks behind it. [Run the image](docs/guides/run-the-image.md#compare-a-release-with-its-source) says how to build a release again and compare: the two programs come out the same, bit for bit.
+- **Who decides, how people treat each other, and why the security should hold, are written down**: [GOVERNANCE.md](GOVERNANCE.md); [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), the Contributor Covenant 3.0; and a [security assurance case](docs/product/assurance-case.md), which takes each promise about security and names the tests and the checks behind it. [Run the image](docs/guides/run-the-image.md#compare-a-release-with-its-source) says how to build a release again, and compare its program with the published one. Two builds of one commit, on one machine, came out the same, bit for bit; nobody has compared one with a published image yet.
 
-  Nothing in the binary changes. A project that takes these pages writes a GOVERNANCE.md of its own, and says who receives its reports ([make it yours](docs/guides/new-project.md#5-make-it-yours)).
+  Nothing in the binary changes but the text of one error. A project that takes these pages writes a GOVERNANCE.md of its own, and says who receives its reports ([make it yours](docs/guides/new-project.md#5-make-it-yours)).
 
 ### Changed
 

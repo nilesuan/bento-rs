@@ -5,7 +5,7 @@
 | Document ID | DOC-22 |
 | Product or service | bento-rs, the Rust API template: how coding agents change it |
 | Owner | Maintainer |
-| Reviewers | Maintainer, in pull request review |
+| Reviewers | Coding agents that did not write the change, in pull request review ([review policy](#review-policy)) |
 | Status | Draft |
 | Version | 0.1 |
 | Last reviewed | 2026-12-25 |
@@ -16,7 +16,7 @@ This record combines three of the handbook's templates for a one-maintainer repo
 
 ## Scope and authorization
 
-- **What agents do here:** implement the changes the maintainer asks for. That covers code, tests and documentation, commits, pushes to feature branches, and pull requests. Every pull request of the stack, listed in the [delivery plan](delivery-plan.md#ordered-work), was written this way. Since 2026-12-23, it covers their review and their merge too, as the maintainer decided that day, while CodeRabbit is paused ([status](status.md#boundary-decision-and-updates)). Until then, the maintainer merged every change.
+- **What agents do here:** implement the changes the maintainer asks for. That covers code, tests and documentation, commits, pushes to feature branches, and pull requests. Every pull request of the stack, listed in the [delivery plan](delivery-plan.md#ordered-work), was written this way. Since 2026-12-23, it covers their review and their merge too, as the maintainer decided that day, while CodeRabbit is paused ([status](status.md#boundary-decision-and-updates)). Before, 148 pull requests merged: 88 through the maintainer's account, which agents use too, and 60 by CodeRabbit, from 2026-12-05 to 2026-12-17.
 - **Accountable operator:** Maintainer, who decides what is worked on and what is released, and answers for what agents do.
 - **Identities:**
   - Agents run on the maintainer's machine, and since 2026-12-15 also in containers of their own in the cloud, which hold a copy of the repository.
@@ -44,9 +44,9 @@ Standing authorization covers the routine work. Anything beyond it needs a new d
 | Commit | Feature branches only; Conventional Commits | The local Git configuration | Standing | The history |
 | Push, and open pull requests | Feature branches, each based on `main`; until the stack merged, on 2026-12-05, each stacked on the one before | The maintainer's account | Standing; each pull request says what it is based on | Every pull request |
 | Look things up outside | Public documentation and registries, with generic clients and no personal details | Instruction only | Standing | Sources cited in ADRs and pull requests |
-| Merge a pull request, squashed | Every required check has passed on its last commit, and a reviewer that has not seen the author's reasoning has read that commit, and found nothing that must be fixed first ([review policy](#review-policy)) | The checks: the `main` ruleset, which refuses the merge without them, and which nobody may bypass since 2026-12-25. The review: instruction only | Standing, since 2026-12-23. The maintainer, for a change to `release.yml` or to how images are signed, and for one whose risk the agent rates high | The pull request: its checks, its review and its merge |
+| Merge a pull request, squashed | Every required check has passed on its last commit, and a reviewer that has not seen the author's reasoning has read that commit, and found nothing that must be fixed first ([review policy](#review-policy)) | The checks: the `main` ruleset, which refuses the merge without them, and which nobody may bypass since 2026-12-25. The review: instruction only | Standing, since 2026-12-23. The maintainer, for what [waits for them](../../GOVERNANCE.md#how-decisions-are-made), such as a change to how releases are built and signed, or one whose risk the agent rates high | The pull request: its checks, its review and its merge |
 | Push to `main`, force a push, or push a version tag | Not allowed, unless the maintainer asks for that step | `main`: its ruleset refuses a force push, and a commit that has not passed the checks. A tag: instruction only | The maintainer, alone | The history |
-| Change the repository's settings | Not allowed | Instruction only | The maintainer, alone | None |
+| Change the repository's settings | Not allowed, unless the maintainer asks for that step, as on 2026-12-25, when an agent took the bypass out of `main`'s ruleset | Instruction only | The maintainer, alone | [Status](status.md) |
 | Dismiss a CodeQL alert in code compiled only for tests | A `#[cfg(test)]` module, a module declared only under `#[cfg(test)]`, or a file under a crate's `tests/`; reason `used in tests`, and a comment that names the test and explains why the value is not a real secret ([.github/AGENTS.md](../../.github/AGENTS.md)). Alerts in shipped code must be fixed and cannot be dismissed. Any other dismissal requires the maintainer's agreement | The GitHub CLI's credentials; instruction only | Standing, since the maintainer decided on 2026-12-09 (#106) | The alert's dismissal, with its reason and comment |
 | Publish a release, an advisory or an image, or send personal details anywhere | Not allowed unless the maintainer asks | Instruction only | The maintainer, explicitly | None |
 | Deploy | N/A: nothing is deployed | None | None | None |
@@ -76,7 +76,7 @@ Shell commands, scripts and subagents are alternate routes to every action above
 
 ## Decision binding
 
-Each request becomes a pull request, whose description states what changed, why, how it was tested, what it is based on, and who reviewed it at which commit. The review and the checks are of one commit, and the merge names it, so GitHub refuses the merge once another commit is there: that one needs the checks and the review again. What an agent may not decide, it asks the maintainer ([governance](../../GOVERNANCE.md#how-decisions-are-made)).
+Each request becomes a pull request, whose description is to say what changed, why, how it was tested, what it is based on, and who reviewed it at which commit. The review and the checks are of one commit. The agent names it when it merges, so that GitHub refuses the merge once another commit is there: that one needs the checks and the review again. These are instructions, and not each pull request kept to them ([adoption evidence](#adoption-evidence)). What an agent may not decide, it asks the maintainer ([governance](../../GOVERNANCE.md#how-decisions-are-made)).
 
 ## Verification and recovery
 
@@ -126,12 +126,14 @@ None.
   - A defect is fixed in the pull request that introduced it while that is open, and once it is on `main`, in a pull request of its own. Until the stack merged, on 2026-12-05, such a fix was carried up the stack.
   - An unrelated fix goes in a pull request of its own, as #7 and #9 did.
   - After a fix, the agent reruns the checks, and the change is reviewed again.
-- **Who reviews:** an agent that did not write the change, and is given the code and not the author's reasoning. A finding of Major or Critical severity that holds is fixed before the merge. The pull request records what was found, at which commit, and what was done. The same kind of agent writes and reviews, so this is no independent review.
+- **Who reviews:** an agent that did not write the change, and is given the code and not the author's reasoning. A finding of Major or Critical severity that holds is fixed before the merge. The pull request is to record what was found, at which commit, and what was done. The same kind of agent writes and reviews, so this is no independent review.
 - **Who decides:** the maintainer, on what the [action matrix](#action-matrix) keeps for them. For the rest, the checks and the review do. An agent's summary, score or statement that something is done is not evidence that a test passed.
 
 ## Adoption evidence
 
 An agent wrote every pull request of the stack ([delivery plan](delivery-plan.md#ordered-work)), and #34 to #47 after it, as their descriptions say. Each one's CI run is on the pull request, and the [test report](test-report.md#ci-runs-of-the-stack) lists the stack's; since the stack, it lists each one's run on `main` too ([test report](test-report.md#ci-runs-on-main-since-the-stack)). The review of #1 led to the fixes of #32. The security review of 2026-12-11 and 2026-12-12 found four high vulnerabilities in what agents had written, and later reviews found more ([vulnerability register](maintenance-plan.md#vulnerability-and-security-operations-loop)). No throughput, cost or rework is measured, and the handbook's adoption scorecard has not been used. The [assumptions log](assumptions.md) records the belief behind this way of working (ASM-03) and how to test it.
+
+Since agents review and merge, 101 pull requests have merged, up to #404 on 2026-12-25. Not each one records a review by an agent that did not write it: #318 and #333, which change documents alone, had their author's; #359, #361, #363 and #368 say only that one would follow; and #315 and #397 name none. Whether the others' records are right was not checked.
 
 ## Completion check
 
