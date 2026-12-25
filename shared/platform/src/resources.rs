@@ -92,6 +92,19 @@ pub enum ResourceError {
         variable: String,
         cause: Box<dyn StdError + Send + Sync>,
     },
+    /// Nothing went to a server off this machine without that proof, unless
+    /// the URL or `PGSSLMODE` said that it may (ADR 0135).
+    #[error(
+        "{variable} names a server that did not prove over TLS who it is: {cause}. For a \
+         certificate that an authority of your own signed, add \
+         sslmode=verify-full&sslrootcert=<its file> to the URL. On a network that you trust \
+         with the password and the data, sslmode=require takes any certificate, and \
+         sslmode=disable a server without TLS"
+    )]
+    Unproven {
+        variable: String,
+        cause: Box<dyn StdError + Send + Sync>,
+    },
     /// See [`Lending::MixedStatements`].
     #[error(
         "the connection pooler at {0} does not keep its clients' prepared statements apart by \
@@ -122,10 +135,11 @@ pub enum ResourceError {
 
 impl Resources {
     /// Sets up every module's database and cache, then checks that every
-    /// database answers, and runs transactions at `READ COMMITTED` by
-    /// default, and that no connection pooler in front of one could mix up its
-    /// clients' statements, or, where this process `migrates`, stands in the
-    /// way of that. Caches are not checked: see
+    /// database answers, proves who it is where it must ([`database::pool`]),
+    /// and runs transactions at `READ COMMITTED` by default, and that no
+    /// connection pooler in front of one could mix up its clients'
+    /// statements, or, where this process `migrates`, stands in the way of
+    /// that. Caches are not checked: see
     /// [`check_caches`](Self::check_caches).
     pub async fn connect(config: &Config, migrates: bool) -> Result<Self, ResourceError> {
         let resources = Self::new(config)?;
@@ -139,9 +153,16 @@ impl Resources {
                 .map(|module| &module.database.writer);
             let migrated = writers.find(|writer| migrates && writer.endpoint.url == endpoint.url);
 
-            let (lending, isolation) = database::lending(pool)
-                .await
-                .map_err(|err| unavailable(variable, err))?;
+            let (lending, isolation) = database::lending(pool).await.map_err(|err| {
+                if database::failed_over_tls(&err) {
+                    ResourceError::Unproven {
+                        variable: variable.clone(),
+                        cause: err.into(),
+                    }
+                } else {
+                    unavailable(variable, err)
+                }
+            })?;
             match (lending, migrated) {
                 (Lending::MixedStatements, _) => {
                     return Err(ResourceError::MixesStatements(variable.clone()));
@@ -392,6 +413,11 @@ fn unavailable(variable: &str, err: impl StdError + Send + Sync + 'static) -> Re
 
 #[cfg(test)]
 mod tests {
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpListener,
+    };
+
     use crate::{
         cache::tests::{FakeServer, as_a_primary, on_a_busy_runtime},
         testing::pooler::{Lend, Names, pooler},
@@ -563,6 +589,48 @@ mod tests {
             refusal.starts_with("the server at DATABASE_URL does not answer"),
             "{refusal}"
         );
+    }
+
+    /// A server that tells each client that it offers no TLS, for as long as
+    /// the runtime runs, and its port.
+    async fn without_tls() -> u16 {
+        let server = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+        let port = server.local_addr().expect("its address").port();
+        tokio::spawn(async move {
+            loop {
+                let (mut client, _) = server.accept().await.expect("a client");
+                let mut asked = [0; 8];
+                if client.read_exact(&mut asked).await.is_ok() {
+                    // The client has hung up by the next read.
+                    let _ = client.write_all(b"N").await;
+                }
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_prove_who_it_is_stops_the_start() {
+        let port = without_tls().await;
+        let url = format!("postgres://bento:password@db.example.com:{port}/app?hostaddr=127.0.0.1");
+
+        let refusal = refusal(&[("DATABASE_URL", &url)], false)
+            .await
+            .expect("no TLS");
+
+        assert!(
+            refusal
+                .starts_with("DATABASE_URL names a server that did not prove over TLS who it is: "),
+            "{refusal}"
+        );
+        for advice in [
+            "sslmode=verify-full&sslrootcert=",
+            "sslmode=require",
+            "sslmode=disable",
+        ] {
+            assert!(refusal.contains(advice), "{refusal}");
+        }
+        assert!(!refusal.contains("password@"), "{refusal}");
     }
 
     #[tokio::test]
