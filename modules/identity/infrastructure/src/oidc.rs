@@ -1457,7 +1457,7 @@ mod tests {
     /// without an id. A token signed with it is then an internal error, as
     /// one signed with a key that the server does not have is while the
     /// keys cannot be fetched: the provider may sign with one of those that
-    /// cannot be read. Before #399's review, the old keys were kept.
+    /// cannot be read. Before #399, the old keys were kept.
     #[tokio::test]
     async fn a_key_withdrawn_while_the_new_ones_cannot_be_read_stops_working() {
         let mut without_an_id = rsa_key(RS256_MODULUS);
@@ -1467,7 +1467,7 @@ mod tests {
             .remove("kid");
         let mut misread = rsa_key(RS256_MODULUS);
         misread["n"] = json!(format!("{}==", RS256_MODULUS.concat()));
-        let mut still_taken = Vec::new();
+        let mut not_an_internal_error = Vec::new();
         for (case, new_key) in [
             (
                 "ML-DSA",
@@ -1490,11 +1490,13 @@ mod tests {
             provider.withdraw_every_key();
             provider.publish(new_key);
 
-            if tokens.verify(&token).await.is_ok() {
-                still_taken.push(case);
+            match tokens.verify(&token).await {
+                Err(_) => {}
+                Ok(Some(_)) => not_an_internal_error.push((case, "taken")),
+                Ok(None) => not_an_internal_error.push((case, "refused")),
             }
         }
-        assert_eq!(still_taken, Vec::<&str>::new());
+        assert_eq!(not_an_internal_error, Vec::<(&str, &str)>::new());
     }
 
     /// A provider that withdraws its last key for signatures, and publishes
