@@ -3,8 +3,11 @@
 //! Every operator in a block must hold, and every key under an operator. A
 //! key holds when the request's value matches any of the policy's values
 //! (negated operators: none of them). `ForAnyValue:` and `ForAllValues:`
-//! say how a multivalued key is tested, and an `IfExists` suffix makes the
-//! condition hold when the request lacks the key. These are IAM's rules.
+//! say how a multivalued key is tested. When the request lacks the key, the
+//! condition holds with an `IfExists` suffix, with `ForAllValues:`, with a
+//! negated operator and no prefix, and with `Null` and `true`, and with
+//! nothing else. A policy's value with a variable that the request lacks
+//! matches nothing. These are IAM's rules.
 
 use std::{cmp::Ordering, net::IpAddr};
 
@@ -155,14 +158,12 @@ impl Condition {
                     None => self.operator.negated,
                 };
         };
-        let Some(expected) = self
+        // A value with a variable that the request lacks matches nothing.
+        let expected: Vec<Resolved> = self
             .values
             .iter()
-            .map(|value| value.resolve(context))
-            .collect::<Option<Vec<Resolved>>>()
-        else {
-            return false;
-        };
+            .filter_map(|value| value.resolve(context))
+            .collect();
         let one = |actual: &String| {
             let matched = expected
                 .iter()
@@ -725,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_key_fails_positive_operators_and_passes_negated_ones() {
+    fn which_conditions_hold_without_their_key() {
         let empty = Context::new();
 
         assert!(!holds(
@@ -752,8 +753,23 @@ mod tests {
             json!({ "ForAnyValue:StringEquals": { "principal:Role": "admin" } }),
             &empty
         ));
+        assert!(
+            !holds(
+                json!({ "ForAnyValue:StringNotEquals": { "principal:Role": "admin" } }),
+                &empty
+            ),
+            "no value is there that could differ"
+        );
         assert!(holds(
             json!({ "ForAllValues:StringEquals": { "principal:Role": "admin" } }),
+            &empty
+        ));
+        assert!(holds(
+            json!({ "ForAllValues:StringNotEquals": { "principal:Role": "admin" } }),
+            &empty
+        ));
+        assert!(holds(
+            json!({ "ForAnyValue:StringEqualsIfExists": { "principal:Role": "admin" } }),
             &empty
         ));
     }
@@ -788,13 +804,16 @@ mod tests {
     fn variables_in_values() {
         let mut request = context(&[("orders:CustomerId", &["42"])]);
         let own = json!({ "StringEquals": { "orders:CustomerId": "${principal:Id}" } });
+        let of_others = json!({ "StringNotEquals": { "orders:CustomerId": "${principal:Id}" } });
 
         assert!(
             !holds(own.clone(), &request),
-            "unresolved variables never hold"
+            "nothing equals a value that is not there"
         );
+        assert!(holds(of_others.clone(), &request));
         request.set("principal:Id", vec!["42".to_owned()]);
         assert!(holds(own, &request));
+        assert!(!holds(of_others, &request));
     }
 
     #[test]

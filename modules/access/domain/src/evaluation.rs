@@ -215,4 +215,38 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn a_deny_of_what_is_not_the_callers_own_stops_anonymous_callers_too() {
+        let policies = [
+            policy(
+                "Everything",
+                json!({ "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*" }] }),
+            ),
+            policy(
+                "NotOfOthers",
+                json!({ "Statement": [{
+                    "Effect": "Deny",
+                    "Action": "orders:*",
+                    "Resource": "*",
+                    "Condition": { "StringNotEquals": { "orders:CustomerId": "${principal:Id}" } }
+                }] }),
+            ),
+        ];
+        let denied = |context: &Context| {
+            let verdict = evaluate(
+                &policies,
+                "orders:GetOrder",
+                "urn:bento::orders:order/1",
+                context,
+            );
+            matches!(verdict, Verdict::Denied { .. })
+        };
+        let mut anonymous = Context::new();
+        anonymous.set("orders:CustomerId", vec!["ada".to_owned()]);
+
+        assert!(!denied(&context("ada")));
+        assert!(denied(&context("bob")));
+        assert!(denied(&anonymous));
+    }
 }

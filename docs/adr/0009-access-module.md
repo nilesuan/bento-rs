@@ -7,6 +7,7 @@
 - Amended by [0033](0033-who-authorizes.md): a use case asks before it returns or changes anything, and identity's flows that prove who is calling take no actor
 - Amended by [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md): `bento grant-role` takes the user's id, and refuses an address
 - Amended by [0129](0129-let-seed-act-as-the-users-it-creates.md): the command line acts as the system, or as a user that it has just created
+- Amended by [0140](0140-follow-iam-in-a-deny-whose-variable-has-no-value.md): what a statement does when the request has no value for its variable
 
 ## Context
 
