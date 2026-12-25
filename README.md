@@ -1,9 +1,9 @@
-<h1 align="center">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
     <img src="docs/assets/hero-light.svg" width="100%" alt="bento-rs: your next Rust API, neatly packed">
   </picture>
-</h1>
+</p>
 
 <p align="center">
   <b>A Rust API boilerplate: a modular monolith that serves REST and GraphQL from one binary.</b><br>
@@ -117,7 +117,7 @@ Around them, you also get:
 
 ## Quick start
 
-You need [Rust](https://rustup.rs) and Docker.
+You need [Rust](https://rustup.rs) and Docker. The first build takes a few minutes.
 
 ```sh
 git clone https://github.com/nilesuan/bento-rs && cd bento-rs
