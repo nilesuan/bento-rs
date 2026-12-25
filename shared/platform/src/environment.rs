@@ -112,8 +112,9 @@ impl ProjectSettings {
 }
 
 /// A setting of the project's that is missing or wrong. It names the
-/// variable, and never holds its value, which may be a secret: the reason is
-/// what the value's type says of it.
+/// variable, and leaves out its value, which may be a secret. The reason is
+/// the error of the type that the value is read as, so where that type is
+/// the project's own, its error must not repeat the value either.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SettingError {
     #[error("missing required environment variable {0}")]

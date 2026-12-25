@@ -25,7 +25,7 @@
 //! - `set-rollout <feature> '<rollout>'` sets who a feature is on for
 //!   ([`SetRollout`]). It never migrates either.
 //! - `seed` fills an empty development database with an admin, some
-//!   customers and what the project's modules add ([`seed`]).
+//!   customers and what the project's modules add ([`seed()`]).
 //!   `SEED_PASSWORD` is the password of each account.
 //!
 //! The wiring lives in `modules.rs`, so that tests build the same app. This
