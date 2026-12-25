@@ -1032,7 +1032,7 @@ mod tests {
     mod postgres {
         use std::{
             num::NonZeroU32,
-            sync::atomic::{AtomicBool, Ordering},
+            sync::atomic::{AtomicBool, AtomicU64, Ordering},
         };
 
         use sqlx::{AssertSqlSafe, Connection, PgConnection, postgres::PgPoolOptions};
@@ -1469,16 +1469,39 @@ mod tests {
         /// Waits until each connection of `pool` is idle: one given back goes
         /// back in a task of sqlx's. Fails after 2 seconds.
         async fn idle(pool: &PgPool) {
+            idle_but(pool, 0).await;
+        }
+
+        /// Waits until each connection of `pool` but `busy` of them is idle.
+        /// Fails after 2 seconds.
+        async fn idle_but(pool: &PgPool, busy: u32) {
             let deadline = Instant::now() + Duration::from_secs(2);
-            while u32::try_from(pool.num_idle()).ok() != Some(pool.size()) {
+            while u32::try_from(pool.num_idle()).ok().map(|idle| idle + busy) != Some(pool.size()) {
                 assert!(
                     Instant::now() < deadline,
-                    "{} of the pool's {} connections idle after 2 s",
+                    "{} of the pool's {} connections idle after 2 s, {busy} of them busy",
                     pool.num_idle(),
                     pool.size()
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+        }
+
+        /// How many of `n` requests at once get a connection of `pool` that
+        /// answers, each holding it until all have tried, as the pool lets
+        /// each wait for one.
+        async fn lent_at_once(pool: &PgPool, n: usize) -> usize {
+            let mut tries = JoinSet::new();
+            for _ in 0..n {
+                let pool = pool.clone();
+                tries.spawn(async move {
+                    let mut connection = pool.acquire().await.ok()?;
+                    let answer = sqlx::query("SELECT 1").execute(&mut *connection).await;
+                    answer.ok().map(|_| connection)
+                });
+            }
+            let lent = tries.join_all().await;
+            lent.iter().flatten().count()
         }
 
         /// The keeper tops a pool up to its minimum, in use or not, and
@@ -1599,14 +1622,20 @@ mod tests {
             assert!(replaced(&open), "{first:?}, then {open:?}");
         }
 
-        /// Carries connections to the Postgres at a URL until it is cut:
-        /// then it carries nothing more, either way, and opens no other, but
-        /// holds each open, as a network does that a partition cuts in two.
+        /// Carries connections to the Postgres at a URL until it is cut: then
+        /// those open carry nothing more, either way, ever, though it holds
+        /// each open, as a network does that a partition cuts in two, or a
+        /// failover whose old primary vanished; and a new one waits until it
+        /// heals, then is carried, as to the new primary at the same address.
         /// It ends with the test's runtime.
         struct Relay {
             /// The URL, through the relay.
             url: String,
+            /// Whether new connections wait.
             cut: Arc<AtomicBool>,
+            /// How many times it was cut: a connection opened before the
+            /// last carries nothing more.
+            cuts: Arc<AtomicU64>,
         }
 
         impl Relay {
@@ -1622,21 +1651,24 @@ mod tests {
                 relayed.set_host(Some("127.0.0.1")).expect("a host");
                 relayed.set_port(Some(port)).expect("a port");
                 let cut = Arc::new(AtomicBool::new(false));
-                let cutting = Arc::clone(&cut);
+                let cuts = Arc::new(AtomicU64::new(0));
+                let (cutting, counting) = (Arc::clone(&cut), Arc::clone(&cuts));
                 tokio::spawn(async move {
                     loop {
                         let (client, _) = server.accept().await.expect("a client");
-                        let (cut, postgres) = (Arc::clone(&cutting), postgres.clone());
+                        let (cut, cuts) = (Arc::clone(&cutting), Arc::clone(&counting));
+                        let postgres = postgres.clone();
                         tokio::spawn(async move {
                             held(&cut).await;
+                            let before = cuts.load(Ordering::SeqCst);
                             let postgres = TcpStream::connect(postgres)
                                 .await
                                 .expect("Postgres answers");
                             let (from_client, to_client) = client.into_split();
                             let (from_postgres, to_postgres) = postgres.into_split();
                             tokio::join!(
-                                carry(from_client, to_postgres, &cut),
-                                carry(from_postgres, to_client, &cut),
+                                carry(from_client, to_postgres, &cuts, before),
+                                carry(from_postgres, to_client, &cuts, before),
                             );
                         });
                     }
@@ -1644,26 +1676,40 @@ mod tests {
                 Self {
                     url: relayed.into(),
                     cut,
+                    cuts,
                 }
             }
 
             fn cut(&self) {
-                self.cut.store(true, Ordering::Relaxed);
+                self.cut.store(true, Ordering::SeqCst);
+                self.cuts.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn heal(&self) {
+                self.cut.store(false, Ordering::SeqCst);
             }
         }
 
         /// Waits for as long as the relay is cut.
         async fn held(cut: &AtomicBool) {
-            while cut.load(Ordering::Relaxed) {
+            while cut.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
 
-        /// Carries what `from` sends to `to`, until either end closes.
-        async fn carry(mut from: OwnedReadHalf, mut to: OwnedWriteHalf, cut: &AtomicBool) {
+        /// Carries what `from` sends to `to`, until either end closes, or
+        /// the relay is cut again after `before` cuts: then nothing more.
+        async fn carry(
+            mut from: OwnedReadHalf,
+            mut to: OwnedWriteHalf,
+            cuts: &AtomicU64,
+            before: u64,
+        ) {
             let mut buffer = vec![0; 8192];
             while let Ok(read @ 1..) = from.read(&mut buffer).await {
-                held(cut).await;
+                if cuts.load(Ordering::SeqCst) != before {
+                    std::future::pending::<()>().await;
+                }
                 if to.write_all(&buffer[..read]).await.is_err() {
                     return;
                 }
@@ -1736,6 +1782,60 @@ mod tests {
             assert!(
                 found(&lines) && far_after < Duration::from_secs(7),
                 "the pool cut off closed its 6 within 7 s: after {far_after:?}, {lines:#?}"
+            );
+        }
+
+        /// A pool in use, and short of its minimum, as after a request found
+        /// a connection broken, whose network stops carrying anything, as in
+        /// a partition, or a failover whose old primary vanished, lends each
+        /// of its free places again within 10 seconds of the network
+        /// carrying new connections: what a pass of the keeper took from it
+        /// meanwhile, it closed or gave back, and holds no more (ADR 0136).
+        #[tokio::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_pool_in_use_lends_every_free_place_soon_after_a_partition() {
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+            let far = Relay::to(&url).await;
+            let size = NonZeroU32::new(6).expect("6 is not 0");
+            let pool = database::pool(&far.url, size, 6).expect("a pool");
+            database::open_minimum(&pool, 6)
+                .await
+                .expect("Postgres takes them");
+            idle(&pool).await;
+            // A request that the partition holds up, and a connection gone,
+            // as one that a request found broken.
+            let in_flight = pool.acquire().await.expect("a connection");
+            let broken = pool.acquire().await.expect("a connection");
+            broken.close().await.expect("it closes");
+            idle_but(&pool, 1).await;
+
+            far.cut();
+            keep("DATABASE_URL", &pool, 6, &Failing::default()).await;
+            far.heal();
+            let healed = Instant::now();
+            let keeping = tokio::spawn({
+                let pool = pool.clone();
+                async move {
+                    let short = Failing::default();
+                    loop {
+                        tokio::time::sleep(KEEP_EVERY).await;
+                        keep("DATABASE_URL", &pool, 6, &short).await;
+                    }
+                }
+            });
+            let deadline = healed + Duration::from_secs(10);
+            while (pool.size(), pool.num_idle()) != (6, 5) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let (held, after) = ((pool.size(), pool.num_idle()), healed.elapsed());
+            let lent = lent_at_once(&pool, 5).await;
+            keeping.abort();
+            drop(in_flight);
+
+            assert_eq!(
+                lent, 5,
+                "within 10 s of the network carrying new connections, the pool lends its 5 \
+                 free places at once: it held (size, idle) {held:?} after {after:?}"
             );
         }
 
