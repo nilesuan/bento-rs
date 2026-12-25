@@ -388,3 +388,15 @@ pub const fn commit(value: Option<&'static str>) -> Option<&'static str> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_that_was_given_a_blank_commit_names_none() {
+        assert_eq!(commit(Some("1f3870b")), Some("1f3870b"));
+        assert_eq!(commit(Some("")), None);
+        assert_eq!(commit(None), None);
+    }
+}

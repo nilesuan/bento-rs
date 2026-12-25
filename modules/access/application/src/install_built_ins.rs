@@ -829,6 +829,28 @@ mod tests {
         assert!(harness.policies_of("support").await.is_empty());
     }
 
+    /// A build removes a policy that it retires when its own revision wrote
+    /// it or an earlier one did. One that a later revision ships again stays,
+    /// and the build says so.
+    #[tokio::test]
+    async fn a_policy_that_is_shipped_again_outlives_the_build_that_retired_it() {
+        let policy = "urn:bento::access:policy/ReportsRead";
+        for (written_at, removed) in [(1, true), (2, true), (3, false)] {
+            let harness = Harness::new().await;
+            install(&harness, release(written_at, REPORTS_V1))
+                .execute()
+                .await
+                .unwrap();
+
+            let did = install(&harness, retiring()).execute().await.unwrap();
+
+            let left = harness.policies_of("support").await;
+            assert_eq!(did.removed.contains(&policy.to_owned()), removed, "{did:?}");
+            assert_eq!(did.newer.contains(&policy.to_owned()), !removed, "{did:?}");
+            assert_eq!(left.is_empty(), removed, "at {written_at}: {left:?}");
+        }
+    }
+
     /// A newer build that ships a built-in as an older one did still records
     /// that it wrote it, so that the older one, started again, leaves it.
     #[tokio::test]

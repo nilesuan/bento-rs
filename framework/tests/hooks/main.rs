@@ -260,11 +260,12 @@ async fn a_module_may_seed_in_two_parts() {
     assert_eq!(places.map(|place| place.loans().len()), [customers; 2]);
 }
 
-/// A module that needs another of the project's asks for its contract.
+/// A module that needs another of the project's asks for its contract, and
+/// is given that one of all that are offered.
 #[tokio::test]
 async fn a_module_uses_what_one_listed_before_it_offers() {
-    let program = a_program().module(Loans::default()).module(Counter).build();
-    let app = start(&program).await;
+    let offering = a_program().module(Couriers).module(Loans::default());
+    let app = start(&offering.module(Counter).build()).await;
     let ada = app.sign_up("ada").await;
 
     app.borrow_book(Some(&ada), "Emma").await;
@@ -274,8 +275,13 @@ async fn a_module_uses_what_one_listed_before_it_offers() {
 }
 
 /// The module that sends books by courier, whom it reaches over TLS with
-/// what rustls takes for the process's own cryptography.
+/// what rustls takes for the process's own cryptography, and offers that to
+/// the others.
 struct Couriers;
+
+trait Deliveries: Send + Sync {}
+
+impl Deliveries for Couriers {}
 
 impl Module for Couriers {
     type Query = NoFields;
@@ -288,7 +294,8 @@ impl Module for Couriers {
     async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
         // It panics where the process has set none, since two are compiled in.
         let _client = rustls::ClientConfig::builder();
-        Ok(Parts::new(OpenApiRouter::new(), NoFields(), NoFields()))
+        let parts = Parts::new(OpenApiRouter::new(), NoFields(), NoFields());
+        Ok(parts.contract::<dyn Deliveries>(Arc::new(Self)))
     }
 }
 
