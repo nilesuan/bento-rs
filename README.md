@@ -214,7 +214,7 @@ Come and cook with us, whether you write the code yourself or with an agent. ben
 - **Something is missing?** [Suggest it](https://github.com/nilesuan/bento-rs/issues/new?template=task.yml), or look at [what could come next](docs/architecture.md#not-included-yet).
 - **A typo, or a sentence that lost you?** Send the fix. It needs no issue.
 
-`cargo test` needs no database, and a check that fails says how to fix what it found. [CONTRIBUTING.md](CONTRIBUTING.md) takes you from your first branch to the merge.
+`cargo test` needs no database, and a check that fails says how to fix what it found. [CONTRIBUTING.md](CONTRIBUTING.md) takes you from your first branch to the merge, [GOVERNANCE.md](GOVERNANCE.md) says who decides what, and the [code of conduct](CODE_OF_CONDUCT.md) how we treat each other.
 
 ## Documentation
 
@@ -224,6 +224,7 @@ Come and cook with us, whether you write the code yourself or with an agent. ben
 | [Guides](docs/README.md) | add a module, change the schema, send email, connect an identity provider, run the image |
 | [Conventions](docs/conventions.md) and [testing](docs/testing.md) | write code that fits, and test it at the right level |
 | [Decision records](docs/adr/README.md) | learn why things are the way they are |
+| [Security assurance case](docs/product/assurance-case.md) | see what is promised about security, and why each promise should hold |
 | [Status, plans and risks](docs/product/status.md) | see where the release stands and what comes next |
 | [Changelog](CHANGELOG.md) | see what changed, and what your project should port |
 
