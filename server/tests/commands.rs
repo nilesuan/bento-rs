@@ -233,12 +233,12 @@ mod binary {
         let own = "postgres://nobody@127.0.0.1:1/own";
 
         let stderr = refuses_settings(&[
-            ("FILES_DATABASE_URL", own),
-            ("ORDERS_DATABASE_URL", own),
-            ("ORDERS_DATABASE_MAX_CONNECTIONS", "20"),
+            ("IDENTITY_DATABASE_URL", own),
+            ("USERS_DATABASE_URL", own),
+            ("USERS_DATABASE_MAX_CONNECTIONS", "20"),
         ]);
 
-        let sizes = "10 (DATABASE_MAX_CONNECTIONS) and 20 (ORDERS_DATABASE_MAX_CONNECTIONS)";
+        let sizes = "10 (DATABASE_MAX_CONNECTIONS) and 20 (USERS_DATABASE_MAX_CONNECTIONS)";
         assert!(stderr.contains(sizes), "{stderr}");
         assert!(!stderr.contains(own), "{stderr}");
     }
