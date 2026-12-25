@@ -4,13 +4,12 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use framework::{Host, Manifest, Module, Parts, Seed};
+use framework::{Host, Manifest, Module, Parts, Seed, users::UserDirectory};
 use kernel::{Actor, AppError};
 use orders_api::{OrdersMutation, OrdersQuery};
 use orders_application::{OrdersUseCases, PlaceOrderInput};
 use orders_domain::{ChangeLog, CustomerDirectory, CustomerId, OrderRepository};
 use orders_infrastructure::{CachedCustomerDirectory, InMemoryOrderRepository, PgOrderRepository};
-use users_contracts::UserDirectory;
 
 /// The orders module.
 #[derive(Default)]

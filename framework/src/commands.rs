@@ -1097,9 +1097,155 @@ fn shutdown_signal() -> impl Future<Output = ()> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{process::Command, time::Duration};
+    use std::{
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
 
-    use super::{shutdown_signal, spelled_out};
+    use files_domain::BlobKey;
+    use files_infrastructure::InMemoryBlobStore;
+    use notifications_domain::{Email, EmailAddress, Subject};
+    use notifications_infrastructure::InMemoryMailbox;
+    use utoipa_axum::router::OpenApiRouter;
+
+    use super::*;
+    use crate::{
+        Host, Manifest, Module, NoFields, Parts,
+        testing::{config, program},
+    };
+
+    fn email() -> Email {
+        Email::new(
+            EmailAddress::parse("ada@example.com").expect("an address"),
+            Subject::parse("Hello").expect("a subject"),
+            "Hello, Ada.",
+        )
+    }
+
+    /// A path under a file: nobody can make a directory there, not even
+    /// root.
+    const NOT_A_DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml/files");
+
+    /// It is made only for a command that sends email, with the process's
+    /// environment to read its settings from.
+    #[tokio::test]
+    async fn a_projects_own_email_sender_sends_whatever_the_transport() {
+        let mailbox = InMemoryMailbox::default();
+        let sender = mailbox.clone();
+        let program = program()
+            .email_sender(move |environment| {
+                let sender = sender.clone();
+                async move {
+                    let settings = environment.settings("CARGO");
+                    settings.required::<PathBuf>("MANIFEST_DIR")?;
+                    Ok(Arc::new(sender) as Arc<dyn EmailSender>)
+                }
+            })
+            .build();
+        let config = config(&[("MAIL_TRANSPORT", "log")]).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let sends = email_sender(&program, &config, true).await.unwrap();
+        let sent = sends.send(&email(), deadline).await;
+        let sends_none = email_sender(&program, &config, false).await.unwrap();
+        let refused = sends_none.send(&email(), deadline).await;
+
+        assert!(sent.is_ok(), "{sent:?}");
+        assert_eq!(mailbox.take().len(), 1);
+        assert!(refused.is_err(), "a command that sends no email sent one");
+    }
+
+    #[tokio::test]
+    async fn a_projects_own_sender_that_cannot_be_made_stops_only_what_sends_email() {
+        let program = program()
+            .email_sender(|_| async { bail!("no API key") })
+            .build();
+        let config = config(&[]).unwrap();
+
+        let sends = email_sender(&program, &config, true).await;
+        let sends_none = email_sender(&program, &config, false).await;
+
+        let said = format!("{:#}", sends.err().expect("it has no sender"));
+        assert_eq!(
+            said,
+            "setting up the project's own email sender: no API key"
+        );
+        assert!(sends_none.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_projects_own_file_store_keeps_files_whatever_the_storage() {
+        let store = InMemoryBlobStore::default();
+        let own = store.clone();
+        let program = program()
+            .blob_store(move |_| {
+                let own: Arc<dyn BlobStore> = Arc::new(own.clone());
+                async { Ok(own) }
+            })
+            .build();
+        let local = [
+            ("FILES_STORAGE", "local"),
+            ("FILES_LOCAL_DIR", NOT_A_DIRECTORY),
+        ];
+        let config = config(&local).unwrap();
+        let key = BlobKey::parse("a-file").unwrap();
+
+        let used = blob_store(&program, &config).await.unwrap();
+        used.put(&key, b"ada".to_vec()).await.expect("it is kept");
+
+        let kept = store.get(&key).await.expect("the store answers");
+        assert_eq!(kept.as_deref(), Some(&b"ada"[..]));
+    }
+
+    /// The directory that `serve` and `work` check is then never written.
+    #[tokio::test]
+    async fn a_projects_own_file_store_needs_no_directory() {
+        let local = [
+            ("FILES_STORAGE", "local"),
+            ("FILES_LOCAL_DIR", NOT_A_DIRECTORY),
+        ];
+        let config = config(&local).unwrap();
+        let own = program().blob_store(|_| async { bail!("not asked for yet") });
+
+        let work = async |program: Program| {
+            let stopped = run_with(&program, Command::Work, &config).await;
+            format!("{:#}", stopped.expect_err("nothing answers"))
+        };
+        let without = work(program().build()).await;
+        let with = work(own.build()).await;
+
+        assert!(without.contains("cannot be written"), "{without}");
+        assert!(with.starts_with("connecting to the databases"), "{with}");
+    }
+
+    /// A module that is not built without its key.
+    struct Keyed;
+
+    impl Module for Keyed {
+        type Query = NoFields;
+        type Mutation = NoFields;
+
+        fn manifest(&self) -> Manifest {
+            Manifest::new("keyed")
+        }
+
+        async fn build(&self, host: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+            let _key: String = host.settings("KEYED").required("API_KEY")?;
+            Ok(Parts::new(OpenApiRouter::new(), NoFields(), NoFields()))
+        }
+    }
+
+    #[test]
+    fn listing_the_routes_builds_the_projects_modules_from_their_settings() {
+        let program = program().module(Keyed).build();
+
+        let err = list_routes(&program).expect_err("its key is not set");
+
+        assert_eq!(
+            format!("{err:#}"),
+            "building the keyed module: missing required environment variable KEYED_API_KEY"
+        );
+    }
 
     #[test]
     fn an_address_that_only_looks_like_anothers_is_spelled_out() {
@@ -1118,7 +1264,7 @@ mod tests {
         let shutdown = shutdown_signal();
         // Sent before the first wait: were it listened for only from then,
         // it would end this process.
-        let sent = Command::new("kill")
+        let sent = std::process::Command::new("kill")
             .args(["-TERM", &std::process::id().to_string()])
             .status()
             .expect("kill runs");

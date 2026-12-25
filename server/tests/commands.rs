@@ -83,7 +83,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{Arc, Mutex, mpsc},
@@ -329,6 +329,26 @@ mod binary {
             assert!(stderr.contains(&usage), "{command}: {stderr}");
             assert!(output.stdout.is_empty(), "{command} printed something");
         }
+    }
+
+    /// As where an image calls it something else.
+    #[test]
+    fn a_message_that_names_a_command_calls_the_program_what_it_was_started_by() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        let shop = dir.path().join("shop");
+        symlink(env!("CARGO_BIN_EXE_bento"), &shop).expect("a link to the binary");
+
+        let output = Command::new(&shop)
+            .env_clear()
+            .current_dir(dir.path())
+            .args(["migrate", "--status"])
+            .output()
+            .expect("the binary runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        let usage = "usage: shop migrate (to list the migrations instead: shop migrations)";
+        assert!(stderr.contains(usage), "{stderr}");
     }
 
     #[test]

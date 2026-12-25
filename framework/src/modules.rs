@@ -917,6 +917,7 @@ impl Program {
                 notifier: notifier.clone(),
                 web_url: settings.web_url.clone(),
                 environment: settings.environment.clone(),
+                contracts: Vec::new(),
             })
         };
         let (plugged, project) = self.project.build(&hosts).await?;
@@ -1146,7 +1147,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::testing::program;
+    use crate::testing::{config, program};
 
     /// A step of the erasure that never returns.
     struct Stalled;
@@ -1224,14 +1225,7 @@ mod tests {
     /// The settings that `Settings::from_config` makes of an environment
     /// that holds `vars` and a database URL.
     fn settings_of(vars: &[(&str, &str)]) -> anyhow::Result<Settings> {
-        let program = program().build();
-        let (name, modules) = (program.service().name, program.module_names());
-        let config = Config::from_lookup(name, &modules, |name| {
-            let set = vars.iter().find(|(var, _)| *var == name);
-            set.map(|(_, value)| (*value).to_owned())
-                .or_else(|| (name == "DATABASE_URL").then(|| "postgres://localhost/my_api".into()))
-        })?;
-        Settings::from_config(&config)
+        Settings::from_config(&config(vars)?)
     }
 
     /// The limits on attempts of an environment that holds `vars`.

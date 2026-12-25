@@ -30,10 +30,10 @@ impl SetRollout {
     }
 
     /// Reads what follows `set-rollout` on `program`'s command line. The
-    /// rollout is
-    /// the API's own body, so that both refuse the same mistakes: a misspelt
-    /// field would otherwise turn the feature off. So would an empty
-    /// argument, as an unset variable leaves in a script, but it is no JSON.
+    /// rollout is the API's own body, so that both refuse the same mistakes:
+    /// a misspelt field would otherwise turn the feature off. So would an
+    /// empty argument, as an unset variable leaves in a script, but it is no
+    /// JSON.
     pub fn from_args(
         program: &str,
         args: impl IntoIterator<Item = String>,

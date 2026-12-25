@@ -64,7 +64,10 @@ pub use modules::{
     check_revocation_script,
 };
 pub use openapi::{OPENAPI_PATH, openapi, openapi_json};
-pub use platform::telemetry::Service;
+pub use platform::{
+    environment::{Environment, ProjectSettings},
+    telemetry::Service,
+};
 pub use pools::report_pools;
 pub use program::{Bento, MailerHost, Program, commit};
 pub use rate_limits::{
@@ -76,3 +79,31 @@ pub use routes::routes;
 pub use seed::seed;
 pub use serve::{ConnectionLimits, serve};
 pub use set_rollout::SetRollout;
+
+/// What a project may use of the users module: its contract, which
+/// [`Host::users`] answers.
+pub mod users {
+    pub use users_contracts::{UserDirectory, UserSummary};
+}
+
+/// What a project may use of the notifications module: its contract, which
+/// [`Host::notifier`] answers, and the port that [`Bento::email_sender`]
+/// takes.
+pub mod notifications {
+    pub use notifications_contracts::{EmailMessage, Notifier};
+    pub use notifications_domain::{
+        DeliveryError, DeliveryErrorKind, Email, EmailAddress, EmailSender, SenderRefusal, Subject,
+    };
+}
+
+/// What a project may use of the files module: the port that
+/// [`Bento::blob_store`] takes.
+pub mod files {
+    pub use files_domain::{BlobKey, BlobStore};
+}
+
+/// What a project may use of the identity module: the port that
+/// [`Bento::identity_mailer`] takes.
+pub mod identity {
+    pub use identity_domain::{Account, IdentityMailer, SecretToken};
+}

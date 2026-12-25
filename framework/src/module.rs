@@ -6,9 +6,14 @@
 //! with the adapters that suit the [`Host`], into the [`Parts`] that the
 //! framework then treats as it does those of its own modules.
 
-use std::{borrow::Cow, num::NonZeroU32, sync::Arc};
+use std::{
+    any::{Any, type_name},
+    borrow::Cow,
+    num::NonZeroU32,
+    sync::Arc,
+};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, bail};
 use async_graphql::{MergedObject, ObjectType, TypeName};
 use kernel::{
     Actor, AppError, Authorizer, ChangeRecords, Clock, Feature, FeatureFlags, JobHandler, JobKind,
@@ -106,8 +111,8 @@ impl Manifest {
 }
 
 /// What the framework gives a module to build itself with. Other modules
-/// are there as ports alone: a module that needs one declares a port in its
-/// own words, and its wiring answers it with what is here.
+/// are there as contracts alone: a module that needs one declares a port in
+/// its own words, and its wiring answers it, in a bridge, with what is here.
 #[non_exhaustive]
 pub struct Host {
     /// The database that holds the module's schema: its own, where
@@ -132,9 +137,33 @@ pub struct Host {
     /// The web app that a link in an email points to (`APP_WEB_URL`).
     pub web_url: String,
     pub(crate) environment: Environment,
+    /// Those of the project's modules that are listed before this one.
+    pub(crate) contracts: Vec<Offer>,
 }
 
 impl Host {
+    /// What another module of the project's offers
+    /// ([`Parts::contract`]), such as
+    /// `host.contract::<dyn InvoiceTotals>()?`: a trait of its `contracts`
+    /// crate. Fails, and stops the program's start, unless a module that is
+    /// listed before this one offers it.
+    pub fn contract<Contract>(&self) -> anyhow::Result<Arc<Contract>>
+    where
+        Contract: ?Sized + Send + Sync + 'static,
+    {
+        self.contracts
+            .iter()
+            .find_map(|offer| offer.contract.downcast_ref::<Arc<Contract>>())
+            .cloned()
+            .with_context(|| {
+                format!(
+                    "no module that is listed before this one offers {}: list the one that does \
+                     first",
+                    type_name::<Contract>()
+                )
+            })
+    }
+
     /// The settings whose names start with `prefix` and an underscore: with
     /// `ORDERS`, `ORDERS_PAGE_SIZE` and the like. Return the error of one
     /// that is missing or wrong from [`Module::build`]: it names the
@@ -167,6 +196,23 @@ struct Plugs {
     change_records: Option<Arc<dyn ChangeRecords>>,
     sweeps: Vec<(&'static str, Arc<dyn Sweep>)>,
     seed: Option<Arc<dyn Seed>>,
+    contracts: Vec<Offer>,
+}
+
+/// What a module offers the project's others.
+#[derive(Clone)]
+pub(crate) struct Offer {
+    /// The trait, as an error names it.
+    name: &'static str,
+    /// An `Arc` of what implements it, `Arc<dyn InvoiceTotals>`.
+    contract: Arc<dyn Any + Send + Sync>,
+}
+
+impl Offer {
+    /// Whether both are of the same trait.
+    fn is_as(&self, other: &Self) -> bool {
+        (*self.contract).type_id() == (*other.contract).type_id()
+    }
 }
 
 /// The handlers of some of a module's kinds of job, and how many of their
@@ -242,6 +288,21 @@ impl<Query, Mutation> Parts<Query, Mutation> {
     /// (ADR 0129).
     pub fn seed(mut self, seed: Arc<dyn Seed>) -> Self {
         self.plugs.seed = Some(seed);
+        self
+    }
+
+    /// Offers the modules listed after this one a trait of the module's
+    /// `contracts` crate, which they ask for by it ([`Host::contract`]):
+    /// `parts.contract::<dyn InvoiceTotals>(totals)`. One module, at most,
+    /// may offer it.
+    pub fn contract<Contract>(mut self, contract: Arc<Contract>) -> Self
+    where
+        Contract: ?Sized + Send + Sync + 'static,
+    {
+        self.plugs.contracts.push(Offer {
+            name: type_name::<Contract>(),
+            contract: Arc::new(contract),
+        });
         self
     }
 }
@@ -410,11 +471,26 @@ impl<L: List, M: Module> List for (L, M) {
     ) -> anyhow::Result<(Self::Query, Self::Mutation)> {
         let (query, mutation) = self.0.build(hosts, built).await?;
         let module = self.1.manifest().name;
+        let offered: Vec<Offer> = built
+            .iter()
+            .flat_map(|before| before.plugs.contracts.iter().cloned())
+            .collect();
+        let host = Host {
+            contracts: offered.clone(),
+            ..hosts(module)?
+        };
         let parts = self
             .1
-            .build(hosts(module)?)
+            .build(host)
             .await
             .with_context(|| format!("building the {module} module"))?;
+        let mut offers = parts.plugs.contracts.iter();
+        if let Some(twice) = offers.find(|offer| offered.iter().any(|before| before.is_as(offer))) {
+            bail!(
+                "the {module} module offers {}, which a module listed before it offers too",
+                twice.name
+            );
+        }
         built.push(Built {
             module,
             fields: Fields::of::<M::Query, M::Mutation>(),

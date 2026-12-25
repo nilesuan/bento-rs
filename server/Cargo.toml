@@ -21,7 +21,6 @@ orders-api.workspace = true
 orders-application.workspace = true
 orders-domain.workspace = true
 orders-infrastructure.workspace = true
-users-contracts.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 
@@ -45,6 +44,7 @@ notifications-domain.workspace = true
 notifications-infrastructure.workspace = true
 platform = { workspace = true, features = ["testing"] }
 users-application.workspace = true
+users-contracts.workspace = true
 users-domain.workspace = true
 users-infrastructure.workspace = true
 async-graphql.workspace = true
