@@ -29,4 +29,4 @@ Where the quiet period could be kept:
 - An event says that its flow had refusals, never how many, nor whose: alert on `identity.attempts.refused`, never on the events.
 - A program that builds the identity use cases more than once, such as once for each transport, gets a quiet period for each, and as many events at most. `framework` builds them once.
 - A project made from the template copies `Attempts`, which now takes the use case's clock, and the calls that build it, in the five use cases that count attempts.
-- The other events that ADR 0133's last consequence names as left alone, which a caller can also cause at will, still log each time.
+- The other events that ADR 0133's last consequence names as left alone, which a caller can also cause at will, still log each time. So does each attempt while the cache server that counts them cannot be reached: the use case fails it closed, with 500, and `web` logs each such failure at ERROR, as it logs every internal error.
