@@ -1711,6 +1711,57 @@ mod tests {
             assert_eq!((held, pool.size()), (0, 0));
         }
 
+        /// A request takes a place that frees up before the keeper does, and
+        /// opens a connection there itself where none is idle. A pass that
+        /// waits for a place behind such requests, in a pool that stays in
+        /// use, gives up while the pool holds its minimum all the same: that
+        /// is no failure (ADR 0136). On one thread, so that the request runs
+        /// only once the test waits.
+        #[tokio::test(flavor = "current_thread")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_pass_that_waits_behind_requests_that_open_what_is_missing_does_not_fail() {
+            use std::{future::poll_fn, pin::pin, task::Poll};
+
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+            let pool = PgPoolOptions::new()
+                .max_connections(2)
+                .acquire_timeout(Duration::from_millis(500))
+                .connect_lazy(&url)
+                .expect("a pool");
+            let held = pool.acquire().await.expect("a connection");
+            let closing = pool.acquire().await.expect("another");
+            // A request that waits for a place, as in a flood.
+            let (opened, opened_rx) = tokio::sync::oneshot::channel();
+            let (done, done_rx) = tokio::sync::oneshot::channel::<()>();
+            let request = tokio::spawn({
+                let pool = pool.clone();
+                async move {
+                    let connection = pool.acquire().await.expect("the place that frees up");
+                    let _ = opened.send(());
+                    let _ = done_rx.await;
+                    drop(connection);
+                }
+            });
+            tokio::task::yield_now().await;
+
+            // As one closes that has lived its time, the request, which
+            // waited first, takes its place; it runs only once this task
+            // waits, so the pass finds the pool short, and waits behind it.
+            closing.close().await.expect("it closes");
+            let mut keeping = pin!(database::open_minimum_closing(&pool, 2));
+            let waits = poll_fn(|context| Poll::Ready(keeping.as_mut().poll(context).is_pending()));
+            assert!(waits.await, "the pass waits for a place");
+            opened_rx.await.expect("the request opened a connection");
+            let (closed, kept) = keeping.await;
+            let size = pool.size();
+            let _ = done.send(());
+            request.await.expect("the request ends");
+            drop(held);
+
+            assert_eq!((closed, size), (0, 2), "the pool held its minimum");
+            assert!(kept.is_ok(), "{kept:?}");
+        }
+
         /// A pass of the keeper on a runtime that a flood keeps busy, whose
         /// tasks wait to run for longer than the pool waits for an answer,
         /// closes no connection that answers: the time of each question

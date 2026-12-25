@@ -396,10 +396,12 @@ impl Retiring {
 /// this holds one place of the pool, for that time at most, and leaves the
 /// others to requests.
 ///
-/// Fails with the first that does not open, or where the pool holds fewer
-/// than `minimum` as it ends, as where connections close, or requests give
-/// them back to be lent again, as fast as it opens others; and says how many
-/// the pool held then.
+/// Fails where the pool holds fewer than `minimum` as it ends, and says how
+/// many it held then: with the error of the first that did not open, or,
+/// where each opened, because connections closed, or requests gave them
+/// back to be lent again, as fast as it opened others. A pass that gave up
+/// waiting for a place, behind requests that then opened what was missing
+/// themselves, does not fail.
 ///
 /// The pool lends an idle connection before it opens one. So, as each
 /// starts to open, this takes the idle ones, and once it has started, asks
@@ -408,8 +410,8 @@ impl Retiring {
 /// however long that takes, requests take the idle ones, as they would
 /// otherwise open their own, and fail where Postgres takes no more
 /// connections, or where a flood leaves no time to open one. Each that it
-/// opens goes back within that time too, or closed: none of them waits on
-/// sqlx's own question without end.
+/// opens goes back within the time that a request waits for a connection,
+/// or is dropped: none of them waits on sqlx's own question without end.
 pub async fn open_minimum(pool: &PgPool, minimum: u32) -> Result<(), (u32, sqlx::Error)> {
     open_minimum_closing(pool, minimum).await.1
 }
@@ -427,15 +429,19 @@ pub(crate) async fn open_minimum_closing(
     closed += answers(&mut asking).await;
     let held = pool.size();
     let opened = match opened {
+        // A request takes a place that frees up before the keeper does, and
+        // opens a connection there itself where none is idle: a pass that
+        // waited behind such requests may give up while the pool holds its
+        // minimum all the same.
+        _ if held >= minimum => Ok(()),
         Err(err) => Err((held, err)),
-        Ok(()) if held < minimum => Err((
+        Ok(()) => Err((
             held,
             sqlx::Error::Io(io::Error::other(
                 "connections closed, or requests gave them back to be lent again, as fast as it \
                  opened others",
             )),
         )),
-        Ok(()) => Ok(()),
     };
     (closed, opened)
 }
