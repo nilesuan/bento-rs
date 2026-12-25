@@ -87,7 +87,7 @@ The server does not start with a previous secret that is shorter than 32 bytes, 
 
 ## 5. Make it yours
 
-- Rewrite `README.md` for your project.
+- Rewrite `README.md` for your project. Take out its OpenSSF Best Practices badge, or point it at an entry of your own on [bestpractices.dev](https://www.bestpractices.dev/): it shows the template's, and `cargo xtask rename` leaves it as it is.
 - In `CONTRIBUTING.md`, say who reviews your pull requests and merges them. Step 7 of its workflow says who does in the template's repository.
 - Check the copyright holder in `LICENSE`, or replace the license.
 - Update the first section of `AGENTS.md` ("What this is") so agents know what the product does. Codex reads 32,768 bytes of the root's and a folder's together: `cargo xtask architecture`, part of `cargo test`, names those that hold more.
