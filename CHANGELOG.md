@@ -45,6 +45,14 @@ Projects copy the template rather than depend on it, so they receive no change b
 
   A project takes the ZAP step of `.github/workflows/dast.yml`.
 
+### Security
+
+- **An identity provider's RSA key shorter than 2048 bits is refused** (#398): with `AUTH_PROVIDER=oidc`, the server accepted tokens signed with any RSA key that the provider publishes, down to 1024 bits, though [RFC 7518](https://www.rfc-editor.org/rfc/rfc7518#section-3.3) requires 2048 or more of each RSA algorithm that it takes. Whoever broke such a key could sign in as any of the provider's users. The server now refuses the tokens signed with a shorter key, and says so in a WARN each time it fetches the keys. The accounts that Bento keeps itself were never concerned: `AUTH_JWT_SECRET`, which signs their tokens, has 256 bits or more.
+
+  **Breaking**, for a deployment whose provider signs with such a key: its tokens stop working, and `bento serve` does not start where the provider publishes no other key. Have the provider sign with a key of 2048 bits or more before the upgrade.
+
+  A project made from an earlier commit copies, from `modules/identity/infrastructure/src/oidc.rs`, `MIN_RSA_BITS`, `Fetched`, `refetch`, `fetch_keys`, `is_long_enough` and `bit_length`, with what they import, and moves `base64` to `[dependencies]` in that crate's `Cargo.toml`. For the tests, it copies `refuses_an_rsa_key_shorter_than_2048_bits`, `a_provider_left_with_a_short_rsa_key_has_withdrawn_the_others`, `keeps_its_keys_when_none_of_the_new_ones_can_be_read` and `counts_the_bits_of_a_number`, with `rsa_key`, `SHORT_KEY_TOKEN` and `SHORT_KEY_MODULUS`, and from `testing.rs`, beside that file, `State::respond` and `withdraw_every_key`.
+
 ## [0.3.0] - 2026-12-25
 
 The fixes for five vulnerabilities, whose advisories are published with this release, GHSA-3pwc-g5qg-chcr, GHSA-5jj8-683x-9c37, GHSA-95h5-w62p-6qjw, GHSA-cwx3-gmf8-v3hc and GHSA-xqv5-5mvh-x7qw, and for KI-37, KI-39, KI-40, KI-42 and KI-44 of the [known issues](docs/product/known-issues.md), each under Security, with every change merged since 0.2.0. The maintainer decided on 2026-12-24 to release them.

@@ -25,10 +25,11 @@ use std::{
 };
 
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use identity_domain::{ExternalClaims, ExternalIdentity, ExternalTokens};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation,
-    jwk::{Jwk, PublicKeyUse},
+    jwk::{AlgorithmParameters, Jwk, PublicKeyUse},
 };
 use kernel::{AppError, Timestamp};
 use reqwest::{Url, header, redirect};
@@ -53,6 +54,10 @@ const ALGORITHMS: &[Algorithm] = &[
     Algorithm::ES384,
     Algorithm::EdDSA,
 ];
+
+/// The least length of an RSA key, as RFC 7518 requires (sections 3.3 and
+/// 3.5): a shorter one could be broken, and tokens forged with it.
+const MIN_RSA_BITS: usize = 2048;
 
 /// How long fetched keys are used before they are fetched again.
 const KEYS_MAX_AGE: Duration = Duration::from_secs(60 * 60);
@@ -146,10 +151,12 @@ struct KeyCache {
     stale: bool,
 }
 
-/// A key set as fetched: how many keys the provider published, and those
-/// that can check signatures.
+/// A key set as fetched: how many keys the provider published, how many of
+/// them could be read, and those that can check signatures, which leave out
+/// the ones that are too short.
 struct Fetched {
     published: usize,
+    read: usize,
     keys: HashMap<String, Key>,
 }
 
@@ -465,13 +472,21 @@ impl OidcTokens {
         };
         let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
         match fetched {
-            Ok((from, Fetched { published, keys })) if published == 0 || !keys.is_empty() => {
+            Ok((
+                from,
+                Fetched {
+                    published,
+                    read,
+                    keys,
+                },
+            )) if published == 0 || read > 0 => {
                 if keys.is_empty() {
                     // No key came from it: until one does, the discovery
                     // document says where they are.
                     tracing::warn!(
                         %url,
-                        "the identity provider published no keys; every token is refused until it does"
+                        "the identity provider published no keys that can be used; every token is \
+                         refused until it does"
                     );
                 } else {
                     // Keys came from it: it is where they are from now on.
@@ -531,10 +546,12 @@ struct KeySet {
 }
 
 /// The provider's keys for checking signatures, by id. A key that cannot
-/// be read, that is for encryption, or that has no id, is left out.
+/// be read, that is for encryption, that has no id, or that is too short,
+/// is left out.
 async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String> {
     let set: KeySet = get_json(http, url).await?;
     let published = set.keys.len();
+    let mut read = 0;
     let keys = set
         .keys
         .into_iter()
@@ -553,10 +570,47 @@ async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String
                 decoding: DecodingKey::from_jwk(&jwk).ok()?,
                 algorithm,
             };
-            Some((jwk.common.key_id?, key))
+            let long_enough = is_long_enough(&jwk);
+            let id = jwk.common.key_id?;
+            read += 1;
+            if !long_enough {
+                tracing::warn!(
+                    %url,
+                    "the identity provider publishes an RSA key shorter than {MIN_RSA_BITS} bits; \
+                     no token signed with it is accepted"
+                );
+                return None;
+            }
+            Some((id, key))
         })
         .collect();
-    Ok(Fetched { published, keys })
+    Ok(Fetched {
+        published,
+        read,
+        keys,
+    })
+}
+
+/// Whether the key has the length that its algorithm needs. The JWT library
+/// takes shorter RSA keys; the other kinds of key have one length each.
+fn is_long_enough(jwk: &Jwk) -> bool {
+    let AlgorithmParameters::RSA(key) = &jwk.algorithm else {
+        return true;
+    };
+    URL_SAFE_NO_PAD
+        .decode(&key.n)
+        .is_ok_and(|modulus| bit_length(&modulus) >= MIN_RSA_BITS)
+}
+
+/// How many bits a number has, from its bytes, the highest first. Zeros in
+/// front of it count for nothing.
+fn bit_length(mut number: &[u8]) -> usize {
+    while let [0, rest @ ..] = number {
+        number = rest;
+    }
+    number.first().map_or(0, |highest| {
+        number.len() * 8 - highest.leading_zeros() as usize
+    })
 }
 
 async fn get_json<T: DeserializeOwned>(http: &reqwest::Client, url: &Url) -> Result<T, String> {
@@ -744,10 +798,7 @@ mod tests {
         let impostor = TestKey::new(&provider.key_id()).sign(&claims);
         let token = provider.token("ada");
         let (unsigned, _) = token.rsplit_once('.').expect("three parts");
-        let header = |header: Value| {
-            use base64::Engine as _;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(header.to_string())
-        };
+        let header = |header: Value| URL_SAFE_NO_PAD.encode(header.to_string());
         let (_, rest) = token.split_once('.').expect("three parts");
         let none = format!(
             "{}.{rest}",
@@ -1175,17 +1226,22 @@ mod tests {
         "cSXcD6D1Qo1-BIVgd0jFYDN5KHlzeUCRO1F9m4KvwmbCCuUARAsZosPT6c7aT2p2PttDbMNQ",
     ];
 
-    #[tokio::test]
-    async fn checks_rs256_signatures() {
-        let provider = FakeProvider::start().await;
-        provider.publish(json!({
+    /// The key with this modulus, as a provider publishes it.
+    fn rsa_key(modulus: &[&str]) -> Value {
+        json!({
             "kty": "RSA",
             "use": "sig",
             "alg": "RS256",
             "kid": "rsa-fixture",
-            "n": RS256_MODULUS.concat(),
+            "n": modulus.concat(),
             "e": "AQAB",
-        }));
+        })
+    }
+
+    #[tokio::test]
+    async fn checks_rs256_signatures() {
+        let provider = FakeProvider::start().await;
+        provider.publish(rsa_key(RS256_MODULUS));
         let tokens = OidcTokens::discover(OidcSettings {
             jwks_url: Some(provider.jwks_url()),
             ..OidcSettings::new("https://issuer.example", AUDIENCE)
@@ -1204,11 +1260,103 @@ mod tests {
         let mut forged = provider.claims("rsa-user");
         forged["iss"] = json!("https://issuer.example");
         forged["sub"] = json!("someone-else");
-        let payload = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(forged.to_string())
-        };
+        let payload = URL_SAFE_NO_PAD.encode(forged.to_string());
         let tampered = format!("{header}.{payload}.{signature}");
         assert_eq!(verify(&tokens, &tampered).await, None);
+    }
+
+    // The same claims, signed with a key of 2047 bits.
+    const SHORT_KEY_TOKEN: &[&str] = &[
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJzYS1maXh0dXJlIn0.eyJpc3MiOiJodHRwczovL2lzc3",
+        "Vlci5leGFtcGxlIiwiYXVkIjoidGVzdC1hcGkiLCJzdWIiOiJyc2EtdXNlciIsImVtYWlsIjoicnNhQGV4YW1wbGUu",
+        "Y29tIiwiZW1haWxfdmVyaWZpZWQiOnRydWUsIm5hbWUiOiJBZGEgTG92ZWxhY2UiLCJpYXQiOjE3NjcyMjU2MDAsIm",
+        "V4cCI6NDEwMjQ0NDgwMH0.T6Odr9b3GL07skDOClxSO8kVcyhk0GYnOLNXHgBQUIW-dPh0ETBWUo4aMkAFex1Pu2Zs",
+        "U27R5BnckceCv8FwsYdHF8jYB1AB7aEN6-kJodtCDvBfL19ogm4NkYMdRPieDMzU-7Nt87C9VHlTA3tuKnv-0DDncq",
+        "vzlpl1E8cyLakV91Z_zRzgbzMYNHSp5w3RAGiFFUj-ji5vIOxTz5ekr-hZNXK9Yy076F3_iPRW-ZncyG9J3I8QyO3Z",
+        "uWB6AXAKJC4IEThZ21WldoadoWG8B_esmEEaMi15ZI8sIzygNk52iSCl58OEyTun2IkUEDxrt2v3JD-KLpghCot1de",
+        "DlXQ",
+    ];
+    const SHORT_KEY_MODULUS: &[&str] = &[
+        "arl-QIHR84A9fCzll1cZfoo2iKAZZ0tZHCbElD91Z3ynEjHoEt7FhKyJI_ox2_qq74I4aakCzURh-fmKpuHrt1TnSm",
+        "WYs-1rVE2n4xR0lcE6hVAImRT1D2Sh5eNwu-UgTlUItsnH4ZWMg_M_uAJtdOQTu-taX45tPCCtFjUd_BO8SHZ5ME6_",
+        "muz0uTu30yQr10RSQ1AaBwdh6e_qYdm0OA7pNV_xrdpDu66pw9UVo0ABp3z6k_9JnpoNTbxFuFjs2lY2n7lBu2OiGu",
+        "RWiK9rlIRpoxi7twbuPmaAajzg05cguEHU2V0JQlB8UPkk7WifnP5-dorVba4Nc4zQDGzXSw",
+    ];
+
+    #[tokio::test]
+    async fn refuses_an_rsa_key_shorter_than_2048_bits() {
+        let token = SHORT_KEY_TOKEN.concat();
+        let provider = FakeProvider::start().await;
+        provider.publish(rsa_key(SHORT_KEY_MODULUS));
+        let tokens = OidcTokens::discover(OidcSettings {
+            jwks_url: Some(provider.jwks_url()),
+            ..OidcSettings::new("https://issuer.example", AUDIENCE)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(verify(&tokens, &token).await, None);
+
+        // The token's signature is good: only the key's length is wrong.
+        let key = serde_json::from_value(rsa_key(SHORT_KEY_MODULUS)).unwrap();
+        let key = DecodingKey::from_jwk(&key).unwrap();
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_audience(&[AUDIENCE]);
+        jsonwebtoken::decode::<Value>(&token, &key, &validation).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_provider_left_with_a_short_rsa_key_has_withdrawn_the_others() {
+        let provider = FakeProvider::start().await;
+        let tokens = tokens(&provider)
+            .await
+            .with_key_timing(Duration::ZERO, Duration::ZERO);
+        let token = provider.token("ada");
+        assert!(verify(&tokens, &token).await.is_some());
+
+        provider.withdraw_every_key();
+        provider.publish(rsa_key(SHORT_KEY_MODULUS));
+        // Beside it, one for encryption, as Keycloak has, and one that
+        // cannot be read.
+        let mut for_encryption = rsa_key(RS256_MODULUS);
+        for_encryption["use"] = json!("enc");
+        for_encryption["alg"] = json!("RSA-OAEP");
+        provider.publish(for_encryption);
+        provider.publish(json!({"kty": "unknown", "kid": "unknown"}));
+
+        assert_eq!(verify(&tokens, &token).await, None);
+        assert_eq!(verify(&tokens, &SHORT_KEY_TOKEN.concat()).await, None);
+    }
+
+    #[tokio::test]
+    async fn keeps_its_keys_when_none_of_the_new_ones_can_be_read() {
+        let provider = FakeProvider::start().await;
+        let tokens = tokens(&provider)
+            .await
+            .with_key_timing(Duration::ZERO, Duration::ZERO);
+        let token = provider.token("ada");
+
+        provider.withdraw_every_key();
+        let mut unreadable = rsa_key(RS256_MODULUS);
+        unreadable["n"] = json!(format!("{}==", RS256_MODULUS.concat()));
+        provider.publish(unreadable);
+
+        assert!(verify(&tokens, &token).await.is_some());
+    }
+
+    #[test]
+    fn counts_the_bits_of_a_number() {
+        for (number, bits) in [
+            (&[][..], 0),
+            (&[0, 0], 0),
+            (&[1], 1),
+            (&[0x7f], 7),
+            (&[0x80], 8),
+            (&[1, 0], 9),
+            // Some providers put a zero in front of the modulus.
+            (&[0, 0x80, 0], 16),
+        ] {
+            assert_eq!(bit_length(number), bits, "{number:?}");
+        }
     }
 }
