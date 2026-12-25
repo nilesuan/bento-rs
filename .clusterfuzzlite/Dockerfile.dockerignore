@@ -6,6 +6,8 @@
 .git
 .env
 target
+# What people upload to a server that runs here, as in the root's file.
+data
 # The Dockerfile names the toolchain.
 rust-toolchain.toml
 # What running a target locally leaves in its crate's fuzz/ directory.

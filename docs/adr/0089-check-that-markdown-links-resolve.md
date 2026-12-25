@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-23
+- Amended by [0139](0139-pass-over-uploads-in-the-checks-of-the-working-tree.md): where git cannot list the files, the check passes over the root's `data` too, where a server that runs from the checkout keeps what people upload
 
 ## Context
 

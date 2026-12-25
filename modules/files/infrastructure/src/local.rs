@@ -16,6 +16,11 @@ use uuid::Uuid;
 /// on Unix the directory is synced too, so the rename survives a crash.
 /// Temporary names start with `.`, which no key does. With more than one
 /// instance of the server, the directory must be one they all share.
+///
+/// On Unix, only root and the user that the server runs as can read the
+/// files: an upload may be a private document, and no policy stops the
+/// machine's other users. So instances that share the directory run as the
+/// same user.
 #[derive(Debug, Clone)]
 pub struct LocalBlobStore {
     dir: PathBuf,
@@ -30,23 +35,20 @@ impl LocalBlobStore {
         Self { dir: dir.into() }
     }
 
-    /// Creates the directory if it is missing, then does what an upload
-    /// does: writes a small file and waits until it is on disk, removes it,
-    /// and syncs the directory. It fails where an upload would, such as on
-    /// a read-only filesystem or in a directory it cannot read, so that a
-    /// command that stores files can stop when it starts, rather than fail
-    /// at each upload.
+    /// Creates the directory if it is missing, for the server's user alone;
+    /// one that exists keeps its mode. Then does what an upload does: writes
+    /// a small file and waits until it is on disk, removes it, and syncs the
+    /// directory. It fails where an upload would, such as on a read-only
+    /// filesystem or in a directory it cannot read, so that a command that
+    /// stores files can stop when it starts, rather than fail at each upload.
     ///
     /// The file is a new one, whose name starts with `.`, as no key's does:
     /// it never truncates or follows what is there, and only a file it made
     /// is removed.
     pub fn check_writable(&self) -> io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
+        create_dir(&self.dir)?;
         let probe = self.dir.join(format!(".writable.{}.tmp", Uuid::now_v7()));
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)?;
+        let mut file = create_file(&probe)?;
         let written = file.write_all(b"bento").and_then(|()| file.sync_all());
         drop(file);
         let removed = std::fs::remove_file(&probe);
@@ -99,9 +101,28 @@ impl BlobStore for LocalBlobStore {
     }
 }
 
+/// Creates `dir` if it is missing, with the parents that are missing too. On
+/// Unix, only the server's user can enter what it creates.
+fn create_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(dir)
+}
+
+/// Creates a file to write at `path`, where there must be none yet. On Unix,
+/// only the server's user can read it, from the start: with a mode set once
+/// it is there, another user could open it before.
+fn create_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.write(true).create_new(true).open(path)
+}
+
 /// Writes `content` to a new file at `path`, and waits until it is on disk.
 fn write_synced(path: &Path, content: &[u8]) -> io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
+    let mut file = create_file(path)?;
     file.write_all(content)?;
     file.sync_all()
 }
@@ -142,6 +163,60 @@ mod tests {
             .expect("list the directory")
             .count();
         assert_eq!(left, 0, "the check removes its file");
+    }
+
+    /// The mode of what is at `path`, as `chmod` takes it.
+    #[cfg(unix)]
+    fn mode(path: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let metadata = std::fs::metadata(path).expect("something is there");
+        format!("{:o}", metadata.permissions().mode() & 0o777)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_servers_user_can_read_what_is_stored() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let store = LocalBlobStore::new(dir.path());
+        let key = BlobKey::parse("payslip").expect("a valid key");
+
+        store
+            .put(&key, b"private".to_vec())
+            .await
+            .expect("the content is stored");
+        assert_eq!(mode(&dir.path().join("payslip")), "600");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_servers_user_can_enter_the_directory_that_the_check_creates() {
+        let above = tempfile::tempdir().expect("a temporary directory");
+        let parent = above.path().join("data");
+        let dir = parent.join("files");
+
+        LocalBlobStore::new(&dir)
+            .check_writable()
+            .expect("the directory can be made");
+        assert_eq!(mode(&dir), "700");
+        assert_eq!(mode(&parent), "700", "a parent that was missing too");
+    }
+
+    /// Its mode may be how the server's own user gets in, as a member of
+    /// the group that a volume belongs to.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_exists_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775))
+            .expect("set the directory's mode");
+
+        LocalBlobStore::new(dir.path())
+            .check_writable()
+            .expect("the directory can be written");
+        assert_eq!(mode(dir.path()), "775");
     }
 
     /// Checks `dir` with the given mode, back to `0o755` after. `None`
