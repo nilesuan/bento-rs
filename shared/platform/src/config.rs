@@ -285,8 +285,8 @@ pub struct DatabaseEndpoint {
     /// for `FILES_DATABASE_URL`, or, without it, `DATABASE_MAX_CONNECTIONS`;
     /// for a replica without a size of its own, that of its writer.
     pub sized_by: String,
-    /// The connections that its pool keeps open while `serve` or `work`
-    /// runs, where a variable sets them: `FILES_DATABASE_MIN_CONNECTIONS` for
+    /// The connections that its pool keeps open while `serve` runs, where a
+    /// variable sets them: `FILES_DATABASE_MIN_CONNECTIONS` for
     /// `FILES_DATABASE_URL`, or, without it, the one that its size would come
     /// from. `None` while none does: the pool then keeps all of them open
     /// ([`min_connections`](Self::min_connections), ADR 0136).
@@ -303,8 +303,8 @@ pub struct PoolMinimum {
 }
 
 impl DatabaseEndpoint {
-    /// How many connections its pool keeps open while `serve` or `work`
-    /// runs: [`minimum`](Self::minimum), or else all that it may hold.
+    /// How many connections its pool keeps open while `serve` runs:
+    /// [`minimum`](Self::minimum), or else all that it may hold.
     pub fn min_connections(&self) -> u32 {
         self.minimum
             .as_ref()
