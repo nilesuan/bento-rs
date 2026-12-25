@@ -31,7 +31,7 @@ This project runs no service of its own, so there is nothing live to test. Repor
 - If you come across someone else's data, stop. Don't keep it or share it, and tell us in the report.
 - Don't run load or denial-of-service tests, or anything that harms a service or its users.
 
-Your report and your contact details stay in GitHub's private advisory, where only those who work on it can see them.
+Until the advisory is published, only those who work on it can see your report, and your contact details if you give them. What is written in its comments stays with them after that too.
 
 ## What to expect
 
@@ -45,7 +45,7 @@ If the problem lies in a dependency, or in a project made from the template, you
 
 ## Disclosure and credit
 
-Your report stays private. The fix does not:
+Your report stays private until its advisory is published. GitHub makes the advisory from the report, so its text is written anew before that, without what you ask us to leave out. The fix is public from the start:
 
 1. **A confirmed vulnerability is fixed at once, in public:** in an ordinary pull request, where every check runs. The problem is public from then on, before a release holds the fix. That order suits a project that nobody is known to run yet. If you know of a server that runs bento-rs, please say so in your report.
 2. **A release follows, with the fix in it.**

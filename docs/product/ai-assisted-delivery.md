@@ -133,7 +133,7 @@ None.
 
 An agent wrote every pull request of the stack ([delivery plan](delivery-plan.md#ordered-work)), and #34 to #47 after it, as their descriptions say. Each one's CI run is on the pull request, and the [test report](test-report.md#ci-runs-of-the-stack) lists the stack's; since the stack, it lists each one's run on `main` too ([test report](test-report.md#ci-runs-on-main-since-the-stack)). The review of #1 led to the fixes of #32. The security review of 2026-12-11 and 2026-12-12 found four high vulnerabilities in what agents had written, and later reviews found more ([vulnerability register](maintenance-plan.md#vulnerability-and-security-operations-loop)). No throughput, cost or rework is measured, and the handbook's adoption scorecard has not been used. The [assumptions log](assumptions.md) records the belief behind this way of working (ASM-03) and how to test it.
 
-Since agents review and merge, 101 pull requests have merged, up to #404 on 2026-12-25. Not each one records a review by an agent that did not write it: #318 and #333, which change documents alone, had their author's; #359, #361, #363 and #368 say only that one would follow; and #315 and #397 name none. Whether the others' records are right was not checked.
+Since agents review and merge, 101 pull requests have merged, up to #404 on 2026-12-25. Not each one records a review by an agent that did not write it: #295, #318 and #333, which change documents alone, had their author's; #359, #361, #363 and #368 say only that one would follow; and #315 and #397 name none. Whether the others' records are right was not checked.
 
 ## Completion check
 

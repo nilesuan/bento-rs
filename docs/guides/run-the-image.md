@@ -51,6 +51,8 @@ docker run --read-only --cap-drop ALL --security-opt no-new-privileges:true \
 
 The volume goes where the files are kept, `FILES_LOCAL_DIR`, which is `/data/files` unless `prod.env` names another directory: then mount it there, such as `-v bento-files:/var/bento-files`. With `FILES_STORAGE=s3`, leave the volume out.
 
+`prod.env` holds secrets, such as the database's password. Keep it outside the checkout, where neither git nor a build of the image leaves out a file of that name, and let nobody else read it. Docker takes `--env-file` more than once, so the secrets can have a file of their own, apart from the other settings.
+
 | Setting | Why |
 |---|---|
 | `--read-only` | Nothing in the container's root filesystem can change, so code that an attacker runs cannot alter the image's files or leave files beside them. A mounted volume stays writable, and keeps what is written to it: with `FILES_STORAGE=local`, such code can leave files in `FILES_LOCAL_DIR`, where the binary writes uploads. Files in S3 (`FILES_STORAGE=s3`) need no writable path at all. |
@@ -68,7 +70,7 @@ Without a volume, `/data/files` is part of the read-only root, so `serve` and `w
 
 One-off commands run with the same settings, and need no volume but the file of Postgres's certificates, where a database URL names one: `docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --env-file prod.env "$IMAGE@sha256:<digest>" migrate`. Where `migrate` connects as a role of its own ([two database roles](../product/build-and-deployment.md#two-database-roles)), give it, and `migrations`, which reads what it wrote, an env file of its own instead, with that role's database URLs, which are all the two need; the other one-off commands keep the instances' settings, `DATABASE_RUN_MIGRATIONS=false` among them.
 
-**To remove it,** delete the container, then its image, and the volume that holds the uploaded files: `docker rm --force <container>`, `docker image rm "$IMAGE@sha256:<digest>"` and `docker volume rm bento-files`. What it kept in Postgres stays there, in a schema for each module.
+**To remove it,** delete the container, then its image, and the volume that holds the uploaded files: `docker rm --force <container>`, `docker image rm "$IMAGE@sha256:<digest>"` and `docker volume rm bento-files`. What it kept elsewhere stays there: in Postgres, in a schema for each module, and in the S3 bucket, the queue and the cache server that its settings name.
 
 Checked on 2026-12-05 with Docker's defaults:
 
@@ -293,7 +295,7 @@ cd "$(mktemp -d)" &&
   cmp released rebuilt && echo "The program is what this source makes"
 ```
 
-- **What it says.** Only the last line says that the two are the same. When `cmp` says that they `differ`, check that you built the commit that the provenance names, with `git -C source rev-parse HEAD`. If you did, don't run the image, and report it as [SECURITY.md](../../SECURITY.md) says. After any other error, nothing was compared.
+- **What it says.** Only the last line says that the two are the same. When `cmp` says that they `differ`, or that one ends before the other (`EOF on`), check that you built the commit that the provenance names, with `git -C source rev-parse HEAD`. If you did, don't run the image, and report it as [SECURITY.md](../../SECURITY.md) says. After any other error, nothing was compared.
 - **Compare the programs, not the images.** An image also records when it was made, so the digests of two are never the same.
 - **`--no-cache` starts from nothing,** without the crates that an earlier build compiled, which the Dockerfile keeps between builds.
 - **It leaves** the folder that it made, two stopped containers, which `docker rm "$released" "$rebuilt"` takes away, and the image `bento:rebuilt`.
@@ -301,7 +303,7 @@ cd "$(mktemp -d)" &&
 
 **Checked** on 2026-12-25, with Docker 29.10.2 on Linux, on amd64:
 
-- **The same program twice:** two builds of `d3aa5fb` from nothing, 20 minutes apart, made the same one, SHA-256 `d243ef7fd80046f27ac6bb5a421f2f038530504dfb75b226eb424889e18798ce`: `cmp` found no difference.
+- **The same program twice:** two builds of `d3aa5fb` from nothing, 20 minutes apart, made the same one, SHA-256 `d243ef7fd80046f27ac6bb5a421f2f038530504dfb75b226eb424889e18798ce`: `cmp` found no difference. To download the crates there, the build's base image also held the certificate of that machine's proxy.
 - **The commands above,** in bash, on small images in place of Bento's: they said that the same program is the same, named the first byte that differs in another, and stopped at a tag and at a digest that were not there.
 - **The template's 0.3.0,** `ddb6b1d`: its source makes a program whose SHA-256 is `df7e256d9adca6468c700b8ffd68605fcc72e51c6c17e73a06af8cffac76d09e`.
 - **NOT RUN:** the comparison with a published image, since the machine could not read the registry's files.

@@ -217,6 +217,22 @@ A new target is a file in the project's `fuzz_targets/`, named after its crate a
 
 A crash leaves its input in `fuzz/artifacts/`, which git ignores, or in the run's artifacts on CI. Treat it as a vulnerability: never put the input or the stack trace anywhere public, such as an issue, a pull request or a commit. On CI, download the input and keep it privately, then delete the run. Follow [SECURITY.md](../SECURITY.md).
 
+## Coverage
+
+The tests run **93% of the lines of the code that ships**: 20,040 of 21,550, on 2026-12-25, at `e664541`. CI does not measure this. This command does, with every test of the crates that ship, those that need a service too:
+
+```sh
+rustup component add llvm-tools                         # once
+cargo install cargo-llvm-cov --version 0.9.4 --locked   # once
+docker compose up -d
+DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
+  cargo llvm-cov --workspace --exclude xtask --locked --summary-only -- --include-ignored
+```
+
+Its own total is 96%, because it also counts the lines of the tests that are beside the code. The 93% leaves out what `#[cfg(test)]` or the `testing` feature compiles.
+
+That a test runs a line does not say that it checks what the line does. The [mutants](#commands) of your change that no test catches say where one is missing.
+
 ## Writing tests
 
 - Name tests as sentences about behaviour: `an_order_can_be_cancelled_once`.

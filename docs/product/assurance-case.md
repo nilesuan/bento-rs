@@ -14,7 +14,7 @@
 
 What bento-rs promises about security, why each promise should hold, and where to check it. Most claims name a test, a check that CI runs, or the code, so that you need not take this page's word for them. The exceptions that are known are beside the claim, or in [what this does not claim](#what-this-does-not-claim).
 
-A coding agent wrote it from the code, the tests and the threat model, and others compared each claim with the code. Nobody independent has reviewed it, or tested the security of bento-rs.
+A coding agent wrote it from the code, the tests and the threat model, and others compared its claims with the code. Nobody independent has reviewed it, or tested the security of bento-rs.
 
 ## What is promised
 
@@ -120,7 +120,7 @@ The [25 most dangerous software weaknesses](https://cwe.mitre.org/top25/archive/
 | Exposure of sensitive information (CWE-200) | A10, above. Types that hold a secret leave it out when they are printed (`debug_output_redacts_secrets`), and CI looks for code that would log one |
 | Protection mechanism failure (CWE-693) | Fail-safe defaults, above: the server refuses a token that it cannot check, and an attempt that it cannot count. While it cannot fetch an identity provider's keys anew, it goes on with those it has |
 
-Three more that a web API must counter, though they are not in that list: hard-coded credentials (CWE-798; the server holds none, only the settings for development name the password of a local database, and CI scans every commit for secrets), use of resources without limits (CWE-770; promise 5) and cross-site request forgery (CWE-352; A01).
+Three more that a web API must counter, though they are not in that list: hard-coded credentials (CWE-798; the server holds none, only the settings for development name any, for services on the developer's own machine, and CI scans every commit for secrets), use of resources without limits (CWE-770; promise 5) and cross-site request forgery (CWE-352; A01).
 
 For **promise 5**, these tests show the limits: `a_body_over_64_kib_is_refused_unread`, `a_value_nested_too_deep_is_refused_before_it_is_parsed`, `a_request_runs_one_costly_field_whatever_its_aliases`, `a_hash_waits_while_every_permit_is_taken`, `an_anonymous_upload_is_refused_before_its_body_is_read` and `the_connection_cap_bounds_how_many_are_served_at_once`.
 
@@ -144,7 +144,7 @@ Run any test that this page names with `cargo test --workspace <its name>`. CI r
 
 ## What this does not claim
 
-- **Nobody independent has checked it.** There has been no outside review, no penetration test and no load test. One review compared the code with the threat model, a coding agent's, on 2026-12-11 and 2026-12-12, and it read 0.1.0's code. What has merged since was reviewed one change at a time, never as a whole. That review found four high vulnerabilities, and later ones of single changes found more: [the register](maintenance-plan.md#vulnerability-and-security-operations-loop) lists each, with its fix.
+- **Nobody independent has checked it.** There has been no outside review, no penetration test and no load test. One review compared the code with the threat model, a coding agent's, on 2026-12-11 and 2026-12-12, and it read 0.1.0's code. By 2026-12-16, coding agents had reviewed `main`'s code again; what has merged since then was reviewed one change at a time. The first review found four high vulnerabilities, and the work after it found more: [the register](maintenance-plan.md#vulnerability-and-security-operations-loop) lists each, with its fix.
 - **It is not free of known problems.** Those that are open, with a way around each, are in [known issues](known-issues.md#known-issues). Those that count here:
   - many large transfers at once can use up the memory (KI-06);
   - with several instances and no shared cache, a signed-out access token works on the others until it expires (KI-20);

@@ -220,7 +220,7 @@ This record is maintained by hand. Update it when evidence, ownership, requireme
 | Assistance boundary | Bounded implementation: a coding agent writes each pull request, and since 2026-12-23, as the maintainer decided, reviews and merges it too ([above](#boundary-decision-and-updates)). A release waits for the maintainer, who tags and publishes it, or asks an agent for that step |
 | Task, context and implementation baseline | The maintainer's requests; [AGENTS.md](../../AGENTS.md); the stack's pull requests |
 | Accountable owner and action authority | Maintainer. The standing authority and its gaps are in [AI-assisted delivery](ai-assisted-delivery.md) |
-| Applicable control and evaluation evidence | CI on every pull request; no control stops a merge ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)) |
+| Applicable control and evaluation evidence | CI on every pull request. The ruleset of `main` refuses a merge whose required checks have not passed, from anyone since 2026-12-25; that a change is reviewed first rests on instruction ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)) |
 | Latest run, review and handoff | 0.3.0's pull requests, merged on 2026-12-23 and 2026-12-24, each with its push run of `ci.yml` on `main` ([above](#boundary-decision-and-updates)) |
 | Next agent-specific action | A separate identity for agents, if what they may merge must be enforced; Maintainer; no date |
 
