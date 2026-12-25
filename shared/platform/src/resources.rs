@@ -452,18 +452,24 @@ impl Resources {
 /// Keeps `minimum` of `pool`'s connections open, once, and logs what that
 /// found: idle connections that gave no answer, as when Postgres has
 /// restarted or failed over, and a pool that stays short, as that starts
-/// and once it is over: only a pass in which Postgres answered ends that.
-/// A pass in which requests use the pool, and it counts `minimum`, tells
-/// nothing either way, since sqlx counts a place from before its connection
-/// opens, and changes nothing that was said (ADR 0136). sqlx logs nothing
-/// of the connections that this closes; what it logs otherwise,
-/// [`Resources::keep_minimums`] says.
+/// and once it is over: only a pass that ends with `minimum` connections
+/// idle, each of which answered in it, and whose own attempt did not fail,
+/// ends that. So the end can be said late, never while Postgres refuses
+/// connections, and, for a pool in use, maybe only once its load drops. A
+/// pass in which requests use the pool, and it counts `minimum`, but that
+/// cannot tell whether it holds it, since sqlx counts a place from before
+/// its connection opens, changes nothing that was said (ADR 0136). sqlx
+/// logs nothing of the connections that this closes; what it logs
+/// otherwise, [`Resources::keep_minimums`] says.
 async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Failing) {
     let now = tokio::time::Instant::now();
     // Said as soon as it is known: opening may then take as long again.
     let asked = database::close_unanswering(pool).await;
     say_closed(variable, asked.closed);
-    let (also, pass) = database::open_minimum_closing(pool, minimum, asked.answered > 0).await;
+    // It takes each idle connection, and asks it, or none, where requests
+    // use the pool.
+    let asked_each = asked.answered + asked.closed > 0;
+    let (also, pass) = database::open_minimum_closing(pool, minimum, asked_each).await;
     say_closed(variable, also.closed);
     match pass {
         Pass::Holds => {
@@ -482,7 +488,7 @@ async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Failing) {
                 minimum,
                 error = error.as_ref().map(tracing::field::display),
                 "requests use the pool, which counts the connections that it keeps open: \
-                 nothing in the pass showed whether Postgres answers"
+                 the pass cannot tell whether it holds them"
             );
         }
         Pass::Short(held, error) => {
@@ -2099,6 +2105,12 @@ mod tests {
             fn heal(&self) {
                 self.cut.store(false, Ordering::SeqCst);
             }
+
+            /// Holds each new connection open, unforwarded, until it heals:
+            /// those open already carry on.
+            fn hold_new(&self) {
+                self.cut.store(true, Ordering::SeqCst);
+            }
         }
 
         /// Waits for as long as the relay is cut.
@@ -2127,6 +2139,100 @@ mod tests {
             }
             // The other end may be gone already.
             to.shutdown().await.ok();
+        }
+
+        /// A failure of the keeper's that began `ago`.
+        fn failing_since(ago: Duration) -> Failing {
+            let short = Failing::default();
+            let then = tokio::time::Instant::now()
+                .checked_sub(ago)
+                .expect("the clock has run that long");
+            assert!(short.starts(then), "a failure begins");
+            short
+        }
+
+        /// A pass in which the one idle connection of a pool answers, while
+        /// a request's connection, which Postgres never gets, fills the
+        /// pool's other place, ends no failure: the pool counts its minimum
+        /// of 2, but holds one connection (ADR 0136). Behind a relay that
+        /// carries the pool's first connection, and holds each later one
+        /// open, unforwarded; on one thread, so that the request runs only
+        /// once the pass waits for the idle connection's answer.
+        #[tokio::test(flavor = "current_thread")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_pass_that_ends_with_fewer_idle_connections_than_its_minimum_ends_no_failure() {
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+            let near = Relay::to(&url).await;
+            let pool = PgPoolOptions::new()
+                .max_connections(3)
+                .acquire_timeout(Duration::from_secs(30))
+                .connect_lazy(&near.url)
+                .expect("a pool");
+            database::open_minimum(&pool, 1)
+                .await
+                .expect("Postgres takes it");
+            idle(&pool).await;
+            near.hold_new();
+            let short = failing_since(Duration::from_secs(10));
+            let logged = Logged::of("platform::resources");
+            // None is idle as it runs, so it opens one, which the relay holds.
+            let request = tokio::spawn({
+                let pool = pool.clone();
+                async move { pool.acquire().await.map(drop) }
+            });
+
+            keep("DATABASE_URL", &pool, 2, &short)
+                .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+                .await;
+            let counted = (pool.size(), pool.num_idle());
+            request.abort();
+
+            assert_eq!(counted, (2, 1), "the request's place, and one idle");
+            let lines = logged.take();
+            assert!(lines.is_empty(), "{lines:#?}");
+            assert!(
+                short.ends(tokio::time::Instant::now()),
+                "the failure stands"
+            );
+        }
+
+        /// A pass in which a request holds one of a pool's connections, so
+        /// that the keeper asks none of the idle ones, ends no failure,
+        /// though the pool has its minimum idle: each answered as it was
+        /// given back, before the pass, and the network has carried nothing
+        /// since, as in a partition (ADR 0136).
+        #[tokio::test(flavor = "current_thread")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_pass_that_asks_none_of_the_idle_connections_ends_no_failure() {
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+            let far = Relay::to(&url).await;
+            let pool = PgPoolOptions::new()
+                .max_connections(3)
+                .acquire_timeout(Duration::from_secs(30))
+                .connect_lazy(&far.url)
+                .expect("a pool");
+            database::open_minimum(&pool, 3)
+                .await
+                .expect("Postgres takes them");
+            idle(&pool).await;
+            let in_use = pool.acquire().await.expect("a connection");
+            far.cut();
+            let short = failing_since(Duration::from_secs(10));
+            let logged = Logged::of("platform::resources");
+
+            keep("DATABASE_URL", &pool, 2, &short)
+                .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+                .await;
+            let counted = (pool.size(), pool.num_idle());
+            drop(in_use.detach());
+
+            assert_eq!(counted, (3, 2), "one in use, two idle");
+            let lines = logged.take();
+            assert!(lines.is_empty(), "{lines:#?}");
+            assert!(
+                short.ends(tokio::time::Instant::now()),
+                "the failure stands"
+            );
         }
 
         /// A pool cut off from Postgres, as by a network partition, finds

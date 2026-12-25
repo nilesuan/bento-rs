@@ -423,15 +423,17 @@ pub async fn open_minimum(pool: &PgPool, minimum: u32) -> Result<(), (u32, sqlx:
 /// What a pass of the keeper found of its pool (ADR 0136).
 #[derive(Debug)]
 pub(crate) enum Pass {
-    /// The pool holds its minimum, and Postgres answered in the pass: an
-    /// idle connection that it asked answered, or it opened one.
+    /// The pool holds its minimum: as the pass ends, at least that many of
+    /// its connections are idle, each of which answered in the pass, and
+    /// the pass's own attempt, if it made one, did not fail.
     Holds,
     /// The pool holds fewer than its minimum as the pass ends: how many,
     /// and why.
     Short(u32, sqlx::Error),
-    /// The pool counts its minimum, but nothing in the pass showed whether
-    /// Postgres answers: requests used the pool, so that the keeper asked
-    /// none of its idle connections, and opened none, and sqlx counts a
+    /// The pool counts its minimum, but the pass cannot tell whether it
+    /// holds it: requests used the pool, so that fewer than the minimum of
+    /// its connections are idle as the pass ends, or the keeper did not ask
+    /// each of the idle ones, or its own attempt failed. sqlx counts a
     /// place from before its connection opens, so that requests that
     /// Postgres refuses fill it as well as open connections do. How many it
     /// counts, and the error of the pass's own attempt, if it made one,
@@ -457,12 +459,25 @@ impl ops::AddAssign for Asked {
 }
 
 /// [`open_minimum`], what it asked of the idle connections that it took,
-/// and what the pass found: `answered` says whether Postgres already
-/// answered in the pass, as when [`close_unanswering`] asked first.
+/// and what the pass found: `asked_each` says whether
+/// [`close_unanswering`], just before, took each idle connection of the
+/// pool, and asked it.
+///
+/// The pass holds the minimum ([`Pass::Holds`]) only where it ends with at
+/// least that many connections idle, each of which answered in the pass,
+/// and its own attempt, if it made one, did not fail. sqlx makes a
+/// connection idle only once it answered: as it opened, or as it was given
+/// back, when sqlx asks it before it lends it again. But one that sat idle
+/// through the pass answered before it, maybe before Postgres ended it, or
+/// the network stopped carrying it: so the idle connections count only
+/// where the pass took each, and asked it, as [`close_unanswering`] does
+/// where nobody uses the pool, or as this does as it starts to open one.
+/// Once this has waited for what it asked, nothing that the pass took is
+/// out. Places that requests hold, in use or still opening, prove nothing.
 pub(crate) async fn open_minimum_closing(
     pool: &PgPool,
     minimum: u32,
-    answered: bool,
+    asked_each: bool,
 ) -> (Asked, Pass) {
     let minimum = minimum.min(pool.options().get_max_connections());
     let mut asking = JoinSet::new();
@@ -471,6 +486,7 @@ pub(crate) async fn open_minimum_closing(
     let result = open_until(pool, minimum, &mut asking, &mut asked, &mut opened).await;
     asked += answers(&mut asking).await;
     let held = pool.size();
+    let idle = u32::try_from(pool.num_idle()).unwrap_or(u32::MAX);
     let pass = if held < minimum {
         Pass::Short(
             held,
@@ -481,7 +497,8 @@ pub(crate) async fn open_minimum_closing(
                 ))
             }),
         )
-    } else if answered || asked.answered > 0 || opened > 0 {
+    } else if result.is_ok() && (asked_each || opened > 0) && idle >= minimum {
+        // Where it opened one, it took each idle connection as it started.
         Pass::Holds
     } else {
         // Requests used the pool, and it counted its minimum, or a request
