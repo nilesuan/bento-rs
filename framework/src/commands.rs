@@ -108,11 +108,13 @@ impl Command {
     }
 
     /// Whether its pools keep connections open, as `*_MIN_CONNECTIONS` say:
-    /// `serve` and `work`, which run on, and open them as they start
-    /// (ADR 0136). The others do their work once, and open a connection as a
-    /// query first needs one.
+    /// `serve`, which opens them as it starts, so that a flood of requests
+    /// finds them open (ADR 0136). Its workers, where it runs them, share
+    /// its pools. The others open a connection as a query first needs one:
+    /// `work`, whose jobs are tried again when they fail, and the commands
+    /// that do their work once.
     fn keeps_connections_open(&self) -> bool {
-        matches!(self, Self::Serve | Self::Work)
+        matches!(self, Self::Serve)
     }
 
     /// Whether it answers requests, and so checks tokens: only `serve`.
@@ -1298,6 +1300,27 @@ mod tests {
         let program = program().module(Blocks).build();
 
         list_routes(&program).unwrap();
+    }
+
+    /// `work`'s jobs are tried again when they fail, and the other commands
+    /// do their work once (ADR 0136).
+    #[test]
+    fn only_serve_keeps_connections_open() {
+        let commands = [
+            Command::Serve,
+            Command::Work,
+            Command::Migrate,
+            Command::Migrations,
+            Command::Routes,
+            Command::Seed,
+        ];
+
+        let keeping: Vec<bool> = commands
+            .iter()
+            .map(Command::keeps_connections_open)
+            .collect();
+
+        assert_eq!(keeping, [true, false, false, false, false, false]);
     }
 
     #[test]
