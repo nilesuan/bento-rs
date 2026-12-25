@@ -1120,7 +1120,7 @@ fn client(url: &str) -> Result<redis::Client, RedisError> {
 }
 
 /// A cheap round trip. `Resources::check_caches` sends it to each cache
-/// server once, as `bento serve` starts. Readiness leaves caches out.
+/// server once, as `serve` starts. Readiness leaves caches out.
 pub async fn ping_redis(connection: &RedisConnection) -> Result<(), RedisError> {
     let pinged = connection.clone();
     let ping = async move { pinged.send(&redis::cmd("PING").into()).await };

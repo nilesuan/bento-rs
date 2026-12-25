@@ -1,4 +1,4 @@
-//! Serving HTTP connections for `bento serve`.
+//! Serving HTTP connections for `serve`.
 //!
 //! `axum::serve` gives hyper no timer, so it imposes no timeout on reading a
 //! request's headers and no cap on how many connections it serves: a client
@@ -70,7 +70,7 @@ pub struct ConnectionLimits {
 /// [`limits.max_connections`](ConnectionLimits::max_connections) are served
 /// at once, so a flood of slow connections cannot exhaust the process's
 /// memory or file descriptors. `shutdown` is the caller's signal that it has
-/// begun to stop — for `bento serve`, after it has drained — as the future
+/// begun to stop — for `serve`, after it has drained — as the future
 /// passed to `axum::serve(...).with_graceful_shutdown(...)` was.
 pub async fn serve(
     listener: TcpListener,

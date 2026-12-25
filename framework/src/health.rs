@@ -1,6 +1,6 @@
 //! What the probes answer: `GET /health/live` and `GET /health/ready`.
 //!
-//! `bento serve` answers them beside the API, on `APP_PORT`. `bento work`
+//! `serve` answers them beside the API, on `APP_PORT`. `work`
 //! serves no API: it answers them alone, on `APP_HEALTH_PORT`, when that is
 //! set, and reports there on the loops it runs, through their
 //! [`Heartbeat`]s.
@@ -29,14 +29,14 @@ struct Checks {
     /// Every database: readiness fails while one does not answer. `None`
     /// when running fully in memory.
     resources: Option<Arc<Resources>>,
-    /// The loops that liveness and readiness report on: `bento work`'s.
+    /// The loops that liveness and readiness report on: `work`'s.
     loops: Vec<Heartbeat>,
     /// Set once the process has begun to stop.
     stopping: AtomicBool,
 }
 
 impl Health {
-    /// Checks the databases of `resources` and, for `bento work`, its
+    /// Checks the databases of `resources` and, for `work`, its
     /// `loops`.
     pub fn new(resources: Option<Arc<Resources>>, loops: Vec<Heartbeat>) -> Self {
         Self(Arc::new(Checks {
@@ -77,7 +77,7 @@ impl Health {
 
     /// Begins to stop, then waits `delay`: readiness answers 503 at once,
     /// so that load balancers stop sending requests here, and every
-    /// request that comes meanwhile is served. `bento serve` stops
+    /// request that comes meanwhile is served. `serve` stops
     /// accepting connections once this returns.
     pub async fn drain(&self, delay: Duration) {
         self.stop();
@@ -99,7 +99,7 @@ impl Health {
     }
 }
 
-/// The process is up and, in `bento work`, each of its loops goes round:
+/// The process is up and, in `work`, each of its loops goes round:
 /// none has ended, and none has gone longer without a beat than it may.
 /// Once the process is stopping, its loops end as they should, so only the
 /// process counts.
@@ -121,7 +121,7 @@ async fn live(State(health): State<Health>) -> (StatusCode, Json<Value>) {
 /// How long readiness waits for the databases, as long as their pools wait
 /// for a connection. One that has not answered by then is down, and the
 /// probe ends: one that waited for ever, on a database cut off mid-query,
-/// would hold `bento work`'s stop, which waits for the probes in flight.
+/// would hold `work`'s stop, which waits for the probes in flight.
 const DATABASES_ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// The process can take work: it is not stopping, every database answers,
@@ -161,7 +161,7 @@ fn stopping() -> (StatusCode, Json<Value>) {
 
 /// A background loop's sign of life. The loop beats each time it goes
 /// round, says whether it reached what it depends on, and holds the guard
-/// of [`running`](Self::running) while it runs. `bento work`'s probes read
+/// of [`running`](Self::running) while it runs. `work`'s probes read
 /// it. Cloning is cheap: every clone is the same heartbeat.
 #[derive(Clone)]
 pub struct Heartbeat(Arc<Beats>);

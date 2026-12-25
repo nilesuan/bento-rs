@@ -334,7 +334,7 @@ impl Worker {
     }
 
     /// What [`run`](Self::run) beats each time round, and tells whether its
-    /// last claim reached the queue: `bento work`'s probes read it. Until
+    /// last claim reached the queue: `work`'s probes read it. Until
     /// the first claim returns, it has not reached it. While every slot is
     /// busy, the worker claims nothing, and its last claim stands.
     pub fn heartbeat(&self) -> Heartbeat {

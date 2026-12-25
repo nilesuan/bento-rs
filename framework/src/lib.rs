@@ -60,8 +60,8 @@ pub use health::{Health, Heartbeat, Running};
 pub use jobs::{Handlers, JOB_POLL_INTERVAL, JOB_STALL, TracedJobs, Worker};
 pub use module::{Host, Manifest, Module, NoFields, Parts, Seed};
 pub use modules::{
-    Authentication, BUILT_INS_REVISION, InMemory, Modules, Settings, check_eviction_policy,
-    check_revocation_reads, check_revocation_script,
+    Authentication, InMemory, Modules, Settings, check_eviction_policy, check_revocation_reads,
+    check_revocation_script,
 };
 pub use openapi::{OPENAPI_PATH, openapi, openapi_json};
 pub use platform::telemetry::Service;

@@ -307,7 +307,6 @@ impl Program {
             .filter_map(|manifest| manifest.access);
         Catalog::new(declared)
             .and_then(|catalog| catalog.retiring(&self.hooks.retired_policies))
-            .map(|catalog| catalog.at_revision(modules::BUILT_INS_REVISION))
             .map_err(anyhow::Error::msg)
             .context("the modules' authorization declarations are inconsistent")
     }

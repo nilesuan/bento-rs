@@ -69,6 +69,7 @@ use crate::{
     },
     features::CountedFlags,
     graphql,
+    invoked_as::invoked_as,
     jobs::{Handlers, TracedJobs},
     module::{Host, Manifest, Plugged},
     program::Outermost,
@@ -177,9 +178,6 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
     ]
 }
 
-/// The revision of the built-in roles and policies that this code ships.
-pub const BUILT_INS_REVISION: u32 = 1;
-
 /// What the modules take from the configuration, and from the command
 /// that runs them. Not `Debug`: it may hold the JWT secret.
 #[derive(Clone)]
@@ -193,9 +191,9 @@ pub struct Settings {
     /// were running have ended (ADR 0042).
     pub request_timeout: Duration,
     /// Whether the process answers requests, and so checks tokens, as
-    /// `bento serve` does: it then reaches an identity provider as it
+    /// `serve` does: it then reaches an identity provider as it
     /// starts, and does not start while it cannot. One that checks none,
-    /// such as `bento work` or `bento grant-role`, starts without reaching
+    /// such as `work` or `grant-role`, starts without reaching
     /// the provider, which it would reach only if it ever checked a token.
     pub checks_tokens: bool,
     /// How long an email is kept once it was sent or given up on.
@@ -683,18 +681,19 @@ impl Program {
             tracing::warn!(
                 unknown = ?installed.unknown,
                 "built-in roles and policies that this build does not know are left as they \
-                 are: a newer build made them. If the code dropped them, retire them by name \
-                 (Bento::retired_policies, access_domain::authorization::RETIRED_ROLES)"
+                 are: a newer build made them. If the code dropped a policy, retire it by name: \
+                 in the retired_policies of its module's MODULE_ACCESS, or with \
+                 Bento::retired_policies once the module is gone"
             );
         }
         if !installed.newer.is_empty() {
             tracing::warn!(
                 newer = ?installed.newer,
-                revision = BUILT_INS_REVISION,
                 "built-in roles and policies that a later revision of them wrote are left as \
                  they are, with what they allow: a newer build runs, or ran. To withdraw what \
-                 one of its policies allows, detach it from every role (bento detach-policy), \
-                 group, user and service account it is attached to, or roll forward"
+                 one of its policies allows, detach it from every role ({} detach-policy), \
+                 group, user and service account it is attached to, or roll forward",
+                invoked_as()
             );
         }
         if !installed.stale.is_empty() {
@@ -710,8 +709,9 @@ impl Program {
                 %policy,
                 "a role that this start created lacks a policy that ships with it: a server of \
                  an older release, which does not attach it to that role, started at the same \
-                 moment and created it. Attach it (bento attach-policy <role> <policy>), \
-                 unless an admin has just detached it"
+                 moment and created it. Attach it ({} attach-policy <role> <policy>), \
+                 unless an admin has just detached it",
+                invoked_as()
             );
         }
         let authorizer = access.authorizer.clone();

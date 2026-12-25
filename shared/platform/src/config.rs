@@ -37,7 +37,7 @@ pub struct Config {
     pub seed: SeedConfig,
 }
 
-/// The accounts that `bento seed` makes. Nothing else reads it.
+/// The accounts that `seed` makes. Nothing else reads it.
 #[derive(Clone)]
 pub struct SeedConfig {
     /// The password of each of them, the admin's among them
@@ -106,20 +106,20 @@ impl FromStr for QueueKind {
 }
 
 /// The background workers: the one that runs the jobs the modules queue,
-/// and the one that delivers the notification outbox. `bento work` runs
-/// them, and so does `bento serve` unless told not to.
+/// and the one that delivers the notification outbox. `work` runs
+/// them, and so does `serve` unless told not to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkersConfig {
-    /// Whether `bento serve` runs them beside the API (`APP_RUN_WORKERS`,
-    /// `true` by default). Turn it off where `bento work` runs them apart,
+    /// Whether `serve` runs them beside the API (`APP_RUN_WORKERS`,
+    /// `true` by default). Turn it off where `work` runs them apart,
     /// so that each can be scaled on its own.
     pub with_server: bool,
     /// How many jobs each instance runs at once (`JOBS_CONCURRENCY`, 8 by
     /// default).
     pub job_concurrency: NonZeroU32,
-    /// The port on which `bento work` answers `GET /health/live` and
+    /// The port on which `work` answers `GET /health/live` and
     /// `GET /health/ready`, on `APP_HOST` (`APP_HEALTH_PORT`). Unset, the
-    /// default, it listens on nothing. `bento serve` answers its probes on
+    /// default, it listens on nothing. `serve` answers its probes on
     /// `APP_PORT`, and ignores this.
     pub health_port: Option<u16>,
 }
@@ -130,7 +130,7 @@ pub struct HttpConfig {
     pub port: u16,
     /// Requests running longer than this get a 503.
     pub request_timeout: Duration,
-    /// How long `bento serve` waits for a client to send a request's
+    /// How long `serve` waits for a client to send a request's
     /// headers, in full, before it closes the connection
     /// (`APP_HEADER_READ_TIMEOUT_SECS`, 30 by default; `0` turns it off).
     /// It bounds a connection that sends its headers slowly, or not at all,
@@ -142,14 +142,14 @@ pub struct HttpConfig {
     ///
     /// [GHSA-xqv5-5mvh-x7qw]: https://github.com/nilesuan/bento-rs/security/advisories/GHSA-xqv5-5mvh-x7qw
     pub header_read_timeout: Option<Duration>,
-    /// The most connections `bento serve` serves at once
+    /// The most connections `serve` serves at once
     /// (`APP_MAX_CONNECTIONS`, 1024 by default): once it holds this many, it
     /// stops accepting new ones until one ends, so a flood of slow or idle
     /// connections cannot exhaust the process's memory or file descriptors.
     /// A deployment facing the internet without a proxy that limits
     /// connections may need a higher value.
     pub max_connections: NonZeroUsize,
-    /// How long `bento serve` goes on serving after it is told to stop,
+    /// How long `serve` goes on serving after it is told to stop,
     /// while `/health/ready` answers 503, so that load balancers stop
     /// sending it requests before it stops accepting them
     /// (`APP_SHUTDOWN_DELAY_SECS`, 0 by default; the image sets 5).

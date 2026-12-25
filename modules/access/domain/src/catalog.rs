@@ -1,4 +1,4 @@
-use kernel::{APP, Action, BuiltInPolicy, ModuleAccess};
+use kernel::{APP, Action, ModuleAccess};
 
 use crate::{
     AccessError, PolicyDocument,
@@ -16,13 +16,17 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct Catalog {
     modules: Vec<ModuleAccess>,
+    /// Those of modules that are gone ([`Catalog::retiring`]).
     retired_policies: Vec<&'static str>,
-    revision: u32,
 }
+
+/// Later than any revision that a module ever has.
+const ANY_REVISION: u32 = u32::MAX;
 
 impl Catalog {
     /// Fails when two modules share a prefix, a module names an action or a
-    /// key outside its own prefix, or two built-in policies share a name.
+    /// key outside its own prefix, two built-in policies share a name, or one
+    /// is both shipped and retired.
     pub fn new(modules: impl IntoIterator<Item = ModuleAccess>) -> Result<Self, String> {
         let modules: Vec<ModuleAccess> = modules.into_iter().collect();
         for (index, module) in modules.iter().enumerate() {
@@ -67,51 +71,63 @@ impl Catalog {
         {
             return Err(format!("two built-in policies are named {name:?}"));
         }
-        Ok(Self {
+        let retired: Vec<&'static str> = modules
+            .iter()
+            .flat_map(|module| module.retired_policies)
+            .copied()
+            .collect();
+        let catalog = Self {
             modules,
             retired_policies: Vec::new(),
-            revision: 0,
-        })
+        };
+        catalog.check_not_shipped(&retired)?;
+        Ok(catalog)
     }
 
-    /// The same catalog, whose built-in roles and policies are `revision` of
-    /// them: a number that the code raises whenever one of them changes, so
-    /// that a later build's are a higher one. Each stored built-in records
-    /// the revision that wrote it, and an older build, during a rollout or
-    /// after a rollback, leaves what a later revision wrote as it is.
-    /// 0 unless given.
-    #[must_use]
-    pub fn at_revision(mut self, revision: u32) -> Self {
-        self.revision = revision;
-        self
-    }
-
-    /// The revision of the built-in roles and policies that this build
-    /// ships ([`Catalog::at_revision`]).
-    pub fn revision(&self) -> u32 {
-        self.revision
-    }
-
-    /// The built-in policies that the code no longer ships, by name:
-    /// `InstallBuiltIns` detaches and deletes them. A built-in policy that is
-    /// neither shipped nor retired, such as one a newer release installed, is
-    /// left as it is. Fails when a retired name is still shipped.
+    /// The same catalog, which also retires the built-in policies `names`:
+    /// those of modules that the program no longer has, where a module that
+    /// it has lists its own. Fails when one of them is still shipped.
     pub fn retiring(mut self, names: &[&'static str]) -> Result<Self, String> {
-        if let Some(name) = names
-            .iter()
-            .find(|name| self.built_in_policies().any(|policy| policy.name == **name))
-        {
-            return Err(format!(
-                "the built-in policy {name:?} is both shipped and retired"
-            ));
-        }
+        self.check_not_shipped(names)?;
         self.retired_policies = names.to_vec();
         Ok(self)
     }
 
-    /// The names that [`Catalog::retiring`] was given.
-    pub fn retired_policies(&self) -> &[&'static str] {
-        &self.retired_policies
+    fn check_not_shipped(&self, retired: &[&'static str]) -> Result<(), String> {
+        let shipped = |name: &str| {
+            self.modules
+                .iter()
+                .flat_map(|module| module.policies)
+                .any(|policy| policy.name == name)
+        };
+        match retired.iter().find(|name| shipped(name)) {
+            Some(name) => Err(format!(
+                "the built-in policy {name:?} is both shipped and retired"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The last revision of the built-in policy `name` that the code retires,
+    /// so that `InstallBuiltIns` detaches and deletes it: the one of the
+    /// module that lists it, and any for a module that is gone, whose
+    /// revisions no code knows any more. None for a policy that the code does
+    /// not retire: one that is not shipped either, such as one that a newer
+    /// release installed, is left as it is.
+    pub fn retires(&self, name: &str) -> Option<u32> {
+        if self.retired_policies.contains(&name) {
+            return Some(ANY_REVISION);
+        }
+        self.modules
+            .iter()
+            .filter(|module| module.retired_policies.contains(&name))
+            .map(|module| module.revision)
+            .max()
+    }
+
+    /// What each module declared, its built-in policies among it.
+    pub fn modules(&self) -> &[ModuleAccess] {
+        &self.modules
     }
 
     /// Every action that the modules declare.
@@ -120,11 +136,6 @@ impl Catalog {
             .iter()
             .flat_map(|module| module.actions)
             .copied()
-    }
-
-    /// The policies that ship with the modules.
-    pub fn built_in_policies(&self) -> impl Iterator<Item = &BuiltInPolicy> {
-        self.modules.iter().flat_map(|module| module.policies)
     }
 
     /// Checks that every action, resource and condition key in `document`
@@ -320,7 +331,7 @@ fn list(names: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use kernel::{Action, ConditionKey};
+    use kernel::{Action, BuiltInPolicy, ConditionKey};
     use serde_json::json;
 
     use super::*;
@@ -334,6 +345,8 @@ mod tests {
         resource_types: &["order"],
         condition_keys: &[ConditionKey::new("orders:CustomerId")],
         policies: &[],
+        revision: 2,
+        retired_policies: &[],
     };
 
     fn catalog() -> Catalog {
@@ -502,6 +515,8 @@ mod tests {
             resource_types: &[],
             condition_keys: &[],
             policies: SELF_SERVICE,
+            revision: 1,
+            retired_policies: &[],
         };
         let orders = ModuleAccess {
             policies: SELF_SERVICE,
@@ -514,15 +529,36 @@ mod tests {
             "{twice}"
         );
 
-        let both = Catalog::new([orders])
+        let without = ModuleAccess {
+            retired_policies: &["SelfService"],
+            ..ORDERS
+        };
+        for both in [
+            Catalog::new([users, without]),
+            Catalog::new([users]).unwrap().retiring(&["SelfService"]),
+        ] {
+            let both = both.unwrap_err();
+            assert!(both.contains("both shipped and retired"), "{both}");
+        }
+    }
+
+    /// A module's own at its revision, so that one it ships again later
+    /// stays, and those of a module that is gone at whatever revision that
+    /// module had come to.
+    #[test]
+    fn a_policy_is_retired_by_its_module_or_for_a_module_that_is_gone() {
+        let orders = ModuleAccess {
+            retired_policies: &["OrdersAudit"],
+            ..ORDERS
+        };
+
+        let catalog = Catalog::new([orders])
             .unwrap()
-            .retiring(&["SelfService"])
-            .unwrap_err();
-        assert!(both.contains("both shipped and retired"), "{both}");
-        let retired = Catalog::new([ORDERS])
-            .unwrap()
-            .retiring(&["SelfService"])
+            .retiring(&["BillingSelfService"])
             .unwrap();
-        assert_eq!(retired.retired_policies(), ["SelfService"]);
+
+        assert_eq!(catalog.retires("OrdersAudit"), Some(2));
+        assert_eq!(catalog.retires("BillingSelfService"), Some(u32::MAX));
+        assert_eq!(catalog.retires("OrdersSelfService"), None);
     }
 }

@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::DateTime;
 
 /// Who made a change: `USER`, `SERVICE_ACCOUNT`, `SYSTEM` (startup, a
-/// command such as `bento grant-role`, or a job such as a deleted user's
+/// command such as `grant-role`, or a job such as a deleted user's
 /// erasure) or `ANONYMOUS`, the same in JSON and GraphQL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Enum, ToSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

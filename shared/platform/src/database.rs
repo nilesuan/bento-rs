@@ -667,7 +667,7 @@ pub struct MigrationStatus {
 }
 
 /// Where a migration stands, between this build and a module's history. It
-/// displays as `bento migrations` prints it.
+/// displays as `migrations` prints it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MigrationState {
     /// The history holds it, as this build has it.

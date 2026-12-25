@@ -282,6 +282,8 @@ mod testing {
         resource_types: &["user"],
         condition_keys: &[],
         policies: &[],
+        revision: 1,
+        retired_policies: &[],
     };
     const ORDERS: ModuleAccess = ModuleAccess {
         module: "orders",
@@ -289,6 +291,8 @@ mod testing {
         resource_types: &["order"],
         condition_keys: &[CUSTOMER_ID],
         policies: &[],
+        revision: 1,
+        retired_policies: &[],
     };
 
     /// The record of a change that a test makes on the store itself, as the
@@ -302,9 +306,14 @@ mod testing {
         )
     }
 
+    /// The modules of the tests, plus `extra`.
+    pub fn modules_with(extra: ModuleAccess) -> [ModuleAccess; 4] {
+        [MODULE_ACCESS, USERS, ORDERS, extra]
+    }
+
     /// The catalog of the tests, plus `extra`.
     pub fn catalog_with(extra: ModuleAccess) -> Catalog {
-        Catalog::new([MODULE_ACCESS, USERS, ORDERS, extra]).expect("a valid catalog")
+        Catalog::new(modules_with(extra)).expect("a valid catalog")
     }
 
     /// Knows the users and service accounts it was told about.

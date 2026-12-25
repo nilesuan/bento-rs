@@ -1453,8 +1453,9 @@ async fn a_retirement_deletes_only_what_is_still_built_in(store: &dyn AccessStor
     }
     assert_eq!(stored().await, before, "with their attachments, unrecorded");
 
-    for name in ["Again", "BeforeRevisions"] {
-        assert!(retire(name, 3).await, "{name}");
+    // Up to its own revision, and up to any, as for a module that is gone.
+    for (name, revision) in [("Again", 3), ("BeforeRevisions", u32::MAX)] {
+        assert!(retire(name, revision).await, "{name}");
     }
     let (roles, policies, records) = stored().await;
     assert_eq!(roles[0].policies(), [policy_name("Ours")]);

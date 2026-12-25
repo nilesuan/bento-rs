@@ -18,4 +18,6 @@ pub const MODULE_ACCESS: ModuleAccess = ModuleAccess {
     resource_types: &["change"],
     condition_keys: &[],
     policies: &[],
+    revision: 1,
+    retired_policies: &[],
 };
