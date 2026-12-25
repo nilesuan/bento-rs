@@ -1072,76 +1072,217 @@ mod tests {
             );
         }
 
-        /// A role, or else a database, that Postgres lets have two
-        /// connections at most.
-        struct TwoAtMost {
+        /// A role, or else a database, of its own, whose connections Postgres
+        /// limits. A limit on a database binds no superuser, as CI connects,
+        /// so there a role of its own is limited; elsewhere, where the role
+        /// may create no other, a database. Removed once it is dropped, even
+        /// by a test that fails first.
+        struct Limited {
             admin: PgConnection,
             name: String,
             /// A URL that connects as the role, or to the database.
             url: String,
+            /// `ROLE` or `DATABASE`.
+            kind: &'static str,
             /// Picks its sessions in `pg_stat_activity`, with `$1` for its
             /// name.
             of_it: &'static str,
-            drop: String,
+            removed: bool,
         }
 
-        impl TwoAtMost {
-            async fn new() -> Self {
+        impl Limited {
+            /// One of which Postgres takes `limit` connections at most, or
+            /// any number with -1.
+            async fn to(limit: i32) -> Self {
                 let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
-                let name = format!("keeps_open_{}", Uuid::new_v4().simple());
+                let name = format!("limited_{}", Uuid::new_v4().simple());
                 let mut admin = PgConnection::connect(&url).await.expect("Postgres answers");
-                // A limit on a database binds no superuser, as CI connects,
-                // so there a role of its own is limited; elsewhere, a
-                // database.
                 let superuser: bool = sqlx::query_scalar(
                     "SELECT rolsuper FROM pg_roles WHERE rolname = current_user",
                 )
                 .fetch_one(&mut admin)
                 .await
                 .expect("Postgres answers");
-                let (create, url, of_it, drop) = if superuser {
+                let (kind, create, url, of_it) = if superuser {
                     (
-                        format!("CREATE ROLE {name} LOGIN PASSWORD 'bento' CONNECTION LIMIT 2"),
+                        "ROLE",
+                        format!(
+                            "CREATE ROLE {name} LOGIN PASSWORD 'bento' CONNECTION LIMIT {limit}"
+                        ),
                         with(&url, &format!("user={name}&password=bento")),
                         "usename = $1",
-                        format!("DROP ROLE {name}"),
                     )
                 } else {
                     (
-                        format!("CREATE DATABASE {name} CONNECTION LIMIT 2"),
+                        "DATABASE",
+                        format!("CREATE DATABASE {name} CONNECTION LIMIT {limit}"),
                         with(&url, &format!("dbname={name}")),
                         "datname = $1",
-                        format!("DROP DATABASE {name} WITH (FORCE)"),
                     )
                 };
                 // The name is made here.
                 sqlx::raw_sql(AssertSqlSafe(create))
                     .execute(&mut admin)
                     .await
-                    .expect("a limit of two connections");
+                    .expect("a limit");
                 Self {
                     admin,
                     name,
                     url,
+                    kind,
                     of_it,
-                    drop,
+                    removed: false,
                 }
+            }
+
+            /// Has Postgres take `limit` connections at most from now on, or
+            /// any number with -1. Those open stay open.
+            async fn limit(&mut self, limit: i32) {
+                let (kind, name) = (self.kind, &self.name);
+                // The name is made here.
+                sqlx::raw_sql(AssertSqlSafe(format!(
+                    "ALTER {kind} {name} CONNECTION LIMIT {limit}"
+                )))
+                .execute(&mut self.admin)
+                .await
+                .expect("a new limit");
+            }
+
+            /// Ends each of its sessions, as Postgres does as it restarts.
+            async fn end_sessions(&mut self) {
+                let query = format!(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE {}",
+                    self.of_it
+                );
+                // The filter is this module's own.
+                sqlx::query(AssertSqlSafe(query.as_str()))
+                    .bind(&self.name)
+                    .execute(&mut self.admin)
+                    .await
+                    .expect("Postgres ends them");
+            }
+
+            /// The process ids of its sessions, once `until` holds of them,
+            /// or after 20 seconds.
+            async fn sessions_until(&mut self, until: impl Fn(&[i32]) -> bool) -> Vec<i32> {
+                let (of_it, name) = (self.of_it, self.name.as_str());
+                sessions_until(&mut self.admin, of_it, name, until).await
             }
 
             /// Waits until none of its sessions is left.
             async fn unused(&mut self) {
-                let (of_it, name) = (self.of_it, self.name.as_str());
-                sessions_until(&mut self.admin, of_it, name, <[i32]>::is_empty).await;
+                self.sessions_until(<[i32]>::is_empty).await;
             }
 
             async fn remove(mut self) {
                 self.unused().await;
                 // The name is made here.
-                sqlx::raw_sql(AssertSqlSafe(self.drop))
+                sqlx::raw_sql(AssertSqlSafe(self.removal()))
                     .execute(&mut self.admin)
                     .await
                     .expect("the limit goes");
+                self.removed = true;
             }
+
+            /// What removes it, its sessions ended.
+            fn removal(&self) -> String {
+                let (kind, name) = (self.kind, &self.name);
+                match kind {
+                    "DATABASE" => format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+                    _ => format!("DROP ROLE IF EXISTS {name}"),
+                }
+            }
+        }
+
+        /// A test that fails before [`Limited::remove`] leaves no role or
+        /// database behind. On a thread and a runtime of its own: this one
+        /// may be a runtime's, whose tasks wait meanwhile.
+        impl Drop for Limited {
+            fn drop(&mut self) {
+                if self.removed {
+                    return;
+                }
+                let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+                let (of_it, name, removal) = (self.of_it, self.name.clone(), self.removal());
+                let removing = std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("a runtime");
+                    runtime.block_on(async {
+                        let mut admin =
+                            PgConnection::connect(&url).await.expect("Postgres answers");
+                        let end = format!(
+                            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE {of_it}"
+                        );
+                        // The filter and the name are this module's own.
+                        sqlx::query(AssertSqlSafe(end.as_str()))
+                            .bind(&name)
+                            .execute(&mut admin)
+                            .await
+                            .expect("Postgres ends them");
+                        sessions_until(&mut admin, of_it, &name, <[i32]>::is_empty).await;
+                        sqlx::raw_sql(AssertSqlSafe(removal))
+                            .execute(&mut admin)
+                            .await
+                            .expect("the limit goes");
+                    });
+                });
+                // Already failing: what this adds would hide why.
+                let _ = removing.join();
+            }
+        }
+
+        /// After Postgres has ended a pool's connections and taken none for
+        /// a while, as while it restarts or fails over, the pool answers as
+        /// soon as Postgres takes connections again, and holds its minimum
+        /// again within one pass of the keeper (ADR 0136).
+        #[tokio::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_pool_answers_at_once_and_soon_holds_its_minimum_once_postgres_takes_connections_again()
+         {
+            let mut limited = Limited::to(-1).await;
+            let vars = [
+                ("DATABASE_URL", limited.url.as_str()),
+                ("DATABASE_MAX_CONNECTIONS", "3"),
+            ];
+            let resources = Resources::connect(&config(&vars), false, Opening::KeepMinimum)
+                .await
+                .expect("it starts");
+            resources
+                .open_minimums()
+                .await
+                .expect("Postgres takes them");
+            let keeping = tokio::spawn(resources.keep_minimums_every(Duration::from_millis(100)));
+
+            // Postgres ends them, and takes none for 12 seconds: long enough
+            // for sqlx, were it to try again, to wait 10 seconds between two
+            // tries.
+            limited.limit(0).await;
+            limited.end_sessions().await;
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            limited.limit(-1).await;
+            let lifted = tokio::time::Instant::now();
+
+            let answered =
+                tokio::time::timeout(Duration::from_secs(3), resources.check_databases()).await;
+            let answered_after = lifted.elapsed();
+            let deadline = lifted + Duration::from_secs(5);
+            let open = limited
+                .sessions_until(|open| open.len() == 3 || tokio::time::Instant::now() >= deadline)
+                .await;
+            let open_after = lifted.elapsed();
+            keeping.abort();
+            drop(resources);
+            limited.remove().await;
+
+            assert!(
+                matches!(answered, Ok(Ok(()))) && open.len() == 3,
+                "within 3 s of Postgres taking connections again, the pool answers: \
+                 {answered:?} after {answered_after:?}; within 5 s, it holds its minimum: \
+                 {} of 3 open after {open_after:?}",
+                open.len()
+            );
         }
 
         /// Where Postgres takes fewer connections than a pool keeps open, the
@@ -1150,7 +1291,7 @@ mod tests {
         #[tokio::test]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         async fn a_start_stops_where_postgres_takes_fewer_connections_than_a_pool_keeps_open() {
-            let mut limit = TwoAtMost::new().await;
+            let mut limit = Limited::to(2).await;
             let url = limit.url.clone();
             let start = |minimum: &'static str| {
                 let vars = [
@@ -1247,7 +1388,7 @@ mod tests {
         #[tokio::test]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         async fn requests_take_the_idle_connections_while_a_pool_opens_another() {
-            let limit = TwoAtMost::new().await;
+            let limit = Limited::to(2).await;
             let size = NonZeroU32::new(4).expect("4 is not 0");
             let pool = database::pool(&limit.url, size, 3).expect("a pool");
             let two = [pool.acquire().await, pool.acquire().await];
