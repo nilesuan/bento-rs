@@ -140,7 +140,7 @@ mutation {
 }
 ```
 
-Put the token under **Headers**, as `{"Authorization": "Bearer <accessToken>"}`, and ask away:
+Put the token under **Headers**, as `{"Authorization": "Bearer <accessToken>"}`, and ask away. GraphiQL's history keeps these headers, the token among them, in the browser's local storage.
 
 <p align="center">
   <picture>
