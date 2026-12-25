@@ -1,6 +1,6 @@
-//! What the `set-rollout` command does: it sets who a feature is on for, through
-//! the use case that the API gives admins, called as the system, so that an
-//! operator or a script needs no token, and no instance that serves
+//! What the `set-rollout` command does: it sets who a feature is on for,
+//! through the use case that the API gives admins, called as the system, so
+//! that an operator or a script needs no token, and no instance that serves
 //! (ADR 0128).
 
 use std::time::Duration;

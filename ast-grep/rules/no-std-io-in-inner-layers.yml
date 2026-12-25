@@ -8,8 +8,8 @@ note: |
   are tested without a file, a process, a socket, an environment variable or
   a standard stream. Define the port in `domain`, in the words of the code
   that needs it, and implement it in `infrastructure`. Take a setting as a
-  value, which `server` reads and passes in. Record what happens with
-  `tracing`, not `println!`.
+  value, which the code that wires the module reads and passes in. Record
+  what happens with `tracing`, not `println!`.
 files:
   - shared/kernel/src/**/*.rs
   - modules/*/contracts/src/**/*.rs

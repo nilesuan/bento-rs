@@ -1,6 +1,7 @@
 //! What CI would check for a change to each crate of this workspace: a
-//! change to a module checks that module, `server` and `xtask`, never
-//! another module, and leaves the image to the run on `main`.
+//! change to a module checks that module, what wires it, down to `server`,
+//! and `xtask`, never another module, and leaves the image to the run on
+//! `main`.
 
 use std::path::{Component, Path, PathBuf};
 

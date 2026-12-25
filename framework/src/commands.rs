@@ -336,7 +336,7 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
     }
 
     match &command {
-        // Done by now: the one above, the other in `main`.
+        // Done by now: the one above, the other in `run`.
         Command::Migrate | Command::Routes => Ok(()),
         Command::Migrations => list_migrations(program, &resources).await,
         Command::GrantRole { user, role } => {
@@ -489,10 +489,10 @@ async fn job_queue(
 /// How email leaves: through the project's own sender
 /// ([`Bento::email_sender`]), or else by `MAIL_TRANSPORT`. The notifications
 /// module sees only its `EmailSender` port, so choosing another changes
-/// nothing else. A
-/// command that `sends` no email gets a sender that refuses each, made from
-/// no setting, whatever the transport (ADR 0101): it starts while the
-/// configured sender would refuse a mail setting, and warns of none.
+/// nothing else. A command that `sends` no email gets a sender that refuses
+/// each, made from no setting, whatever the transport (ADR 0101): it starts
+/// while the configured sender would refuse a mail setting, and warns of
+/// none.
 ///
 /// [`Bento::email_sender`]: crate::Bento::email_sender
 async fn email_sender(
@@ -695,16 +695,15 @@ async fn work(modules: &Modules, resources: Arc<Resources>, config: &Config) -> 
 /// The limits on requests that `APP_RATE_LIMIT_*` set for every route,
 /// and the routes' own (`Bento::route_limits`), counted on the identity
 /// module's cache server beside the attempts, or in memory without one
-/// (ADR 0084).
-/// Their keys are the attempts': derived from `AUTH_ATTEMPTS_KEY`, or from
-/// `AUTH_JWT_SECRET` while it is unset, which every instance shares. Behind
-/// an identity provider there is no such secret, so no two instances could
-/// share a count: each draws keys of its own and counts in its memory,
-/// whatever cache server is set, whose outage would fail every request
-/// counted there and which no provider's token needs. With a limit on, the
-/// server that keeps the counts runs the script that counts requests once,
-/// and one that refuses it is an error: every request counted would fail
-/// there.
+/// (ADR 0084). Their keys are the attempts': derived from
+/// `AUTH_ATTEMPTS_KEY`, or from `AUTH_JWT_SECRET` while it is unset, which
+/// every instance shares. Behind an identity provider there is no such
+/// secret, so no two instances could share a count: each draws keys of its
+/// own and counts in its memory, whatever cache server is set, whose outage
+/// would fail every request counted there and which no provider's token
+/// needs. With a limit on, the server that keeps the counts runs the script
+/// that counts requests once, and one that refuses it is an error: every
+/// request counted would fail there.
 async fn request_limits(
     program: &Program,
     config: &Config,

@@ -1,6 +1,6 @@
-//! What the `dead-jobs` command does: the four use cases that the API gives admins
-//! for the jobs that died, called as the system, so that an operator or a
-//! script needs no token, and no instance that serves.
+//! What the `dead-jobs` command does: the four use cases that the API gives
+//! admins for the jobs that died, called as the system, so that an operator
+//! or a script needs no token, and no instance that serves.
 
 use std::time::Duration;
 
