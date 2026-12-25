@@ -202,14 +202,14 @@ The queue:
 
 The store, from a directory to S3, in a short maintenance window:
 1. Create the bucket, with credentials or a role that may read, write and delete under the prefix.
-2. `aws s3 sync <directory> s3://<bucket>/<prefix> --exclude '.*'`, where `<directory>` is `FILES_LOCAL_DIR` as mounted, while the service runs. Here and in step 4, run it as the server's user, since nobody else but root can read the files: with the image, that is user 65532, in a container that mounts the same volume or directory. The exclusion leaves out uploads in progress. This copies the bulk.
+2. `aws s3 sync <directory> s3://<bucket>/<prefix> --exclude '.*'`, where `<directory>` is `FILES_LOCAL_DIR` as mounted, while the service runs. Here and in step 4, run it as the server's user, since nobody else but root can read the files: with the image, that is user 65532, in a container that mounts the same volume or directory. Each file that it cannot read, it skips with a warning: have root give such a file to that user, and run it again. The exclusion leaves out uploads in progress. This copies the bulk.
 3. Stop every C-SERVE and C-WORK. Nothing uploads, deletes a file or removes content until step 5, and the deletions queued meanwhile wait in the queue.
-4. `aws s3 sync <directory> s3://<bucket>/<prefix> --exclude '.*' --delete`, as the same user. Go on only once it ends with no warning and exit code 0: a file that it cannot read, it skips, and deletes from the bucket. The bucket now holds what the directory holds and nothing else: the uploads made since step 2, and none of the contents deleted since.
+4. `aws s3 sync <directory> s3://<bucket>/<prefix> --exclude '.*' --delete`, as the same user. Go on only once it warns of no upload, since it also deletes from the bucket what it cannot read. The bucket now holds what the directory holds and nothing else: the uploads made since step 2, and none of the contents deleted since.
 5. Set `FILES_STORAGE=s3`, `FILES_S3_BUCKET` and `FILES_S3_PREFIX`, and `FILES_S3_ENDPOINT` outside AWS, everywhere, and start them. A deletion still queued, or a dead `files:DeleteContent` job retried later, removes its content from the bucket, where step 4 put it.
-6. `GET /api/v1/files/<id>/content` of an older file answers 200. On a 500, with "file <id> has a record but no content under <key>", stop the service, and repeat step 4.
+6. `GET /api/v1/files/<id>/content` of an older file answers 200. On a 500, with "file <id> has a record but no content under <key>", copy that file alone, as the same user: `aws s3 cp <directory>/<key> s3://<bucket>/<prefix>/<key>`. Never repeat step 4 once the service has started: its `--delete` removes what was uploaded since.
 7. After the observation window, delete the directory.
 
-The other direction is the same, with `aws s3 sync s3://<bucket>/<prefix> <directory>`, and `--delete` in step 4, as the server's user too. In step 1, make the directory instead, for that user and with mode 700, since `aws` writes files that everyone who can enter it can read. A new volume of Docker's gets both from the image, when a container of it first mounts the volume at `/data/files`.
+The other direction is the same, with `aws s3 sync s3://<bucket>/<prefix> <directory>`, and `--delete` in step 4, as the server's user too. In step 1, make the directory instead, for that user and with mode 700, since `aws` writes files that everyone who can enter it can read. A new volume of Docker's, which nobody but root can enter, gets that owner from the image, when a container of it first mounts the volume at `/data/files`.
 
 **Verify:** RB-03, an upload and a download, and a test file's deletion, which runs `job files:DeleteContent` from the new queue to `done`.
 
