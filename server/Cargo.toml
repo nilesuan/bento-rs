@@ -15,8 +15,8 @@ name = "bento"
 path = "src/main.rs"
 
 [dependencies]
-framework.workspace = true
 kernel.workspace = true
+framework.workspace = true
 orders-api.workspace = true
 orders-application.workspace = true
 orders-domain.workspace = true

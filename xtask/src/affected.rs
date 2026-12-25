@@ -39,7 +39,7 @@
 //!
 //! What `cargo xtask new-module` and `new-use-case` write is tried again
 //! when the commands or their templates change, and when what a new module
-//! is built from or wired into does: `shared/` and `server/`
+//! is built from or wired into does: `shared/`, `framework/` and `server/`
 //! ([ADR 0106](../../docs/adr/0106-generate-modules-and-use-cases-from-templates.md)).
 
 use std::{
@@ -89,6 +89,7 @@ const FUZZ_FILES: &[&str] = &[".clusterfuzzlite/"];
 /// the code in one of these calls for trying them.
 const GENERATORS: &[&str] = &[
     "shared/",
+    "framework/",
     "server/",
     "xtask/src/generate.rs",
     "xtask/src/new_module.rs",
@@ -525,14 +526,15 @@ mod tests {
                 &[],
             ),
             package(
+                "framework",
+                "framework",
+                &["platform", "users-application", "users-infrastructure"],
+                &[],
+            ),
+            package(
                 "server",
                 "server",
-                &[
-                    "platform",
-                    "users-application",
-                    "users-infrastructure",
-                    "orders-application",
-                ],
+                &["framework", "orders-application"],
                 &[],
             ),
             package("xtask", "xtask", &[], &[]),
@@ -554,6 +556,7 @@ mod tests {
         assert_eq!(
             names(&affected),
             [
+                "framework",
                 "server",
                 "users-application",
                 "users-domain",
@@ -571,7 +574,13 @@ mod tests {
         let affected = changing(&["shared/platform/src/config.rs"]);
         assert_eq!(
             names(&affected),
-            ["platform", "server", "users-infrastructure", "xtask"]
+            [
+                "framework",
+                "platform",
+                "server",
+                "users-infrastructure",
+                "xtask"
+            ]
         );
         assert!(!affected.everything);
     }
@@ -700,7 +709,8 @@ mod tests {
     fn the_generators_are_tried_again_when_what_they_write_may_break() {
         for path in [
             "shared/kernel/src/lib.rs",
-            "server/src/modules.rs",
+            "framework/src/module.rs",
+            "server/src/lib.rs",
             "server/tests/api/refusals.rs",
             "xtask/src/new_module.rs",
             "xtask/templates/use-case/get/rest.rs.tmpl",

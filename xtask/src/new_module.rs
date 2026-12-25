@@ -2,16 +2,12 @@
 //! thing, each owned by the user who created it, and wires it into the
 //! server, so that every check passes before anyone fills it in.
 //!
-//! The module is the one in `xtask/templates/module/`, under its own names.
-//! [`ADDITIONS`] and [`COUNTS`] are what it adds to the files that name
-//! every module: "Wire it into the server" of docs/guides/add-a-module.md,
-//! as data.
+//! The module is the one in `xtask/templates/module/`, under its own names,
+//! with the file of `server/src` that plugs it in. [`ADDITIONS`] and
+//! [`COUNTS`] are what it adds to the files that name every module: "Wire it
+//! into the server" of docs/guides/add-a-module.md, as data.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::{collections::BTreeSet, fs, path::Path};
 
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use serde_json::Value;
@@ -34,16 +30,13 @@ pub struct Made {
 /// Where the version of the module's first migration goes.
 const VERSION: &str = "00000000000000";
 
-const MODULES: &str = "server/src/modules.rs";
-const GRAPHQL: &str = "server/src/graphql.rs";
+const PROGRAM: &str = "server/src/lib.rs";
 const REFUSALS: &str = "server/tests/api/refusals.rs";
 
 /// Each place that names every module, and what a new one adds there.
 ///
-/// `<use_cases>` is the variable that holds the module's use cases as the
-/// server is wired, `<field>` what gives it to the `Modules`, `<tests>` the
-/// file of its end-to-end tests, and `<row-id>` what stands for the id of
-/// one that the module keeps in the table of refusals.
+/// `<tests>` is the file of its end-to-end tests, and `<row-id>` what stands
+/// for the id of one that the module keeps in the table of refusals.
 const ADDITIONS: &[(&str, At, &str)] = &[
     (
         "Cargo.toml",
@@ -63,99 +56,17 @@ warehouse-api = { path = "modules/warehouse/api" }"#,
     ),
     (
         "server/Cargo.toml",
-        At::BelowLine("-infrastructure.workspace = true"),
+        At::BelowLine("framework.workspace = true"),
         "warehouse-api.workspace = true
 warehouse-application.workspace = true
 warehouse-domain.workspace = true
 warehouse-infrastructure.workspace = true",
     ),
+    (PROGRAM, At::Mods, "mod warehouse;"),
     (
-        MODULES,
-        At::Above(&["use kernel::"]),
-        "use warehouse_application::WarehouseUseCases;
-use warehouse_domain::TinyWidgetRepository;
-use warehouse_infrastructure::{InMemoryTinyWidgetRepository, PgTinyWidgetRepository};",
-    ),
-    (
-        MODULES,
-        At::After(&["pub struct Modules {"], "UseCases"),
-        "    pub warehouse: WarehouseUseCases,",
-    ),
-    (
-        MODULES,
-        At::End(&["Catalog::new(["]),
-        "        warehouse_domain::authorization::MODULE_ACCESS,",
-    ),
-    (
-        MODULES,
-        At::End(&["struct Adapters {"]),
-        "    tiny_widgets: Arc<dyn TinyWidgetRepository>,",
-    ),
-    (
-        MODULES,
-        At::End(&["pub async fn postgres(", "let adapters = Adapters {"]),
-        r#"            tiny_widgets: Arc::new(PgTinyWidgetRepository::new(database("warehouse")?)),"#,
-    ),
-    (
-        MODULES,
-        At::End(&["pub async fn in_memory(", "let adapters = Adapters {"]),
-        "            tiny_widgets: Arc::new(InMemoryTinyWidgetRepository::default()),",
-    ),
-    (
-        MODULES,
-        At::Above(&["async fn wire(", "let access_grants ="]),
-        "        // warehouse: each tiny widget belongs to the user who created it.
-        let <use_cases> = WarehouseUseCases::new(
-            authorizer.clone(),
-            adapters.tiny_widgets,
-            clock.clone(),
-        );
-",
-    ),
-    (
-        MODULES,
-        At::End(&["let erasers: UserErasers = vec!["]),
-        r#"            ("warehouse", <use_cases>.user_eraser()),"#,
-    ),
-    (
-        MODULES,
-        At::End(&["async fn wire(", "Ok(Self {"]),
-        "            <field>,",
-    ),
-    (
-        MODULES,
-        At::End(&["pub fn migrations()", "{", "["]),
-        r#"        ("warehouse", &warehouse_infrastructure::MIGRATOR),"#,
-    ),
-    (
-        "server/src/openapi.rs",
-        At::EndOfBlock(&["fn rest(", "-> OpenApiRouter {"]),
-        "        .merge(warehouse_api::router(modules.warehouse.clone()))",
-    ),
-    (
-        GRAPHQL,
-        At::Above(&["use kernel::"]),
-        "use warehouse_api::{WarehouseMutation, WarehouseQuery};",
-    ),
-    (
-        GRAPHQL,
-        At::End(&["pub struct Query("]),
-        "    WarehouseQuery,",
-    ),
-    (
-        GRAPHQL,
-        At::End(&["pub struct Mutation("]),
-        "    WarehouseMutation,",
-    ),
-    (
-        GRAPHQL,
-        At::End(&["pub fn build_schema(", "Query("]),
-        "            WarehouseQuery::new(modules.warehouse.clone()),",
-    ),
-    (
-        GRAPHQL,
-        At::End(&["pub fn build_schema(", "Mutation("]),
-        "            WarehouseMutation::new(modules.warehouse.clone()),",
+        PROGRAM,
+        At::Above(&["Bento::new(", ".build()"]),
+        "    .module(warehouse::Warehouse)",
     ),
     (
         "server/tests/api/main.rs",
@@ -213,13 +124,6 @@ use warehouse_infrastructure::{InMemoryTinyWidgetRepository, PgTinyWidgetReposit
 /// Each number that counts every module, or what the modules have, by the
 /// text before it, and how many more a new one makes.
 const COUNTS: &[(&str, &str, u32)] = &[
-    (
-        MODULES,
-        "pub fn migrations() -> [(&'static str, &'static Migrator);",
-        1,
-    ),
-    // It ships a policy.
-    (MODULES, "pub const BUILT_INS_REVISION: u32 =", 1),
     // One path, which lists and creates.
     ("server/tests/api/openapi.rs", "const PATHS: usize =", 1),
     (
@@ -242,8 +146,19 @@ const POSTGRES_RESERVES: &str = "all analyse analyze and any array as asc asymme
     tablesample then to trailing true union unique user using variadic verbose when where window \
     with";
 
-/// The crates that are no module's, and the schema that every database has.
-const NOT_MODULES: &[&str] = &["kernel", "platform", "public", "server", "web", "xtask"];
+/// The crates that are no module's, the files of `server/src` that plug none
+/// in, and the schema that every database has.
+const NOT_MODULES: &[&str] = &[
+    "framework",
+    "kernel",
+    "lib",
+    "main",
+    "platform",
+    "public",
+    "server",
+    "web",
+    "xtask",
+];
 
 /// Writes the module `module`, which keeps `entity`: by default, what its
 /// own name is the plural of. What it refuses, it refuses before it writes.
@@ -257,18 +172,7 @@ pub fn write(
     let entity = entity_name(&name, entity)?;
     let read = |path: &str| fs::read_to_string(root.join(path)).unwrap_or_default();
 
-    // A variable of its own where the server has one of the name already,
-    // and a file where the tests do.
-    let use_cases = if identifiers(&read(MODULES), MODULES)?.contains(module) {
-        format!("{module}_use_cases")
-    } else {
-        module.to_owned()
-    };
-    let field = if use_cases == module {
-        use_cases.clone()
-    } else {
-        format!("{module}: {use_cases}")
-    };
+    // A file of its own where the tests have one of the name already.
     let tests = if root.join(format!("server/tests/api/{module}.rs")).exists() {
         format!("{module}_module")
     } else {
@@ -281,8 +185,6 @@ pub fn write(
         short
     };
     let names = Names::of(root, &name, &entity)?
-        .with_text("<use_cases>", &use_cases)
-        .with_text("<field>", &field)
         .with_text("<tests>", &tests)
         .with_text("<row-id>", &row_id)
         .with_text(
@@ -291,6 +193,11 @@ pub fn write(
         );
 
     let files = templates(root, "module")?;
+    if let Some((path, twice)) = two_meanings(&files, &Names::of_module(&name))? {
+        let path = names.fill(&path);
+        let why = format!("`{twice}` would mean two things in {path}");
+        return Err(module_not_called(module, &why));
+    }
     if let Some(why) = clash(root, &files, &names)? {
         return Err(not_called(&entity, &why));
     }
@@ -327,7 +234,6 @@ fn module_name(root: &Path, text: &str) -> Result<Name, String> {
              docs/guides/add-a-use-case.md."
         ));
     }
-    let server = fs::read_to_string(root.join(MODULES)).unwrap_or_default();
     let policy = format!("{}SelfService", name.to_pascal());
     let why = if is_rust_keyword(text) {
         "Rust keeps it for itself, and the module's name is one of its code's too".to_owned()
@@ -338,18 +244,38 @@ fn module_name(root: &Path, text: &str) -> Result<Name, String> {
         "Postgres reserves it, and the module's name is its schema's too".to_owned()
     } else if NOT_MODULES.contains(&text) {
         "something else in the workspace, or in every database, is called that".to_owned()
-    } else if fields(&server, "pub struct Modules {").contains(text) {
-        format!("`Modules`, in {MODULES}, has a field `{text}` that is no module's")
-    } else if server.contains(&format!("\"{policy}\"")) {
+    } else if let Some(path) = names_policy(root, &policy)? {
         format!(
-            "its policy would be `{policy}`, which RETIRED_BUILT_IN_POLICIES in {MODULES} lists, \
-             and a retired name is never used again (ADR 0032). Take it off that list only if no \
-             database has ever had it"
+            "its policy would be `{policy}`, which {path} names already. A policy has one module, \
+             and a retired one's name is never used again (ADR 0032): take it off the list of \
+             those that are retired only if no database has ever had it"
         )
     } else {
         return Ok(name);
     };
-    Err(format!("a module cannot be called `{text}`: {why}"))
+    Err(module_not_called(text, &why))
+}
+
+/// That a module cannot be called `module`, and why.
+fn module_not_called(module: &str, why: &str) -> String {
+    format!("a module cannot be called `{module}`: {why}")
+}
+
+/// The file that has a built-in policy called `policy`, or lists it as one
+/// that was: the program's, for the modules that are gone, or a module's.
+fn names_policy(root: &Path, policy: &str) -> Result<Option<String>, String> {
+    let of_modules = migrations::modules(root)?
+        .into_iter()
+        .map(|module| format!("modules/{module}/domain/src/authorization.rs"));
+    let name = format!("\"{policy}\"");
+    let names_it = |path: &String| {
+        let text = fs::read_to_string(root.join(path)).unwrap_or_default();
+        text.contains(&name)
+    };
+    Ok([PROGRAM.to_owned()]
+        .into_iter()
+        .chain(of_modules)
+        .find(names_it))
 }
 
 fn is_rust_keyword(text: &str) -> bool {
@@ -473,7 +399,7 @@ pub(crate) fn two_meanings(
 
 /// Why the names cannot be used: the first thing found that would have two
 /// meanings, in the module's own code, in that of a use case that
-/// `new-use-case` adds to it, or in the server's.
+/// `new-use-case` adds to it, or in the server's API.
 fn clash(root: &Path, files: &[(String, String)], names: &Names) -> Result<Option<String>, String> {
     if let Some((path, name)) = two_meanings(files, names)? {
         return Ok(Some(format!("`{name}` would mean two things in {path}")));
@@ -485,25 +411,6 @@ fn clash(root: &Path, files: &[(String, String)], names: &Names) -> Result<Optio
     }
     let read = |path: &str| fs::read_to_string(root.join(path)).unwrap_or_default();
     let taken = |name: &str, path: &str| Some(format!("{path} has `{name}` already"));
-
-    let mut in_server = BTreeMap::new();
-    for path in [MODULES, GRAPHQL] {
-        in_server.insert(path, identifiers(&read(path), path)?);
-    }
-    for (path, _, addition) in ADDITIONS {
-        let Some(known) = in_server.get(path).filter(|_| addition.starts_with("use ")) else {
-            continue;
-        };
-        for name in identifiers(&names.fill(addition), path)? {
-            if name != "use" && known.contains(&name) {
-                return Ok(taken(&name, path));
-            }
-        }
-    }
-    let field = names.fill("tiny_widgets");
-    if fields(&read(MODULES), "struct Adapters {").contains(&field) {
-        return Ok(taken(&field, MODULES));
-    }
 
     // Every schema has these, so the server leaves them out of the file.
     let name = names.fill("TinyWidget");
@@ -604,20 +511,6 @@ fn collect(tokens: TokenStream, in_braces: bool, in_import: bool, found: &mut BT
     }
 }
 
-/// The fields of the struct that `declaration`, a line of `code`, starts.
-fn fields(code: &str, declaration: &str) -> BTreeSet<String> {
-    let after = code
-        .split_once(declaration)
-        .map(|(_, after)| after)
-        .unwrap_or_default();
-    after
-        .lines()
-        .take_while(|line| !line.starts_with('}'))
-        .filter_map(|line| line.trim().split_once(':'))
-        .map(|(field, _)| field.trim_start_matches("pub ").to_owned())
-        .collect()
-}
-
 /// The ids of the operations in an OpenAPI document, each of which has one of
 /// its own: its handler's name, where that gives no other.
 pub(crate) fn operation_ids(document: &Value) -> BTreeSet<&str> {
@@ -700,18 +593,44 @@ mod tests {
         assert_eq!(copy.new_violations(), [""; 0]);
     }
 
-    /// A variable of the server, a file of its tests and the table of
-    /// refusals may have the name already.
+    /// The program lists its modules in one place, and the new one is there
+    /// whether or not it is the first.
+    #[test]
+    fn a_new_module_is_plugged_into_the_program() {
+        let copy = Fixture::of_workspace();
+        copy.write(
+            PROGRAM,
+            "//! The program.\n\nuse framework::{Bento, Program, Service};\n\n\
+             pub fn program() -> Program {\n    Bento::new(Service {\n        name: \"shop\",\n    \
+             })\n    .build()\n}\n",
+        );
+
+        for (module, entity) in [("menagerie", "arctic_fox"), ("aquarium", "sea_lion")] {
+            let made = write(&copy.0, module, Some(entity), noon()).expect("a module");
+            assert_eq!(made.written.by_hand, [""; 0]);
+        }
+
+        assert_eq!(
+            copy.read(PROGRAM),
+            "//! The program.\n\nmod menagerie;\nmod aquarium;\n\n\
+             use framework::{Bento, Program, Service};\n\n\
+             pub fn program() -> Program {\n    Bento::new(Service {\n        name: \"shop\",\n    \
+             })\n    .module(menagerie::Menagerie)\n    .module(aquarium::Aquarium)\n    \
+             .build()\n}\n"
+        );
+        // Not with the crates that the tests alone use.
+        let manifest = copy.read("server/Cargo.toml");
+        let (code, _) = manifest
+            .split_once("[dev-dependencies]")
+            .expect("both kinds of dependency");
+        assert!(code.contains("\naquarium-api.workspace = true\n"), "{code}");
+    }
+
+    /// A file of the server's tests and the table of refusals may have the
+    /// name already.
     #[test]
     fn a_new_module_leaves_the_names_that_the_server_has() {
         let copy = Fixture::of_workspace();
-
-        let made = write(&copy.0, "authorizer", Some("arctic_fox"), noon()).expect("a module");
-        assert_eq!(made.written.by_hand, [""; 0]);
-        let modules = copy.read(MODULES);
-        assert!(modules.contains("let authorizer_use_cases = AuthorizerUseCases::new("));
-        assert!(modules.contains("            authorizer: authorizer_use_cases,\n"));
-        assert!(modules.contains("(\"authorizer\", authorizer_use_cases.user_eraser()),"));
 
         let known = "\n// \"<sea-lion>\", stands for another module's.\n";
         copy.write(REFUSALS, &(copy.read(REFUSALS) + known));
@@ -736,11 +655,22 @@ mod tests {
     #[test]
     fn a_name_that_is_taken_or_would_mean_two_things_is_refused() {
         let copy = Fixture::of_workspace();
-        let retired = "RETIRED_BUILT_IN_POLICIES: &[&str] = &[";
-        let modules = copy
-            .read(MODULES)
-            .replace(retired, &format!("{retired}\"VivariumSelfService\", "));
-        copy.write(MODULES, &modules);
+        for (path, known, retired) in [
+            (
+                PROGRAM,
+                ".build()",
+                ".retired_policies([\"VivariumSelfService\"]).build()",
+            ),
+            (
+                "modules/users/domain/src/authorization.rs",
+                "retired_policies: &[]",
+                "retired_policies: &[\"TerrariumSelfService\"]",
+            ),
+        ] {
+            let text = copy.read(path);
+            assert!(text.contains(known), "{path} has no `{known}`");
+            copy.write(path, &text.replace(known, retired));
+        }
         let documented = r#""paths": {
             "/api/v1/pools/{id}": {
                 "get": { "operationId": "list_sea_lions" },
@@ -759,13 +689,29 @@ mod tests {
             ("gen", None, "Rust keeps it for itself"),
             ("order", None, "Postgres reserves it"),
             ("kernel", None, "something else in the workspace"),
-            ("queue", None, "has a field `queue` that is no module's"),
-            ("vivarium", None, "a retired name is never used again"),
+            ("lib", None, "something else in the workspace"),
+            (
+                "vivarium",
+                None,
+                "`VivariumSelfService`, which server/src/lib.rs names already",
+            ),
+            (
+                "terrarium",
+                None,
+                "which modules/users/domain/src/authorization.rs names already",
+            ),
+            // Whatever it keeps.
+            (
+                "host",
+                Some("walrus"),
+                "a module cannot be called `host`: `Host` would mean two things in \
+                 server/src/host.rs",
+            ),
             ("menagerie", Some("sea-lion"), "words of lower-case letters"),
             ("menagerie", Some("type"), "Rust keeps `type` for itself"),
             ("menagerie", Some("main"), "Cargo takes a src/main.rs for"),
-            // In its own code, in its use cases', in the server's, and in
-            // both of its APIs.
+            // In its own code, in its use cases', and in both of the
+            // server's APIs.
             (
                 "menagerie",
                 Some("owner"),
@@ -775,16 +721,6 @@ mod tests {
                 "menagerie",
                 Some("hidden"),
                 "`hidden` would mean two things in what `cargo xtask new-use-case`",
-            ),
-            (
-                "menagerie",
-                Some("role"),
-                "server/src/modules.rs has `RoleRepository`",
-            ),
-            (
-                "menagerie",
-                Some("feature"),
-                "server/src/modules.rs has `features`",
             ),
             (
                 "menagerie",

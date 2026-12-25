@@ -1,0 +1,39 @@
+//! Plugs the warehouse module into the program: what it declares, and the
+//! adapters it is built with.
+
+use std::sync::Arc;
+
+use framework::{Host, Manifest, Module, Parts};
+use warehouse_api::{WarehouseMutation, WarehouseQuery};
+use warehouse_application::WarehouseUseCases;
+use warehouse_domain::TinyWidgetRepository;
+use warehouse_infrastructure::{InMemoryTinyWidgetRepository, PgTinyWidgetRepository};
+
+/// The warehouse module: each tiny widget belongs to the user who created it.
+pub struct Warehouse;
+
+impl Module for Warehouse {
+    type Query = WarehouseQuery;
+    type Mutation = WarehouseMutation;
+
+    fn manifest(&self) -> Manifest {
+        Manifest::new("warehouse")
+            .access(warehouse_domain::authorization::MODULE_ACCESS)
+            .migrations(&warehouse_infrastructure::MIGRATOR)
+    }
+
+    async fn build(&self, host: Host) -> anyhow::Result<Parts<WarehouseQuery, WarehouseMutation>> {
+        let tiny_widgets: Arc<dyn TinyWidgetRepository> = match host.database {
+            Some(database) => Arc::new(PgTinyWidgetRepository::new(database)),
+            None => Arc::new(InMemoryTinyWidgetRepository::default()),
+        };
+        let use_cases = WarehouseUseCases::new(host.authorizer, tiny_widgets, host.clock);
+
+        Ok(Parts::new(
+            warehouse_api::router(use_cases.clone()),
+            WarehouseQuery::new(use_cases.clone()),
+            WarehouseMutation::new(use_cases.clone()),
+        )
+        .user_eraser(use_cases.user_eraser()))
+    }
+}

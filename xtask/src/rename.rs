@@ -35,7 +35,7 @@ const KEEP: &[&str] = &["docs/guides/new-project.md"];
 const LONGEST: usize = 64;
 
 /// Names a workspace package already uses; the binary must not take one.
-const RESERVED: &[&str] = &["kernel", "platform", "server", "web", "xtask"];
+const RESERVED: &[&str] = &["framework", "kernel", "platform", "server", "web", "xtask"];
 
 /// Names that Cargo refuses for a binary, since its build directory has
 /// folders called that. It would then run no command in the project, not
@@ -533,6 +533,7 @@ mod tests {
             "shop--api",
             "shop_api",
             "server",
+            "framework",
         ] {
             assert!(validate(bad).is_err(), "{bad}");
         }
