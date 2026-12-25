@@ -43,8 +43,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cargo auditable build --release --locked --package server \
     && cp target/release/bento /usr/local/bin/bento
 # Where file contents go with FILES_STORAGE=local. The runtime image has no
-# shell to make it, so it is made here and copied with its owner set.
-RUN mkdir -p /data/files
+# shell to make it, so it is made here and copied with its owner set, who
+# alone may enter it, as where the server makes it.
+RUN install -d -m 700 /data/files
 # The run stage's base has no libgcc, which the binary needs to unwind a
 # panic. It is copied from this stage, with the package's record, so that a
 # scanner and the SBOM see it as they see the base's own packages.
