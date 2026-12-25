@@ -7,6 +7,7 @@ use std::{
     io, iter, mem,
     net::IpAddr,
     num::NonZeroU32,
+    ops,
     pin::pin,
     str::FromStr as _,
     sync::{Arc, Mutex, PoisonError},
@@ -399,9 +400,9 @@ impl Retiring {
 /// Fails where the pool holds fewer than `minimum` as it ends, and says how
 /// many it held then: with the error of the first that did not open, or,
 /// where each opened, because connections closed, or requests gave them
-/// back to be lent again, as fast as it opened others. A pass that gave up
-/// waiting for a place, behind requests that then opened what was missing
-/// themselves, does not fail.
+/// back to be lent again, as fast as it opened others. sqlx counts a place
+/// from before its connection opens, so a pool that requests fill holds its
+/// minimum as far as this can tell, though Postgres may refuse each.
 ///
 /// The pool lends an idle connection before it opens one. So, as each
 /// starts to open, this takes the idle ones, and once it has started, asks
@@ -413,47 +414,94 @@ impl Retiring {
 /// opens goes back within the time that a request waits for a connection,
 /// or is dropped: none of them waits on sqlx's own question without end.
 pub async fn open_minimum(pool: &PgPool, minimum: u32) -> Result<(), (u32, sqlx::Error)> {
-    open_minimum_closing(pool, minimum).await.1
+    match open_minimum_closing(pool, minimum, false).await.1 {
+        Pass::Short(held, error) => Err((held, error)),
+        Pass::Holds | Pass::Unknown(..) => Ok(()),
+    }
 }
 
-/// [`open_minimum`], and how many of the idle connections that it took gave
-/// no answer, and were closed.
+/// What a pass of the keeper found of its pool (ADR 0136).
+#[derive(Debug)]
+pub(crate) enum Pass {
+    /// The pool holds its minimum, and Postgres answered in the pass: an
+    /// idle connection that it asked answered, or it opened one.
+    Holds,
+    /// The pool holds fewer than its minimum as the pass ends: how many,
+    /// and why.
+    Short(u32, sqlx::Error),
+    /// The pool counts its minimum, but nothing in the pass showed whether
+    /// Postgres answers: requests used the pool, so that the keeper asked
+    /// none of its idle connections, and opened none, and sqlx counts a
+    /// place from before its connection opens, so that requests that
+    /// Postgres refuses fill it as well as open connections do. How many it
+    /// counts, and the error of the pass's own attempt, if it made one,
+    /// such as one that gave up waiting for a place behind requests.
+    Unknown(u32, Option<sqlx::Error>),
+}
+
+/// How many of the idle connections that the keeper asked for an answer
+/// gave one, and how many gave none, and were closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Asked {
+    /// Those that answered, and went back to the pool.
+    pub answered: u32,
+    /// Those that gave no answer, and were closed.
+    pub closed: u32,
+}
+
+impl ops::AddAssign for Asked {
+    fn add_assign(&mut self, other: Self) {
+        self.answered += other.answered;
+        self.closed += other.closed;
+    }
+}
+
+/// [`open_minimum`], what it asked of the idle connections that it took,
+/// and what the pass found: `answered` says whether Postgres already
+/// answered in the pass, as when [`close_unanswering`] asked first.
 pub(crate) async fn open_minimum_closing(
     pool: &PgPool,
     minimum: u32,
-) -> (u32, Result<(), (u32, sqlx::Error)>) {
+    answered: bool,
+) -> (Asked, Pass) {
     let minimum = minimum.min(pool.options().get_max_connections());
     let mut asking = JoinSet::new();
-    let mut closed = 0;
-    let opened = open_until(pool, minimum, &mut asking, &mut closed).await;
-    closed += answers(&mut asking).await;
+    let mut asked = Asked::default();
+    let mut opened = 0;
+    let result = open_until(pool, minimum, &mut asking, &mut asked, &mut opened).await;
+    asked += answers(&mut asking).await;
     let held = pool.size();
-    let opened = match opened {
-        // A request takes a place that frees up before the keeper does, and
-        // opens a connection there itself where none is idle: a pass that
-        // waited behind such requests may give up while the pool holds its
-        // minimum all the same.
-        _ if held >= minimum => Ok(()),
-        Err(err) => Err((held, err)),
-        Ok(()) => Err((
+    let pass = if held < minimum {
+        Pass::Short(
             held,
-            sqlx::Error::Io(io::Error::other(
-                "connections closed, or requests gave them back to be lent again, as fast as it \
-                 opened others",
-            )),
-        )),
+            result.err().unwrap_or_else(|| {
+                sqlx::Error::Io(io::Error::other(
+                    "connections closed, or requests gave them back to be lent again, as fast \
+                     as it opened others",
+                ))
+            }),
+        )
+    } else if answered || asked.answered > 0 || opened > 0 {
+        Pass::Holds
+    } else {
+        // Requests used the pool, and it counted its minimum, or a request
+        // took a place that freed up before the keeper did, and the pass
+        // gave up behind it: whether their connections open, or Postgres
+        // refuses each, the pool counts the same.
+        Pass::Unknown(held, result.err())
     };
-    (closed, opened)
+    (asked, pass)
 }
 
 /// What [`open_minimum`] does: each idle connection that it takes is asked,
-/// and given back or closed, in a task of `asking`; `closed` counts those
-/// closed.
+/// and given back or closed, in a task of `asking`; `asked` counts what
+/// those that ended said, and `opened` the connections that it opened.
 async fn open_until(
     pool: &PgPool,
     minimum: u32,
     asking: &mut JoinSet<bool>,
-    closed: &mut u32,
+    asked: &mut Asked,
+    opened: &mut u32,
 ) -> Result<(), sqlx::Error> {
     let patience = pool.options().get_acquire_timeout();
     // Bounded: one that sqlx gives back just as another starts to open is
@@ -462,7 +510,7 @@ async fn open_until(
         // The pool counts each that the last took until it is back or
         // closed: most often, it is by now, since a question takes fewer
         // round trips than opening a connection.
-        *closed += answers(asking).await;
+        *asked += answers(asking).await;
         if pool.size() >= minimum {
             break;
         }
@@ -474,34 +522,40 @@ async fn open_until(
         for connection in idle {
             asking.spawn(ask_and_give_back(connection, patience).with_current_subscriber());
         }
-        let opened = match started {
-            Poll::Ready(opened) => opened,
+        let connection = match started {
+            Poll::Ready(connection) => connection,
             Poll::Pending => opening.await,
         }?;
+        *opened += 1;
         // Lent as soon as it is open: the next to open takes the idle ones
         // first.
-        give_back(opened, patience).await;
+        give_back(connection, patience).await;
     }
     Ok(())
 }
 
 /// Waits for each task of `asking` to end, and says how many of the
-/// connections that they asked gave no answer, and were closed.
-async fn answers(asking: &mut JoinSet<bool>) -> u32 {
-    let mut closed = 0;
+/// connections that they asked answered, and how many gave no answer, and
+/// were closed.
+async fn answers(asking: &mut JoinSet<bool>) -> Asked {
+    let mut asked = Asked::default();
     while let Some(answered) = asking.join_next().await {
-        // A task that panics drops its connection, which sqlx gives back.
-        if matches!(answered, Ok(false)) {
-            closed += 1;
+        match answered {
+            Ok(true) => asked.answered += 1,
+            Ok(false) => asked.closed += 1,
+            // A task that panics drops its connection, which sqlx gives
+            // back: it says nothing of Postgres.
+            Err(_) => {}
         }
     }
-    closed
+    asked
 }
 
 /// Asks each idle connection of `pool` for an answer, as sqlx does before
 /// it lends one, all at once, while nobody uses the pool, and closes those
 /// that give none within the time that a request waits for a connection;
-/// returns how many it closed. `Resources` runs it every [`KEEP_EVERY`], then
+/// returns how many answered, and how many it closed. `Resources` runs it
+/// every [`KEEP_EVERY`], then
 /// [`open_minimum`], for each pool of `serve` that keeps a minimum
 /// (ADR 0136).
 ///
@@ -518,10 +572,10 @@ async fn answers(asking: &mut JoinSet<bool>) -> u32 {
 /// wait on sqlx's own question without end. Returns once each is back or
 /// closed: on a runtime that a flood keeps busy, maybe long after it began,
 /// since each connection's time starts as its question goes.
-pub async fn close_unanswering(pool: &PgPool) -> u32 {
+pub async fn close_unanswering(pool: &PgPool) -> Asked {
     let patience = pool.options().get_acquire_timeout();
     if u32::try_from(pool.num_idle()).ok() != Some(pool.size()) {
-        return 0;
+        return Asked::default();
     }
     let mut asking = JoinSet::new();
     for connection in iter::from_fn(|| pool.try_acquire()) {

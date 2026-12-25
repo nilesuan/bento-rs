@@ -19,7 +19,7 @@ use crate::{
         redis_connection_apart,
     },
     config::{Config, DatabaseEndpoint, Endpoint},
-    database::{self, Database, Failing, KEEP_EVERY, Lending, ReadYourWrites},
+    database::{self, Database, Failing, KEEP_EVERY, Lending, Pass, ReadYourWrites},
 };
 
 /// How each pool of [`Resources`] opens its connections.
@@ -378,7 +378,9 @@ impl Resources {
     /// [`database::open_minimum`], for each pool, in a task of its own, so
     /// that a pool that Postgres or the network holds up holds up no other.
     /// A pool that cannot open them all is logged at `WARN` once as that
-    /// starts, and at `INFO` once it holds them again; idle connections that
+    /// starts, and at `INFO` once it holds them again in a pass in which
+    /// Postgres answers the keeper: a pass in which requests use the pool,
+    /// and it counts them all, says nothing; idle connections that
     /// gave no answer, and were closed, at `INFO`; the end of a pool's task,
     /// which only a panic ends, at `ERROR`. sqlx logs nothing of those that
     /// the keeper closes, but warns of each wait for a connection that takes
@@ -450,16 +452,21 @@ impl Resources {
 /// Keeps `minimum` of `pool`'s connections open, once, and logs what that
 /// found: idle connections that gave no answer, as when Postgres has
 /// restarted or failed over, and a pool that stays short, as that starts
-/// and once it is over. sqlx logs nothing of the connections that this
-/// closes; what it logs otherwise, [`Resources::keep_minimums`] says.
+/// and once it is over: only a pass in which Postgres answered ends that.
+/// A pass in which requests use the pool, and it counts `minimum`, tells
+/// nothing either way, since sqlx counts a place from before its connection
+/// opens, and changes nothing that was said (ADR 0136). sqlx logs nothing
+/// of the connections that this closes; what it logs otherwise,
+/// [`Resources::keep_minimums`] says.
 async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Failing) {
     let now = tokio::time::Instant::now();
     // Said as soon as it is known: opening may then take as long again.
-    say_closed(variable, database::close_unanswering(pool).await);
-    let (closed, opened) = database::open_minimum_closing(pool, minimum).await;
-    say_closed(variable, closed);
-    match opened {
-        Ok(()) => {
+    let asked = database::close_unanswering(pool).await;
+    say_closed(variable, asked.closed);
+    let (also, pass) = database::open_minimum_closing(pool, minimum, asked.answered > 0).await;
+    say_closed(variable, also.closed);
+    match pass {
+        Pass::Holds => {
             if short.ends(now) {
                 tracing::info!(
                     pool = variable,
@@ -468,7 +475,17 @@ async fn keep(variable: &str, pool: &PgPool, minimum: u32, short: &Failing) {
                 );
             }
         }
-        Err((held, error)) => {
+        Pass::Unknown(held, error) => {
+            tracing::debug!(
+                pool = variable,
+                held,
+                minimum,
+                error = error.as_ref().map(tracing::field::display),
+                "requests use the pool, which counts the connections that it keeps open: \
+                 nothing in the pass showed whether Postgres answers"
+            );
+        }
+        Pass::Short(held, error) => {
             if short.starts(now) {
                 tracing::warn!(
                     pool = variable,
@@ -1085,6 +1102,89 @@ mod tests {
         );
     }
 
+    /// A pool whose every place a request holds while sqlx tries again to
+    /// open a connection that Postgres refuses, as in an outage under load:
+    /// sqlx counts a place from before its connection opens. The pool
+    /// connects to a port that nothing listens on, which refuses at once.
+    async fn held_by_refused_requests(size: u32) -> (PgPool, Vec<tokio::task::JoinHandle<()>>) {
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port")
+            .local_addr()
+            .expect("its address");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(size)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_lazy(&format!("postgres://{closed}/app?sslmode=disable"))
+            .expect("a pool");
+        let requests = (0..size)
+            .map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    let _refused = pool.acquire().await;
+                })
+            })
+            .collect();
+        while pool.size() < size {
+            tokio::task::yield_now().await;
+        }
+        (pool, requests)
+    }
+
+    /// While requests hold every place of a pool, and Postgres refuses
+    /// them, a pass of the keeper cannot tell whether Postgres answers: it
+    /// says nothing, and a failure that it said had begun stands (ADR 0136).
+    /// On one thread, so that the requests run only while the test waits.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pass_while_refused_requests_hold_every_place_ends_no_failure() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let (pool, requests) = held_by_refused_requests(2).await;
+        let logged = crate::database::tests::Logged::of("platform::resources");
+        let short = Failing::default();
+        let earlier = tokio::time::Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("the clock has run for 10 seconds");
+        assert!(short.starts(earlier), "a failure begins");
+
+        keep("DATABASE_URL", &pool, 2, &short)
+            .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+            .await;
+        let held = pool.size();
+        requests.iter().for_each(tokio::task::JoinHandle::abort);
+
+        let lines = logged.take();
+        assert!(lines.is_empty(), "{lines:#?}");
+        assert_eq!(held, 2, "the requests held both places");
+        assert!(
+            short.ends(tokio::time::Instant::now()),
+            "the failure stands"
+        );
+    }
+
+    /// The same pass, where no failure had begun, warns of nothing, and
+    /// begins none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pass_while_refused_requests_hold_every_place_begins_no_failure() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let (pool, requests) = held_by_refused_requests(2).await;
+        let logged = crate::database::tests::Logged::of("platform::resources");
+        let short = Failing::default();
+
+        keep("DATABASE_URL", &pool, 2, &short)
+            .with_subscriber(tracing_subscriber::registry().with(logged.clone()))
+            .await;
+        requests.iter().for_each(tokio::task::JoinHandle::abort);
+
+        let lines = logged.take();
+        assert!(lines.is_empty(), "{lines:#?}");
+        assert!(
+            short.starts(tokio::time::Instant::now()),
+            "no failure began"
+        );
+    }
+
     // In a module named after the service it needs, which CI selects it by
     // (xtask/src/integrations.rs).
     mod postgres {
@@ -1174,7 +1274,7 @@ mod tests {
         /// One pass of the keeper, without its logs: how many idle
         /// connections it closed, and whether it then held its minimum.
         async fn pass(pool: &PgPool, minimum: u32) -> (u32, bool) {
-            let closed = database::close_unanswering(pool).await;
+            let closed = database::close_unanswering(pool).await.closed;
             (closed, database::open_minimum(pool, minimum).await.is_ok())
         }
 
@@ -1704,22 +1804,26 @@ mod tests {
             let at_once = Retiring::new(Duration::ZERO, Duration::ZERO);
             let pool = database::pool_retiring(&url, size, 3, at_once).expect("a pool");
 
-            let (closed, opened) = database::open_minimum_closing(&pool, 3).await;
+            let (asked, pass) = database::open_minimum_closing(&pool, 3, false).await;
 
-            assert_eq!(closed, 0, "none was idle");
-            let (held, _) = opened.expect_err("each closed as it went back");
-            assert_eq!((held, pool.size()), (0, 0));
+            assert_eq!(asked, database::Asked::default(), "none was idle");
+            assert!(
+                matches!(pass, Pass::Short(0, _)),
+                "each closed as it went back: {pass:?}"
+            );
+            assert_eq!(pool.size(), 0);
         }
 
         /// A request takes a place that frees up before the keeper does, and
         /// opens a connection there itself where none is idle. A pass that
         /// waits for a place behind such requests, in a pool that stays in
         /// use, gives up while the pool holds its minimum all the same: that
-        /// is no failure (ADR 0136). On one thread, so that the request runs
-        /// only once the test waits.
+        /// is no failure, but no answer of Postgres's either, since sqlx
+        /// counts a place from before its connection opens (ADR 0136). On one
+        /// thread, so that the request runs only once the test waits.
         #[tokio::test(flavor = "current_thread")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        async fn a_pass_that_waits_behind_requests_that_open_what_is_missing_does_not_fail() {
+        async fn a_pass_that_waits_behind_requests_that_open_what_is_missing_cannot_tell() {
             use std::{future::poll_fn, pin::pin, task::Poll};
 
             let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
@@ -1748,18 +1852,22 @@ mod tests {
             // waited first, takes its place; it runs only once this task
             // waits, so the pass finds the pool short, and waits behind it.
             closing.close().await.expect("it closes");
-            let mut keeping = pin!(database::open_minimum_closing(&pool, 2));
+            let mut keeping = pin!(database::open_minimum_closing(&pool, 2, false));
             let waits = poll_fn(|context| Poll::Ready(keeping.as_mut().poll(context).is_pending()));
             assert!(waits.await, "the pass waits for a place");
             opened_rx.await.expect("the request opened a connection");
-            let (closed, kept) = keeping.await;
+            let (asked, pass) = keeping.await;
             let size = pool.size();
             let _ = done.send(());
             request.await.expect("the request ends");
             drop(held);
 
-            assert_eq!((closed, size), (0, 2), "the pool held its minimum");
-            assert!(kept.is_ok(), "{kept:?}");
+            assert_eq!(asked, database::Asked::default(), "none was idle");
+            assert_eq!(size, 2, "the pool held its minimum");
+            assert!(
+                matches!(pass, Pass::Unknown(2, Some(sqlx::Error::PoolTimedOut))),
+                "{pass:?}"
+            );
         }
 
         /// A pass of the keeper on a runtime that a flood keeps busy, whose
@@ -1797,14 +1905,21 @@ mod tests {
             };
             // The flood takes its turn as soon as the pass has spawned what
             // asks each connection.
-            let closed = tokio::select! {
+            let asked = tokio::select! {
                 biased;
-                closed = database::close_unanswering(&pool) => closed,
+                asked = database::close_unanswering(&pool) => asked,
                 never = flood => never,
             };
             let open = sessions_until(&mut observer, by_name, &name, |open| open == first).await;
 
-            assert_eq!(closed, 0, "each answered");
+            assert_eq!(
+                asked,
+                database::Asked {
+                    answered: 3,
+                    closed: 0
+                },
+                "each answered"
+            );
             assert_eq!(open, first, "none was closed");
         }
 
