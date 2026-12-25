@@ -8,7 +8,7 @@
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-24 |
+| Last reviewed | 2026-12-25 |
 | Review trigger | When a pull request is added to, merged from or dropped from the release, or a gate changes |
 | Related work | [PRD](prd.md), [roadmap](roadmap.md), [risks](risks.md), [status](status.md), [test report](test-report.md), [open pull requests](https://github.com/nilesuan/bento-rs/pulls) |
 
@@ -81,7 +81,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | 46 | #48 docs: the roadmap plans the OpenAPI document (KI-08) | Maintainer | `main` | Merged, 2026-12-06 | CI on `main` |
 | Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge, and steps 32 to 46 | Done, 2026-12-11 | The tag `v0.1.0` on `d4873ee`, and its [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.1.0) ([status](status.md#boundary-decision-and-updates)) |
 | Release 0.2.0 | Release 0.2.0: KI-27's fixes, and those of KI-08, KI-17, KI-26 and KI-28, with every change since 0.1.0; the changelog's release section, a tag and a GitHub release, then the five advisories marked as patched in it | Maintainer | #150, #175 and #182, merged by 2026-12-16; the fixes of KI-08, KI-17, KI-26 and KI-28, merged by 2026-12-22 at 23:20Z | Done, 2026-12-23 | The tag `v0.2.0` on `0bd03ef`, its image and its [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.2.0), and the five advisories, which name 0.2.0 as patched ([status](status.md#boundary-decision-and-updates)) |
-| Release 0.3.0 | Release 0.3.0: every change since 0.2.0, with the fixes of KI-29 and KI-31 to KI-44; the changelog's release section, a tag and a GitHub release, then the advisories of what it fixes, published with it as the patched version | Maintainer | Every change merged by 2026-12-24 at 18:39Z | Decided on 2026-12-24; the tag is pending | Pending: the tag `v0.3.0`, its image, its GitHub release and the advisories ([status](status.md#boundary-decision-and-updates)) |
+| Release 0.3.0 | Release 0.3.0: every change since 0.2.0, with the fixes of KI-29 and KI-31 to KI-44; the changelog's release section, a tag and a GitHub release, then the advisories of what it fixes, published with it as the patched version | Maintainer | Every change merged by 2026-12-24 at 18:39Z | Done, 2026-12-25 | The tag `v0.3.0` on `ddb6b1d`, its image, its [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.3.0) and the ten advisories, which name 0.3.0 as patched ([status](status.md#boundary-decision-and-updates)) |
 | First project | The first project made from 0.1.0 | Maintainer | Release | Unknown | The project builds and passes CI after `cargo xtask rename` |
 
 **#15 and #31 were not part of the stack.** #15 added the Claude Code GitHub workflows, and #31 made the review check a pull request's head and base before it queues. Both were squash-merged into `main` on 2026-12-05, before the stack. Since 2026-12-05 the review workflow is turned off, and only the maintainer starts Claude in GitHub, until the maintainer decides otherwise ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)).
@@ -96,7 +96,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | The fixes decided on 2026-12-05 are merged | The maintainer's decisions on the known issues and the PRD's questions | #35 to #47 merged, each passing CI on `main` ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | Reached on 2026-12-06 | Maintainer |
 | Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Reached on 2026-12-11 | Maintainer |
 | Release 0.2.0 | KI-27's fixes on `main`, #150, #175 and #182 merged, and the fixes of KI-08, KI-17, KI-26 and KI-28; the release gates below pass on the release commit | A `v0.2.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#020---2026-12-23), and the five advisories marked as patched in 0.2.0 | Reached on 2026-12-23 | Maintainer |
-| Release 0.3.0 | The release gates below pass on the release commit | A `v0.3.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#030---2026-12-25), and the advisories of what it fixes, published | Decided on 2026-12-24; not reached: the tag is pending | Maintainer |
+| Release 0.3.0 | The release gates below pass on the release commit | A `v0.3.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#030---2026-12-25), and the advisories of what it fixes, published | Reached on 2026-12-25 | Maintainer |
 | The first project | 0.1.0 released | A repository created from the template that builds and passes CI | Not set | Maintainer |
 
 ## Capacity and budget
