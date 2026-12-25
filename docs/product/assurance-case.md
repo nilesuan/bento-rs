@@ -148,7 +148,7 @@ Run any test that this page names with `cargo test --workspace <its name>`. CI r
 - **It is not free of known problems.** Those that are open, with a way around each, are in [known issues](known-issues.md#known-issues). Those that count here:
   - many large transfers at once can use up the memory (KI-06);
   - with several instances and no shared cache, a signed-out access token works on the others until it expires (KI-20);
-  - one address can fill the log with refused attempts (KI-45), and fail requests of a server that has few database connections open (KI-46);
+  - one address can fail requests of a server that has few database connections open (KI-46), and, in every release so far, fill the log with refused attempts (KI-45), which `main` fixes;
   - a key that an identity provider withdrew goes on working when the provider still publishes a key for encryption, and none for signatures (KI-48).
 - **The newest release does not have all of it.** This page is about `main`. 0.3.0 does not have a Postgres on another machine prove who it is: name `sslmode=verify-full` in its database URLs (KI-47).
 - **A flood is the project's to stop.** By default, only signing in, signing up, asking for an emailed link and asking for a service account's token have a limit: one for each address, and for signing in and the links one for each account too. Every other route has one once a project sets `APP_RATE_LIMIT_PER_PRINCIPAL` and `APP_RATE_LIMIT_PER_ADDRESS`, or limits requests at its proxy. The connections served at once, 1,024 by default, are one count for everyone. None of it stops thousands of addresses.
