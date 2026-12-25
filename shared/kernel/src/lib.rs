@@ -12,6 +12,7 @@ mod error;
 mod features;
 mod jobs;
 mod page;
+mod retention;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod timestamp;
@@ -28,4 +29,5 @@ pub use error::{AppError, ErrorKind};
 pub use features::{Feature, FeatureFlags};
 pub use jobs::{Job, JobHandler, JobKind, Jobs, NewJob};
 pub use page::{Cursor, CursorKey, Direction, Page, PageRequest, TimeAndId};
+pub use retention::{Sweep, SweptBatch};
 pub use timestamp::{OutOfRangeError, ParseTimeError, SecondsFormat, TimeDelta, Timestamp};

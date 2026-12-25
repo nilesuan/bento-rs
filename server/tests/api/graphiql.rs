@@ -10,8 +10,8 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use framework::build_schema;
 use serde_json::{Value, json};
-use server::build_schema;
 use sha2::{Digest, Sha256};
 
 use crate::support::TestApp;

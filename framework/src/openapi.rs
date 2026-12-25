@@ -8,6 +8,7 @@
 //! `UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi` rewrites it.
 
 use axum::{body::Bytes, http::header, response::IntoResponse};
+use platform::telemetry::Service;
 use utoipa::{
     Modify,
     openapi::{InfoBuilder, OpenApi, OpenApiBuilder},
@@ -23,15 +24,19 @@ pub const OPENAPI_PATH: &str = "/api/openapi.json";
 /// Every module's REST routes, each with its entry in the document, and
 /// the upload route's body limit, `max_upload_bytes`.
 pub(crate) fn rest(modules: &Modules, max_upload_bytes: usize) -> OpenApiRouter {
-    OpenApiRouter::with_openapi(root())
-        .merge(identity_api::router(modules.identity.clone()))
+    let own = OpenApiRouter::with_openapi(root(&modules.service))
+        .merge(identity_api::router(
+            modules.identity.clone(),
+            modules.service.name,
+        ))
         .merge(users_api::router(modules.users.clone()))
         .merge(access_api::router(modules.access.clone()))
         .merge(audit_api::router(modules.audit.clone()))
-        .merge(orders_api::router(modules.orders.clone()))
         .merge(files_api::router(modules.files.clone(), max_upload_bytes))
         .merge(features_api::router(modules.features.clone()))
-        .merge(jobs_api::router(modules.jobs.clone()))
+        .merge(jobs_api::router(modules.jobs.clone()));
+    let project = modules.plugged.routes.iter().cloned();
+    project.fold(own, OpenApiRouter::merge)
 }
 
 /// The OpenAPI document of every REST route under `/api/v1`, as
@@ -61,14 +66,14 @@ pub fn openapi_json(api: &OpenApi) -> String {
     json
 }
 
-/// The document's title, version and description; the modules add the
-/// rest.
-fn root() -> OpenApi {
+/// The document's title and version, which are the program's, and its
+/// description; the modules add the rest.
+fn root(service: &Service) -> OpenApi {
     OpenApiBuilder::new()
         .info(
             InfoBuilder::new()
-                .title("bento")
-                .version(env!("CARGO_PKG_VERSION"))
+                .title(service.name)
+                .version(service.version)
                 .description(Some(
                     "The REST API. Every route under `/api/v1` is here, generated from its \
                      handler and its wire types. Errors are RFC 9457 problem details with a \

@@ -1,5 +1,5 @@
 use axum::{
-    extract::State,
+    extract::{FromRef, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -17,7 +17,7 @@ use crate::{
         LinkTokenRequest, NewClientSecretDto, RefreshTokenRequest, ResetPasswordRequest,
         ServiceAccountDto, SessionDto, SignInRequest, SignUpRequest,
     },
-    oauth,
+    oauth::{self, Challenge},
 };
 
 /// The identity REST routes, mounted by `server`. When an identity provider
@@ -69,8 +69,9 @@ use crate::{
 /// Each route is registered with its entry in the OpenAPI document
 /// (`routes!`), from its `#[utoipa::path]` (ADR 0078). The token
 /// endpoint's form, credentials and errors are described by hand, with
-/// OAuth's client credentials scheme ([`oauth::schemes`]).
-pub fn router(use_cases: IdentityUseCases) -> OpenApiRouter {
+/// OAuth's client credentials scheme ([`oauth::schemes`]). It asks for the
+/// credentials of `program`: that is its realm.
+pub fn router(use_cases: IdentityUseCases, program: &str) -> OpenApiRouter {
     OpenApiRouter::with_openapi(oauth::schemes())
         .routes(routes!(oauth::token))
         .routes(routes!(list_service_accounts, create_service_account))
@@ -87,7 +88,29 @@ pub fn router(use_cases: IdentityUseCases) -> OpenApiRouter {
         .routes(routes!(resend_verification))
         .routes(routes!(request_password_reset))
         .routes(routes!(reset_password))
-        .with_state(use_cases)
+        .with_state(Shared {
+            use_cases,
+            challenge: Challenge::new(program),
+        })
+}
+
+/// What the handlers share, each of which takes the part it needs.
+#[derive(Clone)]
+struct Shared {
+    use_cases: IdentityUseCases,
+    challenge: Challenge,
+}
+
+impl FromRef<Shared> for IdentityUseCases {
+    fn from_ref(shared: &Shared) -> Self {
+        shared.use_cases.clone()
+    }
+}
+
+impl FromRef<Shared> for Challenge {
+    fn from_ref(shared: &Shared) -> Self {
+        shared.challenge.clone()
+    }
 }
 
 /// Token responses must not be cached (RFC 6749, section 5.1).

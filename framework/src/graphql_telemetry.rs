@@ -260,8 +260,7 @@ mod tests {
     use std::time::Duration;
 
     use async_graphql::{EmptySubscription, Object, Schema};
-    use kernel::{Actor, AppError, SystemClock};
-    use notifications_infrastructure::InMemoryMailbox;
+    use kernel::{Actor, AppError};
     use opentelemetry::{
         metrics::MeterProvider as _,
         trace::{SpanKind, Status, TracerProvider as _},
@@ -279,9 +278,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        Modules,
+        InMemory,
         graphql::{build_schema_with, read_operations},
-        testing::Log,
+        testing::{Log, program},
     };
 
     /// A tracer, a meter and a log, down to `TRACE`, that keep what they
@@ -737,8 +736,9 @@ mod tests {
         const PASSWORD: &str = "correct horse battery staple";
         const EMAIL: &str = "ada@example.com";
         let observed = observed();
-        let modules =
-            Modules::in_memory(Arc::new(InMemoryMailbox::default()), Arc::new(SystemClock)).await;
+        let program = program().build();
+        let modules = program.in_memory(InMemory::default()).await;
+        let modules = modules.expect("the modules start");
         let schema = build_schema_with(&modules, true, &observed.meter());
         let account = json!({ "email": EMAIL, "password": PASSWORD });
         let written_out =

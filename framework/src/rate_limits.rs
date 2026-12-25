@@ -787,8 +787,8 @@ mod tests {
                 }
             }
             let targets = [
-                "server::rate_limits",
-                "server::observability",
+                "framework::rate_limits",
+                "framework::observability",
                 "identity_infrastructure::attempts",
                 "web::error",
             ];

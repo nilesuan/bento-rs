@@ -3,10 +3,10 @@
 
 use axum::http::StatusCode;
 use files_domain::jobs::{DELETE_CONTENT, ERASE_OWNER_FILES, ERASE_OWNER_FILES_UNTIL};
+use framework::Swept;
 use identity_application::DeletedTokens;
 use kernel::{NewJob, TimeDelta};
 use serde_json::json;
-use server::Swept;
 use users_domain::jobs::ERASE_USER_DATA;
 
 use crate::support::{PASSWORD, TestApp, TestUser};

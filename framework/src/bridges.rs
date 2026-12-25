@@ -3,9 +3,10 @@
 //! Modules never depend on each other. When one needs something from
 //! another, it declares a port in its own domain, in its own words, and the
 //! module that has it publishes what it offers in its `contracts` crate.
-//! Only `server` sees both, so the adapter between them lives here, one
-//! file per module whose ports are answered: `orders::UsersCustomerDirectory`
-//! answers orders' `CustomerDirectory` with users' `UserDirectory`.
+//! Only this crate sees both, so the adapter between them lives here, one
+//! file per module whose ports are answered: `users::IdentityUserSessions`
+//! answers users' `UserSessions` with identity's `TokenRevocation`. The
+//! bridges of a project's own module are in the file that plugs it in.
 //!
 //! A bridge only translates and delegates: the rules, and the words of an
 //! email, stay in the modules. Each one is tested here, against the real
@@ -14,7 +15,6 @@
 
 pub mod access;
 pub mod identity;
-pub mod orders;
 pub mod users;
 
 /// The modules that bridges call, in memory.

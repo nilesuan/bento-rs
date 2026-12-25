@@ -1,4 +1,4 @@
-//! What the API offers, as `bento routes` lists it.
+//! What the API offers, as the `routes` command lists it.
 
 use async_graphql::parser::{
     parse_schema,

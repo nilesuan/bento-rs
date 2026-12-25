@@ -1,8 +1,13 @@
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
+    sync::Arc,
+};
 
 use access_api::{AccessMutation, AccessQuery};
+use anyhow::ensure;
 use async_graphql::{
-    BatchRequest, EmptySubscription, MergedObject, Name, Schema, Value as ConstValue, Variables,
+    BatchRequest, BatchResponse, EmptySubscription, MergedObject, Name, ObjectType, Request,
+    Response, Schema, Value as ConstValue, Variables,
     parser::{
         Positioned, parse_query,
         types::{
@@ -10,6 +15,7 @@ use async_graphql::{
             SelectionSet,
         },
     },
+    registry::{MetaType, Registry},
 };
 use async_graphql_value::Value;
 use audit_api::AuditQuery;
@@ -19,19 +25,21 @@ use identity_api::{IdentityMutation, IdentityQuery};
 use jobs_api::{JobsMutation, JobsQuery};
 use kernel::AppError;
 use opentelemetry::{global, metrics::Meter};
-use orders_api::{OrdersMutation, OrdersQuery};
 use users_api::{UsersMutation, UsersQuery};
 
 use crate::{
-    Modules,
+    Modules, NoFields,
     graphql_telemetry::{DoesNotParse, ObservedOperations},
 };
 
+// The schema prints the comments of both roots, and their fields in this
+// order. `P` holds those of the project's modules.
+
 /// The GraphQL `Query` root: each module contributes its own fields.
 #[derive(MergedObject)]
-pub struct Query(
+struct Query<P: ObjectType>(
     UsersQuery,
-    OrdersQuery,
+    P,
     FilesQuery,
     FeaturesQuery,
     AccessQuery,
@@ -42,17 +50,63 @@ pub struct Query(
 
 /// The GraphQL `Mutation` root: each module contributes its own fields.
 #[derive(MergedObject)]
-pub struct Mutation(
+struct Mutation<P: ObjectType>(
     IdentityMutation,
     UsersMutation,
-    OrdersMutation,
+    P,
     FilesMutation,
     FeaturesMutation,
     AccessMutation,
     JobsMutation,
 );
 
-pub type AppSchema = Schema<Query, Mutation, EmptySubscription>;
+/// The GraphQL schema of every module, whichever a project adds.
+#[derive(Clone)]
+pub struct AppSchema(Arc<dyn Execute>);
+
+impl AppSchema {
+    /// Runs one operation.
+    pub async fn execute(&self, request: impl Into<Request> + Send) -> Response {
+        self.0.execute(request.into()).await
+    }
+
+    /// Runs one operation, or a batch of them.
+    pub async fn execute_batch(&self, batch: BatchRequest) -> BatchResponse {
+        self.0.execute_batch(batch).await
+    }
+
+    /// The schema as text, in GraphQL's definition language.
+    pub fn sdl(&self) -> String {
+        self.0.sdl()
+    }
+}
+
+/// What the server asks of a schema, whose type names each module's roots.
+#[async_trait::async_trait]
+trait Execute: Send + Sync {
+    async fn execute(&self, request: Request) -> Response;
+    async fn execute_batch(&self, batch: BatchRequest) -> BatchResponse;
+    fn sdl(&self) -> String;
+}
+
+#[async_trait::async_trait]
+impl<Q, M> Execute for Schema<Q, M, EmptySubscription>
+where
+    Q: ObjectType + 'static,
+    M: ObjectType + 'static,
+{
+    async fn execute(&self, request: Request) -> Response {
+        Self::execute(self, request).await
+    }
+
+    async fn execute_batch(&self, batch: BatchRequest) -> BatchResponse {
+        Self::execute_batch(self, batch).await
+    }
+
+    fn sdl(&self) -> String {
+        Self::sdl(self)
+    }
+}
 
 /// The most operations one `POST /graphql` may hold. Each runs within the
 /// depth and complexity limits below, so a batch multiplies them.
@@ -646,7 +700,8 @@ fn text_size(len: usize) -> u64 {
     u64::try_from(len / 1024).map_or(u64::MAX, |kib| kib.saturating_add(1))
 }
 
-/// Builds the schema. Field names must be unique across modules.
+/// Builds the schema. Field names are unique across modules
+/// ([`check_fields`]).
 ///
 /// Resolvers find the caller with `web::graphql_actor`: the `/graphql`
 /// handler in `app.rs` adds it to every request's data.
@@ -655,7 +710,7 @@ fn text_size(len: usize) -> u64 {
 /// `__schema` and `__type` answer `null`, and the error of a field or an
 /// argument that a type lacks suggests no name, so that a caller cannot read
 /// the schema from the API. The types are the same either way, and so is
-/// [`Schema::sdl`].
+/// [`AppSchema::sdl`].
 ///
 /// Each operation gets a span, and a point in
 /// `api.graphql.operation.duration` ([`ObservedOperations`]).
@@ -676,41 +731,119 @@ pub(crate) fn build_schema_with(
     introspection: bool,
     meter: &Meter,
 ) -> AppSchema {
-    let schema = Schema::build(
-        Query(
-            UsersQuery::new(modules.users.clone()),
-            OrdersQuery::new(modules.orders.clone()),
-            FilesQuery::new(modules.files.clone()),
-            FeaturesQuery::new(modules.features.clone()),
-            AccessQuery::new(modules.access.clone()),
-            IdentityQuery::new(modules.identity.clone()),
-            JobsQuery::new(modules.jobs.clone()),
-            AuditQuery::new(modules.audit.clone()),
-        ),
-        Mutation(
-            IdentityMutation::new(modules.identity.clone()),
-            UsersMutation::new(modules.users.clone()),
-            OrdersMutation::new(modules.orders.clone()),
-            FilesMutation::new(modules.files.clone()),
-            FeaturesMutation::new(modules.features.clone()),
-            AccessMutation::new(modules.access.clone()),
-            JobsMutation::new(modules.jobs.clone()),
-        ),
-        EmptySubscription,
-    )
-    // Cheap protection against abusive queries. Raise them, or MAX_BATCH,
-    // when a real client needs more.
-    .limit_depth(10)
-    .limit_complexity(1_000)
-    .extension(ObservedOperations::new(meter))
-    .extension(web::NullableIntPropagation);
-    if introspection {
-        schema.finish()
-    } else {
-        schema
-            .disable_introspection()
-            .disable_suggestions()
-            .finish()
+    modules.plugged.roots.schema(modules, introspection, meter)
+}
+
+/// The project's part of the GraphQL roots, whatever its types: it builds
+/// the whole schema, since only it knows them.
+pub(crate) trait Roots: Send + Sync {
+    /// See [`build_schema_with`].
+    fn schema(&self, modules: &Modules, introspection: bool, meter: &Meter) -> AppSchema;
+}
+
+/// The names of the fields that a module gives `Query` and `Mutation`.
+pub(crate) struct Fields {
+    query: Vec<String>,
+    mutation: Vec<String>,
+}
+
+impl Fields {
+    pub fn of<Q: ObjectType, M: ObjectType>() -> Self {
+        Self {
+            query: names::<Q>(),
+            mutation: names::<M>(),
+        }
+    }
+}
+
+fn names<T: ObjectType>() -> Vec<String> {
+    match Registry::default().create_fake_output_type::<T>() {
+        MetaType::Object { fields, .. } => fields.into_keys().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Fails when one of the project's modules gives `Query` or `Mutation` a
+/// field that another module gives too, the framework's included.
+/// async-graphql would answer with one of the two, and never say so.
+pub(crate) fn check_fields(project: &[(&'static str, Fields)]) -> anyhow::Result<()> {
+    let own = Fields::of::<Query<NoFields>, Mutation<NoFields>>();
+    let mut queries: BTreeSet<&String> = own.query.iter().collect();
+    let mut mutations: BTreeSet<&String> = own.mutation.iter().collect();
+    for (module, fields) in project {
+        for (root, given, taken) in [
+            ("Query", &fields.query, &mut queries),
+            ("Mutation", &fields.mutation, &mut mutations),
+        ] {
+            for field in given {
+                ensure!(
+                    taken.insert(field),
+                    "the {module} module gives GraphQL's {root} the field {field}, which another \
+                     module gives it already: call one of them something else"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The fields that the project's modules add to `Query` and `Mutation`.
+pub(crate) struct ProjectRoots<Q, M> {
+    query: Arc<Q>,
+    mutation: Arc<M>,
+}
+
+impl<Q, M> ProjectRoots<Q, M> {
+    pub fn new(query: Q, mutation: M) -> Self {
+        Self {
+            query: Arc::new(query),
+            mutation: Arc::new(mutation),
+        }
+    }
+}
+
+impl<Q, M> Roots for ProjectRoots<Q, M>
+where
+    Q: ObjectType + 'static,
+    M: ObjectType + 'static,
+{
+    fn schema(&self, modules: &Modules, introspection: bool, meter: &Meter) -> AppSchema {
+        let schema = Schema::build(
+            Query(
+                UsersQuery::new(modules.users.clone()),
+                self.query.clone(),
+                FilesQuery::new(modules.files.clone()),
+                FeaturesQuery::new(modules.features.clone()),
+                AccessQuery::new(modules.access.clone()),
+                IdentityQuery::new(modules.identity.clone()),
+                JobsQuery::new(modules.jobs.clone()),
+                AuditQuery::new(modules.audit.clone()),
+            ),
+            Mutation(
+                IdentityMutation::new(modules.identity.clone()),
+                UsersMutation::new(modules.users.clone()),
+                self.mutation.clone(),
+                FilesMutation::new(modules.files.clone()),
+                FeaturesMutation::new(modules.features.clone()),
+                AccessMutation::new(modules.access.clone()),
+                JobsMutation::new(modules.jobs.clone()),
+            ),
+            EmptySubscription,
+        )
+        // Cheap protection against abusive queries. Raise them, or
+        // MAX_BATCH, when a real client needs more.
+        .limit_depth(10)
+        .limit_complexity(1_000)
+        .extension(ObservedOperations::new(meter))
+        .extension(web::NullableIntPropagation);
+        AppSchema(Arc::new(if introspection {
+            schema.finish()
+        } else {
+            schema
+                .disable_introspection()
+                .disable_suggestions()
+                .finish()
+        }))
     }
 }
 

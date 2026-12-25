@@ -117,8 +117,26 @@ struct ErrorBody {
     error_description: &'static str,
 }
 
-impl IntoResponse for OAuthError {
-    fn into_response(self) -> Response {
+/// What the token endpoint asks for credentials with: HTTP Basic's, for the
+/// realm that is named after the program.
+#[derive(Debug, Clone)]
+pub(crate) struct Challenge(HeaderValue);
+
+impl Challenge {
+    /// Of `program`, without the characters that a realm between quotes, or
+    /// a header, cannot hold.
+    pub(crate) fn new(program: &str) -> Self {
+        let realm: String = program
+            .chars()
+            .filter(|c| matches!(c, ' '..='~') && !matches!(c, '"' | '\\'))
+            .collect();
+        let challenge = format!(r#"Basic realm="{realm}""#);
+        Self(HeaderValue::from_str(&challenge).expect("visible ASCII is a header's value"))
+    }
+}
+
+impl OAuthError {
+    fn into_response(self, challenge: &Challenge) -> Response {
         let body = ErrorBody {
             error: self.error,
             error_description: self.description,
@@ -130,10 +148,9 @@ impl IntoResponse for OAuthError {
         )
             .into_response();
         if self.status == StatusCode::UNAUTHORIZED {
-            response.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static(r#"Basic realm="bento""#),
-            );
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, challenge.0.clone());
         }
         response
     }
@@ -236,6 +253,7 @@ pub(crate) fn schemes() -> OpenApi {
 )]
 pub(crate) async fn token(
     State(use_cases): State<IdentityUseCases>,
+    State(challenge): State<Challenge>,
     CurrentActor(actor): CurrentActor,
     headers: HeaderMap,
     Bytes(body): Bytes,
@@ -246,7 +264,7 @@ pub(crate) async fn token(
     };
     let (client_id, client_secret) = match credentials(&headers, &body) {
         Ok(credentials) => credentials,
-        Err(err) => return err.into_response(),
+        Err(err) => return err.into_response(&challenge),
     };
     match service_accounts
         .issue_service_token
@@ -262,7 +280,7 @@ pub(crate) async fn token(
             }),
         )
             .into_response(),
-        Err(err) => refusal(err),
+        Err(err) => refusal(err, &challenge),
     }
 }
 
@@ -270,13 +288,13 @@ pub(crate) async fn token(
 /// credentials refused, too many attempts from its address, or an internal
 /// failure, logged here as every internal error is, with its cause. The
 /// use case returns nothing else; anything new needs its OAuth answer here.
-fn refusal(err: AppError) -> Response {
+fn refusal(err: AppError, challenge: &Challenge) -> Response {
     match err.code() {
-        "identity.invalid_client" => OAuthError::invalid_client().into_response(),
+        "identity.invalid_client" => OAuthError::invalid_client().into_response(challenge),
         "identity.too_many_attempts" => too_many_attempts(err.retry_after()),
         _ if err.kind() == ErrorKind::Internal => {
             log_if_internal(&err);
-            OAuthError::server_error().into_response()
+            OAuthError::server_error().into_response(challenge)
         }
         _ => ApiError(err).into_response(),
     }
@@ -380,6 +398,12 @@ mod tests {
 
     use super::*;
 
+    /// What a program called `my-api` answers a token request with that
+    /// failed with `err`.
+    fn refused(err: AppError) -> Response {
+        refusal(err, &Challenge::new("my-api"))
+    }
+
     /// The status, headers and JSON body of `response`.
     async fn read(response: Response) -> (StatusCode, HeaderMap, Value) {
         let (parts, body) = response.into_parts();
@@ -395,7 +419,7 @@ mod tests {
     async fn an_internal_failure_is_a_server_error_in_oauths_form_without_its_cause() {
         let cause = "attempts: the cache server at 10.0.0.7 timed out";
 
-        let (status, headers, body) = read(refusal(AppError::internal(cause))).await;
+        let (status, headers, body) = read(refused(AppError::internal(cause))).await;
 
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
@@ -415,7 +439,7 @@ mod tests {
             Duration::from_millis(1_500),
         );
 
-        let (status, headers, body) = read(refusal(err)).await;
+        let (status, headers, body) = read(refused(err)).await;
 
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(headers[header::RETRY_AFTER], "2");
@@ -431,12 +455,25 @@ mod tests {
     async fn refused_credentials_are_an_invalid_client_that_asks_for_basic() {
         let err = AppError::unauthorized("identity.invalid_client", "no such client");
 
-        let (status, headers, body) = read(refusal(err)).await;
+        let (status, headers, body) = read(refused(err)).await;
 
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(headers[header::WWW_AUTHENTICATE], r#"Basic realm="bento""#);
+        assert_eq!(headers[header::WWW_AUTHENTICATE], r#"Basic realm="my-api""#);
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(body["error"], "invalid_client");
+    }
+
+    #[test]
+    fn a_name_that_a_realm_cannot_hold_whole_loses_what_it_cannot() {
+        for (program, realm) in [
+            ("my api 2.0", "my api 2.0"),
+            (r#"a"b\c"#, "abc"),
+            ("caf\u{e9}\r\nX-Injected: 1", "cafX-Injected: 1"),
+            ("", ""),
+        ] {
+            let Challenge(value) = Challenge::new(program);
+            assert_eq!(value, format!(r#"Basic realm="{realm}""#), "{program:?}");
+        }
     }
 
     fn headers(pairs: &[(header::HeaderName, &str)]) -> HeaderMap {

@@ -401,7 +401,7 @@ mod tests {
 
     fn config(vars: &[(&str, &str)]) -> Config {
         let vars: HashMap<&str, &str> = vars.iter().copied().collect();
-        Config::from_lookup(&["orders", "files"], |name| match name {
+        Config::from_lookup("my-api", &["orders", "files"], |name| match name {
             "AUTH_JWT_SECRET" => Some("a-secret-of-at-least-thirty-two-bytes".to_owned()),
             _ => vars.get(name).map(|value| (*value).to_owned()),
         })

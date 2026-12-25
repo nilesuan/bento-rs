@@ -6,9 +6,9 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use framework::SetRollout;
 use kernel::{AppError, TimeDelta};
 use serde_json::{Value, json};
-use server::SetRollout;
 
 use crate::support::{TestApp, TestResponse, TestUser};
 
@@ -464,7 +464,7 @@ async fn graphql_refuses_a_change_made_from_a_stale_read_too() {
 /// modules.
 async fn set_rollout_command(app: &TestApp, rollout: Value) -> Result<Value, AppError> {
     let args = ["orders:Reorder".to_owned(), rollout.to_string()];
-    let printed = SetRollout::from_args(args)
+    let printed = SetRollout::from_args("bento", args)
         .expect("a call that it knows")
         .run(&app.modules().features, Duration::from_secs(30))
         .await?;

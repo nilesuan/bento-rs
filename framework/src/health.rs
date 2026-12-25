@@ -471,8 +471,8 @@ mod tests {
                 }
             }
         });
-        let url = format!("postgres://bento@{addr}/bento?sslmode=disable");
-        let config = Config::from_lookup(&["users"], |name| match name {
+        let url = format!("postgres://app@{addr}/app?sslmode=disable");
+        let config = Config::from_lookup("my-api", &["users"], |name| match name {
             "DATABASE_URL" => Some(url.clone()),
             "AUTH_JWT_SECRET" => Some("a-secret-of-at-least-thirty-two-bytes".to_owned()),
             _ => None,

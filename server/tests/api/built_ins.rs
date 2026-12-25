@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use access_domain::{PolicyDocument, authorization::BUILT_IN_ROLES};
+use framework::BUILT_INS_REVISION;
 use serde_json::{Value, json};
-use server::{BUILT_INS_REVISION, catalog};
 
 /// `server/built-ins.json` holds the built-in roles and policies that the
 /// code ships, and their revision, `BUILT_INS_REVISION`. Each stored
@@ -55,7 +55,7 @@ fn built_ins_match_their_revision_and_the_committed_snapshot() {
 /// The revision, and every built-in role and policy as the code ships it,
 /// each in the order of its name, with each document as it is stored.
 fn render() -> Value {
-    let catalog = catalog().expect("the catalog");
+    let catalog = server::program().catalog().expect("the catalog");
     let mut roles: Vec<_> = BUILT_IN_ROLES.iter().collect();
     roles.sort_by_key(|role| role.name);
     let mut policies: Vec<_> = catalog.built_in_policies().collect();

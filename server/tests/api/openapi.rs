@@ -2,19 +2,18 @@
 //! `server/openapi.json`, served at `GET /api/openapi.json`, and checked
 //! here against the routes and the bodies they answer.
 
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use std::{collections::BTreeSet, path::Path};
 
 use axum::http::{Method, StatusCode};
+use framework::{InMemory, Modules, build_schema, openapi, openapi_json};
 use identity_infrastructure::testing::FakeProvider;
-use kernel::SystemClock;
-use notifications_infrastructure::InMemoryMailbox;
 use serde_json::Value;
-use server::{Modules, build_schema, openapi, openapi_json};
 
 use crate::support::TestApp;
 
 async fn modules() -> Modules {
-    Modules::in_memory(Arc::new(InMemoryMailbox::default()), Arc::new(SystemClock)).await
+    let modules = server::program().in_memory(InMemory::default()).await;
+    modules.expect("the modules start")
 }
 
 /// The document, as the code generates it.

@@ -671,7 +671,7 @@ mod tests {
                 assert!(others.len() < all.len());
                 assert_eq!(setup.export().await, others);
                 let line =
-                    format!("WARN server::backlogs: {message} error={error} details=AppError");
+                    format!("WARN framework::backlogs: {message} error={error} details=AppError");
                 assert_eq!(log.text().matches(&line).count(), 1, "{}", log.text());
 
                 store.does(Does::Answer(holds));
@@ -697,7 +697,7 @@ mod tests {
         // As that export did, on a thread whose log this test reads.
         let (log, _subscriber) = logged();
         assert_eq!(setup.readings.take(), Reading::default());
-        let line = "WARN server::backlogs: counting what waits failed: this process is too busy";
+        let line = "WARN framework::backlogs: counting what waits failed: this process is too busy";
         assert_eq!(log.text().matches(line).count(), 1, "{}", log.text());
         tokio::task::spawn_blocking(|| drop(setup)).await.unwrap();
     }

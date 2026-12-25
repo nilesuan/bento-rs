@@ -1,4 +1,4 @@
-//! What `bento set-rollout` does: it sets who a feature is on for, through
+//! What the `set-rollout` command does: it sets who a feature is on for, through
 //! the use case that the API gives admins, called as the system, so that an
 //! operator or a script needs no token, and no instance that serves
 //! (ADR 0128).
@@ -20,22 +20,31 @@ pub struct SetRollout {
 }
 
 impl SetRollout {
-    pub const USAGE: &str = "usage: bento set-rollout <feature> '<rollout>', where the rollout \
-                             is the JSON that PUT /api/v1/features/{name} takes, such as \
-                             '{\"percent\": 10}', or '{}' to turn the feature off";
+    /// How to call it, where the program was started as `program`.
+    pub fn usage(program: &str) -> String {
+        format!(
+            "usage: {program} set-rollout <feature> '<rollout>', where the rollout is the JSON \
+             that PUT /api/v1/features/{{name}} takes, such as '{{\"percent\": 10}}', or \
+             '{{}}' to turn the feature off"
+        )
+    }
 
-    /// Reads what follows `set-rollout` on the command line. The rollout is
+    /// Reads what follows `set-rollout` on `program`'s command line. The
+    /// rollout is
     /// the API's own body, so that both refuse the same mistakes: a misspelt
     /// field would otherwise turn the feature off. So would an empty
     /// argument, as an unset variable leaves in a script, but it is no JSON.
-    pub fn from_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Self> {
+    pub fn from_args(
+        program: &str,
+        args: impl IntoIterator<Item = String>,
+    ) -> anyhow::Result<Self> {
         let mut args = args.into_iter();
         let (Some(feature), Some(rollout), None) = (args.next(), args.next(), args.next()) else {
-            bail!(Self::USAGE);
+            bail!(Self::usage(program));
         };
         let rollout = serde_json::from_str(&rollout)
             .map_err(|err| anyhow!(mistake(&err)))
-            .context(Self::USAGE)?;
+            .with_context(|| Self::usage(program))?;
         Ok(Self { feature, rollout })
     }
 
@@ -73,26 +82,27 @@ fn mistake(err: &serde_json::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use kernel::{Author, ChangeFilter, PageRequest, SystemClock};
-    use notifications_infrastructure::RefusingEmailSender;
-    use orders_domain::features::REORDER;
+    use kernel::{Author, ChangeFilter, PageRequest};
     use serde_json::{Value, json};
     use uuid::Uuid;
 
     use super::*;
-    use crate::Modules;
+    use crate::{
+        InMemory, Modules,
+        testing::{Books, RESERVE, program},
+    };
 
     async fn modules() -> Modules {
-        Modules::in_memory(Arc::new(RefusingEmailSender), Arc::new(SystemClock)).await
+        let program = program().module(Books).build();
+        let modules = program.in_memory(InMemory::default()).await;
+        modules.expect("the modules start")
     }
 
     fn read(args: &[&str]) -> anyhow::Result<SetRollout> {
-        SetRollout::from_args(args.iter().map(|arg| (*arg).to_owned()))
+        SetRollout::from_args("my-api", args.iter().map(|arg| (*arg).to_owned()))
     }
 
-    /// What `bento set-rollout <feature> <rollout>` prints on `modules`.
+    /// What `set-rollout <feature> <rollout>` prints on `modules`.
     async fn set(modules: &Modules, feature: &str, rollout: Value) -> Result<Value, AppError> {
         let printed = read(&[feature, &rollout.to_string()])
             .expect("a call that it knows")
@@ -101,7 +111,7 @@ mod tests {
         Ok(serde_json::from_str(&printed).expect("it prints JSON"))
     }
 
-    /// Whether `orders:Reorder` is on for a user, for someone who is not
+    /// Whether `books:Reserve` is on for a user, for someone who is not
     /// signed in, and for the system.
     async fn is_on(modules: &Modules) -> [bool; 3] {
         let mut answers = [false; 3];
@@ -111,7 +121,7 @@ mod tests {
             Actor::system(),
         ];
         for (answer, caller) in answers.iter_mut().zip(&callers) {
-            *answer = modules.features.flags.is_on(caller, REORDER).await;
+            *answer = modules.features.flags.is_on(caller, RESERVE).await;
         }
         answers
     }
@@ -138,11 +148,11 @@ mod tests {
         let modules = modules().await;
         assert_eq!(is_on(&modules).await, [false; 3], "off until it is set");
 
-        let on = set(&modules, "orders:Reorder", json!({ "everyone": true }))
+        let on = set(&modules, "books:Reserve", json!({ "everyone": true }))
             .await
             .expect("on");
         assert_eq!(is_on(&modules).await, [true; 3]);
-        assert_eq!(on["name"], "orders:Reorder");
+        assert_eq!(on["name"], "books:Reserve");
         assert_eq!(
             on["rollout"],
             json!({ "everyone": true, "percent": 0, "users": [] })
@@ -150,7 +160,7 @@ mod tests {
         assert_eq!(on["updatedBy"], Value::Null, "no user set it");
         assert!(on["version"].is_string(), "{on}");
 
-        let off = set(&modules, "orders:Reorder", json!({}))
+        let off = set(&modules, "books:Reserve", json!({}))
             .await
             .expect("off");
         assert_eq!(is_on(&modules).await, [false; 3]);
@@ -161,7 +171,7 @@ mod tests {
         let by_the_system = (
             Author::System,
             "features:UpdateFeature".to_owned(),
-            "urn:bento::features:feature/orders:Reorder".to_owned(),
+            "urn:bento::features:feature/books:Reserve".to_owned(),
         );
         assert_eq!(
             records(&modules).await,
@@ -176,22 +186,22 @@ mod tests {
 
         for (feature, rollout, code) in [
             (
-                "orders:Refunds",
+                "books:Refunds",
                 json!({ "everyone": true }),
                 "features.unknown_feature",
             ),
             (
-                "orders:Reorder",
+                "books:Reserve",
                 json!({ "percent": 101 }),
                 "features.invalid_percent",
             ),
             (
-                "orders:Reorder",
+                "books:Reserve",
                 json!({ "users": crowd }),
                 "features.too_many_users",
             ),
             (
-                "orders:Reorder",
+                "books:Reserve",
                 json!({ "everyone": true, "expectedVersion": "yesterday" }),
                 "features.invalid_version",
             ),
@@ -215,18 +225,18 @@ mod tests {
     fn a_call_that_is_not_whole_or_says_more_is_refused_with_the_usage() {
         for args in [
             &[][..],
-            &["orders:Reorder"],
-            &["orders:Reorder", ""],
-            &["orders:Reorder", "10"],
-            &["orders:Reorder", "null"],
-            &["orders:Reorder", r#"{"everybody": true}"#],
-            &["orders:Reorder", r#"{"users": ["ada@example.com"]}"#],
-            &["orders:Reorder", "{}", "{}"],
+            &["books:Reserve"],
+            &["books:Reserve", ""],
+            &["books:Reserve", "10"],
+            &["books:Reserve", "null"],
+            &["books:Reserve", r#"{"everybody": true}"#],
+            &["books:Reserve", r#"{"users": ["ada@example.com"]}"#],
+            &["books:Reserve", "{}", "{}"],
             // As a shell splits a rollout that has no quotes around it.
-            &["orders:Reorder", "{percent:", "10}"],
+            &["books:Reserve", "{percent:", "10}"],
         ] {
             let refused = read(args).expect_err("not a call");
-            assert_eq!(refused.to_string(), SetRollout::USAGE, "{args:?}");
+            assert_eq!(refused.to_string(), SetRollout::usage("my-api"), "{args:?}");
         }
     }
 
@@ -250,9 +260,12 @@ mod tests {
             (r#""ada@example.com""#, "expected struct RolloutRequest"),
             ("{", "EOF while parsing an object at line 1"),
         ] {
-            let refused = read(&["orders:Reorder", rollout]).expect_err(rollout);
+            let refused = read(&["books:Reserve", rollout]).expect_err(rollout);
             let printed = format!("{refused:?}");
-            assert!(printed.starts_with(SetRollout::USAGE), "{printed}");
+            assert!(
+                printed.starts_with(&SetRollout::usage("my-api")),
+                "{printed}"
+            );
             assert!(printed.contains(wrong), "{rollout}: {printed}");
             assert!(!printed.contains("example"), "{rollout}: {printed}");
         }

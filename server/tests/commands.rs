@@ -375,7 +375,8 @@ mod binary {
     /// Every module's migrations, as `migrations` lists them where all of
     /// them stand at `state`.
     fn all_at(state: &str) -> Vec<[String; 4]> {
-        server::migrations()
+        server::program()
+            .migrations()
             .iter()
             .flat_map(|(module, migrator)| {
                 migrator.iter().map(|migration| {

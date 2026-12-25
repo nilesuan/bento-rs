@@ -21,6 +21,7 @@ use axum::{
     body::Body,
     http::{HeaderName, Method, StatusCode, header},
 };
+use framework::{CountedFlags, Handlers, Worker, report_backlogs, report_pools};
 use identity_domain::Limit;
 use kernel::{
     Actor, AppError, Feature, FeatureFlags as _, Job, JobHandler, NewJob, TimeDelta,
@@ -36,7 +37,6 @@ use opentelemetry_sdk::{
 };
 use platform::{config::Config, resources::Resources};
 use serde_json::json;
-use server::{CountedFlags, Handlers, Worker, report_backlogs, report_pools};
 use tracing_subscriber::layer::SubscriberExt;
 use users_domain::{
     authorization::{ALL_USERS, LIST_USERS},
@@ -194,7 +194,7 @@ async fn do_what_is_recorded() {
     // How many jobs and emails wait, and how many jobs are dead.
     report_backlogs(app.modules());
     // How full the pool of a database is, to which nothing connects.
-    let config = Config::from_lookup(&["orders"], |name| match name {
+    let config = Config::from_lookup("tests", &["orders"], |name| match name {
         "DATABASE_URL" => Some("postgres://localhost/app".to_owned()),
         "AUTH_JWT_SECRET" => Some("a-secret-of-at-least-thirty-two-bytes".to_owned()),
         _ => None,

@@ -74,7 +74,7 @@ const BACK_A_SECOND: u32 = 50;
 /// and holds whoever publishes while it is short of memory or disk.
 const TAKE_BACK_PATIENCE: Duration = Duration::from_secs(1);
 
-/// The `kernel::Jobs` that `server` gives every module: queues each job
+/// The `kernel::Jobs` that every module gets: queues each job
 /// with the trace that queues it, so that each of its tries links to it,
 /// and fails if the queue has not taken it within [`ENQUEUE_TIMEOUT`].
 ///
@@ -240,8 +240,7 @@ impl Handlers {
         if declared != handled {
             bail!(
                 "the modules declare the jobs {declared:?} but have handlers for {handled:?}: \
-                 list each module's JOBS in job_catalog() and its job_handlers() in \
-                 Modules::wire"
+                 a module names its JOBS in its Manifest, and gives their handlers in its Parts"
             );
         }
         Ok(())

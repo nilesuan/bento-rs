@@ -2,6 +2,7 @@
 //! over OpenID Connect, against a provider served on 127.0.0.1.
 
 use axum::http::StatusCode;
+use framework::{InMemory, Settings};
 use identity_application::ProviderSettings;
 use identity_infrastructure::testing::FakeProvider;
 use serde_json::json;
@@ -251,15 +252,14 @@ async fn the_app_does_not_start_when_the_provider_cannot_be_reached() {
     let settings = provider.settings();
     drop(provider);
 
-    let err = server::Modules::in_memory_with(
-        &server::Settings::for_tests().with_provider(settings),
-        std::sync::Arc::new(notifications_infrastructure::LogEmailSender),
-        std::sync::Arc::new(files_infrastructure::InMemoryBlobStore::default()),
-        std::sync::Arc::new(kernel::SystemClock),
-    )
-    .await
-    .err()
-    .expect("refused to start");
+    let err = server::program()
+        .in_memory(InMemory {
+            settings: Settings::for_tests().with_provider(settings),
+            ..InMemory::default()
+        })
+        .await
+        .err()
+        .expect("refused to start");
 
     assert!(
         format!("{err:#}").contains("setting up the identity provider"),
@@ -273,15 +273,14 @@ async fn modules_that_check_no_tokens_start_while_the_provider_cannot_be_reached
     let settings = provider.settings();
     drop(provider);
 
-    let started = server::Modules::in_memory_with(
-        &server::Settings::for_tests()
-            .with_provider(settings)
-            .checking_no_tokens(),
-        std::sync::Arc::new(notifications_infrastructure::LogEmailSender),
-        std::sync::Arc::new(files_infrastructure::InMemoryBlobStore::default()),
-        std::sync::Arc::new(kernel::SystemClock),
-    )
-    .await;
+    let started = server::program()
+        .in_memory(InMemory {
+            settings: Settings::for_tests()
+                .with_provider(settings)
+                .checking_no_tokens(),
+            ..InMemory::default()
+        })
+        .await;
 
     assert!(started.is_ok(), "{:#}", started.err().expect("an error"));
 }

@@ -19,7 +19,7 @@ pub const RABBITMQ: &str = "amqp://bento:bento@localhost:5672";
 /// `test`, and what deletes it.
 pub async fn rabbitmq_queue(test: &str, clock: Arc<dyn Clock>) -> (RabbitJobQueue, Scratch) {
     let name = format!("{test}-{}", Uuid::now_v7());
-    let queue = RabbitJobQueue::connect(RABBITMQ, name.clone(), clock)
+    let queue = RabbitJobQueue::connect("tests", RABBITMQ, name.clone(), clock)
         .await
         .expect("a queue on the RabbitMQ at localhost:5672 (docker compose up -d)");
     (queue, Scratch(name))

@@ -78,7 +78,7 @@ pub enum JobQueueConfig {
     /// every AWS SDK reads them.
     Sqs { queue_url: String },
     /// In a quorum queue on RabbitMQ 4.4 or later (`rabbitmq`): `queue`
-    /// (`JOBS_RABBITMQ_QUEUE`, `bento-jobs` by default) on the broker at
+    /// (`JOBS_RABBITMQ_QUEUE`, `<program>-jobs` by default) on the broker at
     /// `broker` (`JOBS_RABBITMQ_URL`, `amqp://` or `amqps://`). The server
     /// declares the queue if it does not exist.
     RabbitMq { broker: Endpoint, queue: String },
@@ -945,16 +945,18 @@ impl fmt::Display for SentInClear {
 }
 
 impl Config {
-    /// Reads the configuration from the process environment, with the
-    /// database and cache of each of `modules`, which are module names
-    /// such as `files`.
-    pub fn from_env(modules: &[&str]) -> Result<Self, ConfigError> {
-        Self::from_lookup(modules, |name| std::env::var(name).ok())
+    /// Reads the configuration of `program` from the process environment,
+    /// with the database and cache of each of `modules`, which are module
+    /// names such as `files`. Two settings are named after the program
+    /// unless they are set: `AUTH_JWT_ISSUER` and `JOBS_RABBITMQ_QUEUE`.
+    pub fn from_env(program: &str, modules: &[&str]) -> Result<Self, ConfigError> {
+        Self::from_lookup(program, modules, |name| std::env::var(name).ok())
     }
 
     /// Reads the configuration through `lookup`, which returns the value of
     /// a variable if it is set. Lets tests avoid touching the real environment.
     pub fn from_lookup(
+        program: &str,
         modules: &[&str],
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
@@ -1047,7 +1049,7 @@ impl Config {
                     jwt_secret: env.optional("AUTH_JWT_SECRET"),
                     jwt_previous_secrets: env.list("AUTH_JWT_PREVIOUS_SECRETS"),
                     attempts_key: env.optional("AUTH_ATTEMPTS_KEY"),
-                    jwt_issuer: env.parse_or("AUTH_JWT_ISSUER", "bento")?,
+                    jwt_issuer: env.parse_or("AUTH_JWT_ISSUER", program)?,
                     access_token_ttl: Duration::from_secs(
                         env.parse_or("AUTH_ACCESS_TOKEN_TTL_SECS", "900")?,
                     ),
@@ -1114,7 +1116,7 @@ impl Config {
                     },
                     QueueKind::RabbitMq => JobQueueConfig::RabbitMq {
                         broker: env.rabbitmq_url()?,
-                        queue: env.optional_or("JOBS_RABBITMQ_QUEUE", "bento-jobs"),
+                        queue: env.optional_or("JOBS_RABBITMQ_QUEUE", &format!("{program}-jobs")),
                     },
                 },
                 dead_retention: env.days("JOBS_DEAD_RETENTION_DAYS", "90")?,
@@ -1980,7 +1982,9 @@ mod tests {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
-        Config::from_lookup(&["orders", "files"], |name| vars.get(name).cloned())
+        Config::from_lookup("my-api", &["orders", "files"], |name| {
+            vars.get(name).cloned()
+        })
     }
 
     const SECRET: (&str, &str) = ("AUTH_JWT_SECRET", "a-secret-of-at-least-thirty-two-bytes");
@@ -2192,7 +2196,7 @@ mod tests {
         let AuthConfig::Builtin(auth) = &config.auth else {
             panic!("this server keeps the accounts by default");
         };
-        assert_eq!(auth.jwt_issuer, "bento");
+        assert_eq!(auth.jwt_issuer, "my-api", "the program's name");
         assert!(auth.jwt_previous_secrets.is_empty(), "no previous secret");
         assert_eq!(auth.attempts_key, None, "counted by the JWT secret");
         assert_eq!(auth.access_token_ttl, Duration::from_secs(15 * 60));
@@ -2293,7 +2297,7 @@ mod tests {
                 .queue,
             JobQueueConfig::RabbitMq {
                 broker: endpoint("JOBS_RABBITMQ_URL", url),
-                queue: "bento-jobs".to_owned(),
+                queue: "my-api-jobs".to_owned(),
             }
         );
         let named = config(&[

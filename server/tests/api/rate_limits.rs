@@ -11,10 +11,10 @@
 use std::time::Duration;
 
 use axum::http::{HeaderName, Method, StatusCode, header};
+use framework::{OPENAPI_PATH, RequestCounters, RouteLimit, TOO_MANY_REQUESTS};
 use identity_infrastructure::testing::FakeProvider;
 use platform::config::RequestLimitsConfig;
 use serde_json::{Value, json};
-use server::{OPENAPI_PATH, RequestCounters, RouteLimit, TOO_MANY_REQUESTS, route_limits};
 
 use crate::{
     openapi,
@@ -303,10 +303,10 @@ async fn each_limit_of_a_routes_own_names_a_route() {
 
     let none = Vec::<String>::new();
     assert_eq!(
-        without_a_route(&document, &route_limits()),
+        without_a_route(&document, server::program().route_limits()),
         none,
-        "`route_limits()` in server/src/app.rs names no route here, so nothing would count \
-         against its limits: write the method and the route as the router declares them"
+        "`Bento::route_limits` in server/src/lib.rs names no route here, so nothing would \
+         count against its limits: write the method and the route as the router declares them"
     );
     let named = [
         limit(Method::POST, "/api/v1/files"),

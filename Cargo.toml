@@ -5,6 +5,7 @@ resolver = "3"
 # `cargo test`). See docs/architecture.md.
 members = [
     "server",
+    "framework",
     "shared/kernel",
     "shared/platform",
     "shared/web",
@@ -61,6 +62,7 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates.
+framework = { path = "framework" }
 kernel = { path = "shared/kernel" }
 platform = { path = "shared/platform" }
 web = { path = "shared/web" }

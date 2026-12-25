@@ -1,11 +1,10 @@
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
-use kernel::SystemClock;
-use notifications_infrastructure::InMemoryMailbox;
-use server::{Modules, build_schema};
+use framework::{InMemory, Modules, build_schema};
 
 async fn modules() -> Modules {
-    Modules::in_memory(Arc::new(InMemoryMailbox::default()), Arc::new(SystemClock)).await
+    let modules = server::program().in_memory(InMemory::default()).await;
+    modules.expect("the modules start")
 }
 
 /// `server/schema.graphql` is the GraphQL contract, committed so that every
