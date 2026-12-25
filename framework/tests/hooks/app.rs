@@ -151,6 +151,17 @@ impl Running {
         admin
     }
 
+    /// Fills the empty database as `seed` does, and returns the addresses
+    /// that it prints.
+    pub async fn seed(&self) -> String {
+        // Made up as it runs: CodeQL takes a literal that reaches the hasher
+        // for a password in the code.
+        let password = Uuid::now_v7().to_string();
+        framework::seed(&self.modules, &password)
+            .await
+            .expect("it seeds")
+    }
+
     pub async fn borrow_book(&self, user: Option<&User>, title: &str) -> Answer {
         let uri = format!("/api/v1/loans/{title}");
         self.send(Method::POST, &uri, user, None).await

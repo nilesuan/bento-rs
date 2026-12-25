@@ -212,9 +212,7 @@ async fn a_module_seeds_something_for_each_customer() {
     };
     let app = start(&a_program().module(loans).build()).await;
 
-    let addresses = framework::seed(&app.modules, "a password for all of them")
-        .await
-        .expect("it seeds");
+    let addresses = app.seed().await;
 
     // Its first line is the admin's.
     assert_eq!(shelf.loans().len(), addresses.lines().count() - 1);
@@ -255,9 +253,7 @@ async fn a_module_may_seed_in_two_parts() {
     let program = a_program().module(Giveaways(places.clone())).build();
     let app = start(&program).await;
 
-    let addresses = framework::seed(&app.modules, "a password for all of them")
-        .await
-        .expect("it seeds");
+    let addresses = app.seed().await;
 
     // Its first line is the admin's.
     let customers = addresses.lines().count() - 1;
