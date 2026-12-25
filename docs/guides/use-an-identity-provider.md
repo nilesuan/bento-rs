@@ -17,7 +17,7 @@ sequenceDiagram
 ```
 
 - **Clients sign people in with the provider**, then send its token to the API as `Authorization: Bearer <token>`, as they would send this server's own.
-- **The API checks the token without calling the provider each time**: the signature against the provider's published keys, which it caches; the issuer, exactly; the audience, which says the token is for this API; and the expiry. Tokens must be signed with a private key whose public half the provider publishes (RS256 and the other RSA, ECDSA and EdDSA algorithms), never with a shared secret, and must name the key (`kid`).
+- **The API checks the token without calling the provider each time**: the signature against the provider's published keys, which it caches; the issuer, exactly; the audience, which says the token is for this API; and the expiry. Tokens must be signed with a private key whose public half the provider publishes (RS256 and the other RSA, ECDSA and EdDSA algorithms), never with a shared secret, and must name the key (`kid`). An RSA key needs 2048 bits or more.
 - **The first call of a new user creates their user** from the token's email address and name, and links it to their identity at the provider: its issuer and the token's subject. From then on the link finds them.
 - **They are users like any other.** Roles, policies, feature rollouts and the ownership of orders and files work as before, and `bento grant-role` gives them roles.
 - **The provider owns the account flows.** Sign-up, sign-in, refresh, sign-out, of one session or of every other, email verification and password reset answer 404 with the code `identity.provider_managed`, over REST and GraphQL.
@@ -266,6 +266,7 @@ Deleted or blocked at the provider first, with their sessions ended there too, t
 
 - The keys are refetched when they are an hour old, and when a token names a key the API has not seen, at most once a minute, so the provider can rotate its keys without warning. A key that the provider withdraws stops working once the keys are refetched.
 - If the provider cannot be reached, the API keeps the keys it has. `bento serve` does not start without them, though: an instance without keys would take requests, and refuse each signed-in one that a running instance can serve. The commands that check no token, `bento work` and those that change access, start without them. A token signed with a key it does not have then gets a 500, not a 401: the provider may have rotated to that key. A provider that publishes an empty key set has withdrawn every key, and every token is refused until it publishes one.
+- An RSA key shorter than the 2048 bits that [RFC 7518](https://www.rfc-editor.org/rfc/rfc7518#section-3.3) requires is left out: tokens signed with it are refused, and each time the keys are fetched, the log says `the identity provider publishes an RSA key shorter than 2048 bits`. `bento serve` does not start if the provider publishes no other key.
 - The server needs outbound HTTPS to the provider. The Docker image has the CA certificates.
 - Expiry is checked against the server's clock: keep it in sync.
 
