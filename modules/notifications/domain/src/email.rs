@@ -138,7 +138,7 @@ mod tests {
         let email = Email::new(
             EmailAddress::parse("ada@example.com").unwrap(),
             Subject::parse("Reset your password").unwrap(),
-            "https://app.example/reset-password?token=s3cr3t",
+            "https://app.example/reset-password#token=s3cr3t",
         );
 
         let debug = format!("{email:?}");

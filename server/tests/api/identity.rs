@@ -369,7 +369,7 @@ async fn the_emailed_link_verifies_the_address_once() {
     assert!(
         email
             .body()
-            .contains("http://localhost:3000/verify-email?token="),
+            .contains("http://localhost:3000/verify-email#token="),
         "{}",
         email.body()
     );

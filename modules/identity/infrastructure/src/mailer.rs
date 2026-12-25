@@ -10,9 +10,12 @@ use kernel::AppError;
 /// an [`EmailOutbox`]: change the wording here.
 ///
 /// Links point at the web app, not at this API:
-/// `<public URL>/verify-email?token=…` and `<public URL>/reset-password?token=…`.
+/// `<public URL>/verify-email#token=…` and `<public URL>/reset-password#token=…`.
 /// Those pages post the token to `/api/v1/auth/verify-email` or
-/// `/api/v1/auth/reset-password`.
+/// `/api/v1/auth/reset-password`. No browser sends what follows the `#` to a
+/// server, so the token stays out of the logs of the web app's own (ADR 0138).
+/// Where the public URL has a `#`, as that of a web app whose router keeps its
+/// route there, the token follows a `?` instead, after that `#`.
 #[derive(Clone)]
 pub struct EmailIdentityMailer {
     outbox: Arc<dyn EmailOutbox>,
@@ -29,8 +32,15 @@ impl EmailIdentityMailer {
     }
 
     fn link(&self, page: &str, token: &SecretToken) -> String {
+        // An address has one `#` at most: some mail apps end a link before a
+        // second one, and the token would be lost.
+        let before = if self.public_url.contains('#') {
+            '?'
+        } else {
+            '#'
+        };
         // The token is URL-safe base64: it needs no escaping.
-        format!("{}/{page}?token={}", self.public_url, token.expose())
+        format!("{}/{page}{before}token={}", self.public_url, token.expose())
     }
 }
 
@@ -126,11 +136,11 @@ mod tests {
 
         let sent = outbox.0.lock().unwrap();
         let verify = format!(
-            "https://app.example.com/verify-email?token={}",
+            "https://app.example.com/verify-email#token={}",
             token.expose()
         );
         let reset = format!(
-            "https://app.example.com/reset-password?token={}",
+            "https://app.example.com/reset-password#token={}",
             token.expose()
         );
         assert_eq!(sent[0].to, "ada@example.com");
@@ -144,6 +154,34 @@ mod tests {
                 "the name a stranger chose stays out of the email: {}",
                 email.body
             );
+        }
+    }
+
+    #[test]
+    fn a_link_has_one_hash_and_the_token_comes_after_it() {
+        let token = SecretToken::generate();
+        let link = |public_url: &str| {
+            EmailIdentityMailer::new(Arc::new(Outbox::default()), public_url)
+                .link("reset-password", &token)
+                .replace(token.expose(), "TOKEN")
+        };
+
+        for (public_url, expected) in [
+            (
+                "https://example.com/app",
+                "https://example.com/app/reset-password#token=TOKEN",
+            ),
+            // A router that keeps its route after the `#`.
+            (
+                "https://app.example.com/#/",
+                "https://app.example.com/#/reset-password?token=TOKEN",
+            ),
+            (
+                "https://app.example.com/#!",
+                "https://app.example.com/#!/reset-password?token=TOKEN",
+            ),
+        ] {
+            assert_eq!(link(public_url), expected);
         }
     }
 }

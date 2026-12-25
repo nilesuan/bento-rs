@@ -55,7 +55,7 @@ mod tests {
                 "subject": "Confirm your address",
                 "content": [{
                     "type": "text/plain",
-                    "value": "Open https://app.example/verify-email?token=s3cr3t",
+                    "value": "Open https://app.example/verify-email#token=s3cr3t",
                 }],
             })
         );

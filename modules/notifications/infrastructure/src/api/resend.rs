@@ -51,7 +51,7 @@ mod tests {
                 "from": FROM,
                 "to": ["ada@example.com"],
                 "subject": "Confirm your address",
-                "text": "Open https://app.example/verify-email?token=s3cr3t",
+                "text": "Open https://app.example/verify-email#token=s3cr3t",
             })
         );
     }

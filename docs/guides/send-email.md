@@ -191,7 +191,7 @@ self.notifier
 
 `framework::notifications` has both types, and `host.web_url` is `APP_WEB_URL`. Name the account that the email is about: its erasure then takes the email out of the outbox too. The email waits in the outbox, and a job sends it a moment later.
 
-The emails that verify an address and reset a password are the identity module's. To write them yourself, in your words or your users' language, give the program an `IdentityMailer` of your own, with `.identity_mailer(|host| …)` in `server/src/lib.rs`: it gets the same `notifier` and `web_url`.
+The emails that verify an address and reset a password are the identity module's. To write them yourself, in your words or your users' language, give the program an `IdentityMailer` of your own, with `.identity_mailer(|host| …)` in `server/src/lib.rs`: it gets the same `notifier` and `web_url`. Take a last `/` off `web_url`, and put the token after the link's only `#`, as Bento's own emails do, so that it reaches no server's log ([ADR 0138](../adr/0138-put-the-token-of-an-emailed-link-after-the-hash.md)): `<web_url>/reset-password#token=<token>`, or, where `web_url` has a `#` already, `<web_url>/reset-password?token=<token>`. Pages that run no script can read it from the query string only: then keep that out of the logs of your web app and of what is in front of it, and send those pages with `Referrer-Policy: no-referrer`.
 
 ## When sending fails
 
