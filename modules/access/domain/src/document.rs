@@ -106,11 +106,14 @@ impl PolicyDocument {
 }
 
 impl Statement {
-    /// Whether the statement applies to `action` on `resource`. A statement
-    /// whose resource or conditions use a variable the request lacks (such
-    /// as `${principal:Id}` for an anonymous caller) does not apply.
+    /// Whether the statement applies to `action` on `resource`.
+    ///
+    /// Where the request has no value for a variable, as an anonymous caller
+    /// has none for `${principal:Id}`, an `Allow` that uses it does not
+    /// apply. In a `Deny`, the patterns that use it match nothing, so that
+    /// one with `StringNotEquals` or `NotResource` denies (ADR 0140).
     pub(crate) fn applies(&self, action: &str, resource: &str, context: &Context) -> bool {
-        self.variables_resolve(context)
+        (self.effect == Effect::Deny || self.variables_resolve(context))
             && self.actions.matches(action, context, true)
             && self.resources.matches(resource, context, false)
             && self
@@ -452,13 +455,98 @@ mod tests {
         assert!(!statement.applies("users:GetUser", "urn:bento::orders:order/1", &context));
         assert!(!statement.applies("orders:GetOrder", "urn:bento::users:user/ada", &context));
         assert!(
-            !statement.applies(
+            statement.applies(
                 "orders:GetOrder",
-                "urn:bento::orders:order/1",
+                "urn:bento::users:user/ada",
                 &Context::new()
             ),
-            "an unresolved variable switches the statement off"
+            "no resource is the caller's own"
         );
+    }
+
+    #[test]
+    fn without_a_variables_value_an_allow_gives_nothing_and_a_deny_does_what_iams_does() {
+        const ID: &str = "${principal:Id}";
+        let customer = |operator: &str, values: Value| {
+            json!({
+                "Resource": "*",
+                "Condition": { operator: { "orders:CustomerId": values } }
+            })
+        };
+        let own = "urn:bento::users:user/${principal:Id}";
+        let orders = "urn:bento::orders:order/*";
+        let mut missing = Context::new();
+        missing.set("orders:CustomerId", vec!["ada".to_owned()]);
+        let mut several = missing.clone();
+        several.set("principal:Id", vec!["ada".to_owned(), "bob".to_owned()]);
+        let mut stranger = missing.clone();
+        stranger.set("principal:Id", vec!["nobody".to_owned()]);
+
+        for (rest, denies) in [
+            // Nothing equals a value that is not there, or is like it.
+            (customer("StringEquals", json!(ID)), false),
+            (customer("StringEqualsIgnoreCase", json!(ID)), false),
+            (customer("StringLike", json!("*${principal:Id}*")), false),
+            (customer("ForAnyValue:StringEquals", json!(ID)), false),
+            (customer("ForAllValues:StringEquals", json!(ID)), false),
+            (customer("StringNotEquals", json!(ID)), true),
+            (customer("StringNotEqualsIgnoreCase", json!(ID)), true),
+            (customer("StringNotLike", json!("*${principal:Id}*")), true),
+            (customer("ForAnyValue:StringNotEquals", json!(ID)), true),
+            (customer("ForAllValues:StringNotEquals", json!(ID)), true),
+            (json!({ "Resource": own }), false),
+            (json!({ "NotResource": own }), true),
+            // What stands beside it still counts.
+            (customer("StringEquals", json!(["ada", ID])), true),
+            (customer("StringEquals", json!(["bob", ID])), false),
+            (customer("StringNotEquals", json!(["ada", ID])), false),
+            (customer("StringNotEquals", json!(["bob", ID])), true),
+            (json!({ "Resource": [orders, own] }), true),
+            (json!({ "NotResource": [orders, own] }), false),
+            // A pattern needs a value for each of its variables.
+            (
+                customer(
+                    "StringNotEquals",
+                    json!("${orders:CustomerId}${principal:Id}"),
+                ),
+                true,
+            ),
+            (
+                json!({ "NotResource": "urn:bento::orders:order/${orders:CustomerId}${principal:Id}" }),
+                true,
+            ),
+            // Where the request lacks the condition's key too, that decides.
+            (
+                json!({ "Resource": "*", "Condition": { "StringEquals": { "orders:Status": ID } } }),
+                false,
+            ),
+            (
+                json!({ "Resource": "*", "Condition": { "StringEqualsIfExists": { "orders:Status": ID } } }),
+                true,
+            ),
+            (
+                json!({ "Resource": "*", "Condition": { "ForAllValues:StringEquals": { "orders:Status": ID } } }),
+                true,
+            ),
+        ] {
+            let applies = |effect: &str, context: &Context| {
+                let mut statement = rest.clone();
+                statement["Effect"] = json!(effect);
+                statement["Action"] = json!("*");
+                parse_statement(&statement, "Statement").unwrap().applies(
+                    "orders:GetOrder",
+                    "urn:bento::orders:order/1",
+                    context,
+                )
+            };
+            for without in [&missing, &several] {
+                assert_eq!(applies("Deny", without), denies, "{rest}");
+                assert!(!applies("Allow", without), "{rest}");
+            }
+            for effect in ["Deny", "Allow"] {
+                assert_eq!(applies(effect, &stranger), denies, "{effect} {rest}");
+            }
+        }
     }
 
     #[test]
@@ -649,6 +737,8 @@ mod tests {
         fn condition() -> impl Strategy<Value = Value> {
             prop::sample::select(vec![
                 json!({ "StringEquals": { "orders:CustomerId": "${principal:Id}" } }),
+                json!({ "StringNotEquals": { "orders:CustomerId": "${principal:Id}" } }),
+                json!({ "StringNotLike": { "orders:CustomerId": ["b*", "*${principal:Id}"] } }),
                 json!({
                     "ForAnyValue:StringLike": { "principal:Group": ["ops_*", "admin?"] },
                     "Bool": { "test:Flag": true },
@@ -764,6 +854,29 @@ mod tests {
                 prop_assert!(stored.len() <= PolicyDocument::MAX_BYTES);
                 prop_assert_eq!(read.to_value(), document.to_value());
                 prop_assert_eq!(read, document);
+            }
+
+            /// `nobody` is in no name, fact or other pattern here, so a
+            /// pattern that uses it matches nothing, as one without a value.
+            #[test]
+            fn without_an_id_a_caller_may_do_no_more_than_one_whose_id_nothing_has(
+                written in statement(),
+                customer in prop::option::of(prop::sample::select(&["ada", "bob"][..])),
+            ) {
+                let statement = parse_statement(&written, "Statement").unwrap();
+                let mut anonymous = Context::new();
+                if let Some(customer) = customer {
+                    anonymous.set("orders:CustomerId", vec![customer.to_owned()]);
+                }
+                let mut stranger = anonymous.clone();
+                stranger.set("principal:Id", vec!["nobody".to_owned()]);
+                let applies = |context: &Context| {
+                    statement.applies("orders:GetOrder", "urn:bento::orders:order/1", context)
+                };
+
+                let uses_the_id = statement.variables().next().is_some();
+                let gives_nothing = statement.effect == Effect::Allow && uses_the_id;
+                prop_assert_eq!(applies(&anonymous), applies(&stranger) && !gives_nothing);
             }
 
             #[test]

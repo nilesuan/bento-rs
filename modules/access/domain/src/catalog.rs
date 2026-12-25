@@ -162,8 +162,8 @@ impl Catalog {
         for key in statement.variables() {
             self.check_key(key)?;
             // A variable stands for one value; these keys hold a list, so
-            // the statement could never match as written. Keys ignore case,
-            // here as where they are checked and looked up.
+            // what uses them would match nothing. Keys ignore case, here as
+            // where they are checked and looked up.
             if [PRINCIPAL_ROLE, PRINCIPAL_GROUP]
                 .iter()
                 .any(|list| list.eq_ignore_ascii_case(key))

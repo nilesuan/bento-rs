@@ -3,9 +3,10 @@
 //! Evaluation, through the public API, must agree with a plain reading of
 //! the rules that `pattern.rs` documents: `*` matches any run of characters,
 //! `?` any one, `${key}` the request's value for the key, literally, and
-//! `${*}`, `${?}` and `${$}` a literal `*`, `?` and `$`. A statement with a
-//! variable that the request has no value for does not apply. Actions
-//! ignore ASCII case; resources do not.
+//! `${*}`, `${?}` and `${$}` a literal `*`, `?` and `$`. Where the request has
+//! no value for a variable, an `Allow` that uses it does not apply, and in a
+//! `Deny` the pattern matches nothing. Actions ignore ASCII case; resources
+//! do not.
 #![no_main]
 
 use std::iter;
@@ -34,15 +35,19 @@ fn check(u: &mut Unstructured<'_>) -> Result<()> {
     let (pattern, resource) = pieces(u, principal.as_deref(), true)?;
     let (pattern, resource) = (format!("urn:{pattern}"), format!("urn:{resource}"));
     let not = u.arbitrary()?;
-    let mut statement = json!({ "Effect": "Allow", "Action": "*" });
+    let effect = *u.choose(&["Allow", "Deny"])?;
+    let mut statement = json!({ "Effect": effect, "Action": "*" });
     statement[if not { "NotResource" } else { "Resource" }] = Value::from(pattern.as_str());
-    if let Some(allowed) = allows(statement, "fuzz:Read", &resource, &context)
+    if let Some(applied) = applied(statement, "fuzz:Read", &resource, &context)
         && let Some(resolved) = resolve(&pattern, true, principal.as_deref())
-        && let Some(expected) = applies(&resolved, &resource, false, not)
+        && let Some(expected) = match resolved {
+            Resolved::Missing => Some(effect == "Deny" && not),
+            Resolved::Globs(globs) => applies(&globs, &resource, false, not),
+        }
     {
         assert_eq!(
-            allowed, expected,
-            "{pattern:?} (not: {not}) on {resource:?}, principal:Id {principal:?}"
+            applied, expected,
+            "{effect} {pattern:?} (not: {not}) on {resource:?}, principal:Id {principal:?}"
         );
     }
 
@@ -52,23 +57,23 @@ fn check(u: &mut Unstructured<'_>) -> Result<()> {
     let not = u.arbitrary()?;
     let mut statement = json!({ "Effect": "Allow", "Resource": "*" });
     statement[if not { "NotAction" } else { "Action" }] = Value::from(pattern.as_str());
-    if let Some(allowed) = allows(statement, &action, "urn:fuzz", &context)
-        && let Some(resolved) = resolve(&pattern, false, None)
-        && let Some(expected) = applies(&resolved, &action, true, not)
+    if let Some(applied) = applied(statement, &action, "urn:fuzz", &context)
+        && let Some(Resolved::Globs(globs)) = resolve(&pattern, false, None)
+        && let Some(expected) = applies(&globs, &action, true, not)
     {
-        assert_eq!(allowed, expected, "{pattern:?} (not: {not}) on {action:?}");
+        assert_eq!(applied, expected, "{pattern:?} (not: {not}) on {action:?}");
     }
     Ok(())
 }
 
-/// Whether a policy of this one statement allows `action` on `resource`.
-/// `None` if the statement is not valid.
-fn allows(statement: Value, action: &str, resource: &str, context: &Context) -> Option<bool> {
+/// Whether this statement, the only one of a policy, applies to `action` on
+/// `resource`. `None` if the statement is not valid.
+fn applied(statement: Value, action: &str, resource: &str, context: &Context) -> Option<bool> {
     let document = PolicyDocument::from_value(&json!({ "Statement": statement })).ok()?;
     let name = PolicyName::parse("FuzzPolicy").expect("a valid name");
     let policy = Policy::create(name, "", document, Timestamp::UNIX_EPOCH).expect("a valid policy");
     let verdict = evaluate([&policy], action, resource, context);
-    Some(matches!(verdict, Verdict::Allowed { .. }))
+    Some(verdict != Verdict::NotAllowed)
 }
 
 /// A pattern, and text made of the same pieces: literal text, the same or
@@ -152,7 +157,7 @@ enum Glob {
 enum Resolved {
     /// Its globs, each variable replaced by its value, letter by letter.
     Globs(Vec<Glob>),
-    /// A variable has no value, so the statement does not apply.
+    /// A variable has no value, so the pattern matches nothing.
     Missing,
 }
 
@@ -187,14 +192,13 @@ fn resolve(pattern: &str, variables: bool, principal: Option<&str>) -> Option<Re
     Some(Resolved::Globs(globs))
 }
 
-/// Whether a statement whose pattern is `resolved` applies to `text`:
-/// `None` when the pattern and the text are too long to check quickly.
-fn applies(resolved: &Resolved, text: &str, ignore_case: bool, not: bool) -> Option<bool> {
-    match resolved {
-        Resolved::Missing => Some(false),
-        Resolved::Globs(globs) if globs.len().saturating_mul(text.len()) > 1 << 20 => None,
-        Resolved::Globs(globs) => Some(matches(globs, text, ignore_case) != not),
+/// Whether a statement whose pattern is `globs` applies to `text`: `None`
+/// when the pattern and the text are too long to check quickly.
+fn applies(globs: &[Glob], text: &str, ignore_case: bool, not: bool) -> Option<bool> {
+    if globs.len().saturating_mul(text.len()) > 1 << 20 {
+        return None;
     }
+    Some(matches(globs, text, ignore_case) != not)
 }
 
 /// Whether `globs` match all of `text`: `reached[i]` says whether the globs

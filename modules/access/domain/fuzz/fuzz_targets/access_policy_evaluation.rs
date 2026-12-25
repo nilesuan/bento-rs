@@ -4,10 +4,13 @@
 //!
 //! Whatever the policy and the request, evaluation keeps IAM's rules:
 //! nothing is allowed unless a statement allows it, and a statement that
-//! denies it wins over any that allows it.
+//! denies it wins over any that allows it. A statement that allows gives
+//! nothing where the request has no value for its variable. And a request
+//! without a value may do no more than one whose value nothing else has,
+//! unless a condition tests the variable's own key.
 #![no_main]
 
-use std::net::IpAddr;
+use std::{collections::BTreeSet, net::IpAddr};
 
 use access_domain::{Context, GLOBAL_KEYS, Policy, PolicyDocument, PolicyName, Verdict, evaluate};
 use kernel::{SecondsFormat, Timestamp};
@@ -55,39 +58,51 @@ fn check(u: &mut Unstructured<'_>) -> Result<()> {
     let Ok(document) = PolicyDocument::from_value(&json!({ "Statement": statements })) else {
         return Ok(());
     };
+    let written = document.to_value();
     // The same statements, each of them denying.
-    let mut denying = document.to_value();
+    let mut denying = written.clone();
     for statement in denying["Statement"].as_array_mut().expect("statements") {
         statement["Effect"] = Value::from("Deny");
     }
+    let (variables, tested) = keys(&denying);
     let denying = PolicyDocument::from_value(&denying).expect("the same statements");
     let (policy, deny) = (named("Fuzz", document), named("FuzzDeny", denying));
 
     let action = *u.choose(&["fuzz:Read", "fuzz:Write", "other:Read"])?;
     let resource = *u.choose(&["urn:bento::fuzz:thing/1", "urn:bento::other:thing/1"])?;
     let mut context = Context::new();
+    let mut facts = vec![resource.to_owned()];
     for _ in 0..u.int_in_range(0..=4)? {
         let key = key(u)?;
         let mut values = Vec::new();
         for _ in 0..u.int_in_range(0..=3)? {
             values.push(value(u)?);
         }
+        facts.extend_from_slice(&values);
         context.set(&key, values);
     }
-    let request =
-        |policies: &[&Policy]| evaluate(policies.iter().copied(), action, resource, &context);
+    let request = |context: &Context, policies: &[&Policy]| {
+        evaluate(policies.iter().copied(), action, resource, context)
+    };
+    let missing: Vec<&String> = variables
+        .iter()
+        .filter(|key| context.get(key).is_none_or(|values| values.len() != 1))
+        .collect();
 
-    // A statement applies whatever its effect: its denying copy says when.
-    let applies = match request(&[&deny]) {
+    // Its denying copy says when a statement applies, whatever its effect,
+    // but for one that allows and whose variable has no value: that one
+    // never applies.
+    let applies = match request(&context, &[&deny]) {
         Verdict::Denied { .. } => true,
         Verdict::NotAllowed => false,
         allowed => panic!("statements that only deny allowed it: {allowed:?}"),
     };
-    let alone = request(&[&policy]);
+    let alone = request(&context, &[&policy]);
     if applies {
-        assert_ne!(alone, Verdict::NotAllowed);
+        assert!(alone != Verdict::NotAllowed || !missing.is_empty());
         // One that denies wins, whichever policy comes first.
-        for both in [request(&[&policy, &deny]), request(&[&deny, &policy])] {
+        for both in [[&policy, &deny], [&deny, &policy]] {
+            let both = request(&context, &both);
             assert!(matches!(both, Verdict::Denied { .. }), "{both:?}");
         }
     } else {
@@ -97,7 +112,79 @@ fn check(u: &mut Unstructured<'_>) -> Result<()> {
             "nothing applies, so nothing is allowed"
         );
     }
+
+    // One that allows and whose variable has no value gives nothing.
+    for statement in written["Statement"].as_array().expect("statements") {
+        let one = json!({ "Statement": [statement] });
+        let (variables, _) = keys(&one);
+        if statement["Effect"] == "Allow" && missing.iter().any(|key| variables.contains(*key)) {
+            let one = PolicyDocument::from_value(&one).expect("one of the statements");
+            let verdict = request(&context, &[&named("FuzzOne", one)]);
+            assert_eq!(verdict, Verdict::NotAllowed, "a variable has no value");
+        }
+    }
+
+    // The same request, with a value that nothing else has in place of each
+    // that is missing. A condition that tests the key itself would see it.
+    if missing.iter().any(|key| tested.contains(*key)) {
+        return Ok(());
+    }
+    let mut nobody = "0".to_owned();
+    while facts.iter().any(|fact| fact.contains(&nobody)) {
+        nobody.push('0');
+    }
+    let mut stranger = context.clone();
+    for key in missing {
+        stranger.set(key, vec![nobody.clone()]);
+    }
+    let denied = matches!(request(&stranger, &[&deny]), Verdict::Denied { .. });
+    assert_eq!(denied, applies, "with a value that nothing else has");
+    let theirs = request(&stranger, &[&policy]);
+    assert!(
+        matches!(
+            (&alone, &theirs),
+            (Verdict::Denied { .. }, Verdict::Denied { .. })
+                | (Verdict::Allowed { .. }, Verdict::Allowed { .. })
+                | (
+                    Verdict::NotAllowed,
+                    Verdict::Allowed { .. } | Verdict::NotAllowed
+                )
+        ),
+        "{alone:?}, and {theirs:?} with a value that nothing else has"
+    );
     Ok(())
+}
+
+/// The keys of the document's variables, and those that its conditions test,
+/// in lowercase, since keys ignore case.
+fn keys(document: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut variables, mut tested) = (BTreeSet::new(), BTreeSet::new());
+    for statement in document["Statement"].as_array().expect("statements") {
+        add_variables(&statement["Resource"], &mut variables);
+        add_variables(&statement["NotResource"], &mut variables);
+        for (_, tests) in statement["Condition"].as_object().into_iter().flatten() {
+            for (key, values) in tests.as_object().expect("keys and values") {
+                tested.insert(key.to_ascii_lowercase());
+                add_variables(values, &mut variables);
+            }
+        }
+    }
+    (variables, tested)
+}
+
+/// Adds the keys of the variables in a pattern, or in a list of them.
+fn add_variables(value: &Value, variables: &mut BTreeSet<String>) {
+    for value in value.as_array().into_iter().flatten() {
+        add_variables(value, variables);
+    }
+    let mut rest = value.as_str().unwrap_or_default();
+    while let Some((_, after)) = rest.split_once("${") {
+        let (key, after) = after.split_once('}').expect("a variable that closes");
+        if !["*", "?", "$"].contains(&key) {
+            variables.insert(key.to_ascii_lowercase());
+        }
+        rest = after;
+    }
 }
 
 fn named(name: &str, document: PolicyDocument) -> Policy {

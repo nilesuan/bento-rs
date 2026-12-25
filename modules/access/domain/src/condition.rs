@@ -6,7 +6,8 @@
 //! say how a multivalued key is tested. When the request lacks the key, the
 //! condition holds with an `IfExists` suffix, with `ForAllValues:`, with a
 //! negated operator and no prefix, and with `Null` and `true`, and with
-//! nothing else. These are IAM's rules.
+//! nothing else. A policy's value with a variable that the request lacks
+//! matches nothing. These are IAM's rules.
 
 use std::{cmp::Ordering, net::IpAddr};
 
@@ -157,14 +158,12 @@ impl Condition {
                     None => self.operator.negated,
                 };
         };
-        let Some(expected) = self
+        // A value with a variable that the request lacks matches nothing.
+        let expected: Vec<Resolved> = self
             .values
             .iter()
-            .map(|value| value.resolve(context))
-            .collect::<Option<Vec<Resolved>>>()
-        else {
-            return false;
-        };
+            .filter_map(|value| value.resolve(context))
+            .collect();
         let one = |actual: &String| {
             let matched = expected
                 .iter()
@@ -805,13 +804,16 @@ mod tests {
     fn variables_in_values() {
         let mut request = context(&[("orders:CustomerId", &["42"])]);
         let own = json!({ "StringEquals": { "orders:CustomerId": "${principal:Id}" } });
+        let of_others = json!({ "StringNotEquals": { "orders:CustomerId": "${principal:Id}" } });
 
         assert!(
             !holds(own.clone(), &request),
-            "unresolved variables never hold"
+            "nothing equals a value that is not there"
         );
+        assert!(holds(of_others.clone(), &request));
         request.set("principal:Id", vec!["42".to_owned()]);
         assert!(holds(own, &request));
+        assert!(!holds(of_others, &request));
     }
 
     #[test]
