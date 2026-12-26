@@ -7,11 +7,11 @@ A project starts as a copy of this repository, with a history of its own. Make t
 ```sh
 git clone --depth 1 https://github.com/nilesuan/bento-rs my-api && cd my-api &&
   commit=$(git rev-parse HEAD) && rm -rf .git && git init --initial-branch main &&
-  git add --all && git commit --message "chore: start from bento-rs at $commit" &&
+  git add --all --force && git commit --message "chore: start from bento-rs at $commit" &&
   gh repo create my-api --private --source . --remote origin
 ```
 
-The first commit names the commit that you start from, so that you can tell later which entries of the [changelog](../../CHANGELOG.md) are new to you. The last command makes your repository, as `origin`, and pushes nothing: step 6 does, once the copy has your name. If you make the repository on GitHub's website instead, leave it empty, and run `git remote add origin <its address>`.
+The first commit takes every file, even one that your own global `.gitignore` names, such as `CLAUDE.md` (`--force`). It names the commit that you start from, so that you can tell later which entries of the [changelog](../../CHANGELOG.md) are new to you. The last command makes your repository, as `origin`, and pushes nothing: step 6 does, once the copy has your name. If you make the repository on GitHub's website instead, leave it empty, and run `git remote add origin <its address>`.
 
 If you have a checkout of the template that is built, run `cargo xtask copy-dependencies <path to my-api>` there before you go on, and your project need not compile the dependencies again ([how](../../CONTRIBUTING.md#work-in-more-than-one-checkout)).
 
