@@ -54,7 +54,6 @@ async-graphql-value.workspace = true
 axum.workspace = true
 dotenvy.workspace = true
 http-body.workspace = true
-http-body-util.workspace = true
 hyper-util.workspace = true
 opentelemetry.workspace = true
 rustls.workspace = true

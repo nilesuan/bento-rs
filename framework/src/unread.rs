@@ -6,11 +6,10 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use http_body::{Body, Frame, SizeHint};
-use http_body_util::combinators::Fuse;
 
 /// Whether that is so of a connection's last request, whose client may then
 /// still be sending it.
@@ -27,7 +26,8 @@ impl Unread {
     pub fn watch<B: Body + Unpin>(&self, body: B) -> Watched<B> {
         self.0.store(false, Ordering::Relaxed);
         Watched {
-            body: Fuse::new(body),
+            body,
+            ended: false,
             unread: self.clone(),
         }
     }
@@ -36,7 +36,8 @@ impl Unread {
 /// See [`Unread::watch`].
 #[derive(Debug)]
 pub struct Watched<B: Body + Unpin> {
-    body: Fuse<B>,
+    body: B,
+    ended: bool,
     unread: Unread,
 }
 
@@ -48,7 +49,14 @@ impl<B: Body + Unpin> Body for Watched<B> {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.get_mut().body).poll_frame(cx)
+        let this = self.get_mut();
+        let frame = ready!(Pin::new(&mut this.body).poll_frame(cx));
+        this.ended = match &frame {
+            // Not every reader looks for the end behind the trailers.
+            Some(Ok(frame)) => frame.is_trailers(),
+            Some(Err(_)) | None => true,
+        };
+        Poll::Ready(frame)
     }
 
     fn is_end_stream(&self) -> bool {
@@ -62,7 +70,7 @@ impl<B: Body + Unpin> Body for Watched<B> {
 
 impl<B: Body + Unpin> Drop for Watched<B> {
     fn drop(&mut self) {
-        if !self.body.is_end_stream() {
+        if !self.ended && !self.body.is_end_stream() {
             self.unread.0.store(true, Ordering::Relaxed);
         }
     }
@@ -70,7 +78,7 @@ impl<B: Body + Unpin> Drop for Watched<B> {
 
 #[cfg(test)]
 mod tests {
-    use axum::body::Bytes;
+    use axum::{body::Bytes, http::HeaderMap};
     use http_body_util::{BodyExt as _, Channel, Empty, Full};
 
     use super::*;
@@ -111,5 +119,13 @@ mod tests {
         let content = unread.watch(body).collect().await.expect("it came");
         assert_eq!(content.to_bytes(), "hello");
         assert!(!unread.is_so());
+
+        let (mut client, body) = Channel::<Bytes>::new(2);
+        let trailers = client.send_trailers(HeaderMap::new());
+        trailers.await.expect("it is there");
+        let mut body = unread.watch(body);
+        body.frame().await.expect("there is one").expect("it came");
+        drop(body);
+        assert!(!unread.is_so(), "nothing comes after the trailers");
     }
 }
