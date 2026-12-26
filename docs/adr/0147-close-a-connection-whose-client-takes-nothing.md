@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-26
 - Amends [0044](0044-drain-probe-workers-and-name-the-commit.md) and [0098](0098-time-out-and-cap-connections-when-serving.md)
-- Amended by [0152](0152-count-a-connection-until-its-client-has-its-answers.md): what a closed connection left with the kernel counted towards no cap; the connection now counts until its client has taken that, and the kernel holds 256 KiB of its answers at most, with what is on its way, so that a write waits once 64 KiB are not
+- Amended by [0152](0152-count-a-connection-until-its-client-has-its-answers.md): what a closed connection left with the kernel counted towards no cap; the connection now counts until its client has taken that, and the kernel holds 256 KiB of its answers at most, with what is on its way, so that a write waits once 64 KiB are not, and a client needs those 256 KiB within the limit to be sure of its whole answer
 
 ## Context
 

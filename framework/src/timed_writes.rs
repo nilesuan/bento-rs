@@ -231,7 +231,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
 pub mod kernel {
     use std::{
         io,
-        task::{Context, Poll},
+        task::{Context, Poll, ready},
         time::Duration,
     };
 
@@ -248,8 +248,9 @@ pub mod kernel {
     /// sends. Linux takes up to 4 MiB otherwise, for each client that does not
     /// read, and has room again only once a third of that has gone: at 20 KB/s,
     /// a client that reads all the time would look for a minute as if it took
-    /// nothing. With this, it has room again once half of it has gone, so a
-    /// client that takes 200 KB within the limit is seen to take something.
+    /// nothing. With this, it has room again once less than half of this
+    /// waits, so a client that takes 192 KiB of [`MOST_HELD`] within the limit
+    /// is seen to take something.
     pub const MOST_UNSENT: u32 = 128 * 1024;
 
     /// The most that the kernel holds of a client's answers, with what it has
@@ -284,17 +285,31 @@ pub mod kernel {
     /// sent a part, however much it holds. Without this, a client that took a
     /// lot and then stopped left up to 1.7 MB behind this buffer.
     pub fn poll_room(stream: &TcpStream, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let ask = || {
+        poll_until_it_has_room(stream, cx, || {
             let mut asked = [PollFd::new(stream, PollFlags::OUT)];
             match retry_on_intr(|| poll(&mut asked, Some(&Timespec::default())))? {
                 0 => Err(io::ErrorKind::WouldBlock.into()),
                 _ => Ok(()),
             }
-        };
-        match stream.try_io(Interest::WRITABLE, ask) {
-            // The kernel tells tokio once it has, since it was asked.
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => stream.poll_write_ready(cx),
-            answer => Poll::Ready(answer),
+        })
+    }
+
+    /// The kernel tells tokio once it has room, since it was asked. But tokio
+    /// takes any other news of the stream, such as that its client has sent
+    /// something, for that too, if it comes while the kernel is asked. So only
+    /// the kernel's own answer counts.
+    pub(super) fn poll_until_it_has_room(
+        stream: &TcpStream,
+        cx: &mut Context<'_>,
+        mut ask: impl FnMut() -> io::Result<()>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            match stream.try_io(Interest::WRITABLE, &mut ask) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    ready!(stream.poll_write_ready(cx))?;
+                }
+                answer => return Poll::Ready(answer),
+            }
         }
     }
 
@@ -580,6 +595,40 @@ mod tests {
         let stream = connection.stream.as_ref().expect("it is open");
         let taken = socket2::SockRef::from(stream).send(b"more");
         assert_eq!(taken.expect("the kernel takes it"), 4);
+    }
+
+    /// tokio takes what its client sends meanwhile for an answer.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn only_the_kernel_says_that_there_is_room() {
+        use tokio::io::Interest;
+
+        let (connection, client) = accepted().await;
+        let stream = connection.stream.as_ref().expect("it is open");
+        stream.writable().await.expect("it is open");
+        // tokio takes a new stream for readable, until a read finds nothing.
+        while stream.try_io(Interest::READABLE, || Ok(())).is_ok() {
+            stream.try_read(&mut [0]).expect_err("nothing was sent");
+        }
+        let began = Instant::now();
+        let mut asked = 0;
+
+        let room = std::future::poll_fn(|cx| {
+            Poll::Ready(kernel::poll_until_it_has_room(stream, cx, || {
+                asked += 1;
+                if asked == 1 {
+                    client.try_write(b"more").expect("there is room");
+                    while stream.try_io(Interest::READABLE, || Ok(())).is_err() {
+                        assert!(began.elapsed() < LIMIT, "nothing came");
+                        std::thread::yield_now();
+                    }
+                }
+                Err(io::ErrorKind::WouldBlock.into())
+            }))
+        });
+
+        assert!(room.await.is_pending(), "it has none");
+        assert_eq!(asked, 2);
     }
 
     #[cfg(target_os = "linux")]

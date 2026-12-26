@@ -98,7 +98,7 @@ pub struct ConnectionLimits {
     /// of its answer, before its connection is closed; `None` turns the
     /// limit off (`APP_WRITE_TIMEOUT_SECS`). An answer that is taken slowly
     /// is served to its end, however long that takes, if its client takes
-    /// about 200 KB in that time, or about 2 MiB once it has read fast
+    /// 256 KiB in that time, or about 2 MiB once it has read fast
     /// ([ADR 0147]). It is also how long a client has to take the end of its
     /// last answer.
     ///
@@ -964,6 +964,7 @@ mod tests {
 
     /// Without the layer that turns a panic into an answer, hyper's own task
     /// ends with it.
+    #[cfg(target_os = "linux")]
     async fn panics() {
         panic!("as this route does")
     }
