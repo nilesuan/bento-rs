@@ -2726,6 +2726,7 @@ dependencies = [
  "argon2",
  "async-trait",
  "base64 0.22.1",
+ "ed25519-dalek",
  "getrandom 0.4.3",
  "identity-domain",
  "jsonwebtoken",
@@ -2739,6 +2740,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
