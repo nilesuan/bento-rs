@@ -799,7 +799,9 @@ mod tests {
         // could not be reached: the deadline gives it seconds to come, since
         // a machine that runs CI may stand still for longer than a fraction
         // of one. It stays shorter than the SDK's own wait for a stalled
-        // body, 5 seconds, which would otherwise end the request first.
+        // body, 5 seconds, which would otherwise end the request first: the
+        // SDK's error carries the start of the answer too, so the cases
+        // would then pass even if the sender no longer kept it (`KeepHead`).
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut cases = tokio::task::JoinSet::new();
         for (sender, status, error, failure) in sends {
