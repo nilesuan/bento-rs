@@ -210,7 +210,7 @@
     ]
   },
   "identity": {
-    "revision": 1,
+    "revision": 2,
     "policies": [
       {
         "name": "IdentityReadOnlyAccess",
@@ -251,6 +251,24 @@
                 "identity:RevokeClientSecret"
               ],
               "Resource": "urn:bento::identity:service-account/${principal:Id}"
+            }
+          ]
+        }
+      },
+      {
+        "name": "IdentityUserSelfService",
+        "description": "For users: change your own password.",
+        "attachTo": [
+          "authenticated"
+        ],
+        "document": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "ChangeYourOwnPassword",
+              "Effect": "Allow",
+              "Action": "identity:ChangePassword",
+              "Resource": "urn:bento::users:user/${principal:Id}"
             }
           ]
         }

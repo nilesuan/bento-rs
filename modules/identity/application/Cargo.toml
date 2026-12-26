@@ -1,6 +1,6 @@
 [package]
 name = "identity-application"
-description = "Identity use cases: sign up, sign in, refresh, sign out, verify an email, reset a password, authenticate a request."
+description = "Identity use cases: sign up, sign in, refresh, sign out, verify an email, change or reset a password, authenticate a request."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

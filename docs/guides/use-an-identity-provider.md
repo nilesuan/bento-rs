@@ -20,7 +20,7 @@ sequenceDiagram
 - **The API checks the token without calling the provider each time**: the signature against the provider's published keys, which it caches; the issuer, exactly; the audience, which says the token is for this API; and the expiry. Tokens must be signed with a private key whose public half the provider publishes (RS256 and the other RSA, ECDSA and EdDSA algorithms), never with a shared secret, and must name the key (`kid`). An RSA key needs 2048 bits or more.
 - **The first call of a new user creates their user** from the token's email address and name, and links it to their identity at the provider: its issuer and the token's subject. From then on the link finds them.
 - **They are users like any other.** Roles, policies, feature rollouts and the ownership of orders and files work as before, and `bento grant-role` gives them roles.
-- **The provider owns the account flows.** Sign-up, sign-in, refresh, sign-out, of one session or of every other, email verification and password reset answer 404 with the code `identity.provider_managed`, over REST and GraphQL.
+- **The provider owns the account flows.** Sign-up, sign-in, refresh, sign-out, of one session or of every other, email verification, and changing or resetting a password answer 404 with the code `identity.provider_managed`, over REST and GraphQL.
 
 ## Configure
 
@@ -281,7 +281,7 @@ Deleted or blocked at the provider first, with their sessions ended there too, t
 | 500 `internal` | The token names a key the API does not have, and the provider's keys cannot be fetched: an outage at the provider, not a bad token |
 | 409 `users.email_taken` | Another user has the address |
 | 409 `users.erasure_pending` | The token's identity had an account that was deleted, and its erasure has not finished, or finished only moments ago: try again in a few minutes. Refused whatever the route, as `identity.email_required` is, and counted against the caller's address where requests are limited: past that limit, 429 instead |
-| 404 `identity.provider_managed` | An account flow: sign-up, sign-in, refresh, sign-out, email verification, password reset |
+| 404 `identity.provider_managed` | An account flow: sign-up, sign-in, refresh, sign-out, email verification, changing or resetting a password |
 
 ## Test
 

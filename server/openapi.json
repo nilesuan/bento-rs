@@ -180,6 +180,49 @@
         }
       }
     },
+    "/api/v1/auth/change-password": {
+      "post": {
+        "tags": [
+          "identity"
+        ],
+        "summary": "Changes the caller's own password.",
+        "description": "Given the current one: a wrong one is 422 `identity.wrong_password`.\nEvery session of the user ends, the caller's included, and the answer is\na new one to go on with. Needs `identity:ChangePassword` on\n`urn:bento::users:user/<id>`, which every user has on themselves unless\nan admin takes it away. Counts its attempts, and answers 429\n`identity.too_many_attempts` with `Retry-After` past its limit.",
+        "operationId": "change_password",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangePasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Changed: the new session.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-store`: the tokens must not be cached."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionDto"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/api/v1/auth/refresh": {
       "post": {
         "tags": [
@@ -3159,6 +3202,24 @@
           }
         }
       },
+      "ChangePasswordRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/auth/change-password`, input of the\n`changePassword` mutation.",
+        "required": [
+          "currentPassword",
+          "newPassword"
+        ],
+        "properties": {
+          "currentPassword": {
+            "type": "string",
+            "description": "The password that the user signs in with now."
+          },
+          "newPassword": {
+            "type": "string",
+            "description": "The password that replaces it: 12 to 128 characters."
+          }
+        }
+      },
       "ClientSecretDto": {
         "type": "object",
         "description": "A client secret, as it is known once handed over: when it expires and\nwas last used. Never the secret, which is not kept.",
@@ -4233,7 +4294,7 @@
       },
       "SessionDto": {
         "type": "object",
-        "description": "The tokens of a session, returned by sign-up, sign-in and refresh. The\nfield names follow OAuth 2.0 token responses, in camelCase.",
+        "description": "The tokens of a session, returned by sign-up, sign-in, refresh and a\nchange of password. The field names follow OAuth 2.0 token responses, in\ncamelCase.",
         "required": [
           "accessToken",
           "tokenType",

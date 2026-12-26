@@ -73,6 +73,21 @@ type ChangeEdge {
 }
 
 """
+Body of `POST /api/v1/auth/change-password`, input of the
+`changePassword` mutation.
+"""
+input ChangePasswordInput {
+	"""
+	The password that the user signs in with now.
+	"""
+	currentPassword: String!
+	"""
+	The password that replaces it: 12 to 128 characters.
+	"""
+	newPassword: String!
+}
+
+"""
 A client secret, as it is known once handed over: when it expires and
 was last used. Never the secret, which is not kept.
 """
@@ -387,6 +402,17 @@ type Mutation {
 	every session. Always true.
 	"""
 	resetPassword(input: ResetPasswordInput!): Boolean!
+	"""
+	Changes the signed-in user's own password, given the current one.
+	Signs out every session, the caller's too, and returns a new one to
+	go on with. Needs `identity:ChangePassword` on
+	`urn:bento::users:user/<id>`, which every user has on themselves
+	unless an admin takes it away. Fails with `identity.wrong_password`
+	when the current password is wrong, and with `TOO_MANY_REQUESTS` when
+	the user, or the caller's address, has tried too often: `retryAfter`
+	says how many seconds to wait.
+	"""
+	changePassword(input: ChangePasswordInput!): Session!
 	"""
 	Creates a service account, which may do nothing yet but what the
 	`service` role allows: give it roles, groups or policies, and a
@@ -1069,8 +1095,9 @@ type ServiceAccountEdge {
 }
 
 """
-The tokens of a session, returned by sign-up, sign-in and refresh. The
-field names follow OAuth 2.0 token responses, in camelCase.
+The tokens of a session, returned by sign-up, sign-in, refresh and a
+change of password. The field names follow OAuth 2.0 token responses, in
+camelCase.
 """
 type Session {
 	"""

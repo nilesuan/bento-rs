@@ -618,6 +618,12 @@ pub struct AttemptLimitsConfig {
     /// Password-reset requests for one email, from anywhere:
     /// `AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL`, 3.
     pub password_reset_per_email: u32,
+    /// Changes of a password by signed-in users from one address:
+    /// `AUTH_LIMIT_PASSWORD_CHANGE_PER_ADDRESS`, 50.
+    pub password_change_per_address: u32,
+    /// Changes of one user's password, whose current one each must give:
+    /// `AUTH_LIMIT_PASSWORD_CHANGE_PER_USER`, 10.
+    pub password_change_per_user: u32,
     /// New verification links asked for from one address:
     /// `AUTH_LIMIT_VERIFICATION_PER_ADDRESS`, 10.
     pub verification_per_address: u32,
@@ -639,6 +645,8 @@ impl Default for AttemptLimitsConfig {
             sign_up_per_address: 20,
             password_reset_per_address: 10,
             password_reset_per_email: 3,
+            password_change_per_address: 50,
+            password_change_per_user: 10,
             verification_per_address: 10,
             verification_per_user: 3,
             token_per_address: 300,
@@ -659,6 +667,8 @@ impl AttemptLimitsConfig {
             sign_up_per_address,
             password_reset_per_address,
             password_reset_per_email,
+            password_change_per_address,
+            password_change_per_user,
             verification_per_address,
             verification_per_user,
             token_per_address,
@@ -669,6 +679,8 @@ impl AttemptLimitsConfig {
             sign_up_per_address,
             password_reset_per_address,
             password_reset_per_email,
+            password_change_per_address,
+            password_change_per_user,
             verification_per_address,
             verification_per_user,
             token_per_address,
@@ -1901,6 +1913,14 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
                 "AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL",
                 default.password_reset_per_email,
             )?,
+            password_change_per_address: count(
+                "AUTH_LIMIT_PASSWORD_CHANGE_PER_ADDRESS",
+                default.password_change_per_address,
+            )?,
+            password_change_per_user: count(
+                "AUTH_LIMIT_PASSWORD_CHANGE_PER_USER",
+                default.password_change_per_user,
+            )?,
             verification_per_address: count(
                 "AUTH_LIMIT_VERIFICATION_PER_ADDRESS",
                 default.verification_per_address,
@@ -2130,17 +2150,21 @@ mod tests {
             sign_up_per_address: 0,
             password_reset_per_address: 0,
             password_reset_per_email: 0,
+            password_change_per_address: 0,
+            password_change_per_user: 0,
             verification_per_address: 0,
             verification_per_user: 0,
             token_per_address: 0,
             ..AttemptLimitsConfig::default()
         };
-        let one_on: [fn(&mut AttemptLimitsConfig); 8] = [
+        let one_on: [fn(&mut AttemptLimitsConfig); 10] = [
             |limits| limits.sign_in_per_address = 1,
             |limits| limits.sign_in_per_email = 1,
             |limits| limits.sign_up_per_address = 1,
             |limits| limits.password_reset_per_address = 1,
             |limits| limits.password_reset_per_email = 1,
+            |limits| limits.password_change_per_address = 1,
+            |limits| limits.password_change_per_user = 1,
             |limits| limits.verification_per_address = 1,
             |limits| limits.verification_per_user = 1,
             |limits| limits.token_per_address = 1,
@@ -2166,6 +2190,8 @@ mod tests {
             ("AUTH_LIMIT_SIGN_UP_PER_ADDRESS", "6"),
             ("AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS", "7"),
             ("AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL", "1"),
+            ("AUTH_LIMIT_PASSWORD_CHANGE_PER_ADDRESS", "9"),
+            ("AUTH_LIMIT_PASSWORD_CHANGE_PER_USER", "4"),
             ("AUTH_LIMIT_VERIFICATION_PER_ADDRESS", "8"),
             ("AUTH_LIMIT_VERIFICATION_PER_USER", "2"),
             ("AUTH_LIMIT_TOKEN_PER_ADDRESS", "1000"),
@@ -2184,6 +2210,8 @@ mod tests {
                 sign_up_per_address: 6,
                 password_reset_per_address: 7,
                 password_reset_per_email: 1,
+                password_change_per_address: 9,
+                password_change_per_user: 4,
                 verification_per_address: 8,
                 verification_per_user: 2,
                 token_per_address: 1000,
@@ -2322,6 +2350,8 @@ mod tests {
                 sign_up_per_address: 20,
                 password_reset_per_address: 10,
                 password_reset_per_email: 3,
+                password_change_per_address: 50,
+                password_change_per_user: 10,
                 verification_per_address: 10,
                 verification_per_user: 3,
                 token_per_address: 300,

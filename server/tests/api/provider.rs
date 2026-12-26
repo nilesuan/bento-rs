@@ -110,6 +110,10 @@ async fn the_account_flows_are_the_providers() {
             "/api/v1/auth/request-password-reset",
             json!({ "email": "ada@example.com" }),
         ),
+        (
+            "/api/v1/auth/change-password",
+            json!({ "currentPassword": "x", "newPassword": "y" }),
+        ),
     ] {
         let response = app.post(uri, body).await;
 
@@ -123,6 +127,7 @@ async fn the_account_flows_are_the_providers() {
     for mutation in [
         "mutation { signIn(input: { email: \"ada@example.com\", password: \"x\" }) { accessToken } }",
         "mutation { signOutOtherSessions(refreshToken: \"made up\") }",
+        "mutation { changePassword(input: { currentPassword: \"x\", newPassword: \"y\" }) { userId } }",
     ] {
         let response = app.graphql(mutation, json!({})).await;
 

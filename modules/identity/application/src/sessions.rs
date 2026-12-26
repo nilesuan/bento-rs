@@ -81,7 +81,8 @@ impl Default for SessionSettings {
     }
 }
 
-/// What a client gets when it signs up, signs in or refreshes.
+/// What a client gets when it signs up, signs in, refreshes, or changes its
+/// user's password.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Session {
     pub user_id: Uuid,
@@ -124,7 +125,8 @@ pub(crate) async fn issue_time(revoked: &dyn RevokedTokens, clock: &dyn Clock) -
     clock.now()
 }
 
-/// Issues the tokens of a session: shared by sign-up, sign-in and refresh.
+/// Issues the tokens of a session: shared by sign-up, sign-in, refresh and
+/// the change of a password.
 #[derive(Clone)]
 pub(crate) struct SessionIssuer {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
@@ -168,31 +170,44 @@ impl SessionIssuer {
         email_verified: bool,
         at: Timestamp,
     ) -> Result<Session, AppError> {
+        let (session, refresh_token) = self.prepare(user_id, session_id, email_verified, at)?;
+        self.refresh_tokens.insert(&refresh_token).await?;
+        Ok(session)
+    }
+
+    /// The tokens that [`issue`](Self::issue) answers with, and the refresh
+    /// token as it stores it, stored nowhere yet: for a flow that stores it
+    /// with changes of its own, in one transaction. The session has not begun
+    /// until it does.
+    pub(crate) fn prepare(
+        &self,
+        user_id: Uuid,
+        session_id: SessionId,
+        email_verified: bool,
+        at: Timestamp,
+    ) -> Result<(Session, RefreshToken), AppError> {
         let access_token = self.access_tokens.sign(&AccessClaims {
             subject: Subject::User(user_id),
             session: Some(session_id),
             issued_at: at,
             expires_at: at + self.settings.access_token_ttl,
         })?;
-
         let refresh_token = SecretToken::generate();
-        self.refresh_tokens
-            .insert(&RefreshToken::issue(
-                refresh_token.hash(),
-                session_id,
-                user_id,
-                at,
-                self.settings.refresh_token_ttl,
-            ))
-            .await?;
-
-        Ok(Session {
+        let stored = RefreshToken::issue(
+            refresh_token.hash(),
+            session_id,
+            user_id,
+            at,
+            self.settings.refresh_token_ttl,
+        );
+        let session = Session {
             user_id,
             access_token,
             expires_in_secs: self.settings.access_token_ttl.num_seconds(),
             refresh_token: refresh_token.expose().to_owned(),
             email_verified,
-        })
+        };
+        Ok((session, stored))
     }
 
     /// Ends a session that [`issue`](Self::issue) began. Its access token
@@ -211,12 +226,16 @@ mod tests {
     use uuid::Uuid;
 
     use crate::{
-        IdentityUseCases, NewClientSecret, Session, SignInInput, SignUpInput,
+        ChangePasswordInput, IdentityUseCases, NewClientSecret, Session, SignInInput, SignUpInput,
         testing::{Harness, PASSWORD},
     };
 
-    /// The flows that issue an access token.
+    /// The flows that issue an access token, and end no session.
     const FLOWS: [&str; 4] = ["sign-up", "sign-in", "refresh", "client credentials"];
+
+    /// The one that issues an access token and ends sessions. After the
+    /// others, since they sign in with the password that it changes.
+    const PASSWORD_CHANGE: &str = "password change";
 
     /// Someone who has signed up, and a service account with a secret: what
     /// each of the flows needs.
@@ -270,6 +289,14 @@ mod tests {
                         .execute(&self.ada.refresh_token)
                         .await?
                 }
+                PASSWORD_CHANGE => {
+                    let input = ChangePasswordInput {
+                        current_password: password,
+                        new_password: Uuid::now_v7().to_string(),
+                    };
+                    let ada = Actor::user(self.ada.user_id);
+                    accounts.change_password.execute(&ada, input).await?
+                }
                 _ => {
                     let bought = use_cases
                         .service_accounts()?
@@ -289,7 +316,7 @@ mod tests {
     #[tokio::test]
     async fn a_token_works_at_once_though_the_list_had_yet_to_begin() {
         let callers = Callers::new().await;
-        for flow in FLOWS {
+        for flow in FLOWS.into_iter().chain([PASSWORD_CHANGE]) {
             let use_cases = callers.harness.with_revocations_restarted();
 
             let token = callers.token(&use_cases, flow).await.expect(flow);
@@ -305,7 +332,8 @@ mod tests {
     }
 
     /// Requests fail while the list cannot answer, but nobody is kept from
-    /// signing in for when it does.
+    /// signing in for when it does. The change of a password says that it
+    /// failed then, as each flow does that ends sessions (ADR 0093).
     #[tokio::test]
     async fn a_token_is_issued_though_the_list_cannot_answer() {
         let callers = Callers::new().await;

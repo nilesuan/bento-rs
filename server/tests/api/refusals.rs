@@ -18,18 +18,20 @@ use axum::{
 use kernel::APP;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
+use uuid::Uuid;
 
 use crate::{
     jobs::doomed,
     openapi::{document, operations},
     service_accounts::signed_in,
-    support::{TestApp, TestResponse, TestUser, names},
+    support::{PASSWORD, TestApp, TestResponse, TestUser, names},
 };
 
 /// A REST route, and the GraphQL field that does the same, with one action
 /// that they ask for. A route that asks for two has a row for each.
 ///
-/// `<order>` and the like stand for the ids of what [`World`] holds.
+/// `<order>` and the like stand for the ids of what [`World`] holds, and
+/// `<password>` for the one that every caller has.
 #[derive(Clone, Copy)]
 struct Ask {
     action: &'static str,
@@ -521,6 +523,16 @@ const ASKS: &[Ask] = &[
         "GET /api/v1/identity/changes",
         "{ identityChanges { nodes { id } } }",
     ),
+    ask(
+        "identity:ChangePassword",
+        "users:user/${principal:Id}",
+        Denied,
+        "POST /api/v1/auth/change-password",
+        r#"mutation { changePassword(input: {
+            currentPassword: "<password>", newPassword: "<new password>" }) { userId } }"#,
+    )
+    .with_body(r#"{ "currentPassword": "<password>", "newPassword": "<new password>" }"#)
+    .allowed_to_all_by("IdentityUserSelfService"),
     // jobs
     ask(
         "jobs:ListDeadJobs",
@@ -781,7 +793,7 @@ struct World {
     /// May do what the request's rows ask, and nothing else, not even what
     /// every user may. A use case that asks for anything else refuses them.
     allowed: TestUser,
-    /// What stands for each id in a row, and the id.
+    /// What stands for each id or password in a row, and what it is.
     ids: Vec<(&'static str, String)>,
 }
 
@@ -819,6 +831,8 @@ impl World {
             ("<job>", job),
             // For a policy: any id, which is 36 characters long, and no `*`.
             ("<new>", "?".repeat(36)),
+            ("<password>", PASSWORD.to_owned()),
+            ("<new password>", Uuid::now_v7().to_string()),
         ];
         let world = Self {
             app,
@@ -909,7 +923,7 @@ impl World {
             headers.push((header::CONTENT_TYPE, "application/json".to_owned()));
         }
         let method = Method::from_bytes(method.as_bytes()).expect("a method");
-        let body = Body::from(body.unwrap_or_default().to_owned());
+        let body = Body::from(self.fill(body.unwrap_or_default()));
         let response = self.app.send_raw(method, path, body, &headers).await;
         // A file's content is not JSON: `null` stands for it.
         let body: Value = serde_json::from_slice(&response.body).unwrap_or_default();
@@ -940,7 +954,7 @@ impl World {
         (answer, body)
     }
 
-    /// `text`, with each id in place of what stands for it.
+    /// `text`, with each id and password in place of what stands for it.
     fn fill(&self, text: &str) -> String {
         self.ids
             .iter()
@@ -948,8 +962,10 @@ impl World {
     }
 
     /// Whatever a request could change: what an admin reads, which is a 404
-    /// for what it deleted; whether others are still signed in; how many jobs
-    /// it queued; and how many emails were sent and files' contents stored.
+    /// for what it deleted; whether others are still signed in, and each
+    /// caller still signs in with the password that they signed up with; how
+    /// many jobs it queued; and how many emails were sent and files' contents
+    /// stored.
     async fn state(&self) -> Vec<(&'static str, Value)> {
         let mut state = Vec::new();
         for path in STATE {
@@ -961,6 +977,11 @@ impl World {
         let itself = self.fill("/api/v1/service-accounts/<robot>");
         let robot = self.app.get_as(&self.robot, &itself).await;
         state.push(("the robot's session", robot.body));
+        for caller in [&self.plain, &self.broad, &self.allowed] {
+            let signed_in = self.app.sign_in(&caller.email, PASSWORD).await;
+            let status = signed_in.status.as_u16();
+            state.push(("whether a caller's password works", json!(status)));
+        }
         state.push(("the jobs", json!(self.app.run_jobs().await)));
         state.push(("the emails", json!(self.app.emails().await.len())));
         state.push(("the files' contents", json!(self.app.file_contents())));

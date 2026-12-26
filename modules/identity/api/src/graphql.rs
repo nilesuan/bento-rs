@@ -5,8 +5,9 @@ use uuid::Uuid;
 use web::{ChangeDto, Costly, connection, graphql_actor, graphql_error, graphql_page};
 
 use crate::dto::{
-    ClientSecretDto, CreateClientSecretRequest, CreateServiceAccountRequest, NewClientSecretDto,
-    ResetPasswordRequest, ServiceAccountDto, SessionDto, SignInRequest, SignUpRequest,
+    ChangePasswordRequest, ClientSecretDto, CreateClientSecretRequest, CreateServiceAccountRequest,
+    NewClientSecretDto, ResetPasswordRequest, ServiceAccountDto, SessionDto, SignInRequest,
+    SignUpRequest,
 };
 
 /// The identity fields of the GraphQL `Query` root: service accounts. When
@@ -122,19 +123,21 @@ impl IdentityQuery {
     }
 }
 
-/// The identity fields of the GraphQL `Mutation` root. None needs an
-/// access token except `resendEmailVerification`. When an identity
-/// provider keeps the accounts, each fails with `identity.provider_managed`.
+/// The identity fields of the GraphQL `Mutation` root. Of the account
+/// flows, only `resendEmailVerification` and `changePassword` need an access
+/// token. When an identity provider keeps the accounts, each field fails
+/// with `identity.provider_managed`.
 ///
 /// The fields that hash or check a password, or send an email, are
 /// [`Costly`], and so is `signOutOtherSessions`, which lists each of the
 /// user's other sessions as revoked: an HTTP request runs one of them, as
-/// over REST. Of them, `signUp`, `signIn`, `resendEmailVerification` and
-/// `requestPasswordReset` count as attempts, held to the same limits as over
-/// REST; `resetPassword` and `signOutOtherSessions` do not, as their tokens
-/// cannot be guessed (ADR 0038, ADR 0131). Past a limit, the field fails
-/// with `TOO_MANY_REQUESTS`, `identity.too_many_attempts` and `retryAfter`,
-/// the seconds to wait, in a 200 response, as every GraphQL error is.
+/// over REST. Of them, `signUp`, `signIn`, `resendEmailVerification`,
+/// `requestPasswordReset` and `changePassword` count as attempts, held to
+/// the same limits as over REST; `resetPassword` and `signOutOtherSessions`
+/// do not, as their tokens cannot be guessed (ADR 0038, ADR 0131). Past a
+/// limit, the field fails with `TOO_MANY_REQUESTS`,
+/// `identity.too_many_attempts` and `retryAfter`, the seconds to wait, in a
+/// 200 response, as every GraphQL error is.
 pub struct IdentityMutation {
     use_cases: IdentityUseCases,
 }
@@ -269,6 +272,29 @@ impl IdentityMutation {
             .await
             .map_err(graphql_error)?;
         Ok(true)
+    }
+
+    /// Changes the signed-in user's own password, given the current one.
+    /// Signs out every session, the caller's too, and returns a new one to
+    /// go on with. Needs `identity:ChangePassword` on
+    /// `urn:bento::users:user/<id>`, which every user has on themselves
+    /// unless an admin takes it away. Fails with `identity.wrong_password`
+    /// when the current password is wrong, and with `TOO_MANY_REQUESTS` when
+    /// the user, or the caller's address, has tried too often: `retryAfter`
+    /// says how many seconds to wait.
+    #[graphql(guard = "Costly")]
+    async fn change_password(
+        &self,
+        ctx: &Context<'_>,
+        input: ChangePasswordRequest,
+    ) -> Result<SessionDto> {
+        let session = self
+            .accounts()?
+            .change_password
+            .execute(graphql_actor(ctx), input.into())
+            .await
+            .map_err(graphql_error)?;
+        Ok(session.into())
     }
 
     /// Creates a service account, which may do nothing yet but what the

@@ -82,17 +82,7 @@ pub struct InMemoryRefreshTokenRepository {
 #[async_trait]
 impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
     async fn insert(&self, token: &RefreshToken) -> Result<(), AppError> {
-        let mut tokens = lock(&self.tokens);
-        if tokens.values().any(|stored| {
-            stored.session_id() == token.session_id() && stored.revoked_at().is_some()
-        }) {
-            return Err(IdentityError::InvalidRefreshToken.into());
-        }
-        if tokens.contains_key(token.hash()) {
-            return Err(AppError::internal("duplicate refresh token hash"));
-        }
-        tokens.insert(*token.hash(), token.clone());
-        Ok(())
+        insert_refresh_token(&mut lock(&self.tokens), token)
     }
 
     async fn find(&self, hash: &TokenHash) -> Result<Option<RefreshToken>, AppError> {
@@ -174,10 +164,29 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
     }
 }
 
+/// Stores a refresh token in `tokens`. Refuses the token of a session that
+/// has ended.
+fn insert_refresh_token(
+    tokens: &mut HashMap<TokenHash, RefreshToken>,
+    token: &RefreshToken,
+) -> Result<(), AppError> {
+    if tokens
+        .values()
+        .any(|stored| stored.session_id() == token.session_id() && stored.revoked_at().is_some())
+    {
+        return Err(IdentityError::InvalidRefreshToken.into());
+    }
+    if tokens.contains_key(token.hash()) {
+        return Err(AppError::internal("duplicate refresh token hash"));
+    }
+    tokens.insert(*token.hash(), token.clone());
+    Ok(())
+}
+
 /// Revokes every token of every session of the user in `tokens`, and
 /// returns the sessions that issued a token at or after `issued_since`,
 /// revoked before or not: what [`OneTimeTokenRepository::complete_reset`]
-/// returns.
+/// and [`OneTimeTokenRepository::change_password`] return.
 fn revoke_every_session(
     tokens: &mut HashMap<TokenHash, RefreshToken>,
     user_id: Uuid,
@@ -321,6 +330,41 @@ impl OneTimeTokenRepository for InMemoryOneTimeTokenRepository {
             at,
             issued_since,
         )))
+    }
+
+    async fn change_password(
+        &self,
+        current: &PasswordHash,
+        new: PasswordHash,
+        first: &RefreshToken,
+        issued_since: Timestamp,
+    ) -> Result<Option<Vec<SessionId>>, AppError> {
+        let (user_id, at) = (first.user_id(), first.issued_at());
+        // Every map stays locked to the end, in the order that a reset
+        // locks them, as the user's lock is held in Postgres.
+        let mut links = lock(&self.tokens);
+        let mut credentials = lock(&self.credentials.credentials);
+        let mut refresh = lock(&self.refresh.tokens);
+        let Some(credential) = credentials
+            .get_mut(&user_id)
+            .filter(|credential| credential.password_hash() == current)
+        else {
+            return Ok(None);
+        };
+        // On a copy, so that a first token that cannot be stored leaves
+        // everything as it was, as a transaction does.
+        let mut after = refresh.clone();
+        let sessions = revoke_every_session(&mut after, user_id, at, issued_since);
+        // After the others end, so that it is neither revoked nor returned.
+        insert_refresh_token(&mut after, first)?;
+        credential.change_password(new, at);
+        // Claimed by a reset still in flight or not: that reset then finds
+        // no link, and writes nothing.
+        links.retain(|_, link| {
+            link.user_id() != user_id || link.purpose() != TokenPurpose::ResetPassword
+        });
+        *refresh = after;
+        Ok(Some(sessions))
     }
 
     async fn invalidate_all(

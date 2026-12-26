@@ -2014,12 +2014,14 @@ mod binary {
     }
 
     /// Every limit on attempts turned off, as `0` does: nothing counts them.
-    const NO_ATTEMPT_LIMITS: [(&str, &str); 8] = [
+    const NO_ATTEMPT_LIMITS: [(&str, &str); 10] = [
         ("AUTH_LIMIT_SIGN_IN_PER_ADDRESS", "0"),
         ("AUTH_LIMIT_SIGN_IN_PER_EMAIL", "0"),
         ("AUTH_LIMIT_SIGN_UP_PER_ADDRESS", "0"),
         ("AUTH_LIMIT_PASSWORD_RESET_PER_ADDRESS", "0"),
         ("AUTH_LIMIT_PASSWORD_RESET_PER_EMAIL", "0"),
+        ("AUTH_LIMIT_PASSWORD_CHANGE_PER_ADDRESS", "0"),
+        ("AUTH_LIMIT_PASSWORD_CHANGE_PER_USER", "0"),
         ("AUTH_LIMIT_VERIFICATION_PER_ADDRESS", "0"),
         ("AUTH_LIMIT_VERIFICATION_PER_USER", "0"),
         ("AUTH_LIMIT_TOKEN_PER_ADDRESS", "0"),

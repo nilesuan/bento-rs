@@ -918,6 +918,7 @@ impl Harness {
             sign_up: one,
             password_reset: one,
             email_verification: one,
+            password_change: one,
             client_credentials: one,
             ..self.limits()
         };
