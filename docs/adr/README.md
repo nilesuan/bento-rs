@@ -114,7 +114,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0091](0091-prove-what-tests-cannot-cover-with-verus.md) | Prove what tests cannot cover, with Verus | accepted |
 | [0092](0092-count-only-the-asks-that-every-build-without-tests-makes.md) | Count only the asks that every build without tests makes | accepted; amended by 0120 |
 | [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md) | List the revoked access tokens that a flow could not, with a job that runs once the list answers | accepted; amended by 0084 and 0131 |
-| [0094](0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md) | Let only the latest last pass of an erasure erase, and make no account under an id being erased | accepted |
+| [0094](0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md) | Let only the latest last pass of an erasure erase, and make no account under an id being erased | accepted; amended by 0142 |
 | [0095](0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md) | End ClusterFuzzLite's listing of artifacts at the last page, and keep every target without looking for a coverage report | accepted |
 | [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md) | Pause the cache only when its server does not answer, and run the attempts' script as `serve` and `work` start | accepted; amended by 0084 |
 | [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) | Refuse an upload with no user behind it before its body is read, with a `web::CurrentUser` extractor | accepted |
@@ -156,4 +156,5 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0138](0138-put-the-token-of-an-emailed-link-after-the-hash.md) | Put the token of an emailed link after the `#`, where no server gets it | accepted |
 | [0139](0139-pass-over-uploads-in-the-checks-of-the-working-tree.md) | Pass over what people upload in the checks that read the working tree (amends 0031 and 0089) | accepted |
 | [0140](0140-follow-iam-in-a-deny-whose-variable-has-no-value.md) | Follow IAM in a `Deny` whose variable has no value (amends 0009) | accepted |
+| [0142](0142-delete-by-an-old-files-job-only-what-was-created-until-it-was-queued.md) | Delete by an old files job only what was created until it was queued (amends 0094) | accepted |
 | [0143](0143-start-a-project-from-a-clone.md) | Start a project from a clone, and have CI know Bento's repository by its program's name (amends 0106) | accepted |

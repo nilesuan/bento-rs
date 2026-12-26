@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-23
+- Amended by [0142](0142-delete-by-an-old-files-job-only-what-was-created-until-it-was-queued.md): a `files:EraseOwnerFiles` job, which the earlier release queued, deletes the files created until it was queued, and queues the rest as a `files:EraseOwnerFilesUntil` job
 - Amends [0039](0039-delete-rows-past-their-retention-period.md), [0042](0042-erase-a-user-in-every-module.md) and [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md)
 - Related: [0028](0028-uuid-primary-keys.md), [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md), [0052](0052-record-an-account-the-erasure-job-deletes-as-the-admins-deletion.md)
 
