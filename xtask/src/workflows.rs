@@ -19,12 +19,23 @@
 //!   lowercase hexadecimal characters;
 //! - an image by its digest, `docker://<image>@sha256:<digest>`, in 64.
 //!
+//! Such a reference to another repository or an image holds ASCII alone, as
+//! the names of repositories and images, commits and digests do. A character
+//! that is not names nothing that runs, but a reviewer could take a letter
+//! that looks like another, or one that cannot be seen, for what it is not.
+//!
 //! xtask has no YAML library, so the check reads the workflows line by line, as
 //! far as it must to find each job and each step: the `jobs:` mapping, each
 //! job, its `steps:` and each step, in block style, one key a line. It breaks
 //! lines at a line feed, which may follow a carriage return, and refuses a file
 //! that holds any other line break of YAML: a carriage return that no line feed
 //! follows, or U+0085, U+2028 or U+2029, which YAML 1.1 reads as line breaks.
+//! It refuses as well a file with a line that holds white space other than
+//! spaces and tabs, such as a no-break space, which Rust's `trim` takes for a
+//! blank and YAML reads as part of a name or a value; a control character
+//! other than a tab, such as a NUL, which some YAML readers skip where a key
+//! may start; or a byte order mark after the file's start, which some skip at
+//! the start of a line ([ADR 0158](../../docs/adr/0158-refuse-a-blank-that-yaml-reads-otherwise-in-the-pin-check.md)).
 //! It skips the value of every other key, the lines below it that are indented
 //! further, so the text of a block scalar, such as a `run: |` script, and a key
 //! called `uses` in a step's `with:`, are never taken for a reference. Some
@@ -140,11 +151,17 @@ fn not_a_file(name: &str, link: bool) -> String {
 pub fn problems(path: &str, text: &str) -> Vec<String> {
     // A byte order mark may start the file.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    // Where the check would not break the lines where YAML does, or would
+    // Where the check would not break the lines where YAML does, would take
+    // for a blank what YAML reads as part of a name or a value, or would
     // read as a key or a step a line that YAML reads as part of a value, it
     // reports only that: what it would find past it could be wrong.
     let mut found = line_breaks(text);
     let raw: Vec<&str> = text.lines().collect();
+    for (number, problem) in blanks(&raw) {
+        if found.iter().all(|&(line, _)| line != number) {
+            found.push((number, problem));
+        }
+    }
     let mut flowing = Vec::new();
     let mut scalars = HashSet::new();
     if found.is_empty() {
@@ -209,6 +226,51 @@ fn line_breaks(text: &str) -> Vec<(usize, String)> {
         }
     }
     found
+}
+
+/// Each line of `raw` that holds a character which YAML readers may read
+/// otherwise than the check does, with what to say of it. The check reads a
+/// line with Rust's `trim`, which takes all of Unicode's white space for
+/// blanks. YAML takes only spaces and tabs: it reads a no-break space as
+/// part of a name or a value, so that a `uses:` whose full commit one
+/// follows names a tag or a branch of that name. And some YAML readers skip
+/// a control character, such as a NUL, where a key may start, and a byte
+/// order mark at the start of any line, which the check reads as part of
+/// the line.
+fn blanks(raw: &[&str]) -> Vec<(usize, String)> {
+    raw.iter()
+        .enumerate()
+        .filter_map(|(at, line)| {
+            let character = misread_character(line)?;
+            Some((
+                at + 1,
+                format!(
+                    "the check cannot read this line: it holds U+{code:04X}, which YAML readers \
+                     may read otherwise than the check: white space other than a space or a \
+                     tab, which YAML reads as part of a name or a value, or a control character \
+                     or a byte order mark after the start of the file, which some skip. Take it \
+                     out, or write a space, a tab or a line feed in its place, so that a \
+                     `uses:` names its full commit or digest alone (ADR 0158).",
+                    code = u32::from(character),
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// The first character of `line` that YAML readers may read otherwise than
+/// the checks of the workflows do: white space other than a space or a tab,
+/// which Rust's `trim` and `is_whitespace` take for a blank, and YAML reads
+/// as part of a name or a value, or as a line break, or refuses; a control
+/// character other than a tab, such as a NUL, which some YAML readers skip
+/// where a key may start, and others refuse; or a byte order mark, which
+/// some YAML readers skip at the start of a line. The mark that may start a
+/// file is no line's.
+pub(crate) fn misread_character(line: &str) -> Option<char> {
+    line.chars().find(|&character| {
+        ((character.is_whitespace() || character.is_control()) && !matches!(character, ' ' | '\t'))
+            || character == '\u{feff}'
+    })
 }
 
 /// Each line that goes on a value in flow style, `[…]` or `{…}`, or in
@@ -1352,6 +1414,19 @@ fn pinned(reference: &str) -> Result<(), String> {
     if reference.starts_with("./") || reference.starts_with("$/") {
         return Ok(());
     }
+    // The names of repositories and images, commits and digests are ASCII.
+    // A reference with a character that is not names nothing that runs, but
+    // a reviewer could take a letter that looks like another, or one that
+    // cannot be seen, for what it is not (ADR 0158).
+    if let Some(character) = reference.chars().find(|character| !character.is_ascii()) {
+        return Err(format!(
+            "`uses: {reference}` holds U+{code:04X}, which is not ASCII, though the names of \
+             repositories and images, commits and digests are: it may be a letter that looks \
+             like another, or one that cannot be seen. Write the reference in ASCII alone, with \
+             the full commit or digest alone after its `@` (ADR 0158).",
+            code = u32::from(character),
+        ));
+    }
     if let Some(image) = reference.strip_prefix("docker://") {
         return match image.split_once('@') {
             Some((name, digest)) if !name.is_empty() => {
@@ -2201,6 +2276,147 @@ jobs:
             crlf.starts_with(".github/workflows/ci.yml:6: `uses: actions/checkout@v7.0.1` names"),
             "{crlf}"
         );
+    }
+
+    /// YAML takes only spaces and tabs for blanks, where Rust's `trim` takes
+    /// all of Unicode's white space. So for YAML, a `uses:` whose full commit
+    /// or digest a no-break space follows names a tag or a branch of that
+    /// name, which whoever can push to the repository can move, and a `#`
+    /// after one starts no comment. And some YAML readers skip a byte order
+    /// mark at the start of any line, which the check reads as the line's
+    /// first character. So the check refuses a line that holds either before
+    /// it reads the file (ADR 0158).
+    #[test]
+    fn a_blank_that_yaml_reads_otherwise_is_refused() {
+        let commit = "3d3c42e5aac5ba805825da76410c181273ba90b1";
+        let digest = "sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667";
+        let refused = |number: usize, code: &str| {
+            vec![format!(
+                ".github/workflows/ci.yml:{number}: the check cannot read this line: it holds \
+                 U+{code}, which YAML readers may read otherwise than the check: white space \
+                 other than a space or a tab, which YAML reads as part of a name or a value, or a \
+                 control character or a byte order mark after the start of the file, which some \
+                 skip. Take it out, or write a space, a tab or a line feed in its place, so that a \
+                 `uses:` names its full commit or digest alone (ADR 0158)."
+            )]
+        };
+        for (blank, code) in [
+            ("\u{a0}", "00A0"),
+            ("\u{2003}", "2003"),
+            ("\u{3000}", "3000"),
+        ] {
+            // After the commit, before a comment or a space, and inside it.
+            let after = format!("{commit}{blank}");
+            let (start, end) = commit.split_at(20);
+            for version in [
+                after.clone(),
+                format!("{after}# v7.0.1"),
+                format!("{after} # v7.0.1"),
+                format!("{start}{blank}{end}"),
+            ] {
+                // A step's action, and a job's reusable workflow.
+                let workflow = step(&format!("actions/checkout@{version}"));
+                assert_eq!(problems(PATH, &workflow), refused(6, code), "{workflow:?}");
+                let workflow = format!(
+                    "jobs:\n  remote:\n    uses: octo-org/repo/.github/workflows/build.yml@{version}\n"
+                );
+                assert_eq!(problems(PATH, &workflow), refused(3, code), "{workflow:?}");
+            }
+            // An image's digest.
+            let (start, end) = digest.split_at(30);
+            for image in [
+                format!("docker://alpine@{digest}{blank}"),
+                format!("docker://alpine@{start}{blank}{end}"),
+            ] {
+                let workflow = step(&image);
+                assert_eq!(problems(PATH, &workflow), refused(6, code), "{workflow:?}");
+            }
+        }
+
+        // libyaml skips the mark and reads the rest of the line where it is,
+        // as a key of the step above, which runs `owner/repo@main`.
+        let marked = "jobs:\n  build:\n    steps:\n      - name: Install\n\u{feff}       uses: owner/repo@main\n";
+        assert_eq!(problems(PATH, marked), refused(5, "FEFF"));
+        // YamlDotNet skips a NUL where a key may start, and reads the key
+        // after it: a step's `uses:`, or a job's.
+        for (workflow, number) in [
+            (
+                "jobs:\n  build:\n    steps:\n      - \0uses: owner/repo@main\n",
+                4,
+            ),
+            (
+                "jobs:\n  remote:\n    \0uses: octo-org/repo/.github/workflows/build.yml@main\n",
+                3,
+            ),
+        ] {
+            assert_eq!(
+                problems(PATH, workflow),
+                refused(number, "0000"),
+                "{workflow:?}"
+            );
+        }
+        // The mark that may start a file is no line's.
+        assert_eq!(
+            problems(PATH, &format!("\u{feff}{SOUND}")),
+            Vec::<String>::new()
+        );
+        // The check refuses such a line wherever it is, as in a script, since
+        // it cannot tell where a value ends before it reads the file.
+        let script = "jobs:\n  build:\n    steps:\n      - run: |\n          echo\u{a0}done\n";
+        assert_eq!(problems(PATH, script), refused(5, "00A0"));
+    }
+
+    /// The names of repositories and images, commits and digests are ASCII,
+    /// so a character in a reference that is not may be a letter that looks
+    /// like another, or one that cannot be seen, which no blank of YAML is
+    /// (ADR 0158). A path in this repository names its own files, which the
+    /// check leaves to review.
+    #[test]
+    fn a_reference_that_is_not_ascii_is_refused() {
+        let commit = "3d3c42e5aac5ba805825da76410c181273ba90b1";
+        let digest = "sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667";
+        for (reference, code) in [
+            // A Cyrillic letter, and characters that cannot be seen: a zero
+            // width space, a word joiner and a zero width joiner.
+            (format!("\u{430}ctions/checkout@{commit}"), "0430"),
+            (format!("actions/checkout\u{200b}@{commit}"), "200B"),
+            (format!("actions/checkout@{commit}\u{200b}"), "200B"),
+            (
+                format!("octo-org/repo/.github/workflows/build.yml\u{2060}@{commit}"),
+                "2060",
+            ),
+            (format!("docker://\u{430}lpine@{digest}"), "0430"),
+            (format!("docker://alpine@{digest}\u{200d}"), "200D"),
+        ] {
+            let expected = format!(
+                "`uses: {reference}` holds U+{code}, which is not ASCII, though the names of \
+                 repositories and images, commits and digests are: it may be a letter that looks \
+                 like another, or one that cannot be seen. Write the reference in ASCII alone, \
+                 with the full commit or digest alone after its `@` (ADR 0158)."
+            );
+            assert_eq!(
+                one(problems(PATH, &step(&reference))),
+                format!(".github/workflows/ci.yml:6: {expected}"),
+                "{reference:?}"
+            );
+            let workflow = format!("jobs:\n  remote:\n    uses: {reference}\n");
+            assert_eq!(
+                one(problems(PATH, &workflow)),
+                format!(".github/workflows/ci.yml:3: {expected}"),
+                "{workflow:?}"
+            );
+        }
+        for path in [
+            "./.github/actions/\u{30d3}\u{30eb}\u{30c9}",
+            "$/.github/\u{e9}tape",
+        ] {
+            assert_eq!(problems(PATH, &step(path)), Vec::<String>::new(), "{path}");
+        }
+        // A comment is no part of the reference.
+        let commented = step(&format!(
+            "actions/checkout@{commit} # v7.0.1, \u{e9}t\u{e9}"
+        ));
+        assert_eq!(problems(PATH, &commented), Vec::<String>::new());
     }
 
     /// Some YAML readers, libyaml's family among them, read the lines of a
