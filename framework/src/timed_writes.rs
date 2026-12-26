@@ -1,14 +1,8 @@
-//! A connection that ends once its client takes nothing of its answers, and
-//! not before one that is still sending could take the last.
+//! A connection that ends once its client takes nothing of its answers.
 
 use std::{
     io::{self, IoSlice},
-    mem::MaybeUninit,
     pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -16,12 +10,9 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
+    sync::oneshot,
     time::{Sleep, sleep},
 };
-
-/// How long a client that is still sending has, at most, to take the answer
-/// that did not wait for that.
-const TO_BE_HEARD: Duration = Duration::from_secs(5);
 
 /// A stream whose writes fail once they have waited for `limit` without its
 /// client taking anything ([ADR 0147]).
@@ -33,60 +24,87 @@ const TO_BE_HEARD: Duration = Duration::from_secs(5);
 /// has nothing to write yet is not the client's fault, and one that the
 /// client takes something of starts the time again.
 ///
-/// Its shutdown waits for a client that is `still_sending` as its last request
-/// is answered ([ADR 0149]).
+/// hyper drops this once it is done with the connection, however that came
+/// about, and the stream is then left to whoever is to close it.
 ///
 /// [ADR 0147]: ../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
-/// [ADR 0149]: ../../docs/adr/0149-hear-out-a-client-that-is-answered-early.md
 #[derive(Debug)]
 pub struct TimedWrites<S> {
-    stream: S,
+    /// `None` only once this is dropped.
+    stream: Option<S>,
     /// `None` lets a write wait for ever.
     limit: Option<Duration>,
     /// Runs while a write waits.
     waiting: Option<Pin<Box<Sleep>>>,
-    still_sending: Arc<AtomicBool>,
-    /// Runs while the shutdown waits.
-    closing: Option<Pin<Box<Sleep>>>,
+    /// Whether one waited for the limit.
+    time_is_up: bool,
+    /// How many bytes were written, in all.
+    written: usize,
     /// Called as the connection ends, for what the kernel still holds of it.
     leave: fn(&S, Option<Duration>),
+    /// Gets the stream then.
+    left: Option<oneshot::Sender<Left<S>>>,
+}
+
+/// The stream of a connection that hyper is done with.
+#[derive(Debug)]
+pub struct Left<S> {
+    pub stream: S,
+    /// How many bytes were written to it, in all.
+    pub written: usize,
+    /// How long the client has to take what the kernel still holds of its
+    /// answers: no time at all, if it took nothing for the limit already.
+    /// `None` is for ever.
+    pub limit: Option<Duration>,
 }
 
 impl TimedWrites<TcpStream> {
-    /// A connection that the server has accepted.
+    /// A connection that the server has accepted, and what is left of it once
+    /// that is dropped.
     pub fn accepted(
         stream: TcpStream,
         limit: Option<Duration>,
-        still_sending: Arc<AtomicBool>,
-    ) -> Self {
+    ) -> (Self, oneshot::Receiver<Left<TcpStream>>) {
         kernel::hold_little(&stream);
-        Self::new(stream, limit, still_sending, kernel::give_up_on_the_rest)
+        Self::new(stream, limit, kernel::give_up_on_the_rest)
     }
 }
 
 impl<S> TimedWrites<S> {
+    fn stream(&mut self) -> Pin<&mut S>
+    where
+        S: Unpin,
+    {
+        Pin::new(self.stream.as_mut().expect("only the drop takes it"))
+    }
+
     fn new(
         stream: S,
         limit: Option<Duration>,
-        still_sending: Arc<AtomicBool>,
         leave: fn(&S, Option<Duration>),
-    ) -> Self {
-        Self {
-            stream,
+    ) -> (Self, oneshot::Receiver<Left<S>>) {
+        let (left, once_dropped) = oneshot::channel();
+        let connection = Self {
+            stream: Some(stream),
             limit,
             waiting: None,
-            still_sending,
-            closing: None,
+            time_is_up: false,
+            written: 0,
             leave,
-        }
+            left: Some(left),
+        };
+        (connection, once_dropped)
     }
 
     /// What became of a write: an error, if it waits and the limit is up.
-    fn timed<T>(
+    fn timed(
         &mut self,
         cx: &mut Context<'_>,
-        written: Poll<io::Result<T>>,
-    ) -> Poll<io::Result<T>> {
+        written: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if let Poll::Ready(Ok(count)) = written {
+            self.written = self.written.saturating_add(count);
+        }
         let Some(limit) = self.limit else {
             return written;
         };
@@ -97,13 +115,28 @@ impl<S> TimedWrites<S> {
         let waiting = self.waiting.get_or_insert_with(|| Box::pin(sleep(limit)));
         ready!(waiting.as_mut().poll(cx));
         tracing::debug!("closing a connection whose client takes nothing of its answer");
+        self.time_is_up = true;
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
 }
 
 impl<S> Drop for TimedWrites<S> {
     fn drop(&mut self) {
-        (self.leave)(&self.stream, self.limit);
+        let (Some(stream), Some(left)) = (self.stream.take(), self.left.take()) else {
+            return;
+        };
+        (self.leave)(&stream, self.limit);
+        let limit = if self.time_is_up {
+            Some(Duration::ZERO)
+        } else {
+            self.limit
+        };
+        // Nobody waits for it any more where the process ends.
+        let _ = left.send(Left {
+            stream,
+            written: self.written,
+            limit,
+        });
     }
 }
 
@@ -113,18 +146,18 @@ impl<S: AsyncRead + Unpin> AsyncRead for TimedWrites<S> {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buffer)
+        self.get_mut().stream().poll_read(cx, buffer)
     }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
+impl<S: AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         content: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let written = Pin::new(&mut this.stream).poll_write(cx, content);
+        let written = this.stream().poll_write(cx, content);
         this.timed(cx, written)
     }
 
@@ -134,48 +167,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
         contents: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let written = Pin::new(&mut this.stream).poll_write_vectored(cx, contents);
+        let written = this.stream().poll_write_vectored(cx, contents);
         this.timed(cx, written)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.stream.is_write_vectored()
+        self.stream.as_ref().is_some_and(S::is_write_vectored)
     }
 
-    /// A TCP stream's flush never waits, and nor does its own shutdown.
+    /// A TCP stream's flush never waits.
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+        self.get_mut().stream().poll_flush(cx)
     }
 
-    /// Tells the client that nothing more comes. What one that is still
-    /// sending sends is then read and thrown away until it has closed its
-    /// side too, for [`TO_BE_HEARD`] at most: the kernel resets a connection
-    /// that is closed with something unread, or that still gets something
-    /// after, and a client that meets this may never read its answer.
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = self.get_mut();
-        let closing = match &mut this.closing {
-            Some(closing) => closing,
-            closing @ None => {
-                ready!(Pin::new(&mut this.stream).poll_shutdown(cx))?;
-                if !this.still_sending.load(Ordering::Relaxed) {
-                    return Poll::Ready(Ok(()));
-                }
-                closing.insert(Box::pin(sleep(TO_BE_HEARD)))
-            }
-        };
-        // Before the rest, which never ends for one that sends fast enough.
-        if closing.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Ok(()));
-        }
-        let mut space = [MaybeUninit::uninit(); 16 * 1024];
-        loop {
-            let mut sent = ReadBuf::uninit(&mut space);
-            let read = ready!(Pin::new(&mut this.stream).poll_read(cx, &mut sent));
-            if read.is_err() || sent.filled().is_empty() {
-                return Poll::Ready(Ok(()));
-            }
-        }
+    /// The last that hyper does before it drops this, unless the connection
+    /// ends in an error. How to close it is for whoever gets the stream.
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -231,28 +239,27 @@ mod kernel {
 mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
-        time::{Instant, advance, timeout},
+        time::{Instant, timeout},
     };
 
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(60);
 
-    /// A connection that holds 16 bytes that its client has not taken.
-    fn connection(limit: Option<Duration>) -> (TimedWrites<DuplexStream>, DuplexStream) {
-        let (server, client) = duplex(16);
-        let server = TimedWrites::new(server, limit, Arc::default(), |_, _| {});
-        (server, client)
-    }
+    type Server = (
+        TimedWrites<DuplexStream>,
+        oneshot::Receiver<Left<DuplexStream>>,
+    );
 
-    /// Says that its client is still sending.
-    fn hears_out<S>(connection: &TimedWrites<S>) {
-        connection.still_sending.store(true, Ordering::Relaxed);
+    /// A connection that holds 16 bytes that its client has not taken.
+    fn connection(limit: Option<Duration>) -> (Server, DuplexStream) {
+        let (server, client) = duplex(16);
+        (TimedWrites::new(server, limit, |_, _| {}), client)
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_write_fails_once_its_client_has_taken_nothing_for_the_limit() {
-        let (mut server, _client) = connection(Some(LIMIT));
+        let ((mut server, _left), _client) = connection(Some(LIMIT));
         let started = Instant::now();
 
         let written = timeout(LIMIT * 10, server.write_all(&[7; 17])).await;
@@ -265,20 +272,20 @@ mod tests {
     /// hyper copies an answer into one buffer first where they do not.
     #[test]
     fn writes_of_several_buffers_reach_the_connection_as_they_are() {
-        let (server, _client) = connection(Some(LIMIT));
+        let ((server, _left), _client) = connection(Some(LIMIT));
 
         assert!(server.is_write_vectored());
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_client_that_keeps_taking_a_little_gets_all_of_it() {
-        let (mut server, mut client) = connection(Some(LIMIT));
+        let ((mut server, left), mut client) = connection(Some(LIMIT));
         let started = Instant::now();
         let sent: Vec<u8> = (0..=255).collect();
 
         let send = async {
             server.write_all(&sent).await.expect("the client takes it");
-            drop(server);
+            drop((server, left));
         };
         let take = async {
             let mut taken = Vec::new();
@@ -299,7 +306,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_server_with_nothing_to_write_takes_its_time() {
-        let (mut server, mut client) = connection(Some(LIMIT));
+        let ((mut server, _left), mut client) = connection(Some(LIMIT));
 
         for _ in 0..3 {
             server.write_all(&[7; 16]).await.expect("there is room");
@@ -310,95 +317,51 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn without_a_limit_a_write_waits_for_as_long_as_its_client_does() {
-        let (mut server, _client) = connection(None);
+        let ((mut server, _left), _client) = connection(None);
 
         let written = timeout(LIMIT * 1_000, server.write_all(&[7; 17])).await;
 
         assert!(written.is_err(), "the write did not wait");
     }
 
+    /// Whether hyper has shut the connection down or not.
     #[tokio::test(start_paused = true)]
-    async fn a_client_that_is_still_sending_can_take_its_answer() {
-        let (mut server, mut client) = connection(None);
-        hears_out(&server);
-        let started = Instant::now();
+    async fn the_stream_is_left_once_hyper_is_done_with_it() {
+        for shuts_down in [false, true] {
+            let ((mut server, left), mut client) = connection(Some(LIMIT));
+            for part in ["an ", "answer"] {
+                let written = server.write_all(part.as_bytes()).await;
+                written.expect("there is room");
+            }
+            if shuts_down {
+                server.shutdown().await.expect("it does nothing");
+            }
 
-        let answer = async {
-            server.write_all(b"no").await.expect("there is room");
-            server.shutdown().await.expect("the client is there");
             drop(server);
-        };
-        let ask = async {
-            // All that it has to say first, as many clients do.
-            let sent = client.write_all(&[7; 100_000]).await;
-            sent.expect("the server takes it");
+
+            let mut left = left.await.expect("the stream");
+            assert_eq!(left.written, "an answer".len());
+            assert_eq!(left.limit, Some(LIMIT));
+            left.stream.write_all(b"!").await.expect("it is open");
+            drop(left);
             let mut answer = String::new();
             let read = client.read_to_string(&mut answer).await;
             read.expect("reading the answer");
-            drop(client);
-            answer
-        };
-        let ((), answer) = tokio::join!(answer, ask);
-
-        assert_eq!(answer, "no");
-        assert_eq!(started.elapsed(), Duration::ZERO, "the client has closed");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn one_that_does_not_close_is_given_5_seconds() {
-        for sends in [false, true] {
-            let (mut server, mut client) = connection(None);
-            hears_out(&server);
-            let started = Instant::now();
-
-            let send = async {
-                for _ in 0..100 {
-                    sleep(Duration::from_millis(100)).await;
-                    if sends {
-                        let sent = client.write_all(&[7; 16]).await;
-                        sent.expect("the server takes it");
-                    }
-                }
-            };
-            tokio::select! {
-                closed = server.shutdown() => closed.expect("it closes"),
-                () = send => panic!("it takes 10 seconds"),
-            }
-
-            assert_eq!(started.elapsed(), Duration::from_secs(5), "{sends}");
+            assert_eq!(answer, "an answer!");
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn nor_is_one_given_more_that_sends_faster_than_it_is_read() {
-        let client = tokio::io::join(tokio::io::repeat(7), tokio::io::sink());
-        let mut server = TimedWrites::new(client, None, Arc::default(), |_, _| {});
-        hears_out(&server);
-        let started = Instant::now();
+    async fn a_client_that_took_nothing_for_the_limit_has_no_more_time() {
+        let ((mut server, left), _client) = connection(Some(LIMIT));
+        server.write_all(&[7; 17]).await.expect_err("it waits");
 
-        let clock = async {
-            for _ in 0..60 {
-                advance(Duration::from_secs(1)).await;
-            }
-        };
-        tokio::select! {
-            biased;
-            closed = server.shutdown() => closed.expect("it closes"),
-            () = clock => panic!("it takes more than a minute"),
-        }
+        drop(server);
 
-        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        let left = left.await.expect("the stream");
+        assert_eq!(left.limit, Some(Duration::ZERO));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn any_other_connection_closes_at_once() {
-        let (mut server, _client) = connection(None);
-        let started = Instant::now();
-
-        server.shutdown().await.expect("it closes");
-
-        assert_eq!(started.elapsed(), Duration::ZERO);
-    }
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_kernel_has_a_limit_of_its_own_only_once_the_connection_ends() {
@@ -410,9 +373,9 @@ mod tests {
         let (_client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
         let (stream, _) = accepted.expect("a connection");
 
-        let connection = TimedWrites::accepted(stream, Some(LIMIT), Arc::default());
+        let (connection, _left) = TimedWrites::accepted(stream, Some(LIMIT));
 
-        let socket = SockRef::from(&connection.stream);
+        let socket = SockRef::from(connection.stream.as_ref().expect("the stream"));
         let handle = socket.try_clone().expect("a second handle");
         assert_eq!(
             socket.tcp_notsent_lowat().expect("the option"),

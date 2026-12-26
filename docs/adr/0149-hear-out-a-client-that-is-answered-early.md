@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-26
 - Amends [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) and [0098](0098-time-out-and-cap-connections-when-serving.md)
+- Amended by [0152](0152-count-a-connection-until-its-client-has-its-answers.md): the server says that nothing more comes once the client has taken the answer, and reads on meanwhile
 
 ## Context
 
