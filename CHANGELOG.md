@@ -140,6 +140,10 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
   A project copies `xtask/src/workflows.rs`, and `xtask/src/tools.rs` too if it took the check of `taiki-e/install-action` above, since the two now share the function that finds such a character. It then takes out of its workflows each character that the check names.
 
+- **A pull request that changes `platform`'s resources runs the Postgres and Redis tests that the file holds** (#447, [ADR 0160](docs/adr/0160-run-the-tests-that-a-listed-file-holds.md), which amends [ADR 0045](docs/adr/0045-test-in-tiers.md)): `cargo xtask affected` gave a changed file that an integration lists the tests of the integrations that list it, and no other's. The binary lists `shared/platform/src/resources.rs`, which holds 17 Postgres tests and 1 Redis test of `platform`, so a pull request that changed it ran none of them: they first ran on `main`, after the merge, and one that the change broke turned `main` red. A changed Rust file that an integration lists now also calls, in its own package, for the tests of each integration whose tests it holds: a change to `resources.rs` runs `postgres::` and `redis::` in `platform`, beside the binary's tests in `server`. It is the only listed file that holds another integration's tests.
+
+  A project takes the change to `select` in `xtask/src/integrations.rs`, which is the same in 0.3.0: it reads the integrations whose tests a changed Rust file holds whether or not an integration lists the file, and after the packages that the change reaches, adds those that its own package holds.
+
 - **The outbox's check of a send that stalls no longer fails on a slow machine**: `a_send_that_outlives_its_claim_keeps_other_workers_away` claimed an email for 200 ms, then held it for a send. The outbox refuses that once the claim has ended, so the check failed whenever the two took longer. Its claim now lasts for 5 minutes, and the other workers ask with a clock on which it has ended.
 
   The outbox itself does not change. A project copies the check into its own `modules/notifications/infrastructure/tests/contract.rs`.
