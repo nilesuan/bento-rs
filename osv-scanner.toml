@@ -1,0 +1,17 @@
+# osv-scanner's settings, which OpenSSF Scorecard's Vulnerabilities check
+# reads (.github/workflows/scorecard.yml): it runs osv-scanner over each
+# lockfile, here Cargo.lock, with the settings beside it, and counts every
+# advisory that they leave (ADR 0157). No other check of this repository
+# reads them: `cargo deny` has deny.toml, and the image scan
+# .github/grype.yaml.
+#
+# An ignore needs the maintainer's agreement, its reason, and the date it
+# ends, `effectiveUntil`, from which the advisory counts again. osv-scanner
+# ignores this whole file if it holds a key that it does not know, and
+# Scorecard does not say so: keep to `id`, `effectiveUntil` and `reason`.
+
+# Agreed by the maintainer on 2026-12-26.
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-03-26
+reason = "chrono is unmaintained, with no flaw named and no fix to take. Only object_store needs it, in its newest release, 0.14.3; Bento's own crates use time, and cargo deny lets it pass. Look again when object_store drops chrono, or by this date."
