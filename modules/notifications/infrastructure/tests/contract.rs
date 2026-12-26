@@ -565,16 +565,18 @@ async fn a_send_that_outlives_its_claim_keeps_other_workers_away(
     let notification = email_to("ada@example.com");
     outbox.insert(&notification).await.expect("insert");
     let now = SystemClock.now();
-    let lease = now + TimeDelta::milliseconds(200);
+    let lease = now + TimeDelta::minutes(5);
     claim(outbox, notification.id(), now, lease).await;
     let sending = outbox
         .hold_claimed(notification.id(), lease, now, NO_TIME)
         .await
         .expect("hold")
         .expect("claimed");
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
-    let after = SystemClock.now();
+    // The others go by their own clocks, on which the claim has ended. One
+    // that really ended here would have to be so short that a slow machine
+    // could reach the hold too late.
+    let after = lease + TimeDelta::milliseconds(50);
     let next = after + TimeDelta::minutes(5);
     assert_eq!(
         outbox
@@ -585,7 +587,7 @@ async fn a_send_that_outlives_its_claim_keeps_other_workers_away(
         "a time that has passed: ask again soon"
     );
     let overdue = outbox
-        .take_overdue(after, after + TimeDelta::minutes(1), 10)
+        .take_overdue(after, after + TimeDelta::minutes(10), 10)
         .await
         .expect("take");
     assert_eq!(overdue, [], "nor does a sweep find it");
