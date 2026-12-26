@@ -20,7 +20,8 @@
 //! ([`TimedWrites`], [ADR 0147]). What the kernel still holds of an answer once
 //! hyper is done with a connection would count towards nothing, so the
 //! connection counts until its client has taken that ([`closing`],
-//! [ADR 0152]).
+//! [ADR 0152]). What a client sends while nobody reads it is limited too, in
+//! the kernel and in hyper ([ADR 0153]).
 //!
 //! And hyper closes a connection behind an answer that did not wait for all
 //! of its request, though the client may still be sending: it would lose the
@@ -38,6 +39,7 @@
 //! [ADR 0147]: ../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
 //! [ADR 0149]: ../../docs/adr/0149-hear-out-a-client-that-is-answered-early.md
 //! [ADR 0152]: ../../docs/adr/0152-count-a-connection-until-its-client-has-its-answers.md
+//! [ADR 0153]: ../../docs/adr/0153-hold-little-of-what-the-server-has-not-read.md
 
 use std::{
     future::pending,
@@ -63,6 +65,7 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use platform::config::HttpConfig;
+use socket2::SockRef;
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, oneshot},
@@ -83,6 +86,18 @@ use crate::{
 /// How long a stop waits for a client to do its part: to send the rest of
 /// its request's headers, and at the end, to take the last answer.
 const CLIENTS_PART: Duration = Duration::from_secs(5);
+
+/// The most that the kernel holds of what a client sends, until the server
+/// reads it. Linux makes room for more as the server reads more, 32 MiB with a
+/// recent kernel, and a client that then takes none of its answers, so that the
+/// server reads no more, fills that. So one connection sends no more than this
+/// in a round trip, which is plenty for a proxy next to the server.
+const MOST_UNREAD: usize = 256 * 1024;
+
+/// About the most that hyper reads ahead, and that it gathers of an answer
+/// before it writes: each connection keeps a buffer that has grown to 408 KiB
+/// otherwise. A request whose headers have not ended by then gets a 431.
+const MOST_GATHERED: usize = 64 * 1024;
 
 /// How [`serve`] bounds the connections it accepts.
 #[derive(Debug, Clone, Copy)]
@@ -107,9 +122,11 @@ pub struct ConnectionLimits {
     /// The most connections served at once (`APP_MAX_CONNECTIONS`): once this
     /// many run, no more are accepted until one ends. On Linux, one ends once
     /// its client has taken its answers, of which the kernel holds 0.25 MiB at
-    /// most until then ([ADR 0152]), so this also limits what it holds in all.
+    /// most until then ([ADR 0152]), as it does of what the server has not read
+    /// ([ADR 0153]). So this also limits what it holds in all.
     ///
     /// [ADR 0152]: ../../docs/adr/0152-count-a-connection-until-its-client-has-its-answers.md
+    /// [ADR 0153]: ../../docs/adr/0153-hold-little-of-what-the-server-has-not-read.md
     pub max_connections: NonZeroUsize,
     /// The longest that a request takes (`APP_REQUEST_TIMEOUT_SECS`), which
     /// is how long a stop gives clients to take their answers, and 10 seconds
@@ -175,7 +192,9 @@ pub async fn serve(
     // deadline below bounds the time until the first request.
     builder
         .http1()
-        .header_read_timeout(limits.header_read_timeout);
+        .header_read_timeout(limits.header_read_timeout)
+        .max_buf_size(MOST_GATHERED);
+    hold_little_unread(SockRef::from(&listener));
 
     let graceful = GracefulShutdown::new();
     let connections = Arc::new(Semaphore::new(limits.max_connections.get()));
@@ -207,6 +226,7 @@ pub async fn serve(
                         }
                     }
                 };
+                hold_little_unread(SockRef::from(&stream));
                 // Wait for a slot, so that no more than `max_connections` are
                 // served at once; still stop promptly if told to meanwhile.
                 let permit = tokio::select! {
@@ -289,6 +309,22 @@ pub async fn serve(
         ),
     }
     Ok(())
+}
+
+/// Has the kernel hold [`MOST_UNREAD`] at most for a connection. It takes this
+/// over from its listener, and has it from the start then: set later, it would
+/// leave the client half as much to send in a round trip. A connection that
+/// came before the listener had this gets it by itself.
+fn hold_little_unread(socket: SockRef<'_>) {
+    // Linux doubles it, for what it keeps beside the bytes themselves.
+    let size = if cfg!(target_os = "linux") {
+        MOST_UNREAD / 2
+    } else {
+        MOST_UNREAD
+    };
+    if let Err(error) = socket.set_recv_buffer_size(size) {
+        tracing::debug!(%error, "limiting what the kernel holds of requests failed");
+    }
 }
 
 /// Drives one connection, closing it if it sends no complete request within
@@ -411,6 +447,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
+        future::pending,
         net::SocketAddr,
         num::NonZeroUsize,
         sync::{Arc, Mutex},
@@ -423,6 +460,7 @@ mod tests {
         http::StatusCode,
         routing::{get, post},
     };
+    use socket2::SockRef;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -431,7 +469,7 @@ mod tests {
         time::{Instant, timeout},
     };
 
-    use super::{ConnectionLimits, serve};
+    use super::{ConnectionLimits, MOST_GATHERED, MOST_UNREAD, serve};
 
     /// Limits that no test here reaches, but for those that it changes.
     const LIMITS: ConnectionLimits = ConnectionLimits {
@@ -1202,10 +1240,88 @@ mod tests {
         let taken = timeout(Duration::from_secs(5), stands_still)
             .await
             .expect("it ends once the buffers are full");
-        // What hyper holds, up to 408 KiB, and the buffer that the client's
-        // kernel fills are beside it. Linux took 4 MiB more without a limit.
+        // What hyper gathers, and the buffer that the client's kernel fills,
+        // are beside it. Linux took 4 MiB more without a limit.
         let most = MOST_UNSENT as usize + 1024 * 1024;
         assert!(taken <= most, "{taken} bytes were taken");
+    }
+
+    /// Linux gives a client that sends a lot more and more room for that. Once
+    /// the client takes no more answers, the server reads no more, and what the
+    /// client sends then would fill that room.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_server_holds_little_of_what_it_does_not_read() {
+        use axum::body::Body;
+        use http_body_util::BodyExt as _;
+
+        let reads_it_all = post(|mut body: Body| async move {
+            while body.frame().await.is_some() {}
+            "read"
+        });
+        let router = router_with_a_large_answer().route("/upload", reads_it_all);
+        let (addr, _stop) = start_with(router, LIMITS).await;
+        // Here before the server has begun, so not limited by its listener.
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        let large = vec![0; LARGE];
+        let head =
+            format!("POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {LARGE}\r\n\r\n");
+        client.write_all(head.as_bytes()).await.expect("writes it");
+        soon(client.write_all(&large)).await.expect("writes it");
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\nread") {
+            let read = soon(client.read_buf(&mut answer)).await;
+            assert_ne!(read.expect("reading the answer"), 0, "it closed");
+        }
+
+        let deaf = b"GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        client.write_all(deaf).await.expect("writes a request");
+        // Its own kernel holds some 64 KiB at most from here on.
+        let socket = SockRef::from(&client);
+        socket.set_send_buffer_size(0).expect("a small buffer");
+        let mut taken = 0;
+        while let Ok(sent) = timeout(Duration::from_millis(500), client.write(&large)).await {
+            taken += sent.expect("the connection stays open");
+        }
+        // What hyper reads ahead is beside it too.
+        assert!(taken <= 2 * MOST_UNREAD, "{taken} bytes were taken");
+    }
+
+    /// Set on a connection alone, the limit would halve what its client may
+    /// send in a round trip.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_has_the_limit_from_its_listener() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+        let addr = listener.local_addr().expect("the bound address");
+        let socket = SockRef::from(&listener)
+            .try_clone()
+            .expect("another handle");
+        tokio::spawn(serve(listener, Router::new(), LIMITS, pending()));
+
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        let request = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        client.write_all(request).await.expect("writes a request");
+        soon(client.readable()).await.expect("the server answers");
+
+        assert_eq!(socket.recv_buffer_size().expect("its size"), MOST_UNREAD);
+    }
+
+    #[tokio::test]
+    async fn headers_that_have_not_ended_after_64_kib_are_refused() {
+        let (addr, _stop) = start(LIMITS).await;
+        let start = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Long: ";
+        for (end, answer) in [("\r\n\r\n", "HTTP/1.1 200"), ("", "HTTP/1.1 431")] {
+            let long = "x".repeat(MOST_GATHERED - start.len() - end.len());
+            let request = format!("{start}{long}{end}");
+            let mut client = TcpStream::connect(addr).await.expect("connects");
+            let written = client.write_all(request.as_bytes()).await;
+            written.expect("writes a request");
+            let mut response = String::new();
+            let read = soon(client.read_to_string(&mut response)).await;
+            read.expect("reading the response");
+            assert!(response.starts_with(answer), "it is not {answer}");
+        }
     }
 
     /// What counts what the server has yet to send, such as the files
