@@ -91,7 +91,8 @@ mod tests {
 
     use async_trait::async_trait;
     use identity_domain::{
-        OneTimeToken, OneTimeTokenRepository, PasswordHash, SessionId, TokenHash, TokenPurpose,
+        OneTimeToken, OneTimeTokenRepository, PasswordHash, RefreshToken, SessionId, TokenHash,
+        TokenPurpose,
     };
     use kernel::{AppError, ErrorKind, FixedClock, TimeDelta, Timestamp};
     use uuid::Uuid;
@@ -345,6 +346,16 @@ mod tests {
             _: Uuid,
             _: PasswordHash,
             _: Timestamp,
+            _: Timestamp,
+        ) -> Result<Option<Vec<SessionId>>, AppError> {
+            unreachable!("a sweep only deletes")
+        }
+
+        async fn change_password(
+            &self,
+            _: &PasswordHash,
+            _: PasswordHash,
+            _: &RefreshToken,
             _: Timestamp,
         ) -> Result<Option<Vec<SessionId>>, AppError> {
             unreachable!("a sweep only deletes")

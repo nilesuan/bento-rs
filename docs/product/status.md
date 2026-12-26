@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-01 |
-| Product or service | bento-rs, the Rust API template: its first release (0.1.0), 0.2.0 and 0.3.0 |
+| Product or service | Bento, the Rust API framework: its first release (0.1.0), 0.2.0 and 0.3.0 |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
@@ -17,13 +17,13 @@
 | Field | Current value |
 |---|---|
 | Tracked scope and baseline | Release 0.3.0 is the tag `v0.3.0`, on `ddb6b1d`, the commit of `main` that holds the decision to release it ([below](#boundary-decision-and-updates)): every change since 0.2.0, the last of them merged on 2026-12-24 at 18:39Z (`abfc20a`). Release 0.2.0 is the tag `v0.2.0`, on `0bd03ef`, the commit of `main` that holds the decision to release it ([below](#boundary-decision-and-updates)): every change since 0.1.0, with KI-27's fixes, merged on 2026-12-15, and the fixes that the maintainer decided 0.2.0 waits for, the last of which merged on 2026-12-22 at 23:20Z (`810457a`). Release 0.1.0 is the tag `v0.1.0`, on `d4873ee`: `main`, which held the whole stack of the [delivery plan](delivery-plan.md#ordered-work) since 2026-12-05 (`ce0be9a`), and every fix decided on 2026-12-05 since `f437cd4`, on 2026-12-06 |
-| Parent product operating state | Released: 0.1.0, on 2026-12-11, 0.2.0, on 2026-12-23, and 0.3.0, on 2026-12-25. No project has been made from the template yet, and the template runs nowhere |
+| Parent product operating state | Released: 0.1.0, on 2026-12-11, 0.2.0, on 2026-12-23, and 0.3.0, on 2026-12-25. No project has been built on Bento yet, and Bento runs nowhere |
 | Current delivery stage | S8 Operations, since 0.1.0 was released on 2026-12-11, with conditions. S7 Launch closed for each release with its tag, its image and its GitHub release: for 0.1.0 on 2026-12-11, for 0.2.0 on 2026-12-23, and for 0.3.0 on 2026-12-25 ([below](#boundary-decision-and-updates)) |
 | Active parallel work | The last review that 0.1.0 was released without and that has not run: T-08's, #133. NFR-08's, #134, and NFR-11's, #135, passed on 2026-12-12; NFR-17's, #136, ran on 2026-12-23, and the gaps that it found are filled ([what they were](nonfunctional-requirements.md#what-010s-pull-requests-left-out-of-their-docs)); and the security review's, #132, is recorded in the [threat model](threat-model.md#verification-and-security-review). The [maintenance plan](maintenance-plan.md), whose schedule is not agreed. #15 and #31, the Claude Code workflows, are merged |
 | Last completed boundary | S7 Launch for 0.3.0, on 2026-12-25: the tag `v0.3.0`, its image, its GitHub release and the advisories of what it fixes ([below](#boundary-decision-and-updates)) |
 | Next boundary and target scope | The next release, whose scope is not set: the [roadmap](roadmap.md)'s Next holds the candidates |
 | Assessment | 0.3.0: released on 2026-12-25, as the maintainer decided on 2026-12-24, with every change merged since 0.2.0. The push run of `ci.yml` on each merge passed, and so did the release gates, the push run on the release commit ([below](#boundary-decision-and-updates)). 0.2.0: released on 2026-12-23, as the maintainer decided: on 2026-12-15, to release KI-27's fixes as 0.2.0 once #150, #175 and #182 had merged, which they had by 2026-12-16 at 00:23Z; and on 2026-12-16, that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28's open weaknesses too, which had all merged by 2026-12-22 at 23:20Z. The push run of `ci.yml` on each merge passed, and so did the release gates, the push run on the release commit ([below](#boundary-decision-and-updates)). 0.1.0: released with conditions on 2026-12-11: the security review and the reviews of T-08, NFR-08, NFR-11 and NFR-17 did not run, and follow in #132 to #136 ([below](#boundary-decision-and-updates)). NFR-08's and NFR-11's ran on 2026-12-12 and passed, NFR-11's with findings. NFR-17's ran on 2026-12-23, and 23 of 0.1.0's 92 pull requests did not meet it; what they left out of their docs is documented now ([nonfunctional requirements](nonfunctional-requirements.md#evidence)). The security review, run on 2026-12-11 and 2026-12-12 in #132 and recorded in the [threat model](threat-model.md#verification-and-security-review), found four high vulnerabilities in 0.1.0; with a fifth, low, they were fixed on `main` on 2026-12-15, and published as advisories on 2026-12-15, for 0.2.0 ([KI-27](known-issues.md)). Its other findings were decided on 2026-12-12: six weaknesses to fix later ([KI-28](known-issues.md)), and the rest accepted or corrected |
-| Next review and coordinator | When a project is made from the template, or when #133 ends; Maintainer |
+| Next review and coordinator | When a project is built on Bento, or when #133 ends; Maintainer |
 
 ## Stage position
 
@@ -55,9 +55,9 @@ The boundary was the release decision for 0.1.0, made on 2026-12-11, and the tab
 | Security: [threat model](threat-model.md), [SECURITY.md](../../SECURITY.md) | Now | Create | In review | The security review of the stack, NOT RUN for 0.1.0, ran on 2026-12-11 and 2026-12-12 (#132): a coding agent's, under the Maintainer's supervision, and no independent review ([threat model](threat-model.md#verification-and-security-review)). No response time is promised, as the maintainer decided on 2026-12-11; Maintainer | Not set |
 | Release notes: [changelog](../../CHANGELOG.md) | Now | Create | Sufficient | None: the release has its dated section | None |
 | Versioning and release policy: [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md), [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md) | Now | Create | Sufficient | None | None |
-| Operations: [build and deployment](build-and-deployment.md), [runbook](runbook.md), [observability plan](observability-plan.md) | Now | Create | In review | None for the template; each project completes its own; Maintainer | 0.1.0 |
+| Operations: [build and deployment](build-and-deployment.md), [runbook](runbook.md), [observability plan](observability-plan.md) | Now | Create | In review | None for Bento; each project completes its own; Maintainer | 0.1.0 |
 | Maintenance: [maintenance plan](maintenance-plan.md) | Later, after the release | Create | In review | The schedule is not agreed; Maintainer | The first maintenance cycle |
-| Production readiness, SLOs, incident response, backups | Conditional: a project deploys | N/A for the template | N/A | Each project | That project's launch |
+| Production readiness, SLOs, incident response, backups | Conditional: a project deploys | N/A for Bento | N/A | Each project | That project's launch |
 
 ## Blockers and next actions
 
@@ -225,7 +225,7 @@ This record is maintained by hand. Update it when evidence, ownership, requireme
 
 ## AI evaluation progress
 
-N/A: the template has no AI features.
+N/A: Bento has no AI features.
 
 ## Measurement and AI security progress
 

@@ -518,6 +518,36 @@ async fn a_request_signs_out_of_the_other_sessions_once() {
 }
 
 #[tokio::test]
+async fn a_request_changes_a_password_once() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let [new, newer] = [(); 2].map(|()| Uuid::now_v7().to_string());
+
+    let response = app
+        .graphql_as(
+            &ada,
+            r#"mutation($once: ChangePasswordInput!, $again: ChangePasswordInput!) {
+                first: changePassword(input: $once) { userId }
+                second: changePassword(input: $again) { userId }
+            }"#,
+            json!({
+                "once": { "currentPassword": PASSWORD, "newPassword": new },
+                "again": { "currentPassword": new, "newPassword": newer },
+            }),
+        )
+        .await;
+
+    let error = &response["errors"][0];
+    assert_eq!(error["path"], json!(["second"]), "{response}");
+    assert_eq!(
+        error["extensions"]["reason"],
+        "graphql.too_many_costly_fields"
+    );
+    let signed_in = app.sign_in("ada@example.com", &new).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "the first ran");
+}
+
+#[tokio::test]
 async fn a_batch_holds_up_to_ten_operations() {
     let app = TestApp::in_memory().await;
     let batch = |len: usize| json!(vec![json!({ "query": "{ __typename }" }); len]).to_string();

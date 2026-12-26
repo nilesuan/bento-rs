@@ -12,6 +12,12 @@ pub enum IdentityError {
     WeakPassword,
     #[error("the email or the password is wrong")]
     InvalidCredentials,
+    /// Said to a signed-in user, of their own password, so it hides nothing.
+    #[error("the current password is wrong")]
+    WrongPassword,
+    /// Whoever knew it could still sign in with it.
+    #[error("the new password is the current one: choose another")]
+    SamePassword,
     #[error("the access token is invalid or has expired; refresh it or sign in again")]
     InvalidToken,
     #[error("the refresh token is invalid, has expired or was already used; sign in again")]
@@ -71,6 +77,12 @@ impl From<IdentityError> for AppError {
             IdentityError::InvalidCredentials => {
                 AppError::unauthorized("identity.invalid_credentials", message)
             }
+            // Not a 401, which says that the access token is no good: a
+            // client would refresh it, and send the wrong password again.
+            IdentityError::WrongPassword => {
+                AppError::validation("identity.wrong_password", message)
+            }
+            IdentityError::SamePassword => AppError::validation("identity.same_password", message),
             IdentityError::InvalidToken => {
                 AppError::unauthorized("identity.invalid_token", message)
             }

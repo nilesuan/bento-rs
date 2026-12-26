@@ -110,9 +110,9 @@ impl SignIn {
                 now,
             )
             .await?;
-        // A password reset that commits while the password above is being
-        // checked revokes the sessions it finds, which may not include this
-        // one: it is signed in with the password the reset replaced.
+        // A reset or a change of the password that commits while the one
+        // above is being checked revokes the sessions it finds, which may not
+        // include this one: it is signed in with the password that went.
         let stored = find_if_still_opened_by(
             &input.password,
             credential.password_hash(),
@@ -170,7 +170,8 @@ impl SignIn {
                 .credentials
                 .replace_password_hash(user_id, current, new, self.clock.now())
                 .await?;
-            // By a password reset, another sign-in or the user's erasure.
+            // By a reset or a change of the password, another sign-in or the
+            // user's erasure.
             Ok::<_, AppError>((!replaced).then_some("something else changed it, or was about to"))
         };
         match replaced.await {

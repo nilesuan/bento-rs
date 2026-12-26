@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-18 |
-| Product or service | bento-rs, the Rust API template: the candidate for its first release (0.1.0) |
+| Product or service | Bento, the Rust API framework: the candidate for its first release (0.1.0) |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
@@ -130,12 +130,12 @@ What these runs do not cover: a rollout and a rollback against a deployment, a d
 ## Quality attributes and operational checks
 
 - **Performance and capacity:** not tested. There is no target ([NFR-13](nonfunctional-requirements.md)).
-- **Accessibility:** N/A. The template has no user interface.
+- **Accessibility:** N/A. Bento has no user interface.
 - **Security:** the authentication, session and authorization tests pass (T-03), including refresh-token reuse, tokens from another issuer, policies with conditions, and data hidden as 404. The image is scanned with Grype on each change that can change it (#28, above): that covers Debian's packages and the crates in the binary, and nothing else. No penetration test has been run, and fuzzing covers the domain's parsers of untrusted text alone (GAP-05). The DAST workflow ([ADR 0065](../adr/0065-test-the-running-server-from-outside.md)) first ran in CI on 2026-12-13. On #165's `b67035d`, Schemathesis generated 2,514 test cases over the 70 operations without a server error, and graphql-cop found only the six findings that [KI-17](known-issues.md) and THR-03 accept ([job](https://github.com/nilesuan/bento-rs/actions/runs/49103035138/job/151045426090)). On `main`'s `a6e4fbb`, in run [49140768645](https://github.com/nilesuan/bento-rs/actions/runs/49140768645), ZAP raised 3 alerts of medium risk and 7 of low, none of high, all on the GraphiQL page that `GET /graphql` serves, and Nuclei found GraphiQL, of low severity, and 10 headers that `/` lacks, which the threat model leaves to the proxy. Locally, on 2026-12-13, against the server built from `278f100`, Schemathesis sent 2,514 requests without a server error, and ZAP and Nuclei found no injection and nothing above medium risk: all of it about the GraphiQL page, or headers that the threat model leaves to the proxy. The [threat model](threat-model.md) is a design review, not a test.
 - **Compatibility:** builds on the latest stable. Rust 1.94.1, the floor since #21, checks the workspace with #21's dependencies in CI's minimum-version job: on #21 (run [47421816857](https://github.com/nilesuan/bento-rs/actions/runs/47421816857)), and on each push to `main` since, the last on `50c9b32` (run [47618145960](https://github.com/nilesuan/bento-rs/actions/runs/47618145960)), with rustc 1.94.1. Postgres 18 and RabbitMQ 4.4.1 are the versions tested.
 - **Data integrity:** every Postgres adapter passes its port's contract (T-03). Migrations run from an empty database in every CI run. Upgrading from an earlier release is N/A for the first one.
 - **Observability:** T-10, and `server/tests/telemetry.rs` within T-03, which runs the real binary against a fake OTLP collector.
-- **Migration, rollback and restore:** N/A for the template. Each project tests its own restore ([runbook](runbook.md)).
+- **Migration, rollback and restore:** N/A for Bento. Each project tests its own restore ([runbook](runbook.md)).
 
 ## Recommendation
 
@@ -158,11 +158,11 @@ N/A: no quality score is required for this release.
 
 ## AI experiment evidence
 
-N/A: the template has no AI features to evaluate.
+N/A: Bento has no AI features to evaluate.
 
 ## Operating and security evidence
 
-Telemetry was exercised by hand (T-10). No alert or runbook has been exercised, since the template is not deployed. No AI security testing applies.
+Telemetry was exercised by hand (T-10). No alert or runbook has been exercised, since Bento itself is not deployed. No AI security testing applies.
 
 ## Security assessment evidence
 

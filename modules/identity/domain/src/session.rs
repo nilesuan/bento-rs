@@ -50,7 +50,7 @@ pub enum RefreshTokenState {
     Used,
     Expired,
     /// Its session ended: signed out, here or from another session, reused,
-    /// or the password was reset.
+    /// or the password was reset or changed.
     Revoked,
 }
 

@@ -807,6 +807,36 @@ impl DeletedWhileUnderWay {
     }
 }
 
+/// Accounts whose user is deleted as soon as a flow has found them by their
+/// id, and that then takes long.
+pub struct FoundThenDeleted(pub Arc<dyn UserAccounts>, pub Arc<DeletedWhileUnderWay>);
+
+#[async_trait]
+impl UserAccounts for FoundThenDeleted {
+    async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError> {
+        let found = self.0.find(id).await?;
+        self.1.delete(id).await?;
+        Ok(found)
+    }
+
+    async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
+        self.0.find_by_email(email).await
+    }
+
+    async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
+        self.0.register(email, name).await
+    }
+
+    async fn register_with_id(
+        &self,
+        id: Uuid,
+        email: &str,
+        name: &str,
+    ) -> Result<Account, AppError> {
+        self.0.register_with_id(id, email, name).await
+    }
+}
+
 /// The use cases on in-memory adapters and a fixed clock, with this server
 /// keeping the accounts. The authorizer allows everything, and records what
 /// it was asked.
@@ -918,6 +948,7 @@ impl Harness {
             sign_up: one,
             password_reset: one,
             email_verification: one,
+            password_change: one,
             client_credentials: one,
             ..self.limits()
         };

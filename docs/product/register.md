@@ -3,18 +3,18 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-02 |
-| Product or service | bento-rs, the Rust API template |
+| Product or service | Bento, the Rust API framework |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-25 |
+| Last reviewed | 2026-12-26 |
 | Review trigger | When a document, owner, scope or authoritative location changes |
 | Related work | [Status](status.md), [docs index](../README.md), [AGENTS.md](../../AGENTS.md) |
 
 ## Product and scope
 
-- **Product and lifecycle stage:** bento-rs, a template for Rust APIs. 0.1.0 was released on 2026-12-11, with conditions, and no project has been made from it yet. 0.2.0, with the fixes for five vulnerabilities of 0.1.0, was released on 2026-12-23. 0.3.0, with every change since, the fixes of what was found in 0.2.0 among them, but for KI-45 and KI-46, which are open in it ([known issues](known-issues.md#known-issues)), was released on 2026-12-25 ([status](status.md)). #380 and #381 fix them on `main`, in no release yet.
+- **Product and lifecycle stage:** Bento, a framework for Rust APIs. 0.1.0 was released on 2026-12-11, with conditions, and no project has been built on it yet. 0.2.0, with the fixes for five vulnerabilities of 0.1.0, was released on 2026-12-23. 0.3.0, with every change since, the fixes of what was found in 0.2.0 among them, but for KI-45 and KI-46, which are open in it ([known issues](known-issues.md#known-issues)), was released on 2026-12-25 ([status](status.md)). #380 and #381 fix them on `main`, in no release yet. Another change that is on `main` alone, since 2026-12-25: a project's modules plug in, with a file for each, and no edit to Bento's own code ([ADR 0134](../adr/0134-plug-modules-in-through-one-trait.md)).
 - **Documentation coordinator:** Maintainer.
 - **Shared terms and naming:**
   - Terms are defined in [architecture.md](../architecture.md) and [conventions.md](../conventions.md).
@@ -22,7 +22,7 @@
   - Requirements are FR-nn and NFR-nn, assumptions ASM-nn, risks RISK-nn, dependencies DEP-nn, known issues KI-nn and debt DEBT-nn.
 - **Access policy for sensitive documents:** none of these documents is sensitive, since the repository is public. Vulnerability reports stay in GitHub's private advisories ([SECURITY.md](../../SECURITY.md)).
 
-The documents describe the template itself. A project made from the template copies them; [new project](../guides/new-project.md) says to take them over or delete them.
+The documents describe Bento itself. A project built on Bento starts with a copy of them; [new project](../guides/new-project.md) says to take them over or delete them.
 
 ## Register
 
@@ -32,7 +32,7 @@ Every document here is owned by the Maintainer, and was last reviewed on 2026-12
 |---|---|---|---|---|---|
 | DOC-01 | Lifecycle status | [status.md](status.md) | Draft | Maintainer | At each boundary |
 | DOC-02 | Document register | This file | Draft | Maintainer | When a document changes |
-| DOC-03 | Product brief | [product-brief.md](product-brief.md) | Draft | Maintainer, adopters | The 0.1.0 release decision |
+| DOC-03 | Product brief | [product-brief.md](product-brief.md) | Draft | Maintainer, adopters | The decision to publish the first packages |
 | DOC-04 | Assumptions log | [assumptions.md](assumptions.md) | Draft | Maintainer | Each release, and the first project |
 | DOC-05 | Product requirements | [prd.md](prd.md) | Draft | Maintainer, contributors | When scope changes |
 | DOC-06 | Nonfunctional requirements | [nonfunctional-requirements.md](nonfunctional-requirements.md) | Draft | Maintainer, contributors | When a gate changes |
@@ -78,15 +78,15 @@ The handbook's areas, and what this repository does with each. Every decision is
 | UX design and design specifications | N/A | No user interface; GraphiQL is a developer tool | A project adds a user interface |
 | Security design | Combined | In the [threat model](threat-model.md), with [architecture.md](../architecture.md#security), and the [assurance case](assurance-case.md), which argues why it should hold; the limits on attempts at the account flows and the token endpoint in [ADR 0038](../adr/0038-limit-attempts.md) | None |
 | Build notes and environment guide | Combined | In the [README](../../README.md), [commands](../commands.md), `.env.example` and [build and deployment](build-and-deployment.md) | None |
-| Alert catalog, dashboard catalog, SLOs and error budgets, service tier, service ownership | N/A for the template; conditional for a project | Nothing is deployed. The [observability plan](observability-plan.md) holds the signals a project builds them from | A project deploys |
-| Incident response, backup and recovery | N/A for the template; conditional for a project | No service and no data. The [runbook](runbook.md) holds the template's procedures | A project deploys |
+| Alert catalog, dashboard catalog, SLOs and error budgets, service tier, service ownership | N/A for Bento; conditional for a project | Nothing is deployed. The [observability plan](observability-plan.md) holds the signals a project builds them from | A project deploys |
+| Incident response, backup and recovery | N/A for Bento; conditional for a project | No service and no data. The [runbook](runbook.md) holds Bento's procedures | A project deploys |
 | Analytics tracking | N/A | No product analytics | A project needs them |
 | Launch plan, rollout and rollback | Combined | The release steps are in the [delivery plan](delivery-plan.md); a tag is the rollout. A deployment's rollout is in [build and deployment](build-and-deployment.md), with how an instance drains and its workers are probed in [ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md), and how two releases run at once and roll back in [ADR 0040](../adr/0040-leave-a-newer-releases-jobs-and-built-ins.md) | None |
 | Production readiness | Conditional | Each project, before it faces users | A project deploys |
-| Go-to-market, onboarding, launch communications | N/A | An open-source template with no market plan; its README is the user guide | A decision to promote it |
+| Go-to-market, onboarding, launch communications | N/A | An open-source framework with no market plan; its README is the user guide | A decision to promote it |
 | Incident records, postmortems, operational and capacity reviews | Conditional | None yet | The first incident, or a deployed project |
 | Improvement review | Conditional | None yet | Three months into the first project |
-| Retirement | N/A | Not planned | A decision to stop maintaining the template |
+| Retirement | N/A | Not planned | A decision to stop maintaining Bento |
 | Work items | Combined | GitHub issues, with the [issue templates](../../.github/ISSUE_TEMPLATE/), and pull requests | None |
 | Quality standards: definition of done, definition of ready, release gates, severity scale | Combined | The [definition of done](../../AGENTS.md#definition-of-done); the rest in the [delivery plan](delivery-plan.md#ready-and-done) and the [known issues](known-issues.md#scope-and-classification) | None |
 | Team delivery and engineering leadership | N/A | One maintainer | A second maintainer |
@@ -94,21 +94,21 @@ The handbook's areas, and what this repository does with each. Every decision is
 | Versioning and release policy | Combined | [ADR 0036](../adr/0036-version-numbers-say-what-porting-costs.md) for what a number promises, [ADR 0037](../adr/0037-what-the-api-promises-its-clients.md) for the API's clients, and the release steps in the [delivery plan](delivery-plan.md#ready-and-done) | When a release breaks either promise |
 | Security review of the stack | Combined | In the [threat model](threat-model.md#verification-and-security-review): on 2026-12-11 and 2026-12-12, a coding agent reviewed the code at `35c8573`, 0.1.0's, against it, under the Maintainer's supervision (#132). It found the four high vulnerabilities of [KI-27](known-issues.md), and the weaknesses of KI-28. No independent review has been run. The maintainer had decided on 2026-12-11 to release 0.1.0 without it ([status](status.md#boundary-decision-and-updates)) | The threat model's review triggers; an independent review, when a project needs one |
 | Governance and commercial: strategy, budget, terms, agreements | N/A | MIT-licensed, unfunded, with no service agreement. The product brief holds the strategy | Funding or a commercial use |
-| Specialist packs: billing, mobile, data pipelines, AI evaluation | N/A | The template has none of them | A project adds one |
+| Specialist packs: billing, mobile, data pipelines, AI evaluation | N/A | Bento has none of them | A project adds one |
 | Localization | Conditional | Errors and emails are in English; stored names keep any language | A project serves other languages |
 | Supply chain security | Combined | In the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop): `Cargo.lock`, Dependabot, push protection, CI's check of every crate's advisories, licences and sources ([ADR 0056](../adr/0056-check-every-crates-advisories-and-licences.md)), since #157 its scan of every commit for secrets ([ADR 0061](../adr/0061-scan-every-commit-for-secrets-with-betterleaks.md)), and a weekly rescan of the newest release's image, and of `main`'s crates for advisories ([ADR 0066](../adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)) | None |
 | Third-party notices | Missing | No list of the licences of the crates that the binary and the image ship with. Since #115, CI checks each crate's licence against those that `deny.toml` allows, but writes no notices ([risks](risks.md), RISK-05) | Before a project distributes the binary or the image |
 | Configuration and secrets | Combined | [architecture.md](../architecture.md#configuration) and `.env.example` | None |
 | Repository governance | Combined | [GOVERNANCE.md](../../GOVERNANCE.md) says who decides what. What enforces it is in [risks](risks.md) (RISK-09) and [AI-assisted delivery](ai-assisted-delivery.md#enforcement-design) | A second maintainer |
-| Infrastructure design, resilience experiments | N/A for the template | No infrastructure | A project deploys |
-| Feature flag register and change records | N/A for the template | The template's features are declared in code (`FEATURES`); their rollouts are data in each deployment, and who set each one, and when, is recorded ([ADR 0049](../adr/0049-record-every-admin-action.md)). An instance of an earlier release can still save a rollout without a record during deployment or after a rollback, so the audit list may be incomplete during those periods | A project deploys |
+| Infrastructure design, resilience experiments | N/A for Bento | No infrastructure | A project deploys |
+| Feature flag register and change records | N/A for Bento | Its features are declared in code (`FEATURES`); their rollouts are data in each deployment, and who set each one, and when, is recorded ([ADR 0049](../adr/0049-record-every-admin-action.md)). An instance of an earlier release can still save a rollout without a record during deployment or after a rollback, so the audit list may be incomplete during those periods | A project deploys |
 | RFCs and deprecations | Combined | Decisions go in [ADRs](../adr/README.md) | None |
-| AI evaluation, AI security and model lifecycle | N/A | The template has no AI features | A project adds an AI feature |
+| AI evaluation, AI security and model lifecycle | N/A | Bento has no AI features | A project adds an AI feature |
 | Vulnerability register and security test report | Combined and Missing | The vulnerability register is in the [maintenance plan](maintenance-plan.md#vulnerability-and-security-operations-loop), since the five advisories of [KI-27](known-issues.md) were published on 2026-12-15. A penetration test or equivalent security assessment is still due; none ran for 0.1.0, nor before the decisions to release 0.2.0 and 0.3.0 ([status](status.md#boundary-decision-and-updates)). The DAST workflow first ran in CI on 2026-12-13: Schemathesis found no server errors on #165's `b67035d` ([run 49103035138](https://github.com/nilesuan/bento-rs/actions/runs/49103035138)); ZAP and Nuclei reported nothing above medium risk on `main` at `a6e4fbb` ([run 49140768645](https://github.com/nilesuan/bento-rs/actions/runs/49140768645)), where Schemathesis was skipped ([test report](test-report.md), [ADR 0065](../adr/0065-test-the-running-server-from-outside.md)) | Each vulnerability report, which the register adds; a penetration test or equivalent security assessment when the maintainer schedules one |
 | Inherited software assessment | N/A | New code, not inherited | None |
 | Identity and access operations, access reviews | Combined | The design in [architecture.md](../architecture.md#security); who changed access, and when, in the records of changes ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)), which admins read in one list ([ADR 0047](../adr/0047-one-list-of-every-modules-changes.md)); repository access in the [maintenance plan](maintenance-plan.md#maintenance-schedule) | A project deploys |
 | Test data and suite maintenance | Combined | [testing.md](../testing.md) and the [test report](test-report.md#input-qualification-and-exclusions) | None |
-| Privacy operations: requests, retention | Combined and conditional | [Privacy](privacy.md). The template deletes what its modules keep once a retention period has passed ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)), and each project sets the periods. An admin erases a user in every module with one request ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)); each project answers requests | A project holds real users' data |
+| Privacy operations: requests, retention | Combined and conditional | [Privacy](privacy.md). Bento deletes what its modules keep once a retention period has passed ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)), and each project sets the periods. An admin erases a user in every module with one request ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)); each project answers requests | A project holds real users' data |
 | Support and on-call, business continuity | N/A | No service; GitHub holds the repository | A project deploys |
 | Data operations | Combined | The [data model](data-model.md) | None |
 | Trust and safety | N/A | Files are private to their owner, and nothing is published | A project shares files or publishes content |
@@ -120,7 +120,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 | Missing or outdated information | Impact | Required evidence | Owner | Due |
 |---|---|---|---|---|
 | Third-party notices | The licence terms of the shipped crates are not shown | A generated list, such as from `cargo about` | Maintainer | Before a project distributes the image |
-| User research | The template fits one maintainer's needs, unconfirmed by anyone else | Interviews or the use of a second adopter | Maintainer | A second adopter |
+| User research | Bento fits one maintainer's needs, unconfirmed by anyone else | Interviews or the use of a second adopter | Maintainer | A second adopter |
 
 ## Lifecycle checkpoints
 
