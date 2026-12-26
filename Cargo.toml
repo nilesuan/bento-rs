@@ -234,8 +234,9 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_urlencoded = "0.7.1"
 sha2 = "0.11.3"
-# Has the kernel hold little of an answer that its client does not take
-# (TCP_NOTSENT_LOWAT, which its feature `all` has, and tokio does not).
+# Has the kernel hold little of an answer that its client does not take, and
+# not for long (TCP_NOTSENT_LOWAT and TCP_USER_TIMEOUT, which its feature
+# `all` has, and tokio does not).
 socket2 = { version = "0.6.5", features = ["all"] }
 sqlx = { version = "0.9.1", default-features = false, features = [
     "macros",
@@ -262,7 +263,7 @@ thiserror = "2.0.21"
 time = { version = "0.3.55", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
-tower = { version = "0.5.3", features = ["util"] }
+tower = { version = "0.5.3", features = ["filter", "util"] }
 tower-http = { version = "0.7.1", features = ["cors", "request-id", "trace"] }
 tracing = "0.1.44"
 tracing-opentelemetry = { version = "0.34.0", default-features = false }

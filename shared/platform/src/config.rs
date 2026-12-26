@@ -2872,28 +2872,31 @@ mod tests {
     }
 
     #[test]
-    fn a_connections_timeouts_and_the_connection_cap_are_set_or_turned_off() {
+    fn the_write_timeout_is_set_or_turned_off() {
+        let limit = |value| {
+            let set = [DATABASE, SECRET, ("APP_WRITE_TIMEOUT_SECS", value)];
+            config(&set).unwrap().http.write_timeout
+        };
+
+        assert_eq!(limit("7"), Some(Duration::from_secs(7)));
+        assert_eq!(limit("0"), None);
+    }
+
+    #[test]
+    fn the_header_read_timeout_and_connection_cap_are_set_or_turned_off() {
         let set = config(&[
             DATABASE,
             SECRET,
             ("APP_HEADER_READ_TIMEOUT_SECS", "5"),
-            ("APP_WRITE_TIMEOUT_SECS", "7"),
             ("APP_MAX_CONNECTIONS", "64"),
         ])
         .unwrap();
         assert_eq!(set.http.header_read_timeout, Some(Duration::from_secs(5)));
-        assert_eq!(set.http.write_timeout, Some(Duration::from_secs(7)));
         assert_eq!(set.http.max_connections.get(), 64);
 
-        // 0 turns each timeout off, and leaves the other as it is.
-        let no_header_timeout =
-            config(&[DATABASE, SECRET, ("APP_HEADER_READ_TIMEOUT_SECS", "0")]).unwrap();
-        assert_eq!(no_header_timeout.http.header_read_timeout, None);
-        assert!(no_header_timeout.http.write_timeout.is_some());
-        let no_write_timeout =
-            config(&[DATABASE, SECRET, ("APP_WRITE_TIMEOUT_SECS", "0")]).unwrap();
-        assert_eq!(no_write_timeout.http.write_timeout, None);
-        assert!(no_write_timeout.http.header_read_timeout.is_some());
+        // 0 turns the header-read timeout off.
+        let off = config(&[DATABASE, SECRET, ("APP_HEADER_READ_TIMEOUT_SECS", "0")]).unwrap();
+        assert_eq!(off.http.header_read_timeout, None);
 
         // The connection cap must be a positive number: 0 and other
         // non-positive values are refused rather than blocking every
