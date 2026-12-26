@@ -475,7 +475,11 @@ mod tests {
     }
 
     /// What the logs and admins see of `err`: its code, its message, and
-    /// its causes.
+    /// its causes. It may name the email's id, a random UUIDv7, and the
+    /// wait before its next try, counted on the system clock, whose digits
+    /// can be any: a check that the server's reply is not in it looks for
+    /// the status as the reply gives it, such as `451 <`, not for the bare
+    /// digits.
     fn told(err: &AppError) -> String {
         let cause = err.source().map(ToString::to_string).unwrap_or_default();
         format!("{}: {err}: {cause}: {err:?}", err.code())
@@ -524,7 +528,7 @@ mod tests {
 
         assert_eq!(err.kind(), ErrorKind::Internal, "the job is tried again");
         let told = told(&err);
-        assert!(!told.contains(ADA) && !told.contains("451"), "{told}");
+        assert!(!told.contains(ADA) && !told.contains("451 <"), "{told}");
         assert!(told.contains(&id.to_string()), "{told}");
         let stored = &outbox.all()[0];
         assert_eq!(stored.status(), NotificationStatus::Pending);
@@ -551,7 +555,7 @@ mod tests {
         assert_ne!(err.kind(), ErrorKind::Internal, "nothing tries it again");
         assert_eq!(err.retry_after(), None, "nor later");
         let told = told(&err);
-        assert!(!told.contains(ADA) && !told.contains("451"), "{told}");
+        assert!(!told.contains(ADA) && !told.contains("451 <"), "{told}");
         assert!(told.contains(&id.to_string()), "{told}");
         let stored = &outbox.all()[0];
         assert_eq!(stored.status(), NotificationStatus::Failed);
@@ -1210,7 +1214,10 @@ mod tests {
             let wait = err.retry_after().expect("put off, no try counted");
             assert!(wait > Duration::from_secs(55), "{wait:?}");
             let told = told(&err);
-            assert!(!told.contains(ADA) && !told.contains("401"), "{told}");
+            assert!(
+                !told.contains(ADA) && !told.contains("answered 401"),
+                "{told}"
+            );
         }
 
         assert_eq!(provider.asked(), 1, "one email is tried");
