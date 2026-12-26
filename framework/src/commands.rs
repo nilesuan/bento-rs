@@ -4,8 +4,9 @@
 //!   workers (jobs, emails among them, and the sweep of old rows) unless
 //!   `APP_RUN_WORKERS` is `false`. Told to stop, it answers readiness with
 //!   503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves. Then it stops
-//!   accepting connections, starts no more requests, and waits for those in
-//!   flight, for `APP_REQUEST_TIMEOUT_SECS` and 5 seconds at most.
+//!   accepting connections and starting requests, and waits for those in
+//!   flight, and for `APP_REQUEST_TIMEOUT_SECS` and 5 seconds at most for
+//!   their clients to take the answers.
 //! - `work` runs only the background workers, for deployments that scale
 //!   them apart from the API, and answers the health probes on
 //!   `APP_HEALTH_PORT` when that is set.
@@ -38,6 +39,7 @@ use std::{
     fmt::{self, Display},
     net::SocketAddr,
     sync::Arc,
+    time::Duration,
 };
 
 use access_application::Principal;
@@ -704,7 +706,12 @@ async fn work(modules: &Modules, resources: Arc<Resources>, config: &Config) -> 
         // deadline and a connection cap, rather than the bare `axum::serve`
         // that left it open to the same slow-connection denial of service
         // ([GHSA-xqv5-5mvh-x7qw], [ADR 0098], [ADR 0123]).
-        let limits = ConnectionLimits::from(&config.http);
+        // A stop gives the probes' clients no time but the last 5 seconds:
+        // it comes once the workers have ended, and nobody needs an answer.
+        let limits = ConnectionLimits {
+            stop_timeout: Duration::ZERO,
+            ..ConnectionLimits::from(&config.http)
+        };
         tokio::spawn(crate::serve(
             listener,
             health.router(),
@@ -719,8 +726,8 @@ async fn work(modules: &Modules, resources: Arc<Resources>, config: &Config) -> 
     health.stop();
     stop.send_replace(true);
     stop_workers(workers).await?;
-    modules.queue.settled().await;
     probes_done.send_replace(true);
+    modules.queue.settled().await;
     if let Some(probes) = probes {
         probes
             .await
