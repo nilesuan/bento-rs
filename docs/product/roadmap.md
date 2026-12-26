@@ -9,7 +9,7 @@
 | Status | Draft |
 | Version | 0.1 |
 | Last reviewed | 2026-12-26 |
-| Review trigger | At each release, when a project made from the template reports a need, and when an assumption is tested |
+| Review trigger | At each release, when a project built on Bento reports a need, and when an assumption is tested |
 | Related work | [Product brief](product-brief.md), [PRD](prd.md), [delivery plan](delivery-plan.md), [assumptions](assumptions.md), [not included](../architecture.md#not-included-yet) |
 
 ## Direction and planning horizon

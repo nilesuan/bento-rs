@@ -23,7 +23,7 @@ This plan lists what Bento's code records, where it can send it, and what it lea
 5. **Do uploads and downloads work?** The request signals for the files routes.
 6. **Do the dependencies answer?** Only indirectly: readiness, cache, flag and broker warnings, slow SQL. How full each database pool is: `db.client.connection.count`, against `db.client.connection.limit`.
 7. **How often is a feature asked for, and on, before its flag goes?** `features.checks`, by feature and answer, also of a caller who is then refused. Whether it is on for everyone, its rollout says (`GET /api/v1/features`).
-8. **Is telemetry arriving?** Nothing in the template checks.
+8. **Is telemetry arriving?** Nothing in Bento checks.
 9. **Does someone try what they may not?** `access.denials`, by action and kind of caller; `identity.attempts.refused`, by flow; and the events `a refresh token was used twice, …`, `a sign-in was refused; …` and `a password change was refused; …`, each with its reason. None says who: the time, or the `request_id`, finds the request in the proxy's logs.
 
 Requirements: [PRD](prd.md), [non-functional requirements](nonfunctional-requirements.md). No objectives are set; see the [candidate indicators](#candidate-service-level-indicators).
