@@ -239,7 +239,11 @@ impl<Modules: List> Bento<Modules> {
     /// Told to stop, `serve` waits for a request of such a route for as long
     /// as it runs, so a grace period covers the longest. A route that reads a
     /// body needs a time limit of its own: a client that never sends the rest
-    /// would keep its connection, and hold the stop, for ever.
+    /// would keep its connection, and hold the stop, for ever. So does one
+    /// whose answer never ends, such as a stream of events: a client that has
+    /// stopped reading is noticed only once 128 KiB wait for it ([ADR 0147]).
+    ///
+    /// [ADR 0147]: ../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
     pub fn router(mut self, change: impl Fn(Router) -> Router + Send + Sync + 'static) -> Self {
         self.hooks.router = Some(match self.hooks.router.take() {
             Some(before) => Arc::new(move |router| change(before(router))),
