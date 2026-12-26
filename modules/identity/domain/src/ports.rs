@@ -305,8 +305,8 @@ pub trait ExternalTokens: Send + Sync {
     /// with it: when the provider's keys could not be fetched, as when it
     /// has rotated to a new key while it cannot be reached, or when none of
     /// those that it publishes for signatures can be read here. That is a
-    /// fault of the provider or of its keys, whether the token is good or
-    /// not.
+    /// fault of the provider, of its keys or of the way to it, whether the
+    /// token is good or not.
     async fn verify(&self, token: &str) -> Result<Option<ExternalClaims>, AppError>;
 }
 

@@ -518,9 +518,9 @@ impl OidcTokens {
 
     /// Fetches the keys. Keeps the old ones if that fails. If none of those
     /// published for signatures can be read, keeps those of the old ones
-    /// that the provider still publishes, the same public key under the
-    /// same id ([`identity`]), and drops the others, which it has
-    /// withdrawn. Those it keeps stay as old as when it last read them, so
+    /// that the provider still publishes, the same public key, written the
+    /// same way, under the same id ([`identity`]), and drops the others,
+    /// which it has withdrawn. Those it keeps stay as old as when it last read them, so
     /// that it goes on fetching them again, at most once a minute, once
     /// they are an hour old. If none are published for signatures, drops
     /// them all: the provider has withdrawn them all, even where it still
@@ -575,7 +575,9 @@ impl OidcTokens {
                 // It may still sign with a key that it publishes in a form
                 // that cannot be read here, but not with one that it no
                 // longer publishes: under another id, or another key under
-                // its id.
+                // its id. One that it publishes again written otherwise
+                // counts as withdrawn too: its tokens are an internal error,
+                // never taken.
                 cache.keys.retain(|_, key| {
                     key.identity
                         .as_ref()
@@ -681,9 +683,10 @@ async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String
 /// Which public key a published key holds, under which id: its `kid`, and
 /// the members that make up an RSA, EC or OKP public key (RFC 7638,
 /// section 3.2; RFC 8037, section 2), as they are written. Two keys say the
-/// same only if they are the same key under the same id, whatever else
-/// they say about themselves. `None` for a key without an id, or of
-/// another type.
+/// same only if they hold the same key, written the same way, under the
+/// same id, whatever else they say about themselves: the same key written
+/// otherwise, such as in base64 with padding, says another. `None` for a
+/// key without an id, or of another type.
 fn identity(key: &Value) -> Option<String> {
     let members: &[&str] = match key.get("kty")?.as_str()? {
         "RSA" => &["e", "kty", "n"],
@@ -1461,8 +1464,8 @@ mod tests {
         assert_eq!(verify(&tokens, &SHORT_KEY_TOKEN.concat()).await, None);
     }
 
-    /// The key that the provider signs with, as it publishes it, but in a
-    /// form that this server cannot read: `key_ops` that is not a list
+    /// The key that the provider signs with now, as it publishes it, but in
+    /// a form that this server cannot read: `key_ops` that is not a list
     /// (RFC 7517, section 4.3).
     fn unreadable_key(provider: &FakeProvider) -> Value {
         let mut key = provider.key_jwk();
@@ -1470,22 +1473,29 @@ mod tests {
         key
     }
 
-    /// A provider that still publishes the key that it signs with, the same
-    /// public key under the same id, but in a form that this server cannot
-    /// read, has not withdrawn it: the key is kept.
+    /// A provider that still publishes a key that it signs with, the same
+    /// public key, written the same way, under the same id, but in a form
+    /// that this server cannot read, has not withdrawn it: the key is kept.
+    /// One that it withdrew meanwhile stops working: a token signed with it
+    /// is an internal error, since the provider may sign with one that
+    /// cannot be read.
     #[tokio::test]
     async fn keeps_its_keys_when_none_of_the_new_ones_can_be_read() {
         let provider = FakeProvider::start().await;
+        let kept = unreadable_key(&provider);
+        let token = provider.token("ada");
+        provider.rotate_key();
+        let withdrawn = provider.token("grace");
         let tokens = tokens(&provider)
             .await
             .with_key_timing(Duration::ZERO, Duration::ZERO);
-        let token = provider.token("ada");
+        assert!(verify(&tokens, &withdrawn).await.is_some());
 
-        let unreadable = unreadable_key(&provider);
         provider.withdraw_every_key();
-        provider.publish(unreadable);
+        provider.publish(kept);
 
         assert!(verify(&tokens, &token).await.is_some());
+        assert!(tokens.verify(&withdrawn).await.is_err());
     }
 
     /// The keys kept while none of the provider's keys can be read stay as
