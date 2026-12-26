@@ -12,8 +12,12 @@ use tokio::{
 use crate::timed_writes::{Left, kernel};
 
 /// How long a client that is still sending has, at most, to take the answer
-/// that did not wait for that.
-const TO_BE_HEARD: Duration = Duration::from_secs(5);
+/// that did not wait for that. Many look for it only once they have sent all,
+/// and a client 100 ms away takes 7 seconds to send 10 MiB, the largest file
+/// that is taken unless a project says otherwise ([ADR 0153]).
+///
+/// [ADR 0153]: ../../docs/adr/0153-hold-little-of-what-the-server-has-not-read.md
+const TO_BE_HEARD: Duration = Duration::from_secs(10);
 
 /// About how many bytes a connection may leave with the kernel as it closes:
 /// Linux does not say when the client has taken the last of them.

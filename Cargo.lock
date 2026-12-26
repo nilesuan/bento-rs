@@ -2032,6 +2032,7 @@ dependencies = [
  "files-infrastructure",
  "http-body",
  "http-body-util",
+ "hyper",
  "hyper-util",
  "identity-api",
  "identity-application",

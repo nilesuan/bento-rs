@@ -4,6 +4,7 @@
 - Date: 2026-12-26
 - Amends [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) and [0098](0098-time-out-and-cap-connections-when-serving.md)
 - Amended by [0152](0152-count-a-connection-until-its-client-has-its-answers.md): the server says that nothing more comes once the client has taken the answer, and reads on meanwhile
+- Amended by [0153](0153-hold-little-of-what-the-server-has-not-read.md): the server reads on for 10 seconds at most, where this had 5, and does so too for a client whose request hyper refuses by itself, such as for its headers
 
 ## Context
 

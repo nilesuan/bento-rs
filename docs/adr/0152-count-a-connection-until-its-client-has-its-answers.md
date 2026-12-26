@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-26
 - Amends [0098](0098-time-out-and-cap-connections-when-serving.md), [0147](0147-close-a-connection-whose-client-takes-nothing.md) and [0149](0149-hear-out-a-client-that-is-answered-early.md)
+- Amended by [0153](0153-hold-little-of-what-the-server-has-not-read.md): what the kernel holds of a connection's requests has a limit too, so that one takes some 0.65 MiB in all, where this counted 0.25 for its answers
 
 ## Context
 

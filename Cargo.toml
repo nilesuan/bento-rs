@@ -155,6 +155,8 @@ getrandom = "0.4.3"
 hmac = "0.13.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
+# Its error tells why a connection ended, which hyper-util only passes on.
+hyper = { version = "1.13.0", default-features = false }
 # Serves HTTP connections with a timer, so `bento serve` can bound how long
 # it waits for a client's request headers and cap how many connections it
 # serves at once (slowloris, GHSA-xqv5-5mvh-x7qw). axum::serve sets neither.
