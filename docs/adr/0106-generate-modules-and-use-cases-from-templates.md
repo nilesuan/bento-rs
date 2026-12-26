@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-23
+- Amended by [0143](0143-start-a-project-from-a-clone.md): CI's step runs where the program has Bento's name, and no longer where GitHub marks the repository as a template
 
 ## Context
 

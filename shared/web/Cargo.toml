@@ -12,12 +12,15 @@ publish.workspace = true
 kernel.workspace = true
 async-graphql.workspace = true
 axum.workspace = true
+bytes.workspace = true
 serde.workspace = true
 tracing.workspace = true
 utoipa.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# `channel`: a request body that comes piece by piece.
+http-body-util = { workspace = true, features = ["channel"] }
 kernel = { workspace = true, features = ["testing"] }
 proptest.workspace = true
 serde_json.workspace = true
