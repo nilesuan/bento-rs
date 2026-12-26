@@ -15,9 +15,10 @@
 //! It refuses, and reads no further, a file with a line that holds white
 //! space other than spaces and tabs, such as a no-break space, which YAML
 //! reads as part of a name or a value; a control character other than a
-//! tab, such as a NUL, which some YAML readers skip before or after a key's
-//! name; or a byte order mark after the file's start, which some skip at
-//! the start of a line: YAML readers may read those otherwise than the
+//! tab, such as a NUL, which YamlDotNet 16.3.0 skips where a token may start
+//! and takes for the end of a comment, and other YAML readers refuse; or a
+//! byte order mark after the file's start, which some skip at the start of
+//! a line: YAML readers may read those otherwise than the
 //! check does. It skips the lines of each block scalar, such as a `run: |`
 //! script, which are text: those after a key or a `- ` whose `|` or `>` is
 //! on its line, whatever anchors and tags, `&name` and `!name`, come before
@@ -108,8 +109,9 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
 /// space or a tab, which Rust's `trim` takes for a blank but YAML does not,
 /// as it reads one as part of a name or a value, or as a line break, or
 /// refuses it; a control character other than a tab, such as a NUL, which
-/// some YAML readers skip before or after a key's name; and a byte order
-/// mark, which some YAML readers skip at the start of any line
+/// YamlDotNet 16.3.0 skips where a token may start and takes for the end of
+/// a comment, and others refuse; and a byte order mark, which some YAML
+/// readers skip at the start of any line
 /// ([`crate::workflows::misread_character`]).
 fn misread(path: &str, raw: &[&str]) -> Vec<String> {
     raw.iter()
@@ -922,10 +924,32 @@ mod tests {
                 ),
                 misread(7, "0000"),
             ),
-            // And a NUL after a key's name.
+            // And a NUL after a key's name, after a `-` or a `:`, or in a
+            // comment, which it takes for the comment's end.
             (
                 format!(
                     "      - uses\0: \"taiki-e/install\\x2daction@{COMMIT}\"\n        with:\n          \
+                     tool: cargo-machete@0.10.1\n"
+                ),
+                misread(7, "0000"),
+            ),
+            (
+                format!(
+                    "      -\0uses: \"taiki-e/install\\x2daction@{COMMIT}\"\n        with:\n          \
+                     tool: cargo-machete@0.10.1\n"
+                ),
+                misread(7, "0000"),
+            ),
+            (
+                format!(
+                    "      - uses:\0\"taiki-e/install\\x2daction@{COMMIT}\"\n        with:\n          \
+                     tool: cargo-machete@0.10.1\n"
+                ),
+                misread(7, "0000"),
+            ),
+            (
+                format!(
+                    "    #\0- uses: \"taiki-e/install\\x2daction@{COMMIT}\"\n        with:\n          \
                      tool: cargo-machete@0.10.1\n"
                 ),
                 misread(7, "0000"),
