@@ -156,6 +156,7 @@ mod tests {
         Author, ErrorKind,
         testing::{FakeAuthorizer, FakeFeatures, TracedChanges},
     };
+    use uuid::Uuid;
 
     use super::*;
     use crate::{
@@ -241,12 +242,13 @@ mod tests {
         let harness = Harness::new();
         let ada = harness.sign_up("ada@example.com").await.user_id;
         let connect = &harness.app_sign_in().connect_app;
+        let guess = Uuid::now_v7().to_string();
         let traced = TracedWarnings::start();
 
         for email in ["ada@example.com", "nobody@example.com"] {
             let work = harness.password_work();
             let refused = connect
-                .execute(&Actor::anonymous(), &input(email, "a wrong guess"))
+                .execute(&Actor::anonymous(), &input(email, &guess))
                 .await
                 .unwrap_err();
             assert_eq!(refused.code(), "identity.invalid_credentials");
@@ -286,6 +288,7 @@ mod tests {
             per_address: limit(2),
             per_account: None,
         };
+        let guess = Uuid::now_v7().to_string();
         for (sign_in, second) in [
             (of_the_account, "ada@example.com"),
             (of_the_address, "bob@example.com"),
@@ -309,18 +312,18 @@ mod tests {
             let connect = &use_cases.app_sign_in().unwrap().connect_app;
             let from = |ip| Actor::anonymous().with_source_ip(ip);
 
-            let guess = SignInInput {
+            let first = SignInInput {
                 email: "ada@example.com".to_owned(),
-                password: "a wrong guess".to_owned(),
+                password: guess.clone(),
             };
             let accounts = use_cases.accounts().unwrap();
-            let signing_in = accounts.sign_in.execute(&from(ADDRESS), guess).await;
+            let signing_in = accounts.sign_in.execute(&from(ADDRESS), first).await;
             assert_eq!(
                 signing_in.unwrap_err().code(),
                 "identity.invalid_credentials"
             );
             let connecting = connect
-                .execute(&from(ADDRESS), &input(second, "a wrong guess"))
+                .execute(&from(ADDRESS), &input(second, &guess))
                 .await;
             assert_eq!(
                 connecting.unwrap_err().code(),
@@ -420,13 +423,11 @@ mod tests {
         assert_eq!(harness.apps_of(ada).await, []);
         assert_eq!(harness.changes().await, []);
         // Only the right password says that.
-        let guess = connect
-            .execute(
-                &Actor::anonymous(),
-                &input("ada@example.com", "a wrong guess"),
-            )
+        let guess = Uuid::now_v7().to_string();
+        let wrong = connect
+            .execute(&Actor::anonymous(), &input("ada@example.com", &guess))
             .await;
-        assert_eq!(guess.unwrap_err().code(), "identity.invalid_credentials");
+        assert_eq!(wrong.unwrap_err().code(), "identity.invalid_credentials");
 
         connect
             .execute(&Actor::anonymous(), &input("bob@example.com", PASSWORD))
@@ -501,14 +502,14 @@ mod tests {
         let (anyone, email) = (Actor::anonymous(), "ada@example.com");
         harness.ask_for_a_reset(email).await;
         let reset = harness.accounts.reset_password.clone();
-        let new_password = ResetPasswordInput {
+        let by_the_link = ResetPasswordInput {
             token: harness.mailer.last_link("reset-password", email).unwrap(),
             password: "a brand new passphrase".to_owned(),
         };
         let ports = harness.ports();
         let ports = IdentityPorts {
             passwords: InterruptedPasswords::at(1, ports.passwords.clone(), async move {
-                reset.execute(new_password).await.unwrap();
+                reset.execute(by_the_link).await.unwrap();
             }),
             ..ports
         };

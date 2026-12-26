@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use identity_domain::{AttemptFlow, features::CONNECTED_APPS};
 use kernel::{Actor, AppError, FeatureFlags};
@@ -11,7 +11,7 @@ use crate::{
 
 /// Which app asks a person for their account, for what, and where it sends
 /// them back to: what they need to know before they say yes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppRequestView {
     /// Whom the app is known as: the host of its address, `claude.ai`, and
     /// the port if it has one. The one thing here that is proved.
@@ -28,6 +28,18 @@ pub struct AppRequestView {
     /// Where the browser goes if they say no: back to the app, which then
     /// knows it.
     pub decline_url: String,
+}
+
+/// Written by hand so that the app's `state`, which `decline_url` holds,
+/// never reaches the logs.
+impl fmt::Debug for AppRequestView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppRequestView")
+            .field("host", &self.host)
+            .field("resource", &self.resource)
+            .field("returns_to", &self.returns_to)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Says which app is asking a person for their account, before they sign
@@ -128,6 +140,9 @@ mod tests {
                     .to_owned(),
             }
         );
+        let shown = format!("{view:?}");
+        assert!(shown.contains("claude.ai"), "{shown}");
+        assert!(!shown.contains("a%20state"), "{shown}");
         assert_eq!(harness.apps_of(ada).await, [], "asking gives nothing");
     }
 

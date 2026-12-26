@@ -254,7 +254,8 @@ pub struct CreateClientSecretRequest {
 
 /// Which app asks a person for their account, for what, and where it sends
 /// them back to: what they need to know before they say yes.
-#[derive(Debug, Clone, Serialize, ToSchema)]
+// Not `Debug`: `decline_url` holds the app's `state`.
+#[derive(Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AppRequestDto {
     /// Who asks: the host of the app's address, with its port if it has one,

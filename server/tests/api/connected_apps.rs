@@ -198,11 +198,12 @@ async fn a_person_lets_an_app_in_and_its_calls_run_as_them() {
 async fn a_wrong_password_connects_nothing_and_says_what_signing_in_says() {
     let app = TestApp::with_apps().await;
     let ada = app.sign_up("ada@example.com").await;
+    let guess = Uuid::now_v7().to_string();
 
-    let wrong = says_yes(&app, &request(&[]), "ada@example.com", "hunter2").await;
+    let wrong = says_yes(&app, &request(&[]), "ada@example.com", &guess).await;
     let nobody = says_yes(&app, &request(&[]), "bob@example.com", PASSWORD).await;
 
-    let signing_in = app.sign_in("ada@example.com", "hunter2").await;
+    let signing_in = app.sign_in("ada@example.com", &guess).await;
     for refused in [wrong, nobody] {
         assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{refused:?}");
         assert_eq!(refused.body, signing_in.body);
@@ -563,11 +564,12 @@ async fn wrong_passwords_on_the_page_are_counted_with_those_of_signing_in() {
     // The defaults: 10 at one email in 15 minutes, from anywhere.
     let app = TestApp::with_apps().await;
     app.sign_up("ada@example.com").await;
+    let guess = Uuid::now_v7().to_string();
     for n in 0..5 {
-        let wrong = app.sign_in("ada@example.com", "hunter2").await;
+        let wrong = app.sign_in("ada@example.com", &guess).await;
         assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{wrong:?}");
         let ip = format!("198.51.100.{n}");
-        let wrong = says_yes_from(&app, &ip, "ada@example.com", "hunter2").await;
+        let wrong = says_yes_from(&app, &ip, "ada@example.com", &guess).await;
         assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{wrong:?}");
     }
 

@@ -40,11 +40,14 @@ const READ_WITHIN: Duration = Duration::from_secs(5);
 const FRESH_FOR: Duration = Duration::from_secs(5 * 60);
 /// How many documents are kept at once.
 const MAX_KEPT: usize = 256;
-/// How many names may be looked up at once. A lookup cannot be given up on:
-/// it holds a thread until the system's resolver answers.
-const MAX_LOOKUPS: usize = 8;
 /// How many documents may be read at once.
 const MAX_READS: usize = 32;
+/// How many names may be looked up at once. A lookup cannot be given up on:
+/// it holds a thread until the system's resolver answers. So there are more
+/// of them than reads, or a few names that nobody answers for would keep
+/// every other app from being looked up; and far fewer than tokio has
+/// threads for all that blocks, 512.
+const MAX_LOOKUPS: usize = 2 * MAX_READS;
 
 /// Said of whatever could not be fetched, and never why: a caller must not
 /// learn which names this server's own resolver knows.

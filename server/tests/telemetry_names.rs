@@ -95,7 +95,7 @@ async fn the_server_exports_the_names_that_are_promised_and_no_other() {
     global::set_meter_provider(meters.clone());
 
     do_what_is_recorded().await;
-    let secrets = connect_an_app().await;
+    let hidden = connect_an_app().await;
     // On another thread: this one runs what the gauges of what waits read.
     tokio::task::spawn_blocking(move || meters.force_flush())
         .await
@@ -122,8 +122,8 @@ async fn the_server_exports_the_names_that_are_promised_and_no_other() {
         (format!("{metrics:?}"), "a metric"),
         (lines, "the log"),
     ] {
-        for (secret, whose) in &secrets {
-            assert!(!recorded.contains(secret), "{what} holds {whose}: {secret}");
+        for (value, name) in &hidden {
+            assert!(!recorded.contains(value), "{what} holds {name}");
         }
     }
 
@@ -287,7 +287,7 @@ fn authorize() -> String {
 async fn connect_an_app() -> Vec<(String, &'static str)> {
     let app = TestApp::with_apps().await;
     let ada = app.sign_up("ada@example.com").await;
-    let mut secrets = vec![
+    let mut hidden = vec![
         (PASSWORD.to_owned(), "a password"),
         ("hunter2".to_owned(), "a wrong password"),
         (APP_VERIFIER.to_owned(), "the app's PKCE secret"),
@@ -310,7 +310,7 @@ async fn connect_an_app() -> Vec<(String, &'static str)> {
         let back = yes.body["returnUrl"].as_str().expect("an address");
         let (_, code) = back.split_once("?code=").expect("a code");
         let (code, _) = code.split_once('&').expect("more after it");
-        secrets.push((code.to_owned(), "a code"));
+        hidden.push((code.to_owned(), "a code"));
 
         let code = format!(
             "grant_type=authorization_code&client_id={APP}&code={code}\
@@ -323,13 +323,13 @@ async fn connect_an_app() -> Vec<(String, &'static str)> {
             let granted = post(&app, "/api/v1/auth/token", grant, None).await;
             assert_eq!(granted.status, StatusCode::OK, "{granted:?}");
             let token = |name: &str| granted.body[name].as_str().expect("a token").to_owned();
-            secrets.push((token("access_token"), "an app's access token"));
+            hidden.push((token("access_token"), "an app's access token"));
             let refresh = token("refresh_token");
             grants.push(format!(
                 "grant_type=refresh_token&client_id={APP}&refresh_token={refresh}\
                  &resource={APP_RESOURCE}"
             ));
-            secrets.push((refresh, "an app's refresh token"));
+            hidden.push((refresh, "an app's refresh token"));
         }
         let used = grants
             .iter()
@@ -338,7 +338,7 @@ async fn connect_an_app() -> Vec<(String, &'static str)> {
         let refused = post(&app, "/api/v1/auth/token", used, None).await;
         assert_eq!(refused.body["error"], "invalid_grant", "{refused:?}");
     }
-    secrets
+    hidden
 }
 
 /// POSTs `body`, JSON or a form, from one address, with `token` if any.

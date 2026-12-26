@@ -73,6 +73,12 @@ fuzz_target!(|data: &[u8]| {
 /// letter, or, for a program on the person's own computer, `listed` with
 /// another port.
 fn is_one_of_those_listed(address: &ReturnAddress, listed: &str) {
+    if listed.len() > ReturnAddress::MAX_LEN {
+        // It may be listed, though no app could send it: a port makes it
+        // longer. But `ReturnAddress`, which says below whether it is well
+        // written, refuses it for its length alone.
+        return;
+    }
     let sent = address.as_str();
     let same_program = Url::parse(sent).is_ok_and(|url| is_loopback(&url))
         && ReturnAddress::parse(listed).is_ok()
