@@ -1,7 +1,6 @@
 use std::{
     fs::File,
     io::{self, Read, Write},
-    mem,
     path::{Path, PathBuf},
 };
 
@@ -111,53 +110,51 @@ async fn blocking<T: Send + 'static>(
 
 /// A file that is being written. Dropping it removes it, so that a write
 /// that fails, or whose caller has left, leaves nothing behind.
-struct Temporary {
-    /// `None` once the file is in its place, or has been removed.
-    file: Option<File>,
+struct Temporary(Option<Unfinished>);
+
+struct Unfinished {
+    file: File,
     path: PathBuf,
 }
 
 impl Temporary {
     fn create(path: PathBuf) -> io::Result<Self> {
-        let file = Some(create_file(&path)?);
-        Ok(Self { file, path })
-    }
-
-    fn file(&mut self) -> &mut File {
-        self.file.as_mut().expect("it is still being written")
+        let file = create_file(&path)?;
+        Ok(Self(Some(Unfinished { file, path })))
     }
 
     /// The same file, with `piece` at its end.
     fn with(mut self, piece: &[u8]) -> io::Result<Self> {
-        self.file().write_all(piece)?;
+        let unfinished = self.0.as_mut().expect("it is still being written");
+        unfinished.file.write_all(piece)?;
         Ok(self)
     }
 
     /// Waits until it is on disk, and puts it at `path`, in `dir`.
     fn become_file(mut self, path: &Path, dir: &Path) -> io::Result<()> {
-        self.file().sync_all()?;
-        std::fs::rename(&self.path, path)?;
-        self.file = None;
+        let finished = self.0.take().expect("it is still being written");
+        finished.file.sync_all()?;
+        std::fs::rename(&finished.path, path)?;
         sync_dir(dir)
     }
 }
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        let Some(file) = self.file.take() else {
-            return;
-        };
-        let path = mem::take(&mut self.path);
-        let remove = move || {
-            drop(file);
-            // Best effort: what stopped the write is what matters.
-            let _ = std::fs::remove_file(path);
-        };
-        // Both may wait for the disk, and requests may run on this thread.
-        match Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(remove)),
-            Err(_) => remove(),
+        // To close and remove it may wait for the disk, and requests may run
+        // on this thread. A runtime that is ending runs nothing any more, but
+        // drops what it is given, which removes the file as well.
+        if let (Some(unfinished), Ok(runtime)) = (self.0.take(), Handle::try_current()) {
+            runtime.spawn_blocking(move || drop(unfinished));
         }
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        // Best effort: what stopped the write is what matters, and once it
+        // is renamed there is none.
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -341,6 +338,40 @@ mod tests {
         timeout(LONG, files(1)).await.expect("a file is written");
         writing.abort();
         timeout(LONG, files(0)).await.expect("the file is removed");
+    }
+
+    #[test]
+    fn a_write_that_the_end_of_the_process_cuts_off_leaves_no_file_behind() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let store = LocalBlobStore::new(dir.path());
+        let files = || {
+            std::fs::read_dir(dir.path())
+                .expect("the directory")
+                .count()
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.spawn(async move {
+            let key = BlobKey::parse("report").expect("a valid key");
+            let (given, breaks_off) = (false, false);
+            store
+                .put(&key, Content::new(10, Half { given, breaks_off }))
+                .await
+        });
+        runtime.block_on(async {
+            let written = async {
+                while files() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(LONG, written).await.expect("a file is written");
+        });
+        drop(runtime);
+
+        assert_eq!(files(), 0);
     }
 
     #[cfg(unix)]

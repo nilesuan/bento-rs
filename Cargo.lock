@@ -1919,6 +1919,7 @@ dependencies = [
  "bytes",
  "files-domain",
  "futures-util",
+ "http-body-util",
  "kernel",
  "object_store",
  "platform",
