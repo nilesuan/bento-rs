@@ -120,8 +120,8 @@ async fn live(State(health): State<Health>) -> (StatusCode, Json<Value>) {
 
 /// How long readiness waits for the databases, as long as their pools wait
 /// for a connection. One that has not answered by then is down, and the
-/// probe ends: one that waited for ever, on a database cut off mid-query,
-/// would hold `work`'s stop, which waits for the probes in flight.
+/// probe says so. `work` puts no other limit on its probes, so one that
+/// waited for a database cut off mid-query would never answer.
 const DATABASES_ANSWER_WITHIN: Duration = Duration::from_secs(5);
 
 /// The process can take work: it is not stopping, every database answers,

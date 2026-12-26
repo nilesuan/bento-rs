@@ -3,8 +3,10 @@
 //! - `serve`, or no command, serves the API, and runs the background
 //!   workers (jobs, emails among them, and the sweep of old rows) unless
 //!   `APP_RUN_WORKERS` is `false`. Told to stop, it answers readiness with
-//!   503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves, then stops
-//!   accepting connections and finishes the requests in flight.
+//!   503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves. Then it stops
+//!   accepting connections, and waits for the requests in flight, and for
+//!   `APP_REQUEST_TIMEOUT_SECS` and 10 seconds at most for their clients to
+//!   take the answers.
 //! - `work` runs only the background workers, for deployments that scale
 //!   them apart from the API, and answers the health probes on
 //!   `APP_HEALTH_PORT` when that is set.
@@ -35,6 +37,7 @@
 use std::{
     error::Error as _,
     fmt::{self, Display},
+    future::pending,
     net::SocketAddr,
     sync::Arc,
 };
@@ -694,41 +697,28 @@ async fn work(modules: &Modules, resources: Arc<Resources>, config: &Config) -> 
     let (stop, stopped) = watch::channel(false);
     let (workers, heartbeats) = start_workers(modules, config, &stopped);
     let health = Health::new(Some(resources), heartbeats);
-    let (probes_done, probes_stop) = watch::channel(false);
-    let probes = listener.map(|(addr, listener)| {
+    if let Some((addr, listener)) = listener {
         tracing::info!(%addr, "answering the health probes");
-        let mut probes_stop = probes_stop;
         // Serve the probes through the same `serve` as the API, so the probe
         // listener too has a header-read timeout, an accept-to-first-request
         // deadline and a connection cap, rather than the bare `axum::serve`
         // that left it open to the same slow-connection denial of service
         // ([GHSA-xqv5-5mvh-x7qw], [ADR 0098], [ADR 0123]).
-        let limits = ConnectionLimits {
-            header_read_timeout: config.http.header_read_timeout,
-            max_connections: config.http.max_connections,
-        };
+        // They are answered until the process ends, and it waits for none of
+        // their clients: once the workers have ended, nobody needs an answer.
         tokio::spawn(crate::serve(
             listener,
             health.router(),
-            limits,
-            async move {
-                let _ = probes_stop.wait_for(|done| *done).await;
-            },
-        ))
-    });
+            ConnectionLimits::from(&config.http),
+            pending(),
+        ));
+    }
 
     shutdown.await;
     health.stop();
     stop.send_replace(true);
     stop_workers(workers).await?;
     modules.queue.settled().await;
-    probes_done.send_replace(true);
-    if let Some(probes) = probes {
-        probes
-            .await
-            .context("the health probes crashed")?
-            .context("answering the health probes")?;
-    }
     tracing::info!("stopped");
     Ok(())
 }
@@ -898,10 +888,7 @@ async fn serve(
     tracing::info!(%addr, "listening");
 
     let delay = config.http.shutdown_delay;
-    let limits = ConnectionLimits {
-        header_read_timeout: config.http.header_read_timeout,
-        max_connections: config.http.max_connections,
-    };
+    let limits = ConnectionLimits::from(&config.http);
     // Unlike `axum::serve`, this gives hyper a timer and a header-read
     // timeout, so a connection that sends its headers slowly or not at all is
     // dropped, and caps how many connections are served at once
