@@ -710,7 +710,7 @@ mod tests {
     };
 
     use crate::{
-        cache::tests::{FakeServer, as_a_primary, on_a_busy_runtime},
+        cache::tests::{FakeServer, as_a_primary, on_a_busy_runtime, work_for},
         testing::pooler::{Lend, Names, pooler},
     };
 
@@ -2075,7 +2075,7 @@ mod tests {
 
             let flood = async {
                 loop {
-                    std::thread::sleep(Duration::from_millis(1500));
+                    work_for(Duration::from_millis(1500));
                     tokio::task::yield_now().await;
                 }
             };

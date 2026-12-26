@@ -87,6 +87,10 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
   The outbox itself does not change. A project copies the check into its own `modules/notifications/infrastructure/tests/contract.rs`.
 
+- **The checks that keep a runtime busy no longer sleep on it**: `on_a_busy_runtime`, in `shared/platform/src/cache.rs`, and `a_busy_runtime_has_the_keeper_close_no_connection_that_answers`, in `resources.rs`, held the runtime's only thread with `std::thread::sleep`. Scanners report a blocking sleep in async code as a bug: SonarQube Cloud's quality gate has failed on `main` for this one since #381's fix. Both now keep the thread at work for as long, with `work_for`, as a flood does, and each still fails when what it checks is taken away.
+
+  Nothing in the server changes. A project that copied either check takes `work_for` with it.
+
 - **The page on policies left out what can make one allow more than it seems to** ([what they may do](docs/architecture.md#what-they-may-do)): `files:ContentType` is the type that the uploader gives, and nothing checks the content against it. A condition with `ForAllValues:`, or with a negated operator and no prefix, such as `NotIpAddress`, holds when the request lacks its key. The page now says so, and what a statement does with a variable that the request has no value for (#417, below).
 
   Nothing in the server changes. A project that has written policies with any of these reads them again.

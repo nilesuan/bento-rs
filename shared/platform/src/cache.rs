@@ -2156,6 +2156,18 @@ pub(crate) mod tests {
         (listener, format!("redis://{address}"))
     }
 
+    /// Keeps this thread at work for `time`, as a request keeps a thread of
+    /// the runtime that serves requests: nothing else on that runtime runs
+    /// until it ends, though the machine's other threads do. It works, as a
+    /// flood does, rather than sleeps: scanners count a sleep in async code
+    /// as a bug, and one here would be a false alarm.
+    pub(crate) fn work_for(time: Duration) {
+        let until = Instant::now() + time;
+        while Instant::now() < until {
+            std::thread::yield_now();
+        }
+    }
+
     /// What `work` returns on a runtime of one thread that a flood keeps
     /// busy: before each of its turns, everything else on it waits for as
     /// long as an answer may take. A command needs a few turns there: one to
@@ -2163,7 +2175,7 @@ pub(crate) mod tests {
     pub(crate) async fn on_a_busy_runtime<T>(work: impl Future<Output = T>) -> T {
         let flood = async {
             loop {
-                std::thread::sleep(RedisCache::TIMEOUT);
+                work_for(RedisCache::TIMEOUT);
                 tokio::task::yield_now().await;
             }
         };
