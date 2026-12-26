@@ -9,7 +9,7 @@
 
 use std::{num::NonZeroUsize, time::Duration};
 
-use axum::{Extension, body::Bytes, http::header, response::IntoResponse};
+use axum::{body::Bytes, http::header, response::IntoResponse};
 use files_api::FileLimits;
 use platform::telemetry::Service;
 use utoipa::{
@@ -19,7 +19,7 @@ use utoipa::{
 use utoipa_axum::router::OpenApiRouter;
 use web::ApiConventions;
 
-use crate::{Modules, app::MAX_BODY_BYTES, large_answers::NeedsNoRoom};
+use crate::{Modules, app::MAX_BODY_BYTES};
 
 /// Where the document is served, to anyone, as GraphQL's schema is.
 pub const OPENAPI_PATH: &str = "/api/openapi.json";
@@ -105,6 +105,5 @@ fn root(service: &Service) -> OpenApi {
 
 /// Serves the document, which [`openapi_json`] wrote once, at start.
 pub(crate) fn serve(document: Bytes) -> impl IntoResponse {
-    let json = [(header::CONTENT_TYPE, "application/json")];
-    (json, Extension(NeedsNoRoom), document)
+    ([(header::CONTENT_TYPE, "application/json")], document)
 }

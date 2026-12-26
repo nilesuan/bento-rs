@@ -3,11 +3,11 @@
 //! An answer is put together whole, and hyper keeps it until its client has
 //! taken it, however large it is. A GraphQL query may ask for a field of each
 //! item of a page under a thousand names, so one request of 60 KB took 1.5
-//! GiB. So what the answer to an operation takes is counted while it is put
-//! together, and past [`MAX_ANSWER`], the operation fails. And whatever an
-//! answer takes past [`SMALL`] needs [`Room`] that all share: while GraphQL
-//! puts it together, and then, over REST too, from when it is JSON until its
-//! client has taken it.
+//! GiB. So what the answer to each operation takes is counted while it is put
+//! together, and past [`MAX_ANSWER`] for a request, the operation fails. And
+//! whatever an answer takes past [`SMALL`] needs [`Room`] that all share: while
+//! GraphQL puts it together, and then, over REST too, from when it is JSON until
+//! its client has taken it.
 
 use std::{
     collections::HashMap,
@@ -23,7 +23,7 @@ use async_graphql::{
     QueryPathSegment, ServerError, ServerResult, ValidationResult, Value, Variables,
     async_trait::async_trait,
     extensions::{
-        Extension, ExtensionContext, ExtensionFactory, NextExecute, NextParseQuery, NextResolve,
+        Extension, ExtensionContext, ExtensionFactory, NextParseQuery, NextRequest, NextResolve,
         NextValidation, ResolveInfo,
     },
     parser::types::{ExecutableDocument, Field, Selection, SelectionSet},
@@ -53,11 +53,11 @@ const SHARE: usize = 4;
 /// that it is about to send.
 const SMALL: usize = 64 * 1024;
 
-/// The most that the answer to one GraphQL operation takes while it is put
-/// together: [`PER_VALUE`] for each value, its name and its text, and
-/// [`UNDER_WAY`] for each that is not done. That is some 30,000 values, where
-/// a page of 100 items with ten fields each has 1,000. Raise it when a real
-/// client needs more.
+/// The most that the answers to one GraphQL request, all those to a batch
+/// together, take past [`SMALL`] while they are put together: [`PER_VALUE`] for
+/// each value, its name and its text, and [`UNDER_WAY`] for each that is not
+/// done. That is some 30,000 values, where a page of 100 items with ten fields
+/// each has 1,000. Raise it when a real client needs more.
 pub const MAX_ANSWER: usize = 8 * 1024 * 1024;
 
 /// What async-graphql keeps of a value beside its name and its text, about and
@@ -105,13 +105,16 @@ impl LargeAnswers {
     /// they are JSON.
     pub fn measure(&self, who: Who, operations: &mut BatchRequest) -> Vec<AnswerSize> {
         let step = SMALL / operations.iter().count().max(1);
+        let room = Arc::new(Mutex::new(self.under_way.room(who)));
         let measured = operations.iter_mut().map(|operation| {
             let size = AnswerSize(Arc::new(Mutex::new(Size {
                 bytes: 0,
                 most: 0,
                 step,
-                room: self.under_way.room(who),
+                has: 0,
+                room: room.clone(),
                 refused: None,
+                has_mutated: false,
             })));
             operation.data.insert(size.clone());
             size
@@ -126,14 +129,14 @@ impl LargeAnswers {
         let mut length = Length(0);
         write_json(answer, &mut length);
         let mut room = self.unread.room(who);
-        if let Err(refused) = room.grow(length.0.saturating_sub(SMALL)) {
+        if let Err(refused) = room.resize(length.0.saturating_sub(SMALL)) {
             return refused.response(may_have_written);
         }
         let mut json = Vec::with_capacity(length.0);
         write_json(answer, &mut json);
         let body = Body::from(Bytes::from_owner(Held { json, _room: room }));
         let content_type = [(header::CONTENT_TYPE, GRAPHQL_RESPONSE)];
-        let mut response = (axum::Extension(NeedsNoRoom), content_type, body).into_response();
+        let mut response = (content_type, body).into_response();
         // Those that resolvers set.
         response.headers_mut().extend(answer.http_headers());
         response
@@ -180,7 +183,7 @@ impl Rooms {
     }
 
     fn taken(&self) -> MutexGuard<'_, Taken> {
-        self.taken.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.taken)
     }
 
     /// Room for an answer of `who`'s, of no size yet.
@@ -216,11 +219,11 @@ impl Taken {
 /// Why there is no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refused {
-    /// An operation's would take more than [`MAX_ANSWER`].
+    /// Those to its request would take more than [`MAX_ANSWER`].
     TooLarge,
-    /// Its caller's would take more room than one caller's may.
+    /// With its caller's others, it would take more room than one caller's may.
     OverShare,
-    /// It would take more room than there is.
+    /// With all others, it would take more room than there is.
     NoRoom,
 }
 
@@ -228,9 +231,9 @@ impl Refused {
     fn why(self) -> String {
         match self {
             Self::TooLarge => format!(
-                "the answer to an operation may take up to {} KiB, counting {PER_VALUE} bytes for \
+                "the answers to a request may take up to {} MiB, counting {PER_VALUE} bytes for \
                  each value beside its name and its text",
-                MAX_ANSWER / 1024
+                MAX_ANSWER / 1024 / 1024
             ),
             Self::OverShare => "you have as many large answers under way as one caller may".into(),
             Self::NoRoom => "this server has as many large answers under way as it may".into(),
@@ -240,7 +243,7 @@ impl Refused {
     /// `why`, and what to do about it, for a request that wrote nothing.
     fn message(self) -> String {
         let advice = match self {
-            Self::TooLarge => "ask for fewer fields, or shorter pages, at once",
+            Self::TooLarge => "ask for fewer operations or fields, or shorter pages, at once",
             Self::OverShare => "read them first, or ask for less at once",
             Self::NoRoom => "try again in a moment, or ask for less at once",
         };
@@ -269,6 +272,24 @@ impl Refused {
                 more.set("retryAfter", retry_after_secs(WAIT));
             }),
         }
+    }
+
+    /// The error of a mutation that did not run. Whoever sends an operation
+    /// again of which one ran before makes that change twice.
+    fn error_of_a_mutation(self, one_ran: bool) -> Error {
+        let mut error = self.error();
+        if one_ran {
+            error.message = format!(
+                "this mutation did not run, but one before it did: {}",
+                self.why()
+            );
+            if let Some(more) = &mut error.extensions {
+                more.unset("retryAfter");
+            }
+        } else {
+            error.message.insert_str(0, "this mutation did not run: ");
+        }
+        error
     }
 
     /// The error of a mutation that ran. Its codes are its own, so that no
@@ -309,16 +330,10 @@ impl Refused {
 fn at_capacity(message: &str) -> Response {
     let code = Refused::NoRoom.code();
     let mut response = problem(StatusCode::SERVICE_UNAVAILABLE, code, message);
-    // `Room::grow` has logged it.
+    // `Room::resize` has logged it.
     response.extensions_mut().insert(Unlogged);
     response
 }
-
-/// On a response whose body needs no room any more, as it has some, or never
-/// does, as every such response shares it: one that is made once, at start,
-/// takes nothing of its own, however many clients have yet to take it.
-#[derive(Clone, Copy)]
-pub struct NeedsNoRoom;
 
 /// Middleware: gives each answer that is not small its room, until its client
 /// has taken it, or refuses it for want of room. It needs the caller, which
@@ -332,7 +347,7 @@ pub async fn hold_large_answers(
     let method = request.method().clone();
     let (head, body) = next.run(request).await.into_parts();
     // The answer to a `HEAD` has no body, once axum has seen its size.
-    if method == Method::HEAD || head.extensions.get::<NeedsNoRoom>().is_some() {
+    if method == Method::HEAD {
         return Response::from_parts(head, body);
     }
     match answers.unread.room(Who::is(&caller)).hold(body) {
@@ -341,7 +356,7 @@ pub async fn hold_large_answers(
     }
 }
 
-/// Room for an answer, for as long as this is kept.
+/// Room for an answer, or for those to a batch, for as long as this is kept.
 struct Room {
     of: Arc<Rooms>,
     who: Who,
@@ -349,9 +364,10 @@ struct Room {
 }
 
 impl Room {
-    /// Makes this as large as `bytes`, if it is not yet, and there is as much.
-    fn grow(&mut self, bytes: usize) -> Result<(), Refused> {
-        if bytes <= self.bytes {
+    /// Makes this as large as `bytes`, if there is as much. It may always be
+    /// less: only one that has no others beside it is ever over a limit.
+    fn resize(&mut self, bytes: usize) -> Result<(), Refused> {
+        if bytes == self.bytes {
             return Ok(());
         }
         let mut taken = self.of.taken();
@@ -383,15 +399,6 @@ impl Room {
         Err(refused)
     }
 
-    /// Makes this as large as `bytes`, whatever the others take.
-    fn set(&mut self, bytes: usize) {
-        if bytes != self.bytes {
-            let mut taken = self.of.taken();
-            taken.change(self.who, self.bytes, bytes);
-            self.bytes = bytes;
-        }
-    }
-
     /// `body`, with this as the room for what it has in memory, until its
     /// client has taken that.
     fn hold(mut self, mut body: Body) -> Result<Body, Refused> {
@@ -405,11 +412,15 @@ impl Room {
             return Ok(body);
         };
         let first = match first.map(Frame::into_data) {
-            Ok(Ok(piece)) => {
-                self.grow(piece.len().saturating_sub(SMALL))?;
+            Ok(Ok(piece)) if piece.is_unique() => {
+                self.resize(piece.len().saturating_sub(SMALL))?;
                 let json = exactly(piece);
                 Ok(Frame::data(Bytes::from_owner(Held { json, _room: self })))
             }
+            // What is kept elsewhere too, as a document that is written once
+            // is, takes no memory of its own here. And GraphQL's JSON has its
+            // room: what has an owner, as that does, is never unique.
+            Ok(Ok(shared)) => Ok(Frame::data(shared)),
             Ok(Err(trailers)) => Ok(trailers),
             Err(error) => Err(error),
         };
@@ -422,8 +433,12 @@ impl Room {
 
 impl Drop for Room {
     fn drop(&mut self) {
-        self.set(0);
+        self.of.taken().change(self.who, self.bytes, 0);
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// `piece`, in no more memory than it needs: what it was written to may have
@@ -498,34 +513,45 @@ struct Size {
     /// What it takes without room, and by how much its room grows: its part of
     /// [`SMALL`], which all the answers to a request share.
     step: usize,
-    room: Room,
+    /// How much of `room` it has.
+    has: usize,
+    /// The room of its request.
+    room: Arc<Mutex<Room>>,
     /// Once this is set, no more of the answer is put together.
     refused: Option<Refused>,
+    /// Whether one of its mutations has begun.
+    has_mutated: bool,
 }
 
 impl Size {
-    /// The room for so many bytes.
-    fn room_for(&self, bytes: usize) -> usize {
-        bytes / self.step * self.step
-    }
-
     fn grow(&mut self, bytes: usize) -> Result<(), Refused> {
         self.bytes += bytes;
         if self.refused.is_none() && self.bytes > self.most {
             self.most = self.bytes;
-            self.refused = if self.most > MAX_ANSWER {
-                Some(Refused::TooLarge)
-            } else {
-                self.room.grow(self.room_for(self.most)).err()
-            };
+            self.refused = self.find_room(self.most).err();
         }
         self.refused.map_or(Ok(()), Err)
+    }
+
+    /// Has room for `bytes` from now on, if there is as much.
+    fn find_room(&mut self, bytes: usize) -> Result<(), Refused> {
+        let needs = bytes / self.step * self.step;
+        if needs != self.has {
+            let mut room = lock(&self.room);
+            let of_the_request = room.bytes - self.has + needs;
+            if of_the_request > MAX_ANSWER {
+                return Err(Refused::TooLarge);
+            }
+            room.resize(of_the_request)?;
+            self.has = needs;
+        }
+        Ok(())
     }
 }
 
 impl AnswerSize {
     fn lock(&self) -> MutexGuard<'_, Size> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.0)
     }
 
     fn grow(&self, bytes: usize) -> Result<(), Refused> {
@@ -579,6 +605,8 @@ impl ExtensionFactory for MeasuredAnswers {
 /// The extension that async-graphql makes for each operation.
 #[derive(Default)]
 struct Measured {
+    /// From when the query is parsed.
+    size: OnceLock<AnswerSize>,
     /// What [`places_for`] says of each fragment.
     fragments: OnceLock<HashMap<Name, usize>>,
 }
@@ -597,6 +625,23 @@ impl Measured {
 
 #[async_trait]
 impl Extension for Measured {
+    /// Once an operation is done, or has failed, the others of its batch may
+    /// have the room that its answer does not need.
+    async fn request(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        next: NextRequest<'_>,
+    ) -> async_graphql::Response {
+        let answer = next.run(ctx).await;
+        if let Some(size) = self.size.get() {
+            let takes = contents(&answer.data) + answer.errors.iter().map(failure).sum::<usize>();
+            // That is more than was counted only with errors that async-graphql
+            // adds beside a `null`, which no hook sees: they are there by now.
+            size.lock().find_room(takes).ok();
+        }
+        answer
+    }
+
     async fn parse_query(
         &self,
         ctx: &ExtensionContext<'_>,
@@ -608,6 +653,7 @@ impl Extension for Measured {
         let Some(size) = ctx.data_opt::<AnswerSize>() else {
             return parsed;
         };
+        let size = self.size.get_or_init(|| size.clone());
         let takes = match &parsed {
             Ok(document) => {
                 self.fragments.get_or_init(|| {
@@ -640,7 +686,7 @@ impl Extension for Measured {
         next: NextValidation<'_>,
     ) -> Result<ValidationResult, Vec<ServerError>> {
         let checked = next.run(ctx).await;
-        let Some(size) = ctx.data_opt::<AnswerSize>() else {
+        let Some(size) = self.size.get() else {
             return checked;
         };
         let errors = first_of(match checked {
@@ -653,30 +699,13 @@ impl Extension for Measured {
         })
     }
 
-    /// The others of its batch may have the room that it no longer needs.
-    async fn execute(
-        &self,
-        ctx: &ExtensionContext<'_>,
-        operation_name: Option<&str>,
-        next: NextExecute<'_>,
-    ) -> async_graphql::Response {
-        let answer = next.run(ctx, operation_name).await;
-        if let Some(size) = ctx.data_opt::<AnswerSize>() {
-            let takes = contents(&answer.data) + answer.errors.iter().map(failure).sum::<usize>();
-            let mut size = size.lock();
-            let room = size.room_for(takes);
-            size.room.set(room);
-        }
-        answer
-    }
-
     async fn resolve(
         &self,
         ctx: &ExtensionContext<'_>,
         info: ResolveInfo<'_>,
         next: NextResolve<'_>,
     ) -> ServerResult<Option<Value>> {
-        let Some(size) = ctx.data_opt::<AnswerSize>() else {
+        let Some(size) = self.size.get() else {
             return next.run(ctx, info).await;
         };
         let field = info.field;
@@ -689,14 +718,15 @@ impl Extension for Measured {
             Ok(under_way) => under_way,
             // What it is a part of is dropped.
             Err(_) if !is_of_the_operation => return Ok(Some(Value::Null)),
-            Err(refused) => {
-                let mut error = refused.error();
-                if is_a_mutation {
-                    error.message.insert_str(0, "this mutation did not run: ");
-                }
-                return Err(of_a_field(error, field));
+            Err(refused) if is_a_mutation => {
+                let one_ran = size.lock().has_mutated;
+                return Err(of_a_field(refused.error_of_a_mutation(one_ran), field));
             }
+            Err(refused) => return Err(of_a_field(refused.error(), field)),
         };
+        if is_a_mutation {
+            size.lock().has_mutated = true;
+        }
         let resolved = next.run(ctx, info).await;
 
         let takes = match &resolved {
@@ -764,7 +794,8 @@ fn places_for(set: &SelectionSet, fragment: &mut dyn FnMut(&Name) -> usize) -> u
 }
 
 /// What [`places_for`] says of the fragment `name`. It goes to `known`, and so
-/// does what it says of the fragments in that one.
+/// does what it says of the fragments in that one. A field that `@skip` or
+/// `@include` leaves out counts too: async-graphql takes those out later.
 fn fragment_places(
     name: &Name,
     document: &ExecutableDocument,
@@ -844,7 +875,7 @@ mod tests {
         Response as Answer, Schema,
     };
     use axum::{
-        Extension, Router,
+        Router,
         body::to_bytes,
         middleware,
         routing::{get, post},
@@ -913,6 +944,11 @@ mod tests {
         async fn fails(&self) -> async_graphql::Result<i32> {
             Err("no".into())
         }
+
+        /// It is `null`, with an error beside it.
+        async fn fails_to_null(&self, bytes: usize) -> Option<async_graphql::Result<i32>> {
+            Some(Err("x".repeat(bytes).into()))
+        }
     }
 
     struct Query;
@@ -957,6 +993,7 @@ mod tests {
     ) -> (Vec<Answer>, Vec<AnswerSize>, usize) {
         let schema = Schema::build(Query, Mutation, EmptySubscription)
             .extension(MeasuredAnswers)
+            .limit_complexity(5_000)
             .finish();
         let runs = Runs::default();
         let batch = queries.iter().map(|query| Operation::new(*query));
@@ -1105,6 +1142,7 @@ mod tests {
     async fn no_more_is_put_together_of_an_answer_that_is_refused() {
         let total = 4 * MAX_ANSWER;
         let values = total / PER_VALUE;
+        let too_long = MAX_ANSWER + SMALL;
         let typenames = named(total, PER_VALUE, "__typename");
         let in_fragments = format!(
             "{} fragment F on Thing {{ ... on Thing {{ ...G }} }} \
@@ -1117,7 +1155,7 @@ mod tests {
             (in_fragments, 100),
             // Those beside what was too much have no error each.
             (
-                format!("{{ thing {{ text(bytes: {MAX_ANSWER}) a: ready b: ready }} }}"),
+                format!("{{ thing {{ text(bytes: {too_long}) a: ready b: ready }} }}"),
                 2,
             ),
         ] {
@@ -1171,17 +1209,21 @@ mod tests {
         assert!(ran < 2 * MAX_ANSWER / PER_VALUE);
     }
 
+    /// No answer to them all is ever whole, so nobody is told to come again.
     #[tokio::test]
-    async fn an_operation_is_refused_for_its_own_answer_alone() {
+    async fn the_operations_of_a_batch_have_the_limit_between_them() {
         let too_much = of_things(&named(2 * MAX_ANSWER, PER_VALUE, "ready"));
         let most = of_things(&named(MAX_ANSWER * 2 / 3, PER_VALUE, "ready"));
         let write = "mutation { write(bytes: 1) }";
 
-        let batch = [write, &too_much, &too_much, &most, write];
+        let batch = [write, &too_much, &too_much, &most, &most, write];
         let (answers, ..) = ask(&LargeAnswers::default(), &batch).await;
 
-        assert!(answers[1..3].iter().all(is_too_large));
-        for whole in [0, 3, 4] {
+        for refused in [1, 2, 4] {
+            assert!(is_too_large(&answers[refused]), "the one at {refused}");
+        }
+        // What the others had is theirs again.
+        for whole in [0, 3, 5] {
             assert_eq!(answers[whole].errors, [], "the one at {whole}");
             assert_ne!(answers[whole].data, Value::Null);
         }
@@ -1192,8 +1234,16 @@ mod tests {
     async fn an_operation_that_is_done_has_room_for_what_is_in_its_answer() {
         let too_much = named(2 * MAX_ANSWER, PER_VALUE, "ready");
         let text = 10 * SMALL;
+        let many = |times: usize, field: &str| -> String {
+            let name = |i| format!("n{i}: {field} ");
+            (0..times).map(name).collect()
+        };
         for (query, has) in [
             (of_things(&too_much), 0),
+            // These two do not get to run: one is too complex, and the other
+            // has an error for each of its first hundred fields.
+            (format!("{{ {} }}", many(3_000, "thing { ready }")), 0),
+            (format!("{{ {} }}", many(3_000, "wrong")), SMALL),
             (
                 format!("{{ thing {{ text(bytes: {text}) }} things {{ {too_much} }} }}"),
                 text,
@@ -1203,10 +1253,15 @@ mod tests {
                 format!("mutation {{ refuse(bytes: {MAX_ANSWER}) }}"),
                 MAX_ANSWER,
             ),
+            (
+                format!("{{ thing {{ failsToNull(bytes: {text}) }} }}"),
+                text,
+            ),
         ] {
             let (_, size, _) = ask_one(&LargeAnswers::default(), &query).await;
 
-            assert_eq!(size.lock().room.bytes, has);
+            let size = size.lock();
+            assert_eq!([size.has, lock(&size.room).bytes], [has; 2]);
         }
     }
 
@@ -1214,8 +1269,9 @@ mod tests {
     #[tokio::test]
     async fn a_mutation_whose_answer_is_refused_is_said_to_be_saved_and_no_other_runs() {
         let mutations = format!(
-            "mutation {{ a: write(bytes: 1) b: write(bytes: {MAX_ANSWER}) \
-             c: write(bytes: 1) d: write(bytes: 1) }}"
+            "mutation {{ a: write(bytes: 1) b: write(bytes: {}) \
+             c: write(bytes: 1) d: write(bytes: 1) }}",
+            MAX_ANSWER + SMALL
         );
 
         let (answer, _, ran) = ask_one(&LargeAnswers::default(), &mutations).await;
@@ -1231,7 +1287,7 @@ mod tests {
                 error("d", "BAD_USER_INPUT", "graphql.answer_too_large"),
             ]
         );
-        let starts = ["this mutation ran, ", "this mutation did not run: "];
+        let starts = ["this mutation ran, ", "this mutation did not run, but one "];
         for (error, start) in answer.errors.iter().zip([starts[0], starts[1], starts[1]]) {
             assert!(error.message.starts_with(start), "{}", error.message);
         }
@@ -1245,12 +1301,13 @@ mod tests {
     /// Which is what its caller needs to know.
     #[tokio::test]
     async fn a_mutation_that_failed_says_why_however_large_that_is() {
-        let mutation = format!("mutation {{ refuse(bytes: {MAX_ANSWER}) }}");
+        let bytes = MAX_ANSWER + SMALL;
+        let mutation = format!("mutation {{ refuse(bytes: {bytes}) }}");
 
         let answer = answer(&mutation).await;
 
         assert_eq!(answer.errors.len(), 1);
-        assert_eq!(answer.errors[0].message.len(), MAX_ANSWER);
+        assert_eq!(answer.errors[0].message.len(), bytes);
     }
 
     #[tokio::test]
@@ -1269,7 +1326,7 @@ mod tests {
     /// Room for an answer of `caller`'s that takes so many bytes of it.
     fn room(of: &Arc<Rooms>, caller: &Actor, bytes: usize) -> Result<Room, Refused> {
         let mut room = of.room(Who::is(caller));
-        room.grow(bytes).map(|()| room)
+        room.resize(bytes).map(|()| room)
     }
 
     /// All of it, in four parts of equal size.
@@ -1290,8 +1347,8 @@ mod tests {
         assert_eq!(room(&rooms, &EVE, 1).err(), Some(Refused::NoRoom));
 
         let first = adas[0].as_mut().expect("it has some");
-        assert_eq!(first.grow(QUARTER), Err(Refused::OverShare));
-        first.set(10);
+        assert_eq!(first.resize(QUARTER), Err(Refused::OverShare));
+        assert_eq!(first.resize(10), Ok(()));
         assert!(room(&rooms, &EVE, QUARTER - 11).is_ok());
 
         drop((adas, others));
@@ -1356,29 +1413,32 @@ mod tests {
         }
     }
 
-    /// Only what did not run may be sent again.
+    /// Whoever sends an operation again makes the changes twice of those that
+    /// ran.
     #[tokio::test]
-    async fn a_mutation_that_finds_no_room_is_not_told_to_try_again() {
-        let answers = LargeAnswers::default();
-        let _everyones = everyones(&answers.under_way);
-        let mutations = format!("mutation {{ a: write(bytes: {SMALL}) b: write(bytes: 1) }}");
+    async fn an_operation_is_told_to_try_again_only_if_none_of_its_mutations_ran() {
+        let long = "a".repeat(SMALL - UNDER_WAY);
+        let [left_out, no_room] = ["graphql.answer_left_out", "request.at_capacity"];
+        for (first, bytes, expected, all_ran) in [
+            ("a", SMALL, [(left_out, None), (no_room, None)], 1),
+            // The first finds no room for its own name.
+            (&long, 1, [(no_room, Some(5)); 2], 0),
+        ] {
+            let answers = LargeAnswers::default();
+            let _everyones = everyones(&answers.under_way);
+            let mutations =
+                format!("mutation {{ {first}: write(bytes: {bytes}) b: write(bytes: 1) }}");
 
-        let (answer, _, ran) = ask_one(&answers, &mutations).await;
+            let (answer, _, ran) = ask_one(&answers, &mutations).await;
 
-        let errors = errors(&answer);
-        let errors = errors
-            .iter()
-            .map(|(path, _, reason, wait)| (&**path, &**reason, *wait));
-        let expected = [
-            ("a", "graphql.answer_left_out", None),
-            ("b", "request.at_capacity", Some(5)),
-        ];
-        assert!(
-            errors.clone().eq(expected),
-            "{:?}",
-            errors.collect::<Vec<_>>()
-        );
-        assert_eq!(ran, 1);
+            let errors = errors(&answer);
+            let errors = errors.iter().map(|(_, _, reason, wait)| (&**reason, *wait));
+            assert_eq!(errors.collect::<Vec<_>>(), expected);
+            assert_eq!(ran, all_ran);
+            let message = &answer.errors[1].message;
+            assert_eq!(message.contains("one before it did"), ran > 0, "{message}");
+            assert_eq!(message.contains("try again"), ran == 0, "{message}");
+        }
     }
 
     /// Else a few callers who take none of theirs would keep everyone from
@@ -1540,7 +1600,12 @@ mod tests {
             answer.http_headers.insert("x-said", said);
             let answer = Arc::new(BatchResponse::Single(answer));
             let shared = answers.clone();
-            let respond = async move || shared.respond(Who::is(&ADA), &answer, true);
+            let respond = async move || {
+                let response = shared.respond(Who::is(&ADA), &answer, true);
+                // The layer has not seen it yet.
+                assert_eq!(shared.unread.taken().all, takes);
+                response
+            };
 
             let routes = Router::new().route("/", get(respond));
             let response = call(routes, &answers, (Method::GET, "/"), ADA).await;
@@ -1577,15 +1642,13 @@ mod tests {
                 answers.respond(Who::is(&caller), &answer, may_have_written)
             }
         };
+        let document = Bytes::from(vec![7; SMALL + 1]);
         let routes = Router::new()
             .route("/small", get(async || vec![7; SMALL]))
             .route("/large", get(large).post(large))
             .route("/query", post(of_graphql(false)))
             .route("/mutation", post(of_graphql(true)))
-            .route(
-                "/shared",
-                get(async || (Extension(NeedsNoRoom), vec![7; SMALL + 1])),
-            );
+            .route("/shared", get(async move || document.clone()));
         let _taken = everyones(&answers.unread);
         let (log, _logged) = logged();
 
