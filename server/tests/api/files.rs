@@ -10,6 +10,7 @@ use axum::{
 use futures_util::{future::join_all, stream};
 use http_body_util::{BodyExt as _, Channel, Full};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::support::{
     CLIENT_IP_HEADER, MAX_DOWNLOADS, MAX_UPLOAD_BYTES, MAX_UPLOADS, TestApp, TestResponse,
@@ -434,12 +435,18 @@ async fn a_caller_with_too_many_downloads_at_once_is_told_to_try_again() {
     assert_eq!(under_way.status(), StatusCode::OK);
     let first = under_way.body_mut().frame().await.expect("a first piece");
     let first = first.unwrap().into_data().expect("not trailers");
-    assert!(first.len() < content.len(), "it is there as a whole");
+    // The rest stays in the store until she takes it.
+    assert_eq!(app.file_bytes_read(), first.len());
+    assert!(first.len() < content.len());
 
-    let one_more = app.download_as(&ada, &hers).await.json();
-    assert_eq!(one_more.status, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(one_more.body["code"], "files.too_many_transfers");
-    assert_eq!(one_more.headers[header::RETRY_AFTER], "5");
+    // No other is looked for, whether there is one or not.
+    let unknown = format!("/api/v1/files/{}/content", Uuid::now_v7());
+    for uri in [&hers, &unknown] {
+        let one_more = app.download_as(&ada, uri).await.json();
+        assert_eq!(one_more.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(one_more.body["code"], "files.too_many_transfers");
+        assert_eq!(one_more.headers[header::RETRY_AFTER], "5");
+    }
     let bobs = app.download_as(&bob, &his).await;
     assert_eq!(bobs.status, StatusCode::OK);
     let uploaded = upload_body(&app, &ada, "hello".into()).await;

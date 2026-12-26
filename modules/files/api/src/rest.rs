@@ -1,4 +1,4 @@
-use std::{fmt::Write, num::NonZeroUsize, time::Duration};
+use std::{fmt::Write, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use axum::{
@@ -284,16 +284,37 @@ async fn download_file(
     Ok((headers, on_its_way(content, place)).into_response())
 }
 
-/// A file, as its client takes it. It has its place until all of it is taken,
-/// or the client is gone.
+/// A file, as its client takes it. It has its place until the last of it is
+/// written to the client's connection, or that is gone.
 fn on_its_way(content: Content, place: Place) -> Body {
-    let pieces = stream::try_unfold((content, place), async |(mut content, place)| {
+    let start = (content, Arc::new(place));
+    let pieces = stream::try_unfold(start, async |(mut content, place)| {
         // The status is on its way too, so whoever serves this can only break
         // off, which the client sees.
         let piece = content.next().await.inspect_err(log_if_internal)?;
-        Ok::<_, AppError>(piece.map(|piece| (piece, (content, place))))
+        Ok::<_, AppError>(piece.map(|piece| {
+            let piece = Piece {
+                piece,
+                _place: place.clone(),
+            };
+            (body::Bytes::from_owner(piece), (content, place))
+        }))
     });
     Body::from_stream(pieces)
+}
+
+/// A piece of a file, with the place of its download. The server lets go of
+/// the body as soon as it has the last piece, and it has the whole of a small
+/// file at once, whether the client takes any of it or not.
+struct Piece {
+    piece: body::Bytes,
+    _place: Arc<Place>,
+}
+
+impl AsRef<[u8]> for Piece {
+    fn as_ref(&self) -> &[u8] {
+        &self.piece
+    }
 }
 
 /// Deletes a file.
@@ -343,6 +364,7 @@ fn attachment(name: &str) -> HeaderValue {
 #[cfg(test)]
 mod tests {
     use axum::body::to_bytes;
+    use futures_util::StreamExt as _;
     use kernel::{Actor, testing::TracedErrors};
 
     use super::*;
@@ -379,6 +401,23 @@ mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].message, "internal error");
         assert_eq!(events[0].errors["error"], ["the line went dead"]);
+        assert!(place().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_download_has_its_place_until_its_last_piece_is_gone() {
+        let places = Places::new("FILES_MAX_DOWNLOADS", NonZeroUsize::MIN, Duration::ZERO);
+        let place = async || places.take(&Actor::anonymous()).await.ok();
+        let content = Content::from(b"hello".to_vec());
+
+        let body = on_its_way(content, place().await.expect("one is free"));
+        let mut pieces = body.into_data_stream();
+        let last = pieces.next().await.expect("a piece").unwrap();
+        assert_eq!(last, "hello");
+        drop(pieces);
+
+        assert!(place().await.is_none(), "it is not written yet");
+        drop(last);
         assert!(place().await.is_some());
     }
 

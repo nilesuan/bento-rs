@@ -382,10 +382,16 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration};
+    use std::{
+        net::SocketAddr,
+        num::NonZeroUsize,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
     use axum::{
         Router,
+        body::Bytes,
         http::StatusCode,
         routing::{get, post},
     };
@@ -1023,7 +1029,7 @@ mod tests {
     async fn the_server_takes_little_of_an_answer_that_its_client_does_not() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-        use axum::body::{Body, Bytes};
+        use axum::body::Body;
         use http_body_util::Channel;
 
         use crate::timed_writes::kernel::MOST_UNSENT;
@@ -1065,6 +1071,36 @@ mod tests {
         // kernel fills are beside it. Linux took 4 MiB more without a limit.
         let most = MOST_UNSENT as usize + 1024 * 1024;
         assert!(taken <= most, "{taken} bytes were taken");
+    }
+
+    /// What counts what the server has yet to send, such as the files
+    /// module's places, goes by this.
+    #[tokio::test]
+    async fn a_piece_of_an_answer_is_kept_until_it_is_written() {
+        let piece: Arc<[u8]> = vec![0; LARGE].into();
+        let kept = Arc::downgrade(&piece);
+        let piece = Arc::new(Mutex::new(Some(piece)));
+        let large = get(move || async move {
+            let piece = piece.lock().unwrap().take().expect("one request");
+            Bytes::from_owner(piece)
+        });
+        let (addr, _stop) = start_with(Router::new().route("/large", large), LIMITS).await;
+
+        let mut client = ask_and_read_nothing(addr).await;
+        client.read_u8().await.expect("the answer has begun");
+        assert_eq!(kept.strong_count(), 1);
+
+        let rest = async {
+            let mut taken = Vec::with_capacity(1 << 20);
+            while kept.strong_count() > 0 {
+                taken.clear();
+                // All of it may be here a moment before hyper lets go of it.
+                let _ = timeout(Duration::from_millis(10), client.read_buf(&mut taken)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), rest)
+            .await
+            .expect("it is gone once it is written");
     }
 
     /// All of the answer is with the kernel at once, so the server closes the
