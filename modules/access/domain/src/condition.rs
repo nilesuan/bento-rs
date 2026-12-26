@@ -139,6 +139,25 @@ impl Condition {
         &self.values
     }
 
+    /// Whether the condition holds for the request described by `context`,
+    /// as an `Allow` reads it: a negated operator, with no quantifier and no
+    /// `IfExists`, does not hold for a request that lacks the key. A grant
+    /// must never rest on a fact that is not known, such as the source
+    /// address. Write `IfExists` to allow the request that lacks the key.
+    pub(crate) fn holds_for_allow(&self, context: &Context) -> bool {
+        let lacks_key = context
+            .get(&self.key)
+            .is_none_or(|values| values.is_empty());
+        if lacks_key
+            && self.operator.kind != Kind::Null
+            && self.quantifier.is_none()
+            && !self.if_exists
+        {
+            return false;
+        }
+        self.holds(context)
+    }
+
     /// Whether the condition holds for the request described by `context`.
     pub(crate) fn holds(&self, context: &Context) -> bool {
         let request = context.get(&self.key).filter(|values| !values.is_empty());

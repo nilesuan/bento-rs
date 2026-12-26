@@ -112,14 +112,22 @@ impl Statement {
     /// has none for `${principal:Id}`, an `Allow` that uses it does not
     /// apply. In a `Deny`, the patterns that use it match nothing, so that
     /// one with `StringNotEquals` or `NotResource` denies (ADR 0140).
+    ///
+    /// Likewise, an `Allow` whose unquantified condition is negated, such as
+    /// `NotIpAddress`, does not apply to a request that lacks the key, unless
+    /// the operator says `IfExists`: an unknown fact never grants access.
     pub(crate) fn applies(&self, action: &str, resource: &str, context: &Context) -> bool {
-        (self.effect == Effect::Deny || self.variables_resolve(context))
+        let allow = self.effect == Effect::Allow;
+        (!allow || self.variables_resolve(context))
             && self.actions.matches(action, context, true)
             && self.resources.matches(resource, context, false)
-            && self
-                .conditions
-                .iter()
-                .all(|condition| condition.holds(context))
+            && self.conditions.iter().all(|condition| {
+                if allow {
+                    condition.holds_for_allow(context)
+                } else {
+                    condition.holds(context)
+                }
+            })
     }
 
     fn variables_resolve(&self, context: &Context) -> bool {
