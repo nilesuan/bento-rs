@@ -2,16 +2,20 @@
 
 ## 1. Create the repository
 
-Use the template on GitHub ("Use this template"), or with the GitHub CLI:
+A project starts as a copy of this repository, with a history of its own. Make the copy, then your repository, here with the GitHub CLI:
 
 ```sh
-gh repo create my-api --template nilesuan/bento-rs --private --clone
-cd my-api
+git clone --depth 1 https://github.com/nilesuan/bento-rs my-api && cd my-api &&
+  commit=$(git rev-parse HEAD) && rm -rf .git && git init --initial-branch main &&
+  git add --all --force && git commit --message "chore: start from bento-rs at $commit [skip ci]" &&
+  gh repo create my-api --private --source . --push
 ```
+
+The first commit takes every file, even one that your own global `.gitignore` names, such as `CLAUDE.md` (`--force`). It names the commit that you start from, so that you can tell later which entries of the [changelog](../../CHANGELOG.md) are new to you. Pushed as it came, it is what the checks compare your changes with, from the first one on. `[skip ci]` has CI pass it over, since Bento's own CI has checked it. If you make the repository on GitHub's website instead, leave it empty, and end with `git remote add origin <its address> && git push -u origin main`.
 
 If you have a checkout of the template that is built, run `cargo xtask copy-dependencies <path to my-api>` there before you go on, and your project need not compile the dependencies again ([how](../../CONTRIBUTING.md#work-in-more-than-one-checkout)).
 
-Most CI jobs start with Harden-Runner, which is free for public repositories. A private one needs StepSecurity's paid tier, or the step taken out of each job before the first push ([ADR 0068](../adr/0068-record-what-each-ci-job-connects-to-with-harden-runner.md)).
+Most CI jobs start with Harden-Runner, which is free for public repositories. A private one needs StepSecurity's paid tier, or the step taken out of each job before the push of step 6 ([ADR 0068](../adr/0068-record-what-each-ci-job-connects-to-with-harden-runner.md)).
 
 ## 2. Rename
 
@@ -121,7 +125,7 @@ The server does not start with a previous secret that is shorter than 32 bytes, 
 
 Push the initial changes before enabling the default branch ruleset in step 7.
 
-If you removed `files` or `orders`, declare each route that went with it in `server/openapi-breaking.md` before you push. The push runs the REST compatibility job, which compares your `server/openapi.json` with the template's and fails on each break that the file does not declare ([ADR 0090](../adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)). [Its command](../testing.md#checks-with-other-tools) lists them. Add a line for each, as the file says: the date in UTC, the method and the path, oasdiff's text, and why no client can fail, such as `- 2026-12-22: GET /api/v1/files API path removed without deprecation. No client used it: the module was removed before the first release.`
+If you removed `files` or `orders`, declare each route that went with it in `server/openapi-breaking.md` before you push. The push runs the REST compatibility job, which compares your `server/openapi.json` with the copy's and fails on each break that the file does not declare ([ADR 0090](../adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)). [Its command](../testing.md#checks-with-other-tools) lists them. Add a line for each, as the file says: the date in UTC, the method and the path, oasdiff's text, and why no client can fail, such as `- 2026-12-22: GET /api/v1/files API path removed without deprecation. No client used it: the module was removed before the first release.`
 
 What you deleted, or started afresh, leaves links to it in other Markdown files, and `cargo test` refuses each ([ADR 0089](../adr/0089-check-that-markdown-links-resolve.md)). `cargo xtask architecture` lists them. Put the link's text in its place, in a decision record too, since that changes no decision. For a whole folder, such as `docs/product/`, one command does it:
 
@@ -137,12 +141,12 @@ Then check, commit and push:
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-git add -A && git commit -m "chore: start my-api from bento-rs" && git push
+git add -A && git commit -m "chore: make it my-api" && git push
 ```
 
 ## 7. Protect the repository
 
-A repository made from a template copies none of the template's settings. Once the first push is in, set yours, so that every later change passes CI before it lands.
+Your repository starts with GitHub's own settings, and none of this one's. Once that push is in, set yours, so that every later change passes CI before it lands.
 
 First, in your checkout, set the repository that the `gh` commands of this section act on, and check that it prints yours, such as `you/my-api`:
 

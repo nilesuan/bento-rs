@@ -6374,6 +6374,8 @@ version = "0.3.0"
 dependencies = [
  "async-graphql",
  "axum",
+ "bytes",
+ "http-body-util",
  "kernel",
  "proptest",
  "serde",
