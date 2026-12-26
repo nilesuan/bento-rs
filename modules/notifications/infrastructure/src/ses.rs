@@ -734,71 +734,94 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_whose_body_never_ends_still_says_what_happened() {
-        let api = FakeApi::start().await;
-        let sender = sender(api.url(), SesSettings::default());
-        // Shorter than the SDK's own wait for a stalled body, 5 seconds.
-        let soon = || Instant::now() + Duration::from_millis(300);
-
-        api.answer_part(
-            200,
-            &[],
-            r#"{"MessageId": "0102019a-example"}"#,
-            Some(Rest::Stalled),
-        );
-        sender
-            .send(&email(), soon())
-            .await
-            .unwrap_or_else(|err| panic!("SES took it, so it is sent: {err:?}"));
-
         let refused = SenderRefusal {
             provider: "SES",
             status: 403,
         };
-        let answers: [(_, _, DeliveryErrorKind, _); 4] = [
+        let explained = r#"{"message": "Explained here."}"#;
+        let answers: [(_, _, _, Option<(DeliveryErrorKind, _)>); 5] = [
+            (200, "", r#"{"MessageId": "0102019a-example"}"#, None),
             (
                 400,
                 "MessageRejected",
-                Permanent,
-                "SES answered 400 Bad Request: MessageRejected",
+                explained,
+                Some((Permanent, "SES answered 400 Bad Request: MessageRejected")),
             ),
             (
                 400,
                 "ThrottlingException",
-                Temporary,
-                "SES answered 400 Bad Request: ThrottlingException",
+                explained,
+                Some((
+                    Temporary,
+                    "SES answered 400 Bad Request: ThrottlingException",
+                )),
             ),
             (
                 403,
                 "AccessDeniedException",
-                SenderRefused(refused),
-                "SES answered 403 Forbidden: AccessDeniedException",
+                explained,
+                Some((
+                    SenderRefused(refused),
+                    "SES answered 403 Forbidden: AccessDeniedException",
+                )),
             ),
             (
                 503,
                 "",
-                Temporary,
-                "SES answered 503 Service Unavailable: no details",
+                explained,
+                Some((
+                    Temporary,
+                    "SES answered 503 Service Unavailable: no details",
+                )),
             ),
         ];
-        for (status, error, kind, reason) in answers {
+        let (mut apis, mut sends) = (Vec::new(), Vec::new());
+        for (status, error, body, failure) in answers {
+            let api = FakeApi::start().await;
             let headers = [("x-amzn-ErrorType", error)];
             let headers = if error.is_empty() {
                 &[][..]
             } else {
                 &headers[..]
             };
-            api.answer_part(
+            api.answer_part(status, headers, body, Some(Rest::Stalled));
+            sends.push((
+                sender(api.url(), SesSettings::default()),
                 status,
-                headers,
-                r#"{"message": "Explained here."}"#,
-                Some(Rest::Stalled),
-            );
-
-            let err = sender.send(&email(), soon()).await.unwrap_err();
-
-            assert_eq!(err.kind, kind, "{status} {error}: {err:?}");
-            assert_eq!(err.reason, reason);
+                error,
+                failure,
+            ));
+            apis.push(api);
         }
+
+        // Each send ends at its deadline, so they run side by side. Until
+        // the start of the answer comes, the sender could only say that SES
+        // could not be reached: the deadline gives it seconds to come, since
+        // a machine that runs CI may stand still for longer than a fraction
+        // of one. It stays shorter than the SDK's own wait for a stalled
+        // body, 5 seconds, which would otherwise end the request first.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut cases = tokio::task::JoinSet::new();
+        for (sender, status, error, failure) in sends {
+            cases.spawn(async move {
+                let sent = sender.send(&email(), deadline).await;
+                (status, error, failure, sent)
+            });
+        }
+        while let Some(case) = cases.join_next().await {
+            let (status, error, failure, sent) = case.expect("the case ran to its end");
+            match failure {
+                None => {
+                    sent.unwrap_or_else(|err| panic!("SES took it, so it is sent: {err:?}"));
+                }
+                Some((kind, reason)) => {
+                    let err = sent.expect_err("refused");
+                    assert_eq!(err.kind, kind, "{status} {error}: {err:?}");
+                    assert_eq!(err.reason, reason);
+                }
+            }
+        }
+        drop(apis);
     }
 
     #[test]

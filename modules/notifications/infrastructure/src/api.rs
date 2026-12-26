@@ -547,37 +547,68 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_whose_body_never_ends_still_says_what_happened() {
-        let api = FakeApi::start().await;
-        let soon = || std::time::Instant::now() + Duration::from_millis(300);
-        let stalled = |status| {
+        let stalled = every_api()
+            .map(|provider| (provider, 200, None))
+            .into_iter()
+            .chain([
+                (
+                    EmailApi::Resend,
+                    422,
+                    Some((Permanent, "Resend answered 422 Unprocessable Entity: ")),
+                ),
+                (
+                    EmailApi::Resend,
+                    503,
+                    Some((Temporary, "Resend answered 503 Service Unavailable: ")),
+                ),
+            ]);
+        let (mut apis, mut sends) = (Vec::new(), Vec::new());
+        for (provider, status, failure) in stalled {
+            let api = FakeApi::start().await;
             api.answer_part(
                 status,
                 &[],
                 r#"[{"status": "sent", "message": "Queued"}]"#,
                 Some(Rest::Stalled),
             );
-        };
-        for provider in every_api() {
-            stalled(200);
-            sender(provider.clone(), api.url(), FROM)
-                .send(&email(), soon())
-                .await
-                .unwrap_or_else(|err| panic!("{provider:?} took it, so it is sent: {err:?}"));
+            sends.push((
+                sender(provider.clone(), api.url(), FROM),
+                provider,
+                status,
+                failure,
+            ));
+            apis.push(api);
         }
 
-        stalled(422);
-        let err = sender(EmailApi::Resend, api.url(), FROM)
-            .send(&email(), soon())
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind, Permanent, "{err:?}");
-
-        stalled(503);
-        let err = sender(EmailApi::Resend, api.url(), FROM)
-            .send(&email(), soon())
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind, Temporary, "{err:?}");
+        // Each send ends at its deadline, so they run side by side. Until
+        // the start of the answer comes, the sender could only say that the
+        // provider could not be reached: the deadline gives it seconds to
+        // come, since a machine that runs CI may stand still for longer than
+        // a fraction of one.
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut cases = tokio::task::JoinSet::new();
+        for (sender, provider, status, failure) in sends {
+            cases.spawn(async move {
+                let sent = sender.send(&email(), deadline).await;
+                (provider, status, failure, sent)
+            });
+        }
+        while let Some(case) = cases.join_next().await {
+            let (provider, status, failure, sent) = case.expect("the case ran to its end");
+            match failure {
+                None => {
+                    sent.unwrap_or_else(|err| {
+                        panic!("{provider:?} took it, so it is sent: {err:?}")
+                    });
+                }
+                Some((kind, reason)) => {
+                    let err = sent.expect_err("refused");
+                    assert_eq!(err.kind, kind, "{provider:?} {status}: {err:?}");
+                    assert!(err.reason.starts_with(reason), "{}", err.reason);
+                }
+            }
+        }
+        drop(apis);
     }
 
     #[tokio::test]

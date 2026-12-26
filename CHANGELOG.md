@@ -117,6 +117,10 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
   Nothing in the server changes. A project that kept these tests takes `holds_number` and its test, beside `told`, and the three checks that call it.
 
+- **Two tests of the email senders no longer fail when the machine stands still for a moment**: `an_answer_whose_body_never_ends_still_says_what_happened`, in `modules/notifications/infrastructure/src/api.rs` and in `ses.rs`, gave each of its cases 300 ms to connect, send the email and read the start of the answer, whose rest then stalled until the deadline. A machine that stood still for longer failed the case, with the provider "could not be reached", as both tests did at once in CI on 2026-12-24. The senders are now built first, and every case has one deadline, 4 seconds away, under the AWS SDK's own wait for a stalled body, 5 seconds; the cases run side by side, so each test takes about 4 seconds. With the tests' process stopped for half a second after each run of up to 5 ms, the old tests failed 10 runs of 10, and the new ones none.
+
+  Nothing in the server changes. A project that kept these tests takes their new versions.
+
 ### Security
 
 - **A client that never reads its answers no longer keeps its connection for ever** (#430, [ADR 0147](docs/adr/0147-close-a-connection-whose-client-takes-nothing.md), which amends [ADR 0044](docs/adr/0044-drain-probe-workers-and-name-the-commit.md) and [ADR 0098](docs/adr/0098-time-out-and-cap-connections-when-serving.md)): the server closed a connection that sent too little, and waited without a limit for one that took nothing. Whoever sent more requests on a connection than the network buffers have answers for, and read none, kept it. `APP_MAX_CONNECTIONS` of those, 1,024 by default, shut everyone else out, with no token, and each kept in memory what its answer held. 0.1.0, 0.2.0 and 0.3.0 all have this.
