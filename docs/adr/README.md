@@ -126,7 +126,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0103](0103-send-email-through-jobs.md) | Send email through jobs: the outbox keeps each email, a job sends it, and an overdue one gets another job. A handler may put its job off, with no try counted | accepted; amended by 0102 |
 | [0104](0104-run-every-modules-cache-server-without-cluster-mode.md) | Run every module's cache server without cluster mode | accepted |
 | [0105](0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md) | Keep the server's login from turning off the refusal to edit records of changes, with a migration role | accepted |
-| [0106](0106-generate-modules-and-use-cases-from-templates.md) | Generate modules and use cases from templates, with `cargo xtask` | accepted |
+| [0106](0106-generate-modules-and-use-cases-from-templates.md) | Generate modules and use cases from templates, with `cargo xtask` | accepted; amended by 0143 |
 | [0107](0107-refuse-stds-own-io-in-inner-layers.md) | Refuse std's own I/O in inner layers, with an ast-grep rule | accepted |
 | [0110](0110-promise-the-names-of-spans-metrics-and-attributes.md) | Promise the names of spans, metrics and attributes, and name each process | accepted |
 | [0111](0111-give-each-graphql-operation-a-span-and-a-duration.md) | Give each GraphQL operation a span and a duration of its own, which say why a failed one failed | accepted |
@@ -156,3 +156,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0138](0138-put-the-token-of-an-emailed-link-after-the-hash.md) | Put the token of an emailed link after the `#`, where no server gets it | accepted |
 | [0139](0139-pass-over-uploads-in-the-checks-of-the-working-tree.md) | Pass over what people upload in the checks that read the working tree (amends 0031 and 0089) | accepted |
 | [0140](0140-follow-iam-in-a-deny-whose-variable-has-no-value.md) | Follow IAM in a `Deny` whose variable has no value (amends 0009) | accepted |
+| [0143](0143-start-a-project-from-a-clone.md) | Start a project from a clone, and have CI know Bento's repository by its program's name (amends 0106) | accepted |

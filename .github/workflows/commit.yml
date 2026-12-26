@@ -56,6 +56,7 @@ jobs:
       packages: ${{ steps.affected.outputs.packages }}
       all: ${{ steps.affected.outputs.all }}
       generators: ${{ steps.affected.outputs.generators }}
+      own: ${{ steps.repository.outputs.own }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,6 +80,18 @@ jobs:
             cargo --locked xtask affected --all --github >> "$GITHUB_OUTPUT"
           else
             cargo --locked xtask affected --base "origin/$DEFAULT_BRANCH" --github >> "$GITHUB_OUTPUT"
+          fi
+      # Whether this is Bento's own repository, or a fork of it, where two of
+      # the jobs below end by trying what a new project starts with. In a
+      # project's, `cargo xtask rename` has given the program its own name.
+      # It leaves `b[e]nto` here as it is (ADR 0143).
+      - name: Tell Bento's repository from a project's
+        id: repository
+        run: |
+          if grep --quiet '^name = "b[e]nto"$' server/Cargo.toml; then
+            echo "own=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "own=false" >> "$GITHUB_OUTPUT"
           fi
 
   lint:
@@ -111,30 +124,30 @@ jobs:
           read -ra packages <<< "$PACKAGES"
           cargo clippy "${packages[@]}" --all-targets --locked -- -D warnings
       # A new project starts with `cargo xtask rename`, which puts its name
-      # wherever the template's stands, and then pushes. Code that counts on
-      # that name's length, or holds it in an identifier, where a project's
-      # may have a dash, compiles here and not there (#312). A migration that
-      # the rename changed fails there, since the template's are merged
-      # already, and so does what breaks an architecture rule only under the
-      # new name (#324). It comes last, since it renames this checkout. A
-      # project made from the template is no template itself, and skips it.
+      # wherever Bento's stands, and then pushes. Code that counts on that
+      # name's length, or holds it in an identifier, where a project's may
+      # have a dash, compiles here and not there (#312). What breaks an
+      # architecture rule only under the new name fails there too, and the
+      # rename must leave each migration as it is, since Bento's are merged
+      # already (#324). It comes last, since it renames this checkout. A
+      # project, which has its name, skips it.
       - name: Check a renamed copy
-        if: github.event.repository.is_template
+        if: needs.changes.outputs.own == 'true'
         run: |
           read -ra packages <<< "$PACKAGES"
           # First as it is, so that what fails below comes from the rename.
           cargo --locked xtask architecture
           cargo --locked xtask rename my-api
           if ! git diff --exit-code HEAD -- 'modules/*/infrastructure/migrations/*.sql'; then
-            echo "::error::\`cargo xtask rename my-api\` changed a migration, and a merged one never changes: a new project's first push would fail \`cargo xtask migrations\`. Leave the migrations as they are in xtask/src/rename.rs."
+            echo "::error::\`cargo xtask rename my-api\` changed a migration, and a merged one never changes. Leave the migrations as they are in xtask/src/rename.rs."
             exit 1
           fi
           if ! cargo check "${packages[@]}" --all-targets --locked; then
-            echo "::error::This compiles, but not once \`cargo xtask rename my-api\` has put my-api wherever the template's name stands. Keep that name out of identifiers, and out of text whose length or bytes the code counts on."
+            echo "::error::This compiles, but not once \`cargo xtask rename my-api\` has put my-api wherever Bento's name stands. Keep that name out of identifiers, and out of text whose length or bytes the code counts on."
             exit 1
           fi
           if ! cargo --locked xtask architecture; then
-            echo "::error::The architecture check passes here, but not once \`cargo xtask rename my-api\` has put my-api wherever the template's name stands, in files' paths too. Fix here what it names above."
+            echo "::error::The architecture check passes here, but not once \`cargo xtask rename my-api\` has put my-api wherever Bento's name stands, in files' paths too. Fix here what it names above."
             exit 1
           fi
 
@@ -183,9 +196,9 @@ jobs:
       # which nothing compiles until someone runs them. So when a change may
       # break what they write, run them here, and ask of it what CI asks of
       # any change (ADR 0106). It comes last, since it changes this checkout.
-      # A project made from the template is no template itself, and skips it.
+      # A project, which may write its modules in a way of its own, skips it.
       - name: Try the module generators
-        if: github.event.repository.is_template && needs.changes.outputs.generators == 'true'
+        if: needs.changes.outputs.own == 'true' && needs.changes.outputs.generators == 'true'
         run: |
           trap 'echo "::error::What the module generators write fails a check that CI makes of every change. The log above says which, and in which file: change its template in xtask/templates/, or where xtask/src/new_module.rs or new_use_case.rs puts it."' ERR
           # A long name, for which `cargo fmt` breaks the most lines.
@@ -276,9 +289,9 @@ jobs:
               # before the push: a migration that merged after a pull
               # request's checks ran, and that the pull request changed,
               # fails here (ADR 0045). The push that creates the branch,
-              # as a repository made from this template does, has nothing
-              # before it: its `before` is all zeros. One that the clone
-              # does not hold, after a rewrite, fails.
+              # as a new project's first does, has nothing before it: its
+              # `before` is all zeros. One that the clone does not hold,
+              # after a rewrite, fails.
               if [[ "$BEFORE" =~ [^0] ]]; then
                 cargo --locked xtask migrations --base "$BEFORE"
               fi

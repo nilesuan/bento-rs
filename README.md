@@ -159,7 +159,7 @@ curl localhost:8080/api/v1/orders -H "authorization: Bearer <accessToken>"
 
 ## Start a new project
 
-[**Use this template**](https://github.com/new?template_name=bento-rs&template_owner=nilesuan) to make a repository of your own. Then give it your name, and its first module:
+A project starts as a copy of this repository. [Make yours](docs/guides/new-project.md#1-create-the-repository), then give it your name, and its first module:
 
 ```sh
 cargo xtask rename my-api                          # the binary, the database, the docs and the links
