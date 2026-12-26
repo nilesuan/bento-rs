@@ -7,7 +7,7 @@ use identity_domain::{
 };
 use kernel::{AppError, ErasedUser, TimeDelta, UserEraser};
 
-use crate::sessions::deleted_user_revocation;
+use crate::sessions::deleted_principal_revocation;
 
 /// Every store in which the identity module keeps something about a user,
 /// whoever keeps the accounts: a project that moved from passwords to an
@@ -70,7 +70,7 @@ impl EraseUserIdentity {
     pub fn new(stores: IdentityStores, request_timeout: Duration) -> Self {
         Self {
             stores,
-            revocation: deleted_user_revocation(request_timeout),
+            revocation: deleted_principal_revocation(request_timeout),
         }
     }
 }
@@ -159,12 +159,9 @@ mod tests {
         SessionSettings, SignIn, SignInInput,
         testing::{
             Accounts, HASH_WITH_OTHER_SETTINGS, Harness, InterruptedPasswords, NotedRevocations,
-            PASSWORD, RefusingWrites, UnreachableRevokedTokens, provider_claims,
+            PASSWORD, REQUEST_TIMEOUT, RefusingWrites, UnreachableRevokedTokens, provider_claims,
         },
     };
-
-    /// The longest a request may run, by default.
-    const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
     fn stores(
         harness: &Harness,

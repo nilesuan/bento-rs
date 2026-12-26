@@ -390,6 +390,19 @@ impl TestApp {
         Self::build_with(Settings::for_tests(), Http::default(), revoked).await
     }
 
+    /// As [`TestApp::with_revoked_tokens`], whose requests time out after
+    /// `request_timeout`.
+    pub async fn with_revoked_tokens_and_request_timeout(
+        revoked: Arc<dyn RevokedTokens>,
+        request_timeout: Duration,
+    ) -> Self {
+        let settings = Settings {
+            request_timeout,
+            ..Settings::for_tests()
+        };
+        Self::build_with(settings, Http::default(), revoked).await
+    }
+
     async fn with_settings(settings: Settings) -> Self {
         Self::build(settings, Http::default()).await
     }

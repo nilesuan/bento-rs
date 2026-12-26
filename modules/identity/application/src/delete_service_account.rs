@@ -1,17 +1,18 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use identity_domain::{
     IdentityError, PrincipalGrants, RevokedTokens, ServiceAccountRepository,
     authorization::{self, DELETE_SERVICE_ACCOUNT},
 };
-use kernel::{Actor, AppError, Authorizer, Change, Clock};
+use kernel::{Actor, AppError, Authorizer, Change, Clock, TimeDelta};
 use uuid::Uuid;
 
-use crate::{IdentityPorts, sessions::REVOCATION_TTL};
+use crate::{IdentityPorts, sessions::deleted_principal_revocation};
 
 /// Deletes a service account, its client secrets, and the roles, groups
 /// and policies it was given. Its secrets and its access tokens stop
-/// working at once (ADR 0026). Needs `identity:DeleteServiceAccount` on
+/// working at once (ADR 0026), and so does a token that a secret buys while
+/// this runs (ADR 0144). Needs `identity:DeleteServiceAccount` on
 /// `urn:bento::identity:service-account/<id>`. Records who deleted it, and
 /// when, twice (ADR 0041): the access module records taking away what it
 /// was given, with its own changes, and this module the deletion.
@@ -22,16 +23,23 @@ pub struct DeleteServiceAccount {
     grants: Arc<dyn PrincipalGrants>,
     revoked: Arc<dyn RevokedTokens>,
     clock: Arc<dyn Clock>,
+    /// How long the account stays on the list of revoked tokens.
+    revocation: TimeDelta,
 }
 
 impl DeleteServiceAccount {
-    pub fn new(ports: &IdentityPorts) -> Self {
+    /// `request_timeout` is the longest a request may run
+    /// (`APP_REQUEST_TIMEOUT_SECS`). The account's secrets buy tokens until
+    /// it goes, which may be that long after it was listed, so its entry
+    /// covers that, and the life of the last token bought (ADR 0144).
+    pub fn new(ports: &IdentityPorts, request_timeout: Duration) -> Self {
         Self {
             authorizer: ports.authorizer.clone(),
             accounts: ports.service_accounts.clone(),
             grants: ports.grants.clone(),
             revoked: ports.revoked_tokens.clone(),
             clock: ports.clock.clone(),
+            revocation: deleted_principal_revocation(request_timeout),
         }
     }
 
@@ -47,11 +55,12 @@ impl DeleteServiceAccount {
         // deleting again finishes the job, and what is done stays done. The
         // grants and the account are written in two modules' transactions,
         // each with a record of its own, so whichever step fails, what was
-        // done is recorded.
+        // done is recorded. Until the account goes, its secrets buy tokens,
+        // which its entry on the list refuses for as long as they live.
         let now = self.clock.now();
         let deletion =
             || Change::new(actor, DELETE_SERVICE_ACCOUNT, resource.clone(), now).principal(id);
-        self.revoked.revoke_principal(id, REVOCATION_TTL).await?;
+        self.revoked.revoke_principal(id, self.revocation).await?;
         self.grants.forget(id, &deletion()).await?;
         let change = deletion();
         // Two deletions that race: the one that deletes it records it.
@@ -64,10 +73,98 @@ impl DeleteServiceAccount {
 
 #[cfg(test)]
 mod tests {
-    use identity_domain::{ChangeLog, ClientSecretRepository, TokenHash};
-    use kernel::{Actor, Change, ChangeFilter, ErrorKind, PageRequest};
+    use std::sync::Mutex;
 
-    use crate::testing::Harness;
+    use async_trait::async_trait;
+    use identity_domain::{ChangeLog, ClientSecretRepository, TokenHash};
+    use kernel::{ChangeFilter, ErrorKind, PageRequest};
+
+    use super::*;
+    use crate::{
+        IssueServiceToken, MAX_ACCESS_TOKEN_TTL, SessionSettings,
+        testing::{Harness, MovingClock, NotedRevocations},
+    };
+
+    /// The access module, while it takes its time: before it answers, `takes`
+    /// passes, and the account's program buys an access token with its client
+    /// secret, which works until the account goes.
+    struct SlowGrants {
+        takes: TimeDelta,
+        clock: Arc<MovingClock>,
+        issue: IssueServiceToken,
+        secret: String,
+        bought: Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl PrincipalGrants for SlowGrants {
+        async fn forget(&self, id: Uuid, _: &Change) -> Result<(), AppError> {
+            self.clock.advance(self.takes);
+            let token = self
+                .issue
+                .execute(&Actor::anonymous(), &id.to_string(), &self.secret)
+                .await?;
+            *self.bought.lock().unwrap() = Some(token.access_token);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_bought_while_the_account_is_deleted_is_refused_until_it_expires() {
+        // Two minutes: longer than the minute that a revocation is kept past
+        // a token's longest life.
+        let request_timeout = Duration::from_secs(120);
+        let harness = Harness::new();
+        let id = harness.service_account("etl").await;
+        let secret = harness.secret(id).await.value;
+        let clock = Arc::new(MovingClock::at(harness.now()));
+        let listed = Arc::new(NotedRevocations::new(harness.ports().revoked_tokens));
+        let ports = IdentityPorts {
+            clock: clock.clone(),
+            revoked_tokens: listed.clone(),
+            ..harness.ports()
+        };
+        // The account goes only as the deletion's time runs out, and the
+        // token lives as long as a token may.
+        let grants = Arc::new(SlowGrants {
+            takes: TimeDelta::from_std(request_timeout).unwrap(),
+            clock,
+            issue: IssueServiceToken::new(
+                &ports,
+                SessionSettings {
+                    access_token_ttl: MAX_ACCESS_TOKEN_TTL,
+                    ..SessionSettings::default()
+                },
+                &harness.limits(),
+            ),
+            secret,
+            bought: Mutex::default(),
+        });
+        let ports = IdentityPorts {
+            grants: grants.clone(),
+            ..ports
+        };
+
+        DeleteServiceAccount::new(&ports, request_timeout)
+            .execute(&harness.admin(), id)
+            .await
+            .unwrap();
+
+        let token = grants.bought.lock().unwrap().take().expect("a token");
+        assert!(!harness.works(&token).await, "refused as it was bought");
+        let expires = ports.access_tokens.read(&token).unwrap().expires_at;
+        let noted = listed.principals();
+        let [(principal, kept_for)] = noted[..] else {
+            panic!("one revocation: {noted:?}");
+        };
+        assert_eq!(principal, id);
+        let kept_until = harness.now() + kept_for;
+        assert!(
+            kept_until >= expires + TimeDelta::minutes(1),
+            "the entry alone refuses the token until it has expired: kept until \
+             {kept_until}, expires at {expires}"
+        );
+    }
 
     #[tokio::test]
     async fn deletes_the_account_its_secrets_its_tokens_and_its_grants() {
