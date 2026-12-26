@@ -46,6 +46,7 @@ use access_application::Principal;
 use access_domain::RoleName;
 use anyhow::{Context, bail};
 use axum::http::{HeaderName, HeaderValue};
+use files_api::FileLimits;
 use files_domain::BlobStore;
 use files_infrastructure::{LocalBlobStore, S3BlobStore, S3Settings};
 use identity_domain::AttemptKeys;
@@ -873,7 +874,10 @@ async fn serve(
         health: health.clone(),
         request_timeout: config.http.request_timeout,
         client_ip,
-        max_upload_bytes: config.files.max_bytes,
+        files: FileLimits {
+            max_bytes: config.files.max_bytes,
+            max_uploads: config.files.max_uploads,
+        },
         cors_allowed_origins,
         graphiql: config.http.graphiql,
         introspection: config.http.graphql_introspection,

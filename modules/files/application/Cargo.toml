@@ -19,6 +19,7 @@ uuid.workspace = true
 [dev-dependencies]
 kernel = { workspace = true, features = ["testing"] }
 files-infrastructure.workspace = true
+bytes.workspace = true
 tokio.workspace = true
 
 [lints]

@@ -233,6 +233,17 @@ impl File {
         }
     }
 
+    /// The same record, once the content is stored, which may be long after
+    /// its upload began. A list shows the newest first, so whoever has read
+    /// one, and asks for what is newer, would never see a file that is older
+    /// than when it was there to be seen.
+    pub fn stored(self, now: Timestamp) -> Self {
+        Self {
+            created_at: now,
+            ..self
+        }
+    }
+
     /// Rebuilds a record from storage. For repository adapters only.
     pub fn restore(
         id: FileId,

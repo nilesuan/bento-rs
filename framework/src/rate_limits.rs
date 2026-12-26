@@ -34,9 +34,7 @@ use platform::{
     cache::{RedisCache, Unchecked},
     config::RequestLimitsConfig,
 };
-use web::{ApiError, graphql_error, problem, retry_after_secs};
-
-use crate::observability::Unlogged;
+use web::{ApiError, Unlogged, graphql_error, problem, retry_after_secs};
 
 /// The code of a request refused past a limit on requests. Once shipped,
 /// it never changes.

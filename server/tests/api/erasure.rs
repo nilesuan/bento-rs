@@ -1027,7 +1027,7 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
             UploadFileInput {
                 name: "late.txt".to_owned(),
                 content_type: None,
-                content: b"late".to_vec(),
+                content: b"late".to_vec().into(),
             },
         )
         .await

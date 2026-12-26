@@ -17,7 +17,11 @@ mod database;
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
 mod postgres {
-    use std::{num::NonZeroU32, sync::Arc, time::Duration};
+    use std::{
+        num::{NonZeroU32, NonZeroUsize},
+        sync::Arc,
+        time::Duration,
+    };
 
     use access_application::Principal;
     use axum::{
@@ -26,7 +30,7 @@ mod postgres {
         http::{Method, Request, StatusCode, header},
     };
     use files_infrastructure::InMemoryBlobStore;
-    use framework::{App, ClientIp, Health, Modules, RequestLimits, Settings};
+    use framework::{App, ClientIp, Health, Modules, RequestLimits, Settings, files::FileLimits};
     use http_body_util::BodyExt as _;
     use jobs_infrastructure::InMemoryJobQueue;
     use kernel::{Actor, Clock as _, SystemClock};
@@ -126,7 +130,10 @@ mod postgres {
                 health: Health::default(),
                 request_timeout: Duration::from_secs(30),
                 client_ip: ClientIp::Peer,
-                max_upload_bytes: 1024 * 1024,
+                files: FileLimits {
+                    max_bytes: 1024 * 1024,
+                    max_uploads: NonZeroUsize::MIN,
+                },
                 cors_allowed_origins: Vec::new(),
                 graphiql: false,
                 introspection: false,

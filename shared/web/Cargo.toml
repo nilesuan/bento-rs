@@ -13,6 +13,7 @@ kernel.workspace = true
 async-graphql.workspace = true
 axum.workspace = true
 bytes.workspace = true
+http-body-util.workspace = true
 serde.workspace = true
 tracing.workspace = true
 utoipa.workspace = true

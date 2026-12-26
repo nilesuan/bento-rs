@@ -7,6 +7,13 @@ use kernel::AppError;
 /// The most bytes in a piece of a [`Content`] that is in memory already.
 const PIECE: usize = 64 * 1024;
 
+/// A [`buffer`] for more bytes than this has pages of its own.
+const LARGE: usize = 1024 * 1024;
+
+/// The most that glibc ever takes from a pool, on a system of 64 bits
+/// (`DEFAULT_MMAP_THRESHOLD_MAX`, in mallopt(3)).
+const POOLED: usize = 32 * 1024 * 1024;
+
 /// What a file holds: a number of bytes that is known from the start, given
 /// in pieces, one after another, so that nobody has to hold them all.
 ///
@@ -18,7 +25,13 @@ pub struct Content {
     /// How many bytes the pieces have brought so far.
     read: u64,
     /// `None` once it has ended or failed.
-    source: Option<Box<dyn Pieces>>,
+    source: Option<Source>,
+}
+
+enum Source {
+    Pieces(Box<dyn Pieces>),
+    /// What is left of a content that is in memory.
+    InMemory(Bytes),
 }
 
 /// Where the bytes of a [`Content`] come from, such as a file, or the body of
@@ -40,8 +53,24 @@ impl Content {
         Self {
             size,
             read: 0,
-            source: Some(Box::new(source)),
+            source: Some(Source::Pieces(Box::new(source))),
         }
+    }
+
+    /// What `source` holds, in memory: for one that does not say how much
+    /// that is. `None` if it is more than `most` bytes.
+    pub async fn of_unknown_size(
+        mut source: Box<dyn Pieces>,
+        most: usize,
+    ) -> Result<Option<Self>, AppError> {
+        let mut content = buffer(most)?;
+        while let Some(piece) = source.next().await? {
+            if piece.len() > most - content.len() {
+                return Ok(None);
+            }
+            content.extend_from_slice(&piece);
+        }
+        Ok(Some(content.into()))
     }
 
     /// How many bytes it holds, read or not.
@@ -54,7 +83,11 @@ impl Content {
     /// one may fail.
     pub async fn next(&mut self) -> Result<Option<Bytes>, AppError> {
         let next = match &mut self.source {
-            Some(source) => source.next().await,
+            Some(Source::Pieces(source)) => source.next().await,
+            Some(Source::InMemory(rest)) => {
+                let piece = rest.split_to(rest.len().min(PIECE));
+                Ok((!piece.is_empty()).then_some(piece))
+            }
             None => Ok(None),
         };
         if !matches!(next, Ok(Some(_))) {
@@ -72,9 +105,13 @@ impl Content {
         Ok(piece)
     }
 
-    /// All of it, in memory: for what is known to be small.
+    /// All of it, in memory: for what is known to be small. What is there
+    /// already is not copied, unless others hold it too.
     pub async fn collect(mut self) -> Result<Vec<u8>, AppError> {
-        let mut content = Vec::with_capacity(usize::try_from(self.size).unwrap_or_default());
+        if let Some(Source::InMemory(rest)) = self.source {
+            return Ok(rest.into());
+        }
+        let mut content = buffer(usize::try_from(self.size).map_err(AppError::internal)?)?;
         while let Some(piece) = self.next().await? {
             content.extend_from_slice(&piece);
         }
@@ -84,7 +121,11 @@ impl Content {
 
 impl From<Bytes> for Content {
     fn from(content: Bytes) -> Self {
-        Self::new(content.len() as u64, InMemory(content))
+        Self {
+            size: content.len() as u64,
+            read: 0,
+            source: Some(Source::InMemory(content)),
+        }
     }
 }
 
@@ -104,14 +145,24 @@ impl fmt::Debug for Content {
     }
 }
 
-struct InMemory(Bytes);
-
-#[async_trait]
-impl Pieces for InMemory {
-    async fn next(&mut self) -> Result<Option<Bytes>, AppError> {
-        let piece = self.0.split_to(self.0.len().min(PIECE));
-        Ok((!piece.is_empty()).then_some(piece))
+/// An empty buffer with room for `size` bytes, for a content, or a part of
+/// one, that is in memory as a whole. An error if there is no such room.
+///
+/// A large one asks for more room than it needs. glibc's allocator takes a
+/// buffer of a few MiB from a pool that it has for each thread, and leaves
+/// there what is freed, so 24 uploads at once took up to 446 MiB, where 240
+/// held their contents (ADR 0150). To one of more than [`POOLED`] it gives
+/// pages of its own, which the system has back as soon as it is freed, and
+/// pages that nobody writes to take no memory. A system that counts them all
+/// the same (`vm.overcommit_memory=2`) may refuse so much: then it gets the
+/// room that it needs.
+pub fn buffer(size: usize) -> Result<Vec<u8>, AppError> {
+    let mut buffer = Vec::new();
+    if size > LARGE && buffer.try_reserve_exact(size.max(POOLED + 1)).is_ok() {
+        return Ok(buffer);
     }
+    buffer.try_reserve_exact(size).map_err(AppError::internal)?;
+    Ok(buffer)
 }
 
 #[cfg(test)]
@@ -232,6 +283,49 @@ mod tests {
         );
         let nothing = Content::from(Vec::new());
         assert_eq!(nothing.collect().await.unwrap(), b"");
+    }
+
+    #[tokio::test]
+    async fn what_is_in_memory_is_gathered_without_a_copy() {
+        let whole = b"ada".to_vec();
+        let place = whole.as_ptr();
+
+        let gathered = Content::from(whole).collect().await.unwrap();
+
+        assert_eq!(gathered, b"ada");
+        assert_eq!(gathered.as_ptr(), place);
+    }
+
+    #[tokio::test]
+    async fn a_source_of_unknown_size_is_measured_up_to_the_most_it_may_hold() {
+        let source = |pieces: Vec<Option<&'static [u8]>>| {
+            Box::new(These {
+                pieces: pieces.into_iter(),
+                done: false,
+            })
+        };
+
+        let content = Content::of_unknown_size(source(vec![Some(b"he"), Some(b"llo")]), 5).await;
+        let content = content.unwrap().expect("it holds no more");
+        assert_eq!(content.size(), 5);
+        assert_eq!(content.collect().await.unwrap(), b"hello");
+
+        let more = Content::of_unknown_size(source(vec![Some(b"he"), Some(b"llo!")]), 5).await;
+        assert!(more.unwrap().is_none());
+
+        let broken = Content::of_unknown_size(source(vec![Some(b"he"), None]), 5).await;
+        let err = broken.unwrap_err();
+        assert!(format!("{err:?}").contains("the line went dead"), "{err:?}");
+    }
+
+    #[test]
+    fn a_large_buffer_has_pages_of_its_own_and_a_small_one_the_room_it_needs() {
+        assert_eq!(buffer(LARGE).unwrap().capacity(), LARGE);
+        assert!(buffer(LARGE + 1).unwrap().capacity() > POOLED);
+        assert!(buffer(2 * POOLED).unwrap().capacity() >= 2 * POOLED);
+
+        let err = buffer(usize::MAX).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal, "not an abort");
     }
 
     #[test]
