@@ -26,7 +26,7 @@ Alternatives:
 
 - **Where a client has not sent all of a request as it is answered, the connection closes in two steps, as RFC 9112 has it.** The answer says that it closes (`Connection: close`). Behind the answer the server says that nothing more comes, then reads what still does and throws it away, until the client has closed its side too, for 5 seconds at most. Nothing that comes there is taken for another request.
 - **The request tells whether that is so.** A body of our own around hyper's, in [unread.rs](../../framework/src/unread.rs), knows whether it was read to its end, or at least had come whole. [serve.rs](../../framework/src/serve.rs) asks it once there is an answer, and tells the connection's stream, in [timed_writes.rs](../../framework/src/timed_writes.rs), which closes.
-- **A small request that had come whole keeps its connection**, as before, though nobody read it: hyper reads ahead by about a frame.
+- **A small request that had come whole keeps its connection**, as before, though nobody read it: hyper reads ahead by about a frame. One with an `Expect` header that nobody read does not any more: a look at its body would ask the client to send it.
 - **There is no setting.** 5 seconds are enough for a client that looks for an answer while it sends, and a stop gives the last client as long ([ADR 0147](0147-close-a-connection-whose-client-takes-nothing.md)).
 - `http-body` becomes a direct dependency of `framework`, for that body. It was in the tree already, under axum.
 
