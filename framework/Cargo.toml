@@ -1,6 +1,6 @@
 [package]
 name = "framework"
-description = "What a project's program is made of but its own modules: Bento's modules wired to their adapters, the HTTP server, the workers and the commands."
+description = "Bento, the framework that a project plugs its modules into: Bento's own modules wired to their adapters, the HTTP server, the workers and the commands."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

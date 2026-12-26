@@ -11,7 +11,7 @@ Please don't open a public issue, discussion or pull request about it. If you ca
 A useful report says:
 
 - what is affected: the file, endpoint, setting or dependency, and the commit or release;
-- how to reproduce it, as briefly as you can, against a copy of the template that you run yourself;
+- how to reproduce it, as briefly as you can, against a copy that you run yourself;
 - what an attacker could gain;
 - whether it is already known in public.
 
@@ -21,7 +21,7 @@ Don't send passwords, tokens, personal data or anyone else's data. If your evide
 
 | Product | Supported | Testing | Not covered |
 |---|---|---|---|
-| bento-rs, the template in this repository | `main`, and the latest release | This policy authorizes no testing of any system. Test a copy that you run yourself | Projects made from the template, which belong to their own maintainers. The crates it depends on, whose maintainers or the [RustSec advisory database](https://rustsec.org/) take reports. The services it connects to, such as AWS, RabbitMQ, and mail and identity providers, which take reports through their vendors |
+| bento-rs, the code in this repository | `main`, and the latest release | This policy authorizes no testing of any system. Test a copy that you run yourself | Projects built on Bento, which belong to their own maintainers. The crates it depends on, whose maintainers or the [RustSec advisory database](https://rustsec.org/) take reports. The services it connects to, such as AWS, RabbitMQ, and mail and identity providers, which take reports through their vendors |
 
 This project runs no service of its own, so there is nothing live to test. Reporting here gives no one rights over anybody else's systems. If you are not sure whether something is covered, ask in a private report before you go further.
 
@@ -41,7 +41,7 @@ bento-rs has one maintainer, and no response time is promised. You will hear bac
 - what is planned;
 - when a fix is ready.
 
-If the problem lies in a dependency, or in a project made from the template, you will be pointed to the people who can fix it. If we disagree about a finding, we talk it through in the same thread.
+If the problem lies in a dependency, or in a project built on Bento, you will be pointed to the people who can fix it. If we disagree about a finding, we talk it through in the same thread.
 
 ## Disclosure and credit
 
@@ -51,6 +51,6 @@ Your report stays private until its advisory is published. GitHub makes the advi
 2. **A release follows, with the fix in it.**
 3. **The vulnerability is then published** as a [GitHub security advisory](https://github.com/nilesuan/bento-rs/security/advisories), which names the affected releases and the one that fixes it.
 
-Projects made from the template do not receive fixes by themselves, so the advisory and the [changelog](CHANGELOG.md) also say what such a project must change.
+A project built on Bento holds a copy of it, and receives no fix by itself, so the advisory and the [changelog](CHANGELOG.md) also say what such a project must change.
 
 Please keep the details private until the fix is public, or until a date we agree on. The advisory credits you by name, unless you would rather it did not. There is no bug bounty.

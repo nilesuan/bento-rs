@@ -51,8 +51,7 @@ impl EraseOwnerFiles {
 impl UserEraser for EraseOwnerFiles {
     async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
         let owner = OwnerId::from_uuid(user.id);
-        self.batch(owner, Created::Until(user.until), Rest::First)
-            .await
+        self.batch(owner, user.until, Rest::First).await
     }
 }
 
@@ -66,31 +65,27 @@ struct OwnerFiles {
 }
 
 /// Runs `files:EraseOwnerFilesUntil` jobs, and the `files:EraseOwnerFiles`
-/// jobs that the release before it queued, whose payload is the owner's id
-/// alone: those delete every file of the owner, as they did.
+/// jobs, whose payload is the owner's id alone, that a release before 0.3.0
+/// queued, or a worker of 0.3.0 that ran one of those, for the rest. They
+/// delete the files created until the job was queued: it keeps that time
+/// through every try, and when an admin retries it, so that one that runs
+/// late deletes none of the files of an account that the same identity made
+/// again since, under the same id (ADR 0142). The rest goes to a
+/// `files:EraseOwnerFilesUntil` job, which carries the time.
 #[async_trait]
 impl JobHandler for EraseOwnerFiles {
     async fn handle(&self, job: &Job) -> Result<(), AppError> {
-        let (owner, created) = if job.kind() == ERASE_OWNER_FILES {
-            (job.payload()?, Created::Ever)
+        let files = if job.kind() == ERASE_OWNER_FILES {
+            OwnerFiles {
+                owner_id: job.payload()?,
+                until: job.enqueued_at(),
+            }
         } else {
-            let files: OwnerFiles = job.payload()?;
-            (files.owner_id, Created::Until(files.until))
+            job.payload()?
         };
-        self.batch(OwnerId::from_uuid(owner), created, Rest::Last)
+        self.batch(OwnerId::from_uuid(files.owner_id), files.until, Rest::Last)
             .await
     }
-}
-
-/// Which of the owner's files a batch deletes.
-#[derive(Clone, Copy)]
-enum Created {
-    /// Those created at or before the time that the pass of the erasure
-    /// erases until: a pass of this release, or a job that one queued.
-    Until(Timestamp),
-    /// Every one, whenever it was created: a job that the release before
-    /// this one queued, which carries no time.
-    Ever,
 }
 
 /// When a batch queues the job that deletes the rest of the owner's files.
@@ -106,16 +101,13 @@ enum Rest {
 }
 
 impl EraseOwnerFiles {
-    /// Deletes the owner's next files, and queues a job for the rest.
-    async fn batch(&self, owner: OwnerId, created: Created, rest: Rest) -> Result<(), AppError> {
-        let until = match created {
-            Created::Until(until) => until,
-            Created::Ever => Timestamp::MAX,
-        };
+    /// Deletes the next of the owner's files that were created at or before
+    /// `until`, and queues a job for the rest.
+    async fn batch(&self, owner: OwnerId, until: Timestamp, rest: Rest) -> Result<(), AppError> {
         let files = self.files.some_of_owner(owner, until, BATCH + 1).await?;
         let more = files.len() > BATCH as usize;
         if more && rest == Rest::First {
-            self.queue_the_rest(owner, created).await?;
+            self.queue_the_rest(owner, until).await?;
         }
         for file in files.into_iter().take(BATCH as usize) {
             self.jobs.enqueue(removal_of(&file)?).await?;
@@ -129,25 +121,20 @@ impl EraseOwnerFiles {
             }
         }
         if more && rest == Rest::Last {
-            self.queue_the_rest(owner, created).await?;
+            self.queue_the_rest(owner, until).await?;
         }
         Ok(())
     }
 
-    /// Queues the job that deletes the rest, with the same time, or, for a
-    /// job of the release before, as that release queued it.
-    async fn queue_the_rest(&self, owner: OwnerId, created: Created) -> Result<(), AppError> {
-        let job = match created {
-            Created::Until(until) => NewJob::new(
-                ERASE_OWNER_FILES_UNTIL,
-                &OwnerFiles {
-                    owner_id: owner.as_uuid(),
-                    until,
-                },
-            )?,
-            Created::Ever => NewJob::new(ERASE_OWNER_FILES, &owner.as_uuid())?,
+    /// Queues the job that deletes the rest, with the same time.
+    async fn queue_the_rest(&self, owner: OwnerId, until: Timestamp) -> Result<(), AppError> {
+        let rest = OwnerFiles {
+            owner_id: owner.as_uuid(),
+            until,
         };
-        self.jobs.enqueue(job).await?;
+        self.jobs
+            .enqueue(NewJob::new(ERASE_OWNER_FILES_UNTIL, &rest)?)
+            .await?;
         Ok(())
     }
 }
@@ -429,11 +416,12 @@ mod tests {
         assert_eq!(rest().len(), 2, "and nothing is left to queue");
     }
 
-    /// A job that the release before this one queued carries the owner's
-    /// id alone, and deletes every file of theirs, as it did then; the job
-    /// it queues for the rest is one that release reads (ADR 0040).
+    /// A job that a release before 0.3.0 queued carries the owner's id
+    /// alone. It deletes the files created until it was queued, and none
+    /// that an account made again under the id has since, however late it
+    /// runs; and the job for the rest carries that time (ADR 0142).
     #[tokio::test]
-    async fn a_job_that_the_release_before_queued_deletes_every_file_of_the_owner_as_it_did() {
+    async fn a_job_that_carries_no_time_deletes_only_the_files_created_until_it_was_queued() {
         let files = Arc::new(InMemoryFileRepository::default());
         let blobs = InMemoryBlobStore::default();
         let jobs = Arc::new(FakeJobs::new());
@@ -442,9 +430,18 @@ mod tests {
         for _ in 0..(BATCH + 5) {
             hers.push(stored_file(&files, &blobs, ada).await);
         }
-        hers.push(file_created(&files, ada, "2026-12-01T00:00:00Z").await);
+        hers.push(file_created(&files, ada, UNTIL).await);
+        // Created a microsecond after the job was queued: by an account
+        // made again.
+        let new = file_created(&files, ada, "2026-01-02T00:00:00.000001Z").await;
         let eraser = EraseOwnerFiles::new(files.clone(), jobs.clone());
-        let earlier = job(ERASE_OWNER_FILES, &format!(r#""{ada}""#));
+        let earlier = kernel::Job::new(
+            Uuid::now_v7(),
+            ERASE_OWNER_FILES,
+            format!(r#""{ada}""#),
+            2,
+            UNTIL.parse().unwrap(),
+        );
 
         kernel::JobHandler::handle(&eraser, &earlier).await.unwrap();
 
@@ -454,14 +451,21 @@ mod tests {
             .filter(|job| job.kind() != DELETE_CONTENT)
             .collect();
         assert_eq!(rest.len(), 1, "a job for the rest");
-        assert_eq!(rest[0].kind(), ERASE_OWNER_FILES);
-        assert_eq!(rest[0].payload(), format!(r#""{ada}""#));
-        kernel::JobHandler::handle(&eraser, &job(ERASE_OWNER_FILES, rest[0].payload()))
+        assert_eq!(rest[0].kind(), ERASE_OWNER_FILES_UNTIL);
+        assert_eq!(rest[0].payload(), rest_of(ada, UNTIL));
+        kernel::JobHandler::handle(&eraser, &job(ERASE_OWNER_FILES_UNTIL, rest[0].payload()))
             .await
             .unwrap();
+        // Handed out again, as by a queue that delivers twice.
+        kernel::JobHandler::handle(&eraser, &earlier).await.unwrap();
         for file in &hers {
             assert_eq!(files.find_by_id(file.id()).await.unwrap(), None);
         }
+        assert_eq!(
+            files.find_by_id(new.id()).await.unwrap(),
+            Some(new),
+            "the new account's stays"
+        );
     }
 
     #[tokio::test]

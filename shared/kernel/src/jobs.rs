@@ -267,6 +267,8 @@ impl Job {
         self.attempt
     }
 
+    /// When it was queued: the same on every try, and when an admin retries
+    /// a dead job.
     pub fn enqueued_at(&self) -> Timestamp {
         self.enqueued_at
     }

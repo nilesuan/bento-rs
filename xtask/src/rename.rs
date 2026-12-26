@@ -1,4 +1,5 @@
-//! `cargo xtask rename <name>`: turns the template into your project.
+//! `cargo xtask rename <name>`: gives a new project its name, in the copy of
+//! Bento's repository that it starts as.
 //!
 //! The current name is the binary's name in `server/Cargo.toml`. Every
 //! occurrence of `<current>-rs` and `<current>` in files tracked by git
@@ -6,10 +7,10 @@
 //! finds it. If the `origin` remote points somewhere new, the repository
 //! URL is rewritten to it too.
 //!
-//! Files in [`KEEP`] describe the template itself and stay true in a project
-//! made from it, so they keep the template's name. So do the migrations: the
-//! template's are merged already, and a merged migration never changes. They
-//! hold the name in comments alone.
+//! Files in [`KEEP`] describe Bento itself and stay true in a project built
+//! on it, so they keep Bento's name. So do the migrations: Bento's are merged
+//! already, and a merged migration never changes. They hold the name in
+//! comments alone.
 
 use std::{
     fs,
@@ -240,7 +241,7 @@ fn normalize_remote(url: &str) -> Option<String> {
     Some(https.strip_suffix(".git").unwrap_or(https).to_owned())
 }
 
-/// The files that git tracks, but for those that keep the template's name.
+/// The files that git tracks, but for those that keep Bento's name.
 fn files_to_rename(root: &Path) -> Result<Vec<PathBuf>, String> {
     let output = crate::git_command(root)
         .args(["ls-files", "-z"])
@@ -301,21 +302,22 @@ mod tests {
         assert!(renamed.moved.is_empty());
     }
 
-    /// The template's name, in two parts, so that `rename` leaves it as it is.
-    const TEMPLATE: &str = concat!("ben", "to");
+    /// Bento's name, in two parts, so that `rename` leaves it as it is.
+    const ORIGINAL: &str = concat!("ben", "to");
 
-    /// Whether `root` is the template's own checkout, not a project's.
-    fn is_the_template(root: &Path) -> bool {
+    /// Whether `root` is a checkout of Bento's own repository, which projects
+    /// are copied from, and not a project's.
+    fn is_the_original(root: &Path) -> bool {
         let manifest = read(&root.join("server/Cargo.toml")).expect("a manifest");
-        binary_name(&manifest).as_deref() == Some(TEMPLATE)
+        binary_name(&manifest).as_deref() == Some(ORIGINAL)
     }
 
-    /// A project would keep the template's name where SQL holds it: in the
+    /// A project would keep Bento's name where SQL holds it: in the
     /// `urn:…` of a policy, say, which would match none of its resources.
     #[test]
-    fn the_templates_migrations_hold_its_name_in_comments_alone() {
+    fn the_originals_migrations_hold_its_name_in_comments_alone() {
         let root = crate::workspace_root();
-        if !is_the_template(&root) {
+        if !is_the_original(&root) {
             return; // A project's migrations may say what they like.
         }
         for migration in migrations::all(&root).expect("the migrations") {
@@ -323,8 +325,8 @@ mod tests {
             for (line, sql) in (1..).zip(sql.lines()) {
                 let code = sql.split("--").next().unwrap_or(sql);
                 assert!(
-                    !code.contains(TEMPLATE),
-                    "{}:{line} holds the template's name outside a comment, and a project would \
+                    !code.contains(ORIGINAL),
+                    "{}:{line} holds Bento's name outside a comment, and a project would \
                      keep it, since `cargo xtask rename` leaves migrations as they are: leave the \
                      name out",
                     migration.path.display()
@@ -336,9 +338,9 @@ mod tests {
     /// The `AGENTS.md` files hold the name, and a longer one takes room that
     /// they have here: a project's first `cargo test` would then fail.
     #[test]
-    fn the_templates_instructions_leave_room_for_the_longest_name() {
+    fn the_originals_instructions_leave_room_for_the_longest_name() {
         let root = crate::workspace_root();
-        if !is_the_template(&root) {
+        if !is_the_original(&root) {
             return; // A project's hold its own name, and `agents` counts them.
         }
         let longest = "x".repeat(LONGEST);
@@ -347,7 +349,7 @@ mod tests {
         assert_eq!(unreadable, Vec::<String>::new());
         assert!(files.iter().any(|file| file.path == agents::AGENTS));
         for file in &mut files {
-            file.text = rename_text(&file.text, TEMPLATE, &longest, None);
+            file.text = rename_text(&file.text, ORIGINAL, &longest, None);
         }
 
         let problems = agents::problems(&files);
@@ -360,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn moves_a_file_named_after_the_template_to_where_its_links_point() {
+    fn moves_a_file_that_has_the_name_to_where_its_links_point() {
         let project = project(&[
             (
                 "docs/README.md",
@@ -515,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_guide_that_describes_the_template() {
+    fn keeps_the_guide_that_starts_a_project() {
         assert!(is_kept(Path::new("docs/guides/new-project.md")));
         assert!(!is_kept(Path::new("README.md")));
     }

@@ -1,6 +1,6 @@
 //! Copies the dependencies that one checkout has compiled into another's
-//! build folder, so that a new worktree, or a second project made from the
-//! template, does not compile them again
+//! build folder, so that a new worktree, or a new project, which starts as a
+//! copy of Bento's repository, does not compile them again
 //! ([ADR 0114](../../docs/adr/0114-give-each-checkout-its-own-build-folder.md)).
 //!
 //! Each checkout keeps a build folder of its own. In one that two share,

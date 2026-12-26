@@ -6,7 +6,7 @@ This file holds what applies everywhere. A folder with rules of its own has an A
 
 ## What this is
 
-bento-rs is a boilerplate for Rust APIs: a **modular monolith** shipped as one binary (`bento`), made of **clean-architecture modules**, serving **REST and GraphQL** from the same use cases.
+Bento is a framework for Rust APIs. A project plugs its own modules in, and ships a **modular monolith**: one binary (`bento`), made of **clean-architecture modules**, serving **REST and GraphQL** from the same use cases.
 
 - `identity`, `access`, `features`, `notifications`, `files`, `jobs` and `audit` are building blocks that projects keep: authentication, authorization, feature flags, email, uploads, background jobs and an audit log.
 - `users` and `orders` are examples that show every pattern, including ownership and policies with conditions. New projects keep and extend `users`, and replace `orders` with their own modules.
@@ -92,7 +92,7 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - `server/schema.graphql` and `server/openapi.json` are regenerated, never edited by hand, and committed if the API changed.
 - Docs are updated when commands, rules, layout or behaviour change, including this file and the AGENTS.md of the folder you changed.
 - Architectural decisions are recorded in [docs/adr/](docs/adr/).
-- A notable change has an entry in the Unreleased section of [CHANGELOG.md](CHANGELOG.md). A fix says what a project made from the template must change to get it.
+- A notable change has an entry in the Unreleased section of [CHANGELOG.md](CHANGELOG.md). A fix says what a project built on Bento must change to get it.
 - A change to the release's scope, risks, known issues or evidence updates its document in [docs/product/](docs/product/register.md).
 - Commits follow Conventional Commits: `feat(orders): …`, `fix(users): …`.
 - Every date and time is in UTC: `date -u +%F`, 07:16Z.
