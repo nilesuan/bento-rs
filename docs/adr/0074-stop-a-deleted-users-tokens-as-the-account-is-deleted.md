@@ -7,6 +7,7 @@
 - Amended by [0094](0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md): re-enrolling the same provider identity no longer waits for an operator to tell that every pass has run: no account is made under the id until the erasure's latest last pass has succeeded, and for the longest a request or a try of a job may run, and a minute, after, and a last pass that a later one superseded erases nothing, nor does any pass of an erasure that has ended; a later try of a first pass that fails once the account is gone queues the last pass while the erasure's record names none
 - Amended by [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md): a server that refuses the list's script under running instances no longer pauses the cache after each refusal
 - Amended by [0099](0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md): where this server keeps the accounts, `serve` and `work` also read the list as they start, and stop where the server refuses that
+- Amended by [0144](0144-refuse-every-token-of-a-deleted-user-or-service-account.md): the job ends the user's sessions too, before it deletes the account, and a deleted service account stays on the list for as long as a deleted user
 - Amended by [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): changing one's password while signed in begins a session too, so it reads the time, then checks the account, before it issues the tokens
 
 ## Context

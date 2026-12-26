@@ -41,7 +41,9 @@
 //! limit, and `serve` behind an identity provider, which counts requests in
 //! its memory, do not run it there. `serve` counts attempts, and the
 //! requests of each kind of caller, over connections to that server that
-//! nothing else uses. Processes that migrate a database at once take turns:
+//! nothing else uses. It answers a request for a password reset without the
+//! tables that only an address with an account needs, and queues a job for
+//! any other address too. Processes that migrate a database at once take turns:
 //! three `migrate` started together all succeed and leave no index invalid,
 //! and one that waits for its turn says so once. `grant-role` gives the role
 //! to the user with the id it is given, and names their address; it refuses
@@ -733,16 +735,13 @@ mod binary {
     /// `host:port` on this machine, where nothing listens: a connection to it
     /// is refused at once.
     fn refused() -> String {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
-        let address = listener.local_addr().expect("a bound address");
-        drop(listener);
-        address.to_string()
+        format!("{}:{}", Ipv4Addr::LOCALHOST, http::free_port())
     }
 
     /// A free port on this machine, so that a `serve` that started by mistake
     /// would not take another's.
     fn free_port() -> String {
-        refused().rsplit(':').next().expect("a port").to_owned()
+        http::free_port().to_string()
     }
 
     /// An identity provider and a RabbitMQ that refuse every connection.
@@ -2250,6 +2249,70 @@ mod binary {
             5,
             "{checks:?} {begins:?} {attempts:?} {requests:?}"
         );
+    }
+
+    /// Only for an address with an account is a link made and an email
+    /// written. A request that did either would tell such an address from
+    /// any other by how long it took (ADR 0146). Another session holds both
+    /// tables here, so it would wait, and be given up on.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn serve_answers_a_password_reset_without_what_only_an_account_needs() {
+        let database = Database::create(
+            "reset_alike",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let port = http::free_port();
+        let env = [
+            JWT_SECRET,
+            ("APP_HOST", "127.0.0.1"),
+            ("APP_PORT", &port.to_string()),
+            ("APP_REQUEST_TIMEOUT_SECS", "5"),
+            // The jobs wait, for the test to count them.
+            ("APP_RUN_WORKERS", "false"),
+        ];
+        let post = |path: &str, body: &str| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let json = "content-type: application/json\r\n";
+            http::send(port, &format!("POST {path}"), json, body, deadline)
+        };
+
+        runs_until_told_to_stop_after(
+            command(&["serve"], &database.url, dir.path(), &files, &env),
+            "listening",
+            || {
+                let ada = r#"{"name":"Ada","email":"ada@example.com","password":"correct horse battery staple"}"#;
+                assert_eq!(post("/api/v1/auth/sign-up", ada), Some(201));
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime");
+                let mut other = runtime
+                    .block_on(PgConnection::connect(&database.url))
+                    .expect("a connection");
+                for sql in [
+                    "BEGIN",
+                    "LOCK TABLE identity.one_time_tokens, notifications.notifications",
+                ] {
+                    runtime
+                        .block_on(sqlx::query(sql).execute(&mut other))
+                        .expect("the locks");
+                }
+
+                for email in ["ada@example.com", "nobody@example.com"] {
+                    let body = format!(r#"{{"email":"{email}"}}"#);
+                    let answer = post("/api/v1/auth/request-password-reset", &body);
+                    assert_eq!(answer, Some(202), "{email}");
+                }
+
+                runtime.block_on(other.close()).expect("the locks are free");
+            },
+        );
+
+        let queued = "SELECT count(*) FROM jobs.jobs WHERE kind = 'identity:SendPasswordReset'";
+        assert_eq!(count(&database, queued), 2, "one job each");
     }
 
     /// The header of a request with a good access token, for the id of a

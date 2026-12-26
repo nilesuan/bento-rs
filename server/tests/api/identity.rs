@@ -11,7 +11,7 @@ use framework::InMemory;
 use identity_domain::{RevokedTokens, SessionId};
 use identity_infrastructure::InMemoryRevokedTokens;
 use kernel::{AppError, TimeDelta, Timestamp};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::support::{PASSWORD, TestApp, TestUser, jwt_settings};
@@ -464,6 +464,47 @@ async fn passwords_are_reset_through_the_emailed_link() {
         StatusCode::UNAUTHORIZED,
         "access tokens included"
     );
+}
+
+/// Whether an address has an account shows in nothing that a request for a
+/// reset does: not in its answer, nor in what it queues (ADR 0146). Only
+/// the job sends a link, or none.
+#[tokio::test]
+async fn a_password_reset_is_answered_alike_with_and_without_an_account() {
+    let app = TestApp::in_memory().await;
+    app.sign_up("ada@example.com").await;
+    let sent = app.emails().await.len();
+
+    let mut answers = Vec::new();
+    for email in ["ada@example.com", "nobody@example.com"] {
+        let over_rest = app
+            .post(
+                "/api/v1/auth/request-password-reset",
+                json!({ "email": email }),
+            )
+            .await;
+        let over_graphql = app
+            .graphql(
+                "mutation($email: String!) { requestPasswordReset(email: $email) }",
+                json!({ "email": email }),
+            )
+            .await;
+        let jobs = app.run_jobs().await;
+        answers.push((over_rest.status, over_rest.body, over_graphql, jobs));
+    }
+
+    let alike = (
+        StatusCode::ACCEPTED,
+        Value::Null,
+        json!({ "data": { "requestPasswordReset": true } }),
+        2,
+    );
+    assert_eq!(answers, [alike.clone(), alike]);
+    let links: Vec<String> = app.emails().await[sent..]
+        .iter()
+        .map(|email| email.to().as_str().to_owned())
+        .collect();
+    assert_eq!(links, ["ada@example.com"; 2]);
 }
 
 const CHANGE_PASSWORD: &str = "mutation($input: ChangePasswordInput!) {

@@ -58,8 +58,10 @@ impl fmt::Debug for ChangePasswordInput {
 /// still sign in.
 ///
 /// Every session of the user ends, the one that asked included, and their
-/// reset links go: whoever holds a copy of a token, or a link, is out. The
-/// caller goes on in the new session that it gets, whose refresh token is
+/// reset links go: whoever holds a copy of a token, or a link, is out. A
+/// reset that was asked for before, and whose job has not run yet, still
+/// sends its link (ADR 0146), as one asked for afterwards would. The caller
+/// goes on in the new session that it gets, whose refresh token is
 /// stored in the transaction that changes the password: they come together,
 /// or not at all.
 ///
@@ -284,9 +286,8 @@ mod tests {
 
     /// Asks for a link to reset Ada's password, and returns its token.
     async fn reset_link(harness: &Harness) -> String {
-        let (anyone, email) = (Actor::anonymous(), "ada@example.com");
-        let request = &harness.accounts.request_password_reset;
-        request.execute(&anyone, email).await.unwrap();
+        let email = "ada@example.com";
+        harness.ask_for_a_reset(email).await;
         harness.mailer.last_link("reset-password", email).unwrap()
     }
 

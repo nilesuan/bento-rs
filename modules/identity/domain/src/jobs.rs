@@ -80,8 +80,28 @@ pub const LISTING_BUDGET: TimeDelta = TimeDelta::seconds(5);
 /// longer than that, the list fails, and a job lists them.
 pub const SESSIONS_PER_LISTING: usize = 10;
 
+/// Emails a link to reset the password to the user whose id its payload, a
+/// [`PasswordResetToSend`], carries, and ends where no user has the id. A
+/// request for a reset queues one for every address, whether an account has
+/// it or not, so that it takes as long, and fails as it would, for each
+/// (ADR 0146).
+///
+/// A try makes a new link, so a job that runs twice may send two, and each
+/// works.
+pub const SEND_PASSWORD_RESET: JobKind = JobKind::new("identity:SendPasswordReset");
+
 /// Every kind of job the module runs, for `framework` to collect.
-pub const JOBS: &[JobKind] = &[LIST_REVOKED_TOKENS];
+pub const JOBS: &[JobKind] = &[LIST_REVOKED_TOKENS, SEND_PASSWORD_RESET];
+
+/// What an `identity:SendPasswordReset` job carries: an id, never the
+/// address that was asked for, which anyone may type and may be anyone's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordResetToSend {
+    /// The user who has the address, or a new id, which no user has, where
+    /// nobody has the address.
+    pub user_id: Uuid,
+}
 
 /// What an `identity:ListRevokedTokens` job carries: ids and times only,
 /// never a token, a secret, a hash of one or an address, since payloads
@@ -160,6 +180,20 @@ impl RevocationFlow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_password_reset_carries_an_id_alone() {
+        let user_id = Uuid::from_u128(1);
+        let asked = PasswordResetToSend { user_id };
+
+        let json = serde_json::to_string(&asked).unwrap();
+
+        assert_eq!(json, format!(r#"{{"userId":"{user_id}"}}"#));
+        assert_eq!(
+            serde_json::from_str::<PasswordResetToSend>(&json).unwrap(),
+            asked
+        );
+    }
 
     #[test]
     fn a_payload_holds_ids_and_times_in_camel_case() {

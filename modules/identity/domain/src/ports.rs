@@ -277,8 +277,9 @@ pub trait AccessTokens: Send + Sync {
 /// Each entry is kept for the time to live it is given: until every token
 /// it stops has expired. An entry listed again keeps the later of its two
 /// ends, never the earlier: instances whose `APP_REQUEST_TIMEOUT_SECS`
-/// differ list a deleted user for different times, and the last to write
-/// must not cut short what another needed (ADR 0074).
+/// differ list a deleted user or service account for different times, and
+/// the last to write must not cut short what another needed (ADRs 0074 and
+/// 0144).
 ///
 /// Unlike a cache, it must never forget an entry early, and must fail
 /// rather than answer when it cannot tell: a forgotten entry lets a

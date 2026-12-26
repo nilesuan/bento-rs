@@ -21,7 +21,7 @@ use identity_domain::{
     Credential, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, Limit,
     OtherSessions, Password, PasswordHash, PasswordHasher, PrincipalGrants, RefreshToken,
     RefreshTokenRepository, RevokedTokens, SecretToken, SessionId, TokenHash, UserAccounts,
-    jobs::{LIST_REVOKED_TOKENS, RevocationToList},
+    jobs::{LIST_REVOKED_TOKENS, RevocationToList, SEND_PASSWORD_RESET},
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, InMemoryAttemptLimiter, InMemoryCredentialRepository,
@@ -30,19 +30,23 @@ use identity_infrastructure::{
     JwtAccessTokens,
 };
 use kernel::{
-    Actor, AppError, Change, Clock, FixedClock, Job, JobHandler, SystemClock, TimeDelta, Timestamp,
+    Actor, AppError, Change, Clock, FixedClock, Job, JobHandler, JobKind, SystemClock, TimeDelta,
+    Timestamp,
     testing::{FakeAuthorizer, FakeJobs},
 };
 use uuid::Uuid;
 
 use crate::{
     AccountUseCases, AttemptLimits, IdentityPorts, IdentityUseCases, ListRevokedTokens,
-    NewClientSecret, ProviderPorts, ProviderSettings, ServiceAccountUseCases, Session,
-    SessionSettings, SignInInput, SignUpInput, TokenRevocationService,
+    NewClientSecret, ProviderPorts, ProviderSettings, SendPasswordReset, ServiceAccountUseCases,
+    Session, SessionSettings, SignInInput, SignUpInput, TokenRevocationService,
 };
 
 /// The password every test user signs up with.
 pub const PASSWORD: &str = "correct horse battery staple";
+
+/// The longest a request may run, by default.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Where a test's caller calls from.
 pub const ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
@@ -854,6 +858,8 @@ pub struct Harness {
     pub grants: Arc<Grants>,
     /// The jobs that the use cases queued.
     pub jobs: Arc<FakeJobs>,
+    /// How many of the password resets' jobs have run.
+    resets_run: AtomicUsize,
     passwords: Arc<CountingPasswords>,
     /// No limit at all, so that a test may try a flow as often as it
     /// likes: [`Harness::accounts_limited`] and
@@ -898,15 +904,21 @@ impl Harness {
         let limits = AttemptLimits::unlimited(AttemptKeys::derived_from(b"a test secret"));
         let sessions = SessionSettings::default();
         Self {
-            use_cases: IdentityUseCases::new(&ports, sessions, &limits),
+            use_cases: IdentityUseCases::new(&ports, sessions, &limits, REQUEST_TIMEOUT),
             accounts: AccountUseCases::new(&ports, sessions, &limits),
-            service_accounts: ServiceAccountUseCases::new(&ports, sessions, &limits),
+            service_accounts: ServiceAccountUseCases::new(
+                &ports,
+                sessions,
+                &limits,
+                REQUEST_TIMEOUT,
+            ),
             users,
             mailer,
             authorizer,
             store,
             grants,
             jobs,
+            resets_run: AtomicUsize::new(0),
             passwords,
             limits,
             ports,
@@ -928,7 +940,12 @@ impl Harness {
 
     /// The same service-account use cases and stores, held to `limits`.
     pub fn service_accounts_limited(&self, limits: &AttemptLimits) -> ServiceAccountUseCases {
-        ServiceAccountUseCases::new(&self.ports, SessionSettings::default(), limits)
+        ServiceAccountUseCases::new(
+            &self.ports,
+            SessionSettings::default(),
+            limits,
+            REQUEST_TIMEOUT,
+        )
     }
 
     /// The same use cases and stores, with a limit of one attempt on each
@@ -952,7 +969,7 @@ impl Harness {
             client_credentials: one,
             ..self.limits()
         };
-        IdentityUseCases::new(&ports, SessionSettings::default(), &limits)
+        IdentityUseCases::new(&ports, SessionSettings::default(), &limits, REQUEST_TIMEOUT)
     }
 
     /// How many passwords the use cases have hashed or checked so far,
@@ -993,7 +1010,12 @@ impl Harness {
             authorizer: Arc::new(FakeAuthorizer::deny_all()),
             ..self.ports.clone()
         };
-        ServiceAccountUseCases::new(&ports, SessionSettings::default(), &self.limits)
+        ServiceAccountUseCases::new(
+            &ports,
+            SessionSettings::default(),
+            &self.limits,
+            REQUEST_TIMEOUT,
+        )
     }
 
     /// The same service-account use cases and stores, `later` than the
@@ -1003,6 +1025,7 @@ impl Harness {
             &self.ports_at(later),
             SessionSettings::default(),
             &self.limits,
+            REQUEST_TIMEOUT,
         )
     }
 
@@ -1041,7 +1064,12 @@ impl Harness {
             revoked_tokens: revoked,
             ..self.ports.clone()
         };
-        IdentityUseCases::new(&ports, SessionSettings::default(), &self.limits)
+        IdentityUseCases::new(
+            &ports,
+            SessionSettings::default(),
+            &self.limits,
+            REQUEST_TIMEOUT,
+        )
     }
 
     /// The same use cases and stores, with a list of revoked tokens that
@@ -1067,18 +1095,45 @@ impl Harness {
         ))))
     }
 
-    /// What each `identity:ListRevokedTokens` job queued so far carries,
-    /// oldest first. Fails if any other job was queued.
-    pub fn revocations_to_list(&self) -> Vec<RevocationToList> {
+    /// A first try, at the harness's time, of each job of `kind` queued so
+    /// far, oldest first.
+    pub fn queued(&self, kind: JobKind) -> Vec<Job> {
         self.jobs
             .enqueued()
-            .into_iter()
-            .map(|job| {
-                assert_eq!(job.kind(), LIST_REVOKED_TOKENS);
-                Job::new(Uuid::nil(), job.kind(), job.payload(), 1, self.now)
-                    .payload()
-                    .unwrap()
-            })
+            .iter()
+            .filter(|job| job.kind() == kind)
+            .map(|job| Job::new(Uuid::now_v7(), kind, job.payload(), 1, self.now))
+            .collect()
+    }
+
+    /// Asks for a link to reset the password of `email`, as anyone may, and
+    /// runs the job that sends it, as a worker does at once.
+    pub async fn ask_for_a_reset(&self, email: &str) {
+        self.accounts
+            .request_password_reset
+            .execute(&Actor::anonymous(), email)
+            .await
+            .unwrap();
+        self.run_resets().await;
+    }
+
+    /// Runs each `identity:SendPasswordReset` job queued since this ran
+    /// last, once.
+    pub async fn run_resets(&self) {
+        let handler = SendPasswordReset::new(&self.ports);
+        let queued = self.queued(SEND_PASSWORD_RESET);
+        let run = self.resets_run.swap(queued.len(), Ordering::SeqCst);
+        for job in &queued[run..] {
+            handler.handle(job).await.unwrap();
+        }
+    }
+
+    /// What each `identity:ListRevokedTokens` job queued so far carries,
+    /// oldest first.
+    pub fn revocations_to_list(&self) -> Vec<RevocationToList> {
+        self.queued(LIST_REVOKED_TOKENS)
+            .iter()
+            .map(|job| job.payload().unwrap())
             .collect()
     }
 
@@ -1088,18 +1143,8 @@ impl Harness {
     pub async fn run_listing_jobs(&self) {
         let handler =
             ListRevokedTokens::new(self.ports.revoked_tokens.clone(), self.ports.clock.clone());
-        for job in self.jobs.enqueued() {
-            assert_eq!(job.kind(), LIST_REVOKED_TOKENS);
-            handler
-                .handle(&Job::new(
-                    Uuid::now_v7(),
-                    job.kind(),
-                    job.payload(),
-                    1,
-                    self.now,
-                ))
-                .await
-                .unwrap();
+        for job in self.queued(LIST_REVOKED_TOKENS) {
+            handler.handle(&job).await.unwrap();
         }
     }
 
@@ -1123,7 +1168,12 @@ impl Harness {
             clock,
             ..self.ports.clone()
         };
-        IdentityUseCases::new(&ports, SessionSettings::default(), &self.limits)
+        IdentityUseCases::new(
+            &ports,
+            SessionSettings::default(),
+            &self.limits,
+            REQUEST_TIMEOUT,
+        )
     }
 
     /// An access token with these claims, signed as the use cases sign.
@@ -1151,6 +1201,7 @@ impl Harness {
             &self.ports_at(later),
             SessionSettings::default(),
             &self.limits,
+            REQUEST_TIMEOUT,
         )
     }
 

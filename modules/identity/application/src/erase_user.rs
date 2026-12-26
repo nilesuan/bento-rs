@@ -7,7 +7,7 @@ use identity_domain::{
 };
 use kernel::{AppError, ErasedUser, TimeDelta, UserEraser};
 
-use crate::sessions::deleted_user_revocation;
+use crate::sessions::deleted_principal_revocation;
 
 /// Every store in which the identity module keeps something about a user,
 /// whoever keeps the accounts: a project that moved from passwords to an
@@ -36,10 +36,10 @@ pub struct IdentityStores {
 /// rest go: the user's tokens are then refused only once the list answers
 /// again.
 ///
-/// A request that was past its check of the account when the user was
-/// deleted may still save a session or an email link afterwards, and a
-/// link saved so may set a password. The erasure's last pass, once such
-/// requests have ended, deletes them. The tokens of links go before the
+/// A request, or a job that sends a reset link, that was past its check of
+/// the account when the user was deleted may still save a session or an
+/// email link afterwards, and a link saved so may set a password. The
+/// erasure's last pass, once they have ended, deletes them. The tokens of links go before the
 /// passwords, so that a reset that runs while this does either finds its
 /// link gone or sets a password that is then deleted. A change of password
 /// replaces one that is still there, or saves nothing: it brings none back.
@@ -70,7 +70,7 @@ impl EraseUserIdentity {
     pub fn new(stores: IdentityStores, request_timeout: Duration) -> Self {
         Self {
             stores,
-            revocation: deleted_user_revocation(request_timeout),
+            revocation: deleted_principal_revocation(request_timeout),
         }
     }
 }
@@ -148,23 +148,21 @@ mod tests {
     use identity_domain::{
         Account, Credential, ExternalIdentityRepository, OneTimeToken, Password, PasswordHash,
         PasswordHasher, RefreshToken, SessionId, TokenHash, TokenPurpose, UserAccounts,
+        jobs::SEND_PASSWORD_RESET,
     };
     use identity_infrastructure::InMemoryExternalIdentityRepository;
-    use kernel::{Actor, ErrorKind, Timestamp};
+    use kernel::{Actor, ErrorKind, JobHandler, Timestamp};
     use uuid::Uuid;
 
     use super::*;
     use crate::{
         AccountUseCases, IdentityPorts, MAX_ACCESS_TOKEN_TTL, ResetPassword, ResetPasswordInput,
-        SessionSettings, SignIn, SignInInput,
+        SendPasswordReset, SessionSettings, SignIn, SignInInput,
         testing::{
             Accounts, HASH_WITH_OTHER_SETTINGS, Harness, InterruptedPasswords, NotedRevocations,
-            PASSWORD, RefusingWrites, UnreachableRevokedTokens, provider_claims,
+            PASSWORD, REQUEST_TIMEOUT, RefusingWrites, UnreachableRevokedTokens, provider_claims,
         },
     };
-
-    /// The longest a request may run, by default.
-    const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
     fn stores(
         harness: &Harness,
@@ -441,8 +439,8 @@ mod tests {
         }
     }
 
-    /// Accounts that, once found by address, are deleted before the
-    /// request that found one goes on, as a reset request may be.
+    /// Accounts that, once found, are deleted before the job that found one
+    /// goes on, as the one that sends a reset link may be.
     struct FoundThenDeleted(DeletedMeanwhile);
 
     #[async_trait]
@@ -461,15 +459,15 @@ mod tests {
         }
 
         async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError> {
-            self.0.users.find(id).await
+            let found = self.0.users.find(id).await?;
+            if found.is_some() {
+                self.0.delete(id).await?;
+            }
+            Ok(found)
         }
 
         async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
-            let found = self.0.users.find_by_email(email).await?;
-            if let Some(account) = &found {
-                self.0.delete(account.id).await?;
-            }
-            Ok(found)
+            self.0.users.find_by_email(email).await
         }
     }
 
@@ -590,22 +588,23 @@ mod tests {
         let ada = harness.sign_up("ada@example.com").await;
         let meanwhile = meanwhile(&harness);
         let ports = harness.ports();
-        let request = AccountUseCases::new(
-            &IdentityPorts {
-                accounts: Arc::new(FoundThenDeleted(meanwhile.clone())),
-                ..ports.clone()
-            },
-            SessionSettings::default(),
-            &harness.limits(),
-        )
-        .request_password_reset;
-
-        // Past its check of her account when she is deleted, and the
-        // erasure's first pass runs; then the link is followed.
-        request
+        let sends = SendPasswordReset::new(&IdentityPorts {
+            accounts: Arc::new(FoundThenDeleted(meanwhile.clone())),
+            ..ports.clone()
+        });
+        harness
+            .accounts
+            .request_password_reset
             .execute(&Actor::anonymous(), "ada@example.com")
             .await
             .unwrap();
+        let [job] = &harness.queued(SEND_PASSWORD_RESET)[..] else {
+            panic!("one job for the one request");
+        };
+
+        // The job is past its check of her account when she is deleted, and
+        // the erasure's first pass runs; then the link is followed.
+        sends.handle(job).await.unwrap();
         let link = harness
             .mailer
             .last_link("reset-password", "ada@example.com")
@@ -734,12 +733,7 @@ mod tests {
     async fn a_reset_that_ends_while_a_pass_runs_leaves_no_password() {
         let harness = Harness::new();
         let ada = harness.sign_up("ada@example.com").await;
-        harness
-            .accounts
-            .request_password_reset
-            .execute(&Actor::anonymous(), "ada@example.com")
-            .await
-            .unwrap();
+        harness.ask_for_a_reset("ada@example.com").await;
         let link = harness
             .mailer
             .last_link("reset-password", "ada@example.com")
@@ -820,12 +814,7 @@ mod tests {
     async fn a_reset_whose_hash_spans_a_pass_sets_no_password() {
         let harness = Harness::new();
         let ada = harness.sign_up("ada@example.com").await;
-        harness
-            .accounts
-            .request_password_reset
-            .execute(&Actor::anonymous(), "ada@example.com")
-            .await
-            .unwrap();
+        harness.ask_for_a_reset("ada@example.com").await;
         let link = harness
             .mailer
             .last_link("reset-password", "ada@example.com")

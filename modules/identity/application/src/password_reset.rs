@@ -1,10 +1,13 @@
 use std::{fmt, sync::Arc};
 
+use async_trait::async_trait;
 use identity_domain::{
     AttemptFlow, IdentityError, IdentityMailer, OneTimeTokenRepository, Password, PasswordHasher,
-    TokenHash, TokenPurpose, UserAccounts, jobs::RevocationFlow,
+    TokenHash, TokenPurpose, UserAccounts,
+    jobs::{PasswordResetToSend, RevocationFlow, SEND_PASSWORD_RESET},
 };
-use kernel::{Actor, AppError, Clock};
+use kernel::{Actor, AppError, Clock, Job, JobHandler, Jobs, NewJob};
+use uuid::Uuid;
 
 use crate::{
     AttemptLimits, IdentityPorts,
@@ -14,19 +17,21 @@ use crate::{
     sessions::REVOCATION_TTL,
 };
 
-/// Emails a link to reset the password to `email`, if a user has that
-/// address. Succeeds either way, so that nobody can find out which
-/// addresses have accounts.
+/// Asks for a link to reset the password to be emailed to `email`, if a user
+/// has that address. Nobody can find out from it which addresses have
+/// accounts: it does the same for each. It looks the address up, queues one
+/// job, waits for the queue, and answers. The job, [`SendPasswordReset`],
+/// does what only an address with an account takes: it makes the link and
+/// writes the email. So neither how long the request takes, nor a store
+/// that fails, tells one address from another (ADR 0146).
 ///
 /// Attempts are counted first, from the caller's address and at the email,
 /// known or not, and those past the limits get `identity.too_many_attempts`
-/// and send nothing: nobody can have the service fill an inbox.
+/// and queue nothing: nobody can have the service fill an inbox.
 #[derive(Clone)]
 pub struct RequestPasswordReset {
     accounts: Arc<dyn UserAccounts>,
-    one_time_tokens: Arc<dyn OneTimeTokenRepository>,
-    mailer: Arc<dyn IdentityMailer>,
-    clock: Arc<dyn Clock>,
+    jobs: Arc<dyn Jobs>,
     attempts: Attempts,
 }
 
@@ -34,9 +39,7 @@ impl RequestPasswordReset {
     pub fn new(ports: &IdentityPorts, limits: &AttemptLimits) -> Self {
         Self {
             accounts: ports.accounts.clone(),
-            one_time_tokens: ports.one_time_tokens.clone(),
-            mailer: ports.mailer.clone(),
-            clock: ports.clock.clone(),
+            jobs: ports.jobs.clone(),
             attempts: Attempts::new(ports.attempts.clone(), ports.clock.clone(), limits),
         }
     }
@@ -50,7 +53,53 @@ impl RequestPasswordReset {
         self.attempts
             .count(AttemptFlow::PasswordReset, actor, Target::Email(email))
             .await?;
-        let Some(account) = self.accounts.find_by_email(email).await? else {
+        let account = self.accounts.find_by_email(email).await?;
+        // From here on, nothing may depend on whether the address has an
+        // account, but for the id: an id that no user has goes through the
+        // same steps, and its job finds nobody to write to.
+        let user_id = account.map_or_else(Uuid::now_v7, |account| account.id);
+        let job = NewJob::new(SEND_PASSWORD_RESET, &PasswordResetToSend { user_id })?;
+        self.jobs.enqueue(job).await?;
+        Ok(())
+    }
+}
+
+/// Runs `identity:SendPasswordReset` jobs, which [`RequestPasswordReset`]
+/// queues: emails a link to reset the password to the user with the
+/// payload's id, at the address they have as it runs. It ends where no user
+/// has that id: nobody had the address, or its account has gone since.
+///
+/// If a store fails, the try fails and the job is tried again, with a new
+/// link. Where the failed try had got its email into the outbox all the
+/// same, both are sent, and each works. A link works for an hour from the
+/// try that made it, however long the job had waited.
+///
+/// Only the system runs it, for a request that was counted, so it asks no
+/// authorizer (ADR 0033).
+#[derive(Clone)]
+pub struct SendPasswordReset {
+    accounts: Arc<dyn UserAccounts>,
+    one_time_tokens: Arc<dyn OneTimeTokenRepository>,
+    mailer: Arc<dyn IdentityMailer>,
+    clock: Arc<dyn Clock>,
+}
+
+impl SendPasswordReset {
+    pub fn new(ports: &IdentityPorts) -> Self {
+        Self {
+            accounts: ports.accounts.clone(),
+            one_time_tokens: ports.one_time_tokens.clone(),
+            mailer: ports.mailer.clone(),
+            clock: ports.clock.clone(),
+        }
+    }
+}
+
+#[async_trait]
+impl JobHandler for SendPasswordReset {
+    async fn handle(&self, job: &Job) -> Result<(), AppError> {
+        let PasswordResetToSend { user_id } = job.payload()?;
+        let Some(account) = self.accounts.find(user_id).await? else {
             return Ok(());
         };
         let token = issue_link_token(
@@ -61,6 +110,18 @@ impl RequestPasswordReset {
         )
         .await?;
         self.mailer.send_password_reset(&account, &token).await
+    }
+}
+
+/// Runs `identity:SendPasswordReset` jobs where an identity provider keeps
+/// the accounts: those left from before the project moved to it. It sends
+/// nothing, since a password set here would sign nobody in.
+pub(crate) struct NoPasswordReset;
+
+#[async_trait]
+impl JobHandler for NoPasswordReset {
+    async fn handle(&self, _: &Job) -> Result<(), AppError> {
+        Ok(())
     }
 }
 
@@ -164,17 +225,17 @@ impl ResetPassword {
 mod tests {
     use std::sync::{LazyLock, Mutex};
 
-    use async_trait::async_trait;
     use identity_domain::{
-        OtherSessions, PasswordHash, RefreshToken, RefreshTokenRepository, SessionId,
-        jobs::RevocationToList,
+        Account, OtherSessions, PasswordHash, RefreshToken, RefreshTokenRepository, SecretToken,
+        SessionId,
+        jobs::{JOBS, RevocationToList},
     };
-    use kernel::{ErrorKind, TimeDelta, Timestamp};
-    use uuid::Uuid;
+    use kernel::{ErrorKind, TimeDelta, Timestamp, testing::FakeJobs};
 
     use super::*;
     use crate::{
-        FlowLimits, MAX_ACCESS_TOKEN_TTL, RefreshSession, Session, SessionSettings, SignInInput,
+        AccountUseCases, FlowLimits, MAX_ACCESS_TOKEN_TTL, RefreshSession, Session,
+        SessionSettings, SignInInput,
         testing::{
             ADDRESS, Harness, MovingClock, NotedRevocations, PASSWORD, TracedWarnings, UNLISTED,
             limit,
@@ -340,12 +401,7 @@ mod tests {
 
     /// Asks for a reset link for `email`, and returns its token.
     async fn reset_link(harness: &Harness, email: &str) -> String {
-        harness
-            .accounts
-            .request_password_reset
-            .execute(&Actor::anonymous(), email)
-            .await
-            .unwrap();
+        harness.ask_for_a_reset(email).await;
         harness
             .mailer
             .last_link("reset-password", email)
@@ -378,6 +434,7 @@ mod tests {
 
         assert_eq!(refused.kind(), ErrorKind::TooManyRequests);
         assert_eq!(refused.code(), "identity.too_many_attempts");
+        harness.run_resets().await;
         assert_eq!(harness.mailer.count("reset-password"), 2);
         for _ in 0..2 {
             ask(Actor::anonymous(), "nobody@example.com").await.unwrap();
@@ -417,19 +474,202 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::Internal);
-        assert_eq!(harness.mailer.count("reset-password"), 0);
+        assert_eq!(harness.queued(SEND_PASSWORD_RESET), [], "nor will one be");
     }
 
     #[tokio::test]
-    async fn resets_the_password_and_signs_out_everywhere() {
+    async fn a_request_queues_one_job_for_every_address_and_sends_nothing_itself() {
         let harness = Harness::new();
-        let session = harness.sign_up("ada@example.com").await;
+        let ada = harness.sign_up("ada@example.com").await;
+
+        for email in ["ada@example.com", "nobody@example.com", "not an address"] {
+            harness
+                .accounts
+                .request_password_reset
+                .execute(&Actor::anonymous(), email)
+                .await
+                .unwrap();
+        }
+
+        let queued = harness.jobs.enqueued();
+        let ids: Vec<Uuid> = harness
+            .queued(SEND_PASSWORD_RESET)
+            .iter()
+            .map(|job| job.payload::<PasswordResetToSend>().unwrap().user_id)
+            .collect();
+        let [known, unknown, malformed] = ids[..] else {
+            panic!("one reset for each address: {queued:?}");
+        };
+        assert_eq!(queued.len(), 3, "and no other job: {queued:?}");
+        assert_eq!(known, ada.user_id);
+        assert_ne!(unknown, malformed, "an id of its own for each");
+        for id in [unknown, malformed] {
+            assert_eq!(harness.users.find(id).await.unwrap(), None);
+        }
+        for job in &queued {
+            // All that a queue could tell them apart by, but for the id.
+            assert_eq!(job.payload().len(), queued[0].payload().len());
+            assert_eq!((job.run_at(), job.unique_key()), (None, None));
+        }
+        assert_eq!(harness.mailer.count("reset-password"), 0, "a job sends it");
+
+        harness.run_resets().await;
+
+        assert_eq!(harness.mailer.count("reset-password"), 1, "to Ada alone");
+        assert!(
+            harness
+                .mailer
+                .last_link("reset-password", "ada@example.com")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queue_that_fails_fails_the_request_for_every_address_alike() {
+        let harness = Harness::new();
+        harness.sign_up("ada@example.com").await;
+        let accounts = AccountUseCases::new(
+            &IdentityPorts {
+                jobs: Arc::new(FakeJobs::down()),
+                ..harness.ports()
+            },
+            SessionSettings::default(),
+            &harness.limits(),
+        );
+        let ask = async |email| {
+            let request = &accounts.request_password_reset;
+            request.execute(&Actor::anonymous(), email).await
+        };
+
+        let known = ask("ada@example.com").await.unwrap_err();
+        let unknown = ask("nobody@example.com").await.unwrap_err();
+
+        assert_eq!(known.kind(), ErrorKind::Internal);
+        assert_eq!(
+            (known.kind(), known.code(), known.to_string()),
+            (unknown.kind(), unknown.code(), unknown.to_string())
+        );
+    }
+
+    /// An outbox that takes no email, as while its database does not answer.
+    struct OutboxDown;
+
+    #[async_trait]
+    impl IdentityMailer for OutboxDown {
+        async fn send_email_verification(
+            &self,
+            _: &Account,
+            _: &SecretToken,
+        ) -> Result<(), AppError> {
+            unreachable!("a reset verifies no address")
+        }
+
+        async fn send_password_reset(&self, _: &Account, _: &SecretToken) -> Result<(), AppError> {
+            Err(down())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_that_could_not_be_sent_is_tried_again_and_works() {
+        let harness = Harness::new();
+        harness.sign_up("ada@example.com").await;
         harness
             .accounts
             .request_password_reset
             .execute(&Actor::anonymous(), "ada@example.com")
             .await
             .unwrap();
+        let [job] = &harness.queued(SEND_PASSWORD_RESET)[..] else {
+            panic!("one job for the one request");
+        };
+        let failing = SendPasswordReset::new(&IdentityPorts {
+            mailer: Arc::new(OutboxDown),
+            ..harness.ports()
+        });
+
+        let err = failing.handle(job).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::Internal, "so it is tried again");
+        harness.run_resets().await;
+        let link = harness
+            .mailer
+            .last_link("reset-password", "ada@example.com")
+            .expect("the next try's link");
+        harness
+            .accounts
+            .reset_password
+            .execute(input(&link, &NEW_PASSWORD))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_link_goes_to_the_address_that_the_account_has_as_the_job_runs_or_nowhere() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        harness.sign_up("bob@example.com").await;
+        for email in ["ada@example.com", "bob@example.com"] {
+            harness
+                .accounts
+                .request_password_reset
+                .execute(&Actor::anonymous(), email)
+                .await
+                .unwrap();
+        }
+        // Before a worker takes the jobs, Ada changes her address, and Bob is
+        // deleted.
+        for account in harness.users.all() {
+            harness.users.remove(account.id);
+        }
+        harness.users.add_with_id(ada.user_id, "ada@example.org");
+
+        harness.run_resets().await;
+
+        assert_eq!(harness.mailer.count("reset-password"), 1);
+        assert!(
+            harness
+                .mailer
+                .last_link("reset-password", "ada@example.org")
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_job_has_a_handler_and_behind_a_provider_no_link_is_sent() {
+        let harness = Harness::new();
+        harness.sign_up("ada@example.com").await;
+        harness
+            .accounts
+            .request_password_reset
+            .execute(&Actor::anonymous(), "ada@example.com")
+            .await
+            .unwrap();
+        let ports = harness.ports();
+        let handlers = |sends: Option<SendPasswordReset>| {
+            crate::job_handlers(ports.revoked_tokens.clone(), sends, ports.clock.clone())
+        };
+
+        for (sends, sent) in [
+            (None, 0),
+            (Some(SendPasswordReset::new(&harness.ports())), 1),
+        ] {
+            let handlers = handlers(sends);
+            let kinds: Vec<_> = handlers.iter().map(|(kind, _)| *kind).collect();
+            assert_eq!(kinds, JOBS);
+            for (kind, handler) in handlers {
+                for job in harness.queued(kind) {
+                    handler.handle(&job).await.unwrap();
+                }
+            }
+            assert_eq!(harness.mailer.count("reset-password"), sent);
+        }
+    }
+
+    #[tokio::test]
+    async fn resets_the_password_and_signs_out_everywhere() {
+        let harness = Harness::new();
+        let session = harness.sign_up("ada@example.com").await;
+        harness.ask_for_a_reset("ada@example.com").await;
         let token = harness
             .mailer
             .last_link("reset-password", "ada@example.com")
@@ -564,12 +804,7 @@ mod tests {
         let harness = Harness::new();
         let first = harness.sign_up("ada@example.com").await;
         let second = harness.sign_in("ada@example.com", PASSWORD).await.unwrap();
-        harness
-            .accounts
-            .request_password_reset
-            .execute(&Actor::anonymous(), "ada@example.com")
-            .await
-            .unwrap();
+        harness.ask_for_a_reset("ada@example.com").await;
         let token = harness
             .mailer
             .last_link("reset-password", "ada@example.com")
@@ -642,12 +877,7 @@ mod tests {
     async fn a_reset_that_runs_long_queues_a_job_that_outlives_a_token_refreshed_meanwhile() {
         let harness = Harness::new();
         let ada = harness.sign_up("ada@example.com").await;
-        harness
-            .accounts
-            .request_password_reset
-            .execute(&Actor::anonymous(), "ada@example.com")
-            .await
-            .unwrap();
+        harness.ask_for_a_reset("ada@example.com").await;
         let link = harness
             .mailer
             .last_link("reset-password", "ada@example.com")
@@ -718,12 +948,7 @@ mod tests {
     async fn requests_that_bring_one_link_at_once_hash_one_password() {
         let harness = Harness::new();
         harness.sign_up("ada@example.com").await;
-        harness
-            .accounts
-            .request_password_reset
-            .execute(&Actor::anonymous(), "ada@example.com")
-            .await
-            .unwrap();
+        harness.ask_for_a_reset("ada@example.com").await;
         let token = harness
             .mailer
             .last_link("reset-password", "ada@example.com")
@@ -810,12 +1035,7 @@ mod tests {
     async fn a_reset_whose_hash_fails_still_spends_the_link() {
         let harness = Harness::new();
         harness.sign_up("ada@example.com").await;
-        harness
-            .accounts
-            .request_password_reset
-            .execute(&Actor::anonymous(), "ada@example.com")
-            .await
-            .unwrap();
+        harness.ask_for_a_reset("ada@example.com").await;
         let token = harness
             .mailer
             .last_link("reset-password", "ada@example.com")
@@ -851,12 +1071,7 @@ mod tests {
     async fn unknown_emails_get_no_link_and_no_error() {
         let harness = Harness::new();
 
-        harness
-            .accounts
-            .request_password_reset
-            .execute(&Actor::anonymous(), "nobody@example.com")
-            .await
-            .unwrap();
+        harness.ask_for_a_reset("nobody@example.com").await;
 
         assert_eq!(harness.mailer.count("reset-password"), 0);
     }
@@ -869,12 +1084,7 @@ mod tests {
             .mailer
             .last_link("verify-email", "ada@example.com")
             .unwrap();
-        harness
-            .accounts
-            .request_password_reset
-            .execute(&Actor::anonymous(), "ada@example.com")
-            .await
-            .unwrap();
+        harness.ask_for_a_reset("ada@example.com").await;
         let reset = harness
             .mailer
             .last_link("reset-password", "ada@example.com")

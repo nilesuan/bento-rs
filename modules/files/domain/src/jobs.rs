@@ -14,9 +14,11 @@ pub const DELETE_CONTENT: JobKind = JobKind::new("files:DeleteContent");
 /// time its payload carries, `{"ownerId": …, "until": …}`, the time until
 /// which the pass of the erasure that queued it erases. A copy of it that
 /// runs late, once the same identity has made its account again under the
-/// same id, deletes none of the new account's files (ADR 0094). It is all
-/// that is left to delete those files, so if it dies, it waits for an admin
-/// however long that takes, never swept with old dead jobs.
+/// same id, deletes none of the new account's files (ADR 0094), but where
+/// it is the rest of an [`ERASE_OWNER_FILES`] job that was itself queued
+/// after that (ADR 0142). It is all that is left to delete those files, so
+/// if it dies, it waits for an admin however long that takes, never swept
+/// with old dead jobs.
 pub const ERASE_OWNER_FILES_UNTIL: JobKind =
     JobKind::new("files:EraseOwnerFilesUntil").never_swept();
 

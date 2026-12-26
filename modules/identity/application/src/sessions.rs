@@ -28,26 +28,35 @@ pub const MAX_REFRESH_TOKEN_TTL: TimeDelta = TimeDelta::days(3650);
 /// request that raced the revocation, and clocks that differ a little.
 pub(crate) const REVOCATION_TTL: TimeDelta = TimeDelta::seconds(60 * 60 + 60);
 
-/// How long a deleted user stays on the list of revoked tokens: as long as
-/// a revocation, and twice `request_timeout` more, the longest a request
-/// may run (`APP_REQUEST_TIMEOUT_SECS`). The request that deletes the user
-/// lists them before the account goes, which may take it that long. A
-/// refresh, sign-in or sign-up that found or made the account before it
-/// went issues its token as of before then ([`SessionIssuer::issue`]),
-/// however long it runs, so the token expires within a token's longest life
-/// of the account's going, and the entry alone refuses it until then, with
-/// the revocation's spare minute for clocks that differ a little, whatever
-/// each instance's own timeout. The second `request_timeout` covers an
-/// instance of the earlier release during a rollout, which dates the token
-/// as it signs it: one whose timeout is at most a minute longer than this
-/// one's. The identity eraser lists the user for as long, on each pass
-/// (ADR 0074).
-pub(crate) fn deleted_user_revocation(request_timeout: Duration) -> TimeDelta {
+/// The longest that a principal is asked to stay on the list, whatever the
+/// request timeout: a hundred years. Redis refuses an entry that would end
+/// later than it can count, so that a timeout which means "none" would fail
+/// every deletion.
+const LONGEST_REVOCATION: TimeDelta = TimeDelta::days(36_500);
+
+/// How long a deleted user or service account stays on the list of revoked
+/// tokens: as long as a revocation, and twice `request_timeout` more, the
+/// longest a request may run (`APP_REQUEST_TIMEOUT_SECS`). The request that
+/// deletes them lists them before the account goes, which may take it that
+/// long. A refresh, sign-in, sign-up or change of password that found or
+/// made the user's account before it went issues its token as of before then
+/// ([`SessionIssuer::issue`]), however long it runs, and so does the token
+/// endpoint that found a service account's client secret
+/// ([`IssueServiceToken`](crate::IssueServiceToken)). So the token expires
+/// within a token's longest life of the account's going, and the entry alone
+/// refuses it until then, with the revocation's spare minute for clocks that
+/// differ a little, whatever each instance's own timeout. The second
+/// `request_timeout` covers an instance of the release before ADR 0074
+/// during a rollout, which dates a user's token as it signs it: one whose
+/// timeout is at most a minute longer than this one's. The identity eraser
+/// lists the user for as long, on each pass (ADR 0074, ADR 0144). At most
+/// [`LONGEST_REVOCATION`].
+pub(crate) fn deleted_principal_revocation(request_timeout: Duration) -> TimeDelta {
     request_timeout
         .checked_mul(2)
         .and_then(|window| TimeDelta::from_std(window).ok())
         .and_then(|window| REVOCATION_TTL.checked_add(window))
-        .unwrap_or(TimeDelta::MAX)
+        .map_or(LONGEST_REVOCATION, |kept| kept.min(LONGEST_REVOCATION))
 }
 
 /// How long tokens live, and are kept once they stop working. `framework`
@@ -161,7 +170,7 @@ impl SessionIssuer {
     /// longer than any other's, the token expires within its life of that
     /// check, and so within its life of the account's deletion, should the
     /// check have just beaten it: the entry that the deletion wrote before
-    /// the account went outlives it ([`deleted_user_revocation`], ADR 0074).
+    /// the account went outlives it ([`deleted_principal_revocation`], ADR 0074).
     /// The token has that much less of its life left when the flow answers.
     pub(crate) async fn issue(
         &self,
@@ -222,9 +231,12 @@ impl SessionIssuer {
 
 #[cfg(test)]
 mod tests {
-    use kernel::{Actor, AppError};
+    use std::time::Duration;
+
+    use kernel::{Actor, AppError, TimeDelta};
     use uuid::Uuid;
 
+    use super::{LONGEST_REVOCATION, deleted_principal_revocation};
     use crate::{
         ChangePasswordInput, IdentityUseCases, NewClientSecret, Session, SignInInput, SignUpInput,
         testing::{Harness, PASSWORD},
@@ -307,6 +319,24 @@ mod tests {
                 }
             };
             Ok(session.access_token)
+        }
+    }
+
+    /// Whoever wants no limit on a request may write the largest number
+    /// there is, and Redis refuses an entry for that long.
+    #[test]
+    fn a_request_timeout_as_good_as_none_keeps_an_entry_for_a_hundred_years() {
+        let two_minutes = Duration::from_secs(120);
+        assert_eq!(
+            deleted_principal_revocation(two_minutes),
+            TimeDelta::minutes(61 + 2 * 2)
+        );
+        for endless in [36_500 * 24 * 60 * 60, i64::MAX.unsigned_abs(), u64::MAX] {
+            assert_eq!(
+                deleted_principal_revocation(Duration::from_secs(endless)),
+                LONGEST_REVOCATION,
+                "{endless} seconds"
+            );
         }
     }
 
