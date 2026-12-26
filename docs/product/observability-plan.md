@@ -110,7 +110,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | Level | Message | Fields | Source |
 |---|---|---|---|
 | ERROR | `internal error` | `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message, never a cause's `Debug`) | [error.rs] |
-| WARN | `the request failed` (a 5xx, but for the requests that `a request could not be counted …` and `a transfer was refused with 503, …`, below, leave out) | `status`, `latency_ms` | [observability.rs] |
+| WARN | `the request failed` (a 5xx, but for the requests that `a request could not be counted …`, `a transfer was refused with 503, …` and `an answer was refused, …`, below, leave out) | `status`, `latency_ms` | [observability.rs] |
 | WARN | `readiness check failed` | `error`: a database, or a worker that has not reached its queue yet or could not the last time it tried | [health.rs] |
 | WARN | `liveness check failed` (`bento work`) | `problem`: what has stopped or is stuck, the job worker or the search for overdue emails | [health.rs] |
 | DEBUG | `access token refused; caller is anonymous` | `reason` | [auth.rs] |
@@ -129,6 +129,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | ERROR | `a request could not be counted against its limit, so it failed; …`, once a limit on requests is on, while the cache server does not answer or refuses the script: once every 5 s at most for each kind of caller, in place of an `internal error` for each such request ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | `callers` (`signed-in` or `anonymous`), `error` (the cause), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [rate_limits.rs] |
 | WARN | `an anonymous request came without its caller's address, so no limit on requests holds it: …`, while a limit per address is on: once every 5 s at most. `APP_CLIENT_IP_HEADER` names a header that the proxy does not set, or that held no address ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | none | [rate_limits.rs] |
 | WARN | `a transfer was refused with 503, since this process carries as many as it may, …`, which names `FILES_MAX_UPLOADS` or `FILES_MAX_DOWNLOADS`: once every 5 s at most for each, so it says that there were some, never how many; `http.server.request.duration` counts each ([ADR 0150](../adr/0150-store-uploads-as-they-arrive-a-limited-number-at-once.md), [ADR 0151](../adr/0151-send-downloads-as-the-store-gives-them-a-limited-number-at-once.md)) | none; never the caller | [places.rs] |
+| WARN | `an answer was refused, since it found no room: …`, which says how many bytes the answers of more than 64 KiB would have taken with it, in all and of its caller's, and of how many: once every 5 s at most, so it says that there were some, never how many. `http.server.request.duration` counts each as a 503, and `api.graphql.operation.duration`, with `error.type` `request.at_capacity`, each that was refused while GraphQL put it together ([ADR 0154](../adr/0154-limit-what-large-answers-take.md)) | none; never the caller | [large_answers.rs] |
 | WARN | `the counts kept in memory are full, so each starts again: …`, once a limit on requests is on, where they are counted in memory: an instance had over 100,000 signed-in callers, or as many anonymous ones' addresses, in one window ([ADR 0084](../adr/0084-limit-requests-to-every-route.md)) | `open`, `most` | [identity counts] |
 | INFO | `change recorded`: a copy of each record of a change to who may do what, once it is saved | `change.id`, `actor.kind`, `actor.id`, `action`, `resource`, `related`, `principal.id` | [audit.rs] |
 | WARN | `could not fetch the identity provider's keys; …` | `url`, `reason` | [oidc.rs] |
@@ -412,6 +413,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [sqs.rs]: ../../modules/jobs/infrastructure/src/sqs.rs
 [rabbitmq.rs]: ../../modules/jobs/infrastructure/src/rabbitmq.rs
 [places.rs]: ../../modules/files/api/src/places.rs
+[large_answers.rs]: ../../framework/src/large_answers.rs
 [upload_file.rs]: ../../modules/files/application/src/upload_file.rs
 [s3.rs]: ../../modules/files/infrastructure/src/s3.rs
 [delete_file.rs]: ../../modules/files/application/src/delete_file.rs

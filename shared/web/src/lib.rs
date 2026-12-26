@@ -21,6 +21,8 @@
 //!   caller, to pass to use cases. [`CurrentUser`] is the same but rejects a
 //!   caller who is not a user before the handler runs, so a handler that
 //!   reads a large body can refuse an unauthenticated one before reading it.
+//! - [`Who`] says whose requests count together, where one caller may only
+//!   have so much at once.
 //! - [`Costly`] guards the GraphQL fields that cost the most, such as those
 //!   that check a password or send an email, so that one HTTP request runs
 //!   one of them.
@@ -43,6 +45,7 @@ mod extract;
 mod nullable_int_object;
 mod openapi;
 mod page;
+mod who;
 
 pub use actor::{CurrentActor, CurrentUser, graphql_actor};
 pub use blocks::Blocks;
@@ -57,3 +60,4 @@ pub use extract::{Bytes, Json, Path, Query};
 pub use nullable_int_object::{NullableIntConnection, NullableIntObject, NullableIntPropagation};
 pub use openapi::{ApiConventions, BEARER};
 pub use page::{PageDto, connection, graphql_page};
+pub use who::Who;

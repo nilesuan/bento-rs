@@ -27,6 +27,7 @@ use crate::{
     auth::{self, Auth, ClientIp},
     build_schema, graphiql,
     graphql::{holds_mutation, read_operations},
+    large_answers::{AnswerSize, LargeAnswers, hold_large_answers},
     observability::{self, HttpMetrics},
     openapi::{self, OPENAPI_PATH, openapi_json},
     rate_limits::{self, RequestLimits},
@@ -126,6 +127,7 @@ impl App {
     pub fn router(self) -> Router {
         let outermost = self.modules.outermost.clone();
         let schema = build_schema(&self.modules, self.introspection);
+        let answers = LargeAnswers::default();
         let cors = cors(self.cors_allowed_origins);
         // Off, the route takes only POST, so `GET /graphql` answers 405.
         let graphql_route = if self.graphiql {
@@ -148,7 +150,10 @@ impl App {
 
         let router = rest
             .merge(identity_api::oauth_router(self.modules.identity.clone()))
-            .route(GRAPHQL_PATH, graphql_route.with_state(schema))
+            .route(
+                GRAPHQL_PATH,
+                graphql_route.with_state((schema, answers.clone())),
+            )
             // Inside the limits on requests, so that a request past one
             // asks no cache about its caller's window, and opens none.
             .route_layer(middleware::from_fn(read_your_writes::follow_writes))
@@ -168,6 +173,8 @@ impl App {
             // Every route, but the upload route, which sets its own limit
             // closer to its handler, where it applies instead.
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            // Every answer that may be large, once its caller is known.
+            .layer(middleware::from_fn_with_state(answers, hold_large_answers))
             .layer(middleware::from_fn_with_state(
                 Auth {
                     authenticate: self.modules.identity.authenticate.clone(),
@@ -315,15 +322,21 @@ fn cors(origins: Vec<HeaderValue>) -> Option<CorsLayer> {
 /// not tell, as a query comes in one as well. It then reads from the writers
 /// itself, every operation of its batch included.
 async fn graphql(
-    State(schema): State<AppSchema>,
+    State((schema, answers)): State<(AppSchema, LargeAnswers)>,
     CurrentActor(actor): CurrentActor,
     follows: Option<Extension<Follows>>,
     web::Bytes(body): web::Bytes,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let mut operations = read_operations(&body).await?;
     let from_writer = holds_mutation(&mut operations)
         && follows.is_some_and(|Extension(follows)| follows.writes(&actor));
-    let execution = schema.execute_batch(operations.data(actor).data(CostlyCalls::default()));
+    // Kept until the answer is JSON, which `hold_large_answers` counts.
+    let size = AnswerSize::new(&answers, &actor);
+    let operations = operations
+        .data(actor)
+        .data(CostlyCalls::default())
+        .data(size.clone());
+    let execution = schema.execute_batch(operations);
     let response: GraphQLResponse = if from_writer {
         reading_from_writer(execution).await
     } else {
@@ -335,5 +348,6 @@ async fn graphql(
     Ok((
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         response,
-    ))
+    )
+        .into_response())
 }

@@ -11,7 +11,7 @@ use axum::{
 use http_body_util::Channel;
 use serde_json::json;
 
-use crate::support::{TestApp, TestResponse};
+use crate::support::{TestApp, TestResponse, bearer};
 
 /// Checks that `response` is a problem with `status` and `code`, that says
 /// which request it answers.
@@ -125,4 +125,44 @@ async fn a_request_that_runs_out_of_time_is_a_problem() {
                 .as_ref(),
         );
     }
+}
+
+/// Large ones, that is, which take the server's memory until then.
+#[tokio::test]
+async fn answers_that_a_caller_has_not_taken_leave_less_room_for_their_next() {
+    let app = TestApp::with_openapi().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let large = "/api/openapi.json";
+    let headers = [(header::AUTHORIZATION, bearer(&ada))];
+    let ask = async || {
+        let answer = app.send_unread(Method::GET, large, Body::empty(), &headers);
+        answer.await
+    };
+
+    let mut untaken = Vec::new();
+    // 16 MiB, in answers of more than 100 KB.
+    for _ in 0..160 {
+        let answer = ask().await;
+        if answer.status() != StatusCode::OK {
+            break;
+        }
+        untaken.push(answer);
+    }
+
+    let refused = app.get_as(&ada, large).await;
+    assert_problem(
+        &refused,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "request.at_capacity",
+    );
+    assert_eq!(refused.headers[header::RETRY_AFTER], "5");
+    let small = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(small.status, StatusCode::OK, "a small one needs no room");
+    let bobs = app.get_as(&bob, large).await;
+    assert_eq!(bobs.status, StatusCode::OK, "the others have their own");
+
+    // She takes one of them.
+    untaken.pop();
+    assert_eq!(ask().await.status(), StatusCode::OK);
 }

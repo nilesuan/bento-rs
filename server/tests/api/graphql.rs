@@ -748,6 +748,32 @@ async fn a_request_asks_for_up_to_fifty_fields_of_query_and_mutation() {
     );
 }
 
+/// Each item of a list has every field that is asked of it, under each of the
+/// names that it is asked for by: the second answer would hold hundreds of
+/// thousands of values, for a query of 13 KB.
+#[tokio::test]
+async fn an_operation_whose_answer_would_take_too_much_memory_fails() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("root@example.com").await;
+    let documents = |names: usize| {
+        let named: String = (0..names).map(|i| format!("d{i}: document ")).collect();
+        format!("{{ policies {{ {named} }} }}")
+    };
+
+    let some = app.graphql_as(&admin, &documents(10), json!({})).await;
+    let many = app.graphql_as(&admin, &documents(900), json!({})).await;
+
+    assert_eq!(some["errors"], Value::Null);
+    let last = &some["data"]["policies"][0]["d9"];
+    assert!(last["Statement"].is_array(), "{last}");
+    assert_eq!(many["data"], Value::Null);
+    let errors = many["errors"].as_array().expect("there is one");
+    assert_eq!(errors.len(), 1);
+    let error = &errors[0]["extensions"];
+    assert_eq!(error["code"], "BAD_USER_INPUT");
+    assert_eq!(error["reason"], "graphql.answer_too_large");
+}
+
 #[tokio::test]
 async fn a_body_over_64_kib_is_refused_unread() {
     let app = TestApp::in_memory().await;
