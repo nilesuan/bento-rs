@@ -131,9 +131,19 @@ async fn a_request_that_runs_out_of_time_is_a_problem() {
 #[tokio::test]
 async fn answers_that_a_caller_has_not_taken_leave_less_room_for_their_next() {
     let app = TestApp::with_openapi().await;
-    let ada = app.sign_up("ada@example.com").await;
-    let bob = app.sign_up("bob@example.com").await;
-    let large = "/api/openapi.json";
+    let ada = app.admin("ada@example.com").await;
+    let bob = app.admin("bob@example.com").await;
+    // Each policy takes as much as one may, almost.
+    let resource = format!("urn:bento::access:policy/{}", "x".repeat(16_000));
+    let statement =
+        json!({ "Effect": "Allow", "Action": "access:GetPolicy", "Resource": resource });
+    for n in 0..32 {
+        let policy = format!("/api/v1/policies/long-{n}");
+        let document = json!({ "document": { "Statement": statement } });
+        let put = app.put_json_as(&ada, &policy, document).await;
+        assert_eq!(put.status, StatusCode::OK, "{put:?}");
+    }
+    let large = "/api/v1/policies";
     let headers = [(header::AUTHORIZATION, bearer(&ada))];
     let ask = async || {
         let answer = app.send_unread(Method::GET, large, Body::empty(), &headers);
@@ -141,8 +151,8 @@ async fn answers_that_a_caller_has_not_taken_leave_less_room_for_their_next() {
     };
 
     let mut untaken = Vec::new();
-    // 16 MiB, in answers of more than 100 KB.
-    for _ in 0..160 {
+    // 16 MiB, in answers of more than half a MB.
+    for _ in 0..40 {
         let answer = ask().await;
         if answer.status() != StatusCode::OK {
             break;
@@ -153,14 +163,21 @@ async fn answers_that_a_caller_has_not_taken_leave_less_room_for_their_next() {
     let refused = app.get_as(&ada, large).await;
     assert_problem(
         &refused,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "request.at_capacity",
+        StatusCode::TOO_MANY_REQUESTS,
+        "request.too_many_large_answers",
     );
     assert_eq!(refused.headers[header::RETRY_AFTER], "5");
-    let small = app.get_as(&ada, "/api/v1/users/me").await;
-    assert_eq!(small.status, StatusCode::OK, "a small one needs no room");
-    let bobs = app.get_as(&bob, large).await;
-    assert_eq!(bobs.status, StatusCode::OK, "the others have their own");
+    for (caller, path) in [
+        // A small one needs no room.
+        (&ada, "/api/v1/users/me"),
+        // Nor does one that is the same for all, which the server keeps anyway.
+        (&ada, "/api/openapi.json"),
+        // The others have their own.
+        (&bob, large),
+    ] {
+        let answer = app.get_as(caller, path).await;
+        assert_eq!(answer.status, StatusCode::OK, "{path}");
+    }
 
     // She takes one of them.
     untaken.pop();

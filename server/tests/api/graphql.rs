@@ -769,9 +769,47 @@ async fn an_operation_whose_answer_would_take_too_much_memory_fails() {
     assert_eq!(many["data"], Value::Null);
     let errors = many["errors"].as_array().expect("there is one");
     assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["path"], json!(["policies"]));
     let error = &errors[0]["extensions"];
     assert_eq!(error["code"], "BAD_USER_INPUT");
     assert_eq!(error["reason"], "graphql.answer_too_large");
+}
+
+/// Its caller has to know, or would make it again.
+#[tokio::test]
+async fn a_change_whose_answer_is_too_large_is_saved_and_said_to_be() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("root@example.com").await;
+    let resource = format!("urn:bento::access:policy/{}", "x".repeat(16_000));
+    let statement =
+        json!({ "Effect": "Allow", "Action": "access:GetPolicy", "Resource": resource });
+    let named: String = (0..600).map(|i| format!("d{i}: document ")).collect();
+    let mutation = format!(
+        r#"mutation($document: JSON!) {{
+            a: putPolicy(name: "a", input: {{ document: $document }}) {{ {named} }}
+            b: putPolicy(name: "b", input: {{ document: $document }}) {{ name }}
+        }}"#
+    );
+
+    let document = json!({ "document": { "Statement": statement } });
+    let answer = app.graphql_as(&admin, &mutation, document).await;
+
+    let errors = answer["errors"].as_array().expect("there are two");
+    assert_eq!(errors.len(), 2);
+    for (error, path, reason, status) in [
+        (&errors[0], "a", "graphql.answer_left_out", StatusCode::OK),
+        (
+            &errors[1],
+            "b",
+            "graphql.answer_too_large",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        assert_eq!(error["path"], json!([path]));
+        assert_eq!(error["extensions"]["reason"], reason);
+        let policy = format!("/api/v1/policies/{path}");
+        assert_eq!(app.get_as(&admin, &policy).await.status, status, "{path}");
+    }
 }
 
 #[tokio::test]

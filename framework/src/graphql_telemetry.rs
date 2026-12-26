@@ -244,7 +244,8 @@ fn failure(errors: &[ServerError]) -> Option<&str> {
 
 /// Whether the server is what failed: over REST, a 5xx.
 fn is_the_servers(error: &ServerError) -> bool {
-    extension(error, "code") == Some("INTERNAL_SERVER_ERROR")
+    let code = extension(error, "code");
+    matches!(code, Some("INTERNAL_SERVER_ERROR" | "SERVICE_UNAVAILABLE"))
 }
 
 /// The text that `error`'s extensions give `key`.
@@ -259,7 +260,7 @@ fn extension<'a>(error: &'a ServerError, key: &str) -> Option<&'a str> {
 mod tests {
     use std::time::Duration;
 
-    use async_graphql::{EmptySubscription, Object, Schema};
+    use async_graphql::{EmptySubscription, Error, ErrorExtensions as _, Object, Schema};
     use kernel::{Actor, AppError};
     use opentelemetry::{
         metrics::MeterProvider as _,
@@ -431,6 +432,14 @@ mod tests {
             Err(disk_full())
         }
 
+        /// As one whose answer finds no room.
+        async fn full(&self) -> async_graphql::Result<Option<bool>> {
+            Err(Error::new("no room").extend_with(|_, more| {
+                more.set("code", "SERVICE_UNAVAILABLE");
+                more.set("reason", "request.at_capacity");
+            }))
+        }
+
         /// Fails too, but async-graphql answers `null` for it, and hands its
         /// error to the operation alone.
         async fn broken_inside(&self) -> Option<async_graphql::Result<bool>> {
@@ -552,6 +561,7 @@ mod tests {
             ("{ missing }", "tests.not_found", false),
             ("{ broken }", "internal", true),
             ("{ brokenInside }", "internal", true),
+            ("{ full }", "request.at_capacity", true),
             // What the caller got wrong does not hide what the server did.
             ("{ missing broken }", "internal", true),
             // async-graphql's own errors have no code.
@@ -583,7 +593,7 @@ mod tests {
                     .events
                     .iter()
                     .any(|event| event.name == "internal error"),
-                by_the_server,
+                code == "internal",
                 "{query}: {:?}",
                 operation.events
             );

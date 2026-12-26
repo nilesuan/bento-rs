@@ -27,7 +27,7 @@ use crate::{
     auth::{self, Auth, ClientIp},
     build_schema, graphiql,
     graphql::{holds_mutation, read_operations},
-    large_answers::{AnswerSize, LargeAnswers, hold_large_answers},
+    large_answers::{LargeAnswers, hold_large_answers},
     observability::{self, HttpMetrics},
     openapi::{self, OPENAPI_PATH, openapi_json},
     rate_limits::{self, RequestLimits},
@@ -330,12 +330,8 @@ async fn graphql(
     let mut operations = read_operations(&body).await?;
     let from_writer = holds_mutation(&mut operations)
         && follows.is_some_and(|Extension(follows)| follows.writes(&actor));
-    // Kept until the answer is JSON, which `hold_large_answers` counts.
-    let size = AnswerSize::new(&answers, &actor);
-    let operations = operations
-        .data(actor)
-        .data(CostlyCalls::default())
-        .data(size.clone());
+    let sizes = answers.measure(&actor, &mut operations);
+    let operations = operations.data(actor).data(CostlyCalls::default());
     let execution = schema.execute_batch(operations);
     let response: GraphQLResponse = if from_writer {
         reading_from_writer(execution).await
@@ -345,9 +341,6 @@ async fn graphql(
     .into();
     // Each answer is the caller's own, and some carry tokens or a new
     // client secret: no cache may keep one, as over REST.
-    Ok((
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        response,
-    )
-        .into_response())
+    let no_store = [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
+    Ok((no_store, Extension(sizes), response).into_response())
 }
