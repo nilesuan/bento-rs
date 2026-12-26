@@ -145,11 +145,13 @@ The default branch ruleset requires each check from Commit, Secrets and Pull req
 
 If your branch predates #115, merge `main` into it or rebase it onto `main`. For a branch in this repository, push again: the next Commit run reports the Dependencies check, even if it skips the job because no package is affected. Pushing to a fork does not run Commit in this repository. For a pull request from a fork, a maintainer must read the change, its workflows first, before pushing its commits to a branch here to run Commit ([build and deployment](product/build-and-deployment.md#build-and-verification)).
 
-Each push checks what its branch has changed since it left `main`, so the checks of a pull request's last commit cover the whole pull request. What CI checks, by change, is below. `cargo xtask affected` chooses it, but for the first row, which the workflows see to themselves: such a change could have xtask choose anything.
+Each push checks what its branch has changed since it left `main`, so the checks of a pull request's last commit cover the whole pull request. What CI checks, by change, is below. `cargo xtask affected` chooses it, but for the first row, which the workflows see to themselves: such a change could have xtask choose anything. A push also runs `commit.yml` as its branch has it. So when `main` has changed that file since a branch with such a change left it, What the pull request changes fails: merge `main` into the branch, and push it.
+
+A pull request into another branch is checked as merged into that one, for all that it brings into `main`. Once it goes into `main`, merge `main` into it and push, so that its checks run on what `main` gets.
 
 | A change to | Each push checks | A pull request adds the integration tests of | Image and minimum Rust version, on a pull request |
 | --- | --- | --- | --- |
-| What xtask is built from: `xtask/`, the root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/` or `.gitattributes` ([ADR 0141](adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md)) | Everything | Every integration | Checked |
+| What xtask is built from: `xtask/`, the root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `.gitattributes` or a committed `target/` ([ADR 0141](adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md)) | Everything | Every integration | Checked |
 | A module's domain, such as `modules/users/domain/src/` | That crate, the crates built from it, `framework` if it wires the module, `server` and `xtask` | The integrations whose tests are built from it: the users module's Postgres tests | Skipped |
 | A use case, such as `modules/users/application/src/` | The same | None: no test that needs a service is built from it | Skipped |
 | An adapter named after its integration, such as `modules/jobs/infrastructure/src/rabbitmq.rs`, or a module's migrations | The same | That integration alone, in the crates the change reaches: RabbitMQ's tests in `jobs-infrastructure` | Skipped |

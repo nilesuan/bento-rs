@@ -41,8 +41,10 @@ jobs:
   # version must be checked again. Called from ci.yml, everything.
   #
   # As in commit.yml, xtask is asked only while the change leaves all that
-  # it is built from as the base has it, and everything is checked
-  # otherwise; and the job restores no cache (ADR 0141).
+  # it is built from as main has it, and everything is checked otherwise;
+  # and the job restores no cache (ADR 0141). The change is what the pull
+  # request brings into main, whichever branch it is into: one that is
+  # pointed at main later keeps the checks that it has.
   #
   # The other jobs are skipped when they have nothing to check, and a
   # skipped job counts as passed. Require this job too, so that a pull
@@ -62,9 +64,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # A pull request is checked out as its merge into the base branch,
-          # whose first parent is the base: those two commits hold the change.
-          fetch-depth: 2
+          # Every branch and its history, to find where this one left main.
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -72,15 +73,20 @@ jobs:
       # Prints `packages`, `all`, `image`, `msrv` and `fuzz`, and
       # `integrations`, `services` and `runs`, which select the integration
       # tests, and explains them in the log. `xtask` lists all that xtask is
-      # built from. A test holds this script to its word, and what it prints
-      # for everything to what xtask does (xtask/tests/selector.rs).
+      # built from, as in commit.yml. A test holds this script to its word,
+      # and what it prints for everything to what xtask does
+      # (xtask/tests/selector.rs).
+      #
+      # A push is checked by the commit.yml that its branch has. So a pull
+      # request that changes what xtask is built from must have main's: in
+      # that of a branch that left main earlier, its own xtask may choose.
       - name: Find what the change calls for
         id: affected
         env:
           ALL: ${{ inputs.all }}
-          BASE: HEAD^1
+          BASE: refs/remotes/origin/${{ github.event.repository.default_branch }}
         run: |
-          xtask=(.cargo .gitattributes Cargo.lock Cargo.toml rust-toolchain rust-toolchain.toml xtask)
+          xtask=(.cargo .gitattributes Cargo.lock Cargo.toml rust-toolchain rust-toolchain.toml target xtask)
           if [ "$ALL" != true ] && git diff --quiet "$BASE...HEAD" -- "${xtask[@]}"; then
             cargo --locked xtask affected --base "$BASE" --github >> "$GITHUB_OUTPUT"
           else
@@ -97,6 +103,10 @@ jobs:
           --workspace|
           END_OF_RUNS
           END_OF_EVERYTHING
+            if [ "$GITHUB_EVENT_NAME" = pull_request ] && ! git diff --quiet "HEAD^2...$BASE" -- .github/workflows/commit.yml; then
+              echo "::error::main has changed commit.yml since this branch left it, so the branch's pushes ran the older one. Merge main into the branch, and push it."
+              exit 1
+            fi
           fi
 
   # The second layer of the pyramid: the tests that need a service, which
@@ -395,7 +405,7 @@ jobs:
                 echo "Started by hand on $GITHUB_REF_NAME: no change to compare."
                 exit 0
               fi
-              base=$(git merge-base "origin/$DEFAULT_BRANCH" HEAD)
+              base=$(git merge-base "refs/remotes/origin/$DEFAULT_BRANCH" HEAD)
               ;;
           esac
           # A base the clone does not hold, after a rewrite, fails.

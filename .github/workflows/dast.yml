@@ -48,7 +48,7 @@ jobs:
   # to the toolchain, to a workflow, or to .github/dast/. Outside a pull
   # request, always, and on one that changes what xtask is built from: as in
   # commit.yml, xtask is asked only while the change leaves all of that as
-  # the base has it, and the job restores no cache (ADR 0141).
+  # main has it, and the job restores no cache (ADR 0141).
   scope:
     name: DAST scope
     runs-on: ubuntu-latest
@@ -58,9 +58,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request'
         with:
-          # A pull request is checked out as its merge into the base branch,
-          # whose first parent is the base: those two commits hold the change.
-          fetch-depth: 2
+          # Every branch and its history, to find where this one left main.
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: github.event_name == 'pull_request'
@@ -71,9 +70,9 @@ jobs:
       - name: Find whether the server is affected
         id: affected
         env:
-          BASE: HEAD^1
+          BASE: refs/remotes/origin/${{ github.event.repository.default_branch }}
         run: |
-          xtask=(.cargo .gitattributes Cargo.lock Cargo.toml rust-toolchain rust-toolchain.toml xtask)
+          xtask=(.cargo .gitattributes Cargo.lock Cargo.toml rust-toolchain rust-toolchain.toml target xtask)
           if [ "$GITHUB_EVENT_NAME" != pull_request ] || ! git diff --quiet "$BASE...HEAD" -- "${xtask[@]}"; then
             echo "Not a pull request, or one that touches what xtask is built from: the server is scanned."
             echo "server=true" >> "$GITHUB_OUTPUT"
@@ -85,7 +84,7 @@ jobs:
             *) server=false ;;
           esac
           # xtask gives the scans' own settings to no package.
-          if [ -n "$(git diff --name-only "$BASE" HEAD -- .github/dast)" ]; then
+          if ! git diff --quiet "$BASE...HEAD" -- .github/dast; then
             server=true
           fi
           echo "Packages: ${packages:-none}; the server is affected: $server"

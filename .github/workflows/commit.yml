@@ -50,7 +50,9 @@ jobs:
   # asked only while the branch leaves all that it is built from as main has
   # it, and every package is checked otherwise: no change chooses its own
   # checks (ADR 0141). Nor does this job restore a cache, which an earlier
-  # push of the branch could have saved with an xtask of its own in it.
+  # push of the branch could have saved with an xtask of its own in it. And
+  # main is named in full, `refs/remotes/origin/main`: git takes a branch or
+  # a tag that is called `origin/main` for `origin/main`.
   #
   # The other jobs are skipped when they have nothing to check, and a
   # skipped job counts as passed. Require this job too, so that a branch
@@ -74,15 +76,16 @@ jobs:
           toolchain: stable
       # Prints `packages` (`--workspace`, or `-p <package>` for each
       # affected one, or nothing), `all` and `generators`, and explains them
-      # in the log. `xtask` lists all that xtask is built from. A test holds
-      # this script to its word (xtask/tests/selector.rs).
+      # in the log. `xtask` lists all that xtask is built from, and `target`,
+      # where Cargo would find it built. A test holds this script to its word
+      # (xtask/tests/selector.rs).
       - name: Find what the change can affect
         id: affected
         env:
           ALL: ${{ inputs.all }}
-          BASE: origin/${{ github.event.repository.default_branch }}
+          BASE: refs/remotes/origin/${{ github.event.repository.default_branch }}
         run: |
-          xtask=(.cargo .gitattributes Cargo.lock Cargo.toml rust-toolchain rust-toolchain.toml xtask)
+          xtask=(.cargo .gitattributes Cargo.lock Cargo.toml rust-toolchain rust-toolchain.toml target xtask)
           if [ "$ALL" != true ] && git diff --quiet "$BASE...HEAD" -- "${xtask[@]}"; then
             cargo --locked xtask affected --base "$BASE" --github >> "$GITHUB_OUTPUT"
           else
@@ -292,7 +295,7 @@ jobs:
           if [ "$ALL" != true ]; then
             # A push to a branch: what it adds and edits since it left the
             # default branch.
-            cargo --locked xtask migrations --base "origin/$DEFAULT_BRANCH"
+            cargo --locked xtask migrations --base "refs/remotes/origin/$DEFAULT_BRANCH"
           else
             # A run of ci.yml: every migration, and the history.
             cargo --locked xtask migrations --all
@@ -310,7 +313,7 @@ jobs:
             elif [ "$GITHUB_REF_TYPE" = branch ] && [ "$GITHUB_REF_NAME" != "$DEFAULT_BRANCH" ]; then
               # Started by hand on another branch, it is compared as each
               # push of that branch is.
-              cargo --locked xtask migrations --base "origin/$DEFAULT_BRANCH"
+              cargo --locked xtask migrations --base "refs/remotes/origin/$DEFAULT_BRANCH"
             fi
             # Started by hand on the default branch or a tag, it has no
             # push to compare with, so a release takes only a push run for

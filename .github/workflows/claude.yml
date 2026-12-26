@@ -34,11 +34,11 @@ jobs:
       id-token: write
       actions: read # Required for Claude to read CI results on PRs
     steps:
-      # No token stays on disk. The action signs in to git with one of its
-      # own before Claude starts, but fetches the branch that it works on
-      # before that, which needs none in a public repository. In a private
-      # one, set `persist-credentials: true`: this job's token can only read
-      # (ADR 0141).
+      # This job's token does not stay on disk. The action signs in to git
+      # with one of its own, which does, before Claude starts, but fetches
+      # the branch that Claude works on before that, which needs none in a
+      # public repository. In a private one, set `persist-credentials: true`:
+      # this job's token can only read (ADR 0141).
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -20,9 +20,16 @@
 //! The check reads the workflows line by line, in the block style that
 //! [`crate::workflows`] requires where a job or a step may be: one key a
 //! line. It looks at each step whose `uses:` names an image under
-//! [`IMAGES`]. A token is any `secret` or `token` in the step's `with:`, or
-//! in the `env:` of the step, of its job or of the workflow, whatever the
-//! word around it, and an alias there may hold one. The script is run when the step's `with:` holds `entrypoint: python3`, and
+//! [`IMAGES`], and refuses ClusterFuzzLite's own [`ACTIONS`], since what they
+//! give an image does not show in the workflow.
+//!
+//! A token is any `secret` or `token` in the step's `with:`, or in the `env:`
+//! of the step, of its job or of the workflow, whatever the word around it.
+//! All of the `github` context holds one too, and an alias may. What an
+//! earlier step of the job writes to `$GITHUB_ENV`, or runs an image with
+//! itself, the check does not see: that is left to review.
+//!
+//! The script is run when the step's `with:` holds `entrypoint: python3`, and
 //! `args:`, a folded block, that run the script and then the image's
 //! entrypoint, which [`ENTRYPOINTS`] names; and when one of those `env:`
 //! holds the script. The script is a literal block, `|`, the same wherever a
@@ -34,6 +41,10 @@ use crate::workflows::{self, WORKFLOWS};
 
 /// The images of ClusterFuzzLite, as a step's `uses:` names them.
 pub const IMAGES: &str = "docker://gcr.io/oss-fuzz-base/clusterfuzzlite-";
+
+/// ClusterFuzzLite's own actions, as a step's `uses:` names them, in lower
+/// case. Each runs one of the images.
+pub const ACTIONS: &str = "google/clusterfuzzlite/";
 
 /// Each image of ClusterFuzzLite that a step may run, by its name after
 /// [`IMAGES`], with the entrypoint that the image's config names.
@@ -132,6 +143,16 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
             }
             if key == "uses" && unquoted(value).starts_with(IMAGES) {
                 found.extend(step(path, &raw, &lines, at, unquoted(value), reviewed));
+            }
+            if key == "uses" && unquoted(value).to_ascii_lowercase().starts_with(ACTIONS) {
+                found.push(format!(
+                    "{path}:{number}: the step runs `{action}`, an action of ClusterFuzzLite's. \
+                     It runs an image by a tag, which can move, and what it gives that image, \
+                     such as the job's token, does not show here. Run the image itself, by its \
+                     digest, as the Fuzzing job of pull-request.yml does (ADR 0141).",
+                    number = line.number,
+                    action = unquoted(value),
+                ));
             }
         }
     }
@@ -346,19 +367,28 @@ fn variable<'a>(lines: &[Line<'a>], environments: &[usize], name: &str) -> Optio
 }
 
 /// The number of the first line, in the value of the key on line `at`, that
-/// gives a token, or an alias, which the check does not follow; and which of
-/// the two it gives. A token is what the line calls a secret or a token, in a
-/// name, an expression or a script.
+/// gives a token, or what may hold one; and which of them it gives. A token is
+/// what the line calls a secret or a token, in a name, an expression or a
+/// script.
 fn token(lines: &[Line], at: usize) -> Option<(usize, &'static str)> {
     let column = key_column(lines[at]);
+    // Whether the lines so far leave an expression open: `${{ … }}`.
+    let mut open = false;
     lines[at..]
         .iter()
         .enumerate()
         .take_while(|(after, line)| *after == 0 || line.indent > column)
         .find_map(|(_, line)| {
             let text = line.text.to_ascii_lowercase();
+            let (starts, ends) = (text.rfind("${{"), text.rfind("}}"));
+            let in_an_expression = open || starts.is_some();
+            if starts.or(ends).is_some() {
+                open = starts > ends;
+            }
             if text.contains("secret") || text.contains("token") {
                 Some((line.number, "a token"))
+            } else if in_an_expression && names_all_of_github(&text) {
+                Some((line.number, "all of `github`, which holds the job's token"))
             } else if text
                 .split_once(": ")
                 .is_some_and(|(_, value)| value.trim_start().starts_with('*'))
@@ -368,6 +398,27 @@ fn token(lines: &[Line], at: usize) -> Option<(usize, &'static str)> {
                 None
             }
         })
+}
+
+/// Whether `text`, a line of an expression in lower case, holds the context
+/// `github` with no `.<name>` after it: all of it, or an index into it, which
+/// the check does not follow.
+fn names_all_of_github(text: &str) -> bool {
+    const GITHUB: &str = "github";
+    // Of a longer name, an address or a path.
+    let more = |character: char| {
+        character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.' | '/')
+    };
+    text.match_indices(GITHUB).any(|(at, _)| {
+        let after = &text[at + GITHUB.len()..];
+        let one_name = after
+            .trim_start()
+            .strip_prefix('.')
+            .is_some_and(|name| name.trim_start().starts_with(more));
+        !(text[..at].ends_with(more)
+            || after.starts_with(|next| next != '.' && more(next))
+            || one_name)
+    })
 }
 
 /// A line that holds more than blanks and a comment: its number, from 1,
@@ -766,6 +817,72 @@ mod tests {
                 found[0].contains("gives it an alias, `*`, which may hold a token."),
                 "{text}\n{found:?}"
             );
+        }
+    }
+
+    #[test]
+    fn all_of_github_holds_the_token_and_one_name_of_it_does_not() {
+        let clean = pull_request("on: pull_request", "      CFL_PLATFORM: standalone\n");
+        let with = |value: &str| clean.clone() + "          GIVEN: " + value + "\n";
+        for all in [
+            "${{ toJSON(github) }}",
+            "${{ toJson( GitHub ) }}",
+            "${{ join(github.*, ' ') }}",
+            "${{ github[format('to{0}en', 'k')] }}",
+            "${{ github.sha }} ${{ tojson(github)}}",
+            "${{ github }}",
+            ">-\n            ${{ toJSON(\n            github\n            ) }}",
+            ">-\n            ${{ github.sha }}\n            ${{ toJSON(github) }}",
+        ] {
+            let text = with(all);
+            let found = check_one(&text);
+            assert_eq!(found.len(), 1, "{text}\n{found:?}");
+            assert!(
+                found[0].contains("gives it all of `github`, which holds the job's token."),
+                "{text}\n{found:?}"
+            );
+        }
+        for one in [
+            "github",
+            "'github'",
+            "${{ github.sha }}",
+            "${{ github . sha }}",
+            "${{ github.event.pull_request.head.sha || github.sha }}",
+            "https://github.com/${{ github.repository }}",
+            "https://api.github.com/x",
+            "/github/workspace",
+            "Runs on GitHub, all of it",
+            ">-\n            ${{ github.sha }}\n            GitHub's own",
+            "${{ vars.GITHUB_URL }}/github/x",
+        ] {
+            let text = with(one);
+            assert_eq!(check_one(&text), Vec::<String>::new(), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_action_of_clusterfuzzlites_is_refused() {
+        let commit = "c".repeat(40);
+        for action in [
+            format!("google/clusterfuzzlite/actions/run_fuzzers@{commit}"),
+            "Google/ClusterFuzzLite/actions/build_fuzzers@v1".to_owned(),
+        ] {
+            // Whatever starts the workflow: the image's tag can move.
+            for on in ["push", "schedule"] {
+                let text = format!(
+                    "on: {on}\njobs:\n  a:\n    steps:\n      - uses: \"{action}\"\n        \
+                     with:\n          language: rust\n"
+                );
+                let found = check_one(&text);
+                assert_eq!(found.len(), 1, "{text}\n{found:?}");
+                assert!(
+                    found[0].starts_with(&format!(
+                        ".github/workflows/fuzz.yml:5: the step runs `{action}`, an action of \
+                         ClusterFuzzLite's."
+                    )),
+                    "{text}\n{found:?}"
+                );
+            }
         }
     }
 
