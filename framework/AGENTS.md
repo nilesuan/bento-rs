@@ -15,7 +15,8 @@ src/modules.rs         which adapter implements each port of Bento's modules (Pr
 src/bridges/           one module's port, answered with another module's contract
 src/app.rs             HTTP router, middleware, and GET /api/openapi.json
 src/serve.rs           HTTP/1 only: the accept loop, each connection's timeouts, the connection cap and the graceful drain (ADR 0098, ADR 0123)
-src/timed_writes.rs    a connection's stream, whose writes fail once its client takes nothing for a while (APP_WRITE_TIMEOUT_SECS, ADR 0147)
+src/timed_writes.rs    a connection's stream, whose writes fail once its client takes nothing for a while (APP_WRITE_TIMEOUT_SECS, ADR 0147),
+                       and wait until the kernel has room for more, so that it holds 0.25 MiB at most (ADR 0152)
 src/closing.rs         a connection's end, once its client has its answers (ADR 0152), and could take the last while it still sent (ADR 0149)
 src/unread.rs          a request's body, which tells whether its client is still sending as it is answered (ADR 0149)
 src/openapi.rs         the REST API's OpenAPI document, from every module's routes (ADR 0078)

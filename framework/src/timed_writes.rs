@@ -14,6 +14,12 @@ use tokio::{
     time::{Sleep, sleep},
 };
 
+/// The most that one write gives the kernel.
+const PIECE: usize = 128 * 1024;
+
+/// Waits until a stream has room for a piece more.
+type Room<S> = fn(&S, &mut Context<'_>) -> Poll<io::Result<()>>;
+
 /// A stream whose writes fail once they have waited for `limit` without its
 /// client taking anything ([ADR 0147]).
 ///
@@ -40,6 +46,8 @@ pub struct TimedWrites<S> {
     time_is_up: bool,
     /// How many bytes were written, in all.
     written: usize,
+    /// Asked before each write, which is a piece at most.
+    room: Room<S>,
     /// Called as the connection ends, for what the kernel still holds of it.
     leave: fn(&S, Option<Duration>),
     /// Gets the stream then.
@@ -66,7 +74,12 @@ impl TimedWrites<TcpStream> {
         limit: Option<Duration>,
     ) -> (Self, oneshot::Receiver<Left<TcpStream>>) {
         kernel::hold_little(&stream);
-        Self::new(stream, limit, kernel::give_up_on_the_rest)
+        Self::new(
+            stream,
+            limit,
+            kernel::poll_room,
+            kernel::give_up_on_the_rest,
+        )
     }
 }
 
@@ -81,6 +94,7 @@ impl<S> TimedWrites<S> {
     fn new(
         stream: S,
         limit: Option<Duration>,
+        room: Room<S>,
         leave: fn(&S, Option<Duration>),
     ) -> (Self, oneshot::Receiver<Left<S>>) {
         let (left, once_dropped) = oneshot::channel();
@@ -90,6 +104,7 @@ impl<S> TimedWrites<S> {
             waiting: None,
             time_is_up: false,
             written: 0,
+            room,
             leave,
             left: Some(left),
         };
@@ -150,15 +165,39 @@ impl<S: AsyncRead + Unpin> AsyncRead for TimedWrites<S> {
     }
 }
 
+impl<S: AsyncWrite + Unpin> TimedWrites<S> {
+    /// Writes the first piece of `contents`, once there is room for it.
+    fn poll_write_piece(
+        &mut self,
+        cx: &mut Context<'_>,
+        contents: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let room = self.room;
+        let mut stream = self.stream();
+        ready!(room(&stream, cx))?;
+        let mut length = 0;
+        let fit = contents.iter().take_while(|content| {
+            length += content.len();
+            length <= PIECE
+        });
+        let (fit, others) = contents.split_at(fit.count());
+        if fit.iter().all(|content| content.is_empty())
+            && let Some(first) = others.first()
+            && let Some((piece, _)) = first.split_at_checked(PIECE)
+        {
+            return stream.as_mut().poll_write(cx, piece);
+        }
+        stream.as_mut().poll_write_vectored(cx, fit)
+    }
+}
+
 impl<S: AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         content: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = self.get_mut();
-        let written = this.stream().poll_write(cx, content);
-        this.timed(cx, written)
+        self.poll_write_vectored(cx, &[IoSlice::new(content)])
     }
 
     fn poll_write_vectored(
@@ -167,7 +206,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
         contents: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let written = this.stream().poll_write_vectored(cx, contents);
+        let written = this.poll_write_piece(cx, contents);
         this.timed(cx, written)
     }
 
@@ -190,10 +229,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
 /// What the kernel holds of an answer for a client that does not take it.
 #[cfg(target_os = "linux")]
 pub mod kernel {
-    use std::{io, time::Duration};
+    use std::{
+        io,
+        task::{Context, Poll},
+        time::Duration,
+    };
 
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        io::retry_on_intr,
+    };
     use socket2::SockRef;
-    use tokio::net::TcpStream;
+    use tokio::{io::Interest, net::TcpStream};
+
+    use super::PIECE;
 
     /// About the most bytes of an answer that the kernel takes ahead of what it
     /// sends. Linux takes up to 4 MiB otherwise, for each client that does not
@@ -203,15 +252,57 @@ pub mod kernel {
     /// client that takes 200 KB within the limit is seen to take something.
     pub const MOST_UNSENT: u32 = 128 * 1024;
 
+    /// The most that the kernel holds of a client's answers, with what it has
+    /// sent and the client has not acknowledged ([ADR 0152]). Linux makes room
+    /// for more as a client takes more, up to 4 MiB, and one that stopped then
+    /// would leave as much. So one connection carries no more than this in a
+    /// round trip, which is plenty for a proxy next to the server.
+    ///
+    /// [ADR 0152]: ../../docs/adr/0152-count-a-connection-until-its-client-has-its-answers.md
+    pub const MOST_HELD: usize = 256 * 1024;
+
+    /// Linux has room for more while a third of this is free, so that a piece
+    /// more makes [`MOST_HELD`].
+    const SEND_BUFFER: usize = (MOST_HELD - PIECE) / 2 * 3;
+
     pub fn hold_little(stream: &TcpStream) {
-        log_failure(SockRef::from(stream).set_tcp_notsent_lowat(MOST_UNSENT));
+        let stream = SockRef::from(stream);
+        log_failure(stream.set_tcp_notsent_lowat(MOST_UNSENT));
+        // Linux doubles it, for what it keeps beside the bytes themselves.
+        log_failure(stream.set_send_buffer_size(SEND_BUFFER / 2));
     }
 
-    /// The server closes a connection once the kernel has the last of its
-    /// answers, and the kernel would go on offering that for minutes, beside
-    /// the connections that count. Not for an open connection: this clock does
-    /// not start again each time that a client takes a little, so it would end
-    /// some that read slowly but all the time.
+    /// Has [`poll_room`] wait until the client has taken all but the last 3 KB
+    /// or so. This makes the send buffer as small as it gets, 4,608 bytes, and
+    /// what is in it stays.
+    pub fn hold_no_more(stream: &TcpStream) {
+        log_failure(SockRef::from(stream).set_send_buffer_size(0));
+    }
+
+    /// Waits until the kernel says that it has room for more. It does not go
+    /// by that itself as it takes a write: it fills up a packet of which it has
+    /// sent a part, however much it holds. Without this, a client that took a
+    /// lot and then stopped left up to 1.7 MB behind this buffer.
+    pub fn poll_room(stream: &TcpStream, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let ask = || {
+            let mut asked = [PollFd::new(stream, PollFlags::OUT)];
+            match retry_on_intr(|| poll(&mut asked, Some(&Timespec::default())))? {
+                0 => Err(io::ErrorKind::WouldBlock.into()),
+                _ => Ok(()),
+            }
+        };
+        match stream.try_io(Interest::WRITABLE, ask) {
+            // The kernel tells tokio once it has, since it was asked.
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => stream.poll_write_ready(cx),
+            answer => Poll::Ready(answer),
+        }
+    }
+
+    /// The kernel may hold the last 3 KB or so once the server has closed a
+    /// connection, and more once the process has ended. It would go on offering
+    /// that for minutes, beside the connections that count. Not for an open
+    /// connection: this clock does not start again each time that a client
+    /// takes a little, so it would end some that read slowly but all the time.
     pub fn give_up_on_the_rest(stream: &TcpStream, limit: Option<Duration>) {
         log_failure(SockRef::from(stream).set_tcp_user_timeout(limit));
     }
@@ -223,14 +314,24 @@ pub mod kernel {
     }
 }
 
-/// Only Linux has the options.
+/// Only Linux has the options, and the rule by which it has room.
 #[cfg(not(target_os = "linux"))]
-mod kernel {
-    use std::time::Duration;
+pub mod kernel {
+    use std::{
+        io,
+        task::{Context, Poll},
+        time::Duration,
+    };
 
     use tokio::net::TcpStream;
 
     pub fn hold_little(_: &TcpStream) {}
+
+    pub fn hold_no_more(_: &TcpStream) {}
+
+    pub fn poll_room(stream: &TcpStream, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        stream.poll_write_ready(cx)
+    }
 
     pub fn give_up_on_the_rest(_: &TcpStream, _: Option<Duration>) {}
 }
@@ -254,7 +355,96 @@ mod tests {
     /// A connection that holds 16 bytes that its client has not taken.
     fn connection(limit: Option<Duration>) -> (Server, DuplexStream) {
         let (server, client) = duplex(16);
-        (TimedWrites::new(server, limit, |_, _| {}), client)
+        let room = |_: &DuplexStream, _: &mut Context<'_>| Poll::Ready(Ok(()));
+        (TimedWrites::new(server, limit, room, |_, _| {}), client)
+    }
+
+    /// A stream that takes whatever it is given, whether it has room or not.
+    #[derive(Default)]
+    struct Greedy {
+        has_room: bool,
+        taken: Vec<usize>,
+    }
+
+    impl AsyncWrite for Greedy {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            content: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.get_mut().taken.push(content.len());
+            Poll::Ready(Ok(content.len()))
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            contents: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let length = contents.iter().map(|content| content.len()).sum();
+            self.get_mut().taken.push(length);
+            Poll::Ready(Ok(length))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn greedy(has_room: bool) -> (TimedWrites<Greedy>, oneshot::Receiver<Left<Greedy>>) {
+        let stream = Greedy {
+            has_room,
+            ..Greedy::default()
+        };
+        let room = |stream: &Greedy, _: &mut Context<'_>| match stream.has_room {
+            true => Poll::Ready(Ok(())),
+            false => Poll::Pending,
+        };
+        TimedWrites::new(stream, Some(LIMIT), room, |_, _| {})
+    }
+
+    /// Linux takes more than it has room for.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_written_until_there_is_room_and_that_is_timed_too() {
+        let (mut connection, left) = greedy(false);
+        let started = Instant::now();
+
+        let written = timeout(LIMIT * 10, connection.write(&[7; 17])).await;
+
+        let err = written.expect("the write ends").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed(), LIMIT);
+        drop(connection);
+        assert!(left.await.expect("the stream").stream.taken.is_empty());
+    }
+
+    /// The first of these that fit in one, or a part of one that does not.
+    #[tokio::test]
+    async fn a_write_is_a_piece_at_most() {
+        const HALF: usize = PIECE / 2;
+        for (offered, taken) in [
+            (vec![100, HALF], 100 + HALF),
+            (vec![100, HALF, HALF, 100], 100 + HALF),
+            (vec![HALF, HALF, 1], PIECE),
+            (vec![PIECE], PIECE),
+            (vec![PIECE + 1, 100], PIECE),
+            (vec![0, PIECE + 1], PIECE),
+        ] {
+            let (mut connection, _left) = greedy(true);
+            let contents: Vec<Vec<u8>> = offered.iter().map(|&length| vec![7; length]).collect();
+            let contents: Vec<_> = contents
+                .iter()
+                .map(|content| IoSlice::new(content))
+                .collect();
+
+            let written = connection.write_vectored(&contents).await;
+
+            assert_eq!(written.expect("there is room"), taken, "of {offered:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -354,7 +544,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_client_that_took_nothing_for_the_limit_has_no_more_time() {
         let ((mut server, left), _client) = connection(Some(LIMIT));
-        server.write_all(&[7; 17]).await.expect_err("it waits");
+        let written = timeout(LIMIT * 10, server.write_all(&[7; 17])).await;
+        written.expect("the write ends").expect_err("it waits");
 
         drop(server);
 
@@ -362,18 +553,60 @@ mod tests {
         assert_eq!(left.limit, Some(Duration::ZERO));
     }
 
+    /// A connection that the server has accepted, and its client.
     #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn the_kernel_has_a_limit_of_its_own_only_once_the_connection_ends() {
-        use socket2::SockRef;
+    async fn accepted() -> (TimedWrites<TcpStream>, TcpStream) {
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
         let addr = listener.local_addr().expect("the bound address");
-        let (_client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
         let (stream, _) = accepted.expect("a connection");
-
         let (connection, _left) = TimedWrites::accepted(stream, Some(LIMIT));
+        (connection, client.expect("connects"))
+    }
+
+    /// It takes more than it has room for.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_write_waits_for_room_though_the_kernel_would_take_it() {
+        const A_MOMENT: Duration = Duration::from_millis(100);
+        let (mut connection, _client) = accepted().await;
+
+        while let Ok(written) = timeout(A_MOMENT, connection.write(&[7; 16 * 1024])).await {
+            written.expect("the client is there");
+        }
+
+        let stream = connection.stream.as_ref().expect("it is open");
+        let taken = socket2::SockRef::from(stream).send(b"more");
+        assert_eq!(taken.expect("the kernel takes it"), 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_kernel_makes_no_more_room_for_a_client_that_takes_a_lot() {
+        const A_LOT: usize = 8 * 1024 * 1024;
+        let (mut connection, mut client) = accepted().await;
+
+        let mut taken = vec![0; A_LOT];
+        let (sent, taken) = tokio::join!(
+            connection.write_all(&[7; A_LOT]),
+            client.read_exact(&mut taken)
+        );
+        sent.and(taken).expect("the client takes it");
+
+        let stream = connection.stream.as_ref().expect("the stream");
+        let room = socket2::SockRef::from(stream).send_buffer_size();
+        let room = room.expect("the option");
+        assert!(room <= kernel::MOST_HELD, "room for {room} bytes");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_kernel_has_a_limit_of_its_own_only_once_the_connection_ends() {
+        use socket2::SockRef;
+
+        let (connection, _client) = accepted().await;
 
         let socket = SockRef::from(connection.stream.as_ref().expect("the stream"));
         let handle = socket.try_clone().expect("a second handle");

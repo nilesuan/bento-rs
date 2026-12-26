@@ -156,9 +156,8 @@ pub struct HttpConfig {
     /// stops accepting new ones until one ends, so a flood of slow or idle
     /// connections cannot exhaust the process's memory or file descriptors.
     /// A deployment facing the internet without a proxy that limits
-    /// connections may need a higher value, and about 0.2 MiB of memory for
-    /// each, which the kernel holds for a client that reads nothing
-    /// ([ADR 0152]).
+    /// connections may need a higher value, and 0.25 MiB of memory for each,
+    /// the most that the kernel holds of one's answers ([ADR 0152]).
     ///
     /// [ADR 0152]: ../../../docs/adr/0152-count-a-connection-until-its-client-has-its-answers.md
     pub max_connections: NonZeroUsize,

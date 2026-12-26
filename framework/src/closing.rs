@@ -1,6 +1,6 @@
 //! The end of a connection, once the server has nothing more to say on it.
 
-use std::time::Duration;
+use std::{future::poll_fn, time::Duration};
 
 use socket2::SockRef;
 use tokio::{
@@ -9,7 +9,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use crate::timed_writes::Left;
+use crate::timed_writes::{Left, kernel};
 
 /// How long a client that is still sending has, at most, to take the answer
 /// that did not wait for that.
@@ -49,20 +49,10 @@ async fn close_within(left: Left<TcpStream>, to_be_heard: Option<Duration>) {
         written,
         limit,
     } = left;
-    let stream = if written > LITTLE {
-        writable_once_all_is_taken(stream)
-    } else {
-        // It cannot hold more, and to ask costs as much as a small request.
-        Ok(stream)
-    };
-    let Ok(stream) = stream else { return };
     let answer = async {
-        let taken = stream.writable();
-        let taken = match limit {
-            Some(limit) => timeout(limit, taken).await.is_ok(),
-            None => taken.await.is_ok(),
-        };
-        if taken {
+        // One on which no more was written cannot hold more, and to ask costs
+        // as much as a small request.
+        if written <= LITTLE || takes_its_answers(&stream, limit).await {
             // Tells the client that nothing more comes.
             let _ = SockRef::from(&stream).shutdown(std::net::Shutdown::Write);
         } else {
@@ -84,22 +74,15 @@ async fn close_within(left: Left<TcpStream>, to_be_heard: Option<Duration>) {
     tokio::join!(answer, rest_of_the_request);
 }
 
-/// The same stream, which the kernel calls writable from here on once the
-/// client has acknowledged all that was written, but for some 3 KB, and not
-/// before: it does so while a third of the send buffer is free, and this makes
-/// that as small as it gets, 4,608 bytes. What is in it stays.
-#[cfg(target_os = "linux")]
-fn writable_once_all_is_taken(stream: TcpStream) -> std::io::Result<TcpStream> {
-    SockRef::from(&stream).set_send_buffer_size(0)?;
-    // tokio still has it as writable from before, and asks the kernel anew only
-    // of a stream that it has not seen.
-    TcpStream::from_std(stream.into_std()?)
-}
-
-/// Other kernels go by other rules.
-#[cfg(not(target_os = "linux"))]
-fn writable_once_all_is_taken(stream: TcpStream) -> std::io::Result<TcpStream> {
-    Ok(stream)
+/// Whether the client has taken all that was written, but for the last 3 KB or
+/// so, before the limit is up.
+async fn takes_its_answers(stream: &TcpStream, limit: Option<Duration>) -> bool {
+    kernel::hold_no_more(stream);
+    let taken = poll_fn(|cx| kernel::poll_room(stream, cx));
+    match limit {
+        Some(limit) => timeout(limit, taken).await.is_ok(),
+        None => taken.await.is_ok(),
+    }
 }
 
 /// Until the client has closed its side.
@@ -122,7 +105,7 @@ async fn read_and_throw_away(stream: &TcpStream) {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::poll_fn, io::ErrorKind, pin::pin, task::Poll};
+    use std::{io::ErrorKind, pin::pin, task::Poll};
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},

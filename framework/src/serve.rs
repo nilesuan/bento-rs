@@ -106,8 +106,8 @@ pub struct ConnectionLimits {
     pub write_timeout: Option<Duration>,
     /// The most connections served at once (`APP_MAX_CONNECTIONS`): once this
     /// many run, no more are accepted until one ends. On Linux, one ends once
-    /// its client has taken its answers ([ADR 0152]), so this also limits what
-    /// the kernel holds for clients that read nothing, about 0.2 MiB each.
+    /// its client has taken its answers, of which the kernel holds 0.25 MiB at
+    /// most until then ([ADR 0152]), so this also limits what it holds in all.
     ///
     /// [ADR 0152]: ../../docs/adr/0152-count-a-connection-until-its-client-has-its-answers.md
     pub max_connections: NonZeroUsize,
@@ -240,10 +240,17 @@ pub async fn serve(
                 let watched = graceful.watch(connection.into_owned());
                 let head_timeout = limits.header_read_timeout;
                 let too_late = too_late.clone();
+                tokio::spawn(serve_connection(
+                    watched,
+                    first_request,
+                    head_timeout,
+                    too_late,
+                ));
+                // In a task of its own, so that it runs whatever ends that one,
+                // a handler that panics too.
                 open.spawn(async move {
-                    serve_connection(watched, first_request, head_timeout, too_late).await;
-                    // hyper is done with the connection, and its client may
-                    // not be.
+                    // hyper is done with the connection by then, and its
+                    // client may not be.
                     if let Ok(left) = left.await {
                         closing::close(left, still_sending.load(Ordering::Relaxed)).await;
                     }
@@ -952,13 +959,21 @@ mod tests {
             )
             .route("/idles", get(move || async move { all() }))
             .route("/breaks-off", get(breaks_off))
+            .route("/panics", get(panics))
+    }
+
+    /// Without the layer that turns a panic into an answer, hyper's own task
+    /// ends with it.
+    async fn panics() {
+        panic!("as this route does")
     }
 
     /// However hyper came to be done with it.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_connection_keeps_its_slot_until_its_client_has_the_answer() {
-        for path in ["/closes", "/idles", "/breaks-off"] {
+        let and_panics = "/idles HTTP/1.1\r\nHost: localhost\r\n\r\nGET /panics";
+        for path in ["/closes", "/idles", "/breaks-off", and_panics] {
             let limits = ConnectionLimits {
                 header_read_timeout: Some(Duration::from_millis(200)),
                 max_connections: ONE,
@@ -983,7 +998,7 @@ mod tests {
             assert!(answer.len() > WRITTEN_AT_ONCE, "{path}: it was cut off");
             let served = timeout(Duration::from_secs(4), next.read_to_string(&mut response)).await;
             served.expect("the slot is free").expect("no reset");
-            assert!(response.ends_with("ok"), "{path}: {response}");
+            assert!(response.ends_with("ok"), "{path}: another got no answer");
         }
     }
 

@@ -58,6 +58,7 @@ hyper-util.workspace = true
 opentelemetry.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -69,7 +70,7 @@ utoipa-axum.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-socket2.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 base64.workspace = true

@@ -241,7 +241,7 @@ impl<Modules: List> Bento<Modules> {
     /// body needs a time limit of its own: a client that never sends the rest
     /// would keep its connection, and hold the stop, for ever. So does one
     /// whose answer never ends, such as a stream of events: a client that has
-    /// stopped reading is noticed only once 128 KiB wait for it ([ADR 0147]).
+    /// stopped reading is noticed only once 64 KiB wait for it ([ADR 0147]).
     ///
     /// [ADR 0147]: ../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
     pub fn router(mut self, change: impl Fn(Router) -> Router + Send + Sync + 'static) -> Self {
