@@ -113,6 +113,10 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
   Nothing in the server changes. A project that has written policies with any of these reads them again.
 
+- **Three tests of sending email no longer fail by chance**: `a_temporary_failure_is_tried_again_and_names_no_one` and `a_permanent_failure_gives_the_email_up_and_kills_its_job`, in `modules/notifications/application/src/send_email.rs`, checked that the error a job reports, which names the email's random id, held `451`, the mail server's status, nowhere; and `once_the_provider_refuses_the_sender_no_other_email_is_tried_for_a_while` checked the same of `401` in an error that prints the wait before the next try, counted on the system clock. An id holds `451` about once in 300, and one failed so on `main`; a wait could hold `401` on a loaded machine. Each check now looks for the status as a number of its own, with a new helper, `holds_number`, beside the address as before, and still fails when the server's reply is in the error.
+
+  Nothing in the server changes. A project that kept these tests takes `holds_number` and its test, beside `told`, and the three checks that call it.
+
 ### Security
 
 - **A client that never reads its answers no longer keeps its connection for ever** (#430, [ADR 0147](docs/adr/0147-close-a-connection-whose-client-takes-nothing.md), which amends [ADR 0044](docs/adr/0044-drain-probe-workers-and-name-the-commit.md) and [ADR 0098](docs/adr/0098-time-out-and-cap-connections-when-serving.md)): the server closed a connection that sent too little, and waited without a limit for one that took nothing. Whoever sent more requests on a connection than the network buffers have answers for, and read none, kept it. `APP_MAX_CONNECTIONS` of those, 1,024 by default, shut everyone else out, with no token, and each kept in memory what its answer held. 0.1.0, 0.2.0 and 0.3.0 all have this.

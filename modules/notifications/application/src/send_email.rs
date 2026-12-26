@@ -475,10 +475,42 @@ mod tests {
     }
 
     /// What the logs and admins see of `err`: its code, its message, and
-    /// its causes.
+    /// its causes. It may name the email's id, a random UUIDv7, and the
+    /// wait before its next try, counted on the system clock, whose digits
+    /// can be any: look in it for a status with [`holds_number`].
     fn told(err: &AppError) -> String {
         let cause = err.source().map(ToString::to_string).unwrap_or_default();
         format!("{}: {err}: {cause}: {err:?}", err.code())
+    }
+
+    /// Whether `text` holds `number` as a number of its own, and not among
+    /// the letters and digits of a longer word, such as an id or a wait.
+    fn holds_number(text: &str, number: &str) -> bool {
+        text.match_indices(number).any(|(at, _)| {
+            let before = text.get(..at).and_then(|it| it.chars().next_back());
+            let after = text
+                .get(at + number.len()..)
+                .and_then(|it| it.chars().next());
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
+    }
+
+    #[test]
+    fn a_status_is_found_as_a_number_of_its_own_and_not_among_other_digits() {
+        assert!(holds_number("451 <ada@example.com> try later", "451"));
+        assert!(holds_number("email 1 was not sent: (451)", "451"));
+        assert!(holds_number("the mail server answered 451.", "451"));
+        assert!(holds_number("SendGrid answered 401: no mail", "401"));
+        // Digits of an id, as on `main` once, and of a wait.
+        for told in [
+            "email 01a2a604-87ae-7451-9b6a-01081259baae was not sent",
+            "email 01a2a604-87ae-7000-9b6a-01081259b451 was not sent",
+        ] {
+            assert!(!holds_number(told, "451"), "{told}");
+        }
+        for wait in ["Some(59.999401s)", "Some(59.401s)", "Some(401µs)"] {
+            assert!(!holds_number(wait, "401"), "{wait}");
+        }
     }
 
     /// Refuses every email, with a reply that repeats the address, as mail
@@ -524,7 +556,7 @@ mod tests {
 
         assert_eq!(err.kind(), ErrorKind::Internal, "the job is tried again");
         let told = told(&err);
-        assert!(!told.contains(ADA) && !told.contains("451"), "{told}");
+        assert!(!told.contains(ADA) && !holds_number(&told, "451"), "{told}");
         assert!(told.contains(&id.to_string()), "{told}");
         let stored = &outbox.all()[0];
         assert_eq!(stored.status(), NotificationStatus::Pending);
@@ -551,7 +583,7 @@ mod tests {
         assert_ne!(err.kind(), ErrorKind::Internal, "nothing tries it again");
         assert_eq!(err.retry_after(), None, "nor later");
         let told = told(&err);
-        assert!(!told.contains(ADA) && !told.contains("451"), "{told}");
+        assert!(!told.contains(ADA) && !holds_number(&told, "451"), "{told}");
         assert!(told.contains(&id.to_string()), "{told}");
         let stored = &outbox.all()[0];
         assert_eq!(stored.status(), NotificationStatus::Failed);
@@ -1210,7 +1242,7 @@ mod tests {
             let wait = err.retry_after().expect("put off, no try counted");
             assert!(wait > Duration::from_secs(55), "{wait:?}");
             let told = told(&err);
-            assert!(!told.contains(ADA) && !told.contains("401"), "{told}");
+            assert!(!told.contains(ADA) && !holds_number(&told, "401"), "{told}");
         }
 
         assert_eq!(provider.asked(), 1, "one email is tried");
