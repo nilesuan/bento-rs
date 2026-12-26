@@ -53,7 +53,7 @@ The volume goes where the files are kept, `FILES_LOCAL_DIR`, which is `/data/fil
 
 To keep the files in a directory of the machine, mount that at `/data/files` instead. It must belong to user 65532, and have mode 700: everyone who can enter it can read what 0.3.0 and the releases before stored there ([KI-49](../product/known-issues.md#known-issues)).
 
-Keep 0.3.0, and any release before it, behind a proxy that takes each request's body whole before it passes it on, and reads each answer as it comes, as nginx does by default. Without one, a few connections from anyone can use up the container's memory ([KI-58](../product/known-issues.md#known-issues)), or keep everyone else out ([KI-59](../product/known-issues.md#known-issues)).
+Keep 0.3.0, and any release before it, behind a proxy that takes each request's body whole before it passes it on, and reads each answer as it comes, as nginx does by default. Without one, a few connections from anyone can use up the container's memory ([KI-58](../product/known-issues.md#known-issues)), or keep everyone else out ([KI-59](../product/known-issues.md#known-issues)). With any release, have that proxy limit the connections of each address too, such as with nginx's `limit_conn`: `APP_MAX_CONNECTIONS` is one count for everyone, so one address that sends a request now and then on each of 1,024 connections leaves none for the others.
 
 `prod.env` holds secrets, such as the database's password. Keep it outside the checkout, where neither git nor a build of the image leaves out a file of that name, and let nobody else read it. Docker takes `--env-file` more than once, so the secrets can have a file of their own, apart from the other settings.
 

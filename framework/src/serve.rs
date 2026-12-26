@@ -85,8 +85,8 @@ pub struct ConnectionLimits {
     /// The most time that a write may wait for a client that takes nothing
     /// of its answer, before its connection is closed; `None` turns the
     /// limit off (`APP_WRITE_TIMEOUT_SECS`). An answer that is taken slowly
-    /// is served to its end, however long that takes, unless its client
-    /// crawls ([ADR 0147]).
+    /// is served to its end, however long that takes, unless its client read
+    /// fast first, and then slows to a crawl ([ADR 0147]).
     ///
     /// [ADR 0147]: ../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
     pub write_timeout: Option<Duration>,
@@ -95,10 +95,10 @@ pub struct ConnectionLimits {
     pub max_connections: NonZeroUsize,
     /// The longest that a request takes (`APP_REQUEST_TIMEOUT_SECS`), which
     /// is how long a stop gives clients to take their answers, and 10 seconds
-    /// more: 5 before it, for a request whose headers are still arriving, and
-    /// 5 after it, for the last answer. A stop waits longer only for a
-    /// request that still runs, such as one of a project's own routes, which
-    /// have no limit on their time.
+    /// more: 5 before it, for a new connection whose first request is still
+    /// arriving, and 5 after it, for the last answer. A stop waits longer only
+    /// for a request that still runs, such as one of a project's own routes,
+    /// which have no limit on their time.
     pub stop_timeout: Duration,
 }
 
