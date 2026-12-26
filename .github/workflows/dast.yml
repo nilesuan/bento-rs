@@ -171,9 +171,9 @@ jobs:
           echo "::add-mask::$token"
           echo "DAST_TOKEN=$token" >> "$GITHUB_ENV"
 
-      # Fails on a server error: a 5xx, or a GraphQL error marked
-      # INTERNAL_SERVER_ERROR. Its own check, server_failure, and values for
-      # the JSON scalar are in .github/dast/schemathesis_hooks.py.
+      # Fails on a server error: a 5xx, or a GraphQL error that the server
+      # marks as its own. Its own check, server_failure, and values for the
+      # JSON scalar are in .github/dast/schemathesis_hooks.py.
       - name: Schemathesis
         id: schemathesis
         if: github.event_name == 'pull_request'

@@ -1,6 +1,5 @@
 use std::{sync::Arc, time::Duration};
 
-use async_graphql_axum::GraphQLResponse;
 use axum::{
     Extension, Router,
     body::Bytes,
@@ -20,7 +19,7 @@ use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
 };
 
-use web::{ApiError, CostlyCalls, CurrentActor};
+use web::{ApiError, CostlyCalls, CurrentActor, Who};
 
 use crate::{
     AppSchema, Health, Modules,
@@ -328,19 +327,21 @@ async fn graphql(
     web::Bytes(body): web::Bytes,
 ) -> Result<Response, ApiError> {
     let mut operations = read_operations(&body).await?;
-    let from_writer = holds_mutation(&mut operations)
-        && follows.is_some_and(|Extension(follows)| follows.writes(&actor));
-    let sizes = answers.measure(&actor, &mut operations);
+    let writes = holds_mutation(&mut operations);
+    let from_writer = writes && follows.is_some_and(|Extension(follows)| follows.writes(&actor));
+    let who = Who::is(&actor);
+    // Kept until the answers are JSON.
+    let _sizes = answers.measure(who, &mut operations);
     let operations = operations.data(actor).data(CostlyCalls::default());
     let execution = schema.execute_batch(operations);
-    let response: GraphQLResponse = if from_writer {
+    let answer = if from_writer {
         reading_from_writer(execution).await
     } else {
         execution.await
-    }
-    .into();
+    };
+    let response = answers.respond(who, &answer, writes);
     // Each answer is the caller's own, and some carry tokens or a new
     // client secret: no cache may keep one, as over REST.
     let no_store = [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
-    Ok((no_store, Extension(sizes), response).into_response())
+    Ok((no_store, response).into_response())
 }

@@ -19,7 +19,7 @@ use utoipa::{
 use utoipa_axum::router::OpenApiRouter;
 use web::ApiConventions;
 
-use crate::{Modules, app::MAX_BODY_BYTES, large_answers::SharedAnswer};
+use crate::{Modules, app::MAX_BODY_BYTES, large_answers::NeedsNoRoom};
 
 /// Where the document is served, to anyone, as GraphQL's schema is.
 pub const OPENAPI_PATH: &str = "/api/openapi.json";
@@ -106,5 +106,5 @@ fn root(service: &Service) -> OpenApi {
 /// Serves the document, which [`openapi_json`] wrote once, at start.
 pub(crate) fn serve(document: Bytes) -> impl IntoResponse {
     let json = [(header::CONTENT_TYPE, "application/json")];
-    (json, Extension(SharedAnswer), document)
+    (json, Extension(NeedsNoRoom), document)
 }

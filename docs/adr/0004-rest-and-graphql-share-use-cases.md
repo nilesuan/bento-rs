@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-04
+- Amended by [0154](0154-limit-what-large-answers-take.md): the server writes GraphQL's answers as JSON itself, and `async-graphql-axum` is gone
 
 ## Context
 

@@ -77,7 +77,8 @@ const RATE_LIMIT: HeaderName = HeaderName::from_static("ratelimit");
 /// The media type of every answer that GraphQL makes here. A client may
 /// read an answer that is not a 2xx as GraphQL's by this type alone: with
 /// `application/json`, it could be some proxy's.
-const GRAPHQL_RESPONSE: HeaderValue = HeaderValue::from_static("application/graphql-response+json");
+pub(crate) const GRAPHQL_RESPONSE: HeaderValue =
+    HeaderValue::from_static("application/graphql-response+json");
 
 /// A route's own limits, declared in code beside the routes
 /// (`app::route_limits`). Its requests count in a bucket of their own,

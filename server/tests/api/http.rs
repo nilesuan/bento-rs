@@ -7,11 +7,12 @@ use std::{convert::Infallible, time::Duration};
 use axum::{
     body::{Body, Bytes},
     http::{Method, StatusCode, header},
+    response::Response,
 };
 use http_body_util::Channel;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::support::{TestApp, TestResponse, bearer};
+use crate::support::{TestApp, TestResponse, TestUser, bearer};
 
 /// Checks that `response` is a problem with `status` and `code`, that says
 /// which request it answers.
@@ -127,40 +128,51 @@ async fn a_request_that_runs_out_of_time_is_a_problem() {
     }
 }
 
+/// Every policy: each of these 32 takes as much as one may, almost.
+const LARGE: &str = "/api/v1/policies";
+
+fn large_policy() -> Value {
+    let resource = format!("urn:bento::access:policy/{}", "x".repeat(16_000));
+    let statement =
+        json!({ "Effect": "Allow", "Action": "access:GetPolicy", "Resource": resource });
+    json!({ "document": { "Statement": statement } })
+}
+
+async fn ask_for_large(app: &TestApp, caller: &TestUser) -> Response {
+    let headers = [(header::AUTHORIZATION, bearer(caller))];
+    app.send_unread(Method::GET, LARGE, Body::empty(), &headers)
+        .await
+}
+
+/// As many answers of `admin`'s that they have not taken as one caller may
+/// have.
+async fn untaken_answers(app: &TestApp, admin: &TestUser) -> Vec<Response> {
+    for n in 0..32 {
+        let policy = format!("{LARGE}/long-{n}");
+        let put = app.put_json_as(admin, &policy, large_policy()).await;
+        assert_eq!(put.status, StatusCode::OK, "{put:?}");
+    }
+    let mut untaken = Vec::new();
+    // 8 MiB, in answers of more than half a MB.
+    for _ in 0..20 {
+        let answer = ask_for_large(app, admin).await;
+        if answer.status() != StatusCode::OK {
+            break;
+        }
+        untaken.push(answer);
+    }
+    untaken
+}
+
 /// Large ones, that is, which take the server's memory until then.
 #[tokio::test]
 async fn answers_that_a_caller_has_not_taken_leave_less_room_for_their_next() {
     let app = TestApp::with_openapi().await;
     let ada = app.admin("ada@example.com").await;
     let bob = app.admin("bob@example.com").await;
-    // Each policy takes as much as one may, almost.
-    let resource = format!("urn:bento::access:policy/{}", "x".repeat(16_000));
-    let statement =
-        json!({ "Effect": "Allow", "Action": "access:GetPolicy", "Resource": resource });
-    for n in 0..32 {
-        let policy = format!("/api/v1/policies/long-{n}");
-        let document = json!({ "document": { "Statement": statement } });
-        let put = app.put_json_as(&ada, &policy, document).await;
-        assert_eq!(put.status, StatusCode::OK, "{put:?}");
-    }
-    let large = "/api/v1/policies";
-    let headers = [(header::AUTHORIZATION, bearer(&ada))];
-    let ask = async || {
-        let answer = app.send_unread(Method::GET, large, Body::empty(), &headers);
-        answer.await
-    };
+    let mut untaken = untaken_answers(&app, &ada).await;
 
-    let mut untaken = Vec::new();
-    // 16 MiB, in answers of more than half a MB.
-    for _ in 0..40 {
-        let answer = ask().await;
-        if answer.status() != StatusCode::OK {
-            break;
-        }
-        untaken.push(answer);
-    }
-
-    let refused = app.get_as(&ada, large).await;
+    let refused = app.get_as(&ada, LARGE).await;
     assert_problem(
         &refused,
         StatusCode::TOO_MANY_REQUESTS,
@@ -173,7 +185,7 @@ async fn answers_that_a_caller_has_not_taken_leave_less_room_for_their_next() {
         // Nor does one that is the same for all, which the server keeps anyway.
         (&ada, "/api/openapi.json"),
         // The others have their own.
-        (&bob, large),
+        (&bob, LARGE),
     ] {
         let answer = app.get_as(caller, path).await;
         assert_eq!(answer.status, StatusCode::OK, "{path}");
@@ -181,5 +193,51 @@ async fn answers_that_a_caller_has_not_taken_leave_less_room_for_their_next() {
 
     // She takes one of them.
     untaken.pop();
-    assert_eq!(ask().await.status(), StatusCode::OK);
+    let next = ask_for_large(&app, &ada).await;
+    assert_eq!(next.status(), StatusCode::OK);
+}
+
+/// GraphQL has room of its own to put an answer together in, which takes far
+/// more memory than its JSON.
+#[tokio::test]
+async fn a_caller_with_too_many_untaken_answers_still_gets_small_ones_of_graphql() {
+    let app = TestApp::in_memory().await;
+    let ada = app.admin("ada@example.com").await;
+    let _untaken = untaken_answers(&app, &ada).await;
+    let names: String = (0..30).map(|i| format!("n{i}: name ")).collect();
+    let small = format!("{{ policies {{ {names} }} }}");
+    let large = "{ policies { document } }";
+    let documents: String = (0..40).map(|i| format!("d{i}: document ")).collect();
+    let mutation = format!(
+        r#"mutation($document: JSON!) {{
+            putPolicy(name: "new", input: {{ document: $document }}) {{ {documents} }}
+        }}"#
+    );
+
+    let ask = async |query: &str, variables: Value| {
+        let operation = json!({ "query": query, "variables": variables });
+        app.post_as(&ada, "/graphql", operation).await
+    };
+
+    let small = ask(&small, json!({})).await;
+    let large = ask(large, json!({})).await;
+    let saved = ask(&mutation, large_policy()).await;
+
+    assert_eq!(small.status, StatusCode::OK, "{small:?}");
+    assert_eq!(small.body["errors"], Value::Null);
+    assert_problem(
+        &large,
+        StatusCode::TOO_MANY_REQUESTS,
+        "request.too_many_large_answers",
+    );
+    assert_eq!(large.headers[header::RETRY_AFTER], "5");
+    // Whoever sends this one again makes the change twice.
+    assert_problem(
+        &saved,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "request.at_capacity",
+    );
+    assert_eq!(saved.headers.get(header::RETRY_AFTER), None);
+    let new = app.get_as(&ada, "/api/v1/policies/new").await;
+    assert_eq!(new.status, StatusCode::OK);
 }

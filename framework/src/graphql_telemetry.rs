@@ -242,10 +242,13 @@ fn failure(errors: &[ServerError]) -> Option<&str> {
     Some(extension(error, "reason").unwrap_or("_OTHER"))
 }
 
-/// Whether the server is what failed: over REST, a 5xx.
+/// Whether the server is what failed, if only to say what a mutation did:
+/// over REST, a 5xx.
 fn is_the_servers(error: &ServerError) -> bool {
-    let code = extension(error, "code");
-    matches!(code, Some("INTERNAL_SERVER_ERROR" | "SERVICE_UNAVAILABLE"))
+    matches!(
+        extension(error, "code"),
+        Some("INTERNAL_SERVER_ERROR" | "SERVICE_UNAVAILABLE" | "ANSWER_LEFT_OUT")
+    )
 }
 
 /// The text that `error`'s extensions give `key`.
@@ -434,10 +437,12 @@ mod tests {
 
         /// As one whose answer finds no room.
         async fn full(&self) -> async_graphql::Result<Option<bool>> {
-            Err(Error::new("no room").extend_with(|_, more| {
-                more.set("code", "SERVICE_UNAVAILABLE");
-                more.set("reason", "request.at_capacity");
-            }))
+            Err(no_answer("SERVICE_UNAVAILABLE", "request.at_capacity"))
+        }
+
+        /// As a mutation that ran, and whose answer finds none.
+        async fn left_out(&self) -> async_graphql::Result<Option<bool>> {
+            Err(no_answer("ANSWER_LEFT_OUT", "graphql.answer_left_out"))
         }
 
         /// Fails too, but async-graphql answers `null` for it, and hands its
@@ -463,6 +468,14 @@ mod tests {
         async fn remove(&self) -> async_graphql::Result<bool> {
             Err(not_found())
         }
+    }
+
+    /// As `large_answers` makes it.
+    fn no_answer(code: &str, reason: &str) -> async_graphql::Error {
+        Error::new("no room").extend_with(|_, more| {
+            more.set("code", code);
+            more.set("reason", reason);
+        })
     }
 
     fn disk_full() -> async_graphql::Error {
@@ -562,6 +575,7 @@ mod tests {
             ("{ broken }", "internal", true),
             ("{ brokenInside }", "internal", true),
             ("{ full }", "request.at_capacity", true),
+            ("{ leftOut }", "graphql.answer_left_out", true),
             // What the caller got wrong does not hide what the server did.
             ("{ missing broken }", "internal", true),
             // async-graphql's own errors have no code.
