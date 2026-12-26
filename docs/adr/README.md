@@ -28,7 +28,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; amended by 0027, 0028, 0055 and 0088 |
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011 and 0038, amended by 0034 |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 |
-| [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026, 0038, 0039 and 0085 |
+| [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026, 0038, 0039, 0085 and 0146 |
 | [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033, 0100, 0129 and 0140 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039, 0102 and 0103 |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted |
@@ -62,7 +62,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0039](0039-delete-rows-past-their-retention-period.md) | Delete what the modules keep once its retention period has passed, a batch at a time, from each module's own use case | accepted; amended by 0042, 0094 and 0103 |
 | [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) | Leave what a newer release queued or wrote: pass jobs over, and record which revision wrote each built-in | accepted; amended by 0103, 0122 and 0134 |
 | [0041](0041-record-changes-to-who-may-do-what.md) | Record each change to who may do what, with its author, in the module's schema and the change's transaction | accepted; amended by 0046, 0047 and 0049 |
-| [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted; amended by 0052, 0074, 0094, 0134 and 0144 |
+| [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted; amended by 0052, 0074, 0094, 0134, 0144 and 0146 |
 | [0043](0043-only-confirmed-provider-addresses.md) | Use only the addresses a provider says it has confirmed, unless the operator vouches for every address it sends | accepted |
 | [0044](0044-drain-probe-workers-and-name-the-commit.md) | Drain before stopping, probe the workers on a port of their own, and name the build's commit | accepted; amended by 0103 |
 | [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted; amended by 0057 |
@@ -123,7 +123,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md) | Give a role by the user's id, which the person reads with their own token, and never by an address | accepted; amended by 0127 |
 | [0101](0101-make-the-email-sender-only-where-email-is-sent.md) | Make the configured email sender only in a process that sends email | accepted |
 | [0102](0102-keep-emails-while-the-provider-refuses-the-sender.md) | Keep emails while the provider refuses the sender, for up to a day, with no try counted | accepted |
-| [0103](0103-send-email-through-jobs.md) | Send email through jobs: the outbox keeps each email, a job sends it, and an overdue one gets another job. A handler may put its job off, with no try counted | accepted; amended by 0102 |
+| [0103](0103-send-email-through-jobs.md) | Send email through jobs: the outbox keeps each email, a job sends it, and an overdue one gets another job. A handler may put its job off, with no try counted | accepted; amended by 0102 and 0146 |
 | [0104](0104-run-every-modules-cache-server-without-cluster-mode.md) | Run every module's cache server without cluster mode | accepted |
 | [0105](0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md) | Keep the server's login from turning off the refusal to edit records of changes, with a migration role | accepted |
 | [0106](0106-generate-modules-and-use-cases-from-templates.md) | Generate modules and use cases from templates, with `cargo xtask` | accepted; amended by 0143 |
@@ -160,4 +160,5 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0143](0143-start-a-project-from-a-clone.md) | Start a project from a clone, and have CI know Bento's repository by its program's name (amends 0106) | accepted |
 | [0144](0144-refuse-every-token-of-a-deleted-user-or-service-account.md) | Refuse every token of a deleted user or service account, however the deletion runs (amends 0026, 0042 and 0074) | accepted |
 | [0145](0145-run-one-release-at-a-time.md) | Run one release at a time (amends 0030) | accepted |
+| [0146](0146-do-the-same-for-every-address-that-asks-for-a-password-reset.md) | Do the same for every address that asks for a password reset (amends 0008, 0042 and 0103) | accepted |
 | [0155](0155-let-users-change-their-own-password-by-a-default-policy.md) | Let signed-in users change their own password, by a default policy that an admin can take away (amends 0026, 0033, 0038, 0074, 0093, 0133 and 0137) | accepted |

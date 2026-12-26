@@ -31,6 +31,10 @@
 //! A flow that ends sessions, and cannot list their access tokens as
 //! revoked, queues a job that lists them once the list answers:
 //! [`ListRevokedTokens`] runs it ([`job_handlers`], ADR 0093).
+//!
+//! [`RequestPasswordReset`] does the same for every address, whether an
+//! account has it or not: it queues a job, and [`SendPasswordReset`], which
+//! runs it, emails the link if one has (ADR 0146).
 
 mod attempts;
 mod authenticate;
@@ -71,7 +75,8 @@ use identity_domain::{
     AccessTokens, AttemptLimiter, ChangeLog, ClientSecretRepository, CredentialRepository,
     ExternalIdentityRepository, ExternalTokens, IdentityError, IdentityMailer,
     OneTimeTokenRepository, PasswordHasher, PrincipalGrants, RefreshTokenRepository, RevokedTokens,
-    ServiceAccountRepository, UserAccounts, jobs::LIST_REVOKED_TOKENS,
+    ServiceAccountRepository, UserAccounts,
+    jobs::{LIST_REVOKED_TOKENS, SEND_PASSWORD_RESET},
 };
 use kernel::{AppError, Authorizer, ChangeRecords, Clock, JobHandler, JobKind, Jobs};
 
@@ -90,7 +95,9 @@ pub use list_changes::ListChanges;
 pub use list_client_secrets::ListClientSecrets;
 pub use list_revoked_tokens::ListRevokedTokens;
 pub use list_service_accounts::ListServiceAccounts;
-pub use password_reset::{RequestPasswordReset, ResetPassword, ResetPasswordInput};
+pub use password_reset::{
+    RequestPasswordReset, ResetPassword, ResetPasswordInput, SendPasswordReset,
+};
 pub use provider::ProviderSettings;
 pub use refresh_session::RefreshSession;
 pub use revoke_client_secret::RevokeClientSecret;
@@ -129,7 +136,8 @@ pub struct IdentityPorts {
     /// server must share it (ADR 0026).
     pub revoked_tokens: Arc<dyn RevokedTokens>,
     /// Queues the jobs that list revoked access tokens once the list
-    /// answers, when a flow could not list them (ADR 0093).
+    /// answers, when a flow could not list them (ADR 0093), and those that
+    /// send the links to reset a password (ADR 0146).
     pub jobs: Arc<dyn Jobs>,
     /// Counts the attempts that [`AttemptLimits`] hold the flows to. Every
     /// instance should share it (ADR 0038).
@@ -305,17 +313,26 @@ impl AccountUseCases {
 }
 
 /// The handlers of the module's jobs, `identity_domain::jobs::JOBS`, for
-/// `framework` to give its worker: the same whoever keeps the accounts, so
-/// that the jobs queued before a project moved to an identity provider
-/// still run.
+/// `framework` to give its worker: one for each kind, whoever keeps the
+/// accounts, so that the jobs queued before a project moved to an identity
+/// provider still run. `password_resets` is `None` where a provider keeps
+/// them: the jobs that would email a link then end without sending any.
 pub fn job_handlers(
     revoked_tokens: Arc<dyn RevokedTokens>,
+    password_resets: Option<SendPasswordReset>,
     clock: Arc<dyn Clock>,
 ) -> Vec<(JobKind, Arc<dyn JobHandler>)> {
-    vec![(
-        LIST_REVOKED_TOKENS,
-        Arc::new(ListRevokedTokens::new(revoked_tokens, clock)),
-    )]
+    let password_resets: Arc<dyn JobHandler> = match password_resets {
+        Some(sends) => Arc::new(sends),
+        None => Arc::new(password_reset::NoPasswordReset),
+    };
+    vec![
+        (
+            LIST_REVOKED_TOKENS,
+            Arc::new(ListRevokedTokens::new(revoked_tokens, clock)),
+        ),
+        (SEND_PASSWORD_RESET, password_resets),
+    ]
 }
 
 /// Test doubles and a harness shared by the use-case tests.

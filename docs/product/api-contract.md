@@ -53,7 +53,7 @@ The third column is the action that the use case asks for ([what they may do](..
 | `POST /auth/sign-out-others` | `signOutOtherSessions` | Public | 204. The user's other sessions end, and their access tokens stop at once. The token is not spent | 401 `identity.invalid_refresh_token` |
 | `POST /auth/verify-email` | `verifyEmail` | Public | 204 | 422 `identity.invalid_link` |
 | `POST /auth/resend-verification` | `resendEmailVerification` | Signed in | 204 | 429 `identity.too_many_attempts` |
-| `POST /auth/request-password-reset` | `requestPasswordReset` | Public | 202, account or not | 429 `identity.too_many_attempts`, account or not |
+| `POST /auth/request-password-reset` | `requestPasswordReset` | Public | 202, account or not; a job emails the link | 429 `identity.too_many_attempts`, account or not |
 | `POST /auth/reset-password` | `resetPassword` | Public | 204; ends the user's sessions | 422 `identity.invalid_link`, `identity.weak_password` |
 | `POST /auth/change-password` | `changePassword` | `identity:ChangePassword` on oneself (own, but not service accounts) | 200 session: a new one. Every other ends, the caller's included, and their access tokens stop at once | 422 `identity.wrong_password`, `identity.weak_password`, `identity.same_password`; 429 `identity.too_many_attempts` |
 

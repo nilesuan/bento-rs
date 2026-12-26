@@ -17,7 +17,7 @@ use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepo
 use identity_application::{
     AttemptLimits, EraseUserIdentity, IdentityPorts, IdentityStores, IdentityUseCases,
     MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts, ProviderSettings,
-    ServiceAccountDirectoryService, SessionSettings, TokenRevocationService,
+    SendPasswordReset, ServiceAccountDirectoryService, SessionSettings, TokenRevocationService,
 };
 use identity_domain::{
     AttemptKeys, AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository,
@@ -769,10 +769,7 @@ impl Program {
         // go to the notifications module's outbox, and a deleted service
         // account's grants are taken away by the access module, through
         // bridges. It keeps the accounts, or an identity provider does.
-        // Its jobs list the revoked tokens that a flow could not, under
-        // either way of keeping the accounts (ADR 0093).
-        let identity_jobs =
-            identity_application::job_handlers(adapters.revoked_tokens.clone(), clock.clone());
+        let revoked_tokens = adapters.revoked_tokens.clone();
         let access_grants = Arc::new(AccessGrantsService::new(adapters.grants, clock.clone()));
         let grants = Arc::new(AccessPrincipalGrants::new(access_grants.clone()));
         // What identity keeps about a user, under either way of keeping
@@ -790,7 +787,7 @@ impl Program {
             settings.request_timeout,
         ));
         let accounts = Arc::new(UsersAccounts::new(user_directory.clone(), user_registry));
-        let identity = match &settings.authentication {
+        let (identity, password_resets) = match &settings.authentication {
             Authentication::Builtin {
                 sessions,
                 attempts,
@@ -816,29 +813,27 @@ impl Program {
                          AUTH_JWT_SECRET replaced it"
                     );
                 }
-                IdentityUseCases::new(
-                    &IdentityPorts {
-                        credentials: adapters.credentials,
-                        refresh_tokens: adapters.refresh_tokens,
-                        one_time_tokens: adapters.one_time_tokens,
-                        passwords: adapters.passwords,
-                        access_tokens: Arc::new(access_tokens),
-                        accounts,
-                        mailer,
-                        authorizer: authorizer.clone(),
-                        service_accounts: adapters.service_accounts,
-                        client_secrets: adapters.client_secrets,
-                        changes: adapters.identity_changes,
-                        grants,
-                        revoked_tokens: adapters.revoked_tokens,
-                        jobs: queue.clone(),
-                        attempts: Arc::new(CountedAttempts::new(adapters.attempts)),
-                        clock: clock.clone(),
-                    },
-                    *sessions,
-                    attempts,
-                    settings.request_timeout,
-                )
+                let ports = IdentityPorts {
+                    credentials: adapters.credentials,
+                    refresh_tokens: adapters.refresh_tokens,
+                    one_time_tokens: adapters.one_time_tokens,
+                    passwords: adapters.passwords,
+                    access_tokens: Arc::new(access_tokens),
+                    accounts,
+                    mailer,
+                    authorizer: authorizer.clone(),
+                    service_accounts: adapters.service_accounts,
+                    client_secrets: adapters.client_secrets,
+                    changes: adapters.identity_changes,
+                    grants,
+                    revoked_tokens: adapters.revoked_tokens,
+                    jobs: queue.clone(),
+                    attempts: Arc::new(CountedAttempts::new(adapters.attempts)),
+                    clock: clock.clone(),
+                };
+                let use_cases =
+                    IdentityUseCases::new(&ports, *sessions, attempts, settings.request_timeout);
+                (use_cases, Some(SendPasswordReset::new(&ports)))
             }
             Authentication::Provider {
                 tokens: provider,
@@ -864,7 +859,7 @@ impl Program {
                     issuer = %provider.issuer,
                     "the identity provider keeps the accounts"
                 );
-                IdentityUseCases::with_provider(
+                let use_cases = IdentityUseCases::with_provider(
                     &ProviderPorts {
                         tokens: Arc::new(tokens),
                         identities: adapters.external_identities,
@@ -872,9 +867,15 @@ impl Program {
                         clock: clock.clone(),
                     },
                     *sign_in,
-                )
+                );
+                (use_cases, None)
             }
         };
+        // Its jobs list the revoked tokens that a flow could not (ADR 0093),
+        // and send the links to reset a password (ADR 0146). Each kind has a
+        // handler under either way of keeping the accounts.
+        let identity_jobs =
+            identity_application::job_handlers(revoked_tokens, password_resets, clock.clone());
 
         // The project's modules, each with what the ones above offer.
         let hosts = |module: &'static str| -> anyhow::Result<Host> {

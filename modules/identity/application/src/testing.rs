@@ -21,7 +21,7 @@ use identity_domain::{
     Credential, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, Limit,
     OtherSessions, Password, PasswordHash, PasswordHasher, PrincipalGrants, RefreshToken,
     RefreshTokenRepository, RevokedTokens, SecretToken, SessionId, TokenHash, UserAccounts,
-    jobs::{LIST_REVOKED_TOKENS, RevocationToList},
+    jobs::{LIST_REVOKED_TOKENS, RevocationToList, SEND_PASSWORD_RESET},
 };
 use identity_infrastructure::{
     Argon2PasswordHasher, InMemoryAttemptLimiter, InMemoryCredentialRepository,
@@ -30,15 +30,16 @@ use identity_infrastructure::{
     JwtAccessTokens,
 };
 use kernel::{
-    Actor, AppError, Change, Clock, FixedClock, Job, JobHandler, SystemClock, TimeDelta, Timestamp,
+    Actor, AppError, Change, Clock, FixedClock, Job, JobHandler, JobKind, SystemClock, TimeDelta,
+    Timestamp,
     testing::{FakeAuthorizer, FakeJobs},
 };
 use uuid::Uuid;
 
 use crate::{
     AccountUseCases, AttemptLimits, IdentityPorts, IdentityUseCases, ListRevokedTokens,
-    NewClientSecret, ProviderPorts, ProviderSettings, ServiceAccountUseCases, Session,
-    SessionSettings, SignInInput, SignUpInput, TokenRevocationService,
+    NewClientSecret, ProviderPorts, ProviderSettings, SendPasswordReset, ServiceAccountUseCases,
+    Session, SessionSettings, SignInInput, SignUpInput, TokenRevocationService,
 };
 
 /// The password every test user signs up with.
@@ -857,6 +858,8 @@ pub struct Harness {
     pub grants: Arc<Grants>,
     /// The jobs that the use cases queued.
     pub jobs: Arc<FakeJobs>,
+    /// How many of the password resets' jobs have run.
+    resets_run: AtomicUsize,
     passwords: Arc<CountingPasswords>,
     /// No limit at all, so that a test may try a flow as often as it
     /// likes: [`Harness::accounts_limited`] and
@@ -915,6 +918,7 @@ impl Harness {
             store,
             grants,
             jobs,
+            resets_run: AtomicUsize::new(0),
             passwords,
             limits,
             ports,
@@ -1091,18 +1095,45 @@ impl Harness {
         ))))
     }
 
-    /// What each `identity:ListRevokedTokens` job queued so far carries,
-    /// oldest first. Fails if any other job was queued.
-    pub fn revocations_to_list(&self) -> Vec<RevocationToList> {
+    /// A first try, at the harness's time, of each job of `kind` queued so
+    /// far, oldest first.
+    pub fn queued(&self, kind: JobKind) -> Vec<Job> {
         self.jobs
             .enqueued()
-            .into_iter()
-            .map(|job| {
-                assert_eq!(job.kind(), LIST_REVOKED_TOKENS);
-                Job::new(Uuid::nil(), job.kind(), job.payload(), 1, self.now)
-                    .payload()
-                    .unwrap()
-            })
+            .iter()
+            .filter(|job| job.kind() == kind)
+            .map(|job| Job::new(Uuid::now_v7(), kind, job.payload(), 1, self.now))
+            .collect()
+    }
+
+    /// Asks for a link to reset the password of `email`, as anyone may, and
+    /// runs the job that sends it, as a worker does at once.
+    pub async fn ask_for_a_reset(&self, email: &str) {
+        self.accounts
+            .request_password_reset
+            .execute(&Actor::anonymous(), email)
+            .await
+            .unwrap();
+        self.run_resets().await;
+    }
+
+    /// Runs each `identity:SendPasswordReset` job queued since this ran
+    /// last, once.
+    pub async fn run_resets(&self) {
+        let handler = SendPasswordReset::new(&self.ports);
+        let queued = self.queued(SEND_PASSWORD_RESET);
+        let run = self.resets_run.swap(queued.len(), Ordering::SeqCst);
+        for job in &queued[run..] {
+            handler.handle(job).await.unwrap();
+        }
+    }
+
+    /// What each `identity:ListRevokedTokens` job queued so far carries,
+    /// oldest first.
+    pub fn revocations_to_list(&self) -> Vec<RevocationToList> {
+        self.queued(LIST_REVOKED_TOKENS)
+            .iter()
+            .map(|job| job.payload().unwrap())
             .collect()
     }
 
@@ -1112,18 +1143,8 @@ impl Harness {
     pub async fn run_listing_jobs(&self) {
         let handler =
             ListRevokedTokens::new(self.ports.revoked_tokens.clone(), self.ports.clock.clone());
-        for job in self.jobs.enqueued() {
-            assert_eq!(job.kind(), LIST_REVOKED_TOKENS);
-            handler
-                .handle(&Job::new(
-                    Uuid::now_v7(),
-                    job.kind(),
-                    job.payload(),
-                    1,
-                    self.now,
-                ))
-                .await
-                .unwrap();
+        for job in self.queued(LIST_REVOKED_TOKENS) {
+            handler.handle(&job).await.unwrap();
         }
     }
 

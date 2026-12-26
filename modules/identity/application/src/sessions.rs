@@ -38,8 +38,8 @@ const LONGEST_REVOCATION: TimeDelta = TimeDelta::days(36_500);
 /// tokens: as long as a revocation, and twice `request_timeout` more, the
 /// longest a request may run (`APP_REQUEST_TIMEOUT_SECS`). The request that
 /// deletes them lists them before the account goes, which may take it that
-/// long. A refresh, sign-in or sign-up that found or made the user's account
-/// before it went issues its token as of before then
+/// long. A refresh, sign-in, sign-up or change of password that found or
+/// made the user's account before it went issues its token as of before then
 /// ([`SessionIssuer::issue`]), however long it runs, and so does the token
 /// endpoint that found a service account's client secret
 /// ([`IssueServiceToken`](crate::IssueServiceToken)). So the token expires
