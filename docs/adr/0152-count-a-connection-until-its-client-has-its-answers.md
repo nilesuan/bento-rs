@@ -26,7 +26,7 @@ Alternatives:
 - **The kernel says when it is so.** Linux calls a socket writable while a third of its send buffer is free, and counts there what is not sent and what is not acknowledged. So the server makes the buffer as small as Linux lets it, 4,608 bytes, and waits until it can write again. What the buffer holds already stays. A connection on which the server wrote no more than 3 KB in all cannot leave more, so it closes at once.
 - **Only then does the server say that nothing more comes**, since Linux calls a socket writable from there on, whatever it holds. For a client that is still sending ([ADR 0149](0149-hear-out-a-client-that-is-answered-early.md)), the server reads that at the same time, for 5 seconds at most, as before.
 - **A stop waits for these connections too**, within the time that ADR 0147 gives clients.
-- `TCP_USER_TIMEOUT` stays, for what the process leaves with the kernel as it ends.
+- `TCP_USER_TIMEOUT` stays, for those 3 KB, and for what the process leaves with the kernel as it ends.
 - There is no setting.
 
 ## Consequences
@@ -37,5 +37,5 @@ Alternatives:
 - A client that goes by the close to know where an answer ends, as HTTP/1.0 has it for one without a length, learns of it about a round trip later, if that answer is larger than 3 KB. No other client has to wait for the close.
 - To close a connection takes about 3 microseconds of processor time more, and about 15 more where the server wrote over 3 KB on it. On 4 cores, which the client shared, the server took 34,500 connections a second for one `GET /health/live` each, and 36,400 before.
 - With `APP_WRITE_TIMEOUT_SECS=0`, a client that takes nothing of its last answer keeps its slot for as long as it likes, as one does that takes nothing of any other.
-- A closed connection can still leave the last 3 KB of its answer, and the socket itself, for `APP_WRITE_TIMEOUT_SECS` at most.
+- **A closed connection can still leave the last 3 KB of its answers, and the socket itself**, for `APP_WRITE_TIMEOUT_SECS` at most, and this counts towards nothing. A client's system acknowledges what arrives by itself, read or not, so it takes a client that is made not to, or whose network has gone. 4,000 connections that acknowledged nothing left 32 MiB, some 8 KiB each, so it takes 26 times as many as before to leave as much. Linux keeps 65,536 of them at most with 16 GB. To count these too, the server would have to wait until the client closes its side, or to ask the kernel.
 - On a system other than Linux, a connection counts until hyper is done with it, as before.

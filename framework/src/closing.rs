@@ -5,6 +5,7 @@ use std::time::Duration;
 use socket2::SockRef;
 use tokio::{
     net::TcpStream,
+    task::coop::consume_budget,
     time::{sleep, timeout},
 };
 
@@ -104,6 +105,9 @@ fn writable_once_all_is_taken(stream: TcpStream) -> std::io::Result<TcpStream> {
 /// Until the client has closed its side.
 async fn read_and_throw_away(stream: &TcpStream) {
     while stream.readable().await.is_ok() {
+        // While more always waits, nothing else here lets others have their
+        // turn, the clock of whoever calls this among them.
+        consume_budget().await;
         // Not kept over the wait, which would make it a part of the task of
         // every connection.
         let mut space = [0; 16 * 1024];
@@ -118,11 +122,12 @@ async fn read_and_throw_away(stream: &TcpStream) {
 
 #[cfg(test)]
 mod tests {
-    use std::io::ErrorKind;
+    use std::{future::poll_fn, io::ErrorKind, pin::pin, task::Poll};
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpSocket},
+        task::coop,
         time::Instant,
     };
 
@@ -230,6 +235,29 @@ mod tests {
             let closed = timeout(LONG / 2, closing).await;
             closed.expect("the client has gone").expect("no panic");
         }
+    }
+
+    /// Whoever sends faster than it is read would keep the thread for as long as
+    /// they like otherwise, and the limit on their time would not be looked at.
+    #[tokio::test]
+    async fn to_read_what_still_comes_lets_others_have_their_turn() {
+        let (left, mut client) = answered(1000).await;
+        let sent = client.write_all(&[7; 1000]).await;
+        sent.expect("there is room");
+        left.stream.readable().await.expect("it is here");
+
+        poll_fn(|cx| {
+            while let Poll::Ready(turn) = coop::poll_proceed(cx) {
+                turn.made_progress();
+            }
+            let reading = pin!(read_and_throw_away(&left.stream));
+            assert!(reading.poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        let unread = left.stream.try_read(&mut [0; 2000]);
+        assert_eq!(unread.expect("nothing was read out of turn"), 1000);
     }
 
     /// Every connection's task has room for this from its start.
