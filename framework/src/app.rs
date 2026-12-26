@@ -331,7 +331,7 @@ async fn graphql(
     let from_writer = writes && follows.is_some_and(|Extension(follows)| follows.writes(&actor));
     let who = Who::is(&actor);
     // Kept until the answers are JSON.
-    let _sizes = answers.measure(who, &mut operations);
+    let sizes = answers.measure(who, &mut operations);
     let operations = operations.data(actor).data(CostlyCalls::default());
     let execution = schema.execute_batch(operations);
     let answer = if from_writer {
@@ -339,7 +339,7 @@ async fn graphql(
     } else {
         execution.await
     };
-    let response = answers.respond(who, &answer, writes);
+    let response = answers.respond(who, answer, &sizes);
     // Each answer is the caller's own, and some carry tokens or a new
     // client secret: no cache may keep one, as over REST.
     let no_store = [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];

@@ -810,6 +810,8 @@ async fn a_change_whose_answer_is_too_large_is_saved_and_said_to_be() {
         let policy = format!("/api/v1/policies/{path}");
         assert_eq!(app.get_as(&admin, &policy).await.status, status, "{path}");
     }
+    let cause = &errors[0]["extensions"]["cause"];
+    assert_eq!(cause, "graphql.answer_too_large");
 }
 
 #[tokio::test]
