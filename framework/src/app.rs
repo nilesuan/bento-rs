@@ -36,9 +36,9 @@ use crate::{
 /// `FILES_MAX_BYTES`. A route reads and parses its body before the use case
 /// checks who is calling, and parsing JSON or GraphQL can take up to 110
 /// times a body's size in memory: with axum's own limit, 2 MB, three
-/// requests at once could exhaust 512 MiB. The largest of the template's own
-/// inputs, a feature's rollout to 1,000 users, is about 40 KB. Raise it when
-/// one of yours needs more.
+/// requests at once could exhaust 512 MiB. The largest of Bento's own inputs,
+/// a feature's rollout to 1,000 users, is about 40 KB. Raise it when one of
+/// yours needs more.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Everything the HTTP layer needs.

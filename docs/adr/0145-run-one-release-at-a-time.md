@@ -6,7 +6,7 @@
 
 ## Context
 
-A release moves its line's tag, such as `0.3`, only if it is the newest patch of that line. The Tag step of [`release.yml`](../../.github/workflows/release.yml) reads that from the repository's tags, just before it moves the tag, so that a patch to an older line published late does not take it back ([ADR 0030](0030-pin-scan-and-sign-the-image.md)).
+A release moves its line's tag, such as `0.3`, only if it is the newest patch of that line. The Tag step of [`release.yml`](../../.github/workflows/release.yml) reads that from the repository's tags, just before it moves the tag, so that an older patch published late does not take it back ([ADR 0030](0030-pin-scan-and-sign-the-image.md)).
 
 Two runs for one tag never ran at once, and two for different tags did. So 0.3.1's run could read that 0.3.1 is the newest, and then stand still, as while the registry does not answer. If 0.3.2 was tagged and released meanwhile, 0.3.1's run, once it went on, moved `0.3` back to its own image. Whoever pulls `0.3` then got the older one, without the newer one's fixes, until the line's next release.
 

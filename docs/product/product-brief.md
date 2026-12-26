@@ -3,13 +3,13 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-03 |
-| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Product or service | Bento, the Rust API framework |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-06 |
-| Review trigger | When the audience, the intended outcome or the template's shape (one binary, modules, REST and GraphQL) changes |
+| Last reviewed | 2026-12-26 |
+| Review trigger | When the audience, the intended outcome or Bento's shape (one binary, modules, REST and GraphQL) changes |
 | Related work | [PRD](prd.md), [assumptions](assumptions.md), [risks](risks.md), [status](status.md), [ADR index](../adr/README.md) |
 
 ## Problem and opportunity
@@ -27,18 +27,19 @@ The evidence is the maintainer's own need: a starting point for "future projects
 
 | User group | Job or goal | Current approach | Difficulty | Proposed benefit | Evidence |
 |---|---|---|---|---|---|
-| The maintainer, starting a Rust API | Reach a first real endpoint with the foundations in place | Start from nothing, or copy an earlier project | Repeated work; projects drift apart | Create a repository from the template and run `cargo xtask rename <name>` ([new project](../guides/new-project.md)) | The maintainer's requests, 2026-12-04 |
-| A team that adopts the template | Write business modules without designing the plumbing | A web framework, or scaffolding of its own | A framework sets the structure; own scaffolding takes time | Plain crates and ports the project owns, with adapters chosen by configuration | Hypothesis: no other team has adopted it yet |
+| The maintainer, starting a Rust API | Reach a first real endpoint with the foundations in place | Start from nothing, or copy an earlier project | Repeated work; projects drift apart | Start from a copy of Bento, give it a name with `cargo xtask rename <name>`, and plug in modules, with one file for each ([new project](../guides/new-project.md)) | The maintainer's requests, 2026-12-04 |
+| A team that adopts Bento | Write business modules without designing the plumbing | A web framework such as axum, or scaffolding of its own | A web framework leaves accounts, access, background work and the layout to the team; own scaffolding takes time | Working modules for these, a structure that a test keeps, and adapters chosen by configuration | Hypothesis: no other team has adopted it yet |
 | Coding agents working in a project | Make a change that fits and passes review | Infer the rules from nearby code | Changes that do not fit; rules that are not written down | [AGENTS.md](../../AGENTS.md): rules, recipes and a definition of done, with checks that say how to fix what they catch | Supported within limits: one agent built the stack's pull requests under AGENTS.md |
 
 ## Product direction
 
-- **Product and value.** A GitHub template repository for Rust APIs:
+- **Product and value.** A framework for Rust APIs, which a project plugs its own modules into ([ADR 0134](../adr/0134-plug-modules-in-through-one-trait.md)):
   - a modular monolith built as one binary, serving REST and GraphQL over the same use cases;
   - clean-architecture layers as crates, whose dependencies a test enforces;
-  - ready modules for identity, access, notifications, files, feature flags and background jobs;
+  - ready modules for identity, access, notifications, files, feature flags, background jobs and an audit log;
   - each external system behind a port, with adapters chosen by configuration ([architecture](../architecture.md)).
-- **Differentiation.** Unlike a framework, the template is code that the project owns and changes, with no upstream to upgrade. Unlike a blank scaffold, its foundations work and are tested. Its rules are written for agents as well as people. This is a hypothesis: no comparison with named alternatives has been made.
+- **How a project gets it.** As a copy of the repository today, the framework's source included, and a later release by porting what the [changelog](../../CHANGELOG.md) says. As packages that it upgrades, once they are published ([ADR 0117](../adr/0117-ship-bento-as-packages.md)).
+- **Differentiation.** Unlike a web framework, Bento brings what an API needs around its requests: accounts, access, email, files, jobs and an audit log. Unlike a blank scaffold, its foundations work and are tested, and they stay apart from the project's own code, so that a later release is easier to take. Its rules are written for agents as well as people. This is a hypothesis: no comparison with named alternatives has been made.
 - **Funding.** N/A: an open-source repository (MIT), maintained for the maintainer's own projects, with no revenue.
 - **Benefits and cost.** Benefit: the time saved on each new project. It is not measured. Cost: upkeep of dependencies, the minimum Rust version and the docs ([maintenance plan](maintenance-plan.md)).
 - **Sponsor and decision owner.** Maintainer.
@@ -47,10 +48,10 @@ The evidence is the maintainer's own need: a starting point for "future projects
 
 | Outcome | Metric definition | Current baseline | Proposed target | Measurement period | Owner |
 |---|---|---|---|---|---|
-| New projects start from the template | Projects created from it that reach their first deployment | 0 | Not set | Each year | Maintainer |
+| New projects are built on Bento | Projects built on it that reach their first deployment | 0 | Not set | Each year | Maintainer |
 | A new project reaches working code quickly | Time from creating the repository to a new use case passing CI | Not measured | Not set | Each new project | Maintainer |
 | Agents' changes fit the codebase | Agent pull requests merged without structural rework, as a share of agent pull requests | Not measured | Not set | Each release | Maintainer |
-| The template stays healthy | The CI checks on `main` pass | Passing on `main` at each push since the stack merged, the last on `d06d492`, 2026-12-06, in run [47622056768](https://github.com/nilesuan/bento-rs/actions/runs/47622056768) ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | All checks pass | Continuous | Maintainer |
+| Bento stays healthy | The CI checks on `main` pass | Passing on `main` at each push since the stack merged, the last on `d06d492`, 2026-12-06, in run [47622056768](https://github.com/nilesuan/bento-rs/actions/runs/47622056768) ([test report](test-report.md#ci-runs-on-main-since-the-stack)) | All checks pass | Continuous | Maintainer |
 
 ## Scope and constraints
 
@@ -67,11 +68,13 @@ The evidence is the maintainer's own need: a starting point for "future projects
 - **Risks and assumptions:** [risk and dependency register](risks.md), [assumptions log](assumptions.md).
 - **Questions that could change the decision:**
   - Will teams other than the maintainer's adopt it? Evidence needed: adoption. Owner: Maintainer.
-  - Do the planned projects need fixes from the template after they are created? There is no update path ([assumptions](assumptions.md), ASM-08). Owner: Maintainer.
+  - Do the planned projects need fixes from Bento after they are created? A trial says that they do ([assumptions](assumptions.md), ASM-08), and the packages are the way chosen to bring them. Evidence needed: a first project that takes a release. Owner: Maintainer.
 
 ## Decision
 
-Proceed. On 2026-12-04 the maintainer asked for a boilerplate "that will be used for future projects", and then for each module and adapter in turn. The build was stacked pull requests, merged into `main` on 2026-12-05, then the fixes decided on 2026-12-05, merged on 2026-12-06 ([delivery plan](delivery-plan.md)). Next review: the release decision for 0.1.0.
+Proceed. On 2026-12-04 the maintainer asked for a boilerplate "that will be used for future projects", and then for each module and adapter in turn. The build was stacked pull requests, merged into `main` on 2026-12-05, then the fixes decided on 2026-12-05, merged on 2026-12-06 ([delivery plan](delivery-plan.md)).
+
+On 2026-12-23 the maintainer accepted that Bento becomes packages that a project installs and upgrades, in place of a copy ([ADR 0117](../adr/0117-ship-bento-as-packages.md)). The first step, merged on 2026-12-25, made it a framework: what every program shares is a crate of its own, and a project's modules plug into it ([ADR 0134](../adr/0134-plug-modules-in-through-one-trait.md)). Next review: the maintainer's decision to publish the first packages.
 
 ## Completion check
 

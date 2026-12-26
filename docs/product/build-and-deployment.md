@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-15 |
-| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Product or service | Bento, the Rust API framework: its first release (0.1.0) |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
@@ -12,7 +12,7 @@
 | Review trigger | When the toolchain, the lockfile, the Dockerfile, the CI workflow, the binary's commands, configuration, migrations or recovery steps change, and when a project records its own hosting |
 | Related work | [Configuration](../architecture.md#configuration), [runbook](runbook.md), [test report](test-report.md), [known issues](known-issues.md) |
 
-This guide describes the code at `c615b15`. A project made from the template takes it over, and `cargo xtask rename <name>` renames `bento` below.
+This guide describes the code at `c615b15`. A project built on Bento takes it over, and `cargo xtask rename <name>` renames `bento` below.
 
 ## Delivery model
 
@@ -32,8 +32,8 @@ The local commands are in [commands](../commands.md) and [testing](../testing.md
 | Workflow | CI job | Runs when | Command | Gate |
 |---|---|---|---|---|
 | Commit | What changed | Always | `cargo xtask affected --base origin/main`, or `--all` from `ci.yml` | Sets `$PACKAGES` |
-| Commit | Format and lint | A package is affected | `cargo fmt --all --check`, then `cargo clippy $PACKAGES --all-targets --locked -- -D warnings`; then, in the template's own repository, `cargo xtask rename my-api`, `git diff --exit-code HEAD` on the migrations, `cargo xtask architecture`, before the rename and after it (since #324), and `cargo check $PACKAGES --all-targets --locked` (since #312) | No format change and no warning, and a copy of the template renamed as a project keeps the template's migrations, compiles, and follows the architecture rules |
-| Commit | Tests without services | A package is affected | `cargo test $PACKAGES --locked`, then `cargo xtask integrations --check $PACKAGES --locked`; then, in the template's own repository, on a change to `shared/`, `server/` or the generators, `cargo xtask new-module purchasing --entity purchase_order_line` and `cargo xtask new-use-case` for three use cases, with the tests, clippy, the format and the docs of what they write (since #222, [ADR 0106](../adr/0106-generate-modules-and-use-cases-from-templates.md)) | Every test of the selected packages that needs no service passes, each ignored test is in a module named after its integration and ignored for its reason, and what the generators write passes what every change must |
+| Commit | Format and lint | A package is affected | `cargo fmt --all --check`, then `cargo clippy $PACKAGES --all-targets --locked -- -D warnings`; then, in Bento's own repository, `cargo xtask rename my-api`, `git diff --exit-code HEAD` on the migrations, `cargo xtask architecture`, before the rename and after it (since #324), and `cargo check $PACKAGES --all-targets --locked` (since #312) | No format change and no warning, and a copy renamed as a project keeps Bento's migrations, compiles, and follows the architecture rules |
+| Commit | Tests without services | A package is affected | `cargo test $PACKAGES --locked`, then `cargo xtask integrations --check $PACKAGES --locked`; then, in Bento's own repository, on a change to `shared/`, `server/` or the generators, `cargo xtask new-module purchasing --entity purchase_order_line` and `cargo xtask new-use-case` for three use cases, with the tests, clippy, the format and the docs of what they write (since #222, [ADR 0106](../adr/0106-generate-modules-and-use-cases-from-templates.md)) | Every test of the selected packages that needs no service passes, each ignored test is in a module named after its integration and ignored for its reason, and what the generators write passes what every change must |
 | Commit | Proofs | A package is affected | `cargo xtask prove $PACKAGES`, with Verus 0.2026.12.20.7c69201, its release checked against its SHA-256 ([ADR 0091](../adr/0091-prove-what-tests-cannot-cover-with-verus.md)) | Verus proves every contract of the selected packages, for every input, and accepts no step on trust |
 | Commit | Migrations | A package is affected | `cargo xtask migrations --base origin/main`; from `ci.yml`, `--all`, and on a push to `main` `--base` the commit before the push | No merged migration changes, or goes without its whole module, and each new one follows the [rules](../guides/change-the-database-schema.md) |
 | Commit | Unused dependencies | A package is affected | `cargo-machete` 0.10.1, installed by `taiki-e/install-action`, which checks the release's hash | No crate declares a dependency that its code does not use |
@@ -123,11 +123,11 @@ Secrets belong in the secret store: the database URLs, the cache and SMTP URLs t
 - Since #36, an older worker passes over a job of a kind it does not declare: it gives the job back untried, for a worker that knows the kind, due again within 5 minutes, and logs a WARN the first time. Queue new kinds during a mixed rollout only if every older worker passes jobs over. A job that such workers have passed over for a day dies: "for 24 hours, workers that do not know the job kind <kind> passed it over". Retry it under the worker and API rules in [RB-05](runbook.md#rb-05-handle-dead-jobs).
 - Where either release is from before #36, the older one still puts back its own versions of the built-ins, which the newer one restores only at its next start, and its workers kill the jobs of a kind they do not declare at once: "no module declares the job kind <kind> any more". One from before #32 also demotes the newer built-in roles, and the new release then refuses to start ([KI-14](known-issues.md)). Between such releases, once an instance of the new release has started, start no instance of the older one, and let the platform restart none: keep the old instances running, unrestarted, until the new ones replace them, and roll forward rather than back. Keep new kinds out of the queue until the pre-#36 workers stop, or stop those workers before enabling producers of the new kinds.
 
-The template takes no backups. Applying a migration, deleting a dead job or a file's content, and sending an email cannot be undone.
+Bento takes no backups. Applying a migration, deleting a dead job or a file's content, and sending an email cannot be undone.
 
 ### Two database roles
 
-With `bento migrate` as a step of its own ([step 5](#deployment-procedure)), the step can connect as a database role that owns the schemas, and the instances as one that may only read and write rows. An instance, and whatever runs SQL through it, then cannot change the schema, nor disable the trigger that refuses edits to the records of changes: only the tables' owner, whoever may act as it, or a superuser can ([ADR 0046](../adr/0046-refuse-edits-to-records-of-changes.md)). [ADR 0105](../adr/0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md) says what that rests on. No migration grants anything, since the roles are each project's own. The template's Compose file and CI use one login, a superuser.
+With `bento migrate` as a step of its own ([step 5](#deployment-procedure)), the step can connect as a database role that owns the schemas, and the instances as one that may only read and write rows. An instance, and whatever runs SQL through it, then cannot change the schema, nor disable the trigger that refuses edits to the records of changes: only the tables' owner, whoever may act as it, or a superuser can ([ADR 0046](../adr/0046-refuse-edits-to-records-of-changes.md)). [ADR 0105](../adr/0105-keep-the-servers-login-from-turning-off-the-refusal-with-a-migration-role.md) says what that rests on. No migration grants anything, since the roles are each project's own. Bento's Compose file and CI use one login, a superuser.
 
 - **`migrate`** connects as the migration role, `app_migrate` in the SQL below, in `DATABASE_URL` and in each `<MODULE>_DATABASE_URL`, which are all the settings it needs: keep them out of the instances' settings, or an instance could act as the owner. `bento migrations` runs with the same settings, since `app_instance` may be refused the histories (the optional revokes, below). It needs `CREATE` on each database on every run, not only the first: each run asks to create each module's schema if it is missing, and Postgres checks the right before it looks.
 - **The instances, and the one-off commands run with their settings** (`grant-role`, `attach-policy`, `detach-policy`, `dead-jobs` and `set-rollout`), connect as `app_instance` in every database URL, `DATABASE_READ_URL` and each `<MODULE>_DATABASE_READ_URL` included, with `DATABASE_RUN_MIGRATIONS=false`. With `true`, the default, each stops as it starts, with "permission denied for database", even once the schemas exist.
@@ -150,7 +150,7 @@ ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO app_i
 ALTER DEFAULT PRIVILEGES GRANT USAGE ON SEQUENCES TO app_instance;
 ```
 
-`\password` sends each password hashed, so that it reaches neither the server's log nor psql's history. The defaults give `app_instance` what it needs on each schema and table that `app_migrate` creates in that database from then on, a new module's included; set `IN SCHEMA`, they would miss a new schema. The template makes no sequence: the line for them is for a project that does, such as with a `serial` column. PostgreSQL 14 and earlier let every role create in a database's `public` schema, and a server upgraded from them may still: the `REVOKE` ends that, and changes nothing elsewhere. Only a superuser or the schema's owner can: for anyone else, psql warns that "no privileges could be revoked", and goes on. Once it is done, `SELECT has_schema_privilege('app_instance', 'public', 'CREATE');` answers `f`.
+`\password` sends each password hashed, so that it reaches neither the server's log nor psql's history. The defaults give `app_instance` what it needs on each schema and table that `app_migrate` creates in that database from then on, a new module's included; set `IN SCHEMA`, they would miss a new schema. Bento makes no sequence: the line for them is for a project that does, such as with a `serial` column. PostgreSQL 14 and earlier let every role create in a database's `public` schema, and a server upgraded from them may still: the `REVOKE` ends that, and changes nothing elsewhere. Only a superuser or the schema's owner can: for anyone else, psql warns that "no privileges could be revoked", and goes on. Once it is done, `SELECT has_schema_privilege('app_instance', 'public', 'CREATE');` answers `f`.
 
 **Where the migrations already ran,** the login that ran them owns the schemas, so it stays the migration role: put its name in place of `app_migrate`, and create only `app_instance`. An administrator runs the two lines for each database here too. Connected as that login to each database, run the three defaults above, then grant what exists, naming the modules' schemas in that database, which `\dn` lists:
 
@@ -215,7 +215,7 @@ What it undoes:
 | Emails sent, jobs run, contents deleted | No | None |
 | `JOBS_QUEUE` or `FILES_STORAGE` | No: jobs and contents stay where they were written | RB-09 |
 
-Once a migration has run, recovery is forward by default. The project's release owner decides, and the Maintainer for the template.
+Once a migration has run, recovery is forward by default. The project's release owner decides, and the Maintainer for Bento.
 
 ### Where a policy is attached
 
@@ -236,7 +236,7 @@ The candidate is `main`: since the stack merged on 2026-12-05, and since `f437cd
 
 ## Adopt the platform walkthrough
 
-N/A: the template has no platform. Each project writes this per environment, from the procedure above. A start waits as long as another instance's migration holds the lock.
+N/A: Bento has no platform of its own. Each project writes this per environment, from the procedure above. A start waits as long as another instance's migration holds the lock.
 
 ## Completion check
 

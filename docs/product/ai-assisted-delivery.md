@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-22 |
-| Product or service | bento-rs, the Rust API template: how coding agents change it |
+| Product or service | Bento, the Rust API framework: how coding agents change it |
 | Owner | Maintainer |
 | Reviewers | Coding agents that did not write the change, in pull request review ([review policy](#review-policy)) |
 | Status | Draft |

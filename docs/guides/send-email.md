@@ -253,7 +253,7 @@ If only your project uses it, write an `EmailSender` in a file of `server/src/`,
 
 Say in its `DeliveryError` what each failure means, as the table [above](#when-sending-fails) does: whether to try again, and whether it is about the sender.
 
-In the template itself, a provider with an HTTP API like these takes four changes:
+In Bento itself, a provider with an HTTP API like these takes four changes:
 
 1. A variant of `EmailApi` (`modules/notifications/infrastructure/src/api.rs`), with its name, usual address and path. Add a match arm in `ApiEmailSender::request` that calls the new request builder.
 2. A file in `src/api/` that builds its request, with tests against `FakeApi`. Declare the module in `api.rs` alongside the existing providers. Look at `resend.rs` for the simplest example.

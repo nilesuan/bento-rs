@@ -44,7 +44,7 @@ Answer these questions before you write a module or a feature, in its issue. The
 | Proof | Does pure code of its own decide who may do what, match or read what a caller sent, or compute a limit? Then what does that code promise for every input, in a contract that Verus proves where it can? | [Rule 17](../AGENTS.md#rules); [prove a function](guides/prove-a-function.md) |
 | Documents | Does it change the architecture, a rule or the stack, or choose between real alternatives that someone will question later? Then it needs a decision record. Which docs change with it, the product's included, and what does the changelog tell a project to port? | [Definition of done](../AGENTS.md#definition-of-done); [decision records](adr/README.md) |
 
-What a business wants to learn from its users is a project's own question. The template has [no product analytics](product/register.md#applicability-and-combinations): a project counts what it needs, such as orders by channel, as [record your own](guides/observability.md#record-your-own) shows, and never by user.
+What a business wants to learn from its users is a project's own question. Bento has [no product analytics](product/register.md#applicability-and-combinations): a project counts what it needs, such as orders by channel, as [record your own](guides/observability.md#record-your-own) shows, and never by user.
 
 ## An example
 

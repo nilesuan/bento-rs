@@ -300,9 +300,13 @@ pub trait RevokedTokens: Send + Sync {
 pub trait ExternalTokens: Send + Sync {
     /// The claims of a token that the provider signed for this server, or
     /// `None` for any other string. Does not check expiry: use cases do,
-    /// with their clock. Fails only when the token names a key that the
-    /// provider's keys could not be fetched to find, as when it has rotated
-    /// to a new key while it cannot be reached: an outage, not a bad token.
+    /// with their clock. Fails only when the token names a key that this
+    /// server does not have, while it cannot tell whether the provider signs
+    /// with it: when the provider's keys could not be fetched, as when it
+    /// has rotated to a new key while it cannot be reached, or when none of
+    /// those that it publishes for signatures can be read here. That is a
+    /// fault of the provider, of its keys or of the way to it, whether the
+    /// token is good or not.
     async fn verify(&self, token: &str) -> Result<Option<ExternalClaims>, AppError>;
 }
 

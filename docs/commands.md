@@ -50,4 +50,4 @@ What you can run from the root of the repository. The server's commands read the
 | `cargo xtask new-migration <module> <description>` | Start a new migration of a module, named by the current time in UTC, for you to fill in ([guide](guides/change-the-database-schema.md)) |
 | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` | Update `server/schema.graphql` and `server/openapi.json`, once a route, a field or a wire type changed |
 | `cargo xtask copy-dependencies <checkout>` | Copy the compiled dependencies to another checkout, such as a new git worktree, which then compiles only its own crates ([contributing](../CONTRIBUTING.md#work-in-more-than-one-checkout)) |
-| `cargo xtask rename <name>` | Turn the template into your project |
+| `cargo xtask rename <name>` | Give a new project its name, wherever `bento` stands: the binary, the database, the docs and the links ([guide](guides/new-project.md#2-rename)) |

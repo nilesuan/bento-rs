@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-20 |
-| Product or service | bento-rs, the Rust API template: the repository, its dependencies and its build |
+| Product or service | Bento, the Rust API framework: the repository, its dependencies and its build |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
@@ -25,7 +25,7 @@
   - the service images in [docker-compose.yml](../../docker-compose.yml) and CI;
   - the documentation;
   - the repository's settings on GitHub.
-- **Out of scope:** running services, since the template runs none. Each project made from the template keeps a maintenance plan of its own, and may start from this one.
+- **Out of scope:** running services, since Bento runs none. Each project built on Bento keeps a maintenance plan of its own, and may start from this one.
 - **Priorities, in order:**
   1. security fixes, in the code, the dependencies or the base images;
   2. CI that passes;
@@ -41,7 +41,7 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
 |---|---|---|---|---|---|---|
 | Dependency and vulnerability review | `Cargo.lock`; the base and service images; BuildKit and the SBOM generator | Monthly and before each release; at once when an advisory names a crate in use, or a run of `rescan.yml` fails | Maintainer; no backup | Read Dependabot's alerts and pull requests, which cover `main`. `cargo update`, which stays within the minimum Rust version. Since #115, CI's Dependencies job checks every crate against the [RustSec advisories](https://rustsec.org/), and its licence, on each push that can affect a package and each push to `main` ([ADR 0056](../adr/0056-check-every-crates-advisories-and-licences.md)). For each monthly and pre-release review, run `cargo deny --locked check` against the current `Cargo.lock` to catch advisories published since the last CI run. Every Monday, `rescan.yml` checks `main`'s crates for advisories and scans the newest release's image again: read its failed runs, and its alerts in code scanning (`released-image`). A fix for the image ships in a patch release ([ADR 0066](../adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)). Read the warnings, such as crates in more than one version, and before an ignore in `deny.toml` ends, replace the crate or decide again ([risks](risks.md), RISK-05). Review and merge Dependabot's weekly pull requests for the base images' digests and the actions' commits ([ADR 0030](../adr/0030-pin-scan-and-sign-the-image.md)), and update by hand what Dependabot does not read: the Dockerfile frontend's digest, and the version and digest of BuildKit, in `release.yml` and `pull-request.yml` together, and of the SBOM generator, in `release.yml`, each moved to its newest release, with the digest of its index that `docker buildx imagetools inspect <image>:<version>` prints ([ADR 0072](../adr/0072-pin-buildkit-and-the-sbom-generator-and-give-the-releases-scan-its-own-settings.md)). Read the images' release notes. Since #166, for every workflow run on `main` or in a pull request since the previous review, read the Harden-Runner reports linked in the job summaries for connections StepSecurity flags outside the job's baseline. Include both nightly `fuzz.yml` runs (batch fuzzing and corpus pruning), and pull request runs of `claude-code-review.yml` and `mutants.yml`. With StepSecurity Enterprise, the Detections page's Anomalous Network Calls tab can be used to review flagged calls across runs. A job with no report was not recorded ([ADR 0068](../adr/0068-record-what-each-ci-job-connects-to-with-harden-runner.md)) | A pull request of updates, with CI passing | [SECURITY.md](../../SECURITY.md) |
 | Patching and upgrades | The minimum Rust version; the actions; the service images | The minimum: every six months, or when a fix needs a newer Rust. The rest: before each release | Maintainer; no backup | Raising the minimum takes an ADR, and changes `rust-version` in `Cargo.toml`, which CI's job reads ([ADR 0079](../adr/0079-minimum-rust-1-95-0.md)) | A pull request, with CI passing | None |
-| Backup and recovery exercise | N/A: the template keeps no data, and GitHub holds the repository | None | None | None | None | None |
+| Backup and recovery exercise | N/A: Bento itself keeps no data, and GitHub holds the repository | None | None | None | None | None |
 | Access, key and certificate review | Who may push to and administer the repository, and who may pass the rulesets on `main` and the `v*` tags (`gh api repos/nilesuan/bento-rs/rulesets`); the GitHub credentials that agents use; the one repository secret, `CLAUDE_CODE_OAUTH_TOKEN`, which the Claude workflows of #15 use (`ci.yml` uses none) | Before each release | Maintainer; no backup | Review the repository's collaborators and the rulesets' bypass lists; revoke unused tokens | A line in [status](status.md) | None |
 | Capacity, cost and data retention review | N/A: no running service; CI is free for public repositories | None | None | None | None | None |
 | Runbook and contact validation | The reporting route in SECURITY.md; the [runbook](runbook.md) | Before each release | Maintainer; no backup | Check that private vulnerability reporting is on: `gh api repos/nilesuan/bento-rs/private-vulnerability-reporting` | A line in [status](status.md). Last: on, 2026-12-24 ([status](status.md#boundary-decision-and-updates)) | None |
@@ -58,7 +58,7 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
   2. record it in the [known issues](known-issues.md), and in the changelog, with what each project must change;
   3. release it. The answers behind the OpenSSF Best Practices badge promise that a vulnerability of medium severity or more is not public for over 60 days without a release that fixes it ([schedule](#maintenance-schedule));
   4. publish the advisory, with the affected releases, the one that fixes it, what each project must change, and who found it, unless they would rather not be named. Add it to the [register](#vulnerability-and-security-operations-loop).
-- **Projects are not updated by a release.** They copy the template, so every fix's changelog entry says what a project must port: the files and the change ([ASM-08](assumptions.md)).
+- **Projects are not updated by a release.** Each holds a copy of Bento, until Bento ships as packages ([ADR 0117](../adr/0117-ship-bento-as-packages.md)), so every fix's changelog entry says what a project must port: the files and the change ([ASM-08](assumptions.md)).
 - **Rollback:** revert the commit. A release is a tag, so a bad release is followed by a fixed one rather than deleted.
 
 ## Supportability and end of life
@@ -71,11 +71,11 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
 | SBOM generator | `docker/buildkit-syft-scanner` 1.13.0, pinned by digest in `release.yml` since #150 | Fixes arrive only in newer releases. The Dockerfile frontend's default tag, `stable-1`, named 1.13.0 on 2026-12-15 | [ADR 0072](../adr/0072-pin-buildkit-and-the-sbom-generator-and-give-the-releases-scan-its-own-settings.md) | Move to the newest release at each dependency review. Maintainer |
 | Postgres | 18, the version tested | Until 14 November 2030; Postgres 19 was released on 19 November 2026 and is not tested yet | [PostgreSQL versioning](https://www.postgresql.org/support/versioning/) | Test 19 when a project needs it. Maintainer |
 | RabbitMQ | 4.4.1, the version tested; the adapter needs 4.4 or later | Not checked | None | Check the supported series before each release. Maintainer |
-| Minimum Rust version | 1.95.0, since #176 | The Rust project supports only the latest stable; the minimum is the template's own promise | [ADR 0079](../adr/0079-minimum-rust-1-95-0.md) | Review every six months. Maintainer |
+| Minimum Rust version | 1.95.0, since #176 | The Rust project supports only the latest stable; the minimum is Bento's own promise | [ADR 0079](../adr/0079-minimum-rust-1-95-0.md) | Review every six months. Maintainer |
 | AWS SDK crates | The newest releases: since #21, `aws-config` 1.13.4 and `aws-sdk-sqs` 1.123.0; since #72 ([ADR 0048](../adr/0048-amazon-ses-api.md)), `aws-sdk-sesv2` 1.150.0 | Fixes arrive only in newer releases | [ADR 0023](../adr/0023-minimum-rust-1-94-1.md) | Update with the other crates, the three together, since they share their runtime crates; raise the minimum when a release needs it ([risks](risks.md), RISK-04). Maintainer |
 | Pinned service images | ElasticMQ 1.7.1, RabbitMQ 4.4.1, Grafana LGTM 0.42.0 | Not checked | None | Update them before each release. Maintainer |
 
-The repository's one credential is `CLAUDE_CODE_OAUTH_TOKEN`, added on 2026-12-04 for the Claude workflows of #15; its expiry is not recorded. Rotate it if it leaks, and remove it if those workflows go. No certificate or licence of the template expires.
+The repository's one credential is `CLAUDE_CODE_OAUTH_TOKEN`, added on 2026-12-04 for the Claude workflows of #15; its expiry is not recorded. Rotate it if it leaks, and remove it if those workflows go. No certificate or licence of Bento expires.
 
 ## Backlog and review
 
@@ -98,7 +98,7 @@ Agents write most of the changes ([AI-assisted delivery](ai-assisted-delivery.md
 
 ## AI evaluation maintenance
 
-N/A: the template has no AI features.
+N/A: Bento has no AI features.
 
 ## Telemetry and AI control maintenance
 
@@ -113,7 +113,7 @@ This section is also the internal record behind [SECURITY.md](../../SECURITY.md)
   - GitHub's private vulnerability reporting, which is on (checked 2026-12-04);
   - an issue that asks for a contact, without details, for those who cannot use it.
 - **Owner:** Maintainer, with no backup.
-- **Applicability:** a report is assessed against the template's code and dependencies. A report about a project made from the template belongs to that project, and a report about a dependency to its maintainers.
+- **Applicability:** a report is assessed against Bento's code and dependencies. A report about a project built on Bento belongs to that project, and a report about a dependency to its maintainers.
 - **Deadlines:** one is public. The answers behind the OpenSSF Best Practices badge say that no vulnerability of medium severity or more stays public for over 60 days with no release that fixes it ([schedule](#maintenance-schedule)). No response time is promised. Internal targets are pending the maintainer's decision.
 - **Fixing:** in public, on `main`, as [Change handling](#change-handling) says. GitHub turns a report that is accepted into the draft of its advisory, whose text everyone can read once it is published: write that text anew first, without the reporter's contact details or anything else that they want left out ([SECURITY.md](../../SECURITY.md#disclosure-and-credit)). The advisory and the changelog then name the affected releases and what projects must change.
 - **Exceptions:** recorded in [known issues](known-issues.md).
@@ -123,7 +123,7 @@ This section is also the internal record behind [SECURITY.md](../../SECURITY.md)
   - SECURITY.md was prepared in #16.
   - It is published once #16 is merged onto `main`, where GitHub shows it in the repository's Security tab.
   - The intake route has not been exercised with a test report: NOT RUN.
-- **security.txt:** N/A, since the template has no website.
+- **security.txt:** N/A, since Bento has no website.
 - **Vulnerability register:** the table below, started with five advisories against 0.1.0 ([KI-27](known-issues.md)).
 
 | Advisory | What it allowed | Severity | Found | Fixed on `main` | Published | Release |
@@ -154,11 +154,11 @@ The first five did not follow the order that [Change handling](#change-handling)
 
 ## Operational review cycles
 
-The template runs no service, so it has no access reviews of production, no test-data refresh, no responder exercises and no continuity checks. The cycles it does have are in the schedule above. Each project runs its own ([runbook](runbook.md)).
+Bento runs no service, so it has no access reviews of production, no test-data refresh, no responder exercises and no continuity checks. The cycles it does have are in the schedule above. Each project runs its own ([runbook](runbook.md)).
 
 ## Upgrade execution and population reconciliation
 
-The template's upgrades change one repository. The population that matters is the projects made from it, and the template can neither list nor reach them ([ASM-08](assumptions.md)). The changelog is the only route: each fix says what a project must port, and each project reconciles itself.
+Bento's upgrades change one repository. The population that matters is the projects built on it, and Bento can neither list nor reach them ([ASM-08](assumptions.md)). The changelog is the only route: each fix says what a project must port, and each project reconciles itself.
 
 ## Completion check
 

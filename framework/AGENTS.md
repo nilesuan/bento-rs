@@ -1,6 +1,6 @@
 # The framework
 
-These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules apply here too. `framework` is what a project's program is made of but for its own modules: Bento's modules with their adapters, the HTTP server, the workers and the commands. A project plugs into it from [`server`](../server/AGENTS.md), and changes nothing here ([ADR 0134](../docs/adr/0134-plug-modules-in-through-one-trait.md)).
+These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules apply here too. `framework` is Bento as a program uses it: Bento's own modules with their adapters, the HTTP server, the workers and the commands. A project plugs its modules into it from [`server`](../server/AGENTS.md), and changes nothing here ([ADR 0134](../docs/adr/0134-plug-modules-in-through-one-trait.md)).
 
 ```text
 src/module.rs          how a project's module plugs in: Module, the Manifest of what it declares, the Host it is built with, its Parts, Seed
