@@ -1,8 +1,14 @@
-//! A connection that ends once its client takes nothing of its answers.
+//! A connection that ends once its client takes nothing of its answers, and
+//! not before one that is still sending could take the last.
 
 use std::{
     io::{self, IoSlice},
+    mem::MaybeUninit,
     pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -12,6 +18,10 @@ use tokio::{
     net::TcpStream,
     time::{Sleep, sleep},
 };
+
+/// How long a client that is still sending has, at most, to take the answer
+/// that did not wait for that.
+const TO_BE_HEARD: Duration = Duration::from_secs(5);
 
 /// A stream whose writes fail once they have waited for `limit` without its
 /// client taking anything ([ADR 0147]).
@@ -23,7 +33,11 @@ use tokio::{
 /// has nothing to write yet is not the client's fault, and one that the
 /// client takes something of starts the time again.
 ///
+/// Its shutdown waits for a client that is `still_sending` as its last request
+/// is answered ([ADR 0149]).
+///
 /// [ADR 0147]: ../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
+/// [ADR 0149]: ../../docs/adr/0149-hear-out-a-client-that-is-answered-early.md
 #[derive(Debug)]
 pub struct TimedWrites<S> {
     stream: S,
@@ -31,24 +45,38 @@ pub struct TimedWrites<S> {
     limit: Option<Duration>,
     /// Runs while a write waits.
     waiting: Option<Pin<Box<Sleep>>>,
+    still_sending: Arc<AtomicBool>,
+    /// Runs while the shutdown waits.
+    closing: Option<Pin<Box<Sleep>>>,
     /// Called as the connection ends, for what the kernel still holds of it.
     leave: fn(&S, Option<Duration>),
 }
 
 impl TimedWrites<TcpStream> {
     /// A connection that the server has accepted.
-    pub fn accepted(stream: TcpStream, limit: Option<Duration>) -> Self {
+    pub fn accepted(
+        stream: TcpStream,
+        limit: Option<Duration>,
+        still_sending: Arc<AtomicBool>,
+    ) -> Self {
         kernel::hold_little(&stream);
-        Self::new(stream, limit, kernel::give_up_on_the_rest)
+        Self::new(stream, limit, still_sending, kernel::give_up_on_the_rest)
     }
 }
 
 impl<S> TimedWrites<S> {
-    fn new(stream: S, limit: Option<Duration>, leave: fn(&S, Option<Duration>)) -> Self {
+    fn new(
+        stream: S,
+        limit: Option<Duration>,
+        still_sending: Arc<AtomicBool>,
+        leave: fn(&S, Option<Duration>),
+    ) -> Self {
         Self {
             stream,
             limit,
             waiting: None,
+            still_sending,
+            closing: None,
             leave,
         }
     }
@@ -89,7 +117,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for TimedWrites<S> {
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -114,13 +142,40 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
         self.stream.is_write_vectored()
     }
 
-    /// A TCP stream's flush never waits, and nor does its shutdown.
+    /// A TCP stream's flush never waits, and nor does its own shutdown.
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().stream).poll_flush(cx)
     }
 
+    /// Tells the client that nothing more comes. What one that is still
+    /// sending sends is then read and thrown away until it has closed its
+    /// side too, for [`TO_BE_HEARD`] at most: the kernel resets a connection
+    /// that is closed with something unread, or that still gets something
+    /// after, and a client that meets this may never read its answer.
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+        let this = self.get_mut();
+        let closing = match &mut this.closing {
+            Some(closing) => closing,
+            closing @ None => {
+                ready!(Pin::new(&mut this.stream).poll_shutdown(cx))?;
+                if !this.still_sending.load(Ordering::Relaxed) {
+                    return Poll::Ready(Ok(()));
+                }
+                closing.insert(Box::pin(sleep(TO_BE_HEARD)))
+            }
+        };
+        // Before the rest, which never ends for one that sends fast enough.
+        if closing.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Ok(()));
+        }
+        let mut space = [MaybeUninit::uninit(); 16 * 1024];
+        loop {
+            let mut sent = ReadBuf::uninit(&mut space);
+            let read = ready!(Pin::new(&mut this.stream).poll_read(cx, &mut sent));
+            if read.is_err() || sent.filled().is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+        }
     }
 }
 
@@ -176,7 +231,7 @@ mod kernel {
 mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
-        time::{Instant, timeout},
+        time::{Instant, advance, timeout},
     };
 
     use super::*;
@@ -186,7 +241,13 @@ mod tests {
     /// A connection that holds 16 bytes that its client has not taken.
     fn connection(limit: Option<Duration>) -> (TimedWrites<DuplexStream>, DuplexStream) {
         let (server, client) = duplex(16);
-        (TimedWrites::new(server, limit, |_, _| {}), client)
+        let server = TimedWrites::new(server, limit, Arc::default(), |_, _| {});
+        (server, client)
+    }
+
+    /// Says that its client is still sending.
+    fn hears_out<S>(connection: &TimedWrites<S>) {
+        connection.still_sending.store(true, Ordering::Relaxed);
     }
 
     #[tokio::test(start_paused = true)]
@@ -255,6 +316,89 @@ mod tests {
 
         assert!(written.is_err(), "the write did not wait");
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_is_still_sending_can_take_its_answer() {
+        let (mut server, mut client) = connection(None);
+        hears_out(&server);
+        let started = Instant::now();
+
+        let answer = async {
+            server.write_all(b"no").await.expect("there is room");
+            server.shutdown().await.expect("the client is there");
+            drop(server);
+        };
+        let ask = async {
+            // All that it has to say first, as many clients do.
+            let sent = client.write_all(&[7; 100_000]).await;
+            sent.expect("the server takes it");
+            let mut answer = String::new();
+            let read = client.read_to_string(&mut answer).await;
+            read.expect("reading the answer");
+            drop(client);
+            answer
+        };
+        let ((), answer) = tokio::join!(answer, ask);
+
+        assert_eq!(answer, "no");
+        assert_eq!(started.elapsed(), Duration::ZERO, "the client has closed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_that_does_not_close_is_given_5_seconds() {
+        for sends in [false, true] {
+            let (mut server, mut client) = connection(None);
+            hears_out(&server);
+            let started = Instant::now();
+
+            let send = async {
+                for _ in 0..100 {
+                    sleep(Duration::from_millis(100)).await;
+                    if sends {
+                        let sent = client.write_all(&[7; 16]).await;
+                        sent.expect("the server takes it");
+                    }
+                }
+            };
+            tokio::select! {
+                closed = server.shutdown() => closed.expect("it closes"),
+                () = send => panic!("it takes 10 seconds"),
+            }
+
+            assert_eq!(started.elapsed(), Duration::from_secs(5), "{sends}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nor_is_one_given_more_that_sends_faster_than_it_is_read() {
+        let client = tokio::io::join(tokio::io::repeat(7), tokio::io::sink());
+        let mut server = TimedWrites::new(client, None, Arc::default(), |_, _| {});
+        hears_out(&server);
+        let started = Instant::now();
+
+        let clock = async {
+            for _ in 0..60 {
+                advance(Duration::from_secs(1)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            closed = server.shutdown() => closed.expect("it closes"),
+            () = clock => panic!("it takes more than a minute"),
+        }
+
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_other_connection_closes_at_once() {
+        let (mut server, _client) = connection(None);
+        let started = Instant::now();
+
+        server.shutdown().await.expect("it closes");
+
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_kernel_has_a_limit_of_its_own_only_once_the_connection_ends() {
@@ -266,7 +410,7 @@ mod tests {
         let (_client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
         let (stream, _) = accepted.expect("a connection");
 
-        let connection = TimedWrites::accepted(stream, Some(LIMIT));
+        let connection = TimedWrites::accepted(stream, Some(LIMIT), Arc::default());
 
         let socket = SockRef::from(&connection.stream);
         let handle = socket.try_clone().expect("a second handle");
