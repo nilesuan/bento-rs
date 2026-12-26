@@ -167,7 +167,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0149](0149-hear-out-a-client-that-is-answered-early.md) | Hear out a client that is answered while it still sends, so that it gets the answer (amends 0097 and 0098) | accepted |
 | [0150](0150-store-uploads-as-they-arrive-a-limited-number-at-once.md) | Store uploads as they arrive, a limited number at once, and a quarter of them for one caller (amends 0011 and 0097) | accepted |
 | [0155](0155-let-users-change-their-own-password-by-a-default-policy.md) | Let signed-in users change their own password, by a default policy that an admin can take away (amends 0026, 0033, 0038, 0074, 0093, 0133 and 0137) | accepted |
-| [0156](0156-let-install-action-fall-back-to-nothing.md) | Let `taiki-e/install-action` fall back to nothing, in every step, and check it (amends 0045) | accepted |
+| [0156](0156-let-install-action-fall-back-to-nothing.md) | Let `taiki-e/install-action` fall back to nothing, in every step, and check it (amends 0045) | accepted; amended by 0158 |
 | [0157](0157-let-scorecard-skip-an-accepted-advisory-until-a-date.md) | Let Scorecard skip an advisory that the maintainer accepts, until a date (amends 0060) | accepted |
-| [0158](0158-refuse-a-blank-that-yaml-reads-otherwise-in-the-pin-check.md) | Refuse in the pin check a blank that YAML reads otherwise, and a reference that is not ASCII (amends 0075) | accepted |
+| [0158](0158-refuse-a-blank-that-yaml-reads-otherwise-in-the-pin-check.md) | Refuse in the pin check a blank that YAML reads otherwise, and a reference that is not ASCII (amends 0075 and 0156) | accepted |
 | [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md) | Let people connect apps to their account on a page of this server, as sessions that open one part of the API (amends 0013, 0025, 0026, 0033, 0038, 0039, 0041, 0074, 0093, 0133 and 0137) | accepted |

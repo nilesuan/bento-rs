@@ -4,7 +4,7 @@
 - Date: 2026-12-16
 - Amends [0030](0030-pin-scan-and-sign-the-image.md) and [0059](0059-check-the-workflows-security-with-zizmor.md)
 - Amended by [0081](0081-pass-a-local-step-action-until-the-repository-has-one.md): a step's local action, `uses: ./…`, passes, as the repository has none, until the issue that adds the first composite or local action decides whether the check refuses one
-- Amended by [0158](0158-refuse-a-blank-that-yaml-reads-otherwise-in-the-pin-check.md): the check refuses a line that holds white space other than a space or a tab, or a byte order mark after the file's start, and a reference to another repository or an image that holds a character that is not ASCII
+- Amended by [0158](0158-refuse-a-blank-that-yaml-reads-otherwise-in-the-pin-check.md): the check refuses a line that holds white space other than a space or a tab, a control character other than a tab, or a byte order mark after the file's start, and a reference to another repository or an image that holds a character that is not ASCII
 
 ## Context
 

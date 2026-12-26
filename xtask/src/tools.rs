@@ -105,8 +105,10 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
 /// readers may read otherwise than the check does: white space other than a
 /// space or a tab, which Rust's `trim` takes for a blank but YAML does not,
 /// as it reads one as part of a name or a value, or as a line break, or
-/// refuses it; and a byte order mark, which some YAML readers skip at the
-/// start of any line.
+/// refuses it; a control character other than a tab, such as a NUL, which
+/// some YAML readers skip where a key may start; and a byte order mark,
+/// which some YAML readers skip at the start of any line
+/// ([`crate::workflows::misread_character`]).
 fn misread(path: &str, raw: &[&str]) -> Vec<String> {
     raw.iter()
         .enumerate()
@@ -114,9 +116,9 @@ fn misread(path: &str, raw: &[&str]) -> Vec<String> {
             let character = crate::workflows::misread_character(line)?;
             Some(format!(
                 "{path}:{number}: the line holds U+{code:04X}, which YAML readers may read \
-                 otherwise than this check: white space other than a space or a tab, or a byte \
-                 order mark after the start of the file. Take it out, or write a space, a tab or a \
-                 line feed in its place (ADR 0156).",
+                 otherwise than this check: white space other than a space or a tab, a control \
+                 character, or a byte order mark after the start of the file. Take it out, or \
+                 write a space, a tab or a line feed in its place (ADR 0156, ADR 0158).",
                 number = at + 1,
                 code = u32::from(character),
             ))
@@ -870,8 +872,9 @@ mod tests {
             vec![format!(
                 ".github/workflows/commit.yml:{number}: the line holds U+{code}, which YAML \
                  readers may read otherwise than this check: white space other than a space or a \
-                 tab, or a byte order mark after the start of the file. Take it out, or write a \
-                 space, a tab or a line feed in its place (ADR 0156)."
+                 tab, a control character, or a byte order mark after the start of the file. Take \
+                 it out, or write a space, a tab or a line feed in its place (ADR 0156, ADR \
+                 0158)."
             )]
         };
         // To YAML, a no-break space is part of a name or a value: the action
@@ -904,6 +907,11 @@ mod tests {
             (
                 format!("      - \u{3000}uses: taiki-e/install-action@{COMMIT}\n"),
                 misread(7, "3000"),
+            ),
+            // YamlDotNet skips a NUL where a key may start.
+            (
+                format!("      - \0uses: taiki-e/install-action@{COMMIT}\n"),
+                misread(7, "0000"),
             ),
             // Some YAML readers break a line at U+2028, and read an input
             // in what the check takes for a comment.
