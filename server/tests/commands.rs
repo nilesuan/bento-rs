@@ -733,16 +733,13 @@ mod binary {
     /// `host:port` on this machine, where nothing listens: a connection to it
     /// is refused at once.
     fn refused() -> String {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
-        let address = listener.local_addr().expect("a bound address");
-        drop(listener);
-        address.to_string()
+        format!("{}:{}", Ipv4Addr::LOCALHOST, http::free_port())
     }
 
     /// A free port on this machine, so that a `serve` that started by mistake
     /// would not take another's.
     fn free_port() -> String {
-        refused().rsplit(':').next().expect("a port").to_owned()
+        http::free_port().to_string()
     }
 
     /// An identity provider and a RabbitMQ that refuse every connection.
