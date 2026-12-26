@@ -3,18 +3,18 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-08 |
-| Product or service | Bento, the Rust API framework: its first release (0.1.0), 0.2.0 and 0.3.0 |
+| Product or service | Bento, the Rust API framework: its first release (0.1.0), 0.2.0, 0.3.0 and 0.4.0 |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-25 |
+| Last reviewed | 2026-12-27 |
 | Review trigger | When a pull request is added to, merged from or dropped from the release, or a gate changes |
 | Related work | [PRD](prd.md), [roadmap](roadmap.md), [risks](risks.md), [status](status.md), [test report](test-report.md), [open pull requests](https://github.com/nilesuan/bento-rs/pulls) |
 
 ## Goal and boundaries
 
-- **Intended outcome and release scope:** release 0.1.0, with every capability in the [PRD](prd.md), on `main`. Then 0.2.0, as the maintainer decided on 2026-12-15: the fixes for the five vulnerabilities of 0.1.0 ([KI-27](known-issues.md#ki-27-five-vulnerabilities-of-010)), with every change merged into `main` since 0.1.0, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28's weaknesses still open then. Then 0.3.0, as the maintainer decided on 2026-12-24: every change merged into `main` since 0.2.0, with the fixes of KI-29 and KI-31 to KI-44 ([known issues](known-issues.md#known-issues)).
+- **Intended outcome and release scope:** release 0.1.0, with every capability in the [PRD](prd.md), on `main`. Then 0.2.0, as the maintainer decided on 2026-12-15: the fixes for the five vulnerabilities of 0.1.0 ([KI-27](known-issues.md#ki-27-five-vulnerabilities-of-010)), with every change merged into `main` since 0.1.0, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28's weaknesses still open then. Then 0.3.0, as the maintainer decided on 2026-12-24: every change merged into `main` since 0.2.0, with the fixes of KI-29 and KI-31 to KI-44 ([known issues](known-issues.md#known-issues)). Then 0.4.0, as the maintainer proposed on 2026-12-26: every change merged into `main` since 0.3.0, with the fixes of KI-06 and KI-45 to KI-62.
 - **Invariants that must remain true at every merge:**
   - every CI check passes;
   - no module depends on another, and no inner layer on a framework;
@@ -82,6 +82,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | Release | Release 0.1.0: the changelog's release section, a tag and a GitHub release | Maintainer | Merge, and steps 32 to 46 | Done, 2026-12-11 | The tag `v0.1.0` on `d4873ee`, and its [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.1.0) ([status](status.md#boundary-decision-and-updates)) |
 | Release 0.2.0 | Release 0.2.0: KI-27's fixes, and those of KI-08, KI-17, KI-26 and KI-28, with every change since 0.1.0; the changelog's release section, a tag and a GitHub release, then the five advisories marked as patched in it | Maintainer | #150, #175 and #182, merged by 2026-12-16; the fixes of KI-08, KI-17, KI-26 and KI-28, merged by 2026-12-22 at 23:20Z | Done, 2026-12-23 | The tag `v0.2.0` on `0bd03ef`, its image and its [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.2.0), and the five advisories, which name 0.2.0 as patched ([status](status.md#boundary-decision-and-updates)) |
 | Release 0.3.0 | Release 0.3.0: every change since 0.2.0, with the fixes of KI-29 and KI-31 to KI-44; the changelog's release section, a tag and a GitHub release, then the advisories of what it fixes, published with it as the patched version | Maintainer | Every change merged by 2026-12-24 at 18:39Z | Done, 2026-12-25 | The tag `v0.3.0` on `ddb6b1d`, its image, its [GitHub release](https://github.com/nilesuan/bento-rs/releases/tag/v0.3.0) and the ten advisories, which name 0.3.0 as patched ([status](status.md#boundary-decision-and-updates)) |
+| Release 0.4.0 | Release 0.4.0: every change since 0.3.0, with the fixes of KI-06 and KI-45 to KI-62; the changelog's release section, a tag and a GitHub release, then the advisories of what it fixes, published with it as the patched version | Maintainer | Every change merged by 2026-12-26 at 19:30Z | Proposed on 2026-12-26; the tag is pending | Pending: the tag `v0.4.0`, its image, its GitHub release and the advisories ([status](status.md#boundary-decision-and-updates)) |
 | First project | The first project made from 0.1.0 | Maintainer | Release | Unknown | The project builds and passes CI after `cargo xtask rename` |
 
 **#15 and #31 were not part of the stack.** #15 added the Claude Code GitHub workflows, and #31 made the review check a pull request's head and base before it queues. Both were squash-merged into `main` on 2026-12-05, before the stack. Since 2026-12-05 the review workflow is turned off, and only the maintainer starts Claude in GitHub, until the maintainer decides otherwise ([AI-assisted delivery](ai-assisted-delivery.md#enforcement-design)).
@@ -97,6 +98,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Reached on 2026-12-11 | Maintainer |
 | Release 0.2.0 | KI-27's fixes on `main`, #150, #175 and #182 merged, and the fixes of KI-08, KI-17, KI-26 and KI-28; the release gates below pass on the release commit | A `v0.2.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#020---2026-12-23), and the five advisories marked as patched in 0.2.0 | Reached on 2026-12-23 | Maintainer |
 | Release 0.3.0 | The release gates below pass on the release commit | A `v0.3.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#030---2026-12-25), and the advisories of what it fixes, published | Reached on 2026-12-25 | Maintainer |
+| Release 0.4.0 | The release gates below pass on the release commit | A `v0.4.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#040---2026-12-27), and the advisories of what it fixes, published | Proposed on 2026-12-26; not reached: the tag is pending | Maintainer |
 | The first project | 0.1.0 released | A project built on Bento that compiles and passes CI | Not set | Maintainer |
 
 ## Capacity and budget
@@ -130,6 +132,8 @@ The [risk and dependency register](risks.md) holds the risks. The critical one f
   For 0.2.0, the maintainer decided on 2026-12-15 to release KI-27's fixes, once #150, #175 and #182 had merged, which they had by 2026-12-16, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28's weaknesses still open then, which had all merged by 2026-12-22 at 23:20Z ([status](status.md#boundary-decision-and-updates)). The changelog has its section, and status records the decisions. They record no check of the [known issue gate](known-issues.md#known-issues), whose wording is 0.1.0's, nor a security review of the code merged since 0.1.0's; the review that FR-19 and FR-20 rest on, #133, has not run, and NFR-17's, #136, ran on 2026-12-23 on 0.1.0's pull requests alone.
 
   For 0.3.0, the maintainer decided on 2026-12-24 to release every change merged since 0.2.0 ([status](status.md#boundary-decision-and-updates)). The changelog has its section, and status records the decision. It records no check of the [known issue gate](known-issues.md#known-issues), nor a security review of the code merged since 0.1.0's; #133 has not run, and NFR-17's review has not run on the pull requests of 0.2.0 or 0.3.0.
+
+  For 0.4.0, the maintainer proposed on 2026-12-26 to release every change merged since 0.3.0 ([status](status.md#boundary-decision-and-updates)). The changelog has its section, and status records the proposal. It records no check of the [known issue gate](known-issues.md#known-issues), nor a security review of the code merged since 0.1.0's; #133 has not run, and NFR-17's review has not run on the pull requests of 0.2.0, 0.3.0 or 0.4.0.
 
 **Release gates.** The CI checks on the release commit, from a run that checks everything, as each push to `main` does ([ADR 0045](../adr/0045-test-in-tiers.md)):
 - the checks of each push: What changed, Format and lint, Tests without services, Proofs (since [ADR 0091](../adr/0091-prove-what-tests-cannot-cover-with-verus.md)), Migrations, Unused dependencies, Dependencies (since #115), Workflow lint, Workflow security (since #155), Secrets (since #157), Code patterns (since #162) and Doc warnings;

@@ -102,7 +102,7 @@ DEBT-09's list, each checked against the code, and fixed by #110 unless it says 
 
 No capacity has been agreed for debt. The proposal:
 - DEBT-07 before 0.1.0, since it is small, and it is done in #107; DEBT-02 is done in #21;
-- DEBT-01 is done in #56, in 0.3.0; DEBT-03 is done in #37, before 0.1.0, as decided on 2026-12-05; DEBT-04 is done in #57, as the maintainer asked on 2026-12-25;
+- DEBT-01 is done in #56, in 0.3.0; DEBT-03 is done in #37, before 0.1.0, as decided on 2026-12-05; DEBT-04 is done in #57, in 0.4.0, as the maintainer asked on 2026-12-25;
 - the rest when a project needs it.
 
 ## Closure
