@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-13
 - Amended by [0095](0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md): a pull request's Fuzzing job keeps every target without looking for a coverage report, and each step that runs ClusterFuzzLite's images ends its listing of artifacts at the last page
+- Amended by [0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md): the Fuzzing job gives ClusterFuzzLite no token, so it reads the job's checkout, and the corpus that the nightly prune leaves in a cache; a change to `xtask` cannot skip the job
 
 ## Context
 

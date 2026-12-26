@@ -24,6 +24,11 @@
 //! [`rename`](crate::rename) affects every package too: it writes the
 //! renamed copy of each that Format and lint compiles.
 //!
+//! CI asks for all this only while a change leaves alone what `xtask` is
+//! built from. It checks everything otherwise, without asking, so that no
+//! change chooses its own checks
+//! ([ADR 0141](../../docs/adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md)).
+//!
 //! The Docker image, and the build on the minimum Rust version, are checked
 //! again when the dependencies or the toolchain change: `Cargo.lock`, the
 //! root `Cargo.toml` or a package's, or the toolchain file, and, for the
