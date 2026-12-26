@@ -4,7 +4,8 @@ use identity_domain::{CredentialRepository, IdentityError, RefreshTokenRepositor
 use kernel::{AppError, Clock};
 
 use crate::{
-    IdentityPorts, Session, SessionSettings, refresh_tokens::PresentedTokens,
+    IdentityPorts, Session, SessionSettings,
+    refresh_tokens::{PresentedTokens, USED_AT_ONCE},
     sessions::SessionIssuer,
 };
 
@@ -63,9 +64,7 @@ impl RefreshSession {
         // Two requests with the same token: only one may win. The loser is
         // treated as a reuse.
         if !self.refresh_tokens.mark_used(token.hash(), now).await? {
-            self.presented
-                .end_reused(&token, now, "another request used it at the same moment")
-                .await?;
+            self.presented.end_reused(&token, now, USED_AT_ONCE).await?;
             return Err(IdentityError::InvalidRefreshToken.into());
         }
 

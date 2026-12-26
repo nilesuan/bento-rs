@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amends [0062](0062-fuzz-the-parsers-of-untrusted-text.md)
+- Amended by [0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md): the Fuzzing job asks GitHub for nothing, so `fuzz.yml` alone holds the script, and the check also keeps a token from a step that may fuzz a pull request's code
 
 ## Context
 

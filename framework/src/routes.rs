@@ -11,8 +11,9 @@ use crate::{Modules, build_schema, openapi};
 /// `Query` and `Mutation`, a line each: the method, or `query` or
 /// `mutation`, then a tab, then the path, or the field's name.
 ///
-/// What the document leaves out, this does too: `/graphql`, the probes and
-/// the document itself.
+/// What the document leaves out, this does too: `/graphql`, the probes, the
+/// page where a person lets an app in with what leads apps to it, and the
+/// document itself.
 pub fn routes(modules: &Modules) -> String {
     let mut lines = String::new();
     let mut add = |kind: &str, name: &str| {

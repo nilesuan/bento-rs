@@ -6,8 +6,9 @@ name: Nightly fuzzing
 # targets: each starts from the corpus that the runs before kept, and keeps
 # the inputs that reach new code. Later the same night, it prunes the corpus
 # of the inputs that reach nothing the others do not. The corpus is kept as
-# the artifacts of these runs, and a pull request's Fuzzing job starts from
-# it (pull-request.yml).
+# the artifacts of these runs. The pruned one is kept in a cache as well,
+# where a pull request's Fuzzing job, which has no token to read artifacts
+# with, starts from it (pull-request.yml, ADR 0141).
 #
 # A crash fails the run, and its input is an artifact of it, which anyone
 # can download from a public repository, as they can read the log. Handle it
@@ -43,7 +44,7 @@ concurrency:
 # actions give them, as of commit 884713a6c30a92e5e8544c39945cd7cb630abcd1.
 # The variables left out default to the same values in the images.
 # Dependabot does not move a docker:// step: move the digests and the
-# environment together, here and in pull-request.yml.
+# environment together, and the digests in pull-request.yml with them.
 
 # ClusterFuzzLite finds an artifact, such as a target's corpus, by listing
 # every artifact of the repository, 100 a page, and it stops only once it
@@ -54,9 +55,8 @@ concurrency:
 # that loop at a page with no items, then runs the image's own entrypoint,
 # which the step's args name. It fails the step when the loop is not the
 # code it expects: when a new digest changes it, check whether ClusterFuzzLite
-# still asks for pages past the last, then update the script, here and in
-# pull-request.yml, or drop it. cargo xtask architecture checks that both
-# hold the same script, and that each such step runs it.
+# still asks for pages past the last, then update the script, or drop it.
+# cargo xtask architecture checks that each such step runs it.
 env:
   STOP_AT_THE_LAST_PAGE: |
     import os
@@ -163,3 +163,20 @@ jobs:
           MODE: prune
           GIT_STORE_BRANCH: main
           GIT_STORE_BRANCH_COVERAGE: gh-pages
+          # With 'True', it deletes each target's corpus once it has kept it
+          # as an artifact, and the next step finds nothing.
+          LOW_DISK_SPACE: 'False'
+      # The folder that pull-request.yml's Fuzzing job reads: one folder for
+      # each target's corpus, under the same path. The image's user, root,
+      # owns the corpus, so it is copied.
+      - name: Lay the corpus out for the pull requests
+        run: |
+          mkdir store
+          cp --recursive cifuzz-pruned-corpus store/corpus
+      # A cache has the name of its run, since none is ever written twice:
+      # the job that restores it takes the newest.
+      - name: Keep the corpus for the pull requests
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: store/corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}

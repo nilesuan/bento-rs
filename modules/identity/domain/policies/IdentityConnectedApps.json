@@ -1,0 +1,18 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AppsOnYourOwnAccount",
+      "Effect": "Allow",
+      "Action": [
+        "identity:ConnectApp",
+        "identity:ListConnectedApps",
+        "identity:DisconnectApp"
+      ],
+      "Resource": "urn:bento::identity:connected-app/*",
+      "Condition": {
+        "StringEquals": { "identity:OwnerId": "${principal:Id}" }
+      }
+    }
+  ]
+}

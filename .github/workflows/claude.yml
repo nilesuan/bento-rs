@@ -34,12 +34,16 @@ jobs:
       id-token: write
       actions: read # Required for Claude to read CI results on PRs
     steps:
-      # Left as the action's setup has it: the maintainer changes this
-      # workflow. The token left on disk can only read.
-      - name: Checkout repository # zizmor: ignore[artipacked] the reason is above
+      # This job's token does not stay on disk. The action signs in to git
+      # with one of its own, which does, before Claude starts, but fetches
+      # the branch that Claude works on before that, which needs none in a
+      # public repository. In a private one, set `persist-credentials: true`:
+      # this job's token can only read (ADR 0141).
+      - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Run Claude Code
         id: claude

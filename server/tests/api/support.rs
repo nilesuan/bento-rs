@@ -13,12 +13,12 @@ use axum::{
 use files_infrastructure::InMemoryBlobStore;
 use framework::{
     App, Authentication, ClientIp, Health, InMemory, Modules, RequestCounters, RequestLimits,
-    RouteLimit, Settings, Sweeper, Swept, Worker,
+    RouteLimit, SetRollout, Settings, Sweeper, Swept, Worker,
 };
 use http_body_util::BodyExt;
-use identity_application::{AttemptLimits, ProviderSettings};
-use identity_domain::{AttemptKeys, RevokedTokens};
-use identity_infrastructure::{InMemoryRevokedTokens, testing::FakeProvider};
+use identity_application::{AppSettings, AppSignInSettings, AttemptLimits, ProviderSettings};
+use identity_domain::{AllowedApps, AppDocumentFields, AttemptKeys, Resources, RevokedTokens};
+use identity_infrastructure::{InMemoryAppDocuments, InMemoryRevokedTokens, testing::FakeProvider};
 use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp, UserEraser};
 use notifications_domain::{DeliveryError, Email, EmailSender, jobs::SEND_EMAIL};
 use notifications_infrastructure::InMemoryMailbox;
@@ -43,6 +43,32 @@ pub const CLIENT_IP_HEADER: &str = "x-forwarded-for";
 /// go over it cheaply, but over the limit for other bodies, 64 KiB, which
 /// must not apply to uploads.
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
+
+/// An app that [`TestApp::with_apps`] lets in: the address of its document,
+/// and where it has people sent back to.
+pub const APP: &str = "https://claude.ai/oauth/client";
+pub const APP_RETURN: &str = "https://claude.ai/callback";
+
+/// The part of the API that the app asks for.
+pub const APP_RESOURCE: &str = "https://api.example.com/mcp";
+
+/// The secret that the app keeps, and the challenge made from it: the
+/// example of RFC 7636, appendix B.
+pub const APP_VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+pub const APP_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+/// The settings of [`TestApp::with_apps`]: this server is at
+/// `https://api.example.com`, and lets in the apps on [`APP`]'s host, for
+/// [`APP_RESOURCE`].
+pub fn app_settings() -> AppSettings {
+    AppSettings {
+        resources: Resources::new(vec![APP_RESOURCE.to_owned()]),
+        sign_in: Some(AppSignInSettings {
+            issuer: "https://api.example.com".to_owned(),
+            allowed: AllowedApps::parse(&["claude.ai"]).expect("a host"),
+        }),
+    }
+}
 
 /// The settings of the router that `Settings` does not hold. By default,
 /// those of a deployment that sets none of them: no CORS, no GraphiQL, no
@@ -106,6 +132,7 @@ pub struct TestApp {
     sent: Mutex<Vec<Email>>,
     clock: Arc<TestClock>,
     blobs: InMemoryBlobStore,
+    app_documents: InMemoryAppDocuments,
 }
 
 /// Where the app's emails go: a mailbox, but while a test has the mail
@@ -268,6 +295,54 @@ impl TestApp {
         Self::with_settings(Settings::for_tests().with_attempt_limits(limits)).await
     }
 
+    /// The app, letting people connect [`APP`] to their accounts: the
+    /// settings name its host (`AUTH_CONNECTED_APPS`, see
+    /// [`app_settings`]), and `identity:ConnectedApps` is on for everyone.
+    /// Every other test app lets no app in, as a deployment that does
+    /// neither.
+    pub async fn with_apps() -> Self {
+        Self::with_apps_and_attempt_limits(|_| {}).await
+    }
+
+    /// The same, with the default limits on attempts changed by `limits`.
+    pub async fn with_apps_and_attempt_limits(limits: impl FnOnce(&mut AttemptLimits)) -> Self {
+        let app = Self::whose_settings_name_an_app(limits).await;
+        let on = ["identity:ConnectedApps", r#"{"everyone": true}"#];
+        SetRollout::from_args("bento", on.map(str::to_owned))
+            .expect("a call that it knows")
+            .run(&app.modules.features, Duration::from_secs(30))
+            .await
+            .expect("the feature is turned on");
+        app
+    }
+
+    /// As [`with_apps`](Self::with_apps), before an admin has turned
+    /// `identity:ConnectedApps` on.
+    pub async fn with_apps_off() -> Self {
+        Self::whose_settings_name_an_app(|_| {}).await
+    }
+
+    async fn whose_settings_name_an_app(limits: impl FnOnce(&mut AttemptLimits)) -> Self {
+        let settings = Settings::for_tests()
+            .with_apps(app_settings())
+            .with_attempt_limits(limits);
+        let app = Self::with_settings(settings).await;
+        app.publish_app(APP, &[APP_RETURN]);
+        app
+    }
+
+    /// Has the document at `address` say that it is of an app called
+    /// "Claude", which has people sent back to `returns`.
+    pub fn publish_app(&self, address: &str, returns: &[&str]) {
+        let document = AppDocumentFields {
+            client_id: address.to_owned(),
+            client_name: Some("Claude".to_owned()),
+            redirect_uris: returns.iter().map(|&uri| uri.to_owned()).collect(),
+            ..AppDocumentFields::default()
+        };
+        self.app_documents.publish(address, document);
+    }
+
     /// The app, letting web apps on `origins` call it from a browser.
     pub async fn with_cors(origins: &[&str]) -> Self {
         Self::with_request_timeout_and_cors(Duration::from_secs(30), origins).await
@@ -417,6 +492,7 @@ impl TestApp {
         let mail_server = Arc::new(MailServer::default());
         let clock = Arc::new(TestClock::default());
         let blobs = InMemoryBlobStore::default();
+        let app_documents = InMemoryAppDocuments::default();
         let orders = Arc::new(InMemoryOrderRepository::default());
         let request_timeout = settings.request_timeout;
         let modules = server::program_with(Orders {
@@ -428,6 +504,7 @@ impl TestApp {
             blobs: Arc::new(blobs.clone()),
             clock: clock.clone(),
             revoked_tokens: revoked,
+            app_documents: Arc::new(app_documents.clone()),
         })
         .await
         .expect("the modules start");
@@ -455,6 +532,7 @@ impl TestApp {
             sent: Mutex::default(),
             clock,
             blobs,
+            app_documents,
         }
     }
 

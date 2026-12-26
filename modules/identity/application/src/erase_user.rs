@@ -2,8 +2,8 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use identity_domain::{
-    CredentialRepository, ExternalIdentityRepository, OneTimeTokenRepository,
-    RefreshTokenRepository, RevokedTokens,
+    ConnectedAppRepository, CredentialRepository, ExternalIdentityRepository,
+    OneTimeTokenRepository, RefreshTokenRepository, RevokedTokens,
 };
 use kernel::{AppError, ErasedUser, TimeDelta, UserEraser};
 
@@ -17,14 +17,16 @@ use crate::sessions::deleted_principal_revocation;
 pub struct IdentityStores {
     pub credentials: Arc<dyn CredentialRepository>,
     pub refresh_tokens: Arc<dyn RefreshTokenRepository>,
+    pub connected_apps: Arc<dyn ConnectedAppRepository>,
     pub one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     pub external_identities: Arc<dyn ExternalIdentityRepository>,
     pub revoked_tokens: Arc<dyn RevokedTokens>,
 }
 
 /// The identity module's [`UserEraser`]: stops a deleted user's access
-/// tokens, then deletes their sessions, the tokens of their email links,
-/// their password and the links to their identity at a provider. It runs
+/// tokens, then deletes their sessions, the apps that they connected, the
+/// tokens of their email links, their password and the links to their
+/// identity at a provider. It runs
 /// first, so that their tokens are refused before the rest is erased, even
 /// where the request that deleted them could not stop them (ADR 0042,
 /// ADR 0074).
@@ -121,6 +123,12 @@ impl UserEraser for EraseUserIdentity {
             "deleting their sessions",
             stores.refresh_tokens.delete_all(user.id).await,
         );
+        // An app's tokens went with the sessions: this is what is known of
+        // the app.
+        note(
+            "deleting their connected apps",
+            stores.connected_apps.delete_all(user.id).await,
+        );
         note(
             "deleting their email links",
             stores.one_time_tokens.delete_all(user.id).await,
@@ -172,6 +180,7 @@ mod tests {
         IdentityStores {
             credentials: ports.credentials,
             refresh_tokens: ports.refresh_tokens,
+            connected_apps: ports.connected_apps,
             one_time_tokens: ports.one_time_tokens,
             external_identities: identities.clone(),
             revoked_tokens: ports.revoked_tokens,
@@ -202,13 +211,28 @@ mod tests {
             .link(&at_the_provider, ada.user_id, harness.now())
             .await
             .unwrap();
+        let app = harness.connected("ada@example.com").await;
+        let bobs_app = harness.connected("bob@example.com").await;
         let eraser = EraseUserIdentity::new(stores(&harness, &identities), REQUEST_TIMEOUT);
         let ports = harness.ports();
+        let find_app = async |access_token| {
+            let id = SessionId::from_uuid(harness.session_of(access_token));
+            ports.connected_apps.find(id).await.unwrap()
+        };
+        assert!(find_app(&app.access_token).await.is_some());
 
         eraser.erase_user(&erased(ada.user_id)).await.unwrap();
         eraser.erase_user(&erased(ada.user_id)).await.unwrap();
 
         assert!(!harness.works(&ada.access_token).await, "refused at once");
+        assert!(!harness.opens(&app.access_token).await);
+        assert_eq!(find_app(&app.access_token).await, None);
+        assert_eq!(
+            harness.refusal_of(&app.refresh_token).await,
+            "identity.invalid_grant"
+        );
+        assert!(harness.opens(&bobs_app.access_token).await);
+        assert!(find_app(&bobs_app.access_token).await.is_some());
         assert_eq!(ports.credentials.find(ada.user_id).await.unwrap(), None);
         assert_eq!(
             ports

@@ -2,19 +2,21 @@
 //! on (`APP_GRAPHIQL`, `APP_GRAPHQL_INTROSPECTION`), and GraphiQL's page
 //! runs only the files it pins, under its Content Security Policy.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use async_graphql::parser::{parse_schema, types::TypeSystemDefinition};
 use axum::{
     body::Body,
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{Method, StatusCode, header},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use framework::build_schema;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
-use crate::support::TestApp;
+use crate::{
+    pages::{attribute, hashes, policy, tags},
+    support::TestApp,
+};
 
 const SCHEMA: &str = "{ __schema { queryType { name } } }";
 const TYPE: &str = r#"{ __type(name: "Query") { name } }"#;
@@ -94,28 +96,6 @@ async fn introspection_alone_reads_the_schema_and_serves_no_graphiql() {
     );
 }
 
-/// The start tags `<name …>` in `page`, each up to its `>`.
-fn tags<'a>(page: &'a str, name: &str) -> Vec<&'a str> {
-    page.match_indices(&format!("<{name}"))
-        .map(|(at, _)| {
-            let tag = &page[at..];
-            &tag[..=tag.find('>').expect("a tag ends")]
-        })
-        .filter(|tag| tag[name.len() + 1..].starts_with(|c: char| c.is_whitespace() || c == '>'))
-        .collect()
-}
-
-/// The value of the attribute `name` in `tag`, which the page writes
-/// `name="value"`, without spaces in the value.
-fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    tag.split_whitespace().find_map(|part| {
-        part.strip_prefix(name)?
-            .strip_prefix("=\"")?
-            .split('"')
-            .next()
-    })
-}
-
 /// Checks that `tag` loads a file of a package from unpkg.com, at an exact
 /// version, with its SHA-384, and returns its address.
 fn pinned<'a>(tag: &'a str, address: &str) -> &'a str {
@@ -146,21 +126,6 @@ fn pinned<'a>(tag: &'a str, address: &str) -> &'a str {
     );
     assert_eq!(attribute(tag, "crossorigin"), Some("anonymous"), "{tag}");
     url
-}
-
-/// The policy in `headers`, as each directive's sources, by its name.
-fn policy(headers: &HeaderMap) -> BTreeMap<&str, BTreeSet<&str>> {
-    let policy = headers[header::CONTENT_SECURITY_POLICY]
-        .to_str()
-        .expect("a policy in ASCII");
-    policy
-        .split(';')
-        .map(|directive| {
-            let mut words = directive.split_whitespace();
-            let name = words.next().expect("a directive has a name");
-            (name, words.collect())
-        })
-        .collect()
 }
 
 #[tokio::test]
@@ -211,12 +176,7 @@ async fn graphiql_serves_the_pinned_page_under_its_policy() {
     for tag in scripts.iter().filter(|tag| attribute(tag, "src").is_none()) {
         assert_eq!(*tag, "<script>", "an inline script has no attributes");
     }
-    for script in page.split("<script>").skip(1) {
-        let (script, _) = script.split_once("</script>").expect("a script ends");
-        let digest: [u8; 32] = Sha256::digest(script.as_bytes()).into();
-        let hash = format!("'sha256-{}'", STANDARD.encode(digest));
-        script_sources.insert(hash);
-    }
+    script_sources.extend(hashes(&page, "script"));
 
     let policy = policy(headers);
     let sources = |directive| policy.get(directive).cloned().unwrap_or_default();

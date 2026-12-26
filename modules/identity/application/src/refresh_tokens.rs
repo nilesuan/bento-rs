@@ -12,8 +12,17 @@ use crate::{IdentityPorts, revocations::SessionRevocations, sessions::REVOCATION
 /// twice, for the log.
 pub(crate) const USED_BEFORE: &str = "it had been used before";
 
-/// Logs that a used refresh token came back to `flow`, and the `reason` it
-/// is known to be used. `ended` is what
+/// As [`USED_BEFORE`], of a token that two requests brought at once.
+pub(crate) const USED_AT_ONCE: &str = "another request used it at the same moment";
+
+/// The flow in which an app exchanges its code
+/// ([`ExchangeAppCode`](crate::ExchangeAppCode)), for the log: a code is
+/// kept as the first refresh token of the app's session, and is none to
+/// whoever reads the log.
+pub(crate) const APP_CODE: &str = "app_code";
+
+/// Logs that a used refresh token came back to `flow`, or the code of an
+/// app, and the `reason` it is known to be used. `ended` is what
 /// [`revoke_session`](RefreshTokenRepository::revoke_session) answered for
 /// its session.
 ///
@@ -38,17 +47,27 @@ pub(crate) fn log_used_twice(
     }
     // The flow and the reason only: never the token, its session or its
     // user.
-    tracing::warn!(
-        flow,
-        reason,
-        "a refresh token was used twice, so its session must end: someone may have a copy of it"
-    );
+    if flow == APP_CODE {
+        tracing::warn!(
+            flow,
+            reason,
+            "an app's code was used twice, so its session must end: someone may have a copy of it"
+        );
+    } else {
+        tracing::warn!(
+            flow,
+            reason,
+            "a refresh token was used twice, so its session must end: someone may have a copy \
+             of it"
+        );
+    }
 }
 
 /// The refresh tokens that clients present, for the flows that only a token
 /// that works may start: refreshing its session
-/// ([`RefreshSession`](crate::RefreshSession)), and signing out of every
-/// other ([`SignOutOtherSessions`](crate::SignOutOtherSessions)).
+/// ([`RefreshSession`](crate::RefreshSession)), signing out of every other
+/// ([`SignOutOtherSessions`](crate::SignOutOtherSessions)), and giving an app
+/// its next tokens ([`AppSessions`](crate::app_sessions::AppSessions)).
 #[derive(Clone)]
 pub(crate) struct PresentedTokens {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
@@ -78,10 +97,24 @@ impl PresentedTokens {
         let Some(token) = self.refresh_tokens.find(&hash).await? else {
             return Err(IdentityError::InvalidRefreshToken.into());
         };
+        if self.works(&token, now).await? {
+            Ok(token)
+        } else {
+            Err(IdentityError::InvalidRefreshToken.into())
+        }
+    }
+
+    /// Whether `token`, which a client presented, works at `now`. If it is a
+    /// used one that came back, its session has ended by then.
+    pub(crate) async fn works(
+        &self,
+        token: &RefreshToken,
+        now: Timestamp,
+    ) -> Result<bool, AppError> {
         match token.state(now) {
-            RefreshTokenState::Active => return Ok(token),
+            RefreshTokenState::Active => return Ok(true),
             RefreshTokenState::Used => {
-                self.end_reused(&token, now, USED_BEFORE).await?;
+                self.end_reused(token, now, USED_BEFORE).await?;
             }
             // Revoked lately: its access tokens may still work, and listing
             // them may have failed. Listing them again costs one command.
@@ -96,7 +129,7 @@ impl PresentedTokens {
             }
             RefreshTokenState::Expired | RefreshTokenState::Revoked => {}
         }
-        Err(IdentityError::InvalidRefreshToken.into())
+        Ok(false)
     }
 
     /// Ends the session of a used token that came back: its refresh tokens,

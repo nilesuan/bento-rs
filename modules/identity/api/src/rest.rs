@@ -1,7 +1,9 @@
 use axum::{
+    Router,
     extract::{FromRef, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
+    routing::get,
 };
 use identity_application::{IdentityUseCases, Session};
 use kernel::PageRequest;
@@ -12,13 +14,16 @@ use uuid::Uuid;
 use web::{ApiResult, ChangeDto, ChangeQuery, CurrentActor, Json, PageDto, Path, Query};
 
 use crate::{
+    authorize,
     dto::{
-        ChangePasswordRequest, ClientSecretDto, CreateClientSecretRequest,
+        ChangePasswordRequest, ClientSecretDto, ConnectedAppDto, CreateClientSecretRequest,
         CreateServiceAccountRequest, EmailRequest, LinkTokenRequest, NewClientSecretDto,
         RefreshTokenRequest, ResetPasswordRequest, ServiceAccountDto, SessionDto, SignInRequest,
         SignUpRequest,
     },
+    metadata::{self, METADATA_PATH},
     oauth::{self, Challenge},
+    page::{self, AUTHORIZE_PATH},
 };
 
 /// The identity REST routes, mounted by `framework`. When an identity provider
@@ -48,13 +53,34 @@ use crate::{
 ///   one (`identity:ChangePassword`, which `IdentityUserSelfService` allows
 ///   every user on themselves)
 ///
-/// A service account exchanges a client secret for an access token, in
-/// OAuth 2.0's format rather than this API's (see `oauth`). It counts its
-/// attempts too, per address, and past its limit answers 429 with
+/// A service account exchanges a client secret for an access token, and an
+/// app that a person let in its code or its refresh token, in OAuth's format
+/// rather than this API's (see `oauth`). A service account's attempts are
+/// counted too, per address, and past their limit it answers 429 with
 /// `Retry-After` and OAuth's `{"error": "temporarily_unavailable"}`, not
 /// `identity.too_many_attempts`:
 ///
-/// - `POST /api/v1/auth/token` the client credentials grant, form-encoded
+/// - `POST /api/v1/auth/token` the client credentials grant, and an app's
+///   authorization code and refresh token grants, form-encoded
+///
+/// Where the settings let apps in, the page where a person says yes or no to
+/// one ([`oauth_router`]) calls these two, with the query that the app
+/// opened it with (see `authorize`). They count their attempts, the first
+/// against a limit of its own, the second with those of signing in. Where
+/// they let none in, both answer 404 `identity.connected_apps_off`, and
+/// until the feature `identity:ConnectedApps` is on, `feature.unavailable`:
+///
+/// - `GET  /api/v1/auth/authorize?<the app's request>` which app asks, and
+///   for what
+/// - `POST /api/v1/auth/authorize?<the app's request>` lets it in, with the
+///   person's email and password (`identity:ConnectApp`)
+///
+/// A person sees and disconnects the apps that they let in, with
+/// `IdentityConnectedApps`, the built-in policy that allows everyone the
+/// action in brackets for their own:
+///
+/// - `GET    /api/v1/auth/connected-apps?userId&limit&after&before` a user's, by default the caller's own, the latest first (`identity:ListConnectedApps`, and again for each app on the page: one refused refuses the page)
+/// - `DELETE /api/v1/auth/connected-apps/{id}` disconnects one, at once (`identity:DisconnectApp`, 204)
 ///
 /// Managing service accounts needs the action in brackets, which the
 /// built-in `AdministratorAccess` policy allows admins. `IdentitySelfService`
@@ -68,17 +94,24 @@ use crate::{
 /// - `POST   /api/v1/service-accounts/{id}/secrets` creates one, returned this once (`identity:CreateClientSecret`, 201)
 /// - `DELETE /api/v1/service-accounts/{id}/secrets/{secret}` revokes one (`identity:RevokeClientSecret`, 204)
 /// - `GET    /api/v1/identity/changes?actor&principal&resource&limit&after&before` who created
-///   and deleted service accounts, and created and revoked their secrets, and when, the newest
-///   first (`identity:ListChanges`)
+///   and deleted service accounts, created and revoked their secrets, and connected and
+///   disconnected apps, and when, the newest first (`identity:ListChanges`)
 ///
 /// Each route is registered with its entry in the OpenAPI document
 /// (`routes!`), from its `#[utoipa::path]` (ADR 0078). The token
 /// endpoint's form, credentials and errors are described by hand, with
-/// OAuth's client credentials scheme ([`oauth::schemes`]). It asks for the
-/// credentials of `program`: that is its realm.
+/// OAuth's client credentials scheme ([`oauth::schemes`]), but without the
+/// apps' schemes: no route of the document takes an app's token. It asks
+/// for the credentials of `program`: that is its realm.
 pub fn router(use_cases: IdentityUseCases, program: &str) -> OpenApiRouter {
     OpenApiRouter::with_openapi(oauth::schemes())
         .routes(routes!(oauth::token))
+        .routes(routes!(
+            authorize::describe_app_request,
+            authorize::connect_app
+        ))
+        .routes(routes!(list_connected_apps))
+        .routes(routes!(disconnect_app))
         .routes(routes!(list_service_accounts, create_service_account))
         .routes(routes!(get_service_account, delete_service_account))
         .routes(routes!(list_client_secrets, create_client_secret))
@@ -98,6 +131,25 @@ pub fn router(use_cases: IdentityUseCases, program: &str) -> OpenApiRouter {
             use_cases,
             challenge: Challenge::new(program),
         })
+}
+
+/// What apps and people reach outside the REST API, at addresses of
+/// OAuth's, mounted by `framework` beside it (ADR 0165):
+///
+/// - `GET /oauth/authorize` the page where a person lets an app into their
+///   account, or says no
+/// - `GET /.well-known/oauth-authorization-server` what an app reads to find
+///   the page and the token endpoint
+///
+/// Where the settings let no app in, each answers 404
+/// `identity.connected_apps_off`, where an identity provider keeps the
+/// accounts, `identity.provider_managed`, and while the feature
+/// `identity:ConnectedApps` is on for nobody, `feature.unavailable`.
+pub fn oauth_router(use_cases: IdentityUseCases) -> Router {
+    Router::new()
+        .route(AUTHORIZE_PATH, get(page::page))
+        .route(METADATA_PATH, get(metadata::metadata))
+        .with_state(use_cases)
 }
 
 /// What the handlers share, each of which takes the part it needs.
@@ -220,9 +272,10 @@ async fn sign_out(
 
 /// Ends every other session of the user.
 ///
-/// Their access tokens included, as signing out does. The session of the
-/// refresh token goes on, and the token is not spent. It must be one that
-/// could be exchanged for new tokens: reused, it ends its own session.
+/// Their access tokens included, as signing out does, and every app that
+/// the user connected is disconnected. The session of the refresh token
+/// goes on, and the token is not spent. It must be one that could be
+/// exchanged for new tokens: reused, it ends its own session.
 #[utoipa::path(
     post,
     path = "/api/v1/auth/sign-out-others",
@@ -310,7 +363,8 @@ async fn request_password_reset(
 
 /// Sets a new password.
 ///
-/// With the token that the emailed link carries.
+/// With the token that the emailed link carries. Every session of the user
+/// ends, and every app that they connected is disconnected.
 #[utoipa::path(
     post,
     path = "/api/v1/auth/reset-password",
@@ -333,11 +387,12 @@ async fn reset_password(
 ///
 /// Given the current one: a wrong one is 422 `identity.wrong_password`, and
 /// a new one that is the same is 422 `identity.same_password`.
-/// Every session of the user ends, the caller's included, and the answer is
-/// a new one to go on with. Needs `identity:ChangePassword` on
-/// `urn:bento::users:user/<id>`, which every user has on themselves unless
-/// an admin takes it away. Counts its attempts, and answers 429
-/// `identity.too_many_attempts` with `Retry-After` past its limit.
+/// Every session of the user ends, the caller's included, every app that
+/// they connected is disconnected, and the answer is a new session to go on
+/// with. Needs `identity:ChangePassword` on `urn:bento::users:user/<id>`,
+/// which every user has on themselves unless an admin takes it away. Counts
+/// its attempts, and answers 429 `identity.too_many_attempts` with
+/// `Retry-After` past its limit.
 #[utoipa::path(
     post,
     path = "/api/v1/auth/change-password",
@@ -399,10 +454,11 @@ async fn list_service_accounts(
     Ok(Json(PageDto::new(accounts)))
 }
 
-/// A page of the changes to service accounts.
+/// A page of the changes to service accounts and connected apps.
 ///
-/// Who created and deleted service accounts, and created and revoked
-/// their secrets, and when, the newest first (`identity:ListChanges`).
+/// Who created and deleted service accounts, created and revoked their
+/// secrets, and connected and disconnected apps, and when, the newest first
+/// (`identity:ListChanges`).
 #[utoipa::path(
     get,
     path = "/api/v1/identity/changes",
@@ -567,6 +623,75 @@ async fn revoke_client_secret(
         .service_accounts()?
         .revoke_client_secret
         .execute(&actor, id, secret)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(rename_all = "camelCase")]
+struct ListConnectedAppsParams {
+    /// The user whose apps to list: the caller by default.
+    user_id: Option<Uuid>,
+    /// How many apps a page holds.
+    // As sent, so that any value out of range is `page.invalid_limit`.
+    #[param(value_type = u32, required = false, minimum = 1, maximum = 100, default = 20)]
+    limit: Option<String>,
+    /// The `nextCursor` of the page before the one wanted.
+    after: Option<String>,
+    /// The `previousCursor` of the page after the one wanted.
+    before: Option<String>,
+}
+
+/// A page of the apps that a user let into their account.
+///
+/// Yours by default, the latest first: not those that were disconnected, or
+/// that ended with your other sessions (`identity:ListConnectedApps`, and
+/// again for each app on the page: one refused refuses the page).
+#[utoipa::path(
+    get,
+    path = "/api/v1/auth/connected-apps",
+    tag = "identity",
+    params(ListConnectedAppsParams),
+    responses((status = OK, description = "A page of connected apps.", body = PageDto<ConnectedAppDto>))
+)]
+async fn list_connected_apps(
+    State(use_cases): State<IdentityUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Query(params): Query<ListConnectedAppsParams>,
+) -> ApiResult<Json<PageDto<ConnectedAppDto>>> {
+    let page = PageRequest::new(
+        params.limit.as_deref(),
+        params.after.as_deref(),
+        params.before.as_deref(),
+    )?;
+    let apps = use_cases
+        .connected_apps()?
+        .list_connected_apps
+        .execute(&actor, params.user_id, page)
+        .await?;
+    Ok(Json(PageDto::new(apps)))
+}
+
+/// Disconnects an app from the account that it was let into.
+///
+/// Its next call is refused, and it gets no new token
+/// (`identity:DisconnectApp`).
+#[utoipa::path(
+    delete,
+    path = "/api/v1/auth/connected-apps/{id}",
+    tag = "identity",
+    params(("id" = Uuid, Path, description = "The connected app's id.")),
+    responses((status = NO_CONTENT, description = "Disconnected."))
+)]
+async fn disconnect_app(
+    State(use_cases): State<IdentityUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    use_cases
+        .connected_apps()?
+        .disconnect_app
+        .execute(&actor, id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

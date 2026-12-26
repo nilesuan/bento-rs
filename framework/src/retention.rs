@@ -46,7 +46,8 @@ pub const REQUEUE_STALL: Duration = Duration::from_secs(10 * 60);
 /// recorded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Swept {
-    /// Refresh tokens, email links' tokens and client secrets.
+    /// Refresh tokens, email links' tokens, client secrets and connected
+    /// apps.
     pub tokens: DeletedTokens,
     pub notifications: u64,
     pub dead_jobs: u64,
@@ -197,6 +198,7 @@ impl Sweeper {
                     swept.tokens.refresh_tokens += batch.refresh_tokens;
                     swept.tokens.link_tokens += batch.link_tokens;
                     swept.tokens.client_secrets += batch.client_secrets;
+                    swept.tokens.connected_apps += batch.connected_apps;
                 },
             )
             .await;
@@ -232,6 +234,7 @@ impl Sweeper {
                 identity.refresh_tokens = swept.tokens.refresh_tokens,
                 identity.one_time_tokens = swept.tokens.link_tokens,
                 identity.client_secrets = swept.tokens.client_secrets,
+                identity.connected_apps = swept.tokens.connected_apps,
                 notifications.notifications = swept.notifications,
                 jobs.dead_jobs = swept.dead_jobs,
                 users.erasures = swept.erasures,

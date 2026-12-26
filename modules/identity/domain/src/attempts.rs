@@ -32,6 +32,9 @@ pub enum AttemptFlow {
     PasswordChange,
     /// Exchanging a client secret for an access token: a database read.
     ClientCredentials,
+    /// Asking who an app is that wants to be connected to an account: its
+    /// document read, over the network.
+    ConnectApp,
     /// Any request to the API, which `framework` counts against its limits on
     /// requests, with keys of its own ([`AttemptKeys::requests_by`] and
     /// [`AttemptKeys::requests_from`]), not identity's use cases (ADR 0084).
@@ -39,19 +42,20 @@ pub enum AttemptFlow {
 }
 
 impl AttemptFlow {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::SignIn,
         Self::SignUp,
         Self::PasswordReset,
         Self::EmailVerification,
         Self::PasswordChange,
         Self::ClientCredentials,
+        Self::ConnectApp,
         Self::Request,
     ];
 
     /// Its name in logs and metrics: `sign_in`, `sign_up`,
     /// `password_reset`, `email_verification`, `password_change`,
-    /// `client_credentials` or `request`.
+    /// `client_credentials`, `connect_app` or `request`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::SignIn => "sign_in",
@@ -60,6 +64,7 @@ impl AttemptFlow {
             Self::EmailVerification => "email_verification",
             Self::PasswordChange => "password_change",
             Self::ClientCredentials => "client_credentials",
+            Self::ConnectApp => "connect_app",
             Self::Request => "request",
         }
     }

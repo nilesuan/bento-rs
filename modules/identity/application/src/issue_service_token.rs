@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use identity_domain::{
-    AccessClaims, AccessTokens, AttemptFlow, ClientSecretRepository, IdentityError, RevokedTokens,
-    SessionId, Subject, TokenHash,
+    AccessClaims, AccessTokens, AttemptFlow, ClientSecretRepository, IdentityError, Resources,
+    RevokedTokens, SessionId, Subject, TokenHash,
 };
 use kernel::{Actor, AppError, Clock};
 use uuid::Uuid;
 
 use crate::{
-    AttemptLimits, IdentityPorts, ServiceToken, SessionSettings,
+    AppSettings, AttemptLimits, IdentityPorts, ServiceToken, SessionSettings,
     attempts::{Attempts, Target},
     sessions::issue_time,
 };
@@ -22,6 +22,11 @@ use crate::{
 /// `identity.invalid_client` (401) whatever is wrong, so that a caller
 /// learns nothing about which ids or secrets exist.
 ///
+/// A client may ask for a token for one part of the API alone, by its
+/// address, as OAuth's `resource` (RFC 8707): it opens that part and nothing
+/// else, neither REST nor GraphQL. One that this server has no part at gets
+/// `identity.invalid_target`.
+///
 /// Attempts are counted first, from the caller's address only, and those
 /// past the limit get `identity.too_many_attempts` before any secret is
 /// looked up. Never per client id: a secret cannot be guessed, and anyone
@@ -34,10 +39,16 @@ pub struct IssueServiceToken {
     clock: Arc<dyn Clock>,
     attempts: Attempts,
     settings: SessionSettings,
+    resources: Resources,
 }
 
 impl IssueServiceToken {
-    pub fn new(ports: &IdentityPorts, settings: SessionSettings, limits: &AttemptLimits) -> Self {
+    pub fn new(
+        ports: &IdentityPorts,
+        settings: SessionSettings,
+        limits: &AttemptLimits,
+        apps: &AppSettings,
+    ) -> Self {
         Self {
             secrets: ports.client_secrets.clone(),
             access_tokens: ports.access_tokens.clone(),
@@ -45,11 +56,13 @@ impl IssueServiceToken {
             clock: ports.clock.clone(),
             attempts: Attempts::new(ports.attempts.clone(), ports.clock.clone(), limits),
             settings,
+            resources: apps.resources.clone(),
         }
     }
 
     /// `actor` is whoever is calling, with or without a token: only its
-    /// address counts.
+    /// address counts. `resource` is the one part of the API that the token
+    /// is to be for, if the client asked for one.
     // authorization: the token endpoint, identity's flow that proves who the
     // caller is by a client secret, which no policy governs (ADR 0033).
     pub async fn execute(
@@ -57,10 +70,15 @@ impl IssueServiceToken {
         actor: &Actor,
         client_id: &str,
         client_secret: &str,
+        resource: Option<&str>,
     ) -> Result<ServiceToken, AppError> {
         self.attempts
             .count(AttemptFlow::ClientCredentials, actor, Target::None)
             .await?;
+        let resource = match resource {
+            Some(asked) => Some(self.resources.named(asked)?.to_owned()),
+            None => None,
+        };
         let id = Uuid::parse_str(client_id).map_err(|_| IdentityError::InvalidClient)?;
         // Before the secret is found, so that what lists its tokens as it is
         // revoked, or as its account is deleted, outlives this one.
@@ -83,6 +101,8 @@ impl IssueServiceToken {
             subject: Subject::ServiceAccount(id),
             // Revoking the secret stops the tokens it bought.
             session: Some(SessionId::from_uuid(secret.id())),
+            resource,
+            app: None,
             issued_at: now,
             expires_at: now + ttl,
         })?;
@@ -101,7 +121,7 @@ mod tests {
 
     use crate::{
         AttemptLimits, FlowLimits,
-        testing::{ADDRESS, Harness, OTHER_ADDRESS, limit},
+        testing::{ADDRESS, Harness, OTHER_ADDRESS, RESOURCE, limit},
     };
 
     #[tokio::test]
@@ -123,12 +143,12 @@ mod tests {
 
         for _ in 0..2 {
             issue
-                .execute(&from(ADDRESS), &id.to_string(), &secret.value)
+                .execute(&from(ADDRESS), &id.to_string(), &secret.value, None)
                 .await
                 .unwrap();
         }
         let refused = issue
-            .execute(&from(ADDRESS), &id.to_string(), &secret.value)
+            .execute(&from(ADDRESS), &id.to_string(), &secret.value, None)
             .await
             .unwrap_err();
 
@@ -136,7 +156,7 @@ mod tests {
         assert_eq!(refused.code(), "identity.too_many_attempts");
         for ip in [OTHER_ADDRESS, OTHER_ADDRESS] {
             issue
-                .execute(&from(ip), &id.to_string(), &secret.value)
+                .execute(&from(ip), &id.to_string(), &secret.value, None)
                 .await
                 .expect("another address, and the client id is never counted");
         }
@@ -157,6 +177,7 @@ mod tests {
                 &Actor::anonymous().with_source_ip(ADDRESS),
                 &id.to_string(),
                 &secret.value,
+                None,
             )
             .await
             .unwrap_err();
@@ -173,7 +194,7 @@ mod tests {
         let token = harness
             .service_accounts
             .issue_service_token
-            .execute(&Actor::anonymous(), &id.to_string(), &secret.value)
+            .execute(&Actor::anonymous(), &id.to_string(), &secret.value, None)
             .await
             .unwrap();
 
@@ -213,15 +234,53 @@ mod tests {
             let refused = harness
                 .service_accounts
                 .issue_service_token
-                .execute(&Actor::anonymous(), &client_id, &client_secret)
+                .execute(&Actor::anonymous(), &client_id, &client_secret, None)
                 .await;
             assert_eq!(refused.unwrap_err().code(), "identity.invalid_client");
         }
         let expired = harness
             .service_accounts_at(TimeDelta::days(1))
             .issue_service_token
-            .execute(&Actor::anonymous(), &other.to_string(), &expiring.value)
+            .execute(
+                &Actor::anonymous(),
+                &other.to_string(),
+                &expiring.value,
+                None,
+            )
             .await;
         assert_eq!(expired.unwrap_err().code(), "identity.invalid_client");
+    }
+
+    #[tokio::test]
+    async fn a_token_for_one_part_of_the_api_opens_that_part_alone() {
+        let harness = Harness::new();
+        let id = harness.service_account("etl").await;
+        let secret = harness.secret(id).await;
+        let issue = &harness.service_accounts.issue_service_token;
+        let buy = async |resource| {
+            let anyone = Actor::anonymous();
+            issue
+                .execute(&anyone, &id.to_string(), &secret.value, Some(resource))
+                .await
+        };
+
+        let token = buy(RESOURCE).await.unwrap().access_token;
+
+        let actor = harness
+            .use_cases
+            .authenticate
+            .for_resource(&token, RESOURCE)
+            .await
+            .unwrap();
+        assert_eq!(actor.service_account_id(), Some(id));
+        assert!(!harness.works(&token).await, "REST and GraphQL refuse it");
+        let refused = buy("https://api.example.com/graphql").await.unwrap_err();
+        assert_eq!(refused.code(), "identity.invalid_target");
+        assert_eq!(refused.kind(), ErrorKind::Validation);
+
+        let caller = harness.admin();
+        let revoke = &harness.service_accounts.revoke_client_secret;
+        revoke.execute(&caller, id, secret.secret.id).await.unwrap();
+        assert!(!harness.opens(&token).await, "revoked with its secret");
     }
 }

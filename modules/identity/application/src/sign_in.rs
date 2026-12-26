@@ -1,16 +1,12 @@
-use std::{fmt, sync::Arc};
+use std::fmt;
 
-use identity_domain::{
-    AttemptFlow, Credential, CredentialRepository, IdentityError, Password, PasswordHasher,
-    SessionId, UserAccounts,
-};
-use kernel::{Actor, AppError, Clock};
+use identity_domain::{AttemptFlow, SessionId};
+use kernel::{Actor, AppError};
 
 use crate::{
     AttemptLimits, IdentityPorts, Session, SessionSettings,
     attempts::{Attempts, Target},
-    credentials::find_if_still_opened_by,
-    quiet::{LOG_EVERY, QuietPeriods},
+    credentials::PasswordSignIn,
     sessions::SessionIssuer,
 };
 
@@ -51,24 +47,16 @@ impl fmt::Debug for SignInInput {
 /// as long as an unknown email.
 #[derive(Clone)]
 pub struct SignIn {
-    accounts: Arc<dyn UserAccounts>,
-    credentials: Arc<dyn CredentialRepository>,
-    passwords: Arc<dyn PasswordHasher>,
-    clock: Arc<dyn Clock>,
     attempts: Attempts,
-    refusals: QuietPeriods,
+    passwords: PasswordSignIn,
     sessions: SessionIssuer,
 }
 
 impl SignIn {
     pub fn new(ports: &IdentityPorts, settings: SessionSettings, limits: &AttemptLimits) -> Self {
         Self {
-            accounts: ports.accounts.clone(),
-            credentials: ports.credentials.clone(),
-            passwords: ports.passwords.clone(),
-            clock: ports.clock.clone(),
             attempts: Attempts::new(ports.attempts.clone(), ports.clock.clone(), limits),
-            refusals: QuietPeriods::new(ports.clock.clone()),
+            passwords: PasswordSignIn::new(ports, AttemptFlow::SignIn),
             sessions: SessionIssuer::new(ports, settings),
         }
     }
@@ -84,21 +72,7 @@ impl SignIn {
         // Before the account is found: the session is issued as of then,
         // however long checking the password takes (ADR 0074).
         let now = self.sessions.issue_time().await;
-        let credential = match self.accounts.find_by_email(&input.email).await? {
-            Some(account) => self.credentials.find(account.id).await?,
-            None => None,
-        };
-        let Some(credential) = credential else {
-            self.passwords.verify_decoy(&input.password).await?;
-            return Err(self.refusal("no account signs in with this email"));
-        };
-        if !self
-            .passwords
-            .verify(&input.password, credential.password_hash())
-            .await?
-        {
-            return Err(self.refusal("wrong password"));
-        }
+        let credential = self.passwords.check(&input.email, &input.password).await?;
 
         let session_id = SessionId::new();
         let session = self
@@ -113,81 +87,18 @@ impl SignIn {
         // A reset or a change of the password that commits while the one
         // above is being checked revokes the sessions it finds, which may not
         // include this one: it is signed in with the password that went.
-        let stored = find_if_still_opened_by(
-            &input.password,
-            credential.password_hash(),
-            credential.user_id(),
-            &*self.credentials,
-            &*self.passwords,
-        )
-        .await?;
+        let stored = self
+            .passwords
+            .if_still_opens(&input.password, &credential)
+            .await?;
         let Some(stored) = stored else {
             self.sessions.revoke(session_id).await?;
-            return Err(self.refusal("the password was replaced, or its account erased, meanwhile"));
+            return Err(self.passwords.replaced());
         };
-        self.rehash_if_needed(&input.password, &stored).await;
+        self.passwords
+            .rehash_if_needed(&input.password, &stored)
+            .await;
         Ok(session)
-    }
-
-    /// The one error of every refusal. It logs the reason, once in
-    /// [`LOG_EVERY`] at most for each: whoever tries to sign in decides how
-    /// often they are refused, but not how much is logged (ADR 0133). The
-    /// flow and the reason only: never the email, the account or the
-    /// address.
-    fn refusal(&self, reason: &'static str) -> AppError {
-        if self.refusals.is_due(reason) {
-            tracing::warn!(
-                flow = AttemptFlow::SignIn.name(),
-                reason,
-                "a sign-in was refused; refusals for this reason in the next {}s are not logged",
-                LOG_EVERY.num_seconds()
-            );
-        }
-        IdentityError::InvalidCredentials.into()
-    }
-
-    /// Replaces the hash of `stored`, which `password` opens, if it was made
-    /// with other settings than the hasher's of now. The user has signed in
-    /// by then, whatever comes of it, so it must not cost them their
-    /// session: it waits for no turn to hash, for no other change of the
-    /// credential, and only about a second for the store. A hash that stays
-    /// goes on working, and a later sign-in tries again.
-    async fn rehash_if_needed(&self, password: &str, stored: &Credential) {
-        let (user_id, current) = (stored.user_id(), stored.password_hash());
-        if !self.passwords.needs_rehash(current) {
-            return;
-        }
-        // The hasher takes only what the policy of now accepts. A password
-        // set under an older one, such as a shorter one, keeps its hash.
-        let Ok(password) = Password::parse(password) else {
-            return;
-        };
-        let replaced = async {
-            let Some(new) = self.passwords.try_hash(&password).await? else {
-                return Ok(Some("as many hashes ran as may"));
-            };
-            let replaced = self
-                .credentials
-                .replace_password_hash(user_id, current, new, self.clock.now())
-                .await?;
-            // By a reset or a change of the password, another sign-in or the
-            // user's erasure.
-            Ok::<_, AppError>((!replaced).then_some("something else changed it, or was about to"))
-        };
-        match replaced.await {
-            Ok(None) => {}
-            Ok(Some(reason)) => tracing::debug!(
-                user.id = %user_id,
-                reason,
-                "did not replace a password hash made with other settings"
-            ),
-            Err(err) => tracing::warn!(
-                user.id = %user_id,
-                error = ?err,
-                "could not replace a password hash made with other settings; it still works, \
-                 and a later sign-in tries again"
-            ),
-        }
     }
 }
 
