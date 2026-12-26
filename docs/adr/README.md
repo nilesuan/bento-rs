@@ -65,7 +65,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted; amended by 0052, 0074, 0094, 0134, 0144 and 0146 |
 | [0043](0043-only-confirmed-provider-addresses.md) | Use only the addresses a provider says it has confirmed, unless the operator vouches for every address it sends | accepted |
 | [0044](0044-drain-probe-workers-and-name-the-commit.md) | Drain before stopping, probe the workers on a port of their own, and name the build's commit | accepted; amended by 0103 and 0147 |
-| [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted; amended by 0057 and 0141 |
+| [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted; amended by 0057, 0141 and 0156 |
 | [0046](0046-refuse-edits-to-records-of-changes.md) | Refuse, in the database, to edit or remove a record of changes | accepted; amended by 0105 |
 | [0047](0047-one-list-of-every-modules-changes.md) | Give admins every module's records of changes in one list | accepted; amended by 0049 |
 | [0048](0048-amazon-ses-api.md) | Send email through Amazon SES's API, signed with the AWS SDK's credentials | accepted; amended by 0050, 0101 and 0102 |
@@ -167,5 +167,6 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0149](0149-hear-out-a-client-that-is-answered-early.md) | Hear out a client that is answered while it still sends, so that it gets the answer (amends 0097 and 0098) | accepted |
 | [0150](0150-store-uploads-as-they-arrive-a-limited-number-at-once.md) | Store uploads as they arrive, a limited number at once, and a quarter of them for one caller (amends 0011 and 0097) | accepted |
 | [0155](0155-let-users-change-their-own-password-by-a-default-policy.md) | Let signed-in users change their own password, by a default policy that an admin can take away (amends 0026, 0033, 0038, 0074, 0093, 0133 and 0137) | accepted |
+| [0156](0156-let-install-action-fall-back-to-nothing.md) | Let `taiki-e/install-action` fall back to nothing, in every step, and check it (amends 0045) | accepted |
 | [0157](0157-let-scorecard-skip-an-accepted-advisory-until-a-date.md) | Let Scorecard skip an advisory that the maintainer accepts, until a date (amends 0060) | accepted |
 | [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md) | Let people connect apps to their account on a page of this server, as sessions that open one part of the API (amends 0013, 0025, 0026, 0033, 0038, 0039, 0041, 0074, 0093, 0133 and 0137) | accepted |

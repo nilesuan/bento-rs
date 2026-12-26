@@ -4,6 +4,7 @@
 - Date: 2026-12-07
 - Amended by [0057](0057-keep-the-signing-key-to-version-tags.md): a release runs only on a version tag, so a branch can no longer try one
 - Amended by [0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md): CI checks everything, every integration included, when a change touches what `xtask` is built from, and a pull request into another branch than `main` runs none of the second tier
+- Amended by [0156](0156-let-install-action-fall-back-to-nothing.md): cargo-machete is installed with `fallback: none`, so that the action installs nothing whose hash its manifest does not hold, and `cargo xtask architecture` checks every step that runs it
 
 ## Context
 
