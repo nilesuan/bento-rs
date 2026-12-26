@@ -2025,6 +2025,7 @@ dependencies = [
  "files-application",
  "files-domain",
  "files-infrastructure",
+ "http-body",
  "http-body-util",
  "hyper-util",
  "identity-api",

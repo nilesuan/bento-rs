@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amends [0011](0011-file-storage.md)
+- Amended by [0149](0149-hear-out-a-client-that-is-answered-early.md): once its caller has the 401 or 403, the server reads the body for 5 seconds at most, and throws it away, so that a caller that is still sending can take that answer
 
 ## Context
 
