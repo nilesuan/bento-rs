@@ -101,6 +101,10 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
   The outbox itself does not change. A project copies the check into its own `modules/notifications/infrastructure/tests/contract.rs`.
 
+- **A test that starts the server no longer fails now and then because its port is taken**: such a test had the system pick a free port, let it go, and told the server to listen on it. By then the system could have given it to another test, and `serve` stopped with `Address already in use`, as in one run on `main`. The tests now use ports below the range that the system picks from, and each only once.
+
+  The server itself does not change. A project copies `free_port` from `server/tests/support/http.rs`, and `refused` and `free_port` from `server/tests/commands.rs`.
+
 - **The page on policies left out what can make one allow more than it seems to** ([what they may do](docs/architecture.md#what-they-may-do)): `files:ContentType` is the type that the uploader gives, and nothing checks the content against it. A condition with `ForAllValues:`, or with a negated operator and no prefix, such as `NotIpAddress`, holds when the request lacks its key. The page now says so, and what a statement does with a variable that the request has no value for (#417, below).
 
   Nothing in the server changes. A project that has written policies with any of these reads them again.
