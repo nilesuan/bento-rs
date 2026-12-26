@@ -42,7 +42,7 @@ use std::{
 
 use axum::{
     Router,
-    http::{Request, header::EXPECT},
+    http::{Request, Version, header::EXPECT},
 };
 use http_body::Body;
 use hyper_util::{
@@ -308,6 +308,15 @@ fn is_connection_error(error: &std::io::Error) -> bool {
     )
 }
 
+/// Whether the client may be waiting for a `100 Continue` before it sends the
+/// body, by the rule that hyper has for sending one. Once such a client has
+/// its answer, it may never send that body, but its next request.
+fn waits_to_be_asked<B>(request: &Request<B>) -> bool {
+    let expected = request.headers().get(EXPECT);
+    request.version() > Version::HTTP_10
+        && expected.is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"))
+}
+
 /// Wraps the per-connection service so that the first request it serves fires
 /// a signal. That lets [`serve`] bound the time from a connection opening to
 /// its first request without bounding a long-lived request once it is under
@@ -344,9 +353,7 @@ where
         {
             let _ = sender.send(());
         }
-        // One that waits to be asked for the rest, with a `100 Continue`, may
-        // never send it once it has its answer, but its next request.
-        let unasked = !request.headers().contains_key(EXPECT);
+        let unasked = !waits_to_be_asked(&request);
         let answering = TaskTracker::new();
         let request = request.map(|body| HeardOut::new(body, unasked, answering.clone()));
         let answer = answering.track_future(self.inner.call(request));
@@ -373,7 +380,7 @@ mod tests {
         time::{Instant, timeout},
     };
 
-    use super::{ConnectionLimits, serve};
+    use super::*;
 
     /// Limits that no test here reaches, but for those that it changes.
     const LIMITS: ConnectionLimits = ConnectionLimits {
@@ -740,6 +747,22 @@ mod tests {
 
         assert_eq!(read.expect("reading its end"), 0, "the server closes it");
         assert_eq!(began.elapsed().as_secs(), 5);
+    }
+
+    #[test]
+    fn a_client_waits_to_be_asked_where_hyper_would_ask_it() {
+        assert!(!waits_to_be_asked(&Request::new(())));
+        for (version, expected, waits) in [
+            (Version::HTTP_11, "100-continue", true),
+            (Version::HTTP_11, "100-Continue", true),
+            (Version::HTTP_11, "something-else", false),
+            (Version::HTTP_10, "100-continue", false),
+        ] {
+            let request = Request::builder().version(version);
+            let request = request.header(EXPECT, expected).body(());
+            let request = request.expect("it is a request");
+            assert_eq!(waits_to_be_asked(&request), waits, "{version:?} {expected}");
+        }
     }
 
     /// Of a request with `Expect: 100-continue`, the rest may never come.

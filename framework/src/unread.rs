@@ -2,26 +2,24 @@
 
 use std::{
     future::poll_fn,
-    pin::{Pin, pin},
+    pin::Pin,
     task::{Context, Poll, ready},
     time::Duration,
 };
 
 use http_body::{Body, Frame, SizeHint};
-use tokio::{runtime::Handle, time::sleep};
+use tokio::{runtime::Handle, task::coop::consume_budget, time::timeout};
 use tokio_util::task::TaskTracker;
 
-/// How long a client has, at most, to finish its request once the answer to
-/// it has begun.
+/// How long the rest of a request is read, at most, once its answer has begun.
 const TO_BE_HEARD: Duration = Duration::from_secs(5);
 
-/// A request's body, the rest of which is read and thrown away where it is
-/// dropped before its end ([ADR 0149]).
+/// A request's body, the rest of which is read and thrown away behind the
+/// answer where it is dropped before its end ([ADR 0149]).
 ///
-/// hyper would close the connection behind the answer. The kernel resets one
-/// that is closed with something unread, or that still gets something after,
-/// and a client that is still sending may meet that before it has read its
-/// answer.
+/// hyper would close the connection there. The kernel resets one that is
+/// closed with something unread, or that still gets something after, and a
+/// client that is still sending may meet that before it has read its answer.
 ///
 /// [ADR 0149]: ../../docs/adr/0149-hear-out-a-client-that-is-answered-early.md
 #[derive(Debug)]
@@ -91,29 +89,30 @@ impl<B: Body + Send + Unpin + 'static> Drop for HeardOut<B> {
 }
 
 async fn throw_away<B: Body + Unpin>(mut body: B, answering: TaskTracker) {
-    let mut enough = pin!(async {
-        answering.wait().await;
-        sleep(TO_BE_HEARD).await;
-    });
-    loop {
-        tokio::select! {
-            // Before the rest, which never ends for one that sends fast enough.
-            biased;
-            () = &mut enough => break,
-            frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)) => {
-                if !matches!(frame, Some(Ok(_))) {
-                    break;
-                }
-            }
+    answering.wait().await;
+    let mut takes_more = async || {
+        let frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+        matches!(frame, Some(Ok(_)))
+    };
+    let rest = async {
+        while takes_more().await {
+            // Such a body may never have to wait for its client.
+            consume_budget().await;
         }
-    }
+    };
+    let _ = timeout(TO_BE_HEARD, rest).await;
 }
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
     use axum::{body::Bytes, http::HeaderMap};
     use http_body_util::{BodyExt as _, Channel, Full, channel::Sender};
-    use tokio::time::{Instant, advance};
+    use tokio::{
+        sync::oneshot,
+        time::{Instant, advance, sleep},
+    };
 
     use super::*;
 
@@ -136,7 +135,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_rest_is_read_for_5_seconds_after_the_answer_has_begun() {
+    async fn the_rest_is_read_for_5_seconds() {
         let (client, body) = answered(true);
         drop(body);
         assert_eq!(heard_for(client).await, 5);
@@ -146,23 +145,56 @@ mod tests {
         body.frame().await.expect("there is one").expect("it came");
         drop(body);
         assert_eq!(heard_for(client).await, 5);
+    }
 
-        let (client, body) = Channel::<Bytes>::new(1);
+    /// A handler may take minutes, and a client may never stop.
+    #[tokio::test(start_paused = true)]
+    async fn but_only_once_the_answer_has_begun() {
+        let (mut client, body) = Channel::<Bytes>::new(1);
         let answering = TaskTracker::new();
         let answer = answering.track_future(sleep(Duration::from_secs(7)));
         answering.close();
         drop(HeardOut::new(body, true, answering));
         tokio::spawn(answer);
-        assert_eq!(heard_for(client).await, 12);
+
+        let started = Instant::now();
+        for _ in 0..2 {
+            let sent = client.send_data("more".into()).await;
+            sent.expect("there is room for one, and later for the other");
+        }
+        assert_eq!(started.elapsed().as_secs(), 7);
+        assert_eq!(heard_for(client).await, 5);
+    }
+
+    /// A body that never has to wait for its client, and says when it is
+    /// dropped.
+    struct Torrent {
+        _dropped: oneshot::Sender<()>,
+        left: u32,
+    }
+
+    impl Body for Torrent {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            self.left = self.left.checked_sub(1).expect("nothing else runs");
+            Poll::Ready(Some(Ok(Frame::data("more".into()))))
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn and_no_longer_from_a_client_that_sends_as_fast_as_it_can() {
-        let (mut client, body) = answered(true);
-        drop(body);
+    async fn a_client_that_sends_as_fast_as_it_can_is_given_no_more() {
+        let (_dropped, dropped) = oneshot::channel();
+        let left = 10_000_000;
+        let answering = TaskTracker::new();
+        answering.close();
+        drop(HeardOut::new(Torrent { _dropped, left }, true, answering));
         let started = Instant::now();
 
-        let send = async { while client.send_data("more".into()).await.is_ok() {} };
         let clock = async {
             for _ in 0..6_000 {
                 advance(Duration::from_millis(10)).await;
@@ -170,7 +202,7 @@ mod tests {
         };
         tokio::select! {
             biased;
-            () = send => {}
+            _ = dropped => {}
             () = clock => panic!("it takes more than a minute"),
         }
 

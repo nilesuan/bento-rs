@@ -2,11 +2,11 @@
 
 - Status: accepted
 - Date: 2026-12-26
-- Amends [0098](0098-time-out-and-cap-connections-when-serving.md)
+- Amends [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) and [0098](0098-time-out-and-cap-connections-when-serving.md)
 
 ## Context
 
-The server answers some requests before it has read all of them: an upload with no user behind it ([ADR 0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md)) or that says it is too large, a request past a limit ([ADR 0084](0084-limit-requests-to-every-route.md)), and one that runs out of time. What is left of the body stands between that request and the next, so hyper closes the connection behind the answer.
+The server answers some requests before it has read all of them: an upload with no user behind it ([ADR 0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md)) or that turns out to be too large, a request past a limit ([ADR 0084](0084-limit-requests-to-every-route.md)), and one that runs out of time. What is left of the body stands between that request and the next, so hyper closes the connection behind the answer.
 
 The client may still be sending. The kernel answers what comes for a closed connection, or was left there unread, with a reset, and a client that meets this before it looks at the answer reports a broken connection, and never the reason. RFC 9112 [warns of it](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6), and has servers close in stages.
 
@@ -23,7 +23,7 @@ Alternatives:
 
 ## Decision
 
-- **Where a request's body is dropped before its end, the server reads the rest in the background and throws it away**, until 5 seconds after the answer has begun. That body is `HeardOut`, in [unread.rs](../../framework/src/unread.rs), which [serve.rs](../../framework/src/serve.rs) puts around hyper's own.
+- **Where a request's body is dropped before its end, the server reads the rest in the background and throws it away**, for 5 seconds at most once the answer has begun. That body is `HeardOut`, in [unread.rs](../../framework/src/unread.rs), which [serve.rs](../../framework/src/serve.rs) puts around hyper's own.
 - **A client that finishes in time keeps its connection**, for its next request. Where the time is up, hyper closes it, as before.
 - **A request with `Expect: 100-continue` whose body nobody asked for is not read on.** Its client may never send the rest once it has the answer, but its next request, which the server would take for that rest. hyper closes the connection behind the answer, as before.
 - **There is no setting.** 5 seconds are enough for a client that looks for an answer while it sends, and a stop gives the last client as long ([ADR 0147](0147-close-a-connection-whose-client-takes-nothing.md)).
@@ -32,6 +32,8 @@ Alternatives:
 ## Consequences
 
 - On the same day, each of these clients got all of its answers.
-- A client that sends for more than 5 seconds after its answer, and does not look, still gets a reset.
+- A client that sends for more than 5 seconds after its answer, and does not look, still gets a reset. So does one that sent `Expect: 100-continue`, was not asked in time, and had begun to send when it was refused.
+- A client that stops sending once it has its answer, and then waits for the server to close, waits for those 5 seconds.
+- An upload with no user behind it is read after all, once its caller has the 401 or 403, and none of it is kept.
 - Such a connection counts among `APP_MAX_CONNECTIONS` until it ends. Nothing that it sends is kept: four clients that sent as fast as they could, 2 GB a second each, were cut off after 5.0 seconds, the server stayed under 70 MiB, and another caller got its answers within 6 ms.
 - A stop may wait for such a client too, within the 10 seconds that ADR 0147 adds to `APP_REQUEST_TIMEOUT_SECS`.
