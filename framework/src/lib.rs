@@ -23,6 +23,7 @@ mod auth;
 mod authorizer;
 mod backlogs;
 mod bridges;
+mod closing;
 mod commands;
 mod dead_jobs;
 mod features;

@@ -17,7 +17,10 @@
 //! Nor does hyper bound how long a client may take over its answer: one that
 //! asked for more than the kernel buffers, and read none of it, kept its
 //! connection for ever too. A write that waits for its client is timed
-//! ([`TimedWrites`], [ADR 0147]), and so is what the kernel holds.
+//! ([`TimedWrites`], [ADR 0147]). What the kernel still holds of an answer once
+//! hyper is done with a connection would count towards nothing, so the
+//! connection counts until its client has taken that ([`closing`],
+//! [ADR 0152]).
 //!
 //! And hyper closes a connection behind an answer that did not wait for all
 //! of its request, though the client may still be sending: it would lose the
@@ -34,6 +37,7 @@
 //! [ADR 0123]: ../../docs/adr/0123-serve-http1-only.md
 //! [ADR 0147]: ../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
 //! [ADR 0149]: ../../docs/adr/0149-hear-out-a-client-that-is-answered-early.md
+//! [ADR 0152]: ../../docs/adr/0152-count-a-connection-until-its-client-has-its-answers.md
 
 use std::{
     future::pending,
@@ -71,6 +75,7 @@ use tokio_util::{
 use tower::Service as _;
 
 use crate::{
+    closing,
     timed_writes::TimedWrites,
     unread::{self, Watched},
 };
@@ -93,13 +98,18 @@ pub struct ConnectionLimits {
     /// of its answer, before its connection is closed; `None` turns the
     /// limit off (`APP_WRITE_TIMEOUT_SECS`). An answer that is taken slowly
     /// is served to its end, however long that takes, if its client takes
-    /// about 200 KB in that time, or about 2 MiB once it has read fast
-    /// ([ADR 0147]).
+    /// 256 KiB in that time, or about 2 MiB once it has read fast
+    /// ([ADR 0147]). It is also how long a client has to take the end of its
+    /// last answer.
     ///
     /// [ADR 0147]: ../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
     pub write_timeout: Option<Duration>,
     /// The most connections served at once (`APP_MAX_CONNECTIONS`): once this
-    /// many run, no more are accepted until one ends.
+    /// many run, no more are accepted until one ends. On Linux, one ends once
+    /// its client has taken its answers, of which the kernel holds 0.25 MiB at
+    /// most until then ([ADR 0152]), so this also limits what it holds in all.
+    ///
+    /// [ADR 0152]: ../../docs/adr/0152-count-a-connection-until-its-client-has-its-answers.md
     pub max_connections: NonZeroUsize,
     /// The longest that a request takes (`APP_REQUEST_TIMEOUT_SECS`), which
     /// is how long a stop gives clients to take their answers, and 10 seconds
@@ -169,6 +179,7 @@ pub async fn serve(
 
     let graceful = GracefulShutdown::new();
     let connections = Arc::new(Semaphore::new(limits.max_connections.get()));
+    let open = TaskTracker::new();
     let requests = TaskTracker::new();
     let too_late = CancellationToken::new();
     let mut shutdown = pin!(shutdown);
@@ -221,7 +232,7 @@ pub async fn serve(
                     running: requests.clone(),
                     still_sending: still_sending.clone(),
                 };
-                let stream = TimedWrites::accepted(stream, limits.write_timeout, still_sending);
+                let (stream, left) = TimedWrites::accepted(stream, limits.write_timeout);
                 let connection = builder.serve_connection(
                     TokioIo::new(stream),
                     TowerToHyperService::new(tower_service),
@@ -229,8 +240,20 @@ pub async fn serve(
                 let watched = graceful.watch(connection.into_owned());
                 let head_timeout = limits.header_read_timeout;
                 let too_late = too_late.clone();
-                tokio::spawn(async move {
-                    serve_connection(watched, first_request, head_timeout, too_late).await;
+                tokio::spawn(serve_connection(
+                    watched,
+                    first_request,
+                    head_timeout,
+                    too_late,
+                ));
+                // In a task of its own, so that it runs whatever ends that one,
+                // a handler that panics too.
+                open.spawn(async move {
+                    // hyper is done with the connection by then, and its
+                    // client may not be.
+                    if let Ok(left) = left.await {
+                        closing::close(left, still_sending.load(Ordering::Relaxed)).await;
+                    }
                     // Freed for the next connection once this one ends.
                     drop(permit);
                 });
@@ -245,6 +268,7 @@ pub async fn serve(
     // all, held the process until whoever had told it to stop killed it.
     drop(listener);
     requests.close();
+    open.close();
     let clients_had_their_time = async {
         sleep(CLIENTS_PART).await;
         // No request begins from here on.
@@ -253,8 +277,12 @@ pub async fn serve(
         requests.wait().await;
         sleep(CLIENTS_PART).await;
     };
+    let all_have_ended = async {
+        graceful.shutdown().await;
+        open.wait().await;
+    };
     tokio::select! {
-        () = graceful.shutdown() => {}
+        () = all_have_ended => {}
         () = clients_had_their_time => tracing::info!(
             connections = limits.max_connections.get() - connections.available_permits(),
             "stopping with connections still open"
@@ -336,7 +364,7 @@ struct WatchedRequests<S> {
     /// Of every connection. A request counts until its answer begins, or its
     /// client has gone.
     running: TaskTracker,
-    /// Tells the connection's stream to hear its client out as it closes.
+    /// Has the connection hear its client out as it closes.
     still_sending: Arc<AtomicBool>,
 }
 
@@ -871,6 +899,7 @@ mod tests {
         };
         let (addr, _stop) = start_with(router_with_a_large_answer(), limits).await;
 
+        let began = Instant::now();
         let _deaf = ask_and_read_nothing(addr).await;
 
         // Served only once the first connection has given its slot back.
@@ -885,6 +914,112 @@ mod tests {
             response.starts_with("HTTP/1.1 200"),
             "the next connection gets its answer"
         );
+        assert_eq!(began.elapsed().as_secs(), 3600, "the limit counts once");
+    }
+
+    /// Less than the kernel takes of an answer at once, so that the server has
+    /// written all of it, and more than this client's own kernel takes.
+    #[cfg(target_os = "linux")]
+    const WRITTEN_AT_ONCE: usize = 100_000;
+
+    /// Asks for that much, and reads nothing.
+    #[cfg(target_os = "linux")]
+    async fn ask_for_what_is_written_at_once(addr: SocketAddr, path: &str) -> TcpStream {
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        socket.set_recv_buffer_size(4096).expect("a small buffer");
+        let mut client = socket.connect(addr).await.expect("connects");
+        let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let sent = client.write_all(request.as_bytes()).await;
+        sent.expect("writes a request");
+        client
+    }
+
+    /// Routes that answer with that much, behind each of which hyper is done
+    /// with the connection for a reason of its own.
+    #[cfg(target_os = "linux")]
+    fn router_with_answers_written_at_once() -> Router {
+        use axum::{body::Body, http::header::CONNECTION};
+        use http_body_util::Channel;
+
+        let all = || Bytes::from_static(&[0; WRITTEN_AT_ONCE]);
+        let breaks_off = move || async move {
+            let (mut sender, body) = Channel::<_, axum::Error>::new(1);
+            tokio::spawn(async move {
+                let _ = sender.send_data(all()).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                sender.abort(axum::Error::new("the rest is gone"));
+            });
+            Body::new(body)
+        };
+        Router::new()
+            .route("/", get(|| async { "ok" }))
+            .route(
+                "/closes",
+                get(move || async move { ([(CONNECTION, "close")], all()) }),
+            )
+            .route("/idles", get(move || async move { all() }))
+            .route("/breaks-off", get(breaks_off))
+            .route("/panics", get(panics))
+    }
+
+    /// Without the layer that turns a panic into an answer, hyper's own task
+    /// ends with it.
+    #[cfg(target_os = "linux")]
+    async fn panics() {
+        panic!("as this route does")
+    }
+
+    /// However hyper came to be done with it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_connection_keeps_its_slot_until_its_client_has_the_answer() {
+        let and_panics = "/idles HTTP/1.1\r\nHost: localhost\r\n\r\nGET /panics";
+        for path in ["/closes", "/idles", "/breaks-off", and_panics] {
+            let limits = ConnectionLimits {
+                header_read_timeout: Some(Duration::from_millis(200)),
+                max_connections: ONE,
+                ..LIMITS
+            };
+            let (addr, _stop) = start_with(router_with_answers_written_at_once(), limits).await;
+            let mut slow = ask_for_what_is_written_at_once(addr, path).await;
+            slow.readable().await.expect("the server answers");
+
+            let mut next = TcpStream::connect(addr).await.expect("connects");
+            next.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("writes a request");
+            let mut response = String::new();
+            let too_soon = Duration::from_millis(600);
+            let served = timeout(too_soon, next.read_to_string(&mut response)).await;
+            assert!(served.is_err(), "{path}: another had the slot");
+
+            let mut answer = Vec::new();
+            let read = timeout(Duration::from_secs(4), slow.read_to_end(&mut answer)).await;
+            read.expect("the server ends it").expect("no reset");
+            assert!(answer.len() > WRITTEN_AT_ONCE, "{path}: it was cut off");
+            let served = timeout(Duration::from_secs(4), next.read_to_string(&mut response)).await;
+            served.expect("the slot is free").expect("no reset");
+            assert!(response.ends_with("ok"), "{path}: another got no answer");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_stop_waits_until_its_clients_have_their_answers() {
+        let router = router_with_answers_written_at_once();
+        let (addr, stop, stopped) = start_to_stop(router, LIMITS).await;
+        let mut slow = ask_for_what_is_written_at_once(addr, "/closes").await;
+        slow.readable().await.expect("the server answers");
+
+        stop.send(()).expect("the server runs");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!stopped.is_finished(), "it left a client behind");
+
+        let mut answer = Vec::new();
+        let read = slow.read_to_end(&mut answer).await;
+        read.expect("no reset");
+        assert!(answer.len() > WRITTEN_AT_ONCE, "it was cut off");
+        soon(stopped).await.expect("no panic");
     }
 
     #[tokio::test(start_paused = true)]
