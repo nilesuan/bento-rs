@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-16 |
-| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Product or service | Bento, the Rust API framework: its first release (0.1.0) |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
@@ -12,7 +12,7 @@
 | Review trigger | When journeys, dependencies, failure modes, telemetry, or operating costs change, or a project takes this plan over |
 | Related work | [Architecture: Telemetry](../architecture.md#telemetry), [observability guide][guide], [ADR 0017](../adr/0017-observability.md) |
 
-This plan lists what the template's code records, where it can send it, and what it leaves out; the [guide] covers configuration and [ADR 0017](../adr/0017-observability.md) the reasons. No backend, dashboard, alert or target ships: a project made from the template chooses them and takes this plan over.
+This plan lists what Bento's code records, where it can send it, and what it leaves out; the [guide] covers configuration and [ADR 0017](../adr/0017-observability.md) the reasons. No backend, dashboard, alert or target ships: a project built on Bento chooses them and takes this plan over.
 
 ## Operational questions
 
@@ -23,14 +23,14 @@ This plan lists what the template's code records, where it can send it, and what
 5. **Do uploads and downloads work?** The request signals for the files routes.
 6. **Do the dependencies answer?** Only indirectly: readiness, cache, flag and broker warnings, slow SQL. How full each database pool is: `db.client.connection.count`, against `db.client.connection.limit`.
 7. **How often is a feature asked for, and on, before its flag goes?** `features.checks`, by feature and answer, also of a caller who is then refused. Whether it is on for everyone, its rollout says (`GET /api/v1/features`).
-8. **Is telemetry arriving?** Nothing in the template checks.
+8. **Is telemetry arriving?** Nothing in Bento checks.
 9. **Does someone try what they may not?** `access.denials`, by action and kind of caller; `identity.attempts.refused`, by flow; and the events `a refresh token was used twice, …` and `a sign-in was refused; …`, each with its reason. None says who: the time, or the `request_id`, finds the request in the proxy's logs.
 
 Requirements: [PRD](prd.md), [non-functional requirements](nonfunctional-requirements.md). No objectives are set; see the [candidate indicators](#candidate-service-level-indicators).
 
 ## Signal coverage
 
-The maintainer owns every signal below; in a project made from the template, the project does. No business metric ships.
+The maintainer owns every signal below; in a project built on Bento, the project does. No business metric ships.
 
 ### Stable names
 
@@ -268,7 +268,7 @@ The [settings](../guides/observability.md#settings) are checked at startup by [c
 
 ## Dashboards and alerting
 
-None ships, there is no catalogue, and the template provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`jobs.dead.count`, which includes those that died when claimed, or `outcome` `dead`); jobs that no worker takes (`jobs.due.longest_wait`, or, with SQS and RabbitMQ, a `jobs.due.count` that does not come down again); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, by `notifications.pending.longest_wait`, by `the email provider refuses the sender: …`, which someone must act on within a day, and by `queuing jobs for overdue emails failed`; 5xx and timeouts by route; GraphQL operations that the server failed (`error.type` `internal`); readiness failures; a cache that stays out; a database pool whose `used` connections stay at its limit; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; a refresh token used twice; a rise in refused sign-ins, or in `access.denials` for users or service accounts; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports, as the gauges of what waits do while the queue and the database answer, and the metrics of the database pools whether they do or not.
+None ships, there is no catalogue, and Bento provisions nothing in the local Grafana. Worth an alert, with conditions, thresholds and [runbook](runbook.md) procedures set by the project: dead jobs (`jobs.dead.count`, which includes those that died when claimed, or `outcome` `dead`); jobs that no worker takes (`jobs.due.longest_wait`, or, with SQS and RabbitMQ, a `jobs.due.count` that does not come down again); retries; `claiming jobs failed`; emails, by the outcomes of `notifications:SendEmail`, by `notifications.pending.longest_wait`, by `the email provider refuses the sender: …`, which someone must act on within a day, and by `queuing jobs for overdue emails failed`; 5xx and timeouts by route; GraphQL operations that the server failed (`error.type` `internal`); readiness failures; a cache that stays out; a database pool whose `used` connections stay at its limit; a revocation that could not be listed, nor a job queued to list it; unreadable rollouts; key fetch failures; slow SQL; bad queue messages; a refresh token used twice; a rise in refused sign-ins, or in `access.denials` for users or service accounts; and no data from an instance that answers probes. Traces, logs, breadcrumbs, a dead job's details and an email's `last_error` support investigation. A series exists only after its first measurement, so alerting on absence needs a source that always reports, as the gauges of what waits do while the queue and the database answer, and the metrics of the database pools whether they do or not.
 
 ## Monitoring the telemetry system
 
@@ -318,7 +318,7 @@ N/A: agents help write the code ([AI-assisted delivery](ai-assisted-delivery.md)
 
 ## AI quality and evaluation health
 
-N/A: the template has no AI capability.
+N/A: Bento has no AI capability.
 
 ## Detailed measurement and implementation records
 
