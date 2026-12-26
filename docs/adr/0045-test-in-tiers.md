@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-07
 - Amended by [0057](0057-keep-the-signing-key-to-version-tags.md): a release runs only on a version tag, so a branch can no longer try one
-- Amended by [0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md): CI checks everything, every integration included, when a change touches what `xtask` is built from
+- Amended by [0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md): CI checks everything, every integration included, when a change touches what `xtask` is built from, and a pull request into another branch than `main` runs none of the second tier
 
 ## Context
 

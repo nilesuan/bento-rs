@@ -146,17 +146,26 @@ fn asking() -> Vec<Asking> {
     found
 }
 
-/// How often `text` runs `cargo xtask affected`, on one line or over more.
+/// How often `text` runs `cargo xtask affected`, on one line or over more: by
+/// that alias, or with `cargo run` and its options, where `--` comes before
+/// what xtask is asked.
 fn asks(text: &str) -> usize {
     let words: Vec<&str> = text
         .lines()
         .filter(|line| !line.trim_start().starts_with('#'))
         .flat_map(str::split_whitespace)
-        .filter(|word| !matches!(*word, "\\" | "--"))
+        .filter(|word| *word != "\\")
         .collect();
-    words
-        .windows(2)
-        .filter(|pair| pair[0].ends_with("xtask") && pair[1].starts_with("affected"))
+    (1..words.len())
+        .filter(|&at| words[at].starts_with("affected"))
+        .filter(|&at| match words[at - 1] {
+            "--" => words[..at]
+                .iter()
+                .rev()
+                .take_while(|word| !word.ends_with("cargo"))
+                .any(|word| word.contains("xtask")),
+            word => word.ends_with("xtask"),
+        })
         .count()
 }
 
@@ -554,14 +563,35 @@ fn a_branch_that_may_have_chosen_its_checks_is_refused() {
 }
 
 /// GitHub keeps the checks of a pull request that is pointed at another
-/// branch, and starts no run. So one that was not into `main` must lack a
-/// check that the ruleset requires.
+/// branch, and starts no run. So one that was not into `main` must lack those
+/// that the ruleset requires.
 #[test]
-fn only_a_pull_request_into_main_reports_the_check_that_is_required() {
-    let name = "What the pull request changes${{ github.base_ref && github.base_ref != \
-                github.event.repository.default_branch && ', into another branch' || '' }}";
+fn only_a_pull_request_into_main_gets_the_checks_that_are_required() {
     if let Some(text) = workflows().get("pull-request.yml") {
-        assert!(text.contains(&format!("\n  changes:\n    name: {name}\n")));
+        assert!(
+            text.contains("\non:\n  pull_request:\n    branches: [main]\n  workflow_call:\n"),
+            "pull-request.yml must start on no pull request but one into main (ADR 0141)."
+        );
+    }
+}
+
+#[test]
+fn a_workflow_that_asks_is_found_however_it_asks() {
+    for (text, times) in [
+        ("cargo xtask affected --base main", 1),
+        ("cargo --locked xtask \\\n  affected", 1),
+        ("run: >\n  cargo xtask\n  affected", 1),
+        ("cargo run --package xtask --locked -- affected --github", 1),
+        ("cargo run --manifest-path xtask/Cargo.toml -- affected", 1),
+        (
+            "packages=$(cargo xtask affected)\ntarget/debug/xtask affected",
+            2,
+        ),
+        ("cargo xtask migrations\nid: affected", 0),
+        ("# cargo xtask affected", 0),
+        ("cargo run --package xtask\ncargo test -- affected", 0),
+    ] {
+        assert_eq!(asks(text), times, "{text}");
     }
 }
 

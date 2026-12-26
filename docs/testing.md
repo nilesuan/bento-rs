@@ -106,7 +106,7 @@ CI checks in three tiers, one workflow each, and each checks only what a change 
 | Workflow | Runs on | Checks |
 | --- | --- | --- |
 | [Commit](../.github/workflows/commit.yml) | Each push to a branch other than `main` | What changed; Format and lint; Tests without services; Proofs; Migrations; Unused dependencies; Dependencies; Workflow lint; Workflow security; Code patterns; Doc warnings |
-| [Pull request](../.github/workflows/pull-request.yml) | Each pull request | What the pull request changes; Integration tests; Minimum Rust version; Docker image; Fuzzing; REST compatibility |
+| [Pull request](../.github/workflows/pull-request.yml) | Each pull request into `main` | What the pull request changes; Integration tests; Minimum Rust version; Docker image; Fuzzing; REST compatibility |
 | [CI](../.github/workflows/ci.yml) | Each push to `main`, and Run workflow (Actions, then CI) on any branch | Commit, Secrets and Pull request, on everything: every package, every service and every test, the minimum Rust version, the image and the fuzz targets |
 | [Nightly fuzzing](../.github/workflows/fuzz.yml) | Each night, and Run workflow | Batch fuzzing, for an hour, at 03:17Z; Corpus pruning, at 06:17Z ([fuzzing](#fuzzing)) |
 
@@ -147,7 +147,7 @@ If your branch predates #115, merge `main` into it or rebase it onto `main`. For
 
 Each push checks what its branch has changed since it left `main`, so the checks of a pull request's last commit cover the whole pull request. What CI checks, by change, is below. `cargo xtask affected` chooses it, but for the first row, which the workflows see to themselves: such a change could have xtask choose anything. A push also runs `commit.yml` as its branch has it, so What the pull request changes fails for a branch from before ADR 0141: merge `main` into it, and push it.
 
-A pull request into another branch is checked as merged into that one, for all that it brings into `main`, and does not report What the pull request changes, which the ruleset requires. Once it goes into `main`, merge `main` into it and push, so that its checks run on what `main` gets.
+A pull request into another branch, such as one stacked on another pull request, has the checks of its pushes alone. When you point it at `main`, GitHub starts no run, and it waits for the checks of Pull request: merge `main` into it, and push it. If it holds all of `main` already, close it and open it again. To run them earlier, start CI by hand on its branch (Actions, then CI, then Run workflow).
 
 | A change to | Each push checks | A pull request adds the integration tests of | Image and minimum Rust version, on a pull request |
 | --- | --- | --- | --- |

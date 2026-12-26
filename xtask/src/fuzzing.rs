@@ -114,13 +114,22 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
         let raw: Vec<&str> = text.lines().collect();
         let lines = significant(&raw);
         let reviewed = runs_what_was_reviewed(&lines);
+        // The column of the key whose block scalar the lines below belong to,
+        // such as a `run: |` script: text, whatever they hold.
+        let mut scalar = None;
         for (at, line) in lines.iter().enumerate() {
-            if line.scalar {
-                continue;
+            if let Some(column) = scalar {
+                if line.indent > column {
+                    continue;
+                }
+                scalar = None;
             }
             let Some((key, value)) = entry(item(line.text)) else {
                 continue;
             };
+            if value.starts_with(['|', '>']) {
+                scalar = Some(key_column(*line));
+            }
             if key == SCRIPT {
                 match block(&raw, line, value, '|') {
                     Some(script) => scripts.push((path.clone(), line.number, script)),
@@ -203,7 +212,7 @@ fn step(
         && let Some((line, given)) = with
             .iter()
             .chain(&environments)
-            .find_map(|&mapping| token(lines, mapping))
+            .find_map(|&mapping| token(raw, lines, mapping))
     {
         found.push(format!(
             "{path}:{number}: the step runs `{image}`, which builds or runs the code that the \
@@ -361,30 +370,40 @@ fn variable<'a>(lines: &[Line<'a>], environments: &[usize], name: &str) -> Optio
 /// gives a token, or what may hold one; and which of them it gives. A token is
 /// what the line calls a secret or a token, in a name, an expression or a
 /// script.
-fn token(lines: &[Line], at: usize) -> Option<(usize, &'static str)> {
+fn token(raw: &[&str], lines: &[Line], at: usize) -> Option<(usize, &'static str)> {
     let column = key_column(lines[at]);
+    let first = lines[at].number;
+    let next = lines[at + 1..]
+        .iter()
+        .find(|line| line.indent <= column)
+        .map_or(raw.len() + 1, |line| line.number);
     // Whether the lines so far leave an expression open: `${{ … }}`.
     let mut open = false;
-    lines[at..]
-        .iter()
-        .enumerate()
-        .take_while(|(after, line)| *after == 0 || line.indent > column)
-        .find_map(|(_, line)| {
-            let text = line.text.to_ascii_lowercase();
+    (first..next)
+        .zip(&raw[first - 1..])
+        .find_map(|(number, line)| {
+            // In a script, or in quotes, a `#` starts no comment. So what
+            // follows one counts if it holds an expression.
+            let text = if open || line.contains("${{") {
+                line
+            } else {
+                workflows::uncommented(line)
+            }
+            .to_ascii_lowercase();
             let (starts, ends) = (text.rfind("${{"), text.rfind("}}"));
             let in_an_expression = open || starts.is_some();
             if starts.or(ends).is_some() {
                 open = starts > ends;
             }
             if text.contains("secret") || text.contains("token") {
-                Some((line.number, "a token"))
+                Some((number, "a token"))
             } else if in_an_expression && names_all_of_github(&text) {
-                Some((line.number, "all of `github`, which holds the job's token"))
+                Some((number, "all of `github`, which holds the job's token"))
             } else if text
                 .split_once(": ")
                 .is_some_and(|(_, value)| value.trim_start().starts_with('*'))
             {
-                Some((line.number, "an alias, `*`, which may hold a token"))
+                Some((number, "an alias, `*`, which may hold a token"))
             } else {
                 None
             }
@@ -419,42 +438,21 @@ struct Line<'a> {
     number: usize,
     indent: usize,
     text: &'a str,
-    /// Whether it belongs to a block scalar, such as a `run: |` script: text,
-    /// whatever it holds, and all of it, since a `#` there starts no comment.
-    scalar: bool,
 }
 
 fn significant<'a>(raw: &[&'a str]) -> Vec<Line<'a>> {
-    let mut found = Vec::new();
-    // The column of the key whose block scalar the lines below belong to.
-    let mut key: Option<usize> = None;
-    for (at, line) in raw.iter().enumerate() {
-        let unindented = line.trim_start_matches(' ');
-        let indent = line.len() - unindented.len();
-        let scalar = key.is_some_and(|column| indent > column);
-        let text = if scalar {
-            unindented
-        } else {
-            workflows::uncommented(unindented)
-        }
-        .trim_end();
-        if text.is_empty() {
-            continue;
-        }
-        let line = Line {
-            number: at + 1,
-            indent,
-            text,
-            scalar,
-        };
-        if !scalar {
-            key = entry(item(text))
-                .filter(|(_, value)| value.starts_with(['|', '>']))
-                .map(|_| key_column(line));
-        }
-        found.push(line);
-    }
-    found
+    raw.iter()
+        .enumerate()
+        .filter_map(|(at, line)| {
+            let unindented = line.trim_start_matches(' ');
+            let text = workflows::uncommented(unindented).trim_end();
+            (!text.is_empty()).then_some(Line {
+                number: at + 1,
+                indent: line.len() - unindented.len(),
+                text,
+            })
+        })
+        .collect()
 }
 
 /// `text` without the `- ` that starts an item of a list, and the blanks
@@ -833,14 +831,18 @@ mod tests {
             "      GITHUB: ${{ github.token }}\n",
         );
         // The steps as far indented as `steps:`, after one whose first key is
-        // `env:`, which is not the job's.
+        // `env:`, which is not the job's: that one comes after the steps.
         let unindented = |text: &str| {
-            let (job, steps) = text.split_once("    steps:\n").expect("the steps");
+            let (above, job) = text.split_once("    env:\n").expect("the job's");
+            let (variables, steps) = job.split_once("    steps:\n").expect("the steps");
             let steps: String = steps
                 .lines()
                 .map(|line| format!("{}\n", line.strip_prefix("  ").expect("indented")))
                 .collect();
-            format!("{job}    steps:\n    - env:\n        TOKEN: x\n      run: make\n{steps}")
+            format!(
+                "{above}    steps:\n    - env:\n        TOKEN: x\n      run: make\n{steps}    \
+                 env:\n{variables}"
+            )
         };
         let quoted = |text: &str| {
             text.replace("    env:\n      ", "    \"env\":\n      ")
@@ -850,10 +852,29 @@ mod tests {
             (clean.clone(), given.clone()),
             (unindented(&clean), unindented(&given)),
             (quoted(&clean), quoted(&given)),
-            // A `#` starts a comment, but not in a block scalar.
+            // Another step of the job may have one.
+            (
+                clean.clone() + "      - env:\n          TOKEN: x\n        run: make\n",
+                given.clone() + "      - env:\n          TOKEN: x\n        run: make\n",
+            ),
+            // A `#` starts a comment, but not in a block scalar, nor in quotes.
             (
                 clean.clone() + "          # No token.\n",
                 clean.clone() + "          SETTINGS: |\n            # ${{ secrets.KEY }}\n",
+            ),
+            (
+                clean.clone() + "          SETTINGS: &all |\n            # No token.\n",
+                clean.clone() + "          SETTINGS: &all |\n            # ${{ secrets.KEY }}\n",
+            ),
+            (
+                clean.clone() + "          A.B: \"one\n            # ${{ github.ref }}\"\n",
+                clean.clone() + "          A.B: \"one\n            # ${{ github.token }}\"\n",
+            ),
+            (
+                clean.clone()
+                    + "          SETTINGS: !!str |\n            ${{\n            # github.ref }}\n",
+                clean.clone()
+                    + "          SETTINGS: !!str |\n            ${{\n            # github.token }}\n",
             ),
         ] {
             assert_eq!(check_one(&written), Vec::<String>::new(), "{written}");

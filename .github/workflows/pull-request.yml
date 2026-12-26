@@ -1,6 +1,6 @@
 name: Pull request
 
-# What a pull request adds to the checks of each push (commit.yml): the
+# What a pull request into main adds to the checks of each push (commit.yml): the
 # tests that need a service, for the integrations its change calls for, with
 # their services alone; the build on the minimum Rust version, when it
 # changes a manifest, the lockfile or the toolchain; the Docker image, for
@@ -9,8 +9,14 @@ name: Pull request
 # .clusterfuzzlite/, and not only agents' instructions; and whether it
 # breaks a REST client, always. A push to main runs all of them, on
 # everything (ci.yml). ADRs 0045, 0062 and 0090.
+#
+# None of it runs on a pull request into another branch, which would be
+# checked as merged into that one: when it is pointed at main later, GitHub
+# keeps the checks that it has, and starts no run (ADR 0141). So it lacks
+# those that main requires until its next push.
 on:
   pull_request:
+    branches: [main]
   workflow_call:
     inputs:
       all:
@@ -46,12 +52,9 @@ jobs:
   #
   # The other jobs are skipped when they have nothing to check, and a
   # skipped job counts as passed. Require this job too, so that a pull
-  # request cannot merge when it fails. Only one into main reports it under
-  # the name that is required: a pull request into another branch is checked
-  # as merged into that one, GitHub keeps its checks when it is pointed at
-  # main, and starts no run.
+  # request cannot merge when it fails.
   changes:
-    name: What the pull request changes${{ github.base_ref && github.base_ref != github.event.repository.default_branch && ', into another branch' || '' }}
+    name: What the pull request changes
     runs-on: ubuntu-latest
     outputs:
       packages: ${{ steps.affected.outputs.packages }}
