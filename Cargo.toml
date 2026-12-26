@@ -148,6 +148,7 @@ getrandom = "0.4.3"
 # Keys the hashes of what attempts are counted by (identity's limits), so
 # that the store cannot be matched against a list of emails or addresses.
 hmac = "0.13.0"
+http-body = "1.1.0"
 http-body-util = "0.1.5"
 # Serves HTTP connections with a timer, so `bento serve` can bound how long
 # it waits for a client's request headers and cap how many connections it

@@ -19,6 +19,10 @@
 //! connection for ever too. A write that waits for its client is timed
 //! ([`TimedWrites`], [ADR 0147]), and so is what the kernel holds.
 //!
+//! And hyper closes a connection whose request it has answered without
+//! reading all of it, though the client is still sending: it loses the answer
+//! then, unless the close waits for it ([ADR 0149]).
+//!
 //! HTTP/2 is not served: once an HTTP/2 connection had sent its first request
 //! it was held with no idle timeout, keeping its slot under the cap for ever
 //! — the exhaustion [ADR 0098] meant to prevent. The API is REST and GraphQL
@@ -29,6 +33,7 @@
 //! [ADR 0098]: ../../docs/adr/0098-time-out-and-cap-connections-when-serving.md
 //! [ADR 0123]: ../../docs/adr/0123-serve-http1-only.md
 //! [ADR 0147]: ../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
+//! [ADR 0149]: ../../docs/adr/0149-hear-out-a-client-that-is-answered-early.md
 
 use std::{
     future::pending,
@@ -40,7 +45,8 @@ use std::{
     time::Duration,
 };
 
-use axum::Router;
+use axum::{Router, extract::Request};
+use http_body::Body;
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::{conn::auto::Builder, graceful::GracefulShutdown},
@@ -58,7 +64,10 @@ use tokio_util::{
 };
 use tower::Service as _;
 
-use crate::timed_writes::TimedWrites;
+use crate::{
+    timed_writes::TimedWrites,
+    unread::{Unread, Watched},
+};
 
 /// How long a stop waits for a client to do its part: to send the rest of
 /// its request's headers, and at the end, to take the last answer.
@@ -199,12 +208,14 @@ pub async fn serve(
                 // deadline below bounds only the time until then, not the
                 // requests themselves.
                 let (signal, first_request) = oneshot::channel();
+                let unread = Unread::default();
                 let tower_service = WatchedRequests {
                     inner: tower_service,
                     first: Arc::new(Mutex::new(Some(signal))),
                     running: requests.clone(),
+                    unread: unread.clone(),
                 };
-                let stream = TimedWrites::accepted(stream, limits.write_timeout);
+                let stream = TimedWrites::accepted(stream, limits.write_timeout, unread);
                 let connection = builder.serve_connection(
                     TokioIo::new(stream),
                     TowerToHyperService::new(tower_service),
@@ -307,7 +318,8 @@ fn is_connection_error(error: &std::io::Error) -> bool {
 /// Wraps the per-connection service so that the first request it serves fires
 /// a signal. That lets [`serve`] bound the time from a connection opening to
 /// its first request without bounding a long-lived request once it is under
-/// way. It also counts the requests that run, for which a stop waits.
+/// way. It also counts the requests that run, for which a stop waits, and
+/// tells the connection of one that is answered unread.
 #[derive(Clone)]
 struct WatchedRequests<S> {
     inner: S,
@@ -318,11 +330,13 @@ struct WatchedRequests<S> {
     /// Of every connection. A request counts until its answer begins, or its
     /// client has gone.
     running: TaskTracker,
+    unread: Unread,
 }
 
-impl<S, R> tower::Service<R> for WatchedRequests<S>
+impl<S, B> tower::Service<Request<B>> for WatchedRequests<S>
 where
-    S: tower::Service<R>,
+    S: tower::Service<Request<Watched<B>>>,
+    B: Body + Unpin,
 {
     type Response = S::Response;
     type Error = S::Error;
@@ -332,12 +346,13 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: R) -> Self::Future {
+    fn call(&mut self, request: Request<B>) -> Self::Future {
         if let Ok(mut first) = self.first.lock()
             && let Some(sender) = first.take()
         {
             let _ = sender.send(());
         }
+        let request = request.map(|body| self.unread.watch(body));
         self.running.track_future(self.inner.call(request))
     }
 }
@@ -346,7 +361,12 @@ where
 mod tests {
     use std::{net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration};
 
-    use axum::{Router, routing::get};
+    use axum::{
+        Router,
+        body::Bytes,
+        http::StatusCode,
+        routing::{get, post},
+    };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -648,6 +668,61 @@ mod tests {
             "ok"
         };
         Router::new().route("/", get(handler))
+    }
+
+    /// Refuses a request without reading it, unless it comes to `/read`.
+    fn router_that_refuses() -> Router {
+        Router::new()
+            .route("/", post(|| async { (StatusCode::FORBIDDEN, "no") }))
+            .route("/read", post(|body: Bytes| async move { body }))
+    }
+
+    #[tokio::test]
+    async fn a_client_that_sends_all_of_its_request_first_gets_an_early_answer() {
+        let (addr, _stop) = start_with(router_that_refuses(), LIMITS).await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        let head = format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {LARGE}\r\n\r\n");
+        client.write_all(head.as_bytes()).await.expect("writes it");
+
+        let sent = soon(client.write_all(&vec![0; LARGE])).await;
+
+        sent.expect("the server takes what it does not read");
+        let mut answer = String::new();
+        let read = soon(client.read_to_string(&mut answer)).await;
+        read.expect("reading the answer");
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        assert!(answer.ends_with("no"), "{answer}");
+    }
+
+    /// Also where it left an earlier one unread.
+    #[tokio::test]
+    async fn a_client_whose_last_request_was_read_keeps_no_slot() {
+        let limits = ConnectionLimits {
+            max_connections: ONE,
+            ..LIMITS
+        };
+        let (addr, _stop) = start_with(router_that_refuses(), limits).await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        let requests = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nabc\
+                        POST /read HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\
+                        Connection: close\r\n\r\nabc";
+        client.write_all(requests.as_bytes()).await.expect("writes");
+        let mut answers = String::new();
+        let read = soon(client.read_to_string(&mut answers)).await;
+        read.expect("reading the answers");
+        assert!(answers.starts_with("HTTP/1.1 403 "), "{answers}");
+        assert!(answers.ends_with("abc"), "{answers}");
+
+        // The client has not closed its side.
+        let mut next = TcpStream::connect(addr).await.expect("connects");
+        let sent = next.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        sent.await.expect("writes a request");
+        let mut status = [0; 12];
+        let answered = timeout(Duration::from_secs(2), next.read_exact(&mut status)).await;
+        answered
+            .expect("it has a slot")
+            .expect("reading the answer");
+        assert_eq!(&status, b"HTTP/1.1 403");
     }
 
     /// Sends a request for a large answer, and reads none of it.

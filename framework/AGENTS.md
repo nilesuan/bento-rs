@@ -15,7 +15,8 @@ src/modules.rs         which adapter implements each port of Bento's modules (Pr
 src/bridges/           one module's port, answered with another module's contract
 src/app.rs             HTTP router, middleware, and GET /api/openapi.json
 src/serve.rs           HTTP/1 only: the accept loop, each connection's timeouts, the connection cap and the graceful drain (ADR 0098, ADR 0123)
-src/timed_writes.rs    a connection's stream, whose writes fail once its client takes nothing for a while (APP_WRITE_TIMEOUT_SECS, ADR 0147)
+src/timed_writes.rs    a connection's stream, whose writes fail once its client takes nothing for a while (APP_WRITE_TIMEOUT_SECS, ADR 0147), and which stays open for a client that is still sending (ADR 0149)
+src/unread.rs          whether a connection's last request was answered before all of it was read
 src/openapi.rs         the REST API's OpenAPI document, from every module's routes (ADR 0078)
 src/routes.rs          what `routes` lists: the document's operations and the GraphQL schema's root fields
 src/dead_jobs.rs       what `dead-jobs` reads from its arguments, does with the jobs module's use cases, and prints

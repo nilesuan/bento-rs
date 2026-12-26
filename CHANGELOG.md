@@ -148,6 +148,10 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
   Nothing in the server changes. A project that kept these tests takes `holds_number` and its test, beside `told`, and the three checks that call it.
 
+- **A client that is refused while it still sends its request gets the answer, not a broken connection** ([ADR 0149](docs/adr/0149-hear-out-a-client-that-is-answered-early.md), which amends [ADR 0098](docs/adr/0098-time-out-and-cap-connections-when-serving.md)): the server answers an upload without a token, one that says it is too large, and a request past a limit before it has read all of it. It then closed the connection at once, and a client that was still sending met a reset, which many report in place of the 401, 413 or 429: of the 401s to 20 uploads, Node's `http.request` lost 10, and Python's `http.client` all. The server now tells the client that nothing more comes, and throws away what it still sends until it closes too, for 5 seconds at most.
+
+  A project takes, from `framework/src/`, `unread.rs`, with its `mod` in `lib.rs`, `timed_writes.rs` and `serve.rs`; `http-body` in the root `Cargo.toml`, and in `framework`'s, where `http-body-util` is no longer for tests alone; and ADR 0149, to which the code links. It takes the fix of #430 first, under Security, if it does not have that yet.
+
 ### Security
 
 - **A client that never reads its answers no longer keeps its connection for ever** (#430, [ADR 0147](docs/adr/0147-close-a-connection-whose-client-takes-nothing.md), which amends [ADR 0044](docs/adr/0044-drain-probe-workers-and-name-the-commit.md) and [ADR 0098](docs/adr/0098-time-out-and-cap-connections-when-serving.md)): the server closed a connection that sent too little, and waited without a limit for one that took nothing. Whoever sent more requests on a connection than the network buffers have answers for, and read none, kept it. `APP_MAX_CONNECTIONS` of those, 1,024 by default, shut everyone else out, with no token, and each kept in memory what its answer held. 0.1.0, 0.2.0 and 0.3.0 all have this.
