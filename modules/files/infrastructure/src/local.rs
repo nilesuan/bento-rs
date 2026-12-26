@@ -1,5 +1,7 @@
 use std::{
+    fs::File,
     io::{self, Read, Write},
+    mem,
     path::{Path, PathBuf},
 };
 
@@ -7,6 +9,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use files_domain::{BlobKey, BlobStore, Content, Pieces};
 use kernel::AppError;
+use tokio::runtime::Handle;
 use uuid::Uuid;
 
 /// The most bytes read at a time.
@@ -82,13 +85,8 @@ impl BlobStore for LocalBlobStore {
 
     async fn get(&self, key: &BlobKey) -> Result<Option<Content>, AppError> {
         let path = self.path(key);
-        let opened = blocking(move || match std::fs::File::open(path) {
-            Ok(file) => Ok(Some((file.metadata()?.len(), file))),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
-        });
-        let content = opened.await?;
-        Ok(content.map(|(size, file)| Content::new(size, InFile(Some(file)))))
+        let opened = blocking(move || open_file(&path)).await?;
+        Ok(opened.map(|(file, size)| Content::new(size, InFile(Some(file)))))
     }
 
     async fn delete(&self, key: &BlobKey) -> Result<(), AppError> {
@@ -114,40 +112,58 @@ async fn blocking<T: Send + 'static>(
 /// A file that is being written. Dropping it removes it, so that a write
 /// that fails, or whose caller has left, leaves nothing behind.
 struct Temporary {
-    file: std::fs::File,
+    /// `None` once the file is in its place, or has been removed.
+    file: Option<File>,
     path: PathBuf,
 }
 
 impl Temporary {
     fn create(path: PathBuf) -> io::Result<Self> {
-        let file = create_file(&path)?;
+        let file = Some(create_file(&path)?);
         Ok(Self { file, path })
+    }
+
+    fn file(&mut self) -> &mut File {
+        self.file.as_mut().expect("it is still being written")
     }
 
     /// The same file, with `piece` at its end.
     fn with(mut self, piece: &[u8]) -> io::Result<Self> {
-        self.file.write_all(piece)?;
+        self.file().write_all(piece)?;
         Ok(self)
     }
 
     /// Waits until it is on disk, and puts it at `path`, in `dir`.
-    fn become_file(self, path: &Path, dir: &Path) -> io::Result<()> {
-        self.file.sync_all()?;
+    fn become_file(mut self, path: &Path, dir: &Path) -> io::Result<()> {
+        self.file().sync_all()?;
         std::fs::rename(&self.path, path)?;
+        self.file = None;
         sync_dir(dir)
     }
 }
 
 impl Drop for Temporary {
     fn drop(&mut self) {
-        // Best effort: what stopped the write is what matters, and once it
-        // is renamed there is none.
-        let _ = std::fs::remove_file(&self.path);
+        let Some(file) = self.file.take() else {
+            return;
+        };
+        let path = mem::take(&mut self.path);
+        let remove = move || {
+            drop(file);
+            // Best effort: what stopped the write is what matters.
+            let _ = std::fs::remove_file(path);
+        };
+        // Both may wait for the disk, and requests may run on this thread.
+        match Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(remove)),
+            Err(_) => remove(),
+        }
     }
 }
 
-/// What a file holds from here on. `None` once it is at its end.
-struct InFile(Option<std::fs::File>);
+/// What a file holds from here on. `None` once it is at its end, or while a
+/// piece is being read.
+struct InFile(Option<File>);
 
 #[async_trait]
 impl Pieces for InFile {
@@ -156,8 +172,7 @@ impl Pieces for InFile {
             return Ok(None);
         };
         let (file, piece) = blocking(move || {
-            let mut piece = Vec::with_capacity(PIECE as usize);
-            (&mut file).take(PIECE).read_to_end(&mut piece)?;
+            let piece = read_piece(&mut file)?;
             Ok((file, piece))
         })
         .await?;
@@ -167,6 +182,26 @@ impl Pieces for InFile {
         self.0 = Some(file);
         Ok(Some(piece.into()))
     }
+}
+
+/// Opens the file at `path`, if there is one, and says how many bytes it
+/// holds.
+fn open_file(path: &Path) -> io::Result<Option<(File, u64)>> {
+    match File::open(path) {
+        Ok(file) => {
+            let size = file.metadata()?.len();
+            Ok(Some((file, size)))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The next bytes of `file`, [`PIECE`] at most: none at its end.
+fn read_piece(file: &mut File) -> io::Result<Vec<u8>> {
+    let mut piece = Vec::with_capacity(PIECE as usize);
+    file.take(PIECE).read_to_end(&mut piece)?;
+    Ok(piece)
 }
 
 /// Creates `dir` if it is missing, with the parents that are missing too. On
@@ -181,7 +216,7 @@ fn create_dir(dir: &Path) -> io::Result<()> {
 /// Creates a file to write at `path`, where there must be none yet. On Unix,
 /// only the server's user can read it, from the start: with a mode set once
 /// it is there, another user could open it before.
-fn create_file(path: &Path) -> io::Result<std::fs::File> {
+fn create_file(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
@@ -191,7 +226,7 @@ fn create_file(path: &Path) -> io::Result<std::fs::File> {
 /// Makes a rename in `dir` survive a crash. Only Unix can sync a directory.
 fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
+    File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())

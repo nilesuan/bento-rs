@@ -26,7 +26,8 @@ pub struct Content {
 #[async_trait]
 pub trait Pieces: Send {
     /// The next piece, or `None` after the last one. It is not asked again
-    /// after that, nor after an error.
+    /// after that, nor after an error. A call that is dropped before it ends
+    /// may lose its piece, and all that comes after it.
     ///
     /// A piece may be a small part of a buffer, which stays in memory for as
     /// long as the piece does. So whoever keeps pieces copies them.
@@ -49,7 +50,8 @@ impl Content {
     }
 
     /// The next piece, or `None` after the last one, however often it is
-    /// asked.
+    /// asked. Whoever drops a call before it ends reads no further: the next
+    /// one may fail.
     pub async fn next(&mut self) -> Result<Option<Bytes>, AppError> {
         let next = match &mut self.source {
             Some(source) => source.next().await,
@@ -61,6 +63,7 @@ impl Content {
         let piece = next?;
         self.read += piece.as_ref().map_or(0, Bytes::len) as u64;
         if self.read > self.size || (piece.is_none() && self.read < self.size) {
+            self.source = None;
             return Err(AppError::internal(format!(
                 "expected {} bytes, got {}",
                 self.size, self.read
@@ -186,12 +189,14 @@ mod tests {
         let mut content = content(4, vec![Some(b"he"), Some(b"llo"), Some(b"!")]);
 
         assert_eq!(content.next().await.unwrap().unwrap(), "he");
-        let err = content.next().await.unwrap_err();
-
-        assert!(
-            format!("{err:?}").contains("expected 4 bytes, got 5"),
-            "{err:?}"
-        );
+        // And its source is not asked for more.
+        for _ in 0..2 {
+            let err = content.next().await.unwrap_err();
+            assert!(
+                format!("{err:?}").contains("expected 4 bytes, got 5"),
+                "{err:?}"
+            );
+        }
     }
 
     #[tokio::test]
