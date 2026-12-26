@@ -12,7 +12,7 @@ use crate::{
     quiet::{LOG_EVERY, QuietPeriods},
 };
 
-/// The user's credential as it is stored now, if `password`, which matched
+/// The user's credential as it is stored now, if `typed`, which matched
 /// `checked` before the caller issued a session, still opens it. `None`
 /// once a reset or a change has set another password, or the user has been
 /// erased: both revoke the sessions that they find, which may not include
@@ -23,7 +23,7 @@ use crate::{
 /// ([`PasswordHasher::needs_rehash`]). That ends no session, so the password
 /// decides, not the hash. It costs one more check, in that race only.
 pub(crate) async fn find_if_still_opened_by(
-    password: &str,
+    typed: &str,
     checked: &PasswordHash,
     user_id: Uuid,
     credentials: &dyn CredentialRepository,
@@ -33,7 +33,7 @@ pub(crate) async fn find_if_still_opened_by(
         return Ok(None);
     };
     let opens = stored.password_hash() == checked
-        || passwords.verify(password, stored.password_hash()).await?;
+        || passwords.verify(typed, stored.password_hash()).await?;
     Ok(opens.then_some(stored))
 }
 
@@ -64,21 +64,21 @@ impl PasswordSignIn {
         }
     }
 
-    /// The credential that `password` opens, of the account with this
-    /// email. Every failure is the same `identity.invalid_credentials`, and
-    /// an unknown email takes as long to refuse as a wrong password.
-    pub(crate) async fn check(&self, email: &str, password: &str) -> Result<Credential, AppError> {
+    /// The credential of the account with this email, if `typed` is its
+    /// password. Every failure is the same `identity.invalid_credentials`,
+    /// and an unknown email takes as long to refuse as a wrong password.
+    pub(crate) async fn check(&self, email: &str, typed: &str) -> Result<Credential, AppError> {
         let credential = match self.accounts.find_by_email(email).await? {
             Some(account) => self.credentials.find(account.id).await?,
             None => None,
         };
         let Some(credential) = credential else {
-            self.passwords.verify_decoy(password).await?;
+            self.passwords.verify_decoy(typed).await?;
             return Err(self.refusal("no account signs in with this email"));
         };
         if !self
             .passwords
-            .verify(password, credential.password_hash())
+            .verify(typed, credential.password_hash())
             .await?
         {
             return Err(self.refusal("wrong password"));
@@ -86,18 +86,18 @@ impl PasswordSignIn {
         Ok(credential)
     }
 
-    /// The credential as it is stored now, if `password`, which opened
+    /// The credential as it is stored now, if `typed`, which opened
     /// `checked`, still opens it ([`find_if_still_opened_by`]). A flow asks
     /// once it has stored the session that the password bought, which it
     /// must end if this is `None`, and then answer
     /// [`replaced`](Self::replaced).
     pub(crate) async fn if_still_opens(
         &self,
-        password: &str,
+        typed: &str,
         checked: &Credential,
     ) -> Result<Option<Credential>, AppError> {
         find_if_still_opened_by(
-            password,
+            typed,
             checked.password_hash(),
             checked.user_id(),
             &*self.credentials,
@@ -129,20 +129,20 @@ impl PasswordSignIn {
         IdentityError::InvalidCredentials.into()
     }
 
-    /// Replaces the hash of `stored`, which `password` opens, if it was made
+    /// Replaces the hash of `stored`, which `typed` opens, if it was made
     /// with other settings than the hasher's of now. The user has signed in
     /// by then, whatever comes of it, so it must not cost them their
     /// session: it waits for no turn to hash, for no other change of the
     /// credential, and only about a second for the store. A hash that stays
     /// goes on working, and a later sign-in tries again.
-    pub(crate) async fn rehash_if_needed(&self, password: &str, stored: &Credential) {
+    pub(crate) async fn rehash_if_needed(&self, typed: &str, stored: &Credential) {
         let (user_id, current) = (stored.user_id(), stored.password_hash());
         if !self.passwords.needs_rehash(current) {
             return;
         }
         // The hasher takes only what the policy of now accepts. A password
         // set under an older one, such as a shorter one, keeps its hash.
-        let Ok(password) = Password::parse(password) else {
+        let Ok(password) = Password::parse(typed) else {
             return;
         };
         let replaced = async {

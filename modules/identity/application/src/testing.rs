@@ -1456,14 +1456,14 @@ impl Harness {
             .unwrap()
     }
 
-    pub async fn sign_in(&self, email: &str, password: &str) -> Result<Session, AppError> {
+    pub async fn sign_in(&self, email: &str, typed: &str) -> Result<Session, AppError> {
         self.accounts
             .sign_in
             .execute(
                 &Actor::anonymous(),
                 SignInInput {
                     email: email.to_owned(),
-                    password: password.to_owned(),
+                    password: typed.to_owned(),
                 },
             )
             .await

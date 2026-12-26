@@ -168,11 +168,11 @@ mod tests {
         },
     };
 
-    fn input(email: &str, password: &str) -> ConnectAppInput {
+    fn input(email: &str, typed: &str) -> ConnectAppInput {
         ConnectAppInput {
             request: app_request(),
             email: email.to_owned(),
-            password: password.to_owned(),
+            password: typed.to_owned(),
         }
     }
 

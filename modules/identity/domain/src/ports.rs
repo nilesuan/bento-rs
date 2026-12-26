@@ -290,9 +290,9 @@ pub trait OneTimeTokenRepository: Send + Sync {
 pub trait PasswordHasher: Send + Sync {
     async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError>;
 
-    /// Whether `password` matches `hash`. Takes any string: passwords set
-    /// under an older policy still work.
-    async fn verify(&self, password: &str, hash: &PasswordHash) -> Result<bool, AppError>;
+    /// Whether `typed`, what somebody gave as the password, matches `hash`.
+    /// Takes any string: passwords set under an older policy still work.
+    async fn verify(&self, typed: &str, hash: &PasswordHash) -> Result<bool, AppError>;
 
     /// Whether `hash` was made with other settings than
     /// [`hash`](Self::hash) works with now, stronger or weaker: `false` for
@@ -310,7 +310,7 @@ pub trait PasswordHasher: Send + Sync {
     /// hash. Signing in with an unknown email calls it, so that it takes as
     /// long as a wrong password and response times do not reveal which
     /// emails have accounts.
-    async fn verify_decoy(&self, password: &str) -> Result<(), AppError>;
+    async fn verify_decoy(&self, typed: &str) -> Result<(), AppError>;
 }
 
 /// Who an access token names.
