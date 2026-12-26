@@ -377,6 +377,12 @@ impl DeadJob {
     }
 }
 
+/// The longest job kind a caller may ask about, in characters. Kinds are
+/// short names such as `files:DeleteContent`; the bound keeps a request's
+/// value from being expanded without limit by the policy variables that
+/// name it (`${jobs:Kind}`).
+pub const MAX_KIND_CHARS: usize = 128;
+
 /// The longest error kept with a job, in characters: enough for a chain of
 /// causes, too little for a dump.
 pub const MAX_ERROR_CHARS: usize = 2_000;

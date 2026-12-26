@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use jobs_domain::{
-    DeadJob, DeadJobRepository,
+    DeadJob, DeadJobRepository, JobsError, MAX_KIND_CHARS,
     authorization::{ALL_DEAD_JOBS, GET_DEAD_JOB, KIND, LIST_DEAD_JOBS},
 };
 use kernel::{AccessRequest, Actor, AppError, Authorizer, Page, PageRequest};
@@ -33,6 +33,13 @@ impl ListDeadJobs {
         kind: Option<&str>,
         page: PageRequest,
     ) -> Result<Page<DeadJobView>, AppError> {
+        // Before anything else: the kind goes into the authorization
+        // context, where policy variables repeat it.
+        if let Some(kind) = kind
+            && kind.chars().nth(MAX_KIND_CHARS).is_some()
+        {
+            return Err(JobsError::KindTooLong.into());
+        }
         let mut request = LIST_DEAD_JOBS.on(ALL_DEAD_JOBS);
         if let Some(kind) = kind {
             request = request.with(KIND, kind);
@@ -92,6 +99,26 @@ mod tests {
             ],
             "the list, then the kind on its page; an empty page asks no more"
         );
+    }
+
+    #[tokio::test]
+    async fn a_kind_longer_than_any_kind_is_refused_before_authorization() {
+        let jobs = Jobs::new();
+        let list = jobs.at(at(0)).list_dead_jobs;
+        let admin = Actor::user(Uuid::now_v7());
+
+        let longest = "x".repeat(MAX_KIND_CHARS);
+        list.execute(&admin, Some(&longest), PageRequest::default())
+            .await
+            .unwrap();
+        let err = list
+            .execute(&admin, Some(&format!("{longest}x")), PageRequest::default())
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), "jobs.invalid_kind");
+        assert_eq!(err.kind(), kernel::ErrorKind::Validation);
+        assert_eq!(jobs.authorizer.asked().len(), 1, "only the first was asked");
     }
 
     #[tokio::test]

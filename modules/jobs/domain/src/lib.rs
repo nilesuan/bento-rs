@@ -23,7 +23,7 @@ mod ports;
 pub use catalog::{JobCatalog, LONGEST_TIMEOUT};
 pub use error::JobsError;
 pub use job::{
-    ClaimedJob, DeadJob, JobId, KEY_HOLD, Lease, MAX_ERROR_CHARS, MAX_PAYLOAD_BYTES, QUEUING_HOLD,
+    ClaimedJob, DeadJob, JobId, KEY_HOLD, Lease, MAX_ERROR_CHARS, MAX_KIND_CHARS, MAX_PAYLOAD_BYTES, QUEUING_HOLD,
     QueuedJob, UNKNOWN_KIND_PATIENCE, UniqueKey, clip_error, key_expiry, pass_over_delay,
     put_off_delay, retry_delay,
 };

@@ -212,7 +212,7 @@ Each rollout set saves a record of who set it and when, in the same transaction 
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
-| `GET /jobs/dead?kind` | `deadJobs` | `jobs:ListDeadJobs`, then `jobs:ListDeadJobs` and `jobs:GetDeadJob` with each kind on the page | 200 page | 403 `authorization.denied` for a page that holds a kind the caller may not read ([ADR 0071](../adr/0071-ask-about-each-item-a-list-returns.md)) |
+| `GET /jobs/dead?kind` | `deadJobs` | `jobs:ListDeadJobs`, then `jobs:ListDeadJobs` and `jobs:GetDeadJob` with each kind on the page | 200 page | 400 `jobs.invalid_kind` for a `kind` of more than 128 characters; 403 `authorization.denied` for a page that holds a kind the caller may not read ([ADR 0071](../adr/0071-ask-about-each-item-a-list-returns.md)) |
 | `GET /jobs/dead/{id}` | `deadJob` | `jobs:GetDeadJob`; hidden | 200 | 404 `jobs.not_found` |
 | `POST /jobs/dead/{id}/retry` | `retryDeadJob` | `jobs:RetryDeadJob`; readers 403 | 202 | 404 `jobs.not_found`; 409 `jobs.kind_not_declared`, `jobs.still_queued` |
 | `DELETE /jobs/dead/{id}` | `deleteDeadJob` | `jobs:DeleteDeadJob`; readers 403 | 204 | 404 `jobs.not_found` |

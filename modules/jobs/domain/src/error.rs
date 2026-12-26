@@ -31,6 +31,9 @@ pub enum JobsError {
          queued it. Nothing changed; retry in a moment"
     )]
     StillQueued,
+    /// A caller asked for dead jobs of a kind longer than any kind can be.
+    #[error("a job kind has at most {max} characters", max = crate::MAX_KIND_CHARS)]
+    KindTooLong,
 }
 
 /// Where the module's error codes are defined. Codes are part of the API:
@@ -46,6 +49,7 @@ impl From<JobsError> for AppError {
                 AppError::conflict("jobs.kind_not_declared", err.to_string())
             }
             JobsError::StillQueued => AppError::conflict("jobs.still_queued", err.to_string()),
+            JobsError::KindTooLong => AppError::validation("jobs.invalid_kind", err.to_string()),
         }
     }
 }
