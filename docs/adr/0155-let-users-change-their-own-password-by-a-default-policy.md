@@ -4,6 +4,7 @@
 - Date: 2026-12-26
 - Amends [0033](0033-who-authorizes.md) and [0038](0038-limit-attempts.md): a flow of the identity module that asks the authorizer, and is limited
 - Amends [0026](0026-revoke-access-tokens.md) and [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md): it ends sessions, and lists them as a password reset does
+- Amends [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md): it begins a session, as of just before it checked the account
 - Amends [0133](0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md) and [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md): a wrong current password is logged as a refused sign-in is, and its flow's refused attempts as the other flows' are
 
 ## Context
@@ -34,6 +35,7 @@ Most of that is there. Each module ships policies for what users do with their o
 - **Every session of the user ends, the caller's too, and the answer is a new one.** Their reset links go as well. So every copy of a token, and every link that is still about, stops working, and the user stays signed in where they are.
 - **One transaction does it all**, `OneTimeTokenRepository::change_password`: the new hash, the links, the sessions, and the first refresh token of the new one. It writes only while the hash that the current password matched is still stored, under the user's lock. So of a change and a reset at once, the first to complete sets the password, and the other one writes nothing; and a change brings back no password that the user's erasure deleted. A sign-in may have hashed the same password again meanwhile: then the change writes once more, against that hash.
 - **The access tokens of the sessions that ended are listed as a reset lists them.** Where the list cannot be written, or not in time, a job lists them later, and the call answers 500 though the password has changed.
+- **A deleted user begins no session.** Their account goes at once, and their password only once a worker erases their data, so the use case looks for the account too, and refuses as it does a wrong password. It reads the time first, and issues the new tokens as of then, as signing in and refreshing do: the deletion's entry on the list of revoked tokens then outlasts them, however long the request runs ([ADR 0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md)).
 - **It has no feature flag** ([rule 15](../../AGENTS.md#rules)). It is meant for everyone from the start, and detaching the policy switches it off without a deploy.
 
 ## Consequences

@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc};
 
 use identity_domain::{
     AttemptFlow, CredentialRepository, IdentityError, OneTimeTokenRepository, Password,
-    PasswordHasher, SessionId,
+    PasswordHasher, SessionId, UserAccounts,
     authorization::{self, CHANGE_PASSWORD},
     jobs::RevocationFlow,
 };
@@ -68,6 +68,12 @@ impl fmt::Debug for ChangePasswordInput {
 /// writes nothing, and is refused as a wrong password is, which the current
 /// one is by then.
 ///
+/// A deleted user is refused too, though their password stays until their
+/// data is erased. The new session is issued as of just before the check of
+/// the account, so that an access token issued as the user is deleted
+/// expires before the entry that the deletion wrote, however long the change
+/// runs (ADR 0074).
+///
 /// As a password reset, it fails (500) when the list of revoked tokens
 /// cannot take the access tokens of the sessions that it ended, and a job
 /// lists them once it can (ADR 0093). The password has changed by then: a
@@ -75,6 +81,7 @@ impl fmt::Debug for ChangePasswordInput {
 #[derive(Clone)]
 pub struct ChangePassword {
     authorizer: Arc<dyn Authorizer>,
+    accounts: Arc<dyn UserAccounts>,
     credentials: Arc<dyn CredentialRepository>,
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     passwords: Arc<dyn PasswordHasher>,
@@ -88,6 +95,7 @@ impl ChangePassword {
     pub fn new(ports: &IdentityPorts, settings: SessionSettings, limits: &AttemptLimits) -> Self {
         Self {
             authorizer: ports.authorizer.clone(),
+            accounts: ports.accounts.clone(),
             credentials: ports.credentials.clone(),
             one_time_tokens: ports.one_time_tokens.clone(),
             passwords: ports.passwords.clone(),
@@ -112,9 +120,12 @@ impl ChangePassword {
         self.attempts
             .count(AttemptFlow::PasswordChange, actor, Target::User(user_id))
             .await?;
-        // Before the credential is found: the session is issued as of then,
+        // Before the account is found: the session is issued as of then,
         // however long the passwords take (ADR 0074).
         let now = self.sessions.issue_time().await;
+        if self.accounts.find(user_id).await?.is_none() {
+            return Err(self.refusal("the user was deleted"));
+        }
         let Some(credential) = self.credentials.find(user_id).await? else {
             return Err(self.refusal("the user has no password"));
         };
@@ -197,9 +208,9 @@ mod tests {
     use crate::{
         FlowLimits, MAX_ACCESS_TOKEN_TTL, ResetPasswordInput, SignInInput,
         testing::{
-            ADDRESS, DeletedWhileUnderWay, HASH_WITH_OTHER_SETTINGS, Harness, InterruptedPasswords,
-            Logged, MovingClock, NotedRevocations, OTHER_ADDRESS, PASSWORD, TracedWarnings,
-            UNLISTED, limit,
+            ADDRESS, DeletedWhileUnderWay, FoundThenDeleted, HASH_WITH_OTHER_SETTINGS, Harness,
+            InterruptedPasswords, Logged, MovingClock, NotedRevocations, OTHER_ADDRESS, PASSWORD,
+            TracedWarnings, UNLISTED, limit,
         },
     };
 
@@ -351,8 +362,8 @@ mod tests {
         assert!(goes_on(&harness, &ada).await);
     }
 
-    /// A user who has no password, as one whose erasure has taken it while
-    /// their token still worked, gets none by changing it.
+    /// Someone whose sign-up stopped before it stored their password has
+    /// none: a reset gives them one, and a change does not.
     #[tokio::test]
     async fn a_user_without_a_password_gets_none() {
         let harness = Harness::new();
@@ -472,10 +483,10 @@ mod tests {
             let refused = change.clone().execute(&from, input(&guess, &new)).await;
             assert_eq!(refused.unwrap_err().code(), "identity.wrong_password");
         };
-        let without = Uuid::now_v7();
+        let (without, deleted) = (harness.users.add("grace@example.com"), Uuid::now_v7());
         let traced = TracedWarnings::start();
 
-        for id in [ada, ada, without, without] {
+        for id in [ada, ada, without, without, deleted, deleted] {
             refuse(id).await;
         }
         clock.advance(LOG_EVERY);
@@ -488,8 +499,12 @@ mod tests {
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
                 .into(),
         };
-        let (wrong, none) = ("wrong password", "the user has no password");
-        assert_eq!(traced.events(), [wrong, none, wrong].map(logged));
+        let wrong = "wrong password";
+        let others = ["the user has no password", "the user was deleted"];
+        assert_eq!(
+            traced.events(),
+            [wrong, others[0], others[1], wrong].map(logged)
+        );
     }
 
     #[tokio::test]
@@ -679,8 +694,29 @@ mod tests {
         }
     }
 
-    /// The caller's token was checked before the user was deleted, and the
-    /// change then takes ten minutes, on an instance that lets it.
+    /// Their account goes first, and their password with the rest of their
+    /// data, once a worker takes the job. The caller's token was checked
+    /// before.
+    #[tokio::test]
+    async fn a_deleted_user_begins_no_session_while_their_password_is_still_stored() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await.user_id;
+        let (stored, checked) = (harness.password_hash(ada).await, harness.password_work());
+        harness.users.remove(ada);
+
+        let change = &harness.accounts.change_password;
+        let refused = change
+            .execute(&Actor::user(ada), input(PASSWORD, &new_password()))
+            .await;
+
+        assert_eq!(refused.unwrap_err().code(), "identity.wrong_password");
+        assert_eq!(harness.password_work(), checked, "no password checked");
+        assert!(stored.is_some());
+        assert_eq!(harness.password_hash(ada).await, stored);
+    }
+
+    /// They are deleted as the change has just found their account, and it
+    /// then takes ten minutes, on an instance that lets it.
     #[tokio::test]
     async fn a_token_from_a_change_as_its_user_is_deleted_expires_before_their_entry() {
         let harness = Harness::new();
@@ -691,12 +727,9 @@ mod tests {
             TimeDelta::minutes(10),
         ));
         let ports = harness.ports();
-        let deleted = deletion.clone();
         let change = ChangePassword::new(
             &IdentityPorts {
-                passwords: InterruptedPasswords::at(1, ports.passwords.clone(), async move {
-                    deleted.delete(ada).await.unwrap();
-                }),
+                accounts: Arc::new(FoundThenDeleted(ports.accounts.clone(), deletion.clone())),
                 clock: deletion.clock.clone(),
                 ..ports.clone()
             },
