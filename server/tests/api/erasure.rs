@@ -12,6 +12,7 @@ use std::{
 
 use axum::http::{StatusCode, header};
 use files_application::UploadFileInput;
+use files_domain::jobs::ERASE_OWNER_FILES;
 use framework::{Handlers, Settings, Worker};
 use identity_infrastructure::testing::FakeProvider;
 use kernel::{Actor, AppError, ErasedUser, ErrorKind, NewJob, TimeDelta, UserEraser};
@@ -824,6 +825,60 @@ async fn behind_a_provider_a_late_job_for_the_rest_of_the_files_keeps_those_of_t
         .await;
     assert_eq!(content.status, StatusCode::OK);
     assert_eq!(content.body, b"new");
+}
+
+/// Behind a provider, a job that a release before 0.3.0 queued for the rest
+/// of a deleted owner's files, whose payload is the owner's id alone,
+/// deletes none of the files of the account that the same identity made
+/// since, under the same id: only those created until it was queued (ADR
+/// 0142). Here it runs once the erasure has finished, as a job whose tries
+/// had failed, or a copy that a queue hands out again, may.
+#[tokio::test]
+async fn behind_a_provider_a_late_files_job_of_a_release_before_0_3_keeps_those_of_the_account_made_again()
+ {
+    let provider = FakeProvider::start().await;
+    let app = TestApp::with_provider(&provider).await;
+    let ada = TestUser::with_token("ada@example.com", provider.token("ada"));
+    let me = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(me.status, StatusCode::OK, "{me:?}");
+    let id = me.body["id"].as_str().expect("an id").to_owned();
+    let admin = provider_admin(&app, &provider).await;
+    let deleted = app.delete_as(&admin, &format!("/api/v1/users/{id}")).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{deleted:?}");
+    assert_eq!(app.run_jobs().await, 1, "the erasure's first pass");
+    let late = TimeDelta::minutes(20);
+    app.enqueue(
+        NewJob::new(ERASE_OWNER_FILES, &id)
+            .expect("a payload")
+            .at(app.now() + late),
+    )
+    .await;
+    assert_eq!(run_the_last_pass(&app).await, 1, "its last pass alone");
+    app.advance(until_the_last_pass());
+    let back = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(back.status, StatusCode::OK, "{back:?}");
+    assert_eq!(back.body["id"], id.as_str(), "the same id");
+    let upload = app
+        .upload_as(
+            &ada,
+            "/api/v1/files?name=new.txt",
+            Some("text/plain"),
+            b"new",
+        )
+        .await;
+    assert_eq!(upload.status, StatusCode::CREATED, "{upload:?}");
+
+    app.advance(late);
+    let ran = app.run_jobs().await;
+
+    let files = app.get_as(&ada, "/api/v1/files").await;
+    assert_eq!(files.status, StatusCode::OK, "{files:?}");
+    assert_eq!(
+        files.body["items"].as_array().map(Vec::len),
+        Some(1),
+        "the file of the account made again stays: {files:?}"
+    );
+    assert_eq!(ran, 1, "the late job, and none that it queued");
 }
 
 /// A request that was running when a user was deleted may still write for

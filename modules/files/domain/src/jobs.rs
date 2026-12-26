@@ -20,12 +20,14 @@ pub const DELETE_CONTENT: JobKind = JobKind::new("files:DeleteContent");
 pub const ERASE_OWNER_FILES_UNTIL: JobKind =
     JobKind::new("files:EraseOwnerFilesUntil").never_swept();
 
-/// What [`ERASE_OWNER_FILES_UNTIL`] does, as the release before it queued
-/// it: its payload is the owner's id alone, and it deletes every file of
-/// theirs, whenever it was created. This release runs the ones that release
-/// queued, and queues the other: a worker of that release passes a job of
-/// a kind it does not know over (ADR 0040), but would kill one whose
-/// payload it could not read. Never swept either.
+/// What [`ERASE_OWNER_FILES_UNTIL`] does, as the releases before 0.3.0
+/// queued it: its payload is the owner's id alone. Nothing queues it any
+/// more, and one that such a release queued still runs, since it is all that
+/// is left to delete those files: it deletes the ones created until it was
+/// queued (ADR 0142). Its payload could not take the time instead: a worker
+/// of such a release passes a job of a kind it does not know over (ADR
+/// 0040), but would kill one whose payload it could not read. Never swept
+/// either.
 pub const ERASE_OWNER_FILES: JobKind = JobKind::new("files:EraseOwnerFiles").never_swept();
 
 /// Every kind of job the module runs, for `framework` to collect.
