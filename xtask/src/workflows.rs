@@ -20,9 +20,11 @@
 //! - an image by its digest, `docker://<image>@sha256:<digest>`, in 64.
 //!
 //! Such a reference to another repository or an image holds ASCII alone, as
-//! the names of repositories and images, commits and digests do. A character
-//! that is not names nothing that runs, but a reviewer could take a letter
-//! that looks like another, or one that cannot be seen, for what it is not.
+//! the names of repositories and images, commits and digests do. One with a
+//! character that is not ASCII runs nothing that is not pinned: it names no
+//! repository or image, or names a path at a pinned commit, or fails the
+//! test of a commit or a digest. But a reviewer could take a letter that
+//! looks like another, or one that cannot be seen, for what it is not.
 //!
 //! xtask has no YAML library, so the check reads the workflows line by line, as
 //! far as it must to find each job and each step: the `jobs:` mapping, each
@@ -33,9 +35,9 @@
 //! It refuses as well a file with a line that holds white space other than
 //! spaces and tabs, such as a no-break space, which Rust's `trim` takes for a
 //! blank and YAML reads as part of a name or a value; a control character
-//! other than a tab, such as a NUL, which some YAML readers skip where a key
-//! may start; or a byte order mark after the file's start, which some skip at
-//! the start of a line ([ADR 0158](../../docs/adr/0158-refuse-a-blank-that-yaml-reads-otherwise-in-the-pin-check.md)).
+//! other than a tab, such as a NUL, which some YAML readers skip before or
+//! after a key's name; or a byte order mark after the file's start, which
+//! some skip at the start of a line ([ADR 0158](../../docs/adr/0158-refuse-a-blank-that-yaml-reads-otherwise-in-the-pin-check.md)).
 //! It skips the value of every other key, the lines below it that are indented
 //! further, so the text of a block scalar, such as a `run: |` script, and a key
 //! called `uses` in a step's `with:`, are never taken for a reference. Some
@@ -234,9 +236,9 @@ fn line_breaks(text: &str) -> Vec<(usize, String)> {
 /// blanks. YAML takes only spaces and tabs: it reads a no-break space as
 /// part of a name or a value, so that a `uses:` whose full commit one
 /// follows names a tag or a branch of that name. And some YAML readers skip
-/// a control character, such as a NUL, where a key may start, and a byte
-/// order mark at the start of any line, which the check reads as part of
-/// the line.
+/// a control character other than a tab, such as a NUL, before or after a
+/// key's name, and a byte order mark at the start of any line, which the
+/// check reads as part of the line.
 fn blanks(raw: &[&str]) -> Vec<(usize, String)> {
     raw.iter()
         .enumerate()
@@ -247,10 +249,10 @@ fn blanks(raw: &[&str]) -> Vec<(usize, String)> {
                 format!(
                     "the check cannot read this line: it holds U+{code:04X}, which YAML readers \
                      may read otherwise than the check: white space other than a space or a \
-                     tab, which YAML reads as part of a name or a value, or a control character \
-                     or a byte order mark after the start of the file, which some skip. Take it \
-                     out, or write a space, a tab or a line feed in its place, so that a \
-                     `uses:` names its full commit or digest alone (ADR 0158).",
+                     tab, which YAML reads as part of a name or a value, or a byte order mark \
+                     after the start of the file or a control character other than a tab, which \
+                     some skip. Take it out, or write a space, a tab or a line feed in its place, \
+                     so that a `uses:` names its full commit or digest alone (ADR 0158).",
                     code = u32::from(character),
                 ),
             ))
@@ -263,9 +265,9 @@ fn blanks(raw: &[&str]) -> Vec<(usize, String)> {
 /// which Rust's `trim` and `is_whitespace` take for a blank, and YAML reads
 /// as part of a name or a value, or as a line break, or refuses; a control
 /// character other than a tab, such as a NUL, which some YAML readers skip
-/// where a key may start, and others refuse; or a byte order mark, which
-/// some YAML readers skip at the start of a line. The mark that may start a
-/// file is no line's.
+/// before or after a key's name, and others refuse; or a byte order mark,
+/// which some YAML readers skip at the start of a line. The mark that may
+/// start a file is no line's.
 pub(crate) fn misread_character(line: &str) -> Option<char> {
     line.chars().find(|&character| {
         ((character.is_whitespace() || character.is_control()) && !matches!(character, ' ' | '\t'))
@@ -1415,8 +1417,10 @@ fn pinned(reference: &str) -> Result<(), String> {
         return Ok(());
     }
     // The names of repositories and images, commits and digests are ASCII.
-    // A reference with a character that is not names nothing that runs, but
-    // a reviewer could take a letter that looks like another, or one that
+    // A reference with a character that is not ASCII runs nothing that is
+    // not pinned: it names no repository or image, or names a path at a
+    // pinned commit, or fails the test of a commit or a digest below. But a
+    // reviewer could take a letter that looks like another, or one that
     // cannot be seen, for what it is not (ADR 0158).
     if let Some(character) = reference.chars().find(|character| !character.is_ascii()) {
         return Err(format!(
@@ -2284,8 +2288,10 @@ jobs:
     /// name, which whoever can push to the repository can move, and a `#`
     /// after one starts no comment. And some YAML readers skip a byte order
     /// mark at the start of any line, which the check reads as the line's
-    /// first character. So the check refuses a line that holds either before
-    /// it reads the file (ADR 0158).
+    /// first character, and a control character other than a tab, such as a
+    /// NUL, before or after a key's name, which the check reads as part of
+    /// the name. So the check refuses a line that holds any of them before it
+    /// reads the file (ADR 0158).
     #[test]
     fn a_blank_that_yaml_reads_otherwise_is_refused() {
         let commit = "3d3c42e5aac5ba805825da76410c181273ba90b1";
@@ -2295,9 +2301,9 @@ jobs:
                 ".github/workflows/ci.yml:{number}: the check cannot read this line: it holds \
                  U+{code}, which YAML readers may read otherwise than the check: white space \
                  other than a space or a tab, which YAML reads as part of a name or a value, or a \
-                 control character or a byte order mark after the start of the file, which some \
-                 skip. Take it out, or write a space, a tab or a line feed in its place, so that a \
-                 `uses:` names its full commit or digest alone (ADR 0158)."
+                 byte order mark after the start of the file or a control character other than a \
+                 tab, which some skip. Take it out, or write a space, a tab or a line feed in its \
+                 place, so that a `uses:` names its full commit or digest alone (ADR 0158)."
             )]
         };
         for (blank, code) in [
@@ -2337,8 +2343,8 @@ jobs:
         // as a key of the step above, which runs `owner/repo@main`.
         let marked = "jobs:\n  build:\n    steps:\n      - name: Install\n\u{feff}       uses: owner/repo@main\n";
         assert_eq!(problems(PATH, marked), refused(5, "FEFF"));
-        // YamlDotNet skips a NUL where a key may start, and reads the key
-        // after it: a step's `uses:`, or a job's.
+        // YamlDotNet 16.3.0 skips a NUL before a key's name, and reads the
+        // key after it: a step's `uses:`, or a job's.
         for (workflow, number) in [
             (
                 "jobs:\n  build:\n    steps:\n      - \0uses: owner/repo@main\n",
@@ -2346,6 +2352,28 @@ jobs:
             ),
             (
                 "jobs:\n  remote:\n    \0uses: octo-org/repo/.github/workflows/build.yml@main\n",
+                3,
+            ),
+            // And at the start of the file, and after a key's name, where it
+            // hid from the check every job, every step of a job, or a `uses:`.
+            (
+                "\0jobs:\n  build:\n    steps:\n      - uses: owner/repo@main\n",
+                1,
+            ),
+            (
+                "jobs\0:\n  build:\n    steps:\n      - uses: owner/repo@main\n",
+                1,
+            ),
+            (
+                "jobs:\n  build:\n    steps\0:\n      - uses: owner/repo@main\n",
+                3,
+            ),
+            (
+                "jobs:\n  build:\n    steps:\n      - uses\0: owner/repo@main\n",
+                4,
+            ),
+            (
+                "jobs:\n  remote:\n    uses\0: octo-org/repo/.github/workflows/build.yml@main\n",
                 3,
             ),
         ] {
