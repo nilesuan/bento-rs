@@ -27,6 +27,9 @@ pub enum AttemptFlow {
     PasswordReset,
     /// Asking for a new link to confirm the email address: an email sent.
     EmailVerification,
+    /// Changing one's password while signed in: the current one checked, and
+    /// the new one hashed.
+    PasswordChange,
     /// Exchanging a client secret for an access token: a database read.
     ClientCredentials,
     /// Any request to the API, which `framework` counts against its limits on
@@ -36,24 +39,26 @@ pub enum AttemptFlow {
 }
 
 impl AttemptFlow {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::SignIn,
         Self::SignUp,
         Self::PasswordReset,
         Self::EmailVerification,
+        Self::PasswordChange,
         Self::ClientCredentials,
         Self::Request,
     ];
 
     /// Its name in logs and metrics: `sign_in`, `sign_up`,
-    /// `password_reset`, `email_verification`, `client_credentials` or
-    /// `request`.
+    /// `password_reset`, `email_verification`, `password_change`,
+    /// `client_credentials` or `request`.
     pub const fn name(self) -> &'static str {
         match self {
             Self::SignIn => "sign_in",
             Self::SignUp => "sign_up",
             Self::PasswordReset => "password_reset",
             Self::EmailVerification => "email_verification",
+            Self::PasswordChange => "password_change",
             Self::ClientCredentials => "client_credentials",
             Self::Request => "request",
         }

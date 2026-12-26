@@ -41,7 +41,8 @@ pub struct IdentityStores {
 /// link saved so may set a password. The erasure's last pass, once such
 /// requests have ended, deletes them. The tokens of links go before the
 /// passwords, so that a reset that runs while this does either finds its
-/// link gone or sets a password that is then deleted.
+/// link gone or sets a password that is then deleted. A change of password
+/// replaces one that is still there, or saves nothing: it brings none back.
 ///
 /// The access tokens stopped already, as the user was deleted
 /// ([`TokenRevocationService`](crate::TokenRevocationService)), unless the
@@ -146,7 +147,7 @@ mod tests {
 
     use identity_domain::{
         Account, Credential, ExternalIdentityRepository, OneTimeToken, Password, PasswordHash,
-        PasswordHasher, SessionId, TokenHash, TokenPurpose, UserAccounts,
+        PasswordHasher, RefreshToken, SessionId, TokenHash, TokenPurpose, UserAccounts,
     };
     use identity_infrastructure::InMemoryExternalIdentityRepository;
     use kernel::{Actor, ErrorKind, Timestamp};
@@ -687,6 +688,18 @@ mod tests {
         ) -> Result<Option<Vec<SessionId>>, AppError> {
             self.inner
                 .complete_reset(hash, user_id, password, at, issued_since)
+                .await
+        }
+
+        async fn change_password(
+            &self,
+            current: &PasswordHash,
+            new: PasswordHash,
+            first: &RefreshToken,
+            issued_since: Timestamp,
+        ) -> Result<Option<Vec<SessionId>>, AppError> {
+            self.inner
+                .change_password(current, new, first, issued_since)
                 .await
         }
 

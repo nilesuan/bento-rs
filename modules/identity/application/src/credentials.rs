@@ -4,8 +4,8 @@ use uuid::Uuid;
 
 /// The user's credential as it is stored now, if `password`, which matched
 /// `checked` before the caller issued a session, still opens it. `None`
-/// once a password reset has set another password, or the user has been
-/// erased: a reset revokes the sessions that it finds, which may not include
+/// once a reset or a change has set another password, or the user has been
+/// erased: both revoke the sessions that they find, which may not include
 /// the caller's, so the caller must end it.
 ///
 /// Another hash may be of the same password, where another sign-in has

@@ -9,6 +9,7 @@
 - Amended by [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md): `serve` and `work` run the script that counts attempts once as they start, where this server keeps the accounts and a limit is on, and stop where the cache server refuses it; a count that the server refuses no longer pauses the cache
 - Amended by [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md): signing out of every other session is not limited either: it takes a refresh token, and hashes and emails nothing
 - Amended by [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md): "What is recorded": the INFO event, now `too many attempts: refused; …`, is logged once every 5 seconds at most for each flow, in each process; the counter still counts each refusal
+- Amended by [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): changing one's password while signed in is limited too, per address and per user: `password_change`, `AUTH_LIMIT_PASSWORD_CHANGE_PER_ADDRESS` 50 and `AUTH_LIMIT_PASSWORD_CHANGE_PER_USER` 10
 
 ## Context
 

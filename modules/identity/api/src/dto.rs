@@ -4,8 +4,8 @@
 
 use async_graphql::{InputObject, SimpleObject};
 use identity_application::{
-    ClientSecretView, NewClientSecret, ResetPasswordInput, ServiceAccountView, Session,
-    SignInInput, SignUpInput,
+    ChangePasswordInput, ClientSecretView, NewClientSecret, ResetPasswordInput, ServiceAccountView,
+    Session, SignInInput, SignUpInput,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -72,6 +72,27 @@ impl From<ResetPasswordRequest> for ResetPasswordInput {
     }
 }
 
+/// Body of `POST /api/v1/auth/change-password`, input of the
+/// `changePassword` mutation.
+#[derive(Clone, Deserialize, InputObject, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "ChangePasswordInput")]
+pub struct ChangePasswordRequest {
+    /// The password that the user signs in with now.
+    pub current_password: String,
+    /// The password that replaces it: 12 to 128 characters.
+    pub new_password: String,
+}
+
+impl From<ChangePasswordRequest> for ChangePasswordInput {
+    fn from(request: ChangePasswordRequest) -> Self {
+        Self {
+            current_password: request.current_password,
+            new_password: request.new_password,
+        }
+    }
+}
+
 /// Body of `POST /api/v1/auth/refresh`, `POST /api/v1/auth/sign-out` and
 /// `POST /api/v1/auth/sign-out-others`. The mutations take `refreshToken`
 /// as an argument.
@@ -96,8 +117,9 @@ pub struct EmailRequest {
     pub email: String,
 }
 
-/// The tokens of a session, returned by sign-up, sign-in and refresh. The
-/// field names follow OAuth 2.0 token responses, in camelCase.
+/// The tokens of a session, returned by sign-up, sign-in, refresh and a
+/// change of password. The field names follow OAuth 2.0 token responses, in
+/// camelCase.
 #[derive(Clone, Serialize, SimpleObject, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[graphql(name = "Session")]

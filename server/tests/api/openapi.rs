@@ -326,8 +326,8 @@ async fn the_openapi_document_has_every_path_and_operation() {
 
 /// How many paths and operations the REST API has, and how many of its
 /// operations read a list a page at a time: change them with a route.
-const PATHS: usize = 54;
-const OPERATIONS: usize = 74;
+const PATHS: usize = 55;
+const OPERATIONS: usize = 75;
 const LISTS: usize = 9;
 
 /// The body of `GET /api/v1/orders/{id}` has the properties of `OrderDto`,
