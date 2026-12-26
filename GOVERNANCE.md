@@ -2,7 +2,7 @@
 
 Who decides what in bento-rs, how, and what happens when people disagree.
 
-In short: bento-rs has one maintainer, who has the last word on everything in this repository. Coding agents do most of the work on the maintainer's behalf, by rules that checks enforce in part. Anyone may report a problem, propose a change, or send one.
+In short: bento-rs has one maintainer, who has the last word on everything in this repository. Coding agents do most of the work on the maintainer's behalf, by rules that checks enforce in part. Anyone may report a problem, propose a change, or send one. Someone else can take over if the maintainer can't go on ([below](#if-the-maintainer-is-away)).
 
 ## Roles
 
@@ -38,4 +38,14 @@ How people treat each other is not decided this way: the [code of conduct](CODE_
 
 ## If the maintainer is away
 
-There is no second maintainer yet. Until the maintainer is back, nothing that waits for them moves, a release included ([RISK-06](docs/product/risks.md#risks)). What was made from bento-rs keeps working: a project holds its own copy of the code, and the published images stay where they are. The [MIT License](LICENSE) lets anyone carry the code on in a repository of their own.
+Someone whom the maintainer trusts has had access of their own to this repository since 2026-12-26, to take over if the maintainer can't go on. From their own GitHub account they can:
+
+- create, answer and close issues;
+- merge a change once its required checks have passed;
+- [make a release](docs/product/build-and-deployment.md#make-a-release): they may push its version tag, and the images are signed without a stored key, so there is no key or password to hand over.
+
+While the maintainer can't go on, they decide what otherwise [waits for the maintainer](#how-decisions-are-made). Until then, it waits for the maintainer as before.
+
+Some things still take the maintainer's own account: the repository's settings, access and secrets, reading the reports that people send in private, and publishing advisories. So whoever takes over first names another way to send a report, in [SECURITY.md](SECURITY.md) and the [code of conduct](CODE_OF_CONDUCT.md). Should the settings have to change as well, the [MIT License](LICENSE) lets them, as it lets anyone, carry the code on in a repository of their own.
+
+What was made from bento-rs keeps working either way: a project holds its own copy of the code, and the published images stay where they are. What is left of the risk is [RISK-06](docs/product/risks.md#risks).
