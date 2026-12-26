@@ -21,9 +21,10 @@
 
 use std::{
     cmp::Reverse,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, DirEntry, File, TryLockError},
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
 };
 
 use crate::metadata::{Metadata, cargo_metadata};
@@ -48,7 +49,9 @@ pub struct Copied {
     pub to: PathBuf,
     /// How many packages it copied.
     pub packages: usize,
-    /// How many it left out for no reason but that their source is gone.
+    /// How many versions that `Cargo.lock` names it left out for no reason but
+    /// that their source is gone from Cargo's home, where `cargo fetch` puts it
+    /// back.
     pub gone: usize,
     /// How many bytes their files hold.
     pub bytes: u64,
@@ -96,17 +99,17 @@ pub fn copy(from: &Path, to: &Path) -> Result<Copied, String> {
     }
     let _reading = lock(&from.build_directory, File::try_lock_shared)?;
     let first = First::new(&from)?;
-    let (mut packages, mut gone) = (0, 0);
+    let (mut packages, mut gone) = (0, BTreeSet::new());
     let mut ways = Vec::new();
     for package in folders(&first.compiled)? {
-        match usable(&package, &first)? {
-            Usable::Ways(to_copy) => {
-                packages += 1;
-                ways.extend(to_copy);
-            }
-            Usable::Gone => gone += 1,
-            Usable::No => {}
+        let Some(usable) = usable(&package, &first)? else {
+            continue;
+        };
+        if !usable.ways.is_empty() {
+            packages += 1;
+            ways.extend(usable.ways);
         }
+        gone.extend(usable.gone);
     }
     if ways.is_empty() {
         return Err(nothing_to_copy);
@@ -152,7 +155,7 @@ pub fn copy(from: &Path, to: &Path) -> Result<Copied, String> {
     Ok(Copied {
         to: to.build_directory,
         packages,
-        gone,
+        gone: gone.len(),
         bytes,
     })
 }
@@ -170,6 +173,10 @@ struct First {
     /// How a build script writes the path of a folder in `own`: the real one or
     /// as Cargo gave it, and each as it is or as `{:?}` writes it.
     texts: BTreeSet<String>,
+    /// Cargo's home, as it is set and without links.
+    home: Vec<PathBuf>,
+    /// The versions that its `Cargo.lock` names from a registry or from git.
+    locked: Vec<Locked>,
 }
 
 impl First {
@@ -224,7 +231,40 @@ impl First {
             compiled,
             names,
             texts,
+            home: cargo_home(),
+            locked: locked(&checkout.workspace_root),
         })
+    }
+
+    /// The version that `Cargo.lock` names of `package`, which was compiled
+    /// from `source`, a file that is gone, if `cargo fetch` puts it back. Cargo
+    /// keeps the source of a version from a registry in
+    /// `registry/src/<index>/<name>-<version>/` in its home, and of one from git
+    /// in `git/checkouts/<repository>/<commit>/`, by the commit's first digits.
+    fn fetched(&self, package: &str, source: &Path) -> Option<&Locked> {
+        let inside = self
+            .home
+            .iter()
+            .find_map(|home| source.strip_prefix(home).ok())?;
+        let parts: Vec<_> = inside.iter().take(4).map(OsStr::to_str).collect();
+        let named = |locked: &&Locked| locked.name == package;
+        match parts[..] {
+            [Some("registry"), Some("src"), Some(_), Some(folder)] => {
+                self.locked.iter().filter(named).find(|locked| {
+                    locked.commit.is_none()
+                        && folder == format!("{}-{}", locked.name, locked.version)
+                })
+            }
+            [Some("git"), Some("checkouts"), Some(_), Some(commit)] => {
+                self.locked.iter().filter(named).find(|locked| {
+                    locked
+                        .commit
+                        .as_deref()
+                        .is_some_and(|full| full.starts_with(commit))
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Whether another checkout has its own of `path`.
@@ -285,15 +325,76 @@ fn repository(workspace: &Path) -> Vec<PathBuf> {
     vec![repository.to_owned(), real(&git.join(shared.trim()))]
 }
 
+/// A version of a package that `Cargo.lock` names, from a registry or from
+/// git, whose source `cargo fetch` puts in Cargo's home.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Locked {
+    name: String,
+    version: String,
+    /// The commit, for a version from git.
+    commit: Option<String>,
+}
+
+/// The versions that `Cargo.lock` names in `workspace`, from a registry or from
+/// git: none without one. It reads the file as Cargo writes it, a line for each
+/// key of a `[[package]]`, and leaves out the other tables, such as the patches
+/// that nothing uses.
+fn locked(workspace: &Path) -> Vec<Locked> {
+    let text = fs::read_to_string(workspace.join("Cargo.lock")).unwrap_or_default();
+    let mut locked = Vec::new();
+    let mut package = None;
+    // A table ends where the next begins, or with the file.
+    for line in text.lines().chain(["[]"]) {
+        if line.starts_with('[') {
+            locked.extend(package.take().and_then(|keys: BTreeMap<&str, &str>| {
+                // A member of the workspace, or a package in a folder, has none.
+                let source = *keys.get("source")?;
+                let commit = match source.strip_prefix("git+") {
+                    Some(url) => Some(url.rsplit_once('#')?.1.to_owned()),
+                    None => None,
+                };
+                Some(Locked {
+                    name: keys.get("name")?.to_string(),
+                    version: keys.get("version")?.to_string(),
+                    commit,
+                })
+            }));
+            if line == "[[package]]" {
+                package = Some(BTreeMap::new());
+            }
+        } else if let Some(keys) = &mut package
+            && let Some((key, value)) = line.split_once(" = ")
+            && let Some(value) = value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+        {
+            keys.insert(key, value);
+        }
+    }
+    locked
+}
+
+/// Cargo's home, where it keeps what it fetches: `CARGO_HOME`, which rustup sets
+/// for what it runs, or else Cargo's default, `.cargo` in the user's home.
+/// Rustc names a file there by the path that Cargo had, which may lead through
+/// a link, so both that and the real one.
+fn cargo_home() -> Vec<PathBuf> {
+    let set = std::env::var_os("CARGO_HOME").filter(|home| !home.is_empty());
+    let home = match set {
+        Some(home) => path::absolute(home).ok(),
+        None => std::env::home_dir().map(|home| home.join(".cargo")),
+    };
+    home.map(|home| vec![real(&home), home]).unwrap_or_default()
+}
+
 /// What another checkout can use of a package, as if it had compiled that
 /// itself.
-enum Usable {
+struct Usable<'a> {
     /// The folder of each way that it can use.
-    Ways(Vec<PathBuf>),
-    /// Nothing, for no reason but that the source is gone.
-    Gone,
-    /// Nothing.
-    No,
+    ways: Vec<PathBuf>,
+    /// The versions that `Cargo.lock` names of the ways that it left out for no
+    /// reason but that their source is gone.
+    gone: BTreeSet<&'a Locked>,
 }
 
 /// What another checkout can use of `package`, the folder of one package in
@@ -312,10 +413,19 @@ enum Usable {
 /// A way whose source is gone is left out alone. Cargo deletes the source of a
 /// version that nothing has used for a month, and leaves what it compiled of
 /// it here, beside what it compiled of the version in use. After a month
-/// without a build, that is so of nearly every package.
-fn usable(package: &Path, first: &First) -> Result<Usable, String> {
+/// without a build, that is so of nearly every package. Such a version is
+/// counted where `Cargo.lock` names it, since `cargo fetch` then puts its
+/// source back, but not one that the project no longer uses, nor a folder
+/// outside the checkout that was deleted.
+///
+/// None when the package leads back to the checkout.
+fn usable<'a>(package: &Path, first: &'a First) -> Result<Option<Usable<'a>>, String> {
+    let name = package
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default();
     let mut ways = Vec::new();
-    let (mut has_sources, mut is_gone) = (false, false);
+    let (mut has_sources, mut gone) = (false, BTreeSet::new());
     for way in folders(package)? {
         if way.join("run").is_dir() {
             // `cargo::rerun-if-changed=<path>`, `cargo::rustc-flags=-L <path>`.
@@ -324,7 +434,7 @@ fn usable(package: &Path, first: &First) -> Result<Usable, String> {
                 && read(&told)?.lines().any(|line| first.is_named_in(line))
                 || holds_one_of(&way.join("out"), &first.texts)?;
             if leads_back {
-                return Ok(Usable::No);
+                return Ok(None);
             }
         }
         let mut sources = Vec::new();
@@ -333,7 +443,7 @@ fn usable(package: &Path, first: &First) -> Result<Usable, String> {
                 if line.starts_with('#') {
                     // `# env-dep:NAME=value`, for each `env!("NAME")`.
                     if first.is_named_in(line) {
-                        return Ok(Usable::No);
+                        return Ok(None);
                     }
                 } else if let Some(source) = line.strip_suffix(':') {
                     sources.push(PathBuf::from(source));
@@ -347,20 +457,20 @@ fn usable(package: &Path, first: &First) -> Result<Usable, String> {
             .iter()
             .any(|source| source.is_relative() || first.owns(source))
         {
-            return Ok(Usable::No);
+            return Ok(None);
         }
         if sources.iter().all(|source| source.exists()) {
             has_sources |= !sources.is_empty();
             ways.push(way);
         } else {
-            is_gone = true;
+            let missing = sources.iter().filter(|source| !source.exists());
+            gone.extend(missing.filter_map(|source| first.fetched(name, source)));
         }
     }
-    Ok(match (has_sources, is_gone) {
-        (true, _) => Usable::Ways(ways),
-        (false, true) => Usable::Gone,
-        (false, false) => Usable::No,
-    })
+    if !has_sources {
+        ways.clear();
+    }
+    Ok(Some(Usable { ways, gone }))
 }
 
 /// What rustc wrote for `make` of what it compiled in `way`: each file that it

@@ -14,15 +14,18 @@
 //! The check reads the workflows line by line, as [`crate::fuzzing`] does.
 //! It refuses, and reads no further, a file with a line that holds white
 //! space other than spaces and tabs, such as a no-break space, which YAML
-//! reads as part of a name or a value, or a byte order mark after the
-//! file's start, which some YAML readers skip at the start of a line: YAML
-//! readers may read those otherwise than the check does. It skips the lines
-//! of each block scalar, such as a `run: |` script, which are text: those after
-//! a key or a `- ` whose `|` or `>` is on its line, whatever anchors and
-//! tags, `&name` and `!name`, come before it. It reads a key after its
-//! anchors, plain or in quotes, and `uses:` and `with:` in any case. It
-//! looks at each step whose `uses:` names the action, [`ACTION`], in any
-//! case, and refuses what it does not read rather than guess:
+//! reads as part of a name or a value; a control character other than a
+//! tab, such as a NUL, which YamlDotNet 16.3.0 skips where a token may start
+//! and takes for the end of a comment, and other YAML readers refuse; or a
+//! byte order mark after the file's start, which some skip at the start of
+//! a line: YAML readers may read those otherwise than the
+//! check does. It skips the lines of each block scalar, such as a `run: |`
+//! script, which are text: those after a key or a `- ` whose `|` or `>` is
+//! on its line, whatever anchors and tags, `&name` and `!name`, come before
+//! it. It reads a key after its anchors, plain or in quotes, and `uses:` and
+//! `with:` in any case. It looks at each step whose `uses:` names the
+//! action, [`ACTION`], in any case, and refuses what it does not read rather
+//! than guess:
 //!
 //! - any other line that names the action; a `uses:` whose value may name
 //!   it but is not a scalar on its line, plain or in quotes, such as an
@@ -106,8 +109,9 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
 /// space or a tab, which Rust's `trim` takes for a blank but YAML does not,
 /// as it reads one as part of a name or a value, or as a line break, or
 /// refuses it; a control character other than a tab, such as a NUL, which
-/// some YAML readers skip where a key may start; and a byte order mark,
-/// which some YAML readers skip at the start of any line
+/// YamlDotNet 16.3.0 skips where a token may start and takes for the end of
+/// a comment, and others refuse; and a byte order mark, which some YAML
+/// readers skip at the start of any line
 /// ([`crate::workflows::misread_character`]).
 fn misread(path: &str, raw: &[&str]) -> Vec<String> {
     raw.iter()
@@ -117,8 +121,9 @@ fn misread(path: &str, raw: &[&str]) -> Vec<String> {
             Some(format!(
                 "{path}:{number}: the line holds U+{code:04X}, which YAML readers may read \
                  otherwise than this check: white space other than a space or a tab, a control \
-                 character, or a byte order mark after the start of the file. Take it out, or \
-                 write a space, a tab or a line feed in its place (ADR 0156, ADR 0158).",
+                 character other than a tab, or a byte order mark after the start of the file. \
+                 Take it out, or write a space, a tab or a line feed in its place (ADR 0156, ADR \
+                 0158).",
                 number = at + 1,
                 code = u32::from(character),
             ))
@@ -872,9 +877,9 @@ mod tests {
             vec![format!(
                 ".github/workflows/commit.yml:{number}: the line holds U+{code}, which YAML \
                  readers may read otherwise than this check: white space other than a space or a \
-                 tab, a control character, or a byte order mark after the start of the file. Take \
-                 it out, or write a space, a tab or a line feed in its place (ADR 0156, ADR \
-                 0158)."
+                 tab, a control character other than a tab, or a byte order mark after the start \
+                 of the file. Take it out, or write a space, a tab or a line feed in its place \
+                 (ADR 0156, ADR 0158)."
             )]
         };
         // To YAML, a no-break space is part of a name or a value: the action
@@ -908,9 +913,45 @@ mod tests {
                 format!("      - \u{3000}uses: taiki-e/install-action@{COMMIT}\n"),
                 misread(7, "3000"),
             ),
-            // YamlDotNet skips a NUL where a key may start.
+            // YamlDotNet 16.3.0 skips a NUL before a key's name. Here it reads
+            // a step that runs the action without `fallback`, whose keys line
+            // up after the NUL, where the check reads no `uses:`, and an
+            // escape keeps the action's name out of the line's text.
             (
-                format!("      - \0uses: taiki-e/install-action@{COMMIT}\n"),
+                format!(
+                    "      - \0uses: \"taiki-e/install\\x2daction@{COMMIT}\"\n         with:\n           \
+                     tool: cargo-machete@0.10.1\n"
+                ),
+                misread(7, "0000"),
+            ),
+            // And a NUL after a key's name, after a `-` or a `:`, or in a
+            // comment, which it takes for the comment's end.
+            (
+                format!(
+                    "      - uses\0: \"taiki-e/install\\x2daction@{COMMIT}\"\n        with:\n          \
+                     tool: cargo-machete@0.10.1\n"
+                ),
+                misread(7, "0000"),
+            ),
+            (
+                format!(
+                    "      -\0uses: \"taiki-e/install\\x2daction@{COMMIT}\"\n        with:\n          \
+                     tool: cargo-machete@0.10.1\n"
+                ),
+                misread(7, "0000"),
+            ),
+            (
+                format!(
+                    "      - uses:\0\"taiki-e/install\\x2daction@{COMMIT}\"\n        with:\n          \
+                     tool: cargo-machete@0.10.1\n"
+                ),
+                misread(7, "0000"),
+            ),
+            (
+                format!(
+                    "    #\0- uses: \"taiki-e/install\\x2daction@{COMMIT}\"\n        with:\n          \
+                     tool: cargo-machete@0.10.1\n"
+                ),
                 misread(7, "0000"),
             ),
             // Some YAML readers break a line at U+2028, and read an input
@@ -926,6 +967,14 @@ mod tests {
             let text = workflow(&steps);
             assert_eq!(check_one(&text), wanted, "{text:?}");
         }
+
+        // A NUL after `jobs`, which YamlDotNet 16.3.0 skips, hid every job
+        // from the pin check. This check reads no `jobs:`, but refuses the
+        // line on its own, so as not to stand on the other being run (ADR
+        // 0158).
+        let jobs = workflow(&install(&["tool: cargo-machete@0.10.1", "fallback: none"]))
+            .replacen("jobs:", "jobs\0:", 1);
+        assert_eq!(check_one(&jobs), misread(3, "0000"), "{jobs:?}");
 
         // A byte order mark at the start of the file is no line's, and a tab
         // is a blank, or text in a script.
