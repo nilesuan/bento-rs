@@ -135,6 +135,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `the identity provider published no keys that can be used; …` | `url` | [oidc.rs] |
 | WARN | `the identity provider publishes an RSA key shorter than 2048 bits; …`, for each such key, each time the keys are fetched | `url` | [oidc.rs] |
 | WARN | `the identity provider publishes an Ed25519 key that is not 32 bytes long; …`, for each such key, each time the keys are fetched | `url` | [oidc.rs] |
+| WARN | `the identity provider publishes an Ed25519 key that is not a point on the curve; …`, for each such key, each time the keys are fetched | `url` | [oidc.rs] |
+| WARN | `the identity provider publishes an Ed25519 key of small order, for which anyone can make a signature; …`, for each such key, each time the keys are fetched | `url` | [oidc.rs] |
 | WARN | `none of the identity provider's keys could be read; …` | `url` | [oidc.rs] |
 | ERROR | `an outbox row cannot be read; it is marked failed` | `notification`, `error` (the field) | [outbox][outbox.rs] |
 | ERROR | `could not queue the job that sends an email; the email waits in the outbox, and gets its job within 11 minutes, or once the queue answers again` | `notification`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [queue_email.rs] |
