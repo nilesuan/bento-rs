@@ -12,10 +12,12 @@
 //! to `main` runs every one.
 //!
 //! A change calls for an integration's tests when it changes one of the
-//! files the integration lists, or a file that holds one of its tests. A
-//! change to code that no integration lists calls for every integration whose
-//! tests are built from it, except the binary's, which run for their own
-//! files alone. A file of tests that holds none, such as one of helpers,
+//! files the integration lists, or a file that holds one of its tests, in
+//! that file's package, whichever integrations list the file
+//! ([ADR 0160](../../docs/adr/0160-run-the-tests-that-a-listed-file-holds.md)).
+//! A change to code that no integration lists calls for every integration
+//! whose tests are built from it, except the binary's, which run for their
+//! own files alone. A file of tests that holds none, such as one of helpers,
 //! calls for its package's, and for those of each test binary that declares
 //! it, the binary's included. A change to the services, or to the macro that
 //! runs each port's contract, calls for every integration, and so does a
@@ -53,9 +55,11 @@ pub struct Integration {
     pub reason: &'static str,
     /// The files that hold its code, such as its adapters and its
     /// migrations. A change to one calls for the tests of each integration
-    /// that lists it, and for no other's. An entry ending in `/` stands for
-    /// what that directory holds, a `*` for any one segment of a path, and an
-    /// entry that starts with `!` takes back what it matches.
+    /// that lists it, and, in the file's package, for those of each
+    /// integration whose tests the file holds, but for no other's. An entry
+    /// ending in `/` stands for what that directory holds, a `*` for any one
+    /// segment of a path, and an entry that starts with `!` takes back what
+    /// it matches.
     pub files: &'static [&'static str],
     /// Whether a change to other code that its tests are built from calls for
     /// them. The binary's tests do not follow code: every crate is built into
@@ -2673,15 +2677,16 @@ pub fn select(
                 .map(|package| package.name.as_str())
                 .collect(),
         };
+        // The integrations whose tests the file holds.
+        let holds = if path.extension().is_some_and(|extension| extension == "rs") {
+            contents(path)
+                .map(|contents| held_in(&contents))
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
         let called = if listed.is_empty() {
-            // The integrations whose tests the file holds.
-            let mut called = if path.extension().is_some_and(|extension| extension == "rs") {
-                contents(path)
-                    .map(|contents| held_in(&contents))
-                    .unwrap_or_default()
-            } else {
-                BTreeSet::new()
-            };
+            let mut called = holds.clone();
             // Code that no integration lists, whether or not it holds a
             // test, and a file of tests that holds none, such as one of
             // helpers: every integration whose tests are built from it, of
@@ -2711,6 +2716,18 @@ pub fn select(
         for name in reached {
             let here: BTreeSet<&'static str> = held_in_package(name)
                 .intersection(&called)
+                .copied()
+                .collect();
+            if !here.is_empty() {
+                called_in.entry(name.to_owned()).or_default().extend(here);
+            }
+        }
+        // The tests that the file holds, in its own package, whoever lists
+        // it: the binary lists `platform`'s resources, which hold Postgres's
+        // and Redis's tests (ADR 0160).
+        if let Owner::Code(name) | Owner::Tests(name) | Owner::Instructions(name) = owner {
+            let here: BTreeSet<&'static str> = held_in_package(name)
+                .intersection(&holds)
                 .copied()
                 .collect();
             if !here.is_empty() {
@@ -3168,6 +3185,63 @@ mod tests {
             !changing(&["modules/users/domain/src/user.rs"])
                 .names
                 .contains("binary")
+        );
+    }
+
+    #[test]
+    fn a_listed_file_calls_for_the_tests_that_it_holds_in_its_own_package() {
+        // As in this workspace: `platform` holds Postgres's tests, in its
+        // resources, which the binary lists, and `server` holds Postgres's
+        // too, such as those of `read_your_writes.rs` (#447).
+        let mut held = held();
+        for package in ["platform", "server"] {
+            held.entry(package.to_owned())
+                .or_default()
+                .insert("postgres");
+        }
+        let select_holding = |path: &str, contents: String| {
+            select(
+                &workspace(),
+                &[PathBuf::from(path)],
+                &held,
+                &built(),
+                |_| Some(contents.clone()),
+            )
+        };
+        let resources = select_holding(
+            "shared/platform/src/resources.rs",
+            format!(
+                "pub fn keep() {{}}\n\n#[cfg(test)]\nmod tests {{\n    mod postgres {{\n        \
+                 #[test]\n        {}\n        fn keeps() {{}}\n    }}\n    mod redis {{\n        \
+                 #[test]\n        {}\n        fn pings() {{}}\n    }}\n}}\n",
+                ignored("needs DATABASE_URL"),
+                ignored("needs Valkey or Redis on localhost:6379"),
+            ),
+        );
+        assert_eq!(names(&resources), ["binary", "postgres", "redis"]);
+        assert_eq!(
+            resources.runs,
+            [
+                run(&["server"], &["binary"]),
+                run(&["platform"], &["postgres", "redis"]),
+            ],
+            "the binary's tests where they are, and the file's own in its package alone: not \
+             the Postgres tests of every package built from it"
+        );
+
+        let adapter = select_holding(
+            "modules/jobs/infrastructure/src/rabbitmq.rs",
+            format!(
+                "pub struct Queue;\n\n#[cfg(test)]\nmod tests {{\n    mod rabbitmq {{\n        \
+                 #[test]\n        {}\n        fn claims() {{}}\n    }}\n}}\n",
+                ignored("needs RabbitMQ on localhost:5672 (docker compose up -d)"),
+            ),
+        );
+        assert_eq!(
+            adapter.runs,
+            [run(&["jobs-infrastructure"], &["rabbitmq"])],
+            "a listed file that holds only the tests of an integration that lists it calls for \
+             what it did"
         );
     }
 
