@@ -169,6 +169,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `kept file content because saving the record had an unknown outcome` | `key` | [upload_file.rs] |
 | WARN | `could not queue the removal of a deleted file's content; …` | `key`, `error` | [delete_file.rs] |
 | INFO | `user deleted; their data is being erased` | `user.id`, `by` | [delete_user.rs] |
+| WARN | `could not end the sessions of a user being erased before their account goes; …`: the pass goes on, and identity's step, which ends them again, fails the try where it cannot either | `user.id`, `error` | [erase_user_data.rs] |
 | WARN | `could not delete the account of a user being erased; …` | `user.id`, `error` | [erase_user_data.rs] |
 | WARN | `could not erase a deleted user's data in a module; …` | `user.id`, `module`, `error` | [erase_user_data.rs] |
 | WARN | `could not erase part of what identity kept about a deleted user; …`, for each step of identity's that failed, such as `listing their tokens as revoked` while the list refuses its script | `user.id`, `step`, `error` | [identity erase_user.rs] |

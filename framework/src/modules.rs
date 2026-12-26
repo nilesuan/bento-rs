@@ -53,7 +53,9 @@ use platform::{
     resources::Resources,
     telemetry::Service,
 };
-use users_application::{UserDirectoryService, UserErasers, UserRegistryService, UsersUseCases};
+use users_application::{
+    OwnSteps, UserDirectoryService, UserErasers, UserRegistryService, UsersUseCases,
+};
 use users_contracts::{UserDirectory, UserRegistry};
 use users_domain::{ChangeLog as UserChangeLog, Erasures as UserErasures, UserRepository};
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
@@ -95,14 +97,15 @@ impl kernel::UserEraser for TimedEraser {
 
 /// Bounds each step of the erasure, so that one that stalls holds up no
 /// other: it fails, and the next try takes it again. The modules' erasers
-/// share half of `a_try` equally; the account's deletion, which comes
-/// first, gets as long as each of them, from the other half, which is also
-/// for queuing the last pass.
+/// share half of `a_try` equally; ending the user's sessions and deleting
+/// the account, the users module's own steps, which come first, get as long
+/// as each of them, from the other half, which is also for queuing the last
+/// pass.
 fn bounded_erasure(
-    account: Arc<dyn kernel::UserEraser>,
+    own: OwnSteps,
     erasers: UserErasers,
     a_try: std::time::Duration,
-) -> anyhow::Result<(Arc<dyn kernel::UserEraser>, UserErasers)> {
+) -> anyhow::Result<(OwnSteps, UserErasers)> {
     let slots = u32::try_from(erasers.len())?.max(1);
     let budget = a_try / 2 / slots;
     let timed = |inner| Arc::new(TimedEraser { inner, budget }) as Arc<dyn kernel::UserEraser>;
@@ -110,7 +113,11 @@ fn bounded_erasure(
         .into_iter()
         .map(|(name, inner)| (name, timed(inner)))
         .collect();
-    Ok((timed(account), erasers))
+    let own = OwnSteps {
+        sessions: timed(own.sessions),
+        account: timed(own.account),
+    };
+    Ok((own, erasers))
 }
 
 /// The framework's own modules, wired to concrete adapters, and what the
@@ -723,7 +730,8 @@ impl Program {
         // users: deleting one queues a job that erases their data in every
         // module, through the erasers collected below, and ends their
         // sessions at once, through a bridge to the identity module, which
-        // lists them as its eraser does (ADR 0074).
+        // lists them as its eraser does (ADR 0074). The job ends them too,
+        // before it deletes the account (ADR 0144).
         let token_revocation = Arc::new(TokenRevocationService::new(
             adapters.revoked_tokens.clone(),
             settings.request_timeout,
@@ -829,6 +837,7 @@ impl Program {
                     },
                     *sessions,
                     attempts,
+                    settings.request_timeout,
                 )
             }
             Authentication::Provider {
@@ -899,16 +908,16 @@ impl Program {
             ("notifications", notifications.user_eraser()),
         ];
         erasers.extend(project.erasers);
-        // Each step, the account's deletion included, gets a share of a try.
-        let (account, erasers) = bounded_erasure(
-            users.account_eraser(),
+        // Each step, the users module's own included, gets a share of a try.
+        let (own, erasers) = bounded_erasure(
+            users.own_steps(),
             erasers,
             users_domain::jobs::ERASE_USER_DATA.timeout(),
         )?;
         let mut job_handlers = Handlers::default();
         job_handlers.add(files.job_handlers())?;
         job_handlers.add(identity_jobs)?;
-        job_handlers.add(users.job_handlers(account, erasers))?;
+        job_handlers.add(users.job_handlers(own, erasers))?;
         job_handlers.add_at_most(settings.emails_at_once, notifications.job_handlers())?;
         for (module, given) in project.job_handlers {
             match given.at_once {
@@ -1188,17 +1197,25 @@ mod tests {
         }
     }
 
+    /// The users module's own steps, over no sessions and no account.
+    fn own_steps() -> OwnSteps {
+        let account = users_application::EraseAccount::new(
+            Arc::new(InMemoryUserRepository::default()),
+            Arc::new(kernel::SystemClock),
+        );
+        OwnSteps {
+            sessions: Arc::new(kernel::testing::FakeUserEraser::new()),
+            account: Arc::new(account),
+        }
+    }
+
     /// Runs a first pass of the erasure with steps bounded as `wire` bounds
     /// them, in a try of 20 milliseconds, and returns how it ended.
-    async fn erase_with(
-        account: Arc<dyn kernel::UserEraser>,
-        erasers: UserErasers,
-    ) -> Result<(), kernel::AppError> {
+    async fn erase_with(own: OwnSteps, erasers: UserErasers) -> Result<(), kernel::AppError> {
         use kernel::{Job, JobHandler};
-        let (account, erasers) =
-            bounded_erasure(account, erasers, Duration::from_millis(20)).unwrap();
+        let (own, erasers) = bounded_erasure(own, erasers, Duration::from_millis(20)).unwrap();
         let handler = users_application::EraseUserData::new(
-            account,
+            own,
             Arc::new(InMemoryUserRepository::default()),
             Arc::new(kernel::testing::FakeJobs::new()),
             Arc::new(kernel::SystemClock),
@@ -1223,13 +1240,9 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_eraser_releases_the_job_to_run_the_next_module() {
         let next = Arc::new(kernel::testing::FakeUserEraser::new());
-        let account = users_application::EraseAccount::new(
-            Arc::new(InMemoryUserRepository::default()),
-            Arc::new(kernel::SystemClock),
-        );
 
         let err = erase_with(
-            Arc::new(account),
+            own_steps(),
             vec![("stalled", Arc::new(Stalled)), ("next", next.clone())],
         )
         .await
@@ -1242,13 +1255,34 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_account_deletion_releases_the_job_to_run_the_modules() {
         let modules = Arc::new(kernel::testing::FakeUserEraser::new());
+        let own = OwnSteps {
+            account: Arc::new(Stalled),
+            ..own_steps()
+        };
 
-        let err = erase_with(Arc::new(Stalled), vec![("orders", modules.clone())])
+        let err = erase_with(own, vec![("orders", modules.clone())])
             .await
             .unwrap_err();
 
         assert_eq!(err.kind(), kernel::ErrorKind::Internal);
         assert_eq!(modules.erased().len(), 1, "the modules erase all the same");
+    }
+
+    #[tokio::test]
+    async fn sessions_whose_end_stalls_release_the_job_to_delete_the_account() {
+        let account = Arc::new(kernel::testing::FakeUserEraser::new());
+        let modules = Arc::new(kernel::testing::FakeUserEraser::new());
+        let own = OwnSteps {
+            sessions: Arc::new(Stalled),
+            account: account.clone(),
+        };
+
+        erase_with(own, vec![("identity", modules.clone())])
+            .await
+            .expect("identity's step ends them");
+
+        assert_eq!(account.erased().len(), 1, "the account goes");
+        assert_eq!(modules.erased().len(), 1, "and what the modules hold");
     }
 
     /// The settings that `Settings::from_config` makes of an environment

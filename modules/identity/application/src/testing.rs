@@ -44,6 +44,9 @@ use crate::{
 /// The password every test user signs up with.
 pub const PASSWORD: &str = "correct horse battery staple";
 
+/// The longest a request may run, by default.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Where a test's caller calls from.
 pub const ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
 
@@ -898,9 +901,14 @@ impl Harness {
         let limits = AttemptLimits::unlimited(AttemptKeys::derived_from(b"a test secret"));
         let sessions = SessionSettings::default();
         Self {
-            use_cases: IdentityUseCases::new(&ports, sessions, &limits),
+            use_cases: IdentityUseCases::new(&ports, sessions, &limits, REQUEST_TIMEOUT),
             accounts: AccountUseCases::new(&ports, sessions, &limits),
-            service_accounts: ServiceAccountUseCases::new(&ports, sessions, &limits),
+            service_accounts: ServiceAccountUseCases::new(
+                &ports,
+                sessions,
+                &limits,
+                REQUEST_TIMEOUT,
+            ),
             users,
             mailer,
             authorizer,
@@ -928,7 +936,12 @@ impl Harness {
 
     /// The same service-account use cases and stores, held to `limits`.
     pub fn service_accounts_limited(&self, limits: &AttemptLimits) -> ServiceAccountUseCases {
-        ServiceAccountUseCases::new(&self.ports, SessionSettings::default(), limits)
+        ServiceAccountUseCases::new(
+            &self.ports,
+            SessionSettings::default(),
+            limits,
+            REQUEST_TIMEOUT,
+        )
     }
 
     /// The same use cases and stores, with a limit of one attempt on each
@@ -952,7 +965,7 @@ impl Harness {
             client_credentials: one,
             ..self.limits()
         };
-        IdentityUseCases::new(&ports, SessionSettings::default(), &limits)
+        IdentityUseCases::new(&ports, SessionSettings::default(), &limits, REQUEST_TIMEOUT)
     }
 
     /// How many passwords the use cases have hashed or checked so far,
@@ -993,7 +1006,12 @@ impl Harness {
             authorizer: Arc::new(FakeAuthorizer::deny_all()),
             ..self.ports.clone()
         };
-        ServiceAccountUseCases::new(&ports, SessionSettings::default(), &self.limits)
+        ServiceAccountUseCases::new(
+            &ports,
+            SessionSettings::default(),
+            &self.limits,
+            REQUEST_TIMEOUT,
+        )
     }
 
     /// The same service-account use cases and stores, `later` than the
@@ -1003,6 +1021,7 @@ impl Harness {
             &self.ports_at(later),
             SessionSettings::default(),
             &self.limits,
+            REQUEST_TIMEOUT,
         )
     }
 
@@ -1041,7 +1060,12 @@ impl Harness {
             revoked_tokens: revoked,
             ..self.ports.clone()
         };
-        IdentityUseCases::new(&ports, SessionSettings::default(), &self.limits)
+        IdentityUseCases::new(
+            &ports,
+            SessionSettings::default(),
+            &self.limits,
+            REQUEST_TIMEOUT,
+        )
     }
 
     /// The same use cases and stores, with a list of revoked tokens that
@@ -1123,7 +1147,12 @@ impl Harness {
             clock,
             ..self.ports.clone()
         };
-        IdentityUseCases::new(&ports, SessionSettings::default(), &self.limits)
+        IdentityUseCases::new(
+            &ports,
+            SessionSettings::default(),
+            &self.limits,
+            REQUEST_TIMEOUT,
+        )
     }
 
     /// An access token with these claims, signed as the use cases sign.
@@ -1151,6 +1180,7 @@ impl Harness {
             &self.ports_at(later),
             SessionSettings::default(),
             &self.limits,
+            REQUEST_TIMEOUT,
         )
     }
 

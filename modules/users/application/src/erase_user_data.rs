@@ -7,7 +7,7 @@ use kernel::{
 };
 use serde::{Deserialize, Serialize};
 use users_domain::{
-    Erasures, LastPass, UserId, UserRepository,
+    Erasures, LastPass, UserId, UserRepository, UserSessions,
     authorization::{self, DELETE_USER},
     jobs::ERASE_USER_DATA,
 };
@@ -80,15 +80,51 @@ impl DeletedBy {
 /// name, which errors and logs give.
 pub type UserErasers = Vec<(&'static str, Arc<dyn UserEraser>)>;
 
-/// The users module's own step of the erasure: deletes the account, if it
-/// is still there. [`EraseUserData`] takes it first, through the
-/// [`UserEraser`] port, so that `framework` can bound it as it bounds the
-/// modules' erasers. A pass of this release reads the erasure's record in
-/// [`Erasures`] before any step: while the users database does not answer,
-/// it fails its try there, and no module erases. Only a pass that an
-/// earlier release queued still has the modules erase then: without this
-/// step, for a first pass, which cannot note the erasure, or with this step
-/// failing, for a last pass, which reads no record.
+/// The users module's own steps of the erasure, which [`EraseUserData`]
+/// takes in this order, before it asks the modules' erasers. Each goes
+/// through the [`UserEraser`] port, so that `framework` can bound it as it
+/// bounds those.
+#[derive(Clone)]
+pub struct OwnSteps {
+    /// Ends the user's sessions: [`EndSessions`].
+    pub sessions: Arc<dyn UserEraser>,
+    /// Deletes the account: [`EraseAccount`].
+    pub account: Arc<dyn UserEraser>,
+}
+
+/// The users module's first step of the erasure: ends the user's sessions,
+/// through the [`UserSessions`] port, before [`EraseAccount`] deletes the
+/// account. A token that still works once the account has gone keeps every
+/// right that its roles give, and a worker may take the job before
+/// [`DeleteUser`](crate::DeleteUser), which queued it, has ended them
+/// (ADR 0144).
+#[derive(Clone)]
+pub struct EndSessions {
+    sessions: Arc<dyn UserSessions>,
+}
+
+impl EndSessions {
+    pub fn new(sessions: Arc<dyn UserSessions>) -> Self {
+        Self { sessions }
+    }
+}
+
+#[async_trait]
+impl UserEraser for EndSessions {
+    async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
+        self.sessions.end_all(UserId::from_uuid(user.id)).await
+    }
+}
+
+/// The users module's own step that deletes the account, if it is still
+/// there. [`EraseUserData`] takes it once [`EndSessions`] has ended the
+/// user's sessions, or failed to. A pass of this release reads the
+/// erasure's record in [`Erasures`] before any step: while the users
+/// database does not answer, it fails its try there, and no module erases.
+/// Only a pass that an earlier release queued still has the modules erase
+/// then: without this step, for a first pass, which cannot note the
+/// erasure, or with this step failing, for a last pass, which reads no
+/// record.
 ///
 /// [`DeleteUser`](crate::DeleteUser) deleted the account already, and
 /// recorded who did, unless it failed once the job was queued, or the job
@@ -140,16 +176,19 @@ impl UserEraser for EraseAccount {
 }
 
 /// Runs `users:EraseUserData` jobs, which [`DeleteUser`](crate::DeleteUser)
-/// queues: deletes the account, if it is still there, through
-/// [`EraseAccount`], then asks every module's [`UserEraser`] to erase what
-/// it holds about the user, in the order `framework` gives them. Identity
-/// comes first, so that the user's tokens stop before the rest is erased.
+/// queues: ends the user's sessions, then deletes the account, if it is
+/// still there, by its [`OwnSteps`], then asks every module's
+/// [`UserEraser`] to erase what it holds about the user, in the order
+/// `framework` gives them. Identity comes first: it stops the user's tokens
+/// again before the rest is erased, or for the first time, where the
+/// sessions could not be ended.
 ///
 /// Every step runs, even after one fails, so that a module that does not
 /// answer, the account's own store included, holds up no other. Then, if
 /// any failed, the try fails with an internal error that names them, and
 /// the next try runs every step again: each is idempotent, so what was
-/// erased stays erased.
+/// erased stays erased. Sessions that could not be ended alone fail no
+/// try: identity's step, which does the same, decides.
 ///
 /// It runs twice. A request or a job that began while the account existed
 /// may still write for the user after the first pass: an upload that was
@@ -224,7 +263,7 @@ impl UserEraser for EraseAccount {
 /// erasure finished, erases nothing and queues no last pass, so what a
 /// request still running wrote after this one ran stays (ADR 0094).
 pub struct EraseUserData {
-    account: Arc<dyn UserEraser>,
+    own: OwnSteps,
     erasures: Arc<dyn Erasures>,
     jobs: Arc<dyn Jobs>,
     clock: Arc<dyn Clock>,
@@ -234,13 +273,14 @@ pub struct EraseUserData {
 }
 
 impl EraseUserData {
-    /// `account` deletes the account: [`EraseAccount`], bounded by `framework`
-    /// as the modules' erasers are. `erasures` keeps the users' erasures.
+    /// `own` ends the user's sessions and deletes the account:
+    /// [`EndSessions`] and [`EraseAccount`], each bounded by `framework` as
+    /// the modules' erasers are. `erasures` keeps the users' erasures.
     /// `longest_run` is the longest a request or a job may run before it is
     /// stopped: the request timeout, or the longest timeout of a kind of
     /// job, whichever is longer.
     pub fn new(
-        account: Arc<dyn UserEraser>,
+        own: OwnSteps,
         erasures: Arc<dyn Erasures>,
         jobs: Arc<dyn Jobs>,
         clock: Arc<dyn Clock>,
@@ -248,7 +288,7 @@ impl EraseUserData {
         longest_run: Duration,
     ) -> Self {
         Self {
-            account,
+            own,
             erasures,
             jobs,
             clock,
@@ -419,11 +459,25 @@ impl JobHandler for EraseUserData {
                 .unwrap_or(Author::System),
         };
 
+        // Before the account goes: a token that works once it has keeps the
+        // rights of a user whom nobody finds any more. The request ends
+        // them too, but a worker may take this job before it has. Sessions
+        // that cannot be ended hold up nothing, since an account that stayed
+        // could sign in again: their tokens expire within the hour, and
+        // identity's step below tries once more, and fails the try if it
+        // cannot either (ADR 0144).
+        if let Err(err) = self.own.sessions.erase_user(&user).await {
+            tracing::warn!(
+                user.id = %user.id,
+                error = ?err,
+                "could not end the sessions of a user being erased before their account goes; identity's step tries again"
+            );
+        }
         // Deleted already, unless the use case failed after queuing this,
         // or, behind an identity provider, a token made it again. Not
         // without the erasure's record, which must hold the id first.
         let account_gone = failed.is_empty()
-            && match self.account.erase_user(&user).await {
+            && match self.own.account.erase_user(&user).await {
                 Ok(()) => true,
                 Err(err) => {
                     tracing::warn!(
@@ -681,14 +735,11 @@ mod tests {
         erasers: UserErasers,
     ) -> EraseUserData {
         let clock = Arc::new(FixedClock(NOW.parse().unwrap()));
-        EraseUserData::new(
-            Arc::new(EraseAccount::new(users, clock.clone())),
-            erasures,
-            jobs.clone(),
-            clock,
-            erasers,
-            LONGEST_RUN,
-        )
+        let own = OwnSteps {
+            sessions: Arc::new(EndSessions::new(Arc::new(Sessions::default()))),
+            account: Arc::new(EraseAccount::new(users, clock.clone())),
+        };
+        EraseUserData::new(own, erasures, jobs.clone(), clock, erasers, LONGEST_RUN)
     }
 
     async fn registered(users: &Arc<InMemoryUserRepository>) -> Uuid {
@@ -767,6 +818,99 @@ mod tests {
             ),
             "the job deleted the account, for the admin who asked"
         );
+    }
+
+    /// Deletes the account as [`EraseAccount`] does, and notes whose
+    /// sessions had ended when it was asked to.
+    struct Watched {
+        account: EraseAccount,
+        sessions: Arc<Sessions>,
+        ended_before: Mutex<Vec<Vec<Uuid>>>,
+    }
+
+    #[async_trait]
+    impl UserEraser for Watched {
+        async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
+            let ended = self.sessions.ended();
+            self.ended_before.lock().unwrap().push(ended);
+            self.account.erase_user(user).await
+        }
+    }
+
+    /// Runs a first pass of the erasure of Ada, whose sessions `sessions`
+    /// ends, or cannot, with `identity` as the one module's eraser. Returns
+    /// the users, her id, whose sessions had ended when each deletion of the
+    /// account began, and how the pass ended.
+    async fn erased_with(
+        sessions: Sessions,
+        identity: Arc<FakeUserEraser>,
+    ) -> (
+        Arc<InMemoryUserRepository>,
+        Uuid,
+        Vec<Vec<Uuid>>,
+        Result<(), AppError>,
+    ) {
+        let users = Arc::new(InMemoryUserRepository::default());
+        let ada = registered(&users).await;
+        let erasure = begun(&users, ada).await;
+        let clock = Arc::new(FixedClock(NOW.parse().unwrap()));
+        let sessions = Arc::new(sessions);
+        let account = Arc::new(Watched {
+            account: EraseAccount::new(users.clone(), clock.clone()),
+            sessions: sessions.clone(),
+            ended_before: Mutex::default(),
+        });
+
+        let ran = EraseUserData::new(
+            OwnSteps {
+                sessions: Arc::new(EndSessions::new(sessions)),
+                account: account.clone(),
+            },
+            users.clone(),
+            Arc::new(FakeJobs::new()),
+            clock,
+            vec![("identity", identity)],
+            LONGEST_RUN,
+        )
+        .handle(&job(&first_pass(ada, erasure)))
+        .await;
+
+        let ended_before = std::mem::take(&mut *account.ended_before.lock().unwrap());
+        (users, ada, ended_before, ran)
+    }
+
+    /// A worker that takes the job before the request that queued it has
+    /// ended the user's sessions ends them itself, before it deletes the
+    /// account: no token of theirs works once nobody finds them (ADR 0144).
+    #[tokio::test]
+    async fn the_users_sessions_end_before_their_account_goes() {
+        let identity = Arc::new(FakeUserEraser::new());
+
+        let (users, ada, ended_before, ran) =
+            erased_with(Sessions::default(), identity.clone()).await;
+
+        ran.unwrap();
+        assert_eq!(ended_before, [[ada]], "hers, before her account went");
+        let found = users.find_by_id(UserId::from_uuid(ada)).await.unwrap();
+        assert_eq!(found, None, "then the account");
+        assert_eq!(identity.erased().len(), 1, "then what the modules hold");
+    }
+
+    /// Sessions that cannot be ended hold up nothing: an account that
+    /// stayed could sign in again, and what it holds would stay too.
+    /// Identity's step, which ends them once more, says whether the job
+    /// tries again (ADR 0144).
+    #[tokio::test]
+    async fn sessions_that_cannot_be_ended_hold_up_neither_the_account_nor_the_modules() {
+        let identity = Arc::new(FakeUserEraser::new());
+
+        let (users, ada, ended_before, ran) = erased_with(Sessions::down(), identity.clone()).await;
+
+        ran.expect("identity's step ended them");
+        assert_eq!(ended_before, [Vec::<Uuid>::new()], "none had ended");
+        let found = users.find_by_id(UserId::from_uuid(ada)).await.unwrap();
+        assert_eq!(found, None);
+        assert_eq!(identity.erased().len(), 1);
     }
 
     #[tokio::test]

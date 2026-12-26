@@ -65,7 +65,7 @@ mod sign_up;
 mod token_revocation;
 mod verify_email;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use identity_domain::{
     AccessTokens, AttemptLimiter, ChangeLog, ClientSecretRepository, CredentialRepository,
@@ -165,12 +165,23 @@ pub struct IdentityUseCases {
 impl IdentityUseCases {
     /// This server keeps the accounts: people sign up and in with a
     /// password, and it signs their access tokens. `limits` says how often
-    /// each flow may be tried.
-    pub fn new(ports: &IdentityPorts, settings: SessionSettings, limits: &AttemptLimits) -> Self {
+    /// each flow may be tried, and `request_timeout` how long a request may
+    /// run (`APP_REQUEST_TIMEOUT_SECS`).
+    pub fn new(
+        ports: &IdentityPorts,
+        settings: SessionSettings,
+        limits: &AttemptLimits,
+        request_timeout: Duration,
+    ) -> Self {
         Self {
             authenticate: Authenticate::new(ports),
             accounts: Some(AccountUseCases::new(ports, settings, limits)),
-            service_accounts: Some(ServiceAccountUseCases::new(ports, settings, limits)),
+            service_accounts: Some(ServiceAccountUseCases::new(
+                ports,
+                settings,
+                limits,
+                request_timeout,
+            )),
             delete_expired_tokens: Some(DeleteExpiredTokens::new(ports, settings)),
         }
     }
@@ -239,12 +250,18 @@ pub struct ServiceAccountUseCases {
 }
 
 impl ServiceAccountUseCases {
-    pub fn new(ports: &IdentityPorts, settings: SessionSettings, limits: &AttemptLimits) -> Self {
+    /// As [`IdentityUseCases::new`].
+    pub fn new(
+        ports: &IdentityPorts,
+        settings: SessionSettings,
+        limits: &AttemptLimits,
+        request_timeout: Duration,
+    ) -> Self {
         Self {
             list_service_accounts: ListServiceAccounts::new(ports),
             create_service_account: CreateServiceAccount::new(ports),
             get_service_account: GetServiceAccount::new(ports),
-            delete_service_account: DeleteServiceAccount::new(ports),
+            delete_service_account: DeleteServiceAccount::new(ports, request_timeout),
             list_client_secrets: ListClientSecrets::new(ports),
             create_client_secret: CreateClientSecret::new(ports),
             revoke_client_secret: RevokeClientSecret::new(ports),
