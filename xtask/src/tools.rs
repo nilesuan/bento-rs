@@ -12,16 +12,19 @@
 //! `checksum` to nothing but `true`.
 //!
 //! The check reads the workflows line by line, as [`crate::fuzzing`] does,
-//! and skips the lines of each block scalar, such as a `run: |` script,
-//! which are text, whatever anchors and tags, `&name` and `!name`, come
-//! before its `|` or `>`. It reads a key after its anchors, plain or in
-//! quotes, and `uses:` and `with:` in any case. It looks at each step whose
-//! `uses:` names the action, [`ACTION`], in any case, and refuses what it
-//! does not read rather than guess:
+//! with spaces and tabs for blanks, as YAML reads them: other white space,
+//! such as a no-break space, may be part of a name. It skips the lines of
+//! each block scalar, such as a `run: |` script, which are text: those after
+//! a key or a `- ` whose `|` or `>` is on its line, whatever anchors and
+//! tags, `&name` and `!name`, come before it. It reads a key after its
+//! anchors, plain or in quotes, and `uses:` and `with:` in any case. It
+//! looks at each step whose `uses:` names the action, [`ACTION`], in any
+//! case, and refuses what it does not read rather than guess:
 //!
-//! - any other line that names the action, and a `uses:` whose value may
-//!   name it but is not a scalar on its line, plain or in quotes, such as an
-//!   alias, a tag or an escape;
+//! - any other line that names the action; a `uses:` whose value may name
+//!   it but is not a scalar on its line, plain or in quotes, such as an
+//!   alias, a tag or an escape; and a `uses:` after a tag, unless it names
+//!   another action;
 //! - in such a step, a line that is not such a key, a second `with:`, and a
 //!   `with:` that is not a block mapping of one input a line, such as one in
 //!   flow style or an alias;
@@ -57,15 +60,23 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
         let lines = fuzzing::significant(&raw);
         for at in outside_block_scalars(&lines) {
             let line = lines[at];
-            let uses = read(fuzzing::item(line.text))
+            let item = fuzzing::item(line.text);
+            let uses = read(item)
                 .filter(|(key, _)| key.eq_ignore_ascii_case("uses"))
-                .map(|(_, value)| value);
-            match uses.map(names) {
+                .map(|(_, value)| names(value))
+                // A `uses:` after a tag, which may change what the key reads
+                // as: it passes only where it runs another action.
+                .or_else(|| {
+                    fuzzing::entry(without_properties(item))
+                        .filter(|(key, _)| key.eq_ignore_ascii_case("uses"))
+                        .map(|(_, value)| names(value).filter(|runs| !runs))
+                });
+            match uses {
                 Some(Some(true)) => found.extend(step(path, &lines, at)),
                 Some(Some(false)) => {}
                 Some(None) => found.push(format!(
                     "{path}:{number}: the check cannot tell whether this `uses:` runs `{ACTION}`. \
-                     Write what it runs on the line of `uses:`, plain or in quotes, without an \
+                     Write `uses:` and what it runs on one line, plain or in quotes, without an \
                      alias, a tag or an escape (ADR 0156).",
                     number = line.number,
                 )),
@@ -287,13 +298,14 @@ fn without_properties(text: &str) -> &str {
 }
 
 /// `text` without the words, up to a blank, that start it and start with
-/// one of `marks`, and the blanks after each.
+/// one of `marks`, and the blanks after each: spaces and tabs, as YAML
+/// reads them, and no other white space, which may be part of a name.
 fn without_words<'a>(text: &'a str, marks: &[char]) -> &'a str {
     let mut text = text;
     while text.starts_with(marks) {
         text = text
-            .find([' ', '\t'])
-            .map_or("", |end| text[end..].trim_start());
+            .find(fuzzing::BLANKS)
+            .map_or("", |end| text[end..].trim_start_matches(fuzzing::BLANKS));
     }
     text
 }
@@ -703,8 +715,8 @@ mod tests {
         let unknown = |number: usize| {
             format!(
                 ".github/workflows/commit.yml:{number}: the check cannot tell whether this \
-                 `uses:` runs `taiki-e/install-action`. Write what it runs on the line of `uses:`, \
-                 plain or in quotes, without an alias, a tag or an escape (ADR 0156)."
+                 `uses:` runs `taiki-e/install-action`. Write `uses:` and what it runs on one \
+                 line, plain or in quotes, without an alias, a tag or an escape (ADR 0156)."
             )
         };
         for (steps, wanted) in [
@@ -749,9 +761,23 @@ mod tests {
                 ),
                 vec![elsewhere(7)],
             ),
-            // A key after a tag is not read: a tag may change what it reads as.
+            // A `uses:` after a tag, which may change what the key reads as,
+            // passes only where it runs another action.
             (
                 format!("      - !!str uses: taiki-e/install-action@{COMMIT}\n"),
+                vec![unknown(7)],
+            ),
+            (
+                format!("      - !!str uses: >-\n          taiki-e/install-action@{COMMIT}\n"),
+                vec![unknown(7)],
+            ),
+            (
+                format!("      - !!str uses: actions/checkout@{COMMIT}\n"),
+                vec![],
+            ),
+            // To YAML, a no-break space is no blank, but part of the key.
+            (
+                format!("      - \u{a0}uses: taiki-e/install-action@{COMMIT}\n"),
                 vec![elsewhere(7)],
             ),
             (
@@ -784,6 +810,48 @@ mod tests {
              taiki-e/install-action@{COMMIT}\n      - !!str |\n        taiki-e/install-action@{COMMIT}\n"
         );
         assert_eq!(check_one(&text), Vec::<String>::new(), "{text}");
+    }
+
+    #[test]
+    fn only_spaces_and_tabs_are_blanks() {
+        // To YAML, other white space, such as a no-break space, is text: a
+        // name or a value that holds it is another one, which the action
+        // does not read as `fallback: none`.
+        let unread = |number: usize| {
+            format!(
+                ".github/workflows/commit.yml:{number}: the check does not read this line of the \
+                 step's `with:`. Write each input on a line of its own, as `name: value`, the name \
+                 plain or in quotes (ADR 0156)."
+            )
+        };
+        for input in [
+            "&f \u{a0}fallback: none",
+            "fallback\u{a0}: none",
+            "\u{a0}fallback: none",
+        ] {
+            let found = check_one(&workflow(&install(&["tool: cargo-machete@0.10.1", input])));
+            assert_eq!(found.len(), 2, "{input:?}: {found:?}");
+            assert_eq!(found[0], unread(10), "{input:?}");
+            assert!(
+                found[1].starts_with(&format!(
+                    ".github/workflows/commit.yml:7: the step runs \
+                     `taiki-e/install-action@{COMMIT}` without `fallback: none`."
+                )),
+                "{input:?}: {found:?}"
+            );
+        }
+
+        let value = check_one(&workflow(&install(&[
+            "tool: cargo-machete@0.10.1",
+            "fallback: none\u{a0}",
+        ])));
+        assert_eq!(value.len(), 1, "{value:?}");
+        assert!(
+            value[0].starts_with(
+                ".github/workflows/commit.yml:10: the step's `with:` sets `fallback: none\u{a0}`."
+            ),
+            "{value:?}"
+        );
     }
 
     #[test]

@@ -446,12 +446,16 @@ pub(crate) struct Line<'a> {
     pub(crate) text: &'a str,
 }
 
+/// The blanks of a line, as YAML reads them: to it, other white space, such
+/// as a no-break space, is text, which may be part of a name.
+pub(crate) const BLANKS: [char; 2] = [' ', '\t'];
+
 pub(crate) fn significant<'a>(raw: &[&'a str]) -> Vec<Line<'a>> {
     raw.iter()
         .enumerate()
         .filter_map(|(at, line)| {
             let unindented = line.trim_start_matches(' ');
-            let text = workflows::uncommented(unindented).trim_end();
+            let text = workflows::uncommented(unindented).trim_end_matches(BLANKS);
             (!text.is_empty()).then_some(Line {
                 number: at + 1,
                 indent: line.len() - unindented.len(),
@@ -466,7 +470,7 @@ pub(crate) fn significant<'a>(raw: &[&'a str]) -> Vec<Line<'a>> {
 pub(crate) fn item(text: &str) -> &str {
     text.strip_prefix('-')
         .filter(|rest| rest.starts_with(' '))
-        .map_or(text, str::trim_start)
+        .map_or(text, |rest| rest.trim_start_matches(BLANKS))
 }
 
 /// Where the keys of the mapping that starts on `line` are: after its `- `,
@@ -484,10 +488,10 @@ fn starts_an_item(line: Line) -> bool {
 /// colon, if the key is a plain name, in quotes or not.
 pub(crate) fn entry(text: &str) -> Option<(&str, &str)> {
     let (key, value) = match text.split_once(": ") {
-        Some((key, value)) => (key, value.trim()),
+        Some((key, value)) => (key, value.trim_matches(BLANKS)),
         None => (text.strip_suffix(':')?, ""),
     };
-    let key = unquoted(key.trim_end());
+    let key = unquoted(key.trim_end_matches(BLANKS));
     let plain = !key.is_empty()
         && key
             .chars()
