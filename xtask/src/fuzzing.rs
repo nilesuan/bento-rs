@@ -1,21 +1,30 @@
-//! Each step that runs one of ClusterFuzzLite's images runs the script that
-//! [`SCRIPT`] holds before the image's own entrypoint, and every workflow
-//! holds the same script
-//! ([ADR 0095](../../docs/adr/0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md)).
+//! What the steps that run ClusterFuzzLite's images are given. Those images
+//! build and run code of the commit that the workflow was started for, and
+//! ask GitHub for what earlier runs kept, unless they run on the platform
+//! [`STANDALONE`], where they ask GitHub for nothing. So:
 //!
-//! ClusterFuzzLite finds an artifact, such as a fuzz target's corpus, by
-//! listing every artifact of the repository, 100 a page, and it stops only
-//! once it has seen as many as its first page counted. When the list changes
-//! while it reads, it asks for empty pages until GitHub refuses, and by then
-//! it has spent the hour's API requests of every run of the repository. The
-//! script ends that loop at a page with no items.
+//! - **A step that may run a change nobody has reviewed gets no token**
+//!   ([ADR 0141](../../docs/adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md)):
+//!   code of a pull request could read it. That is every step but those of a
+//!   workflow that starts only on its schedule or by hand, [`REVIEWED`].
+//! - **A step that asks GitHub runs the script that [`SCRIPT`] holds** before
+//!   the image's own entrypoint, and every workflow holds the same script
+//!   ([ADR 0095](../../docs/adr/0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md)).
+//!   ClusterFuzzLite finds an artifact, such as a fuzz target's corpus, by
+//!   listing every artifact of the repository, 100 a page, and it stops only
+//!   once it has seen as many as its first page counted. When the list
+//!   changes while it reads, it asks for empty pages until GitHub refuses,
+//!   and by then it has spent the hour's API requests of every run of the
+//!   repository. The script ends that loop at a page with no items.
 //!
 //! The check reads the workflows line by line, in the block style that
 //! [`crate::workflows`] requires where a job or a step may be: one key a
-//! line. A step whose `uses:` names an image under [`IMAGES`] passes when
-//! its `with:` holds `entrypoint: python3`, and `args:`, a folded block,
-//! that run the script and then the image's entrypoint, which [`ENTRYPOINTS`]
-//! names; and when the `env:` of the step, of its job or of the workflow
+//! line. It looks at each step whose `uses:` names an image under
+//! [`IMAGES`]. A token is any `secret` or `token` in the step's `with:`, or
+//! in the `env:` of the step, of its job or of the workflow, whatever the
+//! word around it, and an alias there may hold one. The script is run when the step's `with:` holds `entrypoint: python3`, and
+//! `args:`, a folded block, that run the script and then the image's
+//! entrypoint, which [`ENTRYPOINTS`] names; and when one of those `env:`
 //! holds the script. The script is a literal block, `|`, the same wherever a
 //! workflow holds it.
 
@@ -38,6 +47,18 @@ pub const ENTRYPOINTS: &[(&str, &str)] = &[
         "/opt/oss-fuzz/infra/cifuzz/run_fuzzers_entrypoint.py",
     ),
 ];
+
+/// The variable of the environment that names ClusterFuzzLite's platform:
+/// GitHub, unless it says otherwise.
+pub const PLATFORM: &str = "CFL_PLATFORM";
+
+/// The platform on which ClusterFuzzLite reads a checkout and a folder, and
+/// asks GitHub for nothing.
+pub const STANDALONE: &str = "standalone";
+
+/// The events that start a workflow on what was reviewed: the default branch,
+/// on a schedule, or what someone who may push chose by hand.
+pub const REVIEWED: &[&str] = &["schedule", "workflow_dispatch"];
 
 /// The variable of the environment that holds the script.
 pub const SCRIPT: &str = "STOP_AT_THE_LAST_PAGE";
@@ -81,6 +102,7 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let raw: Vec<&str> = text.lines().collect();
         let lines = significant(&raw);
+        let reviewed = runs_what_was_reviewed(&lines);
         // The column of the key whose block scalar the lines below belong to,
         // such as a `run: |` script: text, whatever they hold.
         let mut scalar = None;
@@ -109,7 +131,7 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
                 }
             }
             if key == "uses" && unquoted(value).starts_with(IMAGES) {
-                found.extend(step(path, &raw, &lines, at, unquoted(value)));
+                found.extend(step(path, &raw, &lines, at, unquoted(value), reviewed));
             }
         }
     }
@@ -128,8 +150,16 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
 }
 
 /// What is wrong with the step whose `uses:`, on line `at`, names `image`,
-/// one of ClusterFuzzLite's.
-fn step(path: &str, raw: &[&str], lines: &[Line], at: usize, image: &str) -> Vec<String> {
+/// one of ClusterFuzzLite's. `reviewed` says whether its workflow runs only
+/// what was reviewed.
+fn step(
+    path: &str,
+    raw: &[&str],
+    lines: &[Line],
+    at: usize,
+    image: &str,
+    reviewed: bool,
+) -> Vec<String> {
     let uses = lines[at];
     let name = image[IMAGES.len()..]
         .split([':', '@'])
@@ -154,6 +184,33 @@ fn step(path: &str, raw: &[&str], lines: &[Line], at: usize, image: &str) -> Vec
     let column = key_column(lines[dash]);
     let mut keys = vec![dash];
     keys.extend(keys_at(lines, dash + 1, column));
+    let with = key(lines, &keys, "with");
+    let environments = environments(lines, &keys, dash);
+    let mut found = Vec::new();
+    if !reviewed
+        && let Some((line, given)) = with
+            .iter()
+            .chain(&environments)
+            .find_map(|&mapping| token(lines, mapping))
+    {
+        found.push(format!(
+            "{path}:{number}: the step runs `{image}`, which builds or runs the code that the \
+             workflow was started for, and line {line} gives it {given}. The workflow starts on \
+             more than {events}, so that code may be a pull request's, which nobody has reviewed. \
+             Take that out of the step's `with:` and out of the step's, the job's and the \
+             workflow's `env:`, and set `{PLATFORM}: {STANDALONE}`, with which ClusterFuzzLite \
+             asks GitHub for nothing, as the Fuzzing job of pull-request.yml does (ADR 0141).",
+            number = uses.number,
+            events = REVIEWED
+                .iter()
+                .map(|event| format!("`{event}`"))
+                .collect::<Vec<_>>()
+                .join(" and "),
+        ));
+    }
+    if variable(lines, &environments, PLATFORM) == Some(STANDALONE) {
+        return found;
+    }
     let fix = format!(
         "Give the step, at the indentation of its `uses:`:\n\n{snippet}\n\nso that it ends \
          ClusterFuzzLite's listing of the repository's artifacts at its last page. Otherwise the \
@@ -168,16 +225,12 @@ fn step(path: &str, raw: &[&str], lines: &[Line], at: usize, image: &str) -> Vec
         ]
         .join("\n"),
     );
-    let mut found = Vec::new();
-    let with = keys
-        .iter()
-        .find(|&&key| entry(item(lines[key].text)).is_some_and(|(key, _)| key == "with"));
     match with {
         None => found.push(format!(
             "{path}:{number}: the step runs `{image}` with its own entrypoint alone. {fix}",
             number = uses.number,
         )),
-        Some(&with) => {
+        Some(with) => {
             let inputs = below(lines, with);
             let input = |wanted: &str| {
                 inputs.iter().copied().find_map(|at| {
@@ -211,7 +264,7 @@ fn step(path: &str, raw: &[&str], lines: &[Line], at: usize, image: &str) -> Vec
             }
         }
     }
-    if !defines_script(lines, &keys, dash) {
+    if variable(lines, &environments, SCRIPT).is_none() {
         found.push(format!(
             "{path}:{number}: neither the step's `env:`, its job's nor the workflow's holds \
              {SCRIPT}, the script that the step must run before the image's entrypoint. Give the \
@@ -222,29 +275,99 @@ fn step(path: &str, raw: &[&str], lines: &[Line], at: usize, image: &str) -> Vec
     found
 }
 
-/// Whether the `env:` of the step whose keys are `keys`, starting on line
-/// `dash`, of its job or of the workflow holds the script.
-fn defines_script(lines: &[Line], keys: &[usize], dash: usize) -> bool {
-    let holds = |mapping: &[usize]| {
-        mapping.iter().any(|&at| {
-            entry(item(lines[at].text)).is_some_and(|(key, _)| key == "env")
-                && below(lines, at)
-                    .iter()
-                    .any(|&at| entry(lines[at].text).is_some_and(|(key, _)| key == SCRIPT))
-        })
+/// Whether the workflow starts only on the events of [`REVIEWED`]. One whose
+/// events the check cannot read does not.
+fn runs_what_was_reviewed(lines: &[Line]) -> bool {
+    let Some(on) = key(
+        lines,
+        &keys_at(lines, 0, lines.first().map_or(0, |line| line.indent)),
+        "on",
+    ) else {
+        return false;
     };
-    // The step's `env:`; then its job's, the job being what holds the
-    // `steps:` that holds the step; then the workflow's.
+    let (_, inline) = entry(lines[on].text).unwrap_or_default();
+    let events: Vec<&str> = if inline.is_empty() {
+        below(lines, on)
+            .iter()
+            .map(|&at| item(lines[at].text))
+            .map(|text| entry(text).map_or(text, |(event, _)| event))
+            .collect()
+    } else {
+        // One event, or a list that ends on its line.
+        match inline.strip_prefix('[').map(|list| list.strip_suffix(']')) {
+            None => vec![inline],
+            Some(list) => list
+                .into_iter()
+                .flat_map(|list| list.split(','))
+                .map(str::trim)
+                .collect(),
+        }
+    };
+    !events.is_empty()
+        && events
+            .iter()
+            .all(|event| REVIEWED.contains(&unquoted(event)))
+}
+
+/// The line of the key `name`, if it is one of the keys on the lines `keys`.
+fn key(lines: &[Line], keys: &[usize], name: &str) -> Option<usize> {
+    keys.iter()
+        .copied()
+        .find(|&at| entry(item(lines[at].text)).is_some_and(|(key, _)| key == name))
+}
+
+/// The lines of the `env:` keys whose variables the step gets, whose keys
+/// are `keys` and which starts on line `dash`: its own, then its job's, then
+/// the workflow's. The first that sets a variable wins.
+fn environments(lines: &[Line], keys: &[usize], dash: usize) -> Vec<usize> {
+    // The job is what holds the `steps:` that holds the step.
     let job = parent(lines, dash)
         .filter(|&steps| entry(lines[steps].text).is_some_and(|(key, _)| key == "steps"))
-        .and_then(|steps| parent(lines, steps));
-    holds(keys)
-        || job.is_some_and(|job| holds(&below(lines, job)))
-        || holds(&keys_at(
-            lines,
-            0,
-            lines.first().map_or(0, |line| line.indent),
-        ))
+        .and_then(|steps| parent(lines, steps))
+        .map(|job| below(lines, job))
+        .unwrap_or_default();
+    let workflow = keys_at(lines, 0, lines.first().map_or(0, |line| line.indent));
+    [keys, &job, &workflow]
+        .into_iter()
+        .filter_map(|mapping| key(lines, mapping, "env"))
+        .collect()
+}
+
+/// The value of the variable `name`, as the first of `environments` that
+/// sets it has it.
+fn variable<'a>(lines: &[Line<'a>], environments: &[usize], name: &str) -> Option<&'a str> {
+    environments.iter().find_map(|&env| {
+        below(lines, env)
+            .into_iter()
+            .filter_map(|at| entry(lines[at].text))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| unquoted(value))
+    })
+}
+
+/// The number of the first line, in the value of the key on line `at`, that
+/// gives a token, or an alias, which the check does not follow; and which of
+/// the two it gives. A token is what the line calls a secret or a token, in a
+/// name, an expression or a script.
+fn token(lines: &[Line], at: usize) -> Option<(usize, &'static str)> {
+    let column = key_column(lines[at]);
+    lines[at..]
+        .iter()
+        .enumerate()
+        .take_while(|(after, line)| *after == 0 || line.indent > column)
+        .find_map(|(_, line)| {
+            let text = line.text.to_ascii_lowercase();
+            if text.contains("secret") || text.contains("token") {
+                Some((line.number, "a token"))
+            } else if text
+                .split_once(": ")
+                .is_some_and(|(_, value)| value.trim_start().starts_with('*'))
+            {
+                Some((line.number, "an alias, `*`, which may hold a token"))
+            } else {
+                None
+            }
+        })
 }
 
 /// A line that holds more than blanks and a comment: its number, from 1,
@@ -548,6 +671,131 @@ mod tests {
                 .contains("an image of ClusterFuzzLite whose entrypoint the check does not know"),
             "{found:?}"
         );
+    }
+
+    /// A workflow that starts on `on`, whose job's `env:` holds `variables`
+    /// and whose step runs one of the images with its own entrypoint.
+    fn pull_request(on: &str, variables: &str) -> String {
+        let digest = "a".repeat(64);
+        format!(
+            "{on}\njobs:\n  fuzz:\n    env:\n      SANITIZER: address\n{variables}    steps:\n      \
+             - name: Fuzz\n        uses: {IMAGES}run-fuzzers:v1@sha256:{digest}\n        env:\n          \
+             MODE: code-change\n"
+        )
+    }
+
+    #[test]
+    fn a_step_that_asks_github_for_nothing_needs_no_script() {
+        let text = pull_request("on: pull_request", "      CFL_PLATFORM: standalone\n");
+        assert_eq!(check_one(&text), Vec::<String>::new(), "{text}");
+        // The step's own platform is the one it runs on.
+        let github = text.replace(
+            "MODE: code-change",
+            "MODE: code-change\n          CFL_PLATFORM: github",
+        );
+        let found = check_one(&github);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0].contains("with its own entrypoint alone"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_step_that_may_run_a_pull_requests_code_gets_no_token() {
+        let job = "      CFL_PLATFORM: standalone\n";
+        let clean = pull_request("on: pull_request", job);
+        for (gives, with_token) in [
+            (
+                "secrets.GITHUB_TOKEN",
+                pull_request(
+                    "on: pull_request",
+                    &format!("      GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}\n{job}"),
+                ),
+            ),
+            (
+                "github['TOKEN']",
+                clean.clone() + "          GH: ${{ github['TOKEN'] }}\n",
+            ),
+            (
+                "secrets.KEY",
+                clean.clone() + "          KEY: >-\n            ${{ secrets.KEY }}\n",
+            ),
+            (
+                "API_TOKEN",
+                clean.replace("jobs:\n", "env:\n  API_TOKEN: written here\njobs:\n"),
+            ),
+            (
+                "github.token",
+                clean.replace(
+                    "        env:\n          MODE",
+                    "        with:\n          args: ${{ github.token }}\n        env:\n          MODE",
+                ),
+            ),
+        ] {
+            let line = 1 + with_token
+                .lines()
+                .position(|line| line.contains(gives))
+                .expect("the line that gives it");
+            let found = check_one(&with_token);
+            assert_eq!(found.len(), 1, "{with_token}\n{found:?}");
+            assert!(
+                found[0].contains(&format!(
+                    "builds or runs the code that the workflow was started for, and line {line} \
+                     gives it a token. The workflow starts on more than `schedule` and \
+                     `workflow_dispatch`"
+                )),
+                "{with_token}\n{found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_alias_that_may_hold_a_token_is_refused_there() {
+        let clean = pull_request("on: pull_request", "      CFL_PLATFORM: standalone\n");
+        let step = "        env:\n          MODE: code-change\n";
+        for aliased in [
+            "        env: *shared\n",
+            "        env:\n          <<: *shared\n",
+            "        env:\n          MODE: *mode\n",
+        ] {
+            let text = clean.replace(step, aliased);
+            let found = check_one(&text);
+            assert_eq!(found.len(), 1, "{text}\n{found:?}");
+            assert!(
+                found[0].contains("gives it an alias, `*`, which may hold a token."),
+                "{text}\n{found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_is_for_the_schedule_and_for_runs_by_hand() {
+        let token = "      TOKEN: x\n      CFL_PLATFORM: standalone\n";
+        for reviewed in [
+            "on: schedule",
+            "on: [schedule, \"workflow_dispatch\"]",
+            "on:\n  schedule:\n    - cron: \"17 3 * * *\"\n  workflow_dispatch:\n    inputs:\n      \
+             mode:\n        type: string",
+            "on:\n  - workflow_dispatch",
+        ] {
+            let text = pull_request(reviewed, token);
+            assert_eq!(check_one(&text), Vec::<String>::new(), "{text}");
+        }
+        for any in [
+            "on: push",
+            "on: [schedule, pull_request]",
+            "on:\n  schedule:\n    - cron: \"17 3 * * *\"\n  workflow_call:",
+            "on:\n  - schedule\n  - pull_request_target",
+            // What the check cannot read may be anything.
+            "on: [schedule\n  , pull_request]",
+            "on: *events",
+            "\"on\": schedule",
+            "on:",
+        ] {
+            let text = pull_request(any, token);
+            assert_eq!(check_one(&text).len(), 1, "{text}");
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-13
 - Amended by [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md): the server runs as a deployment that turns neither GraphiQL nor introspection on, and graphql-cop's Introspection, Field Suggestions and GraphQL IDE are accepted no more
+- Amended by [0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md): DAST scans each pull request that touches what `xtask` is built from, without asking it
 
 ## Context
 

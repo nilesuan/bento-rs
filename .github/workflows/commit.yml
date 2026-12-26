@@ -46,6 +46,12 @@ jobs:
   # and xtask; a change to the docs checks xtask alone, whose architecture
   # test checks their links (ADR 0089). Called from ci.yml, every package.
   #
+  # xtask, which finds them, is part of what a branch may change. So it is
+  # asked only while the branch leaves all that it is built from as main has
+  # it, and every package is checked otherwise: no change chooses its own
+  # checks (ADR 0141). Nor does this job restore a cache, which an earlier
+  # push of the branch could have saved with an xtask of its own in it.
+  #
   # The other jobs are skipped when they have nothing to check, and a
   # skipped job counts as passed. Require this job too, so that a branch
   # cannot merge when it fails.
@@ -66,20 +72,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Prints `packages` (`--workspace`, or `-p <package>` for each
       # affected one, or nothing), `all` and `generators`, and explains them
-      # in the log.
+      # in the log. `xtask` lists all that xtask is built from. A test holds
+      # this script to its word (xtask/tests/selector.rs).
       - name: Find what the change can affect
         id: affected
         env:
           ALL: ${{ inputs.all }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BASE: origin/${{ github.event.repository.default_branch }}
         run: |
-          if [ "$ALL" = true ]; then
-            cargo --locked xtask affected --all --github >> "$GITHUB_OUTPUT"
+          xtask=(.cargo .gitattributes Cargo.lock Cargo.toml rust-toolchain rust-toolchain.toml xtask)
+          if [ "$ALL" != true ] && git diff --quiet "$BASE...HEAD" -- "${xtask[@]}"; then
+            cargo --locked xtask affected --base "$BASE" --github >> "$GITHUB_OUTPUT"
           else
-            cargo --locked xtask affected --base "origin/$DEFAULT_BRANCH" --github >> "$GITHUB_OUTPUT"
+            echo "Everything is checked: ci.yml asks for it, or the change touches what xtask is built from."
+            cat >> "$GITHUB_OUTPUT" << 'END_OF_EVERYTHING'
+          packages=--workspace
+          all=true
+          generators=true
+          END_OF_EVERYTHING
           fi
       # Whether this is Bento's own repository, or a fork of it, where two of
       # the jobs below end by trying what a new project starts with. In a

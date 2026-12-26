@@ -30,10 +30,11 @@ commands:
                   repository, but not the images that `container:`,
                   `services:` or a script start, nor what a step's local
                   action runs (ADR 0075, ADR 0081), that each step that runs
-                  ClusterFuzzLite's images ends its listing of artifacts at
-                  the last page (ADR 0095), and that nothing hides code that
-                  has a contract from Verus (ADR 0091); also runs as part of
-                  `cargo test`
+                  ClusterFuzzLite's images gets no token where it may fuzz a
+                  pull request (ADR 0141), and ends its listing of artifacts
+                  at the last page (ADR 0095), and that nothing hides code
+                  that has a contract from Verus (ADR 0091); also runs as
+                  part of `cargo test`
   copy-dependencies <checkout>
                   copy the dependencies that this checkout has compiled to
                   the empty build folder of another, such as a new worktree,

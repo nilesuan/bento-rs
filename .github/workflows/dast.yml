@@ -46,7 +46,9 @@ jobs:
   # Whether the change can affect the server or its scans (ADRs 0022 and
   # 0045): a change to a crate that the binary links, to its dependencies,
   # to the toolchain, to a workflow, or to .github/dast/. Outside a pull
-  # request, always.
+  # request, always, and on one that changes what xtask is built from: as in
+  # commit.yml, xtask is asked only while the change leaves all of that as
+  # the base has it, and the job restores no cache (ADR 0141).
   scope:
     name: DAST scope
     runs-on: ubuntu-latest
@@ -64,22 +66,26 @@ jobs:
         if: github.event_name == 'pull_request'
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: github.event_name == 'pull_request'
+      # `xtask` lists all that xtask is built from. A test holds this script
+      # to its word (xtask/tests/selector.rs).
       - name: Find whether the server is affected
         id: affected
+        env:
+          BASE: HEAD^1
         run: |
-          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+          xtask=(.cargo .gitattributes Cargo.lock Cargo.toml rust-toolchain rust-toolchain.toml xtask)
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] || ! git diff --quiet "$BASE...HEAD" -- "${xtask[@]}"; then
+            echo "Not a pull request, or one that touches what xtask is built from: the server is scanned."
             echo "server=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          packages=$(cargo --locked xtask affected --base HEAD^1)
+          packages=$(cargo --locked xtask affected --base "$BASE")
           case " $packages " in
             *" --workspace "* | *" -p server "*) server=true ;;
             *) server=false ;;
           esac
           # xtask gives the scans' own settings to no package.
-          if [ -n "$(git diff --name-only HEAD^1 HEAD -- .github/dast)" ]; then
+          if [ -n "$(git diff --name-only "$BASE" HEAD -- .github/dast)" ]; then
             server=true
           fi
           echo "Packages: ${packages:-none}; the server is affected: $server"
