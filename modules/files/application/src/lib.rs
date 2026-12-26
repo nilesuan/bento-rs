@@ -27,7 +27,7 @@ pub use erase_owner::EraseOwnerFiles;
 pub use files_domain::{Content, Pieces};
 pub use get_file::GetFile;
 pub use list_files::ListFiles;
-pub use upload_file::{UploadFile, UploadFileInput};
+pub use upload_file::{MOST_OF_UNKNOWN_SIZE, UploadContent, UploadFile, UploadFileInput};
 pub use view::{FileContent, FileView};
 
 /// Every files use case, cloned into each transport (REST, GraphQL), and

@@ -135,7 +135,8 @@ impl App {
         };
 
         // The REST routes and their document, from the same routers.
-        let (mut rest, document) = openapi::rest(&self.modules, self.files).split_for_parts();
+        let (mut rest, document) =
+            openapi::rest(&self.modules, self.files, self.request_timeout).split_for_parts();
         // Off, the path is one that no route has.
         if self.openapi {
             let document = Bytes::from(openapi_json(&openapi::finish(document)));

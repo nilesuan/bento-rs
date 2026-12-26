@@ -7,7 +7,7 @@
 //! document, which `tests/api/openapi.rs` checks against the code:
 //! `UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi` rewrites it.
 
-use std::num::NonZeroUsize;
+use std::{num::NonZeroUsize, time::Duration};
 
 use axum::{body::Bytes, http::header, response::IntoResponse};
 use files_api::FileLimits;
@@ -25,8 +25,12 @@ use crate::{Modules, app::MAX_BODY_BYTES};
 pub const OPENAPI_PATH: &str = "/api/openapi.json";
 
 /// Every module's REST routes, each with its entry in the document. `files`
-/// limits uploads.
-pub(crate) fn rest(modules: &Modules, files: FileLimits) -> OpenApiRouter {
+/// limits uploads, and `request_timeout` is how long a request may take.
+pub(crate) fn rest(
+    modules: &Modules,
+    files: FileLimits,
+    request_timeout: Duration,
+) -> OpenApiRouter {
     let own = OpenApiRouter::with_openapi(root(&modules.service))
         .merge(identity_api::router(
             modules.identity.clone(),
@@ -35,7 +39,11 @@ pub(crate) fn rest(modules: &Modules, files: FileLimits) -> OpenApiRouter {
         .merge(users_api::router(modules.users.clone()))
         .merge(access_api::router(modules.access.clone()))
         .merge(audit_api::router(modules.audit.clone()))
-        .merge(files_api::router(modules.files.clone(), files))
+        .merge(files_api::router(
+            modules.files.clone(),
+            files,
+            request_timeout,
+        ))
         .merge(features_api::router(modules.features.clone()))
         .merge(jobs_api::router(modules.jobs.clone()));
     let project = modules.plugged.routes.iter().cloned();
@@ -48,12 +56,12 @@ pub(crate) fn rest(modules: &Modules, files: FileLimits) -> OpenApiRouter {
 /// leads apps to it ([`identity_api::oauth_router`]), and the document
 /// itself are not in it.
 pub fn openapi(modules: &Modules) -> OpenApi {
-    // The limits on uploads are no part of the document.
+    // The limits are no part of the document.
     let files = FileLimits {
         max_bytes: MAX_BODY_BYTES,
         max_uploads: NonZeroUsize::MIN,
     };
-    finish(rest(modules, files).into_openapi())
+    finish(rest(modules, files, Duration::ZERO).into_openapi())
 }
 
 /// The document of the modules' routes, with what every route shares.

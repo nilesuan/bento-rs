@@ -11,7 +11,8 @@
 //!   error do, and [`NullableIntPropagation`], on the schema, in every
 //!   selection of its response key.
 //!   [`problem`] answers in the same format what HTTP itself refuses, such
-//!   as a method that a route does not take.
+//!   as a method that a route does not take, and [`Unlogged`] keeps out of
+//!   the log what callers can make fail again and again.
 //! - [`Json`], [`Path`], [`Query`] and [`Bytes`] replace axum's extractors
 //!   so that bad input is rejected in that same format. Always use these.
 //!   [`Blocks`] reads a large body a block at a time, for a route that passes
@@ -49,7 +50,7 @@ pub use change::{ActorKindDto, ChangeDto, ChangeQuery};
 pub use costly::{Costly, CostlyCalls};
 pub use date_time::DateTime;
 pub use error::{
-    ApiError, ApiResult, Problem, graphql_error, graphql_int, log_if_internal, problem,
+    ApiError, ApiResult, Problem, Unlogged, graphql_error, graphql_int, log_if_internal, problem,
     retry_after_secs,
 };
 pub use extract::{Bytes, Json, Path, Query};

@@ -60,7 +60,7 @@ impl Content {
     /// What `source` holds, in memory: for one that does not say how much
     /// that is. `None` if it is more than `most` bytes.
     pub async fn of_unknown_size(
-        mut source: impl Pieces,
+        mut source: Box<dyn Pieces>,
         most: usize,
     ) -> Result<Option<Self>, AppError> {
         let mut content = buffer(most)?;
@@ -153,15 +153,15 @@ impl fmt::Debug for Content {
 /// there what is freed, so 24 uploads at once took up to 446 MiB, where 240
 /// held their contents (ADR 0150). To one of more than [`POOLED`] it gives
 /// pages of its own, which the system has back as soon as it is freed, and
-/// pages that nobody writes to take no memory.
+/// pages that nobody writes to take no memory. A system that counts them all
+/// the same (`vm.overcommit_memory=2`) may refuse so much: then it gets the
+/// room that it needs.
 pub fn buffer(size: usize) -> Result<Vec<u8>, AppError> {
-    let room = if size > LARGE {
-        size.max(POOLED + 1)
-    } else {
-        size
-    };
     let mut buffer = Vec::new();
-    buffer.try_reserve_exact(room).map_err(AppError::internal)?;
+    if size > LARGE && buffer.try_reserve_exact(size.max(POOLED + 1)).is_ok() {
+        return Ok(buffer);
+    }
+    buffer.try_reserve_exact(size).map_err(AppError::internal)?;
     Ok(buffer)
 }
 
@@ -298,9 +298,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_source_of_unknown_size_is_measured_up_to_the_most_it_may_hold() {
-        let source = |pieces: Vec<Option<&'static [u8]>>| These {
-            pieces: pieces.into_iter(),
-            done: false,
+        let source = |pieces: Vec<Option<&'static [u8]>>| {
+            Box::new(These {
+                pieces: pieces.into_iter(),
+                done: false,
+            })
         };
 
         let content = Content::of_unknown_size(source(vec![Some(b"he"), Some(b"llo")]), 5).await;

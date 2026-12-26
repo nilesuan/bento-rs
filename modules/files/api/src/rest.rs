@@ -1,4 +1,4 @@
-use std::{fmt::Write, num::NonZeroUsize};
+use std::{fmt::Write, num::NonZeroUsize, time::Duration};
 
 use async_trait::async_trait;
 use axum::{
@@ -7,7 +7,9 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use files_application::{Content, FileContent, FilesUseCases, Pieces, UploadFileInput};
+use files_application::{
+    Content, FileContent, FilesUseCases, Pieces, UploadContent, UploadFileInput,
+};
 use kernel::{AppError, PageRequest};
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -22,18 +24,13 @@ use web::{
 
 use crate::{dto::FileDto, places::Places};
 
-/// The largest upload that need not say how large it is: such a one is held
-/// in memory until it is here, since policies test its size, and a store
-/// wants to know it.
-const MOST_OF_UNKNOWN_SIZE: usize = 10 * 1024 * 1024;
-
 /// What the routes take.
 #[derive(Debug, Clone, Copy)]
 pub struct FileLimits {
     /// The largest upload, in bytes (`FILES_MAX_BYTES`).
     pub max_bytes: usize,
     /// How many uploads one process carries at once (`FILES_MAX_UPLOADS`). A
-    /// caller has a quarter of them at most.
+    /// caller has a quarter of them at most, but one at least.
     pub max_uploads: NonZeroUsize,
 }
 
@@ -53,7 +50,8 @@ struct Files {
 ///   to the store as it arrives. A body over `max_bytes` gets a 413, and so
 ///   does one over 10 MiB that does not say how large it is. Past
 ///   `max_uploads` at once, or a quarter of them for one caller, a request
-///   waits for 5 seconds, and gets a 503 or a 429.
+///   waits for 5 seconds, or for half of `request_timeout`, which is how long
+///   it may take, if that is less. Then it gets a 503 or a 429.
 /// - `GET    /api/v1/files?ownerId&limit&after&before` a page of an owner's
 ///   files, yours by default (`files:ListFiles`, then `files:ListFiles` and
 ///   `files:GetFile` for each file on the page: one refused refuses the page)
@@ -66,14 +64,18 @@ struct Files {
 /// Each route is registered with its entry in the OpenAPI document
 /// (`routes!`), from its `#[utoipa::path]` (ADR 0078). The upload's body,
 /// which is the file whatever its media type, is described by hand.
-pub fn router(use_cases: FilesUseCases, limits: FileLimits) -> OpenApiRouter {
+pub fn router(
+    use_cases: FilesUseCases,
+    limits: FileLimits,
+    request_timeout: Duration,
+) -> OpenApiRouter {
     OpenApiRouter::default()
         .routes(routes!(list_files, upload_file).layer(DefaultBodyLimit::max(limits.max_bytes)))
         .routes(routes!(get_file, delete_file))
         .routes(routes!(download_file))
         .with_state(Files {
             use_cases,
-            uploads: Places::new(limits.max_uploads),
+            uploads: Places::new(limits.max_uploads, request_timeout),
         })
 }
 
@@ -118,7 +120,6 @@ async fn upload_file(
 ) -> axum::response::Result<(StatusCode, Json<FileDto>)> {
     let caller = actor.require_user().map_err(ApiError)?;
     let _place = uploads.take(caller).await?;
-    let content = content_of(body).await.map_err(ApiError)?;
     // A value that is not text cannot be a media type: the use case says so.
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -130,26 +131,15 @@ async fn upload_file(
             UploadFileInput {
                 name: params.name,
                 content_type,
-                content,
+                content: match body.size() {
+                    Some(size) => UploadContent::OfKnownSize(Content::new(size, Sent(body))),
+                    None => UploadContent::OfUnknownSize(Box::new(Sent(body))),
+                },
             },
         )
         .await
         .map_err(ApiError)?;
     Ok((StatusCode::CREATED, Json(file.into())))
-}
-
-/// What a request's body holds: as it arrives, if its size is known.
-async fn content_of(body: Blocks) -> Result<Content, AppError> {
-    if let Some(size) = body.size() {
-        return Ok(Content::new(size, Sent(body)));
-    }
-    let content = Content::of_unknown_size(Sent(body), MOST_OF_UNKNOWN_SIZE).await?;
-    content.ok_or_else(|| {
-        AppError::too_large(
-            "request.too_large",
-            "a request body over 10 MiB has to say how large it is (Content-Length)",
-        )
-    })
 }
 
 /// A file, on its way from the client.
@@ -317,41 +307,7 @@ fn attachment(name: &str) -> HeaderValue {
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-
-    use axum::extract::{FromRequest as _, Request};
-    use futures_util::stream;
-    use kernel::ErrorKind;
-
     use super::*;
-
-    /// The content of a request that holds `size` bytes and does not say so,
-    /// on a route that takes twice as many as such a one may hold.
-    async fn of_unknown_size(size: usize) -> Result<Content, AppError> {
-        let block = body::Bytes::from(vec![0; size.div_ceil(10)]);
-        let blocks = (0..size).step_by(block.len()).map(|start| {
-            let left = size - start;
-            Ok::<_, Infallible>(block.slice(..left.min(block.len())))
-        });
-        let blocks: Vec<_> = blocks.collect();
-        let mut request = Request::new(body::Body::from_stream(stream::iter(blocks)));
-        DefaultBodyLimit::max(2 * MOST_OF_UNKNOWN_SIZE).apply(&mut request);
-        let body = Blocks::from_request(request, &()).await;
-        content_of(body.map_err(|ApiError(err)| err)?).await
-    }
-
-    #[tokio::test]
-    async fn a_body_that_does_not_say_how_large_it_is_may_hold_10_mib() {
-        let content = of_unknown_size(MOST_OF_UNKNOWN_SIZE).await;
-        let size = content.expect("it holds no more").size();
-        assert_eq!(size, 10 * 1024 * 1024);
-
-        let over = of_unknown_size(MOST_OF_UNKNOWN_SIZE + 1).await;
-        let refusal = over.expect_err("it holds more");
-        assert_eq!(refusal.kind(), ErrorKind::TooLarge);
-        assert_eq!(refusal.code(), "request.too_large");
-        assert!(refusal.to_string().contains("Content-Length"), "{refusal}");
-    }
 
     #[test]
     fn attachments_carry_the_name_in_utf8_and_in_plain_ascii() {

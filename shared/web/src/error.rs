@@ -97,6 +97,14 @@ pub fn problem(status: StatusCode, code: &str, detail: &str) -> Response {
     response
 }
 
+/// On the response of a request that the server failed, when another that
+/// failed as it did was logged a moment before: the server leaves it out of
+/// the log, but not out of its span and the metrics. For a failure that
+/// callers can cause as often as they send requests, so that they do not
+/// decide how much is logged. Whatever sets it leaves the cause out too.
+#[derive(Debug, Clone, Copy)]
+pub struct Unlogged;
+
 /// Turns an [`AppError`] into a GraphQL error. `extensions.code` follows the
 /// Apollo convention (`NOT_FOUND`, `BAD_USER_INPUT`, ...) and
 /// `extensions.reason` carries the stable `AppError` code. A caller that

@@ -19,10 +19,11 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 use uuid::Uuid;
-use web::{ApiError, problem, retry_after_secs};
+use web::{ApiError, Unlogged, problem, retry_after_secs};
 
-/// How long an upload waits for a place, with its body unread, so that a
-/// caller who sends a few more at once than they may need not try again.
+/// How long an upload waits for a place at most, with its body unread, so
+/// that a caller who sends a few more at once than they may need not try
+/// again.
 const WAIT: Duration = Duration::from_secs(5);
 
 /// One caller has the places divided by this at most, and one at least, so
@@ -39,6 +40,8 @@ pub(crate) struct Places(Arc<Inner>);
 
 struct Inner {
     most: usize,
+    /// How long an upload waits for a place.
+    patience: Duration,
     free: Arc<Semaphore>,
     /// The callers who have a place or wait for one.
     callers: Mutex<HashMap<Uuid, Share>>,
@@ -53,9 +56,13 @@ struct Share {
 }
 
 impl Places {
-    pub(crate) fn new(most: NonZeroUsize) -> Self {
+    /// `request_timeout` is how long a request may take. An upload waits for
+    /// half of it at most, so that it is told why it got no place, and one
+    /// that got one has time left to send its body.
+    pub(crate) fn new(most: NonZeroUsize, request_timeout: Duration) -> Self {
         Self(Arc::new(Inner {
             most: most.get(),
+            patience: WAIT.min(request_timeout / 2),
             free: Arc::new(Semaphore::new(most.get())),
             callers: Mutex::default(),
             logged: Mutex::default(),
@@ -64,7 +71,7 @@ impl Places {
 
     /// A place for an upload of `caller`'s, as soon as one is free.
     pub(crate) async fn take(&self, caller: Uuid) -> Result<Place, Refused> {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + self.0.patience;
         let caller = Caller::enter(&self.0, caller);
         // Their own first: those who wait for that hold no place meanwhile.
         let own = timeout_at(deadline, caller.free.clone().acquire_owned())
@@ -72,9 +79,8 @@ impl Places {
             .map_err(|_| Refused::TooMany)?;
         let place = timeout_at(deadline, self.0.free.clone().acquire_owned())
             .await
-            .map_err(|_| {
-                self.0.log_that_it_is_full();
-                Refused::Full
+            .map_err(|_| Refused::Full {
+                logged: self.0.log_that_it_is_full(),
             })?;
         let never_closed = "nothing closes it";
         Ok(Place {
@@ -90,10 +96,12 @@ impl Inner {
         self.callers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn log_that_it_is_full(&self) {
+    /// Whether it did: not a moment after it last did.
+    fn log_that_it_is_full(&self) -> bool {
         let now = Instant::now();
         let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
-        if logged.is_none_or(|logged| now.duration_since(logged) >= LOG_EVERY) {
+        let due = logged.is_none_or(|logged| now.duration_since(logged) >= LOG_EVERY);
+        if due {
             *logged = Some(now);
             tracing::warn!(
                 "an upload was refused with 503, since this process carries as many as it may, {} \
@@ -102,6 +110,7 @@ impl Inner {
                 self.most
             );
         }
+        due
     }
 }
 
@@ -125,7 +134,7 @@ impl Caller {
     fn enter(places: &Arc<Inner>, id: Uuid) -> Self {
         let mut callers = places.callers();
         let share = callers.entry(id).or_insert_with(|| Share {
-            free: Arc::new(Semaphore::new(places.most.div_ceil(SHARE))),
+            free: Arc::new(Semaphore::new((places.most / SHARE).max(1))),
             uploads: 0,
         });
         share.uploads += 1;
@@ -155,7 +164,7 @@ pub(crate) enum Refused {
     /// The caller has as many as one caller may.
     TooMany,
     /// The process has as many as it may.
-    Full,
+    Full { logged: bool },
 }
 
 impl IntoResponse for Refused {
@@ -168,7 +177,7 @@ impl IntoResponse for Refused {
                 WAIT,
             ))
             .into_response(),
-            Self::Full => {
+            Self::Full { logged } => {
                 let mut response = problem(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "files.at_capacity",
@@ -178,6 +187,9 @@ impl IntoResponse for Refused {
                     header::RETRY_AFTER,
                     HeaderValue::from(retry_after_secs(WAIT)),
                 );
+                if !logged {
+                    response.extensions_mut().insert(Unlogged);
+                }
                 response
             }
         }
@@ -202,7 +214,12 @@ mod tests {
     const DAN: Uuid = Uuid::from_u128(4);
 
     fn places(most: usize) -> Places {
-        Places::new(NonZeroUsize::new(most).expect("it is not 0"))
+        places_where_a_request_may_take(Duration::from_secs(30), most)
+    }
+
+    fn places_where_a_request_may_take(request_timeout: Duration, most: usize) -> Places {
+        let most = NonZeroUsize::new(most).expect("it is not 0");
+        Places::new(most, request_timeout)
     }
 
     /// The place that `caller` gets without a wait.
@@ -220,7 +237,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_caller_has_a_quarter_of_the_places_at_most_and_one_at_least() {
-        for (most, share) in [(1, 1), (3, 1), (4, 1), (5, 2), (24, 6)] {
+        for (most, share) in [(1, 1), (3, 1), (4, 1), (7, 1), (8, 2), (24, 6)] {
             let places = places(most);
             let mut held = Vec::new();
             for _ in 0..share {
@@ -234,7 +251,21 @@ mod tests {
                 let other = Uuid::from_u128(100 + other as u128);
                 held.push(at_once(&places, other).await);
             }
-            assert_eq!(refused(&places, BOB).await, (Refused::Full, WAIT));
+            let full = Refused::Full { logged: true };
+            assert_eq!(refused(&places, BOB).await, (full, WAIT));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_upload_waits_for_more_than_half_of_the_time_that_it_has() {
+        for (request_timeout, wait) in [(1, 500), (9, 4500), (10, 5000), (600, 5000)] {
+            let request_timeout = Duration::from_secs(request_timeout);
+            let places = places_where_a_request_may_take(request_timeout, 1);
+            let _adas = at_once(&places, ADA).await;
+
+            let wait = Duration::from_millis(wait);
+            assert_eq!(refused(&places, ADA).await, (Refused::TooMany, wait));
+            assert_eq!(refused(&places, BOB).await.1, wait);
         }
     }
 
@@ -281,7 +312,8 @@ mod tests {
         drop(adas);
         let _cyds = cyds.now_or_never().expect("Ada's went to Cyd");
 
-        assert_eq!(adas_next.await.err(), Some(Refused::Full));
+        let full = Refused::Full { logged: true };
+        assert_eq!(adas_next.await.err(), Some(full));
         assert_eq!(started.elapsed(), WAIT);
     }
 
@@ -290,7 +322,8 @@ mod tests {
         let places = places(1);
         let adas = at_once(&places, ADA).await;
         assert_eq!(refused(&places, ADA).await.0, Refused::TooMany);
-        assert_eq!(refused(&places, BOB).await.0, Refused::Full);
+        let full = Refused::Full { logged: true };
+        assert_eq!(refused(&places, BOB).await.0, full);
         // This one gives up before it is refused.
         assert!(places.take(CYD).now_or_never().is_none());
 
@@ -310,7 +343,7 @@ mod tests {
                 "files.too_many_transfers",
             ),
             (
-                Refused::Full,
+                Refused::Full { logged: true },
                 StatusCode::SERVICE_UNAVAILABLE,
                 "files.at_capacity",
             ),
@@ -322,6 +355,16 @@ mod tests {
             let body = to_bytes(response.into_body(), 1024).await.unwrap();
             let problem: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(problem["code"], code);
+        }
+    }
+
+    #[test]
+    fn the_server_logs_no_refusal_that_is_not_logged_here() {
+        for logged in [true, false] {
+            let response = Refused::Full { logged }.into_response();
+
+            let unlogged = response.extensions().get::<Unlogged>();
+            assert_eq!(unlogged.is_none(), logged);
         }
     }
 
@@ -371,8 +414,13 @@ mod tests {
         assert_eq!(log.lines(), [""; 0]);
 
         for refusals in 1..=2 {
-            let both = tokio::join!(refused(&places, CYD), refused(&places, DAN));
-            assert_eq!((both.0.0, both.1.0), (Refused::Full, Refused::Full));
+            let (cyds, dans) = tokio::join! {
+                biased;
+                refused(&places, CYD),
+                refused(&places, DAN),
+            };
+            assert_eq!(cyds.0, Refused::Full { logged: true });
+            assert_eq!(dans.0, Refused::Full { logged: false });
             let lines = log.lines();
             assert_eq!(lines.len(), refusals, "{lines:#?}");
             let last = lines.last().expect("there is one");

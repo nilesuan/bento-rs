@@ -1,7 +1,7 @@
 //! Files over REST and GraphQL: uploads and downloads, who may see and
 //! delete which files, and policies on what may be uploaded.
 
-use std::{convert::Infallible, io};
+use std::{convert::Infallible, io, task::Poll};
 
 use axum::{
     body::{Body, Bytes},
@@ -181,6 +181,13 @@ fn unread(size: usize) -> Body {
     Body::new(Full::from(vec![0; size]).inspect_frame(|_| panic!("it is read")))
 }
 
+/// A body that says nothing of its size, and must not be read.
+fn unread_of_unknown_size() -> Body {
+    let blocks =
+        stream::poll_fn(|_| -> Poll<Option<Result<Bytes, Infallible>>> { panic!("it is read") });
+    Body::from_stream(blocks)
+}
+
 /// A body that says nothing of its size, sent in blocks of 1,000 bytes.
 fn of_unknown_size(content: &[u8]) -> Body {
     let blocks: Vec<_> = content.chunks(1000).map(Bytes::copy_from_slice).collect();
@@ -222,52 +229,65 @@ async fn an_upload_that_may_not_be_stored_is_refused_before_its_body_is_read() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
     let admin = app.admin("admin@example.com").await;
-    app.grant(
-        &admin,
-        "authenticated",
-        "NothingOver1KiB",
-        json!({ "Statement": {
+    let refused = |condition: Value| {
+        json!({
             "Effect": "Deny",
             "Action": "files:UploadFile",
             "Resource": "*",
-            "Condition": { "NumericGreaterThan": { "files:Size": 1024 } }
-        } }),
+            "Condition": condition,
+        })
+    };
+    app.grant(
+        &admin,
+        "authenticated",
+        "NoImagesAndNothingOver1KiB",
+        json!({ "Statement": [
+            refused(json!({ "StringLike": { "files:ContentType": "image/*" } })),
+            refused(json!({ "NumericGreaterThan": { "files:Size": 1024 } })),
+        ] }),
     )
     .await;
 
-    for (query, content_type, size, status, code) in [
+    for (query, content_type, body, status, code) in [
         (
             "?name=big.bin",
             "text/plain",
-            MAX_UPLOAD_BYTES + 1,
+            unread(MAX_UPLOAD_BYTES + 1),
             StatusCode::PAYLOAD_TOO_LARGE,
             "request.too_large",
         ),
         (
             "?name=big.bin",
             "text/plain",
-            1025,
+            unread(1025),
+            StatusCode::FORBIDDEN,
+            "authorization.denied",
+        ),
+        (
+            "?name=a.png",
+            "image/png",
+            unread_of_unknown_size(),
             StatusCode::FORBIDDEN,
             "authorization.denied",
         ),
         (
             "?name=..%2Fsecrets",
             "text/plain",
-            1024,
+            unread(1024),
             StatusCode::UNPROCESSABLE_ENTITY,
             "files.invalid_name",
         ),
         (
             "?name=a.txt",
             "text",
-            1024,
+            unread_of_unknown_size(),
             StatusCode::UNPROCESSABLE_ENTITY,
             "files.invalid_content_type",
         ),
         (
             "",
             "text/plain",
-            1024,
+            unread(1024),
             StatusCode::UNPROCESSABLE_ENTITY,
             "request.invalid_query",
         ),
@@ -276,7 +296,7 @@ async fn an_upload_that_may_not_be_stored_is_refused_before_its_body_is_read() {
             .send_raw(
                 Method::POST,
                 &format!("/api/v1/files{query}"),
-                unread(size),
+                body,
                 &upload_headers(&ada, content_type),
             )
             .await
