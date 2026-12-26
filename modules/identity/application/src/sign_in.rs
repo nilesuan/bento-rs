@@ -239,9 +239,8 @@ mod tests {
     /// Asks for a reset link for Ada, and returns the reset that follows it,
     /// to a password of its own, still to run, with that password.
     async fn reset(harness: &Harness) -> (impl Future<Output = ()> + Send + use<>, String) {
-        let (anyone, email) = (Actor::anonymous(), "ada@example.com");
-        let request = &harness.accounts.request_password_reset;
-        request.execute(&anyone, email).await.unwrap();
+        let email = "ada@example.com";
+        harness.ask_for_a_reset(email).await;
         let token = harness.mailer.last_link("reset-password", email).unwrap();
         let password = Uuid::now_v7().to_string();
         let input = ResetPasswordInput {

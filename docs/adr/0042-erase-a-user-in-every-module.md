@@ -8,6 +8,7 @@
 - Amended by [0094](0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md): each last pass carries an id, and only the latest one, which the users module's record of the erasure names, erases, and a first pass only while the record names its erasure; the erasure ends when it succeeds after a first pass that has, and until then, and for the longest a request or a try of a job may run, and a minute, after, no account is made under the user's id (`users.erasure_pending`). The files module deletes only the owner's files created until the pass, and its job for the rest is a new kind, `files:EraseOwnerFilesUntil`, which carries that time and is never swept either
 - Amended by [0134](0134-plug-modules-in-through-one-trait.md): a project's modules, orders among them, erase after those that come with Bento
 - Amended by [0144](0144-refuse-every-token-of-a-deleted-user-or-service-account.md): each pass ends the user's sessions before it deletes the account, as the request does, so that no token of theirs works once the account has gone, even where a worker takes the job before the request has ended them
+- Amended by [0146](0146-do-the-same-for-every-address-that-asks-for-a-password-reset.md): one of Bento's own jobs, `identity:SendPasswordReset`, writes for a user, a link and an email, once each try has found their account
 
 ## Context
 

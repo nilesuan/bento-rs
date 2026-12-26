@@ -360,6 +360,11 @@ async fn a_deleted_user_leaves_nothing_behind_in_any_module() {
         )
         .await;
     assert_eq!(reset.status, StatusCode::ACCEPTED, "{reset:?}");
+    assert_eq!(
+        app.run_jobs().await,
+        1,
+        "the job that writes the reset's email"
+    );
     // Access: a role, a group and a policy of her own.
     app.give_role(ada.uuid(), "support").await;
     app.put_json_as(&admin, "/api/v1/groups/ops", json!({}))
