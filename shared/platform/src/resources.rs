@@ -1115,8 +1115,14 @@ mod tests {
 
     /// A flood keeps the runtime that serves requests busy. An answer that
     /// were read there would come too late, and pause its cache server.
-    #[tokio::test]
-    async fn a_busy_runtime_holds_up_no_cache_server() {
+    #[test]
+    fn a_busy_runtime_holds_up_no_cache_server() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        // A pool starts its tasks on the runtime that it is made in.
+        let _on_it = runtime.enter();
         let server = FakeServer::answering(as_a_primary);
         let resources = resources(&[
             ("DATABASE_URL", "postgres://central/app"),
@@ -1130,7 +1136,7 @@ mod tests {
             let cache_server = cache_server.expect("a cache server");
             let command = cache_server.command::<String>(::redis::cmd("GET"));
 
-            let answer = on_a_busy_runtime(command).await;
+            let answer = on_a_busy_runtime(&runtime, RedisCache::TIMEOUT, command);
 
             assert_eq!(answer.expect("the server's answer"), "value");
         }
@@ -2051,42 +2057,43 @@ mod tests {
         /// closes no connection that answers: the time of each question
         /// starts as it is asked (ADR 0136). Here, the pool waits a second,
         /// and each turn of the runtime a second and a half.
-        #[tokio::test]
+        #[test]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        async fn a_busy_runtime_has_the_keeper_close_no_connection_that_answers() {
+        fn a_busy_runtime_has_the_keeper_close_no_connection_that_answers() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
             let url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
             let name = format!("busy-{}", Uuid::new_v4().simple());
             let named = with(&url, &format!("application_name={name}"));
-            // As `database::pool` makes one that keeps a minimum, but waits a
-            // second.
-            let pool = PgPoolOptions::new()
-                .max_connections(3)
-                .acquire_timeout(Duration::from_secs(1))
-                .idle_timeout(None)
-                .connect_lazy(&named)
-                .expect("a pool");
-            let mut observer = PgConnection::connect(&url).await.expect("Postgres answers");
             let by_name = "application_name = $1";
-            database::open_minimum(&pool, 3)
-                .await
-                .expect("Postgres takes them");
-            let first = sessions_until(&mut observer, by_name, &name, |open| open.len() == 3).await;
-            idle(&pool).await;
+            let (pool, mut observer, first) = runtime.block_on(async {
+                // As `database::pool` makes one that keeps a minimum, but
+                // waits a second.
+                let pool = PgPoolOptions::new()
+                    .max_connections(3)
+                    .acquire_timeout(Duration::from_secs(1))
+                    .idle_timeout(None)
+                    .connect_lazy(&named)
+                    .expect("a pool");
+                let mut observer = PgConnection::connect(&url).await.expect("Postgres answers");
+                database::open_minimum(&pool, 3)
+                    .await
+                    .expect("Postgres takes them");
+                let first =
+                    sessions_until(&mut observer, by_name, &name, |open| open.len() == 3).await;
+                idle(&pool).await;
+                (pool, observer, first)
+            });
 
-            let flood = async {
-                loop {
-                    std::thread::sleep(Duration::from_millis(1500));
-                    tokio::task::yield_now().await;
-                }
-            };
-            // The flood takes its turn as soon as the pass has spawned what
-            // asks each connection.
-            let asked = tokio::select! {
-                biased;
-                asked = database::close_unanswering(&pool) => asked,
-                never = flood => never,
-            };
-            let open = sessions_until(&mut observer, by_name, &name, |open| open == first).await;
+            // The runtime is away as soon as the pass has spawned what asks
+            // each connection, before that runs.
+            let pass = database::close_unanswering(&pool);
+            let asked = on_a_busy_runtime(&runtime, Duration::from_millis(1500), pass);
+            let open = runtime.block_on(sessions_until(&mut observer, by_name, &name, |open| {
+                open == first
+            }));
 
             assert_eq!(
                 asked,

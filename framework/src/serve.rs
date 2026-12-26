@@ -14,6 +14,11 @@
 //! keeps the graceful drain that
 //! `axum::serve(...).with_graceful_shutdown(...)` gave.
 //!
+//! Nor does hyper bound how long a client may take over its answer: one that
+//! asked for more than the kernel buffers, and read none of it, kept its
+//! connection for ever too. A write that waits for its client is timed
+//! ([`TimedWrites`], [ADR 0147]), and so is what the kernel holds.
+//!
 //! HTTP/2 is not served: once an HTTP/2 connection had sent its first request
 //! it was held with no idle timeout, keeping its slot under the cap for ever
 //! — the exhaustion [ADR 0098] meant to prevent. The API is REST and GraphQL
@@ -23,8 +28,10 @@
 //! [GHSA-xqv5-5mvh-x7qw]: https://github.com/nilesuan/bento-rs/security/advisories/GHSA-xqv5-5mvh-x7qw
 //! [ADR 0098]: ../../docs/adr/0098-time-out-and-cap-connections-when-serving.md
 //! [ADR 0123]: ../../docs/adr/0123-serve-http1-only.md
+//! [ADR 0147]: ../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
 
 use std::{
+    future::pending,
     net::SocketAddr,
     num::NonZeroUsize,
     pin::pin,
@@ -39,11 +46,23 @@ use hyper_util::{
     server::{conn::auto::Builder, graceful::GracefulShutdown},
     service::TowerToHyperService,
 };
+use platform::config::HttpConfig;
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, oneshot},
+    time::sleep,
+};
+use tokio_util::{
+    sync::CancellationToken,
+    task::{TaskTracker, task_tracker::TrackedFuture},
 };
 use tower::Service as _;
+
+use crate::timed_writes::TimedWrites;
+
+/// How long a stop waits for a client to do its part: to send the rest of
+/// its request's headers, and at the end, to take the last answer.
+const CLIENTS_PART: Duration = Duration::from_secs(5);
 
 /// How [`serve`] bounds the connections it accepts.
 #[derive(Debug, Clone, Copy)]
@@ -55,18 +74,50 @@ pub struct ConnectionLimits {
     /// HTTP/1 it also bounds how long a kept-alive connection may sit idle
     /// between requests.
     pub header_read_timeout: Option<Duration>,
+    /// The most time that a write may wait for a client that takes nothing
+    /// of its answer, before its connection is closed; `None` turns the
+    /// limit off (`APP_WRITE_TIMEOUT_SECS`). An answer that is taken slowly
+    /// is served to its end, however long that takes, if its client takes
+    /// about 200 KB in that time, or about 2 MiB once it has read fast
+    /// ([ADR 0147]).
+    ///
+    /// [ADR 0147]: ../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
+    pub write_timeout: Option<Duration>,
     /// The most connections served at once (`APP_MAX_CONNECTIONS`): once this
     /// many run, no more are accepted until one ends.
     pub max_connections: NonZeroUsize,
+    /// The longest that a request takes (`APP_REQUEST_TIMEOUT_SECS`), which
+    /// is how long a stop gives clients to take their answers, and 10 seconds
+    /// more: 5 before it, for a new connection whose first request is still
+    /// arriving, and 5 after it, for the last answer. A stop waits longer only
+    /// for a request that still runs, such as one of a project's own routes,
+    /// which have no limit on their time.
+    pub stop_timeout: Duration,
 }
 
-/// Serves HTTP on `listener` until `shutdown` resolves, then stops accepting
-/// connections and waits for the ones in flight to finish.
+impl From<&HttpConfig> for ConnectionLimits {
+    fn from(config: &HttpConfig) -> Self {
+        Self {
+            header_read_timeout: config.header_read_timeout,
+            write_timeout: config.write_timeout,
+            max_connections: config.max_connections,
+            stop_timeout: config.request_timeout,
+        }
+    }
+}
+
+/// Serves HTTP on `listener` until `shutdown` resolves. From then on it
+/// accepts no connection and closes the idle ones, and returns once the
+/// requests in flight have ended and their clients have taken the answers. It
+/// waits for each request, however long that runs, and gives the clients
+/// [`limits.stop_timeout`](ConnectionLimits::stop_timeout) and 10 seconds.
 ///
 /// A connection that has not sent a complete request within
 /// [`limits.header_read_timeout`](ConnectionLimits::header_read_timeout) is
 /// closed, so a client that sends its headers slowly, or not at all, is
-/// dropped rather than held for ever; and at most
+/// dropped rather than held for ever; so is one whose client takes nothing
+/// of its answer for
+/// [`limits.write_timeout`](ConnectionLimits::write_timeout); and at most
 /// [`limits.max_connections`](ConnectionLimits::max_connections) are served
 /// at once, so a flood of slow connections cannot exhaust the process's
 /// memory or file descriptors. `shutdown` is the caller's signal that it has
@@ -103,6 +154,8 @@ pub async fn serve(
 
     let graceful = GracefulShutdown::new();
     let connections = Arc::new(Semaphore::new(limits.max_connections.get()));
+    let requests = TaskTracker::new();
+    let too_late = CancellationToken::new();
     let mut shutdown = pin!(shutdown);
 
     loop {
@@ -146,18 +199,21 @@ pub async fn serve(
                 // deadline below bounds only the time until then, not the
                 // requests themselves.
                 let (signal, first_request) = oneshot::channel();
-                let tower_service = SignalFirstRequest {
+                let tower_service = WatchedRequests {
                     inner: tower_service,
                     first: Arc::new(Mutex::new(Some(signal))),
+                    running: requests.clone(),
                 };
+                let stream = TimedWrites::accepted(stream, limits.write_timeout);
                 let connection = builder.serve_connection(
                     TokioIo::new(stream),
                     TowerToHyperService::new(tower_service),
                 );
                 let watched = graceful.watch(connection.into_owned());
                 let head_timeout = limits.header_read_timeout;
+                let too_late = too_late.clone();
                 tokio::spawn(async move {
-                    serve_connection(watched, first_request, head_timeout).await;
+                    serve_connection(watched, first_request, head_timeout, too_late).await;
                     // Freed for the next connection once this one ends.
                     drop(permit);
                 });
@@ -166,30 +222,51 @@ pub async fn serve(
         }
     }
 
-    // Stop accepting, and wait for the connections in flight to finish, as
-    // the graceful shutdown of `axum::serve` did.
+    // Stop accepting, and wait for the requests in flight to finish, as the
+    // graceful shutdown of `axum::serve` did. That waited for their clients
+    // too, without a limit, so one that took its answer slowly, or not at
+    // all, held the process until whoever had told it to stop killed it.
     drop(listener);
-    graceful.shutdown().await;
+    requests.close();
+    let clients_had_their_time = async {
+        sleep(CLIENTS_PART).await;
+        // No request begins from here on.
+        too_late.cancel();
+        sleep(limits.stop_timeout).await;
+        requests.wait().await;
+        sleep(CLIENTS_PART).await;
+    };
+    tokio::select! {
+        () = graceful.shutdown() => {}
+        () = clients_had_their_time => tracing::info!(
+            connections = limits.max_connections.get() - connections.available_permits(),
+            "stopping with connections still open"
+        ),
+    }
     Ok(())
 }
 
 /// Drives one connection, closing it if it sends no complete request within
-/// `head_timeout`. The timeout covers the phase before the first request, so
-/// a silent connection is dropped rather than held, backing up hyper's own
-/// header-read timeout. Once a request arrives (signalled through
-/// `first_request`) the connection is served to its end with no further
-/// deadline, so a long-lived response is not cut off; an idle kept-alive
-/// connection is then closed by hyper's header-read timeout.
+/// `head_timeout`, or before a stop finds it `too_late`. Both cover the phase
+/// before the first request, so a silent connection is dropped rather than
+/// held, backing up hyper's own header-read timeout. Once a request arrives
+/// (signalled through `first_request`) the connection is served to its end
+/// with no further deadline, so a long-lived response is not cut off; an idle
+/// kept-alive connection is then closed by hyper: by its header-read timeout,
+/// or as a stop begins.
 async fn serve_connection<F>(
     connection: F,
     first_request: oneshot::Receiver<()>,
     head_timeout: Option<Duration>,
+    too_late: CancellationToken,
 ) where
     F: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>,
 {
-    let Some(limit) = head_timeout else {
-        log_connection_end(connection.await);
-        return;
+    let head_timeout = async {
+        match head_timeout {
+            Some(limit) => sleep(limit).await,
+            None => pending().await,
+        }
     };
     tokio::pin!(connection);
     tokio::select! {
@@ -198,8 +275,11 @@ async fn serve_connection<F>(
         biased;
         result = &mut connection => log_connection_end(result),
         _ = first_request => log_connection_end(connection.await),
-        () = tokio::time::sleep(limit) => tracing::debug!(
+        () = head_timeout => tracing::debug!(
             "closing a connection that sent no complete request within the header-read timeout"
+        ),
+        () = too_late.cancelled() => tracing::debug!(
+            "closing a connection that had sent no complete request 5 seconds into the stop"
         ),
     }
 }
@@ -227,23 +307,26 @@ fn is_connection_error(error: &std::io::Error) -> bool {
 /// Wraps the per-connection service so that the first request it serves fires
 /// a signal. That lets [`serve`] bound the time from a connection opening to
 /// its first request without bounding a long-lived request once it is under
-/// way.
+/// way. It also counts the requests that run, for which a stop waits.
 #[derive(Clone)]
-struct SignalFirstRequest<S> {
+struct WatchedRequests<S> {
     inner: S,
     /// Taken and fired once, on the first request; shared behind a mutex so
     /// that the per-request service clones on a kept-alive HTTP/1 connection
     /// fire it only once.
     first: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    /// Of every connection. A request counts until its answer begins, or its
+    /// client has gone.
+    running: TaskTracker,
 }
 
-impl<S, R> tower::Service<R> for SignalFirstRequest<S>
+impl<S, R> tower::Service<R> for WatchedRequests<S>
 where
     S: tower::Service<R>,
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = S::Future;
+    type Future = TrackedFuture<S::Future>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -255,45 +338,70 @@ where
         {
             let _ = sender.send(());
         }
-        self.inner.call(request)
+        self.running.track_future(self.inner.call(request))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+    use std::{net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration};
 
     use axum::{Router, routing::get};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
         sync::{Notify, Semaphore, oneshot},
-        time::timeout,
+        task::JoinHandle,
+        time::{Instant, timeout},
     };
 
     use super::{ConnectionLimits, serve};
 
+    /// Limits that no test here reaches, but for those that it changes.
+    const LIMITS: ConnectionLimits = ConnectionLimits {
+        header_read_timeout: Some(Duration::from_secs(5)),
+        write_timeout: Some(Duration::from_secs(5)),
+        max_connections: NonZeroUsize::new(16).expect("positive"),
+        stop_timeout: Duration::from_secs(5),
+    };
+    const ONE: NonZeroUsize = NonZeroUsize::MIN;
+
     /// Starts [`serve`] on an ephemeral port with a trivial router and the
     /// given limits, and returns the address and a sender that stops it.
-    async fn start(limits: ConnectionLimits) -> (std::net::SocketAddr, oneshot::Sender<()>) {
+    async fn start(limits: ConnectionLimits) -> (SocketAddr, oneshot::Sender<()>) {
+        start_with(Router::new().route("/", get(|| async { "ok" })), limits).await
+    }
+
+    async fn start_with(
+        router: Router,
+        limits: ConnectionLimits,
+    ) -> (SocketAddr, oneshot::Sender<()>) {
+        let (addr, stop, _) = start_to_stop(router, limits).await;
+        (addr, stop)
+    }
+
+    /// The same, and the task that ends once the server has stopped.
+    async fn start_to_stop(
+        router: Router,
+        limits: ConnectionLimits,
+    ) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
         let addr = listener.local_addr().expect("the bound address");
-        let router = Router::new().route("/", get(|| async { "ok" }));
         let (stop, stopped) = oneshot::channel();
-        tokio::spawn(async move {
+        let serving = tokio::spawn(async move {
             let _ = serve(listener, router, limits, async {
                 let _ = stopped.await;
             })
             .await;
         });
-        (addr, stop)
+        (addr, stop, serving)
     }
 
     #[tokio::test]
     async fn a_connection_that_sends_its_headers_slowly_is_closed() {
         let (addr, _stop) = start(ConnectionLimits {
             header_read_timeout: Some(Duration::from_millis(300)),
-            max_connections: NonZeroUsize::new(16).expect("positive"),
+            ..LIMITS
         })
         .await;
 
@@ -319,7 +427,7 @@ mod tests {
     async fn a_connection_that_sends_nothing_is_closed() {
         let (addr, _stop) = start(ConnectionLimits {
             header_read_timeout: Some(Duration::from_millis(300)),
-            max_connections: NonZeroUsize::new(16).expect("positive"),
+            ..LIMITS
         })
         .await;
 
@@ -338,11 +446,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_complete_request_is_served() {
-        let (addr, _stop) = start(ConnectionLimits {
-            header_read_timeout: Some(Duration::from_secs(5)),
-            max_connections: NonZeroUsize::new(16).expect("positive"),
-        })
-        .await;
+        let (addr, _stop) = start(LIMITS).await;
 
         let mut client = TcpStream::connect(addr).await.expect("connects");
         client
@@ -371,11 +475,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_http2_client_gets_no_http2_session() {
-        let (addr, _stop) = start(ConnectionLimits {
-            header_read_timeout: Some(Duration::from_secs(5)),
-            max_connections: NonZeroUsize::new(16).expect("positive"),
-        })
-        .await;
+        let (addr, _stop) = start(LIMITS).await;
 
         // The connection preface a prior-knowledge HTTP/2 client sends first,
         // then an empty SETTINGS frame (length 0, type 0x4, stream 0). An
@@ -429,24 +529,11 @@ mod tests {
                 }
             }),
         );
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
-        let addr = listener.local_addr().expect("the bound address");
-        let (stop, stopped) = oneshot::channel::<()>();
-        tokio::spawn(async move {
-            let _ = serve(
-                listener,
-                router,
-                ConnectionLimits {
-                    header_read_timeout: Some(Duration::from_secs(5)),
-                    max_connections: NonZeroUsize::new(1).expect("positive"),
-                },
-                async {
-                    let _ = stopped.await;
-                },
-            )
-            .await;
-        });
-        let _stop = stop;
+        let limits = ConnectionLimits {
+            max_connections: ONE,
+            ..LIMITS
+        };
+        let (addr, _stop) = start_with(router, limits).await;
 
         // The first connection takes the one permit and holds it in its
         // handler until released; `Connection: close` frees the permit the
@@ -497,7 +584,8 @@ mod tests {
     async fn an_idle_kept_alive_connection_is_closed_and_frees_its_slot() {
         let (addr, _stop) = start(ConnectionLimits {
             header_read_timeout: Some(Duration::from_millis(300)),
-            max_connections: NonZeroUsize::new(1).expect("positive"),
+            max_connections: ONE,
+            ..LIMITS
         })
         .await;
 
@@ -540,5 +628,293 @@ mod tests {
             status == Some(200),
             "the second connection is served after the idle one is closed"
         );
+    }
+
+    /// More bytes than the kernel buffers at both ends of a connection.
+    const LARGE: usize = 32 << 20;
+
+    fn router_with_a_large_answer() -> Router {
+        Router::new()
+            .route("/", get(|| async { "ok" }))
+            .route("/large", get(|| async { vec![0_u8; LARGE] }))
+    }
+
+    /// Its handler says that it runs, and answers once the gate opens.
+    fn router_that_waits(serving: &Arc<Notify>, gate: &Arc<Notify>) -> Router {
+        let (serving, gate) = (serving.clone(), gate.clone());
+        let handler = move || async move {
+            serving.notify_one();
+            gate.notified().await;
+            "ok"
+        };
+        Router::new().route("/", get(handler))
+    }
+
+    /// Sends a request for a large answer, and reads none of it.
+    async fn ask_and_read_nothing(addr: SocketAddr) -> TcpStream {
+        let mut deaf = TcpStream::connect(addr).await.expect("connects");
+        deaf.write_all(b"GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("writes a request");
+        deaf
+    }
+
+    // Where the clock is paused, it jumps to the next limit once everything
+    // waits, so no limit may be on that the test is not about.
+
+    /// What `work` gives, unless that takes more than 5 seconds in real time,
+    /// however the clock runs.
+    async fn soon<T>(work: impl Future<Output = T>) -> T {
+        let (sender, over) = oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(5));
+            drop(sender);
+        });
+        tokio::select! {
+            done = work => done,
+            _ = over => panic!("it takes too long"),
+        }
+    }
+
+    /// The kernel's own limit goes by real time, so it is not what ends the
+    /// connection here.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_takes_nothing_of_its_answer_frees_its_slot() {
+        let limits = ConnectionLimits {
+            header_read_timeout: None,
+            write_timeout: Some(Duration::from_secs(3600)),
+            max_connections: ONE,
+            ..LIMITS
+        };
+        let (addr, _stop) = start_with(router_with_a_large_answer(), limits).await;
+
+        let _deaf = ask_and_read_nothing(addr).await;
+
+        // Served only once the first connection has given its slot back.
+        let mut next = TcpStream::connect(addr).await.expect("connects");
+        next.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("writes a request");
+        let mut response = String::new();
+        let read = soon(next.read_to_string(&mut response)).await;
+        read.expect("reading the response");
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "the next connection gets its answer"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_waits_for_a_request_that_runs_however_long_it_takes() {
+        let serving = Arc::new(Notify::new());
+        let gate = Arc::new(Notify::new());
+        let limits = ConnectionLimits {
+            header_read_timeout: None,
+            ..LIMITS
+        };
+        let router = router_that_waits(&serving, &gate);
+        let (addr, stop, stopped) = start_to_stop(router, limits).await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("writes a request");
+        soon(serving.notified()).await;
+
+        stop.send(()).expect("the server runs");
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(!stopped.is_finished(), "it left a request behind");
+        gate.notify_one();
+
+        let mut response = String::new();
+        let read = soon(client.read_to_string(&mut response)).await;
+        read.expect("the connection closes after its answer");
+        assert!(response.ends_with("ok"), "the request gets its answer");
+        soon(stopped).await.expect("no panic");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_gives_a_client_that_takes_nothing_the_limit_and_10_seconds() {
+        let limits = ConnectionLimits {
+            header_read_timeout: None,
+            write_timeout: None,
+            stop_timeout: Duration::from_secs(30),
+            ..LIMITS
+        };
+        let (addr, stop, stopped) = start_to_stop(router_with_a_large_answer(), limits).await;
+        let mut deaf = ask_and_read_nothing(addr).await;
+        soon(deaf.readable()).await.expect("the server answers");
+
+        let began = Instant::now();
+        stop.send(()).expect("the server runs");
+        soon(stopped).await.expect("no panic");
+        assert_eq!(began.elapsed().as_secs(), 40);
+
+        // The client may still take the rest, until the process ends.
+        let mut answer = Vec::new();
+        let read = soon(deaf.read_to_end(&mut answer)).await;
+        read.expect("reading the answer");
+        assert!(answer.len() > LARGE, "the answer was cut off");
+    }
+
+    /// How long a server is given to read what a client has sent. It closes a
+    /// connection from which it has read nothing as a stop begins, and nothing
+    /// shows when it has read: where the machine is slow, a later try gives it
+    /// longer.
+    const TRIES: [Duration; 3] = [
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+    ];
+
+    /// Tells a server to stop that has had `time_to_read` for the first half
+    /// of a request's headers.
+    async fn stop_halfway_through_the_headers(
+        router: Router,
+        time_to_read: Duration,
+    ) -> (TcpStream, JoinHandle<()>) {
+        let limits = ConnectionLimits {
+            header_read_timeout: None,
+            ..LIMITS
+        };
+        let (addr, stop, stopped) = start_to_stop(router, limits).await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .expect("writes the start of a request");
+        tokio::time::sleep(time_to_read).await;
+        stop.send(()).expect("the server runs");
+        (client, stopped)
+    }
+
+    #[tokio::test]
+    async fn a_stop_waits_for_a_request_whose_headers_were_still_arriving() {
+        for time_to_read in TRIES {
+            let serving = Arc::new(Notify::new());
+            let gate = Arc::new(Notify::new());
+            let router = router_that_waits(&serving, &gate);
+            let (mut client, stopped) =
+                stop_halfway_through_the_headers(router, time_to_read).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = client.write_all(b"\r\n").await;
+            let begins = timeout(Duration::from_secs(1), serving.notified()).await;
+            if begins.is_err() {
+                continue;
+            }
+
+            tokio::time::pause();
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            assert!(!stopped.is_finished(), "it left a request behind");
+            gate.notify_one();
+            let mut response = String::new();
+            let read = soon(client.read_to_string(&mut response)).await;
+            read.expect("the connection closes after its answer");
+            assert!(response.ends_with("ok"), "the request gets its answer");
+            soon(stopped).await.expect("no panic");
+            return;
+        }
+        panic!("the request never began");
+    }
+
+    #[tokio::test]
+    async fn a_stop_waits_5_seconds_for_the_rest_of_the_headers() {
+        for time_to_read in TRIES {
+            let router = Router::new().route("/", get(|| async { "ok" }));
+            let (mut client, stopped) =
+                stop_halfway_through_the_headers(router, time_to_read).await;
+            tokio::time::pause();
+            let began = Instant::now();
+            soon(stopped).await.expect("no panic");
+            let took = began.elapsed().as_secs();
+            if took == 0 {
+                tokio::time::resume();
+                continue;
+            }
+
+            assert_eq!(took, 5);
+            let mut response = String::new();
+            let read = soon(client.read_to_string(&mut response)).await;
+            assert_eq!(read.expect("the connection is closed"), 0);
+            return;
+        }
+        panic!("the server never waited for the headers");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_server_takes_little_of_an_answer_that_its_client_does_not() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        use axum::body::{Body, Bytes};
+        use http_body_util::Channel;
+
+        use crate::timed_writes::kernel::MOST_UNSENT;
+
+        const PIECE: &[u8] = &[0; 64 * 1024];
+        let taken = Arc::new(AtomicUsize::new(0));
+        let taken_h = taken.clone();
+        let router = Router::new().route(
+            "/large",
+            get(move || async move {
+                let (mut sender, body) = Channel::<_, axum::Error>::new(1);
+                tokio::spawn(async move {
+                    while sender.send_data(Bytes::from_static(PIECE)).await.is_ok() {
+                        taken_h.fetch_add(PIECE.len(), SeqCst);
+                    }
+                });
+                Body::new(body)
+            }),
+        );
+        let (addr, _stop) = start_with(router, LIMITS).await;
+
+        let _deaf = ask_and_read_nothing(addr).await;
+
+        let mut before = 0;
+        let stands_still = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let now = taken.load(SeqCst);
+                if now > 0 && now == before {
+                    break now;
+                }
+                before = now;
+            }
+        };
+        let taken = timeout(Duration::from_secs(5), stands_still)
+            .await
+            .expect("it ends once the buffers are full");
+        // What hyper holds, up to 408 KiB, and the buffer that the client's
+        // kernel fills are beside it. Linux took 4 MiB more without a limit.
+        let most = MOST_UNSENT as usize + 1024 * 1024;
+        assert!(taken <= most, "{taken} bytes were taken");
+    }
+
+    /// All of the answer is with the kernel at once, so the server closes the
+    /// connection, and has no write left to time.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_kernel_gives_up_on_a_client_that_takes_nothing_after_the_close() {
+        let router = Router::new().route("/", get(|| async { vec![0_u8; 100_000] }));
+        let limits = ConnectionLimits {
+            write_timeout: Some(Duration::from_millis(500)),
+            ..LIMITS
+        };
+        let (addr, _stop) = start_with(router, limits).await;
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        socket.set_recv_buffer_size(4096).expect("a small buffer");
+        let mut deaf = socket.connect(addr).await.expect("connects");
+        deaf.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("writes a request");
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // It gets what its own kernel had, and never the rest.
+        let mut answer = Vec::new();
+        let read = timeout(Duration::from_secs(5), deaf.read_to_end(&mut answer)).await;
+        let err = read.expect("the connection is gone").expect_err("a reset");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(answer.len() < 100_000, "the whole answer came");
     }
 }
