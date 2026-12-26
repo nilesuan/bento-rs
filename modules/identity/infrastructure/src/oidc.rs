@@ -11,14 +11,15 @@
 //! starts while the provider is down. It fetches them again when a token
 //! is signed with a key it does not know, as when the provider rotates its
 //! keys, and once they are an hour old, so that a key the provider
-//! withdraws stops working: at most once a minute, so that tokens naming
-//! made-up keys cannot make it hammer the provider. While the provider
+//! withdraws stops working, even where those left are for encryption or
+//! cannot be read: at most once a minute, so that tokens naming made-up
+//! keys cannot make it hammer the provider. While the provider
 //! cannot be reached, it keeps the keys it has, and a token signed with a
 //! key it does not have fails with an internal error rather than making its
 //! caller anonymous.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{PoisonError, RwLock},
     time::Duration,
@@ -29,7 +30,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use identity_domain::{ExternalClaims, ExternalIdentity, ExternalTokens};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation,
-    jwk::{AlgorithmParameters, Jwk, PublicKeyUse},
+    jwk::{AlgorithmParameters, Jwk},
 };
 use kernel::{AppError, Timestamp};
 use reqwest::{Url, header, redirect};
@@ -58,6 +59,62 @@ const ALGORITHMS: &[Algorithm] = &[
 /// The least length of an RSA key, as RFC 7518 requires (sections 3.3 and
 /// 3.5): a shorter one could be broken, and tokens forged with it.
 const MIN_RSA_BITS: usize = 2048;
+
+/// The algorithms for encryption in IANA's JOSE registry, as it stood on
+/// 2026-11-16 (<https://www.iana.org/assignments/jose>): those that manage a
+/// JWE's key, those that encrypt its content, and those that only WebCrypto
+/// names. A key whose `alg` is one of these is for encryption. One whose
+/// `alg` is in none of the registry's lists may be for signatures.
+const ENCRYPTION_ALGORITHMS: &[&str] = &[
+    // RFC 7518, section 4, and WebCrypto.
+    "RSA1_5",
+    "RSA-OAEP",
+    "RSA-OAEP-256",
+    "RSA-OAEP-384",
+    "RSA-OAEP-512",
+    "A128KW",
+    "A192KW",
+    "A256KW",
+    "dir",
+    "ECDH-ES",
+    "ECDH-ES+A128KW",
+    "ECDH-ES+A192KW",
+    "ECDH-ES+A256KW",
+    "A128GCMKW",
+    "A192GCMKW",
+    "A256GCMKW",
+    "PBES2-HS256+A128KW",
+    "PBES2-HS384+A192KW",
+    "PBES2-HS512+A256KW",
+    // HPKE in JWE (draft-ietf-jose-hpke-encrypt-22).
+    "HPKE-0",
+    "HPKE-1",
+    "HPKE-2",
+    "HPKE-3",
+    "HPKE-4",
+    "HPKE-5",
+    "HPKE-6",
+    "HPKE-7",
+    "HPKE-0-KE",
+    "HPKE-1-KE",
+    "HPKE-2-KE",
+    "HPKE-3-KE",
+    "HPKE-5-KE",
+    "HPKE-7-KE",
+    // RFC 7518, section 5, and WebCrypto.
+    "A128CBC-HS256",
+    "A192CBC-HS384",
+    "A256CBC-HS512",
+    "A128GCM",
+    "A192GCM",
+    "A256GCM",
+    "A128CBC",
+    "A192CBC",
+    "A256CBC",
+    "A128CTR",
+    "A192CTR",
+    "A256CTR",
+];
 
 /// How long fetched keys are used before they are fetched again.
 const KEYS_MAX_AGE: Duration = Duration::from_secs(60 * 60);
@@ -146,16 +203,20 @@ struct KeyCache {
     /// When they were last fetched again, whether that worked or not:
     /// `None` until they are.
     refetched: Option<Instant>,
-    /// Whether the keys may be missing one: none has been fetched yet, or
-    /// the last fetch failed.
+    /// Whether the keys may be missing one: none has been fetched yet, the
+    /// last fetch failed, or none of the keys that it fetched for
+    /// signatures could be read.
     stale: bool,
 }
 
-/// A key set as fetched: how many keys the provider published, how many of
-/// them could be read, and those that can check signatures, which leave out
-/// the ones that are too short.
+/// A key set as fetched: how many keys the provider published that may
+/// check signatures ([`may_check_signatures`]), and which public key each
+/// holds under which id ([`identity`]), how many of those could be read,
+/// and those that can check signatures, which leave out the ones that are
+/// too short.
 struct Fetched {
     published: usize,
+    identities: HashSet<String>,
     read: usize,
     keys: HashMap<String, Key>,
 }
@@ -165,6 +226,9 @@ struct Key {
     decoding: DecodingKey,
     /// The algorithm the provider says the key is for, if it says.
     algorithm: Option<Algorithm>,
+    /// Which public key it is, under which id, as published
+    /// ([`identity`]).
+    identity: Option<String>,
 }
 
 /// An identity provider's tokens, checked against the keys it publishes:
@@ -311,7 +375,7 @@ impl OidcTokens {
     }
 
     /// What a good token says. Fails only when the token names a key that
-    /// the provider's keys could not be fetched to find.
+    /// the keys may be missing ([`key`](Self::key)).
     async fn check(&self, token: &str) -> Result<Option<ExternalClaims>, AppError> {
         let Some(header) = Self::header(token) else {
             return Ok(None);
@@ -407,8 +471,9 @@ impl OidcTokens {
 
     /// The key with this id, fetching the keys again if it is unknown, or
     /// if they are old. Fails when the key is unknown and the keys may be
-    /// missing it, since none has been fetched yet or the last fetch
-    /// failed: the provider may have rotated to it.
+    /// missing it, since none has been fetched yet, the last fetch failed,
+    /// or none of the keys that it fetched for signatures could be read:
+    /// the provider may sign with it.
     async fn key(&self, kid: &str) -> Result<Option<Key>, AppError> {
         if let Some(key) = self.cached(kid, true) {
             return Ok(Some(key));
@@ -428,7 +493,8 @@ impl OidcTokens {
             .stale
         {
             return Err(AppError::internal(
-                "a token names a key the identity provider's keys could not be fetched to find",
+                "a token names a key that the server does not have, while the identity provider's \
+                 keys could not be fetched or read",
             ));
         }
         Ok(None)
@@ -450,9 +516,15 @@ impl OidcTokens {
             .is_none_or(|refetched| refetched.elapsed() >= self.refetch_after)
     }
 
-    /// Fetches the keys. Keeps the old ones if that fails, or if none of
-    /// those published can be read, but not if none are published: the
-    /// provider has withdrawn them all.
+    /// Fetches the keys. Keeps the old ones if that fails. If none of those
+    /// published for signatures can be read, keeps those of the old ones
+    /// that the provider still publishes, the same public key, written the
+    /// same way, under the same id ([`identity`]), and drops the others,
+    /// which it has withdrawn. Those it keeps stay as old as when it last read them, so
+    /// that it goes on fetching them again, at most once a minute, once
+    /// they are an hour old. If none are published for signatures, drops
+    /// them all: the provider has withdrawn them all, even where it still
+    /// publishes keys for encryption.
     async fn refetch(&self) {
         // Counted before it starts, so that a fetch whose request gives up
         // on it counts too.
@@ -478,6 +550,7 @@ impl OidcTokens {
                     published,
                     read,
                     keys,
+                    ..
                 },
             )) if published == 0 || read > 0 => {
                 if keys.is_empty() {
@@ -498,10 +571,22 @@ impl OidcTokens {
                 cache.fetched = Instant::now();
                 cache.stale = false;
             }
-            Ok(_) => {
+            Ok((_, Fetched { identities, .. })) => {
+                // It may still sign with a key that it publishes in a form
+                // that cannot be read here, but not with one that it no
+                // longer publishes: under another id, or another key under
+                // its id. One that it publishes again written otherwise
+                // counts as withdrawn too: its tokens are an internal error,
+                // never taken.
+                cache.keys.retain(|_, key| {
+                    key.identity
+                        .as_ref()
+                        .is_some_and(|identity| identities.contains(identity))
+                });
                 tracing::warn!(
                     %url,
-                    "none of the identity provider's keys could be read; the ones it had are kept"
+                    "none of the identity provider's keys could be read; the ones it had that it \
+                     still publishes are kept"
                 );
                 cache.stale = true;
             }
@@ -545,19 +630,21 @@ struct KeySet {
     keys: Vec<Value>,
 }
 
-/// The provider's keys for checking signatures, by id. A key that cannot
-/// be read, that is for encryption, that has no id, or that is too short,
-/// is left out.
+/// The provider's keys for checking signatures, by id. A key that is for
+/// encryption is neither counted nor read. One that cannot be read, that
+/// has no id, or that is too short, is counted, with its identity if it
+/// has one, and left out.
 async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String> {
     let set: KeySet = get_json(http, url).await?;
-    let published = set.keys.len();
+    let for_signatures: Vec<Value> = set.keys.into_iter().filter(may_check_signatures).collect();
+    let published = for_signatures.len();
+    let identities = for_signatures.iter().filter_map(identity).collect();
     let mut read = 0;
-    let keys = set
-        .keys
+    let keys = for_signatures
         .into_iter()
-        .filter_map(|key| serde_json::from_value::<Jwk>(key).ok())
-        .filter(|jwk| !matches!(jwk.common.public_key_use, Some(PublicKeyUse::Encryption)))
-        .filter_map(|jwk| {
+        .filter_map(|key| {
+            let identity = identity(&key);
+            let jwk = serde_json::from_value::<Jwk>(key).ok()?;
             let algorithm = match jwk.common.key_algorithm {
                 Some(algorithm) => Some(
                     Algorithm::try_from(algorithm)
@@ -569,6 +656,7 @@ async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String
             let key = Key {
                 decoding: DecodingKey::from_jwk(&jwk).ok()?,
                 algorithm,
+                identity,
             };
             let long_enough = is_long_enough(&jwk);
             let id = jwk.common.key_id?;
@@ -586,9 +674,58 @@ async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String
         .collect();
     Ok(Fetched {
         published,
+        identities,
         read,
         keys,
     })
+}
+
+/// Which public key a published key holds, under which id: its `kid`, and
+/// the members that make up an RSA, EC or OKP public key (RFC 7638,
+/// section 3.2; RFC 8037, section 2), as they are written. Two keys say the
+/// same only if they hold the same key, written the same way, under the
+/// same id, whatever else they say about themselves: the same key written
+/// otherwise, such as in base64 with padding, says another. `None` for a
+/// key of another type, or without an id or one of those members, or where
+/// one of them is not a string.
+fn identity(key: &Value) -> Option<String> {
+    let members: &[&str] = match key.get("kty")?.as_str()? {
+        "RSA" => &["e", "kty", "n"],
+        "EC" => &["crv", "kty", "x", "y"],
+        "OKP" => &["crv", "kty", "x"],
+        _ => return None,
+    };
+    let mut identity = serde_json::Map::new();
+    for &name in ["kid"].iter().chain(members) {
+        let value = key.get(name)?.as_str()?;
+        identity.insert(name.to_owned(), Value::from(value));
+    }
+    Some(Value::Object(identity).to_string())
+}
+
+/// Whether a published key may check signatures, as far as it says: not
+/// one whose `use` is `enc`, whose `alg` is for encryption
+/// ([`ENCRYPTION_ALGORITHMS`]), or whose `key_ops` leaves out `verify`
+/// (RFC 7517, sections 4.2 to 4.4), nor one on a curve for key agreement
+/// alone, X25519 or X448 (RFC 8037). A key that says none of these may,
+/// even one that cannot be read: so the old keys that the provider still
+/// publishes are kept while none of those for signatures can be read, and
+/// a set of keys for encryption alone has withdrawn every key for
+/// signatures.
+fn may_check_signatures(key: &Value) -> bool {
+    let text = |name| key.get(name).and_then(Value::as_str);
+    let for_encryption = text("use") == Some("enc")
+        || text("alg").is_some_and(|alg| ENCRYPTION_ALGORITHMS.contains(&alg))
+        || matches!(text("crv"), Some("X25519" | "X448"))
+        || key
+            .get("key_ops")
+            .and_then(Value::as_array)
+            .is_some_and(|operations| {
+                !operations
+                    .iter()
+                    .any(|operation| operation.as_str() == Some("verify"))
+            });
+    !for_encryption
 }
 
 /// Whether the key has the length that its algorithm needs. The JWT library
@@ -1328,20 +1465,350 @@ mod tests {
         assert_eq!(verify(&tokens, &SHORT_KEY_TOKEN.concat()).await, None);
     }
 
+    /// The key that the provider signs with now, as it publishes it, but in
+    /// a form that this server cannot read: `key_ops` that is not a list
+    /// (RFC 7517, section 4.3).
+    fn unreadable_key(provider: &FakeProvider) -> Value {
+        let mut key = provider.key_jwk();
+        key["key_ops"] = json!("verify");
+        key
+    }
+
+    /// A provider that still publishes a key that it signed with, the same
+    /// public key, written the same way, under the same id, but in a form
+    /// that this server cannot read, has not withdrawn it: the key is kept.
+    /// One that it withdrew meanwhile stops working: a token signed with it
+    /// is an internal error, since the provider may sign with one that
+    /// cannot be read.
     #[tokio::test]
     async fn keeps_its_keys_when_none_of_the_new_ones_can_be_read() {
         let provider = FakeProvider::start().await;
+        let kept = unreadable_key(&provider);
+        let token = provider.token("ada");
+        provider.rotate_key();
+        let withdrawn = provider.token("grace");
         let tokens = tokens(&provider)
             .await
             .with_key_timing(Duration::ZERO, Duration::ZERO);
-        let token = provider.token("ada");
+        assert!(verify(&tokens, &withdrawn).await.is_some());
 
         provider.withdraw_every_key();
-        let mut unreadable = rsa_key(RS256_MODULUS);
-        unreadable["n"] = json!(format!("{}==", RS256_MODULUS.concat()));
-        provider.publish(unreadable);
+        provider.publish(kept);
 
         assert!(verify(&tokens, &token).await.is_some());
+        assert!(tokens.verify(&withdrawn).await.is_err());
+    }
+
+    /// The keys kept while none of the provider's keys can be read stay as
+    /// old as when they were last read: once they are too old, they are
+    /// fetched again for each token, as often as they may be, so that a key
+    /// withdrawn meanwhile stops working then, not an hour later.
+    #[tokio::test]
+    async fn fetches_the_keys_again_as_soon_as_it_may_while_none_can_be_read() {
+        let max_age = Duration::from_secs(1);
+        let provider = FakeProvider::start().await;
+        let tokens = tokens(&provider)
+            .await
+            .with_key_timing(max_age, Duration::ZERO);
+        let token = provider.token("ada");
+
+        let unreadable = unreadable_key(&provider);
+        provider.withdraw_every_key();
+        provider.publish(unreadable);
+        tokio::time::sleep(max_age).await;
+        // Old, so fetched again, and kept.
+        assert!(verify(&tokens, &token).await.is_some());
+
+        provider.withdraw_every_key();
+        provider.publish(
+            json!({"kty": "AKP", "alg": "ML-DSA-65", "kid": "post-quantum", "pub": "AAAA"}),
+        );
+
+        assert!(tokens.verify(&token).await.is_err());
+    }
+
+    /// A key that the provider withdraws stops working at the next fetch,
+    /// even where none of the keys that it publishes in its place can be
+    /// read here: for an algorithm that this server does not take, without
+    /// an id, or under the withdrawn key's id. A token signed with it is
+    /// then an internal error, as one that names a key that the server does
+    /// not have is while the keys cannot be fetched: the provider may sign
+    /// with one of those that cannot be read. Before #399, the old keys
+    /// were kept.
+    #[tokio::test]
+    async fn a_key_withdrawn_while_the_new_ones_cannot_be_read_stops_working() {
+        fn post_quantum() -> Value {
+            json!({"kty": "AKP", "alg": "ML-DSA-65", "kid": "post-quantum", "pub": "AAAA"})
+        }
+        type NewKeys = fn(&FakeProvider) -> Vec<Value>;
+        let cases: [(&str, NewKeys); 6] = [
+            ("ML-DSA", |_| vec![post_quantum()]),
+            ("ES512", |_| {
+                vec![
+                    json!({"kty": "EC", "crv": "P-521", "alg": "ES512", "kid": "p-521", "x": "AAAA", "y": "AAAA"}),
+                ]
+            }),
+            ("without an id", |_| {
+                let mut key = rsa_key(RS256_MODULUS);
+                key.as_object_mut()
+                    .expect("a key is an object")
+                    .remove("kid");
+                vec![key]
+            }),
+            ("misread", |_| {
+                let mut key = rsa_key(RS256_MODULUS);
+                key["n"] = json!(format!("{}==", RS256_MODULUS.concat()));
+                vec![key]
+            }),
+            // Another key, under the withdrawn key's id.
+            ("its id", |provider| {
+                vec![
+                    json!({"kty": "EC", "crv": "P-521", "alg": "ES512", "kid": provider.key_id(), "x": "AAAA", "y": "AAAA"}),
+                ]
+            }),
+            // The withdrawn key itself, but for encryption from now on.
+            ("for encryption", |provider| {
+                let mut key = provider.key_jwk();
+                key["use"] = json!("enc");
+                vec![key, post_quantum()]
+            }),
+        ];
+        let mut not_an_internal_error = Vec::new();
+        for (case, new_keys) in cases {
+            let provider = FakeProvider::start().await;
+            let tokens = tokens(&provider)
+                .await
+                .with_key_timing(Duration::ZERO, Duration::ZERO);
+            let token = provider.token("ada");
+            assert!(verify(&tokens, &token).await.is_some(), "{case}");
+
+            let new_keys = new_keys(&provider);
+            provider.withdraw_every_key();
+            for key in new_keys {
+                provider.publish(key);
+            }
+
+            match tokens.verify(&token).await {
+                Err(_) => {}
+                Ok(Some(_)) => not_an_internal_error.push((case, "taken")),
+                Ok(None) => not_an_internal_error.push((case, "refused")),
+            }
+        }
+        assert_eq!(not_an_internal_error, Vec::<(&str, &str)>::new());
+    }
+
+    /// A provider that withdraws its last key for signatures, and publishes
+    /// keys for encryption alone, has withdrawn every key, whatever says
+    /// that a key is for encryption: its `use`, its `alg` alone, its
+    /// `key_ops`, or its curve (RFC 7517, sections 4.2 to 4.4; RFC 8037),
+    /// on a key that can be read or not. A token signed with the withdrawn
+    /// key is then refused, as one signed with a key that the provider does
+    /// not publish. Before #399, the old keys were kept.
+    #[tokio::test]
+    async fn a_provider_left_with_keys_for_encryption_has_withdrawn_the_others() {
+        let mut keycloaks = rsa_key(RS256_MODULUS);
+        keycloaks["use"] = json!("enc");
+        keycloaks["alg"] = json!("RSA-OAEP");
+        let mut by_algorithm = rsa_key(RS256_MODULUS);
+        by_algorithm
+            .as_object_mut()
+            .expect("a key is an object")
+            .remove("use");
+        by_algorithm["alg"] = json!("RSA-OAEP-256");
+        let mut not_taken = Vec::new();
+        for (case, for_encryption) in [
+            ("Keycloak's", keycloaks),
+            (
+                "use",
+                json!({"kty": "unknown", "kid": "unknown", "use": "enc"}),
+            ),
+            ("alg", by_algorithm),
+            (
+                "key_ops",
+                json!({"kty": "unknown", "kid": "unknown", "key_ops": ["encrypt"]}),
+            ),
+            (
+                "crv",
+                json!({"kty": "OKP", "crv": "X25519", "kid": "agreement", "x": "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08"}),
+            ),
+        ] {
+            let provider = FakeProvider::start().await;
+            let tokens = tokens(&provider)
+                .await
+                .with_key_timing(Duration::ZERO, Duration::ZERO);
+            let token = provider.token("ada");
+            assert!(verify(&tokens, &token).await.is_some(), "{case}");
+
+            provider.withdraw_every_key();
+            provider.publish(for_encryption);
+
+            match tokens.verify(&token).await {
+                Ok(None) => {}
+                Ok(Some(_)) => not_taken.push((case, "taken")),
+                Err(_) => not_taken.push((case, "an internal error")),
+            }
+        }
+        assert_eq!(not_taken, Vec::<(&str, &str)>::new());
+    }
+
+    /// A key for encryption checks no signature, though the JWT library
+    /// can read it: one whose `use` is `enc`, or whose `key_ops` leaves out
+    /// `verify` (RFC 7517, sections 4.2 and 4.3).
+    #[tokio::test]
+    async fn a_key_for_encryption_checks_no_signature() {
+        let mut by_use = rsa_key(RS256_MODULUS);
+        by_use["use"] = json!("enc");
+        let mut by_operations = rsa_key(RS256_MODULUS);
+        by_operations["key_ops"] = json!(["encrypt"]);
+        for (case, for_encryption) in [("use", by_use), ("key_ops", by_operations)] {
+            let provider = FakeProvider::start().await;
+            provider.publish(for_encryption);
+            let tokens = OidcTokens::discover(OidcSettings {
+                jwks_url: Some(provider.jwks_url()),
+                ..OidcSettings::new("https://issuer.example", AUDIENCE)
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(verify(&tokens, &RS256_TOKEN.concat()).await, None, "{case}");
+        }
+    }
+
+    /// Two published keys have the same identity only if they are the same
+    /// public key under the same id, whatever else they say (RFC 7638,
+    /// section 3.2; RFC 8037, section 2).
+    #[test]
+    fn names_the_public_key_that_a_key_holds_under_its_id() {
+        let ec = json!({"kty": "EC", "crv": "P-256", "kid": "a", "x": "x", "y": "y"});
+        let rsa = json!({"kty": "RSA", "kid": "a", "n": "n", "e": "AQAB"});
+        let okp = json!({"kty": "OKP", "crv": "Ed25519", "kid": "a", "x": "x"});
+        for (key, described_otherwise) in [
+            (
+                &ec,
+                json!({"kty": "EC", "crv": "P-256", "kid": "a", "x": "x", "y": "y", "alg": "ES512", "use": "enc", "key_ops": "verify"}),
+            ),
+            (
+                &rsa,
+                json!({"kty": "RSA", "kid": "a", "n": "n", "e": "AQAB", "alg": "RS256", "x5c": ["c"]}),
+            ),
+            (
+                &okp,
+                json!({"kty": "OKP", "crv": "Ed25519", "kid": "a", "x": "x", "d": "d"}),
+            ),
+        ] {
+            assert!(identity(key).is_some(), "{key}");
+            assert_eq!(identity(key), identity(&described_otherwise), "{key}");
+        }
+        for (key, other) in [
+            (
+                &ec,
+                json!({"kty": "EC", "crv": "P-256", "kid": "b", "x": "x", "y": "y"}),
+            ),
+            (
+                &ec,
+                json!({"kty": "EC", "crv": "P-384", "kid": "a", "x": "x", "y": "y"}),
+            ),
+            (
+                &ec,
+                json!({"kty": "EC", "crv": "P-256", "kid": "a", "x": "x", "y": "z"}),
+            ),
+            (
+                &ec,
+                json!({"kty": "EC", "crv": "P-256", "kid": "a", "x": "z", "y": "y"}),
+            ),
+            (
+                &rsa,
+                json!({"kty": "RSA", "kid": "a", "n": "m", "e": "AQAB"}),
+            ),
+            (
+                &rsa,
+                json!({"kty": "RSA", "kid": "a", "n": "n", "e": "AQAC"}),
+            ),
+            (
+                &okp,
+                json!({"kty": "OKP", "crv": "Ed448", "kid": "a", "x": "x"}),
+            ),
+            (
+                &okp,
+                json!({"kty": "OKP", "crv": "Ed25519", "kid": "a", "x": "z"}),
+            ),
+            (
+                &okp,
+                json!({"kty": "EC", "crv": "Ed25519", "kid": "a", "x": "x", "y": "y"}),
+            ),
+        ] {
+            assert_ne!(identity(key), identity(&other), "{other}");
+        }
+        for key in [
+            json!({"kty": "EC", "crv": "P-256", "x": "x", "y": "y"}),
+            json!({"kty": "EC", "crv": "P-256", "kid": 7, "x": "x", "y": "y"}),
+            json!({"kty": "EC", "crv": "P-256", "kid": "a", "x": "x"}),
+            json!({"kty": "RSA", "kid": "a", "n": "n"}),
+            json!({"kty": "AKP", "kid": "a", "pub": "p"}),
+            json!({"kty": "oct", "kid": "a", "k": "k"}),
+            json!({"kid": "a", "x": "x"}),
+        ] {
+            assert_eq!(identity(&key), None, "{key}");
+        }
+    }
+
+    /// What says that a key is for encryption, and that no algorithm for
+    /// signatures in the registry is taken for one (RFC 7517, sections 4.2
+    /// to 4.4; RFC 8037).
+    #[test]
+    fn tells_keys_for_encryption_from_keys_that_may_check_signatures() {
+        for (key, may) in [
+            (json!({"kty": "RSA"}), true),
+            (json!({"use": "sig", "alg": "RS256"}), true),
+            (json!({"use": "other"}), true),
+            (json!({"key_ops": ["verify"]}), true),
+            (json!({"key_ops": ["sign", "verify"]}), true),
+            // A name, not a list: such a key cannot be read, and counts.
+            (json!({"key_ops": "verify"}), true),
+            (json!({"alg": 7}), true),
+            (json!({"alg": "made-up"}), true),
+            (json!({"kty": "OKP", "crv": "Ed25519"}), true),
+            (json!({"use": "enc"}), false),
+            (json!({"use": "sig", "alg": "RSA-OAEP"}), false),
+            (json!({"alg": "ECDH-ES+A256KW"}), false),
+            (json!({"alg": "HPKE-4"}), false),
+            (json!({"alg": "A256GCM"}), false),
+            (json!({"alg": "dir"}), false),
+            (json!({"key_ops": ["encrypt", "wrapKey"]}), false),
+            (json!({"key_ops": []}), false),
+            (json!({"kty": "OKP", "crv": "X25519"}), false),
+            (json!({"kty": "OKP", "crv": "X448", "use": "sig"}), false),
+        ] {
+            assert_eq!(may_check_signatures(&key), may, "{key}");
+        }
+        // Every algorithm for signatures and MACs in the registry, on
+        // 2026-11-16.
+        for alg in [
+            "HS256",
+            "HS384",
+            "HS512",
+            "RS256",
+            "RS384",
+            "RS512",
+            "ES256",
+            "ES384",
+            "ES512",
+            "PS256",
+            "PS384",
+            "PS512",
+            "none",
+            "EdDSA",
+            "ES256K",
+            "ML-DSA-44",
+            "ML-DSA-65",
+            "ML-DSA-87",
+            "Ed25519",
+            "Ed448",
+            "RS1",
+            "HS1",
+        ] {
+            assert!(may_check_signatures(&json!({ "alg": alg })), "{alg}");
+        }
     }
 
     #[test]
