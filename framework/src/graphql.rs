@@ -35,6 +35,7 @@ use users_api::{UsersMutation, UsersQuery};
 use crate::{
     Modules, NoFields,
     graphql_telemetry::{DoesNotParse, ObservedOperations},
+    large_answers::MeasuredAnswers,
     module::List,
 };
 
@@ -948,6 +949,7 @@ pub(crate) fn schema_of<L: List>(
     .limit_depth(10)
     .limit_complexity(1_000)
     .extension(ObservedOperations::new(meter))
+    .extension(MeasuredAnswers)
     .extension(web::NullableIntPropagation);
     AppSchema(Arc::new(if introspection {
         schema.finish()

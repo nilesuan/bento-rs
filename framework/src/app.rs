@@ -1,6 +1,5 @@
 use std::{sync::Arc, time::Duration};
 
-use async_graphql_axum::GraphQLResponse;
 use axum::{
     Extension, Router,
     body::Bytes,
@@ -20,13 +19,14 @@ use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
 };
 
-use web::{ApiError, CostlyCalls, CurrentActor};
+use web::{ApiError, CostlyCalls, CurrentActor, Who};
 
 use crate::{
     AppSchema, Health, Modules,
     auth::{self, Auth, ClientIp},
     build_schema, graphiql,
     graphql::{holds_mutation, read_operations},
+    large_answers::{LargeAnswers, hold_large_answers},
     observability::{self, HttpMetrics},
     openapi::{self, OPENAPI_PATH, openapi_json},
     rate_limits::{self, RequestLimits},
@@ -126,6 +126,7 @@ impl App {
     pub fn router(self) -> Router {
         let outermost = self.modules.outermost.clone();
         let schema = build_schema(&self.modules, self.introspection);
+        let answers = LargeAnswers::default();
         let cors = cors(self.cors_allowed_origins);
         // Off, the route takes only POST, so `GET /graphql` answers 405.
         let graphql_route = if self.graphiql {
@@ -148,7 +149,10 @@ impl App {
 
         let router = rest
             .merge(identity_api::oauth_router(self.modules.identity.clone()))
-            .route(GRAPHQL_PATH, graphql_route.with_state(schema))
+            .route(
+                GRAPHQL_PATH,
+                graphql_route.with_state((schema, answers.clone())),
+            )
             // Inside the limits on requests, so that a request past one
             // asks no cache about its caller's window, and opens none.
             .route_layer(middleware::from_fn(read_your_writes::follow_writes))
@@ -168,6 +172,8 @@ impl App {
             // Every route, but the upload route, which sets its own limit
             // closer to its handler, where it applies instead.
             .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+            // Every answer that may be large, once its caller is known.
+            .layer(middleware::from_fn_with_state(answers, hold_large_answers))
             .layer(middleware::from_fn_with_state(
                 Auth {
                     authenticate: self.modules.identity.authenticate.clone(),
@@ -315,25 +321,30 @@ fn cors(origins: Vec<HeaderValue>) -> Option<CorsLayer> {
 /// not tell, as a query comes in one as well. It then reads from the writers
 /// itself, every operation of its batch included.
 async fn graphql(
-    State(schema): State<AppSchema>,
+    State((schema, answers)): State<(AppSchema, LargeAnswers)>,
     CurrentActor(actor): CurrentActor,
     follows: Option<Extension<Follows>>,
     web::Bytes(body): web::Bytes,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     let mut operations = read_operations(&body).await?;
-    let from_writer = holds_mutation(&mut operations)
-        && follows.is_some_and(|Extension(follows)| follows.writes(&actor));
-    let execution = schema.execute_batch(operations.data(actor).data(CostlyCalls::default()));
-    let response: GraphQLResponse = if from_writer {
+    let who = Who::is(&actor);
+    // Kept until the answers are JSON.
+    let sizes = match answers.measure(who, &mut operations) {
+        Ok(sizes) => sizes,
+        Err(refused) => return Ok(refused.response()),
+    };
+    let writes = holds_mutation(&mut operations);
+    let from_writer = writes && follows.is_some_and(|Extension(follows)| follows.writes(&actor));
+    let operations = operations.data(actor).data(CostlyCalls::default());
+    let execution = schema.execute_batch(operations);
+    let answer = if from_writer {
         reading_from_writer(execution).await
     } else {
         execution.await
-    }
-    .into();
+    };
+    let response = answers.respond(who, answer, &sizes);
     // Each answer is the caller's own, and some carry tokens or a new
     // client secret: no cache may keep one, as over REST.
-    Ok((
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        response,
-    ))
+    let no_store = [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))];
+    Ok((no_store, response).into_response())
 }

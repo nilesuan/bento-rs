@@ -19,6 +19,7 @@ src/serve.rs           HTTP/1 only: the accept loop, each connection's timeouts,
 src/timed_writes.rs    a connection's stream, whose writes fail once its client takes nothing for a while (APP_WRITE_TIMEOUT_SECS, ADR 0147),
                        and wait until the kernel has room for more, so that it holds 0.25 MiB at most (ADR 0152)
 src/closing.rs         a connection's end, once its client has its answers (ADR 0152), and could take the last while it still sent (ADR 0149)
+src/large_answers.rs   what the answer to a GraphQL operation takes while it is put together, how it becomes JSON, and the room that all answers of more than 64 KiB share (ADR 0154)
 src/unread.rs          a request's body, which tells whether its client is still sending as it is answered (ADR 0149)
 src/openapi.rs         the REST API's OpenAPI document, from every module's routes (ADR 0078)
 src/routes.rs          what `routes` lists: the document's operations and the GraphQL schema's root fields

@@ -65,7 +65,7 @@ const MOST_IN_MEMORY: usize = 200_000;
 /// them. The caller decides how often there is one, so it must not decide
 /// how much is logged: `http.server.request.duration` counts every 429 and
 /// every 500.
-const LOG_EVERY: Duration = Duration::from_secs(5);
+pub(crate) const LOG_EVERY: Duration = Duration::from_secs(5);
 
 /// The draft standard's headers, as its version 12 writes them
 /// (draft-ietf-httpapi-ratelimit-headers-12): the limit that refused the
@@ -77,7 +77,8 @@ const RATE_LIMIT: HeaderName = HeaderName::from_static("ratelimit");
 /// The media type of every answer that GraphQL makes here. A client may
 /// read an answer that is not a 2xx as GraphQL's by this type alone: with
 /// `application/json`, it could be some proxy's.
-const GRAPHQL_RESPONSE: HeaderValue = HeaderValue::from_static("application/graphql-response+json");
+pub(crate) const GRAPHQL_RESPONSE: HeaderValue =
+    HeaderValue::from_static("application/graphql-response+json");
 
 /// A route's own limits, declared in code beside the routes
 /// (`app::route_limits`). Its requests count in a bucket of their own,
@@ -154,12 +155,12 @@ impl Quota {
 
 /// When an event was last logged, if it was: see [`LOG_EVERY`].
 #[derive(Debug, Default)]
-struct LastLogged(Mutex<Option<Instant>>);
+pub(crate) struct LastLogged(Mutex<Option<Instant>>);
 
 impl LastLogged {
     /// Whether to log one that happens at `now`: unless one was logged less
     /// than [`LOG_EVERY`] before.
-    fn is_due(&self, now: Instant) -> bool {
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
         let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let due = last.is_none_or(|last| now.saturating_duration_since(last) >= LOG_EVERY);
         if due {

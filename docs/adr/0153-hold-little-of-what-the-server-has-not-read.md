@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-26
 - Amends [0098](0098-time-out-and-cap-connections-when-serving.md), [0149](0149-hear-out-a-client-that-is-answered-early.md) and [0152](0152-count-a-connection-until-its-client-has-its-answers.md)
+- Amended by [0154](0154-limit-what-large-answers-take.md): an answer of more than 64 KiB, which this left without a limit, has one
 
 ## Context
 
