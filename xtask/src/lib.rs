@@ -21,6 +21,7 @@ pub mod new_module;
 pub mod new_use_case;
 pub mod prove;
 pub mod rename;
+pub mod tools;
 pub mod workflows;
 
 use std::{
