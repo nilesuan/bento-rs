@@ -2724,8 +2724,9 @@ pub fn select(
         }
         // The tests that the file holds, in its own package, whoever lists
         // it: the binary lists `platform`'s resources, which hold Postgres's
-        // and Redis's tests (ADR 0160).
-        if let Owner::Code(name) | Owner::Tests(name) | Owner::Instructions(name) = owner {
+        // and Redis's tests (ADR 0160). Only a Rust file holds a test, so
+        // agents' instructions are left out.
+        if let Owner::Code(name) | Owner::Tests(name) = owner {
             let here: BTreeSet<&'static str> = held_in_package(name)
                 .intersection(&holds)
                 .copied()
@@ -3242,6 +3243,21 @@ mod tests {
             [run(&["jobs-infrastructure"], &["rabbitmq"])],
             "a listed file that holds only the tests of an integration that lists it calls for \
              what it did"
+        );
+
+        let helper = select_holding(
+            "server/tests/support/database.rs",
+            format!(
+                "pub fn connect() {{}}\n\nmod postgres {{\n    #[test]\n    {}\n    \
+                 fn connects() {{}}\n}}\n",
+                ignored("needs DATABASE_URL"),
+            ),
+        );
+        assert_eq!(
+            helper.runs,
+            [run(&["server"], &["binary", "postgres"])],
+            "a file of tests that the binary lists runs the binary's tests, and those that it \
+             holds"
         );
     }
 
