@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-14 |
-| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Product or service | Bento, the Rust API framework: its first release (0.1.0) |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
@@ -14,7 +14,7 @@
 
 ## Scope and responsible owners
 
-The template at `c615b15`, with every adapter; it holds no one's data until a project deploys it. **Subjects:** account holders, anyone whose address is entered at sign-up, people named in files or free text, and every caller, by IP address. **Purposes:** accounts, authorization, the examples, account emails, jobs, operations. **Jurisdictions:** unknown. **Owners:** the Maintainer for the code and this record; the project for its deployment and obligations, and for naming who determines them. **Out of scope:** clients, processors' handling, backups.
+Bento at `c615b15`, with every adapter; it holds no one's data until a project deploys it. **Subjects:** account holders, anyone whose address is entered at sign-up, people named in files or free text, and every caller, by IP address. **Purposes:** accounts, authorization, the examples, account emails, jobs, operations. **Jurisdictions:** unknown. **Owners:** the Maintainer for the code and this record; the project for its deployment and obligations, and for naming who determines them. **Out of scope:** clients, processors' handling, backups.
 
 ## Data inventory
 
@@ -36,7 +36,7 @@ Database readers see every table; "No API" means only they do.
 | Rollouts: up to 1,000 user ids, a share, who changed it, when | Admins; `bento set-rollout` | Features for chosen users | `features.rollouts` | `admin`; `support` reads | None | Until replaced; rows kept | Replacing the list |
 | Role assignments: user id, role, time | Admins; `bento grant-role`, and `seed` in development | Authorization | `access.role_assignments` | The user, own roles; `admin` | None | Until revoked | Revoked, or its role deleted |
 | Records of changes to who may do what, and of other admin actions: the actor's kind and id, the action, the URNs of the resource and of what it was linked to, the principal's id, the time | Every write to policies, roles, groups and what they are given; creating or deleting a service account, and creating or revoking its secrets; setting a feature's rollout, deleting a user, and retrying or deleting a dead job ([ADR 0049](../adr/0049-record-every-admin-action.md)); cancelling another user's order, with its customer's id, and deleting another user's file, with its owner's id ([ADR 0054](../adr/0054-record-what-someone-does-to-another-users-data.md)); the built-ins' install at startup; `bento grant-role`, `attach-policy`, `detach-policy`, `set-rollout`, and `dead-jobs retry` and `delete`; erasing a deleted user, for the roles, groups and policies it takes away | Answering who gave or took away a permission, and when ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). A URN holds a role's, group's or policy's name, which admins choose; a policy's name may be an email address | `access.changes`, `identity.changes`, `features.changes`, `users.changes`, `jobs.changes`, `orders.changes`, `files.changes`; a copy in the logs, the `change recorded` event | `admin` (`GET /api/v1/access/changes`, `GET /api/v1/identity/changes`, and every module's in `GET /api/v1/audit/changes`) | Log backends, through the event | Kept for good, beyond the user's and the resource's deletion ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)); the logs' copy per backend | None: the database refuses it ([ADR 0046](../adr/0046-refuse-edits-to-records-of-changes.md)) |
-| Jobs and dead jobs: kind, payload, tries, errors, times, the `traceparent` and `tracestate` of the request that queued it, and for a job unique by a key, the key's SHA-256 hash, never the key. A payload holds a file key (`files:DeleteContent`), an email's id in the outbox (`notifications:SendEmail`), a deleted user's id (`files:EraseOwnerFiles`), with a time (`files:EraseOwnerFilesUntil`), their id, their address and who deleted them (`users:EraseUserData`), or a user's or service account's id, the ids of the sessions or the client secret whose access tokens it lists as revoked, and when their entries end (`identity:ListRevokedTokens`). No template job is unique by a key; a project's key may be built from a personal value, which its hash can be matched against ([ADR 0086](../adr/0086-let-a-job-be-unique-by-a-key.md)) | Use cases | Background work | `jobs.jobs` or the broker; `jobs.dead_jobs`; `jobs.unique_keys`, for the hashes, whatever the queue | `admin` reads dead jobs; `bento dead-jobs show` prints one, payload included, where a platform may keep it as a log | SQS or RabbitMQ, if chosen | Until done; dead jobs until deleted or retried, or `JOBS_DEAD_RETENTION_DAYS` (90) after they died, except an erasure's, kept until deleted or retried; a key's hash until its job ends, or, if nothing released it, until a dispatch with the same kind and key takes it over; brokers per their settings | The worker; an admin; the sweeper |
+| Jobs and dead jobs: kind, payload, tries, errors, times, the `traceparent` and `tracestate` of the request that queued it, and for a job unique by a key, the key's SHA-256 hash, never the key. A payload holds a file key (`files:DeleteContent`), an email's id in the outbox (`notifications:SendEmail`), a deleted user's id (`files:EraseOwnerFiles`), with a time (`files:EraseOwnerFilesUntil`), their id, their address and who deleted them (`users:EraseUserData`), or a user's or service account's id, the ids of the sessions or the client secret whose access tokens it lists as revoked, and when their entries end (`identity:ListRevokedTokens`). No job of Bento's is unique by a key; a project's key may be built from a personal value, which its hash can be matched against ([ADR 0086](../adr/0086-let-a-job-be-unique-by-a-key.md)) | Use cases | Background work | `jobs.jobs` or the broker; `jobs.dead_jobs`; `jobs.unique_keys`, for the hashes, whatever the queue | `admin` reads dead jobs; `bento dead-jobs show` prints one, payload included, where a platform may keep it as a log | SQS or RabbitMQ, if chosen | Until done; dead jobs until deleted or retried, or `JOBS_DEAD_RETENTION_DAYS` (90) after they died, except an erasure's, kept until deleted or retried; a key's hash until its job ends, or, if nothing released it, until a dispatch with the same kind and key takes it over; brokers per their settings | The worker; an admin; the sweeper |
 | Cache: `customer-exists:<user id>` | Orders | Saving a lookup | Redis or Valkey, with `CACHE_URL` | Cache operators | The cache's host | 10 minutes | Expiry |
 | Cache: `read-your-writes:<principal id>`, a user's or a service account's | Each request of a signed-in caller that may have written, where a module reads a replica | Sending their next reads to the writers, so that their lists show what they wrote ([ADR 0087](../adr/0087-send-a-callers-reads-to-the-writers-after-they-write.md)) | Redis or Valkey, on `CACHE_URL`'s writer; each instance's memory without it | Cache operators | The cache's host | `DATABASE_READ_YOUR_WRITES_SECS`, 5 seconds by default | Expiry |
 | Caller's IP address | Connection, or `APP_CLIENT_IP_HEADER` | `request:SourceIp` policies; limits on attempts and on requests | Memory, per request; not logged | None | None | The request | Not kept |
@@ -73,7 +73,7 @@ Deleting a user also erases each category above that holds their id or address, 
 
 **Behind an identity provider that brings in a company's own.** While the company's would still sign the user in, block them at yours instead of deleting them there first. Deleted there, they come back as a new user ([guide](../guides/use-an-identity-provider.md#when-someone-leaves-a-company)).
 
-**Backups and copies.** None in the template; a project's backups and replicas copy every table, and a restore brings deleted data back. Sent emails and telemetry stay where they went. **Expectations:** account emails only; no analytics or marketing.
+**Backups and copies.** None in Bento; a project's backups and replicas copy every table, and a restore brings deleted data back. Sent emails and telemetry stay where they went. **Expectations:** account emails only; no analytics or marketing.
 
 ## Data minimization and telemetry
 
@@ -87,7 +87,7 @@ Deleting a user also erases each category above that holds their id or address, 
 | Requirement or question | Source or responsible advice | Owner | Decision | Verification |
 |---|---|---|---|---|
 | Laws and roles; legal basis; processor agreements and transfers ([email guide](../guides/send-email.md) lists EU endpoints); notice and choices; breaches; special categories and children's data | The project's legal advice | The project | Pending | Its records, agreements, notice, procedures |
-| Retention for each table and backend | The [roadmap](roadmap.md) | The project; the Maintainer for a template job | Decided by #37 for tokens, emails and dead jobs: deleted 30, 30 and 90 days after they stopped being needed, periods that each project sets ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)), except an erasure's dead job, kept until an admin acts ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Pending for the project's own tables and backends | `the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed`, `a_dead_erasure_waits_for_an_admin_however_long`, and the deletion checks of each port's contract |
+| Retention for each table and backend | The [roadmap](roadmap.md) | The project; the Maintainer for a job of Bento's | Decided by #37 for tokens, emails and dead jobs: deleted 30, 30 and 90 days after they stopped being needed, periods that each project sets ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)), except an erasure's dead job, kept until an admin acts ([ADR 0042](../adr/0042-erase-a-user-in-every-module.md)). Pending for the project's own tables and backends | `the_sweep_deletes_each_kind_of_row_once_its_retention_period_has_passed`, `a_dead_erasure_waits_for_an_admin_however_long`, and the deletion checks of each port's contract |
 | Requests from people: access, correction, export, deletion | Legal advice | The project; the Maintainer for tooling | Deletion: an admin deletes the user, and every module erases them (#47, [ADR 0042](../adr/0042-erase-a-user-in-every-module.md)); the project decides who asks, how the request is checked, and what it must keep. Access, correction and export: pending | Deletion: `a_deleted_user_leaves_nothing_behind_in_any_module`, and each module's contract checks of erasure, in Postgres too. Others: a tested procedure |
 | Whether sent emails keep their bodies | [THR-06](threat-model.md), [KI-04](known-issues.md) | Maintainer | Decided by #32: they do not | `a_body_is_kept_only_until_the_email_is_sent_or_given_up` |
 | Email tracking, which routes link tokens through the provider | Provider settings | The project | Pending | Those settings |
@@ -98,7 +98,7 @@ Passed in CI run 47364609118 ([test report](test-report.md)): `files_are_private
 
 ## Data used by engineering assistants
 
-Coding agents build the template ([AI-assisted delivery](ai-assisted-delivery.md)) from a repository with no real data; their providers and settings are an open question for the Maintainer.
+Coding agents build Bento ([AI-assisted delivery](ai-assisted-delivery.md)) from a repository with no real data; their providers and settings are an open question for the Maintainer.
 
 ## Evaluation data lifecycle
 
@@ -110,11 +110,11 @@ N/A beyond the telemetry above: tests use discarded fixtures.
 
 ## Incident evidence and breach assessment
 
-N/A: no real data ([SECURITY.md](../../SECURITY.md) covers template flaws); each project owns this.
+N/A: no real data ([SECURITY.md](../../SECURITY.md) covers flaws in Bento); each project owns this.
 
 ## Operational privacy records
 
-N/A: the template keeps none. A deletion is logged with the user's id and the id of the admin who asked, never the address; a project that must record the requests it answered keeps that record itself.
+N/A: Bento keeps none. A deletion is logged with the user's id and the id of the admin who asked, never the address; a project that must record the requests it answered keeps that record itself.
 
 ## Data acquired through a transaction
 

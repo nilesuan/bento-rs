@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-17 |
-| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Product or service | Bento, the Rust API framework: its first release (0.1.0) |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
@@ -18,7 +18,7 @@ None of these procedures, written from the code at `c615b15`, has been exercised
 
 RB-01 to RB-10 follow, each with its trigger. RB-07 is urgent, and so are RB-06 when every email fails, and RB-10. RB-01, RB-02 and RB-09 are planned, and RB-03 and RB-04 only diagnose.
 
-The commands are for 0.3.0 on Docker. In development, use `cargo run -p server -- <command>`. C-SERVE, C-WORK and C-CLI are the [C4 model](c4.md)'s `bento serve`, `bento work` and one-off commands. No alerts ship ([observability plan](observability-plan.md)). For a suspected security incident, start with [Cybersecurity procedure selection](#cybersecurity-procedure-selection). The owner is the project's operator, and the Maintainer in the template. Backup: Unknown.
+The commands are for 0.3.0 on Docker. In development, use `cargo run -p server -- <command>`. C-SERVE, C-WORK and C-CLI are the [C4 model](c4.md)'s `bento serve`, `bento work` and one-off commands. No alerts ship ([observability plan](observability-plan.md)). For a suspected security incident, start with [Cybersecurity procedure selection](#cybersecurity-procedure-selection). The owner is the project's operator, and the Maintainer in Bento's own repository. Backup: Unknown.
 
 ## Prerequisites and safety boundaries
 
@@ -227,7 +227,7 @@ The other direction, which is also the way back, is the same the other way round
 ## Roll back or escalate
 
 - Each procedure says how to undo it. Deployments follow [Failure and recovery](build-and-deployment.md#failure-and-recovery). There are no down migrations, a restored backup loses later writes, and sent emails, deletions and revocations are final.
-- Escalate on a stop condition, a recovery past the project's limit, or a suspected security incident, to the project's on-call: both Unknown. Template defects go to the Maintainer, and vulnerabilities through [SECURITY.md](../../SECURITY.md).
+- Escalate on a stop condition, a recovery past the project's limit, or a suspected security incident, to the project's on-call: both Unknown. Defects of Bento itself go to its Maintainer, and vulnerabilities through [SECURITY.md](../../SECURITY.md).
 - Give a timeline, the image and its commit, setting names but never values, request and trace IDs, and log lines and query results without bodies or tokens.
 
 ## Verify recovery
@@ -236,7 +236,7 @@ RB-03 on every instance is the check: the probes, sign-in and the one list of ch
 
 ## Communication and follow-up
 
-- The template has no incident process: a project links its own. Record each change with its time, and after each use update the exercise record and any step that differed.
+- Bento has no incident process: a project links its own. Record each change with its time, and after each use update the exercise record and any step that differed.
 - **Findings, open for the Maintainer:**
   - a failed email is never sent again, not even by a retry of its dead job ([`send_email.rs`](../../modules/notifications/application/src/send_email.rs), [ADR 0103](../adr/0103-send-email-through-jobs.md)). Since #204, one whose sender the provider refuses fails only after a day ([ADR 0102](../adr/0102-keep-emails-while-the-provider-refuses-the-sender.md));
   - nothing ends every session at once: a new `AUTH_JWT_SECRET` leaves refresh tokens working ([`config.rs`](../../shared/platform/src/config.rs#L440-L442)).
