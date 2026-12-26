@@ -258,7 +258,7 @@ mod tests {
 
     use async_trait::async_trait;
     use jobs_domain::{ClaimedJob, DeadJob, DeadJobRepository, JobId, JobQueue, QueuedJob};
-    use kernel::{Change, Page, PageRequest, SystemClock, Timestamp, testing::TracedErrors};
+    use kernel::{Change, Page, PageRequest, SystemClock, Timestamp};
     use notifications_domain::{
         Claim, DeliveryHold, Notification, NotificationId, NotificationRepository,
     };
@@ -267,11 +267,10 @@ mod tests {
         InMemoryMetricExporter, SdkMeterProvider,
         data::{AggregatedMetrics, MetricData},
     };
-    use tracing_subscriber::{filter::LevelFilter, fmt, layer::SubscriberExt};
     use uuid::Uuid;
 
     use super::*;
-    use crate::testing::Log;
+    use crate::testing::logged;
 
     /// What a [`Store`] does when it is asked how much it holds.
     #[derive(Clone, Copy)]
@@ -566,24 +565,6 @@ mod tests {
             .into_iter()
             .map(|(name, value)| (name.to_owned(), value))
             .collect()
-    }
-
-    /// Keeps what this thread logs until the guard drops.
-    fn logged() -> (Log, tracing::subscriber::DefaultGuard) {
-        // The test binary's own subscriber first. While tracing knows of one
-        // only, it asks that one alone whether to log an event that a thread
-        // reaches first, and keeps the answer, which a test beside this one
-        // could make a no.
-        drop(TracedErrors::start());
-        let log = Log::default();
-        let lines = log.clone();
-        let layer = fmt::layer()
-            .with_ansi(false)
-            .with_writer(move || lines.clone());
-        let subscriber = tracing_subscriber::registry()
-            .with(LevelFilter::INFO)
-            .with(layer);
-        (log, tracing::subscriber::set_default(subscriber))
     }
 
     #[tokio::test(flavor = "multi_thread")]

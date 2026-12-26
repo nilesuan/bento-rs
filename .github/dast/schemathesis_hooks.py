@@ -3,11 +3,11 @@
 Loaded through SCHEMATHESIS_HOOKS, they add:
 
 - `server_failure`, the one check the workflow runs: a 5xx, or a GraphQL
-  error that the server marks as its own failure, INTERNAL_SERVER_ERROR
-  (shared/web/src/error.rs). Schemathesis' own `not_a_server_error` counts
-  as the server's every error that names a field: a missing record
-  (NOT_FOUND), a refused attempt (TOO_MANY_REQUESTS), or an argument that
-  async-graphql refuses. Those are answers, not failures.
+  error that the server marks as its own failure (`_is_the_servers`).
+  Schemathesis' own `not_a_server_error` counts as the server's every error
+  that names a field: a missing record (NOT_FOUND), a refused attempt
+  (TOO_MANY_REQUESTS), or an argument that async-graphql refuses. Those are
+  answers, not failures.
 - values for the schema's JSON scalar, the policy document of `putPolicy`,
   which Schemathesis cannot make by itself.
 """
@@ -16,6 +16,15 @@ import graphql
 import schemathesis
 from hypothesis import strategies as st
 from schemathesis.graphql import nodes
+
+
+def _is_the_servers(extensions):
+    """Whether the server is what failed, as `is_the_servers` says in
+    framework/src/graphql_telemetry.rs."""
+    code = extensions.get("code")
+    if code == "ANSWER_LEFT_OUT":
+        return extensions.get("cause") == "request.at_capacity"
+    return code in ("INTERNAL_SERVER_ERROR", "SERVICE_UNAVAILABLE")
 
 
 @schemathesis.check
@@ -30,7 +39,7 @@ def server_failure(ctx, response, case):
     errors = payload.get("errors") if isinstance(payload, dict) else None
     for error in errors if isinstance(errors, list) else []:
         extensions = error.get("extensions") if isinstance(error, dict) else None
-        if isinstance(extensions, dict) and extensions.get("code") == "INTERNAL_SERVER_ERROR":
+        if isinstance(extensions, dict) and _is_the_servers(extensions):
             raise AssertionError(f"The server failed: {error.get('message')}")
 
 

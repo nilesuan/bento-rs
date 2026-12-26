@@ -5,11 +5,13 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use kernel::Feature;
+use kernel::{Feature, testing::TracedErrors};
 use platform::{
     config::{Config, ConfigError},
     telemetry::Service,
 };
+use tracing::subscriber::{DefaultGuard, set_default};
+use tracing_subscriber::{filter::LevelFilter, fmt, layer::SubscriberExt as _};
 use utoipa_axum::router::OpenApiRouter;
 
 use crate::{Bento, Host, Manifest, Module, NoFields, Parts};
@@ -76,4 +78,22 @@ impl io::Write for Log {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// Keeps what this thread logs until the guard drops.
+pub fn logged() -> (Log, DefaultGuard) {
+    // The test binary's own subscriber first. While tracing knows of one
+    // only, it asks that one alone whether to log an event that a thread
+    // reaches first, and keeps the answer, which a test beside this one
+    // could make a no.
+    drop(TracedErrors::start());
+    let log = Log::default();
+    let lines = log.clone();
+    let layer = fmt::layer()
+        .with_ansi(false)
+        .with_writer(move || lines.clone());
+    let subscriber = tracing_subscriber::registry()
+        .with(LevelFilter::INFO)
+        .with(layer);
+    (log, set_default(subscriber))
 }

@@ -24,7 +24,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0001](0001-modular-monolith.md) | Ship a modular monolith | accepted; amended by 0014 and 0134 |
 | [0002](0002-layers-as-crates.md) | Clean-architecture layers are crates, and a test enforces the rule | accepted; amended by 0082 |
 | [0003](0003-modules-communicate-through-contracts.md) | Modules communicate through contracts and consumer-owned ports | superseded by 0014 |
-| [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted |
+| [0004](0004-rest-and-graphql-share-use-cases.md) | REST and GraphQL are thin adapters over the same use cases | accepted; amended by 0154 |
 | [0005](0005-postgres-schema-per-module.md) | PostgreSQL with sqlx, one schema per module | accepted; amended by 0027, 0028, 0055 and 0088 |
 | [0006](0006-one-error-model.md) | One error model with stable codes | accepted; extended by 0011 and 0038, amended by 0034 |
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 |
@@ -85,7 +85,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0062](0062-fuzz-the-parsers-of-untrusted-text.md) | Fuzz the parsers of untrusted text, with cargo-fuzz and ClusterFuzzLite | accepted; amended by 0095 and 0141 |
 | [0063](0063-refuse-indexing-slicing-and-panic-outside-tests.md) | Refuse indexing, slicing and `panic!` outside tests | accepted |
 | [0064](0064-run-codeqls-extended-query-suite.md) | Run CodeQL's extended query suite | accepted |
-| [0065](0065-test-the-running-server-from-outside.md) | Test the running server from outside: Schemathesis, graphql-cop, ZAP and Nuclei | accepted; amended by 0076 and 0141 |
+| [0065](0065-test-the-running-server-from-outside.md) | Test the running server from outside: Schemathesis, graphql-cop, ZAP and Nuclei | accepted; amended by 0076, 0141 and 0154 |
 | [0066](0066-rescan-the-released-image-and-mains-crates-every-week.md) | Rescan the released image and `main`'s crates every week | accepted |
 | [0067](0067-check-the-code-for-forbidden-patterns-with-ast-grep.md) | Check the code for the patterns that the rules forbid, with ast-grep | accepted; amended by 0107, 0120 and 0125 |
 | [0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md) | Record what each CI job connects to, with Harden-Runner | accepted; amended by 0070 |
@@ -129,7 +129,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0106](0106-generate-modules-and-use-cases-from-templates.md) | Generate modules and use cases from templates, with `cargo xtask` | accepted; amended by 0143 |
 | [0107](0107-refuse-stds-own-io-in-inner-layers.md) | Refuse std's own I/O in inner layers, with an ast-grep rule | accepted |
 | [0110](0110-promise-the-names-of-spans-metrics-and-attributes.md) | Promise the names of spans, metrics and attributes, and name each process | accepted |
-| [0111](0111-give-each-graphql-operation-a-span-and-a-duration.md) | Give each GraphQL operation a span and a duration of its own, which say why a failed one failed | accepted |
+| [0111](0111-give-each-graphql-operation-a-span-and-a-duration.md) | Give each GraphQL operation a span and a duration of its own, which say why a failed one failed | accepted; amended by 0154 |
 | [0112](0112-measure-the-backlogs-of-jobs-and-of-email.md) | Measure the backlogs of jobs and of email, from every process that runs or queues them | accepted |
 | [0113](0113-size-each-database-pool-and-run-behind-a-pooler.md) | Size each database pool by its own variable, and let a connection pooler stand in front of Postgres | accepted; amended by 0125 and 0136 |
 | [0114](0114-give-each-checkout-its-own-build-folder.md) | Give each checkout its own build folder, copy compiled dependencies between them with `cargo xtask copy-dependencies`, and trim the dependencies' debug info to line tables | accepted; amended by 0161 |
@@ -168,7 +168,8 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0150](0150-store-uploads-as-they-arrive-a-limited-number-at-once.md) | Store uploads as they arrive, a limited number at once, and a quarter of them for one caller (amends 0011 and 0097) | accepted |
 | [0151](0151-send-downloads-as-the-store-gives-them-a-limited-number-at-once.md) | Send downloads as the store gives them, a limited number at once, and ask S3 for a range at a time (amends 0011 and 0148) | accepted |
 | [0152](0152-count-a-connection-until-its-client-has-its-answers.md) | Count a connection until its client has taken its answers, and have the kernel hold 256 KiB of them at most, so that what it holds for clients that do not take them has a limit (amends 0098, 0147 and 0149) | accepted; amended by 0153 |
-| [0153](0153-hold-little-of-what-the-server-has-not-read.md) | Hold 256 KiB at most of what a client has sent and the server has not read, and some 64 KiB in each of hyper's buffers, so that what a connection takes has a limit both ways (amends 0098, 0149 and 0152) | accepted |
+| [0153](0153-hold-little-of-what-the-server-has-not-read.md) | Hold 256 KiB at most of what a client has sent and the server has not read, and some 64 KiB in each of hyper's buffers, so that what a connection takes has a limit both ways (amends 0098, 0149 and 0152) | accepted; amended by 0154 |
+| [0154](0154-limit-what-large-answers-take.md) | Limit what large answers take: 8 MiB for those to a GraphQL request while they are put together, 100 errors from the checks of an operation, and for what all answers take past 64 KiB each, 32 MiB while GraphQL puts them together and 32 until their clients have taken them, a quarter of each for one caller (amends 0004, 0065, 0111 and 0153) | accepted |
 | [0155](0155-let-users-change-their-own-password-by-a-default-policy.md) | Let signed-in users change their own password, by a default policy that an admin can take away (amends 0026, 0033, 0038, 0074, 0093, 0133 and 0137) | accepted |
 | [0156](0156-let-install-action-fall-back-to-nothing.md) | Let `taiki-e/install-action` fall back to nothing, in every step, and check it (amends 0045) | accepted; amended by 0158 |
 | [0157](0157-let-scorecard-skip-an-accepted-advisory-until-a-date.md) | Let Scorecard skip an advisory that the maintainer accepts, until a date (amends 0060) | accepted |

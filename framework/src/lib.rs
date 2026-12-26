@@ -33,6 +33,7 @@ mod graphql_telemetry;
 mod health;
 mod invoked_as;
 mod jobs;
+mod large_answers;
 mod module;
 mod modules;
 mod observability;

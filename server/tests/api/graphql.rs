@@ -748,6 +748,98 @@ async fn a_request_asks_for_up_to_fifty_fields_of_query_and_mutation() {
     );
 }
 
+/// Each item of a list has every field that is asked of it, under each of the
+/// names that it is asked for by: the second answer would hold hundreds of
+/// thousands of values, for a query of 13 KB.
+#[tokio::test]
+async fn an_operation_whose_answer_would_take_too_much_memory_fails() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("root@example.com").await;
+    let documents = |names: usize| {
+        let named: String = (0..names).map(|i| format!("d{i}: document ")).collect();
+        format!("{{ policies {{ {named} }} }}")
+    };
+
+    let some = app.graphql_as(&admin, &documents(10), json!({})).await;
+    let many = app.graphql_as(&admin, &documents(900), json!({})).await;
+
+    assert_eq!(some["errors"], Value::Null);
+    let last = &some["data"]["policies"][0]["d9"];
+    assert!(last["Statement"].is_array(), "{last}");
+    assert_eq!(many["data"], Value::Null);
+    let errors = many["errors"].as_array().expect("there is one");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["path"], json!(["policies"]));
+    let error = &errors[0]["extensions"];
+    assert_eq!(error["code"], "BAD_USER_INPUT");
+    assert_eq!(error["reason"], "graphql.answer_too_large");
+}
+
+/// Its caller has to know, or would make it again.
+#[tokio::test]
+async fn a_change_whose_answer_is_too_large_is_saved_and_said_to_be() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("root@example.com").await;
+    let resource = format!("urn:bento::access:policy/{}", "x".repeat(16_000));
+    let statement =
+        json!({ "Effect": "Allow", "Action": "access:GetPolicy", "Resource": resource });
+    let named: String = (0..600).map(|i| format!("d{i}: document ")).collect();
+    let mutation = format!(
+        r#"mutation($document: JSON!) {{
+            a: putPolicy(name: "a", input: {{ document: $document }}) {{ {named} }}
+            b: putPolicy(name: "b", input: {{ document: $document }}) {{ name }}
+        }}"#
+    );
+
+    let document = json!({ "document": { "Statement": statement } });
+    let answer = app.graphql_as(&admin, &mutation, document).await;
+
+    let errors = answer["errors"].as_array().expect("there are two");
+    assert_eq!(errors.len(), 2);
+    for (error, path, reason, status) in [
+        (&errors[0], "a", "graphql.answer_left_out", StatusCode::OK),
+        (
+            &errors[1],
+            "b",
+            "graphql.answer_too_large",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        assert_eq!(error["path"], json!([path]));
+        assert_eq!(error["extensions"]["reason"], reason);
+        let policy = format!("/api/v1/policies/{path}");
+        assert_eq!(app.get_as(&admin, &policy).await.status, status, "{path}");
+    }
+    let cause = &errors[0]["extensions"]["cause"];
+    assert_eq!(cause, "graphql.answer_too_large");
+}
+
+/// Then its caller may send it again, for less.
+#[tokio::test]
+async fn a_change_that_asks_for_too_large_an_answer_is_not_made() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("root@example.com").await;
+    let names = |i| format!("{}{i}: name ", "n".repeat(1000));
+    let names: String = (0..40).map(names).collect();
+    let spreads = "...F ".repeat(200);
+    let put = format!(
+        r#"mutation($document: JSON!) {{
+            putPolicy(name: "a", input: {{ document: $document }}) {{ {spreads} }}
+        }}
+        fragment F on Policy {{ {names} }}"#
+    );
+    let statement = json!({ "Effect": "Allow", "Action": "access:GetPolicy", "Resource": "*" });
+    let document = json!({ "document": { "Statement": statement } });
+    let batch = json!([{ "query": "{ __typename }" }, { "query": put, "variables": document }]);
+
+    let refused = app.post_as(&admin, "/graphql", batch).await;
+
+    assert_eq!(refused.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(refused.body["code"], "graphql.answer_too_large");
+    let policy = app.get_as(&admin, "/api/v1/policies/a").await;
+    assert_eq!(policy.status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn a_body_over_64_kib_is_refused_unread() {
     let app = TestApp::in_memory().await;

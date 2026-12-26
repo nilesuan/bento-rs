@@ -28,7 +28,7 @@ use async_graphql::{
         Extension, ExtensionContext, ExtensionFactory, NextExecute, NextPrepareRequest,
         NextRequest, NextResolve, ResolveInfo,
     },
-    parser::types::{ExecutableDocument, OperationType},
+    parser::types::{ExecutableDocument, OperationDefinition, OperationType},
 };
 use opentelemetry::{
     KeyValue,
@@ -180,16 +180,15 @@ struct Operation {
 impl Operation {
     /// The operation that `request` asks for, whose span begins now.
     fn of(request: &mut Request) -> Self {
-        let wanted = request.operation_name.clone();
-        // `read_operations` has parsed it, or found that it does not parse.
-        let document = if request.data.contains_key(&TypeId::of::<DoesNotParse>()) {
-            None
-        } else {
-            request.parsed_query().ok()
-        };
-        let (name, ty) = document
-            .and_then(|document| operation(document, wanted.as_deref()))
-            .unzip();
+        let named = operation_of(request).map(|(_, name, operation)| {
+            let ty = match operation.ty {
+                OperationType::Query => "query",
+                OperationType::Mutation => "mutation",
+                OperationType::Subscription => "subscription",
+            };
+            (name, ty)
+        });
+        let (name, ty) = named.unzip();
         let span = tracing::info_span!(
             "operation",
             otel.name = ty.unwrap_or("GraphQL Operation"),
@@ -206,45 +205,56 @@ impl Operation {
     }
 }
 
-/// The name and the type of the operation of `document` that async-graphql
-/// runs: the one called `wanted`, or, when the request names none, the only
-/// one there is. `None` where it refuses to choose.
-fn operation<'a>(
-    document: &'a ExecutableDocument,
-    wanted: Option<&str>,
-) -> Option<(Option<&'a Name>, &'static str)> {
+/// The operation of `request`'s document that async-graphql runs, with its
+/// name: the one that the request names, or else the only one there is. `None`
+/// where it refuses to choose, or the query does not parse.
+pub fn operation_of(
+    request: &mut Request,
+) -> Option<(&ExecutableDocument, Option<&Name>, &OperationDefinition)> {
+    // `read_operations` has parsed it, or found that it does not parse.
+    if request.data.contains_key(&TypeId::of::<DoesNotParse>()) {
+        return None;
+    }
+    let wanted = request.operation_name.clone();
+    let document = request.parsed_query().ok()?;
     let mut operations = document.operations.iter();
     let (name, operation) = match wanted {
         Some(wanted) => {
-            operations.find(|(name, _)| name.is_some_and(|name| name.as_str() == wanted))?
+            operations.find(|(name, _)| name.is_some_and(|name| *name.as_str() == *wanted))?
         }
         None if operations.len() == 1 => operations.next()?,
         None => return None,
     };
-    let ty = match operation.node.ty {
-        OperationType::Query => "query",
-        OperationType::Mutation => "mutation",
-        OperationType::Subscription => "subscription",
-    };
-    Some((name, ty))
+    Some((document, name, &operation.node))
 }
 
 /// Why an operation that answered `errors` failed, if it has any: the code
 /// of its error, as `web::graphql_error` puts it in `extensions.reason`, or
 /// `_OTHER`, OpenTelemetry's word for an error without a name, for one that
 /// async-graphql makes, such as for a query that does not parse or asks for
-/// a field that no type has. Its fields may fail apart: what the server
-/// failed at counts before what the caller got wrong, or else the first
-/// error.
+/// a field that no type has. Its fields may fail apart: what the server failed
+/// at counts before what the caller got wrong, or else the first error.
 fn failure(errors: &[ServerError]) -> Option<&str> {
     let servers = errors.iter().find(|error| is_the_servers(error));
     let error = servers.or(errors.first())?;
-    Some(extension(error, "reason").unwrap_or("_OTHER"))
+    // The server may have had no room for it, or its caller asked for too much.
+    let cause = is_left_out(error).then(|| extension(error, "cause"));
+    let code = cause.flatten().or_else(|| extension(error, "reason"));
+    Some(code.unwrap_or("_OTHER"))
 }
 
 /// Whether the server is what failed: over REST, a 5xx.
 fn is_the_servers(error: &ServerError) -> bool {
-    extension(error, "code") == Some("INTERNAL_SERVER_ERROR")
+    if is_left_out(error) {
+        return extension(error, "cause") == Some("request.at_capacity");
+    }
+    let code = extension(error, "code");
+    matches!(code, Some("INTERNAL_SERVER_ERROR" | "SERVICE_UNAVAILABLE"))
+}
+
+/// Whether its mutation ran, and only the answer to that is left out.
+fn is_left_out(error: &ServerError) -> bool {
+    extension(error, "code") == Some("ANSWER_LEFT_OUT")
 }
 
 /// The text that `error`'s extensions give `key`.
@@ -259,7 +269,7 @@ fn extension<'a>(error: &'a ServerError, key: &str) -> Option<&'a str> {
 mod tests {
     use std::time::Duration;
 
-    use async_graphql::{EmptySubscription, Object, Schema};
+    use async_graphql::{EmptySubscription, Error, ErrorExtensions as _, Object, Schema};
     use kernel::{Actor, AppError};
     use opentelemetry::{
         metrics::MeterProvider as _,
@@ -431,6 +441,23 @@ mod tests {
             Err(disk_full())
         }
 
+        /// As one whose answer finds no room.
+        async fn full(&self) -> async_graphql::Result<Option<bool>> {
+            Err(no_answer("SERVICE_UNAVAILABLE", "request.at_capacity"))
+        }
+
+        /// As a mutation that ran, and whose answer is left out.
+        async fn left_out(&self, cause: String) -> async_graphql::Result<Option<bool>> {
+            let error = no_answer("ANSWER_LEFT_OUT", "graphql.answer_left_out");
+            Err(error.extend_with(|_, more| more.set("cause", cause)))
+        }
+
+        /// What a project's own error calls its cause may be any text.
+        async fn late(&self) -> async_graphql::Result<Option<bool>> {
+            let error = no_answer("CONFLICT", "shop.late");
+            Err(error.extend_with(|_, more| more.set("cause", "request.at_capacity")))
+        }
+
         /// Fails too, but async-graphql answers `null` for it, and hands its
         /// error to the operation alone.
         async fn broken_inside(&self) -> Option<async_graphql::Result<bool>> {
@@ -454,6 +481,14 @@ mod tests {
         async fn remove(&self) -> async_graphql::Result<bool> {
             Err(not_found())
         }
+    }
+
+    /// As `large_answers` makes it.
+    fn no_answer(code: &str, reason: &str) -> async_graphql::Error {
+        Error::new("no room").extend_with(|_, more| {
+            more.set("code", code);
+            more.set("reason", reason);
+        })
     }
 
     fn disk_full() -> async_graphql::Error {
@@ -552,6 +587,18 @@ mod tests {
             ("{ missing }", "tests.not_found", false),
             ("{ broken }", "internal", true),
             ("{ brokenInside }", "internal", true),
+            ("{ full }", "request.at_capacity", true),
+            (
+                r#"{ leftOut(cause: "request.at_capacity") }"#,
+                "request.at_capacity",
+                true,
+            ),
+            (
+                r#"{ leftOut(cause: "graphql.answer_too_large") }"#,
+                "graphql.answer_too_large",
+                false,
+            ),
+            ("{ late }", "shop.late", false),
             // What the caller got wrong does not hide what the server did.
             ("{ missing broken }", "internal", true),
             // async-graphql's own errors have no code.
@@ -583,7 +630,7 @@ mod tests {
                     .events
                     .iter()
                     .any(|event| event.name == "internal error"),
-                by_the_server,
+                code == "internal",
                 "{query}: {:?}",
                 operation.events
             );
