@@ -142,6 +142,14 @@ pub struct HttpConfig {
     ///
     /// [GHSA-xqv5-5mvh-x7qw]: https://github.com/nilesuan/bento-rs/security/advisories/GHSA-xqv5-5mvh-x7qw
     pub header_read_timeout: Option<Duration>,
+    /// How long `serve` waits for a client that takes nothing of its answer
+    /// before it closes the connection (`APP_WRITE_TIMEOUT_SECS`, 60 by
+    /// default; `0` turns it off). A client that reads slowly is served to
+    /// the end, however long that takes, if it takes about 200 KB in that
+    /// time, or about 2 MiB once it has read fast ([ADR 0147]).
+    ///
+    /// [ADR 0147]: ../../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
+    pub write_timeout: Option<Duration>,
     /// The most connections `serve` serves at once
     /// (`APP_MAX_CONNECTIONS`, 1024 by default): once it holds this many, it
     /// stops accepting new ones until one ends, so a flood of slow or idle
@@ -1068,12 +1076,8 @@ impl Config {
                 request_timeout: Duration::from_secs(
                     env.parse_or("APP_REQUEST_TIMEOUT_SECS", "30")?,
                 ),
-                header_read_timeout: match env
-                    .parse_or::<u64>("APP_HEADER_READ_TIMEOUT_SECS", "30")?
-                {
-                    0 => None,
-                    secs => Some(Duration::from_secs(secs)),
-                },
+                header_read_timeout: env.seconds_or_off("APP_HEADER_READ_TIMEOUT_SECS", "30")?,
+                write_timeout: env.seconds_or_off("APP_WRITE_TIMEOUT_SECS", "60")?,
                 max_connections: {
                     let value: NonZeroUsize = env.parse_or("APP_MAX_CONNECTIONS", "1024")?;
                     // `framework` caps connections with a
@@ -1859,6 +1863,16 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
             .transpose()
     }
 
+    /// A time limit in whole seconds, or `default`; `0` turns it off.
+    fn seconds_or_off(
+        &self,
+        name: &'static str,
+        default: &str,
+    ) -> Result<Option<Duration>, ConfigError> {
+        let seconds = self.parse_or(name, default)?;
+        Ok((seconds > 0).then(|| Duration::from_secs(seconds)))
+    }
+
     /// A retention period: a whole number of days, from 1 to
     /// [`MAX_RETENTION_DAYS`], or `default`.
     fn days(&self, name: &'static str, default: &str) -> Result<Duration, ConfigError> {
@@ -2312,6 +2326,7 @@ mod tests {
             config.http.header_read_timeout,
             Some(Duration::from_secs(30))
         );
+        assert_eq!(config.http.write_timeout, Some(Duration::from_secs(60)));
         assert_eq!(config.http.max_connections.get(), 1024);
         assert_eq!(config.http.web_url, "http://localhost:3000");
         assert_eq!(config.http.client_ip_header, None);
@@ -2884,6 +2899,17 @@ mod tests {
                 .starts_with("invalid value \"-1\" for APP_SHUTDOWN_DELAY_SECS"),
             "{bad_delay}"
         );
+    }
+
+    #[test]
+    fn the_write_timeout_is_set_or_turned_off() {
+        let limit = |value| {
+            let set = [DATABASE, SECRET, ("APP_WRITE_TIMEOUT_SECS", value)];
+            config(&set).unwrap().http.write_timeout
+        };
+
+        assert_eq!(limit("7"), Some(Duration::from_secs(7)));
+        assert_eq!(limit("0"), None);
     }
 
     #[test]

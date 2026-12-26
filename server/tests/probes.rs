@@ -17,6 +17,8 @@ mod database;
 mod http;
 
 use std::{
+    io::Write as _,
+    net::TcpStream,
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     thread,
@@ -327,8 +329,15 @@ mod binary {
         assert_eq!(get(port, "/api/v1/users/me", deadline), Some(404));
         assert_eq!(get(port, "/graphql", deadline), Some(404));
 
+        // Nobody needs a probe's answer once the workers have ended, so half a
+        // request holds up nothing, though its client has 30 seconds to send
+        // the rest.
+        let mut half = TcpStream::connect(("127.0.0.1", port)).expect("connects");
+        half.write_all(b"GET /health/live HTTP/1.1\r\n")
+            .expect("writes half a request");
+        thread::sleep(Duration::from_millis(100));
         work.terminate();
-        let status = work.exit(deadline);
+        let status = work.exit(Instant::now() + Duration::from_secs(20));
         assert!(status.success(), "{status}");
     }
 
