@@ -48,6 +48,7 @@ mod set_rollout;
 #[cfg(test)]
 mod testing;
 mod time_limit;
+mod timed_writes;
 
 pub use app::App;
 pub use attempts::check_attempt_script;

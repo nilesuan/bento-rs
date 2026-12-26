@@ -703,10 +703,7 @@ async fn work(modules: &Modules, resources: Arc<Resources>, config: &Config) -> 
         // deadline and a connection cap, rather than the bare `axum::serve`
         // that left it open to the same slow-connection denial of service
         // ([GHSA-xqv5-5mvh-x7qw], [ADR 0098], [ADR 0123]).
-        let limits = ConnectionLimits {
-            header_read_timeout: config.http.header_read_timeout,
-            max_connections: config.http.max_connections,
-        };
+        let limits = ConnectionLimits::from(&config.http);
         tokio::spawn(crate::serve(
             listener,
             health.router(),
@@ -898,10 +895,7 @@ async fn serve(
     tracing::info!(%addr, "listening");
 
     let delay = config.http.shutdown_delay;
-    let limits = ConnectionLimits {
-        header_read_timeout: config.http.header_read_timeout,
-        max_connections: config.http.max_connections,
-    };
+    let limits = ConnectionLimits::from(&config.http);
     // Unlike `axum::serve`, this gives hyper a timer and a header-read
     // timeout, so a connection that sends its headers slowly or not at all is
     // dropped, and caps how many connections are served at once

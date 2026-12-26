@@ -2041,6 +2041,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2 0.11.3",
+ "socket2",
  "sqlx",
  "tokio",
  "tokio-util",

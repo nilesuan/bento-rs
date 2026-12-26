@@ -67,6 +67,9 @@ utoipa.workspace = true
 utoipa-axum.workspace = true
 uuid.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2.workspace = true
+
 [dev-dependencies]
 base64.workspace = true
 # `channel`: a request body that never ends, to run out the request's time.

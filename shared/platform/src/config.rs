@@ -142,6 +142,11 @@ pub struct HttpConfig {
     ///
     /// [GHSA-xqv5-5mvh-x7qw]: https://github.com/nilesuan/bento-rs/security/advisories/GHSA-xqv5-5mvh-x7qw
     pub header_read_timeout: Option<Duration>,
+    /// How long `serve` waits for a client that takes nothing of its answer
+    /// before it closes the connection (`APP_WRITE_TIMEOUT_SECS`, 60 by
+    /// default; `0` turns it off). A client that takes some of it now and
+    /// then is served to the end, however long that takes.
+    pub write_timeout: Option<Duration>,
     /// The most connections `serve` serves at once
     /// (`APP_MAX_CONNECTIONS`, 1024 by default): once it holds this many, it
     /// stops accepting new ones until one ends, so a flood of slow or idle
@@ -1056,12 +1061,8 @@ impl Config {
                 request_timeout: Duration::from_secs(
                     env.parse_or("APP_REQUEST_TIMEOUT_SECS", "30")?,
                 ),
-                header_read_timeout: match env
-                    .parse_or::<u64>("APP_HEADER_READ_TIMEOUT_SECS", "30")?
-                {
-                    0 => None,
-                    secs => Some(Duration::from_secs(secs)),
-                },
+                header_read_timeout: env.seconds_or_off("APP_HEADER_READ_TIMEOUT_SECS", "30")?,
+                write_timeout: env.seconds_or_off("APP_WRITE_TIMEOUT_SECS", "60")?,
                 max_connections: {
                     let value: NonZeroUsize = env.parse_or("APP_MAX_CONNECTIONS", "1024")?;
                     // `framework` caps connections with a
@@ -1847,6 +1848,16 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
             .transpose()
     }
 
+    /// A time limit in whole seconds, or `default`; `0` turns it off.
+    fn seconds_or_off(
+        &self,
+        name: &'static str,
+        default: &str,
+    ) -> Result<Option<Duration>, ConfigError> {
+        let seconds = self.parse_or(name, default)?;
+        Ok((seconds > 0).then(|| Duration::from_secs(seconds)))
+    }
+
     /// A retention period: a whole number of days, from 1 to
     /// [`MAX_RETENTION_DAYS`], or `default`.
     fn days(&self, name: &'static str, default: &str) -> Result<Duration, ConfigError> {
@@ -2284,6 +2295,7 @@ mod tests {
             config.http.header_read_timeout,
             Some(Duration::from_secs(30))
         );
+        assert_eq!(config.http.write_timeout, Some(Duration::from_secs(60)));
         assert_eq!(config.http.max_connections.get(), 1024);
         assert_eq!(config.http.web_url, "http://localhost:3000");
         assert_eq!(config.http.client_ip_header, None);
@@ -2857,20 +2869,28 @@ mod tests {
     }
 
     #[test]
-    fn the_header_read_timeout_and_connection_cap_are_set_or_turned_off() {
+    fn a_connections_timeouts_and_the_connection_cap_are_set_or_turned_off() {
         let set = config(&[
             DATABASE,
             SECRET,
             ("APP_HEADER_READ_TIMEOUT_SECS", "5"),
+            ("APP_WRITE_TIMEOUT_SECS", "7"),
             ("APP_MAX_CONNECTIONS", "64"),
         ])
         .unwrap();
         assert_eq!(set.http.header_read_timeout, Some(Duration::from_secs(5)));
+        assert_eq!(set.http.write_timeout, Some(Duration::from_secs(7)));
         assert_eq!(set.http.max_connections.get(), 64);
 
-        // 0 turns the header-read timeout off.
-        let off = config(&[DATABASE, SECRET, ("APP_HEADER_READ_TIMEOUT_SECS", "0")]).unwrap();
-        assert_eq!(off.http.header_read_timeout, None);
+        // 0 turns each timeout off, and leaves the other as it is.
+        let no_header_timeout =
+            config(&[DATABASE, SECRET, ("APP_HEADER_READ_TIMEOUT_SECS", "0")]).unwrap();
+        assert_eq!(no_header_timeout.http.header_read_timeout, None);
+        assert!(no_header_timeout.http.write_timeout.is_some());
+        let no_write_timeout =
+            config(&[DATABASE, SECRET, ("APP_WRITE_TIMEOUT_SECS", "0")]).unwrap();
+        assert_eq!(no_write_timeout.http.write_timeout, None);
+        assert!(no_write_timeout.http.header_read_timeout.is_some());
 
         // The connection cap must be a positive number: 0 and other
         // non-positive values are refused rather than blocking every
