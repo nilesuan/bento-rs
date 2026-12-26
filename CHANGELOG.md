@@ -93,6 +93,10 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
   A project takes `modules/files/application/src/erase_owner.rs`, the comments in `modules/files/domain/src/jobs.rs`, and the three checks of `enqueued_at` in `modules/jobs/infrastructure/tests/contract.rs`, which a queue of its own must pass too. One made from 0.1.0 or 0.2.0 first takes the entry for #279 in [0.3.0's section](#030---2026-12-25), which brings the job that carries a time. Until every worker runs the fix, leave a dead one: nothing sweeps it. Then check, as [RB-05](docs/product/runbook.md#rb-05-handle-dead-jobs) step 5 says, that the user had not enrolled again before it was queued.
 
+- **The tag of a line of releases, such as `0.3`, can no longer go back to an older patch** ([KI-57](docs/product/known-issues.md#known-issues), [ADR 0145](docs/adr/0145-run-one-release-at-a-time.md), which amends [ADR 0030](docs/adr/0030-pin-scan-and-sign-the-image.md)): releases of two tags ran at once, and one that stood still between reading which patch is the newest and moving the line's tag, while a newer patch was released, moved the tag back. None of Bento's own tags did: each of its lines has had one release. Releases now run one at a time, and each waits for the one before it.
+
+  A project takes the `concurrency` of `.github/workflows/release.yml`, and the entry for that file in `.github/actionlint.yaml`. A release of a commit from before that runs the commit's own workflow, which does not wait, and which no other waits for: run one only while no other release runs, and start no other until it has ended.
+
 - **The outbox's check of a send that stalls no longer fails on a slow machine**: `a_send_that_outlives_its_claim_keeps_other_workers_away` claimed an email for 200 ms, then held it for a send. The outbox refuses that once the claim has ended, so the check failed whenever the two took longer. Its claim now lasts for 5 minutes, and the other workers ask with a clock on which it has ended.
 
   The outbox itself does not change. A project copies the check into its own `modules/notifications/infrastructure/tests/contract.rs`.

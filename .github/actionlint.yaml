@@ -6,6 +6,12 @@ paths:
       # (https://github.blog/changelog/2026-05-07-github-actions-concurrency-groups-now-allow-larger-queues),
       # after actionlint 1.7.12, its newest release, which does not know it.
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/release.yml:
+    ignore:
+      # `queue: max` in `concurrency` is GitHub's since 2026-05-07
+      # (https://github.blog/changelog/2026-05-07-github-actions-concurrency-groups-now-allow-larger-queues),
+      # after actionlint 1.7.12, its newest release, which does not know it.
+      - 'unexpected key "queue" for "concurrency" section'
   .github/workflows/scorecard.yml:
     ignore:
       # `cache-mode` is GitHub's since September 2026
