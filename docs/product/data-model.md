@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-11 |
-| Product or service | bento-rs, the Rust API template: its first release (0.1.0) |
+| Product or service | Bento, the Rust API framework: its first release (0.1.0) |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
@@ -16,7 +16,7 @@
 
 This document records what bento-rs stores, and the rules that its SQL does not show. The design is in [architecture.md](../architecture.md#data).
 
-- **Owners.** Each module owns its schema and the migration history in it (rule 4 of [AGENTS.md](../../AGENTS.md#rules)). The maintainer owns the template's schemas. A project made from the template owns its data and this document: it adds its own tables, removes what this document says about the modules it drops, and makes the decisions listed under [Lifecycle and recovery](#lifecycle-and-recovery).
+- **Owners.** Each module owns its schema and the migration history in it (rule 4 of [AGENTS.md](../../AGENTS.md#rules)). The maintainer owns the schemas of Bento's modules. A project built on Bento owns its data and this document: it adds its own tables, removes what this document says about the modules it drops, and makes the decisions listed under [Lifecycle and recovery](#lifecycle-and-recovery).
 - **Placement.** Every schema is in the central database (`DATABASE_URL`), unless its module has its own (`<MODULE>_DATABASE_URL`): [`config.rs`](../../shared/platform/src/config.rs).
 - **Other stores**, out of scope here: the cache (only orders uses it, for 10 minutes); file contents, in the blob store ([files](../architecture.md#files)); jobs, in SQS or RabbitMQ if `JOBS_QUEUE` says so. Email and identity providers and telemetry backends keep copies ([privacy](privacy.md)).
 
@@ -119,7 +119,7 @@ The migrations hold every type, null rule, check and index: users ([1](../../mod
 - **Never deleted, but with their user:** users, orders, credentials, identity links, a notification while it is pending, a user's place in rollouts, and, behind an identity provider, the tokens that the built-in accounts left. **Never deleted:** a key in `jobs.unique_keys` that nothing released, unless a dispatch of its kind with that key takes it over and that job ends; rollouts, records of changes, which are kept for good by design, a deleted user's id in them included ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)), and which the database refuses to delete ([ADR 0046](../adr/0046-refuse-edits-to-records-of-changes.md)), migration history, the schemas of removed modules, and file contents that a failure orphaned.
 - **Correction:** no API changes a user, an order's total or a file's name. A correction is SQL that keeps values the domain accepts, since most adapters check rows as they read them. A record of changes is never corrected: the database refuses ([ADR 0046](../adr/0046-refuse-edits-to-records-of-changes.md)).
 - **Erasure:** `DELETE /api/v1/users/{id}`, by admins. The account goes at once, with a record of who deleted it ([ADR 0049](../adr/0049-record-every-admin-action.md)); a `users:EraseUserData` job erases the rest: by user id in identity, access, orders, files and rollouts; in the outbox, by the account an email is about, and by address for one about no account. It runs at once and again two minutes later, with the default timeouts, for what requests still running wrote, and each pass is tried again until every module has erased its part. A dead one keeps the user's id and address in its payload until an admin retries or deletes it, however long that takes: the sweep passes over it ([privacy](privacy.md)). The files' contents in the blob store go by jobs of the files module's own, which the erasure queues and does not wait for: a `files:DeleteContent` job for each file, and, past 100 files, a `files:EraseOwnerFilesUntil` job for each next 100 that were created until the pass, `files:EraseOwnerFiles` before #279 ([ADR 0094](../adr/0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md)). The erasure can end while they wait; one that dies, after its 10 tries, leaves the content, or the files it had left, until an admin retries it, and a dead `files:DeleteContent` job is swept `JOBS_DEAD_RETENTION_DAYS` after it died, which leaves its content for good ([ADR 0039](../adr/0039-delete-rows-past-their-retention-period.md)): watch the dead jobs of all these kinds ([RB-05](runbook.md#rb-05-handle-dead-jobs)). The records of changes in access and identity hold users' ids, as actor, principal and in URNs, and are kept for good, a deleted user's included: they name no one without the users table ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). Taking away the user's roles, groups and policies adds one, by the system: `users:DeleteUser` on the user.
-- **Backup and restore:** none in the template; Postgres, the blob store and a broker would be backed up apart. A restore can leave records without content (download answers 500) or content without records. It brings back old passwords, and used or revoked refresh tokens until they expire; it resends notifications and reruns jobs done since the backup, which handlers must survive. The cache is not restored.
+- **Backup and restore:** none in Bento; Postgres, the blob store and a broker would be backed up apart. A restore can leave records without content (download answers 500) or content without records. It brings back old passwords, and used or revoked refresh tokens until they expire; it resends notifications and reruns jobs done since the backup, which handlers must survive. The cache is not restored.
 
 **Each project decides:** backups, and how a restore is tested; recovery objectives ([NFR-15](nonfunctional-requirements.md)); how long tokens, notifications, dead jobs and its own data are kept (for the first three, `AUTH_TOKEN_RETENTION_DAYS`, `MAIL_RETENTION_DAYS` and `JOBS_DEAD_RETENTION_DAYS`); what of a person's data it must keep when erasing them, and who may ask; whether migrations run at start or as a deploy step, and what a migration keeps working for the version before; database logins, TLS and encryption at rest; which modules get their own database or read a replica.
 
@@ -149,7 +149,7 @@ Each is tracked: 1 as [KI-04](known-issues.md), 2 as [DEBT-07](tech-debt.md), 3 
 
 ## Dataset authority and correction
 
-N/A: the template ships schemas but no dataset. Each schema is the only copy of its module's data, except file contents and a provider's accounts; correction is under [Lifecycle and recovery](#lifecycle-and-recovery).
+N/A: Bento ships schemas but no dataset. Each schema is the only copy of its module's data, except file contents and a provider's accounts; correction is under [Lifecycle and recovery](#lifecycle-and-recovery).
 
 ## Schema and consumer coexistence
 

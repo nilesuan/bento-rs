@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Document ID | DOC-08 |
-| Product or service | bento-rs, the Rust API template: its first release (0.1.0), 0.2.0 and 0.3.0 |
+| Product or service | Bento, the Rust API framework: its first release (0.1.0), 0.2.0 and 0.3.0 |
 | Owner | Maintainer |
 | Reviewers | Maintainer, in pull request review |
 | Status | Draft |
@@ -14,7 +14,7 @@
 
 ## Goal and boundaries
 
-- **Intended outcome and release scope:** release 0.1.0, the template with every capability in the [PRD](prd.md), on `main`. Then 0.2.0, as the maintainer decided on 2026-12-15: the fixes for the five vulnerabilities of 0.1.0 ([KI-27](known-issues.md#ki-27-five-vulnerabilities-of-010)), with every change merged into `main` since 0.1.0, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28's weaknesses still open then. Then 0.3.0, as the maintainer decided on 2026-12-24: every change merged into `main` since 0.2.0, with the fixes of KI-29 and KI-31 to KI-44 ([known issues](known-issues.md#known-issues)).
+- **Intended outcome and release scope:** release 0.1.0, with every capability in the [PRD](prd.md), on `main`. Then 0.2.0, as the maintainer decided on 2026-12-15: the fixes for the five vulnerabilities of 0.1.0 ([KI-27](known-issues.md#ki-27-five-vulnerabilities-of-010)), with every change merged into `main` since 0.1.0, and on 2026-12-16 that it waits for the fixes of KI-08, KI-17, KI-26 and KI-28's weaknesses still open then. Then 0.3.0, as the maintainer decided on 2026-12-24: every change merged into `main` since 0.2.0, with the fixes of KI-29 and KI-31 to KI-44 ([known issues](known-issues.md#known-issues)).
 - **Invariants that must remain true at every merge:**
   - every CI check passes;
   - no module depends on another, and no inner layer on a framework;
@@ -31,7 +31,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 
 | Step | Deliverable | Owner | Dependency | Estimate and confidence | Acceptance evidence |
 |---|---|---|---|---|---|
-| 0 | Initial template: modules, layers, REST and GraphQL, users and orders, AGENTS.md (`main`, `0b2231d`) | Maintainer | None | Done | On `main` |
+| 0 | The first commit: modules, layers, REST and GraphQL, users and orders, AGENTS.md (`main`, `0b2231d`) | Maintainer | None | Done | On `main` |
 | 1 | #1 identity, access and notifications | Maintainer | Step 0 | Merged, 2026-12-05 | CI on the pull request |
 | 2 | #2 files, local or S3 | Maintainer | #1 | Merged, 2026-12-05 | CI on the pull request |
 | 3 | #3 a database and cache per module, when needed | Maintainer | #2 | Merged, 2026-12-05 | CI on the pull request |
@@ -97,7 +97,7 @@ Each pull request of the stack is based on the one before it, so each holds ever
 | Release 0.1.0 | The stack is reviewed and merged in order; the release gates below pass on `main` | A `v0.1.0` tag, a GitHub release and a dated section in the [changelog](../../CHANGELOG.md) | Reached on 2026-12-11 | Maintainer |
 | Release 0.2.0 | KI-27's fixes on `main`, #150, #175 and #182 merged, and the fixes of KI-08, KI-17, KI-26 and KI-28; the release gates below pass on the release commit | A `v0.2.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#020---2026-12-23), and the five advisories marked as patched in 0.2.0 | Reached on 2026-12-23 | Maintainer |
 | Release 0.3.0 | The release gates below pass on the release commit | A `v0.3.0` tag, a GitHub release, a dated section in the [changelog](../../CHANGELOG.md#030---2026-12-25), and the advisories of what it fixes, published | Reached on 2026-12-25 | Maintainer |
-| The first project | 0.1.0 released | A repository created from the template that builds and passes CI | Not set | Maintainer |
+| The first project | 0.1.0 released | A project built on Bento that compiles and passes CI | Not set | Maintainer |
 
 ## Capacity and budget
 
