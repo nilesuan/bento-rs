@@ -26,6 +26,9 @@ use xtask::{
     workspace_root,
 };
 
+/// The workflow that asks xtask on each push, as the pushed branch has it.
+const COMMIT: &str = ".github/workflows/commit.yml";
+
 /// The workflow that asks xtask whatever the change touches: it reports, and
 /// no check waits for it (ADR 0069).
 const REPORTS: &str = "mutants.yml";
@@ -77,8 +80,12 @@ struct Asking {
     workflow: String,
     /// Whether a pull request starts the workflow, on its merge.
     merges: bool,
+    /// The keys of its job, and its own.
+    keys: [BTreeSet<String>; 2],
     /// The actions that its job runs.
     actions: Vec<String>,
+    /// Whether its job checks out the whole history.
+    whole: bool,
     /// The step's `env:`, as written.
     env: BTreeMap<String, String>,
     script: String,
@@ -112,20 +119,20 @@ fn asking() -> Vec<Asking> {
     let mut found = Vec::new();
     for (name, text) in workflows.iter().filter(|(name, _)| *name != REPORTS) {
         let lines: Vec<&str> = text.lines().collect();
-        let mut asks = text.lines().filter(|line| asks(line)).count();
+        let mut asked = 0;
         for (at, line) in lines.iter().enumerate() {
             if line.trim() != "run: |" {
                 continue;
             }
             let script = block(&lines, at);
-            let of_these = script.lines().filter(|line| self::asks(line)).count();
-            if of_these > 0 {
-                asks -= of_these;
+            if asks(&script) > 0 {
+                asked += asks(&script);
                 found.push(read(name, text, &lines, at, script));
             }
         }
         assert_eq!(
-            asks, 0,
+            asks(text),
+            asked,
             "{name} asks xtask where this test does not look: ask in a script that starts with \
              `run: |` (ADR 0141)."
         );
@@ -139,43 +146,71 @@ fn asking() -> Vec<Asking> {
     found
 }
 
-/// Whether `line` runs `cargo xtask affected`, however it is written.
-fn asks(line: &str) -> bool {
-    let line = line.trim_start();
-    !line.starts_with('#') && line.contains("xtask") && line.contains("affected")
+/// How often `text` runs `cargo xtask affected`, on one line or over more.
+fn asks(text: &str) -> usize {
+    let words: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .flat_map(str::split_whitespace)
+        .filter(|word| !matches!(*word, "\\" | "--"))
+        .collect();
+    words
+        .windows(2)
+        .filter(|pair| pair[0].ends_with("xtask") && pair[1].starts_with("affected"))
+        .count()
 }
 
 fn read(workflow: &str, text: &str, lines: &[&str], run: usize, script: String) -> Asking {
-    let keys = indentation(lines[run]);
     let above = |at: usize, indented: usize| {
         (0..at)
             .rev()
             .find(|&above| !lines[above].trim().is_empty() && indentation(lines[above]) < indented)
     };
-    let step = above(run, keys).expect("the step's first line");
+    // Where what starts on line `at` ends: at the next line that is indented
+    // less than `indented`.
+    let ends = |at: usize, indented: usize| {
+        (at + 1..lines.len())
+            .find(|&at| !lines[at].trim().is_empty() && indentation(lines[at]) < indented)
+            .unwrap_or(lines.len())
+    };
+    let step = above(run, indentation(lines[run])).expect("the step's first line");
     let steps = above(step, indentation(lines[step])).expect("`steps:`");
     let job = above(steps, indentation(lines[steps])).expect("the job's name");
-    let job_ends = (job + 1..lines.len())
-        .find(|&at| {
-            !lines[at].trim().is_empty() && indentation(lines[at]) <= indentation(lines[job])
-        })
-        .unwrap_or(lines.len());
-    let env = (step..run)
-        .find(|&at| lines[at].trim() == "env:")
-        .map(|at| block(lines, at))
-        .unwrap_or_default();
+    let job: Vec<_> = lines[job + 1..ends(job, indentation(lines[steps]))]
+        .iter()
+        .filter_map(|line| entry(line))
+        .collect();
+    let step: Vec<_> = lines[step..ends(run, indentation(lines[run]))]
+        .iter()
+        .filter_map(|line| entry(line))
+        .collect();
+    let keys = |entries: &[(usize, &str, &str)], line: usize| {
+        entries
+            .iter()
+            .filter(|(column, ..)| *column == indentation(lines[line]))
+            .map(|(_, key, _)| (*key).to_owned())
+            .collect()
+    };
+    // The variables come after `env:`, up to the next key of the step.
+    let env = step
+        .iter()
+        .skip_while(|(_, key, _)| *key != "env")
+        .skip(1)
+        .take_while(|(column, ..)| *column > indentation(lines[run]));
     Asking {
         workflow: workflow.to_owned(),
         merges: lines.iter().any(|line| line.trim() == "pull_request:"),
-        actions: lines[job..job_ends]
+        keys: [keys(&job, steps), keys(&step, run)],
+        actions: job
             .iter()
-            .filter_map(|line| line.trim_start_matches([' ', '-']).strip_prefix("uses: "))
-            .map(str::to_owned)
+            .filter(|(_, key, _)| *key == "uses")
+            .map(|(.., action)| (*action).to_owned())
             .collect(),
+        whole: job
+            .iter()
+            .any(|(_, key, value)| *key == "fetch-depth" && *value == "0"),
         env: env
-            .lines()
-            .filter_map(|line| line.split_once(": "))
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .map(|(_, name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect(),
         script,
         read: text
@@ -190,6 +225,20 @@ fn read(workflow: &str, text: &str, lines: &[&str], run: usize, script: String) 
     }
 }
 
+/// The column, the key and the value of `line`, if it holds a key: past the
+/// `- ` of a step, and without quotes.
+fn entry(line: &str) -> Option<(usize, &str, &str)> {
+    let text = line.trim_start();
+    let (dash, text) = text.strip_prefix("- ").map_or((0, text), |text| (2, text));
+    let (key, value) = text.split_once(':').filter(|_| !text.starts_with('#'))?;
+    let quotes = ['"', '\'', ' '];
+    Some((
+        indentation(line) + dash,
+        key.trim_matches(quotes),
+        value.trim_matches(quotes),
+    ))
+}
+
 /// The lines below line `at` that are indented further, without the
 /// indentation of the first.
 fn block(lines: &[&str], at: usize) -> String {
@@ -201,7 +250,7 @@ fn block(lines: &[&str], at: usize) -> String {
         .collect()
 }
 
-/// How far the keys of `line` are from its start: past the `- ` of a step.
+/// How many blanks `line` starts with.
 fn indentation(line: &str) -> usize {
     line.len() - line.trim_start().len()
 }
@@ -258,8 +307,10 @@ impl Repository {
     /// checks it out: the branch itself on a push, and on a pull request its
     /// merge, which was made before the last of these. The pull request goes
     /// into `main`, or into a branch that changes `below`, which its own
-    /// starts from.
+    /// starts from. `main` has this repository's `commit.yml` from the start,
+    /// or, if that is `newer`, since the branch left it with an older one.
     fn of(step: &Asking, below: Option<&str>, change: &str, newer: &str) -> Self {
+        let commit = workflows().remove("commit.yml").expect("commit.yml");
         let this = Self(TempDir::new().expect("a folder"));
         this.write(
             "bin/cargo",
@@ -272,6 +323,8 @@ impl Repository {
             this.write(path, "as main has it\n");
         }
         this.write("main.txt", "");
+        let older = commit.replace(" target xtask)", " xtask)");
+        this.write(COMMIT, if newer == COMMIT { &older } else { &commit });
         this.commit("start");
         if let Some(path) = below {
             this.git(&["checkout", "--quiet", "-b", "below"]);
@@ -282,7 +335,14 @@ impl Repository {
         this.write(change, "as the change has it\n");
         this.commit("change");
         this.git(&["checkout", "--quiet", "main"]);
-        this.write(newer, "since the branch left main\n");
+        this.write(
+            newer,
+            if newer == COMMIT {
+                &commit
+            } else {
+                "since the branch left main\n"
+            },
+        );
         this.commit("main moves on");
         this.git(&["checkout", "--quiet", "-b", "newest"]);
         for path in NEWEST {
@@ -466,40 +526,42 @@ fn a_run_of_everything_asks_nothing() {
 fn a_change_that_cannot_be_compared_is_checked_by_everything() {
     for step in asking() {
         let repository = Repository::changing("server/src/main.rs", &step);
-        // It may fail as well: pull-request.yml's cannot compare main's
-        // workflows either.
-        repository.start(&step, &[("BASE", "refs/remotes/origin/gone")]);
-        let (outputs, asked) = repository.result();
-        assert_eq!(asked, None, "{}: xtask was asked", step.workflow);
-        assert_eq!(outputs, everything(&step), "{}", step.workflow);
+        is_checked_by_everything(&step, &repository, &[("BASE", "refs/remotes/origin/gone")]);
     }
 }
 
-/// A push asks as its branch's workflow does. In that of a branch that left
-/// `main` before a rule on who chooses, its own xtask still may.
+/// A push asks as its branch's `commit.yml` does. In that of a branch that
+/// left `main` before ADR 0141, the branch's own xtask may choose, or a cache.
 #[test]
-fn a_change_to_what_xtask_is_built_from_needs_mains_workflows() {
+fn a_branch_that_may_have_chosen_its_checks_is_refused() {
     let steps = asking();
-    let pushes = steps.iter().filter(|step| !step.merges);
-    for path in pushes.map(|step| format!(".github/workflows/{}", step.workflow)) {
-        for step in steps
-            .iter()
-            .filter(|step| step.workflow == "pull-request.yml")
-        {
-            let behind = Repository::of(step, None, "Cargo.lock", &path);
+    for step in steps
+        .iter()
+        .filter(|step| step.workflow == "pull-request.yml")
+    {
+        for change in ["Cargo.lock", "docs/xtask.md"] {
+            let behind = Repository::of(step, None, change, COMMIT);
             let output = behind.start(step, &[]);
-            assert!(!output.status.success(), "{path}: {output:?}");
+            assert!(!output.status.success(), "{change}: {output:?}");
             let says = String::from_utf8_lossy(&output.stdout);
-            assert!(says.contains("::error::"), "{path}: {output:?}");
+            assert!(says.contains("::error::"), "{change}: {output:?}");
+            assert_eq!(behind.result(), (Outputs::new(), None), "{change}");
             // Called from ci.yml, it checks a commit of main.
             let main = [("ALL", "true"), ("GITHUB_EVENT_NAME", "push")];
             is_checked_by_everything(step, &behind, &main);
-            // One that chooses nothing of its own may be behind.
-            Repository::of(step, None, "docs/xtask.md", &path).run(step, &[]);
-            // What a pull request itself changes there, its diff shows.
-            let own = Repository::of(step, Some("Cargo.lock"), &path, NEWER);
-            is_checked_by_everything(step, &own, &[]);
         }
+    }
+}
+
+/// GitHub keeps the checks of a pull request that is pointed at another
+/// branch, and starts no run. So one that was not into `main` must lack a
+/// check that the ruleset requires.
+#[test]
+fn only_a_pull_request_into_main_reports_the_check_that_is_required() {
+    let name = "What the pull request changes${{ github.base_ref && github.base_ref != \
+                github.event.repository.default_branch && ', into another branch' || '' }}";
+    if let Some(text) = workflows().get("pull-request.yml") {
+        assert!(text.contains(&format!("\n  changes:\n    name: {name}\n")));
     }
 }
 
@@ -520,21 +582,39 @@ fn no_workflow_takes_another_branch_for_main() {
 }
 
 /// A cache that an earlier push of the same branch saved could hold an xtask
-/// that says what that push's author wants.
+/// that says what that push's author wants. And where a job, or its step, does
+/// not run, or may fail, its outputs may be empty: each job that waits for
+/// them is then skipped, and counts as passed.
 #[test]
-fn the_job_that_asks_xtask_restores_nothing() {
+fn the_job_that_asks_xtask_always_runs_and_restores_nothing() {
     for step in asking() {
+        let workflow = &step.workflow;
         for action in &step.actions {
             assert!(
                 ["actions/checkout@", "dtolnay/rust-toolchain@"]
                     .iter()
                     .any(|known| action.starts_with(known)),
-                "{}: the job that asks xtask runs {action}. What it runs before must leave \
-                 nothing that a change could have written, such as a cache of what xtask is \
-                 compiled from (ADR 0141).",
-                step.workflow
+                "{workflow}: the job that asks xtask runs {action}. What it runs before must \
+                 leave nothing that a change could have written, such as a cache of what xtask is \
+                 compiled from (ADR 0141)."
             );
         }
-        assert!(!step.actions.is_empty(), "{}", step.workflow);
+        assert!(
+            step.whole,
+            "{workflow}: the job that asks xtask needs the whole history, `fetch-depth: 0`, to \
+             find where the change left main."
+        );
+        let known: [&[&str]; 2] = [
+            &["name", "outputs", "runs-on", "steps"],
+            &["env", "id", "name", "run"],
+        ];
+        for (keys, known) in step.keys.iter().zip(known) {
+            assert!(
+                keys.iter().map(String::as_str).eq(known.iter().copied()),
+                "{workflow}: the job that asks xtask, or its step, has the keys {keys:?} in place \
+                 of {known:?}. With an `if:` or a `continue-on-error:`, for one, its outputs may \
+                 be empty, and the jobs that wait for them skipped (ADR 0141)."
+            );
+        }
     }
 }

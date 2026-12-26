@@ -35,7 +35,7 @@ What CI runs with zizmor, ast-grep, Betterleaks and oasdiff, you can run too: [t
 - **Jobs with steps start with Harden-Runner** in audit mode, but those that ADRs 0068 and 0070 leave out.
 - **Give each token the least it needs.**
   - The workflow's token can only read (`contents: read`). A job that needs more asks for it in its own `permissions`, and so does `ci.yml`'s call of its workflow.
-  - Every job checks out with `persist-credentials: false`, so that no token is on disk while other code runs, and Workflow security fails on a checkout that does not set it ([ADR 0059](../docs/adr/0059-check-the-workflows-security-with-zizmor.md)).
+  - Every job checks out with `persist-credentials: false`, so that the job's token is not on disk while other code runs, and Workflow security fails on a checkout that does not set it ([ADR 0059](../docs/adr/0059-check-the-workflows-security-with-zizmor.md)).
 - **Give a new job of a workflow that `ci.yml` calls a name that no other workflow's job has, and make it a required check** of the `main` ruleset, bound to GitHub Actions. The ruleset requires checks by name, and a skipped job counts as passed, so a job of the same name elsewhere could stand in for one that failed.
 - **Each `run:` script passes shellcheck**, which the Workflow lint job runs. Split a list of arguments into an array with `read -ra`, and quote each variable.
 - **Never put an event's text in `run:` with `${{ … }}`.** A title or a branch name becomes code there. Pass it through `env:`, and quote it. Never run a pull request's code from `pull_request_target`.

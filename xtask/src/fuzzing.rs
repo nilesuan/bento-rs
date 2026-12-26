@@ -114,22 +114,13 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
         let raw: Vec<&str> = text.lines().collect();
         let lines = significant(&raw);
         let reviewed = runs_what_was_reviewed(&lines);
-        // The column of the key whose block scalar the lines below belong to,
-        // such as a `run: |` script: text, whatever they hold.
-        let mut scalar = None;
         for (at, line) in lines.iter().enumerate() {
-            if let Some(column) = scalar {
-                if line.indent > column {
-                    continue;
-                }
-                scalar = None;
+            if line.scalar {
+                continue;
             }
             let Some((key, value)) = entry(item(line.text)) else {
                 continue;
             };
-            if value.starts_with(['|', '>']) {
-                scalar = Some(key_column(*line));
-            }
             if key == SCRIPT {
                 match block(&raw, line, value, '|') {
                     Some(script) => scripts.push((path.clone(), line.number, script)),
@@ -428,21 +419,42 @@ struct Line<'a> {
     number: usize,
     indent: usize,
     text: &'a str,
+    /// Whether it belongs to a block scalar, such as a `run: |` script: text,
+    /// whatever it holds, and all of it, since a `#` there starts no comment.
+    scalar: bool,
 }
 
 fn significant<'a>(raw: &[&'a str]) -> Vec<Line<'a>> {
-    raw.iter()
-        .enumerate()
-        .filter_map(|(at, line)| {
-            let unindented = line.trim_start_matches(' ');
-            let text = workflows::uncommented(unindented).trim_end();
-            (!text.is_empty()).then_some(Line {
-                number: at + 1,
-                indent: line.len() - unindented.len(),
-                text,
-            })
-        })
-        .collect()
+    let mut found = Vec::new();
+    // The column of the key whose block scalar the lines below belong to.
+    let mut key: Option<usize> = None;
+    for (at, line) in raw.iter().enumerate() {
+        let unindented = line.trim_start_matches(' ');
+        let indent = line.len() - unindented.len();
+        let scalar = key.is_some_and(|column| indent > column);
+        let text = if scalar {
+            unindented
+        } else {
+            workflows::uncommented(unindented)
+        }
+        .trim_end();
+        if text.is_empty() {
+            continue;
+        }
+        let line = Line {
+            number: at + 1,
+            indent,
+            text,
+            scalar,
+        };
+        if !scalar {
+            key = entry(item(text))
+                .filter(|(_, value)| value.starts_with(['|', '>']))
+                .map(|_| key_column(line));
+        }
+        found.push(line);
+    }
+    found
 }
 
 /// `text` without the `- ` that starts an item of a list, and the blanks
@@ -459,13 +471,19 @@ fn key_column(line: Line) -> usize {
     line.indent + (line.text.len() - item(line.text).len())
 }
 
+/// Whether `line` starts an item of a list: `- …`.
+fn starts_an_item(line: Line) -> bool {
+    item(line.text).len() < line.text.len()
+}
+
 /// The key of `text`, a line of a block mapping, and what follows its
-/// colon, if the key is a plain name, as the workflows write theirs.
+/// colon, if the key is a plain name, in quotes or not.
 fn entry(text: &str) -> Option<(&str, &str)> {
     let (key, value) = match text.split_once(": ") {
         Some((key, value)) => (key, value.trim()),
         None => (text.strip_suffix(':')?, ""),
     };
+    let key = unquoted(key.trim_end());
     let plain = !key.is_empty()
         && key
             .chars()
@@ -501,36 +519,41 @@ fn keys_at(lines: &[Line], from: usize, column: usize) -> Vec<usize> {
         .collect()
 }
 
-/// The keys of the block mapping that is the value of the key on line
-/// `at`: the lines below it, as far as they are indented further, at the
-/// indentation of the first.
+/// The keys of the block mapping, or the items of the list, that is the
+/// value of the key on line `at`: the lines below it, as far as they are
+/// indented further, at the indentation of the first. A list among the keys
+/// may be no further indented than they are: its items are none of them.
 fn below(lines: &[Line], at: usize) -> Vec<usize> {
     let column = key_column(lines[at]);
     match lines.get(at + 1) {
-        Some(next) if next.indent > column => keys_at(lines, at + 1, next.indent),
+        Some(&next) if next.indent > column => keys_at(lines, at + 1, next.indent)
+            .into_iter()
+            .filter(|&at| starts_an_item(lines[at]) == starts_an_item(next))
+            .collect(),
         _ => Vec::new(),
     }
 }
 
 /// The line of the key whose value holds line `at`: the first line above
-/// it that is less indented.
+/// it that is less indented, or, for an item of a list, as far and no item.
 fn parent(lines: &[Line], at: usize) -> Option<usize> {
-    (0..at)
-        .rev()
-        .find(|&above| lines[above].indent < lines[at].indent)
+    let line = lines[at];
+    (0..at).rev().find(|&above| {
+        let above = lines[above];
+        above.indent < line.indent
+            || (above.indent == line.indent && starts_an_item(line) && !starts_an_item(above))
+    })
 }
 
 /// The line that starts the item of a list, `- …`, that holds the key on
 /// line `at`: that line itself, or the first line above it that is less
 /// indented, if it starts an item whose keys are where this one is.
 fn step_start(lines: &[Line], at: usize) -> Option<usize> {
-    if item(lines[at].text).len() < lines[at].text.len() {
+    if starts_an_item(lines[at]) {
         return Some(at);
     }
-    parent(lines, at).filter(|&dash| {
-        item(lines[dash].text).len() < lines[dash].text.len()
-            && key_column(lines[dash]) == lines[at].indent
-    })
+    parent(lines, at)
+        .filter(|&dash| starts_an_item(lines[dash]) && key_column(lines[dash]) == lines[at].indent)
 }
 
 /// The text of the block scalar that is `value`, on `line`, if it starts
@@ -801,6 +824,45 @@ mod tests {
         }
     }
 
+    /// The same workflow in other forms that YAML allows.
+    #[test]
+    fn a_token_is_seen_however_the_workflow_is_written() {
+        let clean = pull_request("on: pull_request", "      CFL_PLATFORM: standalone\n");
+        let given = clean.replace(
+            "      SANITIZER: address\n",
+            "      GITHUB: ${{ github.token }}\n",
+        );
+        // The steps as far indented as `steps:`, after one whose first key is
+        // `env:`, which is not the job's.
+        let unindented = |text: &str| {
+            let (job, steps) = text.split_once("    steps:\n").expect("the steps");
+            let steps: String = steps
+                .lines()
+                .map(|line| format!("{}\n", line.strip_prefix("  ").expect("indented")))
+                .collect();
+            format!("{job}    steps:\n    - env:\n        TOKEN: x\n      run: make\n{steps}")
+        };
+        let quoted = |text: &str| {
+            text.replace("    env:\n      ", "    \"env\":\n      ")
+                .replace("        uses: ", "        'uses' : ")
+        };
+        for (written, given) in [
+            (clean.clone(), given.clone()),
+            (unindented(&clean), unindented(&given)),
+            (quoted(&clean), quoted(&given)),
+            // A `#` starts a comment, but not in a block scalar.
+            (
+                clean.clone() + "          # No token.\n",
+                clean.clone() + "          SETTINGS: |\n            # ${{ secrets.KEY }}\n",
+            ),
+        ] {
+            assert_eq!(check_one(&written), Vec::<String>::new(), "{written}");
+            let found = check_one(&given);
+            assert_eq!(found.len(), 1, "{given}\n{found:?}");
+            assert!(found[0].contains("gives it a token."), "{given}\n{found:?}");
+        }
+    }
+
     #[test]
     fn an_alias_that_may_hold_a_token_is_refused_there() {
         let clean = pull_request("on: pull_request", "      CFL_PLATFORM: standalone\n");
@@ -895,6 +957,7 @@ mod tests {
             "on:\n  schedule:\n    - cron: \"17 3 * * *\"\n  workflow_dispatch:\n    inputs:\n      \
              mode:\n        type: string",
             "on:\n  - workflow_dispatch",
+            "\"on\": schedule",
         ] {
             let text = pull_request(reviewed, token);
             assert_eq!(check_one(&text), Vec::<String>::new(), "{text}");
@@ -907,7 +970,7 @@ mod tests {
             // What the check cannot read may be anything.
             "on: [schedule\n  , pull_request]",
             "on: *events",
-            "\"on\": schedule",
+            "on:\n- schedule",
             "on:",
         ] {
             let text = pull_request(any, token);

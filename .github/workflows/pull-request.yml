@@ -42,15 +42,16 @@ jobs:
   #
   # As in commit.yml, xtask is asked only while the change leaves all that
   # it is built from as main has it, and everything is checked otherwise;
-  # and the job restores no cache (ADR 0141). The change is what the pull
-  # request brings into main, whichever branch it is into: one that is
-  # pointed at main later keeps the checks that it has.
+  # and the job restores no cache (ADR 0141).
   #
   # The other jobs are skipped when they have nothing to check, and a
   # skipped job counts as passed. Require this job too, so that a pull
-  # request cannot merge when it fails.
+  # request cannot merge when it fails. Only one into main reports it under
+  # the name that is required: a pull request into another branch is checked
+  # as merged into that one, GitHub keeps its checks when it is pointed at
+  # main, and starts no run.
   changes:
-    name: What the pull request changes
+    name: What the pull request changes${{ github.base_ref && github.base_ref != github.event.repository.default_branch && ', into another branch' || '' }}
     runs-on: ubuntu-latest
     outputs:
       packages: ${{ steps.affected.outputs.packages }}
@@ -77,9 +78,9 @@ jobs:
       # and what it prints for everything to what xtask does
       # (xtask/tests/selector.rs).
       #
-      # A push is checked by the commit.yml that its branch has. So a pull
-      # request that changes what xtask is built from must have main's: in
-      # that of a branch that left main earlier, its own xtask may choose.
+      # A push is checked by the commit.yml that its branch has. In one from
+      # before ADR 0141, the branch's own xtask may choose, or a cache that
+      # the branch saved. So each pull request needs one with this list.
       - name: Find what the change calls for
         id: affected
         env:
@@ -87,6 +88,10 @@ jobs:
           BASE: refs/remotes/origin/${{ github.event.repository.default_branch }}
         run: |
           xtask=(.cargo .gitattributes Cargo.lock Cargo.toml rust-toolchain rust-toolchain.toml target xtask)
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] && ! git grep --quiet --fixed-strings "xtask=(${xtask[*]})" HEAD^2 -- .github/workflows/commit.yml; then
+            echo "::error::This branch's commit.yml does not say as main's does when xtask is asked, so the branch may have chosen the checks of its pushes. Merge main into the branch, and push it (ADR 0141)."
+            exit 1
+          fi
           if [ "$ALL" != true ] && git diff --quiet "$BASE...HEAD" -- "${xtask[@]}"; then
             cargo --locked xtask affected --base "$BASE" --github >> "$GITHUB_OUTPUT"
           else
@@ -103,10 +108,6 @@ jobs:
           --workspace|
           END_OF_RUNS
           END_OF_EVERYTHING
-            if [ "$GITHUB_EVENT_NAME" = pull_request ] && ! git diff --quiet "HEAD^2...$BASE" -- .github/workflows/commit.yml; then
-              echo "::error::main has changed commit.yml since this branch left it, so the branch's pushes ran the older one. Merge main into the branch, and push it."
-              exit 1
-            fi
           fi
 
   # The second layer of the pyramid: the tests that need a service, which
