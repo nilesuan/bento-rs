@@ -28,8 +28,13 @@ updates:
     directory: /.clusterfuzzlite
     schedule:
       interval: weekly
-    # Seven days, to wait out a release that turns out bad: nothing that
-    # ships is built in this image, so none of its fixes is urgent.
+    # gcr.io gives Dependabot no publication date, so this cooldown never
+    # applies: each pull request says so, and proposes the newest digest,
+    # which may be hours old. What stands in for the wait is the review of
+    # each one: the new image's build steps and environment, read against
+    # the old digest's, and the pull request's Fuzzing job. The key stays:
+    # it would apply if gcr.io gave a date, and zizmor reports an entry
+    # without one (ADR 0156).
     cooldown:
       default-days: 7
     commit-message:

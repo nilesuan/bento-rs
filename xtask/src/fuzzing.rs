@@ -84,6 +84,12 @@ pub const RUN_SCRIPT: &str = r#"-c "import os; exec(os.environ['STOP_AT_THE_LAST
 /// It reads each file that [`crate::workflows::check`] reads, and leaves to
 /// that check what cannot be read.
 pub fn check(root: &Path) -> Vec<String> {
+    problems(&read(root))
+}
+
+/// Each workflow under `root` that is a file the check can read: its path,
+/// relative to the root, and its text, in the order of their paths.
+pub(crate) fn read(root: &Path) -> Vec<(String, String)> {
     let dir = root.join(WORKFLOWS);
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
@@ -100,7 +106,7 @@ pub fn check(root: &Path) -> Vec<String> {
         })
         .collect();
     files.sort();
-    problems(&files)
+    files
 }
 
 /// What is wrong with the workflows `files`, each a path, relative to the
@@ -114,22 +120,8 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
         let raw: Vec<&str> = text.lines().collect();
         let lines = significant(&raw);
         let reviewed = runs_what_was_reviewed(&lines);
-        // The column of the key whose block scalar the lines below belong to,
-        // such as a `run: |` script: text, whatever they hold.
-        let mut scalar = None;
-        for (at, line) in lines.iter().enumerate() {
-            if let Some(column) = scalar {
-                if line.indent > column {
-                    continue;
-                }
-                scalar = None;
-            }
-            let Some((key, value)) = entry(item(line.text)) else {
-                continue;
-            };
-            if value.starts_with(['|', '>']) {
-                scalar = Some(key_column(*line));
-            }
+        for (at, key, value) in keys(&lines) {
+            let line = &lines[at];
             if key == SCRIPT {
                 match block(&raw, line, value, '|') {
                     Some(script) => scripts.push((path.clone(), line.number, script)),
@@ -331,7 +323,7 @@ fn runs_what_was_reviewed(lines: &[Line]) -> bool {
 }
 
 /// The line of the key `name`, if it is one of the keys on the lines `keys`.
-fn key(lines: &[Line], keys: &[usize], name: &str) -> Option<usize> {
+pub(crate) fn key(lines: &[Line], keys: &[usize], name: &str) -> Option<usize> {
     keys.iter()
         .copied()
         .find(|&at| entry(item(lines[at].text)).is_some_and(|(key, _)| key == name))
@@ -434,13 +426,13 @@ fn names_all_of_github(text: &str) -> bool {
 /// A line that holds more than blanks and a comment: its number, from 1,
 /// its indentation, and its text, without either.
 #[derive(Debug, Clone, Copy)]
-struct Line<'a> {
-    number: usize,
-    indent: usize,
-    text: &'a str,
+pub(crate) struct Line<'a> {
+    pub(crate) number: usize,
+    pub(crate) indent: usize,
+    pub(crate) text: &'a str,
 }
 
-fn significant<'a>(raw: &[&'a str]) -> Vec<Line<'a>> {
+pub(crate) fn significant<'a>(raw: &[&'a str]) -> Vec<Line<'a>> {
     raw.iter()
         .enumerate()
         .filter_map(|(at, line)| {
@@ -455,9 +447,34 @@ fn significant<'a>(raw: &[&'a str]) -> Vec<Line<'a>> {
         .collect()
 }
 
+/// Each line of `lines` that holds a key, but those of a block scalar, such
+/// as a `run: |` script, which are text, whatever they hold: the index of
+/// the line, its key, and what follows the key's colon.
+pub(crate) fn keys<'a>(lines: &[Line<'a>]) -> Vec<(usize, &'a str, &'a str)> {
+    let mut keys = Vec::new();
+    // The column of the key whose block scalar the lines below belong to.
+    let mut scalar = None;
+    for (at, line) in lines.iter().enumerate() {
+        if let Some(column) = scalar {
+            if line.indent > column {
+                continue;
+            }
+            scalar = None;
+        }
+        let Some((key, value)) = entry(item(line.text)) else {
+            continue;
+        };
+        if value.starts_with(['|', '>']) {
+            scalar = Some(key_column(*line));
+        }
+        keys.push((at, key, value));
+    }
+    keys
+}
+
 /// `text` without the `- ` that starts an item of a list, and the blanks
 /// after it.
-fn item(text: &str) -> &str {
+pub(crate) fn item(text: &str) -> &str {
     text.strip_prefix('-')
         .filter(|rest| rest.starts_with(' '))
         .map_or(text, str::trim_start)
@@ -465,7 +482,7 @@ fn item(text: &str) -> &str {
 
 /// Where the keys of the mapping that starts on `line` are: after its `- `,
 /// if it starts an item.
-fn key_column(line: Line) -> usize {
+pub(crate) fn key_column(line: Line) -> usize {
     line.indent + (line.text.len() - item(line.text).len())
 }
 
@@ -476,7 +493,7 @@ fn starts_an_item(line: Line) -> bool {
 
 /// The key of `text`, a line of a block mapping, and what follows its
 /// colon, if the key is a plain name, in quotes or not.
-fn entry(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn entry(text: &str) -> Option<(&str, &str)> {
     let (key, value) = match text.split_once(": ") {
         Some((key, value)) => (key, value.trim()),
         None => (text.strip_suffix(':')?, ""),
@@ -491,7 +508,7 @@ fn entry(text: &str) -> Option<(&str, &str)> {
 
 /// `value` without the quotes around it, if it is in quotes with none
 /// inside.
-fn unquoted(value: &str) -> &str {
+pub(crate) fn unquoted(value: &str) -> &str {
     for quote in ['"', '\''] {
         if let Some(inner) = value
             .strip_prefix(quote)
@@ -506,7 +523,7 @@ fn unquoted(value: &str) -> &str {
 
 /// The keys at `column` of the mapping that goes on from line `from`, up to
 /// the first line less indented.
-fn keys_at(lines: &[Line], from: usize, column: usize) -> Vec<usize> {
+pub(crate) fn keys_at(lines: &[Line], from: usize, column: usize) -> Vec<usize> {
     lines
         .iter()
         .enumerate()
@@ -521,7 +538,7 @@ fn keys_at(lines: &[Line], from: usize, column: usize) -> Vec<usize> {
 /// value of the key on line `at`: the lines below it, as far as they are
 /// indented further, at the indentation of the first. A list among the keys
 /// may be no further indented than they are: its items are none of them.
-fn below(lines: &[Line], at: usize) -> Vec<usize> {
+pub(crate) fn below(lines: &[Line], at: usize) -> Vec<usize> {
     let column = key_column(lines[at]);
     match lines.get(at + 1) {
         Some(&next) if next.indent > column => keys_at(lines, at + 1, next.indent)
@@ -546,7 +563,7 @@ fn parent(lines: &[Line], at: usize) -> Option<usize> {
 /// The line that starts the item of a list, `- …`, that holds the key on
 /// line `at`: that line itself, or the first line above it that is less
 /// indented, if it starts an item whose keys are where this one is.
-fn step_start(lines: &[Line], at: usize) -> Option<usize> {
+pub(crate) fn step_start(lines: &[Line], at: usize) -> Option<usize> {
     if starts_an_item(lines[at]) {
         return Some(at);
     }
