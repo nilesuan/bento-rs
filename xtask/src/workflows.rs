@@ -252,10 +252,11 @@ fn blanks(raw: &[&str]) -> Vec<(usize, String)> {
                 format!(
                     "the check cannot read this line: it holds U+{code:04X}, which YAML readers \
                      may read otherwise than the check: white space other than a space or a \
-                     tab, which YAML reads as part of a name or a value, or a byte order mark \
-                     after the start of the file or a control character other than a tab, which \
-                     some skip. Take it out, or write a space, a tab or a line feed in its place, \
-                     so that a `uses:` names its full commit or digest alone (ADR 0158).",
+                     tab, which YAML reads as part of a name or a value, a control character \
+                     other than a tab, which some skip or refuse, or a byte order mark after the \
+                     start of the file, which some skip. Take it out, or write a space, a tab or \
+                     a line feed in its place, so that a `uses:` names its full commit or digest \
+                     alone (ADR 0158).",
                     code = u32::from(character),
                 ),
             ))
@@ -2304,10 +2305,11 @@ jobs:
             vec![format!(
                 ".github/workflows/ci.yml:{number}: the check cannot read this line: it holds \
                  U+{code}, which YAML readers may read otherwise than the check: white space \
-                 other than a space or a tab, which YAML reads as part of a name or a value, or a \
-                 byte order mark after the start of the file or a control character other than a \
-                 tab, which some skip. Take it out, or write a space, a tab or a line feed in its \
-                 place, so that a `uses:` names its full commit or digest alone (ADR 0158)."
+                 other than a space or a tab, which YAML reads as part of a name or a value, a \
+                 control character other than a tab, which some skip or refuse, or a byte order \
+                 mark after the start of the file, which some skip. Take it out, or write a space, \
+                 a tab or a line feed in its place, so that a `uses:` names its full commit or \
+                 digest alone (ADR 0158)."
             )]
         };
         for (blank, code) in [
