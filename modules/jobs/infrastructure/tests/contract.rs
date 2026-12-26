@@ -388,6 +388,7 @@ mod queue {
             (2, Some("the store did not answer"))
         );
         assert_eq!(again.job().trace(), first.job().trace());
+        assert_eq!(again.job().enqueued_at(), first.job().enqueued_at());
         assert_eq!(
             again.job().unique_key(),
             Some(UniqueKey::of("files/1")),
@@ -409,6 +410,7 @@ mod queue {
             2,
             "the try that never ended counts"
         );
+        assert_eq!(taken_over.job().enqueued_at(), stopped.job().enqueued_at());
     }
 
     async fn a_job_given_back_late_is_not_lost(queue: &Queue) {
@@ -473,6 +475,7 @@ mod queue {
         );
         assert_eq!(third.job().passed_over_at(), Some(since));
         assert_eq!(third.job().trace(), first.job().trace());
+        assert_eq!(third.job().enqueued_at(), first.job().enqueued_at());
         assert_eq!(
             third.job().unique_key(),
             Some(UniqueKey::of("files/1")),

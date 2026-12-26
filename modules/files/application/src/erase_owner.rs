@@ -65,12 +65,13 @@ struct OwnerFiles {
 }
 
 /// Runs `files:EraseOwnerFilesUntil` jobs, and the `files:EraseOwnerFiles`
-/// jobs that a release before 0.3.0 queued, whose payload is the owner's id
-/// alone. Those delete the files created until the job was queued: it keeps
-/// that time through every try, and when an admin retries it, so that one
-/// that runs late deletes none of the files of an account that the same
-/// identity made again since, under the same id (ADR 0142). The rest goes to
-/// a `files:EraseOwnerFilesUntil` job, which carries the time.
+/// jobs, whose payload is the owner's id alone, that a release before 0.3.0
+/// queued, or a worker of 0.3.0 that ran one of those, for the rest. They
+/// delete the files created until the job was queued: it keeps that time
+/// through every try, and when an admin retries it, so that one that runs
+/// late deletes none of the files of an account that the same identity made
+/// again since, under the same id (ADR 0142). The rest goes to a
+/// `files:EraseOwnerFilesUntil` job, which carries the time.
 #[async_trait]
 impl JobHandler for EraseOwnerFiles {
     async fn handle(&self, job: &Job) -> Result<(), AppError> {

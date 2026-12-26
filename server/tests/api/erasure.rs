@@ -830,9 +830,9 @@ async fn behind_a_provider_a_late_job_for_the_rest_of_the_files_keeps_those_of_t
 /// Behind a provider, a job that a release before 0.3.0 queued for the rest
 /// of a deleted owner's files, whose payload is the owner's id alone,
 /// deletes none of the files of the account that the same identity made
-/// since, under the same id: only those created until it was queued (ADR
-/// 0142). Here it runs once the erasure has finished, as a job whose tries
-/// had failed, or a copy that a queue hands out again, may.
+/// since, under the same id (ADR 0142). Here it runs once the erasure has
+/// finished, as a job whose tries had failed, or a copy that a queue hands
+/// out again, may.
 #[tokio::test]
 async fn behind_a_provider_a_late_files_job_of_a_release_before_0_3_keeps_those_of_the_account_made_again()
  {
