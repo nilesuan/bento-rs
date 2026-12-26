@@ -118,6 +118,7 @@ async fn do_what_is_recorded() {
         limits.sign_in.per_address = once;
         limits.sign_up.per_address = once;
         limits.password_reset.per_address = once;
+        limits.password_change.per_address = once;
         limits.email_verification.per_address = once;
         limits.client_credentials.per_address = once;
     })
@@ -131,11 +132,15 @@ async fn do_what_is_recorded() {
     let token = signed_up.body["accessToken"].as_str();
     let sign_in = json!({ "email": email, "password": PASSWORD }).to_string();
     let reset = json!({ "email": email }).to_string();
+    // A wrong one, which leaves the session that the token is of.
+    let change = json!({ "currentPassword": "a wrong guess", "newPassword": PASSWORD });
+    let change = change.to_string();
     let client = "grant_type=client_credentials&client_id=an-id&client_secret=a-secret";
     for (uri, body, token) in [
         ("/api/v1/auth/sign-up", sign_up.as_str(), None),
         ("/api/v1/auth/sign-in", &sign_in, None),
         ("/api/v1/auth/request-password-reset", &reset, None),
+        ("/api/v1/auth/change-password", &change, token),
         ("/api/v1/auth/resend-verification", "", token),
         ("/api/v1/auth/token", client, None),
     ] {

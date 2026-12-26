@@ -10,7 +10,7 @@ Cache a read when it is asked for far more often than its answer changes, when i
 
 In short: ask the cache, then the source; write to the source alone; and let entries expire, or delete them after a write of the module's own.
 
-| Strategy | What it does | In the template | Does it fit? |
+| Strategy | What it does | In Bento | Does it fit? |
 | --- | --- | --- | --- |
 | [Cache-aside](https://learn.microsoft.com/en-us/azure/architecture/patterns/cache-aside), or [lazy loading](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html#Strategies.LazyLoading) | The code asks the cache. On a miss, it asks the source, and puts the answer in the cache | `CachedCustomerDirectory` | Yes: copy it |
 | [Read-through](https://docs.oracle.com/en/middleware/standalone/coherence/15.1.1/develop-applications/caching-data-sources.html) | The code asks only the cache, which loads what it misses | The same wrapper, as its use case sees it: `PlaceOrder` asks a `CustomerDirectory`, and knows of no cache. Also the [identity provider's keys](../../modules/identity/infrastructure/src/oidc.rs), which have a cache of their own | Yes: the wrapper loads from the port that it wraps |
@@ -85,7 +85,7 @@ let customers = CachedCustomerDirectory::new(Arc::new(customers), host.cache);
 
 ## When the module changes the data
 
-An entry about another module's data is left to expire: modules do not announce what they change, which would take [events](../architecture.md#not-included-yet). An entry about the module's own data can be deleted by the write that changes it. No module of the template does this yet. Say that a catalog module's port has a `summary(id)`, which reads what the catalog shows of a product, beside the `find_by_id` that a change starts from. The wrapper caches `summary` as in step 1, and passes every other call on. After a write, which takes what the change was decided on, as the [conventions](../conventions.md#domain-modelling) ask, it deletes the entry:
+An entry about another module's data is left to expire: modules do not announce what they change, which would take [events](../architecture.md#not-included-yet). An entry about the module's own data can be deleted by the write that changes it. None of Bento's modules does this yet. Say that a catalog module's port has a `summary(id)`, which reads what the catalog shows of a product, beside the `find_by_id` that a change starts from. The wrapper caches `summary` as in step 1, and passes every other call on. After a write, which takes what the change was decided on, as the [conventions](../conventions.md#domain-modelling) ask, it deletes the entry:
 
 ```rust
 async fn update(&self, product: &Product, read: Timestamp) -> Result<(), AppError> {
@@ -133,7 +133,7 @@ if self.cached(kid, true).is_none() && self.due() {
 - **Count a load that found nothing, or failed.** `due()` lets one start each minute, so the requests that waited do not each try again.
 - **The lock is tokio's `Mutex`**, which can be held across an `.await`. The [conventions](../conventions.md#async-and-traits) say not to hold one there; this is the exception, since waiting for the load is the point. One lock suits one entry, here the whole set of keys.
 
-**Over the `Cache` port, a lock is not enough.** While the cache is down, each request that waited misses again, and they load one after another: the last of 20 waits for 20 loads, not for one as it would without a lock. There, the requests for a key must share what its one load got, an error too, and not look in the cache again. Nothing in the template needs that yet, so it has no code for it. A wrapper that does can keep a tokio `OnceCell` for each load in progress. Test that:
+**Over the `Cache` port, a lock is not enough.** While the cache is down, each request that waited misses again, and they load one after another: the last of 20 waits for 20 loads, not for one as it would without a lock. There, the requests for a key must share what its one load got, an error too, and not look in the cache again. Nothing in Bento needs that yet, so it has no code for it. A wrapper that does can keep a tokio `OnceCell` for each load in progress. Test that:
 
 - requests at once load once, with the cache up, with it down, and when the source fails;
 - a request that comes after that load asks the source again, unless the cache has the answer;

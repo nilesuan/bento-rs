@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::support::{TestApp, names};
+use crate::support::{TestApp, TestUser, names};
 
 /// The names, in order, of the built-in policies that
 /// `server/built-ins.json` holds and `attached` says yes to, given the roles
@@ -201,6 +201,83 @@ async fn policies_admins_write_apply_at_once_and_a_deny_wins() {
         denied.body["detail"],
         "you may not perform users:ListUsers on urn:bento::users:user/*: a policy denies it"
     );
+}
+
+/// Whether a policy allows `user` to change their own password: if so, the
+/// wrong one that this gives is what refuses them.
+async fn may_change_password(app: &TestApp, user: &TestUser) -> bool {
+    let new_password = Uuid::now_v7().to_string();
+    let input = json!({ "currentPassword": "a wrong guess", "newPassword": new_password });
+    let answer = app
+        .post_as(user, "/api/v1/auth/change-password", input)
+        .await;
+    match answer.body["code"].as_str() {
+        Some("identity.wrong_password") => true,
+        Some("authorization.denied") => false,
+        _ => panic!("{answer:?}"),
+    }
+}
+
+/// Sends each request as the admin, and then starts the server again, as far
+/// as it installs the built-in policies, which changes nothing.
+async fn override_and_start_again(app: &TestApp, admin: &TestUser, requests: &[(&str, Value)]) {
+    for (request, body) in requests {
+        let answer = match request.split_once(' ').expect("a method and a path") {
+            ("PUT", path) if body.is_null() => app.put_as(admin, path).await,
+            ("PUT", path) => app.put_json_as(admin, path, body.clone()).await,
+            (_, path) => app.delete_as(admin, path).await,
+        };
+        assert!(answer.status.is_success(), "{request}: {answer:?}");
+    }
+    let install = &app.modules().access.install_built_ins;
+    let installed = install.execute().await.expect("the server starts");
+    assert!(installed.is_empty(), "{installed:?}");
+}
+
+#[tokio::test]
+async fn admins_override_a_default_policy_for_everyone_or_a_group_and_a_restart_keeps_it() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let may = async || {
+        (
+            may_change_password(&app, &ada).await,
+            may_change_password(&app, &bob).await,
+        )
+    };
+    assert_eq!(may().await, (true, true), "every user may by default");
+    let by_default = "/api/v1/roles/authenticated/policies/IdentityUserSelfService";
+    let member = format!("PUT /api/v1/groups/staff/members/{}", ada.id);
+
+    let detach = format!("DELETE {by_default}");
+    override_and_start_again(&app, &admin, &[(&detach, Value::Null)]).await;
+    assert_eq!(may().await, (false, false), "taken from everyone");
+
+    let to_a_group = [
+        ("PUT /api/v1/groups/staff", json!({})),
+        (&member, Value::Null),
+        (
+            "PUT /api/v1/groups/staff/policies/IdentityUserSelfService",
+            Value::Null,
+        ),
+    ];
+    override_and_start_again(&app, &admin, &to_a_group).await;
+    assert_eq!(may().await, (true, false), "given to a group");
+
+    let but_for_a_group = [
+        (&*format!("PUT {by_default}"), Value::Null),
+        (
+            "PUT /api/v1/policies/PasswordsStayTheSame",
+            json!({ "document": { "Statement": { "Effect": "Deny", "Action": "identity:ChangePassword", "Resource": "*" } } }),
+        ),
+        (
+            "PUT /api/v1/groups/staff/policies/PasswordsStayTheSame",
+            Value::Null,
+        ),
+    ];
+    override_and_start_again(&app, &admin, &but_for_a_group).await;
+    assert_eq!(may().await, (false, true), "denied to a group");
 }
 
 #[tokio::test]
@@ -418,7 +495,7 @@ async fn policies_and_roles_are_managed_over_graphql_too() {
 }
 
 /// The users the admin may list: `200` or `403` for `user`.
-async fn lists_users(app: &TestApp, user: &crate::support::TestUser) -> StatusCode {
+async fn lists_users(app: &TestApp, user: &TestUser) -> StatusCode {
     app.get_as(user, "/api/v1/users").await.status
 }
 

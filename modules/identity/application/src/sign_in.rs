@@ -110,9 +110,9 @@ impl SignIn {
                 now,
             )
             .await?;
-        // A password reset that commits while the password above is being
-        // checked revokes the sessions it finds, which may not include this
-        // one: it is signed in with the password the reset replaced.
+        // A reset or a change of the password that commits while the one
+        // above is being checked revokes the sessions it finds, which may not
+        // include this one: it is signed in with the password that went.
         let stored = find_if_still_opened_by(
             &input.password,
             credential.password_hash(),
@@ -170,7 +170,8 @@ impl SignIn {
                 .credentials
                 .replace_password_hash(user_id, current, new, self.clock.now())
                 .await?;
-            // By a password reset, another sign-in or the user's erasure.
+            // By a reset or a change of the password, another sign-in or the
+            // user's erasure.
             Ok::<_, AppError>((!replaced).then_some("something else changed it, or was about to"))
         };
         match replaced.await {
@@ -238,9 +239,8 @@ mod tests {
     /// Asks for a reset link for Ada, and returns the reset that follows it,
     /// to a password of its own, still to run, with that password.
     async fn reset(harness: &Harness) -> (impl Future<Output = ()> + Send + use<>, String) {
-        let (anyone, email) = (Actor::anonymous(), "ada@example.com");
-        let request = &harness.accounts.request_password_reset;
-        request.execute(&anyone, email).await.unwrap();
+        let email = "ada@example.com";
+        harness.ask_for_a_reset(email).await;
         let token = harness.mailer.last_link("reset-password", email).unwrap();
         let password = Uuid::now_v7().to_string();
         let input = ResetPasswordInput {

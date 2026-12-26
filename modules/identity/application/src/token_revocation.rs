@@ -6,7 +6,7 @@ use identity_domain::RevokedTokens;
 use kernel::{AppError, TimeDelta};
 use uuid::Uuid;
 
-use crate::sessions::deleted_user_revocation;
+use crate::sessions::deleted_principal_revocation;
 
 /// The identity module's [`TokenRevocation`] contract, over its list of
 /// revoked tokens. It lists a user for as long as the identity eraser,
@@ -25,7 +25,7 @@ impl TokenRevocationService {
     pub fn new(revoked: Arc<dyn RevokedTokens>, request_timeout: Duration) -> Self {
         Self {
             revoked,
-            revocation: deleted_user_revocation(request_timeout),
+            revocation: deleted_principal_revocation(request_timeout),
         }
     }
 }
@@ -45,11 +45,8 @@ mod tests {
     use super::*;
     use crate::{
         MAX_ACCESS_TOKEN_TTL,
-        testing::{Harness, NotedRevocations, PASSWORD, UnreachableRevokedTokens},
+        testing::{Harness, NotedRevocations, PASSWORD, REQUEST_TIMEOUT, UnreachableRevokedTokens},
     };
-
-    /// The longest a request may run, by default.
-    const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
     #[tokio::test]
     async fn stops_every_token_of_the_user_and_no_one_elses() {

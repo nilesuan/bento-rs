@@ -27,11 +27,12 @@ pub trait CredentialRepository: Send + Sync {
     /// Replaces the user's password hash with `new`, made from the same
     /// password, while it is still `current`, atomically. Returns whether
     /// this call did. `false`, and nothing changes, once the user has
-    /// another hash, as after a password reset, whose password must stay,
-    /// or no credential: one that their account's deletion took must not
-    /// come back. `false` too while something else is changing the
-    /// credential, which this does not wait for, and an error once the
-    /// store has taken about a second: a caller can do without.
+    /// another hash, as after a reset or a change of the password, whose
+    /// password must stay, or no credential: one that their account's
+    /// deletion took must not come back. `false` too while something else
+    /// is changing the credential, which this does not wait for, and an
+    /// error once the store has taken about a second: a caller can do
+    /// without.
     async fn replace_password_hash(
         &self,
         user_id: Uuid,
@@ -41,9 +42,10 @@ pub trait CredentialRepository: Send + Sync {
     ) -> Result<bool, AppError>;
 
     /// Deletes the user's credential, if they have one: their account was
-    /// deleted. It waits for a password reset of the user that is being
-    /// completed ([`OneTimeTokenRepository::complete_reset`]), so that a
-    /// password it sets just before is deleted too.
+    /// deleted. It waits for a reset or a change of their password that is
+    /// being completed ([`OneTimeTokenRepository::complete_reset`],
+    /// [`OneTimeTokenRepository::change_password`]), so that a password
+    /// that one sets just before is deleted too.
     async fn delete(&self, user_id: Uuid) -> Result<(), AppError>;
 }
 
@@ -150,6 +152,37 @@ pub trait OneTimeTokenRepository: Send + Sync {
         issued_since: Timestamp,
     ) -> Result<Option<Vec<SessionId>>, AppError>;
 
+    /// Changes the password of a user who gave the one they have, and begins
+    /// a session of theirs, in one transaction, and only while `current`, the
+    /// hash that their password matched, is still the one stored: sets `new`,
+    /// deletes the user's reset links, claimed or not, revokes every token of
+    /// every session of theirs, then stores `first`, the first refresh token
+    /// of the new session, whose user and time of issue are the change's
+    /// (ADR 0155). Returns the sessions that issued a token at or after
+    /// `issued_since`, all but the new one, whether this call revoked them or
+    /// an earlier one did, for the caller to list, as
+    /// [`complete_reset`](Self::complete_reset) does.
+    ///
+    /// `None`, having changed nothing, when another hash is stored: after a
+    /// reset or another change, whose password must stay, or after a sign-in
+    /// that hashed the same password again
+    /// ([`CredentialRepository::replace_password_hash`]), which only the
+    /// password tells apart. `None` too without a credential: one that the
+    /// user's erasure deleted must not come back.
+    ///
+    /// Changes and resets of one user take turns. So of a change and a reset
+    /// at once, the first to complete sets the password, and the other
+    /// writes nothing; and a reset that comes after a change finds its
+    /// session, and ends it. It is here, beside `complete_reset`, since it
+    /// writes the same three stores.
+    async fn change_password(
+        &self,
+        current: &PasswordHash,
+        new: PasswordHash,
+        first: &RefreshToken,
+        issued_since: Timestamp,
+    ) -> Result<Option<Vec<SessionId>>, AppError>;
+
     /// Marks every unused token of the user for `purpose` used, so that
     /// older links stop working.
     async fn invalidate_all(
@@ -244,8 +277,9 @@ pub trait AccessTokens: Send + Sync {
 /// Each entry is kept for the time to live it is given: until every token
 /// it stops has expired. An entry listed again keeps the later of its two
 /// ends, never the earlier: instances whose `APP_REQUEST_TIMEOUT_SECS`
-/// differ list a deleted user for different times, and the last to write
-/// must not cut short what another needed (ADR 0074).
+/// differ list a deleted user or service account for different times, and
+/// the last to write must not cut short what another needed (ADRs 0074 and
+/// 0144).
 ///
 /// Unlike a cache, it must never forget an entry early, and must fail
 /// rather than answer when it cannot tell: a forgotten entry lets a

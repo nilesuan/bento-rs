@@ -39,10 +39,8 @@ impl fmt::Debug for QueueEmailInput {
 /// the job fails, the log says so, and
 /// [`RequeueOverdueEmails`](crate::RequeueOverdueEmails) queues one within
 /// 11 minutes, or once the queue answers again. A caller that got the error
-/// would tell its own caller that nothing was sent. And a request for a
-/// password reset, which answers alike whether or not the address has an
-/// account, would fail, or take as long as the queue does, only for one
-/// that has.
+/// would tell its own caller that nothing was sent, or, where it is a job,
+/// run again and send the email twice.
 ///
 /// Only other modules call it, through the public contract, so it takes no
 /// actor.
@@ -161,8 +159,7 @@ mod tests {
         fn enqueue_without_waiting(&self, _: NewJob, _: Box<dyn FnOnce(AppError) + Send>) {}
     }
 
-    /// A password reset that waited would take longer for an address that
-    /// has an account, the only one it queues an email for (THR-02).
+    /// The email is saved by then, so there is nothing to wait for.
     #[tokio::test]
     async fn nobody_waits_for_the_job_queue_to_answer() {
         let outbox = Arc::new(InMemoryNotificationRepository::default());

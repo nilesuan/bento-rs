@@ -17,7 +17,7 @@ use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepo
 use identity_application::{
     AttemptLimits, EraseUserIdentity, IdentityPorts, IdentityStores, IdentityUseCases,
     MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts, ProviderSettings,
-    ServiceAccountDirectoryService, SessionSettings, TokenRevocationService,
+    SendPasswordReset, ServiceAccountDirectoryService, SessionSettings, TokenRevocationService,
 };
 use identity_domain::{
     AttemptKeys, AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository,
@@ -53,7 +53,9 @@ use platform::{
     resources::Resources,
     telemetry::Service,
 };
-use users_application::{UserDirectoryService, UserErasers, UserRegistryService, UsersUseCases};
+use users_application::{
+    OwnSteps, UserDirectoryService, UserErasers, UserRegistryService, UsersUseCases,
+};
 use users_contracts::{UserDirectory, UserRegistry};
 use users_domain::{ChangeLog as UserChangeLog, Erasures as UserErasures, UserRepository};
 use users_infrastructure::{InMemoryUserRepository, PgUserRepository};
@@ -95,14 +97,15 @@ impl kernel::UserEraser for TimedEraser {
 
 /// Bounds each step of the erasure, so that one that stalls holds up no
 /// other: it fails, and the next try takes it again. The modules' erasers
-/// share half of `a_try` equally; the account's deletion, which comes
-/// first, gets as long as each of them, from the other half, which is also
-/// for queuing the last pass.
+/// share half of `a_try` equally; ending the user's sessions and deleting
+/// the account, the users module's own steps, which come first, get as long
+/// as each of them, from the other half, which is also for queuing the last
+/// pass.
 fn bounded_erasure(
-    account: Arc<dyn kernel::UserEraser>,
+    own: OwnSteps,
     erasers: UserErasers,
     a_try: std::time::Duration,
-) -> anyhow::Result<(Arc<dyn kernel::UserEraser>, UserErasers)> {
+) -> anyhow::Result<(OwnSteps, UserErasers)> {
     let slots = u32::try_from(erasers.len())?.max(1);
     let budget = a_try / 2 / slots;
     let timed = |inner| Arc::new(TimedEraser { inner, budget }) as Arc<dyn kernel::UserEraser>;
@@ -110,7 +113,11 @@ fn bounded_erasure(
         .into_iter()
         .map(|(name, inner)| (name, timed(inner)))
         .collect();
-    Ok((timed(account), erasers))
+    let own = OwnSteps {
+        sessions: timed(own.sessions),
+        account: timed(own.account),
+    };
+    Ok((own, erasers))
 }
 
 /// The framework's own modules, wired to concrete adapters, and what the
@@ -220,7 +227,7 @@ pub enum Authentication {
         sessions: SessionSettings,
         /// How often the account flows and the token endpoint may be
         /// tried (`AUTH_LIMIT_*`).
-        attempts: AttemptLimits,
+        attempts: Box<AttemptLimits>,
         /// Signs access tokens, and reads them. At least 32 bytes.
         jwt_secret: String,
         /// The secrets that `jwt_secret` replaced: they sign no more, and
@@ -302,7 +309,7 @@ impl Settings {
                         refresh_token_ttl: refresh_token_ttl(auth.refresh_token_ttl)?,
                         token_retention: retention(auth.token_retention),
                     },
-                    attempts: attempt_limits(&auth.limits, counted_by)?,
+                    attempts: Box::new(attempt_limits(&auth.limits, counted_by)?),
                     jwt_previous_secrets: auth.jwt_previous_secrets.clone(),
                     jwt_secret,
                     jwt_issuer: auth.jwt_issuer.clone(),
@@ -352,8 +359,10 @@ impl Settings {
         Self {
             authentication: Authentication::Builtin {
                 sessions: SessionSettings::default(),
-                attempts: attempt_limits(&AttemptLimitsConfig::default(), jwt_secret)
-                    .expect("the default limits are valid"),
+                attempts: Box::new(
+                    attempt_limits(&AttemptLimitsConfig::default(), jwt_secret)
+                        .expect("the default limits are valid"),
+                ),
                 jwt_secret: jwt_secret.to_owned(),
                 jwt_previous_secrets: Vec::new(),
                 jwt_issuer: "tests".to_owned(),
@@ -721,7 +730,8 @@ impl Program {
         // users: deleting one queues a job that erases their data in every
         // module, through the erasers collected below, and ends their
         // sessions at once, through a bridge to the identity module, which
-        // lists them as its eraser does (ADR 0074).
+        // lists them as its eraser does (ADR 0074). The job ends them too,
+        // before it deletes the account (ADR 0144).
         let token_revocation = Arc::new(TokenRevocationService::new(
             adapters.revoked_tokens.clone(),
             settings.request_timeout,
@@ -759,10 +769,7 @@ impl Program {
         // go to the notifications module's outbox, and a deleted service
         // account's grants are taken away by the access module, through
         // bridges. It keeps the accounts, or an identity provider does.
-        // Its jobs list the revoked tokens that a flow could not, under
-        // either way of keeping the accounts (ADR 0093).
-        let identity_jobs =
-            identity_application::job_handlers(adapters.revoked_tokens.clone(), clock.clone());
+        let revoked_tokens = adapters.revoked_tokens.clone();
         let access_grants = Arc::new(AccessGrantsService::new(adapters.grants, clock.clone()));
         let grants = Arc::new(AccessPrincipalGrants::new(access_grants.clone()));
         // What identity keeps about a user, under either way of keeping
@@ -780,7 +787,7 @@ impl Program {
             settings.request_timeout,
         ));
         let accounts = Arc::new(UsersAccounts::new(user_directory.clone(), user_registry));
-        let identity = match &settings.authentication {
+        let (identity, password_resets) = match &settings.authentication {
             Authentication::Builtin {
                 sessions,
                 attempts,
@@ -806,28 +813,27 @@ impl Program {
                          AUTH_JWT_SECRET replaced it"
                     );
                 }
-                IdentityUseCases::new(
-                    &IdentityPorts {
-                        credentials: adapters.credentials,
-                        refresh_tokens: adapters.refresh_tokens,
-                        one_time_tokens: adapters.one_time_tokens,
-                        passwords: adapters.passwords,
-                        access_tokens: Arc::new(access_tokens),
-                        accounts,
-                        mailer,
-                        authorizer: authorizer.clone(),
-                        service_accounts: adapters.service_accounts,
-                        client_secrets: adapters.client_secrets,
-                        changes: adapters.identity_changes,
-                        grants,
-                        revoked_tokens: adapters.revoked_tokens,
-                        jobs: queue.clone(),
-                        attempts: Arc::new(CountedAttempts::new(adapters.attempts)),
-                        clock: clock.clone(),
-                    },
-                    *sessions,
-                    attempts,
-                )
+                let ports = IdentityPorts {
+                    credentials: adapters.credentials,
+                    refresh_tokens: adapters.refresh_tokens,
+                    one_time_tokens: adapters.one_time_tokens,
+                    passwords: adapters.passwords,
+                    access_tokens: Arc::new(access_tokens),
+                    accounts,
+                    mailer,
+                    authorizer: authorizer.clone(),
+                    service_accounts: adapters.service_accounts,
+                    client_secrets: adapters.client_secrets,
+                    changes: adapters.identity_changes,
+                    grants,
+                    revoked_tokens: adapters.revoked_tokens,
+                    jobs: queue.clone(),
+                    attempts: Arc::new(CountedAttempts::new(adapters.attempts)),
+                    clock: clock.clone(),
+                };
+                let use_cases =
+                    IdentityUseCases::new(&ports, *sessions, attempts, settings.request_timeout);
+                (use_cases, Some(SendPasswordReset::new(&ports)))
             }
             Authentication::Provider {
                 tokens: provider,
@@ -853,7 +859,7 @@ impl Program {
                     issuer = %provider.issuer,
                     "the identity provider keeps the accounts"
                 );
-                IdentityUseCases::with_provider(
+                let use_cases = IdentityUseCases::with_provider(
                     &ProviderPorts {
                         tokens: Arc::new(tokens),
                         identities: adapters.external_identities,
@@ -861,9 +867,15 @@ impl Program {
                         clock: clock.clone(),
                     },
                     *sign_in,
-                )
+                );
+                (use_cases, None)
             }
         };
+        // Its jobs list the revoked tokens that a flow could not (ADR 0093),
+        // and send the links to reset a password (ADR 0146). Each kind has a
+        // handler under either way of keeping the accounts.
+        let identity_jobs =
+            identity_application::job_handlers(revoked_tokens, password_resets, clock.clone());
 
         // The project's modules, each with what the ones above offer.
         let hosts = |module: &'static str| -> anyhow::Result<Host> {
@@ -897,16 +909,16 @@ impl Program {
             ("notifications", notifications.user_eraser()),
         ];
         erasers.extend(project.erasers);
-        // Each step, the account's deletion included, gets a share of a try.
-        let (account, erasers) = bounded_erasure(
-            users.account_eraser(),
+        // Each step, the users module's own included, gets a share of a try.
+        let (own, erasers) = bounded_erasure(
+            users.own_steps(),
             erasers,
             users_domain::jobs::ERASE_USER_DATA.timeout(),
         )?;
         let mut job_handlers = Handlers::default();
         job_handlers.add(files.job_handlers())?;
         job_handlers.add(identity_jobs)?;
-        job_handlers.add(users.job_handlers(account, erasers))?;
+        job_handlers.add(users.job_handlers(own, erasers))?;
         job_handlers.add_at_most(settings.emails_at_once, notifications.job_handlers())?;
         for (module, given) in project.job_handlers {
             match given.at_once {
@@ -1095,11 +1107,11 @@ pub async fn check_eviction_policy(cache_server: Option<&RedisCache>) {
 /// `identity:revoked:principal:<id>`, each for a fresh id that no token
 /// carries and for a second (ADR 0074). A server that refuses it on either,
 /// as one whose ACL does not allow `EVAL`, or `PTTL` and `SET` on that kind
-/// of key, does, would fail each sign-out, password reset, reuse of a
-/// refresh token, revocation of a client secret, deletion of a user or of a
-/// service account, and erasure until it is changed, and the tokens they
-/// revoke would keep working until it is, and a job or a new try lists
-/// them (ADR 0093): `serve` and `work`, which use the list, call
+/// of key, does, would fail each sign-out, reset or change of a password,
+/// reuse of a refresh token, revocation of a client secret, deletion of a
+/// user or of a service account, and erasure until it is changed, and the
+/// tokens they revoke would keep working until it is, and a job or a new
+/// try lists them (ADR 0093): `serve` and `work`, which use the list, call
 /// it once as they start, and stop on the error it returns, which names the
 /// variable that set the server's URL, never the URL, and what the server
 /// answered. It checks nothing else: what reads the list,
@@ -1186,17 +1198,25 @@ mod tests {
         }
     }
 
+    /// The users module's own steps, over no sessions and no account.
+    fn own_steps() -> OwnSteps {
+        let account = users_application::EraseAccount::new(
+            Arc::new(InMemoryUserRepository::default()),
+            Arc::new(kernel::SystemClock),
+        );
+        OwnSteps {
+            sessions: Arc::new(kernel::testing::FakeUserEraser::new()),
+            account: Arc::new(account),
+        }
+    }
+
     /// Runs a first pass of the erasure with steps bounded as `wire` bounds
     /// them, in a try of 20 milliseconds, and returns how it ended.
-    async fn erase_with(
-        account: Arc<dyn kernel::UserEraser>,
-        erasers: UserErasers,
-    ) -> Result<(), kernel::AppError> {
+    async fn erase_with(own: OwnSteps, erasers: UserErasers) -> Result<(), kernel::AppError> {
         use kernel::{Job, JobHandler};
-        let (account, erasers) =
-            bounded_erasure(account, erasers, Duration::from_millis(20)).unwrap();
+        let (own, erasers) = bounded_erasure(own, erasers, Duration::from_millis(20)).unwrap();
         let handler = users_application::EraseUserData::new(
-            account,
+            own,
             Arc::new(InMemoryUserRepository::default()),
             Arc::new(kernel::testing::FakeJobs::new()),
             Arc::new(kernel::SystemClock),
@@ -1221,13 +1241,9 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_eraser_releases_the_job_to_run_the_next_module() {
         let next = Arc::new(kernel::testing::FakeUserEraser::new());
-        let account = users_application::EraseAccount::new(
-            Arc::new(InMemoryUserRepository::default()),
-            Arc::new(kernel::SystemClock),
-        );
 
         let err = erase_with(
-            Arc::new(account),
+            own_steps(),
             vec![("stalled", Arc::new(Stalled)), ("next", next.clone())],
         )
         .await
@@ -1240,13 +1256,34 @@ mod tests {
     #[tokio::test]
     async fn a_stalled_account_deletion_releases_the_job_to_run_the_modules() {
         let modules = Arc::new(kernel::testing::FakeUserEraser::new());
+        let own = OwnSteps {
+            account: Arc::new(Stalled),
+            ..own_steps()
+        };
 
-        let err = erase_with(Arc::new(Stalled), vec![("orders", modules.clone())])
+        let err = erase_with(own, vec![("orders", modules.clone())])
             .await
             .unwrap_err();
 
         assert_eq!(err.kind(), kernel::ErrorKind::Internal);
         assert_eq!(modules.erased().len(), 1, "the modules erase all the same");
+    }
+
+    #[tokio::test]
+    async fn sessions_whose_end_stalls_release_the_job_to_delete_the_account() {
+        let account = Arc::new(kernel::testing::FakeUserEraser::new());
+        let modules = Arc::new(kernel::testing::FakeUserEraser::new());
+        let own = OwnSteps {
+            sessions: Arc::new(Stalled),
+            account: account.clone(),
+        };
+
+        erase_with(own, vec![("identity", modules.clone())])
+            .await
+            .expect("identity's step ends them");
+
+        assert_eq!(account.erased().len(), 1, "the account goes");
+        assert_eq!(modules.erased().len(), 1, "and what the modules hold");
     }
 
     /// The settings that `Settings::from_config` makes of an environment
@@ -1258,7 +1295,7 @@ mod tests {
     /// The limits on attempts of an environment that holds `vars`.
     fn attempts_of(vars: &[(&str, &str)]) -> AttemptLimits {
         match settings_of(vars).unwrap().authentication {
-            Authentication::Builtin { attempts, .. } => attempts,
+            Authentication::Builtin { attempts, .. } => *attempts,
             Authentication::Provider { .. } => panic!("this server keeps the accounts"),
         }
     }

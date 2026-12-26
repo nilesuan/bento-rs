@@ -155,7 +155,10 @@ mod tests {
     use users_infrastructure::InMemoryUserRepository;
 
     use super::*;
-    use crate::{EraseAccount, EraseUserData, RegisterUser, RegisterUserInput, testing::Sessions};
+    use crate::{
+        EndSessions, EraseAccount, EraseUserData, OwnSteps, RegisterUser, RegisterUserInput,
+        testing::Sessions,
+    };
 
     /// A clock that the test moves on.
     struct MovingClock(Mutex<Timestamp>);
@@ -455,7 +458,10 @@ mod tests {
         );
         let clock = Arc::new(FixedClock("2026-01-01T00:00:05Z".parse().unwrap()));
         EraseUserData::new(
-            Arc::new(EraseAccount::new(setup.users.clone(), clock.clone())),
+            OwnSteps {
+                sessions: Arc::new(EndSessions::new(setup.sessions.clone())),
+                account: Arc::new(EraseAccount::new(setup.users.clone(), clock.clone())),
+            },
             setup.users.clone(),
             setup.jobs.clone(),
             clock,

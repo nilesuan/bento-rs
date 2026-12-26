@@ -49,9 +49,11 @@ impl SessionRevocations {
     /// list answers.
     ///
     /// Only for sessions that the flow's own change ended, but for a
-    /// password reset, which passes every session that issued a token in
-    /// the last hour and a minute, ended before or not, as it cannot tell
-    /// which it ended, and whose link works once. A session that the flow
+    /// password reset and a change of password, which pass every session
+    /// that issued a token in the last hour and a minute, ended before or
+    /// not, as they cannot tell which they ended. Neither is done again and
+    /// again: a reset's link works once, and changes are limited (ADR 0038),
+    /// each ending the session that the last began. A session that the flow
     /// found still going counts as ended by it, even if another request
     /// ended it at the same moment: that request may be dropped, as above,
     /// before it lists the session, and a client that tries again queues no

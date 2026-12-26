@@ -11,7 +11,7 @@ use framework::InMemory;
 use identity_domain::{RevokedTokens, SessionId};
 use identity_infrastructure::InMemoryRevokedTokens;
 use kernel::{AppError, TimeDelta, Timestamp};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::support::{PASSWORD, TestApp, TestUser, jwt_settings};
@@ -464,6 +464,147 @@ async fn passwords_are_reset_through_the_emailed_link() {
         StatusCode::UNAUTHORIZED,
         "access tokens included"
     );
+}
+
+/// Whether an address has an account shows in nothing that a request for a
+/// reset does: not in its answer, nor in what it queues (ADR 0146). Only
+/// the job sends a link, or none.
+#[tokio::test]
+async fn a_password_reset_is_answered_alike_with_and_without_an_account() {
+    let app = TestApp::in_memory().await;
+    app.sign_up("ada@example.com").await;
+    let sent = app.emails().await.len();
+
+    let mut answers = Vec::new();
+    for email in ["ada@example.com", "nobody@example.com"] {
+        let over_rest = app
+            .post(
+                "/api/v1/auth/request-password-reset",
+                json!({ "email": email }),
+            )
+            .await;
+        let over_graphql = app
+            .graphql(
+                "mutation($email: String!) { requestPasswordReset(email: $email) }",
+                json!({ "email": email }),
+            )
+            .await;
+        let jobs = app.run_jobs().await;
+        answers.push((over_rest.status, over_rest.body, over_graphql, jobs));
+    }
+
+    let alike = (
+        StatusCode::ACCEPTED,
+        Value::Null,
+        json!({ "data": { "requestPasswordReset": true } }),
+        2,
+    );
+    assert_eq!(answers, [alike.clone(), alike]);
+    let links: Vec<String> = app.emails().await[sent..]
+        .iter()
+        .map(|email| email.to().as_str().to_owned())
+        .collect();
+    assert_eq!(links, ["ada@example.com"; 2]);
+}
+
+const CHANGE_PASSWORD: &str = "mutation($input: ChangePasswordInput!) {
+    changePassword(input: $input) { accessToken refreshToken userId emailVerified }
+}";
+
+#[tokio::test]
+async fn a_user_changes_their_own_password_and_goes_on_in_a_new_session() {
+    let app = TestApp::in_memory().await;
+    let grace = app.sign_up("grace@example.com").await;
+    let mut ada = app.sign_up("ada@example.com").await;
+    let mut password = PASSWORD.to_owned();
+
+    for over_graphql in [false, true] {
+        let there = app.sign_in("ada@example.com", &password).await;
+        let there = TestUser::from_session("ada@example.com", &there.body);
+        let address = json!({ "email": "ada@example.com" });
+        app.post("/api/v1/auth/request-password-reset", address)
+            .await;
+        let link = app.emailed_token("ada@example.com", "reset-password").await;
+        let emails = app.emails().await.len();
+        let new_password = Uuid::now_v7().to_string();
+        let input = json!({ "currentPassword": password, "newPassword": new_password });
+
+        let session = if over_graphql {
+            let input = json!({ "input": input });
+            let mut changed = app.graphql_as(&ada, CHANGE_PASSWORD, input).await;
+            assert!(changed["errors"].is_null(), "{changed}");
+            changed["data"]["changePassword"].take()
+        } else {
+            let uri = "/api/v1/auth/change-password";
+            let changed = app.post_as(&ada, uri, input).await;
+            assert_eq!(changed.status, StatusCode::OK, "{changed:?}");
+            assert_eq!(changed.headers["cache-control"], "no-store");
+            changed.body
+        };
+
+        // Every session ends, the caller's too, and the new one goes on.
+        for ended in [&ada, &there] {
+            let me = app.get_as(ended, "/api/v1/users/me").await;
+            assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{me:?}");
+            let token = json!({ "refreshToken": ended.refresh_token });
+            let refreshed = app.post("/api/v1/auth/refresh", token).await;
+            assert_eq!(refreshed.status, StatusCode::UNAUTHORIZED, "{refreshed:?}");
+        }
+        let here = TestUser::from_session("ada@example.com", &session);
+        assert_eq!(here.id, ada.id);
+        for user in [&here, &grace] {
+            let me = app.get_as(user, "/api/v1/users/me").await;
+            assert_eq!(me.status, StatusCode::OK, "{me:?}");
+        }
+        ada = app.refresh(&here).await;
+        // The new password replaces the old one, and a link to reset that
+        // one is spent.
+        let old = app.sign_in("ada@example.com", &password).await;
+        assert_eq!(old.status, StatusCode::UNAUTHORIZED, "{old:?}");
+        let reset = json!({ "token": link, "password": Uuid::now_v7().to_string() });
+        let reset = app.post("/api/v1/auth/reset-password", reset).await;
+        assert_eq!(reset.body["code"], "identity.invalid_link", "{reset:?}");
+        let new = app.sign_in("ada@example.com", &new_password).await;
+        assert_eq!(new.status, StatusCode::OK, "{new:?}");
+        assert_eq!(app.emails().await.len(), emails, "it emails nobody");
+        password = new_password;
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_password_needs_a_user_the_current_one_and_a_strong_new_one() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let uri = "/api/v1/auth/change-password";
+    let new = Uuid::now_v7().to_string();
+    let wrong = json!({ "currentPassword": "a wrong guess", "newPassword": new });
+    let weak = json!({ "currentPassword": PASSWORD, "newPassword": "short" });
+    let same = json!({ "currentPassword": PASSWORD, "newPassword": PASSWORD });
+
+    for (input, code) in [
+        (&wrong, "identity.wrong_password"),
+        (&weak, "identity.weak_password"),
+        (&same, "identity.same_password"),
+    ] {
+        let rest = app.post_as(&ada, uri, input.clone()).await;
+        let input = json!({ "input": input });
+        let graphql = app.graphql_as(&ada, CHANGE_PASSWORD, input).await;
+
+        assert_eq!(rest.status, StatusCode::UNPROCESSABLE_ENTITY, "{rest:?}");
+        assert_eq!(rest.body["code"], code, "{rest:?}");
+        let error = &graphql["errors"][0]["extensions"];
+        assert_eq!(error["code"], "BAD_USER_INPUT", "{graphql}");
+        assert_eq!(error["reason"], code, "{graphql}");
+    }
+    let right = json!({ "currentPassword": PASSWORD, "newPassword": new });
+    let anonymous = app.post(uri, right).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED, "{anonymous:?}");
+    assert_eq!(anonymous.body["code"], "authentication.required");
+
+    let me = app.get_as(&ada, "/api/v1/users/me").await;
+    assert_eq!(me.status, StatusCode::OK, "still signed in: {me:?}");
+    let signed_in = app.sign_in("ada@example.com", PASSWORD).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{signed_in:?}");
 }
 
 #[tokio::test]

@@ -144,7 +144,7 @@ An admin can do the same for any service account: rotate a leaked secret, or rev
 ## 7. Revoke or delete
 
 - **Revoke a secret** with `DELETE /api/v1/service-accounts/{id}/secrets/{secret}`. The secret stops working at once.
-- **Delete the service account** with `DELETE /api/v1/service-accounts/{id}`. That deletes its secrets, and takes away its roles, groups and policies.
+- **Delete the service account** with `DELETE /api/v1/service-accounts/{id}`. That deletes its secrets, and takes away its roles, groups and policies. If it fails halfway, delete it again: until then the account may stay, while its tokens are refused, for an hour, a minute and twice `APP_REQUEST_TIMEOUT_SECS`.
 - **Their access tokens stop at once too**, on every instance that shares the list of revoked tokens ([ADR 0026](../adr/0026-revoke-access-tokens.md)): those a revoked secret bought, and all of a deleted service account's.
 - **Each is recorded**, with who did it and when, as are creating a service account and its secrets ([ADR 0041](../adr/0041-record-changes-to-who-may-do-what.md)). An admin reads the records with `GET /api/v1/identity/changes?principal=<id>`, the newest first. `GET /api/v1/access/changes?principal=<id>` lists what was given to the service account itself, or taken from it: roles, group memberships and its own policies. A change to a group or a role it holds, or to a policy, names that group, role or policy, not the service account.
 

@@ -89,16 +89,14 @@ impl RefreshSession {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use async_trait::async_trait;
-    use identity_domain::{Account, UserAccounts, jobs::RevocationToList};
-    use kernel::{AppError, ErrorKind, TimeDelta};
-    use uuid::Uuid;
+    use identity_domain::jobs::RevocationToList;
+    use kernel::{ErrorKind, TimeDelta};
 
     use super::RefreshSession;
     use crate::{
         IdentityPorts, MAX_ACCESS_TOKEN_TTL, SessionSettings,
         sessions::REVOCATION_TTL,
-        testing::{DeletedWhileUnderWay, Harness, TracedWarnings, UNLISTED},
+        testing::{DeletedWhileUnderWay, FoundThenDeleted, Harness, TracedWarnings, UNLISTED},
     };
 
     #[tokio::test]
@@ -138,36 +136,6 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.code(), "identity.invalid_refresh_token");
-    }
-
-    /// Accounts whose user is deleted as soon as a refresh has found them,
-    /// and that then takes long.
-    struct FoundThenDeleted(Arc<dyn UserAccounts>, Arc<DeletedWhileUnderWay>);
-
-    #[async_trait]
-    impl UserAccounts for FoundThenDeleted {
-        async fn find(&self, id: Uuid) -> Result<Option<Account>, AppError> {
-            let found = self.0.find(id).await?;
-            self.1.delete(id).await?;
-            Ok(found)
-        }
-
-        async fn find_by_email(&self, email: &str) -> Result<Option<Account>, AppError> {
-            self.0.find_by_email(email).await
-        }
-
-        async fn register(&self, email: &str, name: &str) -> Result<Account, AppError> {
-            self.0.register(email, name).await
-        }
-
-        async fn register_with_id(
-            &self,
-            id: Uuid,
-            email: &str,
-            name: &str,
-        ) -> Result<Account, AppError> {
-            self.0.register_with_id(id, email, name).await
-        }
     }
 
     #[tokio::test]

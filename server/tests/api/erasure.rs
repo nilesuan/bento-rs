@@ -5,22 +5,30 @@
 use std::{
     num::NonZeroU32,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
+use async_trait::async_trait;
 use axum::http::{StatusCode, header};
 use files_application::UploadFileInput;
 use files_domain::jobs::ERASE_OWNER_FILES;
 use framework::{Handlers, Settings, Worker};
-use identity_infrastructure::testing::FakeProvider;
-use kernel::{Actor, AppError, ErasedUser, ErrorKind, NewJob, TimeDelta, UserEraser};
+use identity_domain::{RevokedTokens, SessionId};
+use identity_infrastructure::{InMemoryRevokedTokens, testing::FakeProvider};
+use kernel::{
+    Actor, AppError, ErasedUser, ErrorKind, NewJob, TimeDelta, Timestamp, UserEraser,
+    testing::FakeUserEraser,
+};
 use notifications_application::QueueEmailInput;
 use notifications_domain::DeliveryError;
 use serde_json::{Value, json};
-use users_application::{RegisterUserInput, UserErasers, UserView};
+use tokio::{sync::Notify, time::timeout};
+use users_application::{OwnSteps, RegisterUserInput, UserErasers, UserView};
 use users_domain::jobs::ERASE_USER_DATA;
+use uuid::Uuid;
 
 use crate::support::{PASSWORD, TestApp, TestUser};
 
@@ -32,7 +40,7 @@ fn user_uri(user: &TestUser) -> String {
 const ADMIN_CHECK: &str = "/api/v1/jobs/dead?limit=1";
 
 /// The longest a request or a try of a job may run.
-fn longest_run() -> std::time::Duration {
+fn longest_run() -> Duration {
     let longest_try = server::program()
         .job_catalog()
         .expect("the modules' jobs")
@@ -164,6 +172,88 @@ async fn a_deleted_admins_token_is_refused_before_any_job_runs() {
     assert_eq!(app.run_jobs().await, 1, "the erasure's first pass, after");
 }
 
+/// A list of revoked tokens that notes for how long each principal is to
+/// stay on it.
+#[derive(Default)]
+struct NotesHowLong {
+    list: InMemoryRevokedTokens,
+    principals: Mutex<Vec<(Uuid, TimeDelta)>>,
+}
+
+#[async_trait]
+impl RevokedTokens for NotesHowLong {
+    async fn begin(&self) -> Result<(), AppError> {
+        self.list.begin().await
+    }
+
+    async fn revoke_sessions(
+        &self,
+        sessions: &[SessionId],
+        ttl: TimeDelta,
+    ) -> Result<(), AppError> {
+        self.list.revoke_sessions(sessions, ttl).await
+    }
+
+    async fn revoke_principal(&self, principal: Uuid, ttl: TimeDelta) -> Result<(), AppError> {
+        self.principals
+            .lock()
+            .expect("not poisoned")
+            .push((principal, ttl));
+        self.list.revoke_principal(principal, ttl).await
+    }
+
+    async fn is_revoked(
+        &self,
+        principal: Uuid,
+        session: Option<SessionId>,
+        issued_at: Timestamp,
+    ) -> Result<bool, AppError> {
+        self.list.is_revoked(principal, session, issued_at).await
+    }
+}
+
+/// How long the entry of whoever is deleted lasts depends on how long a
+/// request may run, which the modules get from the server's settings
+/// (ADR 0144).
+#[tokio::test]
+async fn whoever_is_deleted_stays_listed_for_as_long_as_this_servers_requests_need() {
+    let list = Arc::new(NotesHowLong::default());
+    // Not the default: the entries follow the setting.
+    let request_timeout = Duration::from_secs(120);
+    let app = TestApp::with_revoked_tokens_and_request_timeout(list.clone(), request_timeout).await;
+    let admin = app.admin("admin@example.com").await;
+    let ada = app.sign_up("ada@example.com").await;
+    let etl = app
+        .post_as(
+            &admin,
+            "/api/v1/service-accounts",
+            json!({ "name": "etl", "description": "" }),
+        )
+        .await;
+    assert_eq!(etl.status, StatusCode::CREATED, "{etl:?}");
+    let etl: Uuid = etl.body["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("an id");
+
+    let deleted = [
+        app.delete_as(&admin, &user_uri(&ada)).await,
+        app.delete_as(&admin, &format!("/api/v1/service-accounts/{etl}"))
+            .await,
+    ];
+
+    for answer in deleted {
+        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{answer:?}");
+    }
+    let an_hour_and_a_minute = TimeDelta::minutes(61);
+    let kept = an_hour_and_a_minute + TimeDelta::minutes(2 * 2);
+    let noted = || list.principals.lock().expect("not poisoned").split_off(0);
+    assert_eq!(noted(), [(ada.uuid(), kept), (etl, kept)], "the requests'");
+    assert_eq!(app.run_jobs().await, 1, "the erasure's first pass");
+    let twice = [(ada.uuid(), kept); 2];
+    assert_eq!(noted(), twice, "its own step's, then identity's");
+}
+
 #[tokio::test]
 async fn the_graphql_mutation_stops_the_deleted_users_tokens_at_once() {
     let app = TestApp::in_memory().await;
@@ -270,6 +360,11 @@ async fn a_deleted_user_leaves_nothing_behind_in_any_module() {
         )
         .await;
     assert_eq!(reset.status, StatusCode::ACCEPTED, "{reset:?}");
+    assert_eq!(
+        app.run_jobs().await,
+        1,
+        "the job that writes the reset's email"
+    );
     // Access: a role, a group and a policy of her own.
     app.give_role(ada.uuid(), "support").await;
     app.put_json_as(&admin, "/api/v1/groups/ops", json!({}))
@@ -991,12 +1086,12 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
     assert_eq!(reorder["rollout"]["users"], json!([bob.id]));
 }
 
-/// Identity's step of the erasure while the identity module's cache server
-/// refuses the list's script, as one whose ACL changed under running
-/// instances does: it fails until the server allows the script again. It
-/// stands in for identity's eraser, which still deletes the rest
-/// meanwhile, as its own tests show, so that the job runs as the worker
-/// runs it.
+/// Identity's step of the erasure, and the end of the user's sessions,
+/// while the identity module's cache server refuses the list's script, as
+/// one whose ACL changed under running instances does: it fails until the
+/// server allows the script again. It stands in for identity's eraser,
+/// which still deletes the rest meanwhile, as its own tests show, so that
+/// the job runs as the worker runs it.
 #[derive(Default)]
 struct RefusingTheScript(AtomicBool);
 
@@ -1006,7 +1101,7 @@ impl RefusingTheScript {
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait]
 impl UserEraser for RefusingTheScript {
     async fn erase_user(&self, _: &ErasedUser) -> Result<(), AppError> {
         if self.0.load(Ordering::SeqCst) {
@@ -1019,9 +1114,28 @@ impl UserEraser for RefusingTheScript {
     }
 }
 
+/// The account's deletion, after which the erasure waits until the test
+/// lets it go on.
+struct WaitsOnceTheAccountIsGone {
+    account: Arc<dyn UserEraser>,
+    gone: Notify,
+    go_on: Notify,
+}
+
+#[async_trait]
+impl UserEraser for WaitsOnceTheAccountIsGone {
+    async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
+        self.account.erase_user(user).await?;
+        self.gone.notify_one();
+        self.go_on.notified().await;
+        Ok(())
+    }
+}
+
 /// A worker of the erasure's jobs and the files module's, as the server's
-/// runs them, but for identity's step, which `identity` takes.
-fn worker_with_identity_step(app: &TestApp, identity: Arc<RefusingTheScript>) -> Worker {
+/// runs them, but for the users module's own steps, which `own` takes, and
+/// identity's, which `identity` takes.
+fn worker_with(app: &TestApp, own: OwnSteps, identity: Arc<dyn UserEraser>) -> Worker {
     let modules = app.modules();
     let erasers: UserErasers = vec![
         ("identity", identity),
@@ -1034,17 +1148,77 @@ fn worker_with_identity_step(app: &TestApp, identity: Arc<RefusingTheScript>) ->
         .add(modules.files.job_handlers())
         .expect("files' handlers");
     handlers
-        .add(
-            modules
-                .users
-                .job_handlers(modules.users.account_eraser(), erasers),
-        )
+        .add(modules.users.job_handlers(own, erasers))
         .expect("the erasure's handler");
     Worker::new(
         &modules.jobs,
         handlers,
         NonZeroU32::new(16).expect("not zero"),
     )
+}
+
+/// A worker of the erasure's jobs and the files module's, as the server's
+/// runs them, but for what the identity module's list of revoked tokens
+/// does: `identity` ends the user's sessions, and takes identity's step.
+fn worker_with_identity_step(app: &TestApp, identity: Arc<RefusingTheScript>) -> Worker {
+    let own = OwnSteps {
+        sessions: identity.clone(),
+        ..app.modules().users.own_steps()
+    };
+    worker_with(app, own, identity)
+}
+
+/// A first pass of the erasure of `user`, which `DeleteUser` queues before
+/// it ends the user's sessions and deletes their account. It carries what a
+/// release before #279 gave it, and no id of the erasure: the users module
+/// has no record of one here for it to name (ADR 0094).
+fn first_pass(app: &TestApp, user: &TestUser) -> NewJob {
+    let payload = json!({
+        "userId": user.uuid(),
+        "email": user.email,
+        "deletedAt": app.now(),
+    });
+    NewJob::new(ERASE_USER_DATA, &payload).expect("a payload")
+}
+
+/// A worker may take the erasure's job before the request that queued it
+/// has ended the user's sessions. Their token is refused all the same once
+/// the account has gone, before identity's step has run: until then it
+/// would keep every right that their roles give (ADR 0144).
+#[tokio::test]
+async fn no_token_works_once_the_job_has_deleted_the_account() {
+    let app = TestApp::in_memory().await;
+    let admin = app.admin("admin@example.com").await;
+    let eve = app.admin("eve@example.com").await;
+    // The sign-ups' emails, which this test's worker has no handler for.
+    app.emails().await;
+    let own = app.modules().users.own_steps();
+    let account = Arc::new(WaitsOnceTheAccountIsGone {
+        account: own.account,
+        gone: Notify::new(),
+        go_on: Notify::new(),
+    });
+    let own = OwnSteps {
+        account: account.clone(),
+        sessions: own.sessions,
+    };
+    let worker = worker_with(&app, own, Arc::new(FakeUserEraser::new()));
+    app.enqueue(first_pass(&app, &eve)).await;
+    assert_eq!(app.get_as(&eve, ADMIN_CHECK).await.status, StatusCode::OK);
+
+    let (ran, (found, by_eve)) = tokio::join!(worker.run_due(), async {
+        timeout(Duration::from_secs(30), account.gone.notified())
+            .await
+            .expect("the job deletes her account");
+        let found = app.get_as(&admin, &user_uri(&eve)).await;
+        let by_eve = app.get_as(&eve, ADMIN_CHECK).await;
+        account.go_on.notify_one();
+        (found, by_eve)
+    });
+
+    assert_eq!(ran.len(), 1, "the erasure's first pass");
+    assert_eq!(found.status, StatusCode::NOT_FOUND, "she is gone");
+    assert_eq!(by_eve.status, StatusCode::UNAUTHORIZED, "{by_eve:?}");
 }
 
 /// While identity's step keeps failing, the worker still deletes the
@@ -1067,18 +1241,7 @@ async fn while_identitys_step_keeps_failing_one_last_pass_waits_with_the_job_for
     let worker = worker_with_identity_step(&app, identity.clone());
     // As `DeleteUser` queued it before the list refused to stop her
     // tokens: the request failed with 500, and left her account.
-    app.enqueue(
-        NewJob::new(
-            ERASE_USER_DATA,
-            &json!({
-                "userId": ada.uuid(),
-                "email": ada.email,
-                "deletedAt": app.now(),
-            }),
-        )
-        .expect("a payload"),
-    )
-    .await;
+    app.enqueue(first_pass(&app, &ada)).await;
 
     let mut tries = worker.run_due().await.len();
     for _ in 0..60 {

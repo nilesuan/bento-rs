@@ -4,6 +4,7 @@
 - Date: 2026-12-23
 - Amends [0010](0010-notifications-module.md), [0017](0017-observability.md), [0019](0019-background-jobs.md), [0039](0039-delete-rows-past-their-retention-period.md), [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md), [0044](0044-drain-probe-workers-and-name-the-commit.md) and [0086](0086-let-a-job-be-unique-by-a-key.md)
 - Amended by [0102](0102-keep-emails-while-the-provider-refuses-the-sender.md): while the provider refuses the sender, an email and its job wait for up to a day, and neither loses a try
+- Amended by [0146](0146-do-the-same-for-every-address-that-asks-for-a-password-reset.md): a request for a password reset waits for the queue, and fails with it, for every address alike; its job writes the email
 
 ## Context
 
