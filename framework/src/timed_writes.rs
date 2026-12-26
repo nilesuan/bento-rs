@@ -12,7 +12,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpStream,
-    time::{Instant, Sleep, sleep},
+    time::{Sleep, sleep},
 };
 
 use crate::unread::Unread;
@@ -20,9 +20,6 @@ use crate::unread::Unread;
 /// How long a client that is still sending has, at most, to take the answer
 /// that did not wait for that.
 const TO_BE_HEARD: Duration = Duration::from_secs(5);
-
-/// One that sends nothing for this long is done, but leaves its side open.
-const SILENCE: Duration = Duration::from_secs(1);
 
 /// A stream whose writes fail once they have waited for `limit` without its
 /// client taking anything ([ADR 0147]).
@@ -47,8 +44,8 @@ pub struct TimedWrites<S> {
     /// Runs while a write waits.
     waiting: Option<Pin<Box<Sleep>>>,
     unread: Unread,
-    /// Runs while the shutdown waits, which it does until then at most.
-    closing: Option<(Pin<Box<Sleep>>, Instant)>,
+    /// Runs while the shutdown waits.
+    closing: Option<Pin<Box<Sleep>>>,
     /// Called as the connection ends, for what the kernel still holds of it.
     leave: fn(&S, Option<Duration>),
 }
@@ -110,7 +107,12 @@ impl<S: AsyncRead + Unpin> AsyncRead for TimedWrites<S> {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buffer)
+        let this = self.get_mut();
+        let read = Pin::new(&mut this.stream).poll_read(cx, buffer);
+        if read.is_pending() {
+            this.unread.nothing_came(cx);
+        }
+        read
     }
 }
 
@@ -146,28 +148,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
 
     /// Tells the client that nothing more comes. If it may still be sending a
     /// request that has its answer, what it sends is then read and thrown
-    /// away until it has closed its side too, or falls silent, for
-    /// [`TO_BE_HEARD`] at most: the kernel resets a connection that is closed
-    /// with something unread, or that still gets something after, and a
-    /// client that is told so before it has read the answer may never read
-    /// it.
-    ///
-    /// hyper reads the rest of a small body by itself, which nothing here
-    /// can tell from one that is still to come: [`SILENCE`] ends the wait.
+    /// away until it has closed its side too, for [`TO_BE_HEARD`] at most:
+    /// the kernel resets a connection that is closed with something unread,
+    /// or that still gets something after, and a client that is told so
+    /// before it has read the answer may never read it.
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let (wait, end) = match &mut this.closing {
+        let closing = match &mut this.closing {
             Some(closing) => closing,
             closing @ None => {
                 ready!(Pin::new(&mut this.stream).poll_shutdown(cx))?;
                 if !this.unread.is_so() {
                     return Poll::Ready(Ok(()));
                 }
-                closing.insert((Box::pin(sleep(SILENCE)), Instant::now() + TO_BE_HEARD))
+                closing.insert(Box::pin(sleep(TO_BE_HEARD)))
             }
         };
         // Before the rest, which never ends for one that sends fast enough.
-        if wait.as_mut().poll(cx).is_ready() {
+        if closing.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Ok(()));
         }
         let mut space = [MaybeUninit::uninit(); 16 * 1024];
@@ -177,7 +175,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
             if read.is_err() || sent.filled().is_empty() {
                 return Poll::Ready(Ok(()));
             }
-            wait.as_mut().reset((Instant::now() + SILENCE).min(*end));
         }
     }
 }
@@ -236,7 +233,7 @@ mod tests {
     use http_body_util::Full;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
-        time::{advance, timeout},
+        time::{Instant, advance, timeout},
     };
 
     use super::*;
@@ -353,25 +350,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_client_that_does_not_close_is_given_5_seconds_or_one_of_silence() {
-        for (pieces, given) in [(0, 1_000), (1, 1_900), (4, 4_600), (5, 5_000), (9, 5_000)] {
+    async fn a_client_that_does_not_close_is_given_5_seconds() {
+        for sends in [false, true] {
             let (mut server, mut client) = answered_early();
             let started = Instant::now();
 
             let send = async {
-                for _ in 0..pieces {
-                    sleep(Duration::from_millis(900)).await;
-                    let sent = client.write_all(&[7; 16]).await;
-                    sent.expect("the server takes it");
+                for _ in 0..100 {
+                    sleep(Duration::from_millis(100)).await;
+                    if sends {
+                        let sent = client.write_all(&[7; 16]).await;
+                        sent.expect("the server takes it");
+                    }
                 }
-                sleep(LIMIT).await;
             };
             tokio::select! {
                 closed = server.shutdown() => closed.expect("it closes"),
-                () = send => panic!("it takes more than a minute"),
+                () = send => panic!("it takes 10 seconds"),
             }
 
-            assert_eq!(started.elapsed(), Duration::from_millis(given), "{pieces}");
+            assert_eq!(started.elapsed(), Duration::from_secs(5), "{sends}");
         }
     }
 
@@ -380,6 +378,7 @@ mod tests {
         let client = tokio::io::join(tokio::io::repeat(7), tokio::io::sink());
         let mut server = TimedWrites::new(client, None, Unread::default(), |_, _| {});
         drop(server.unread.watch(Full::<Bytes>::from("not read")));
+        let started = Instant::now();
 
         let clock = async {
             for _ in 0..60 {
@@ -387,9 +386,12 @@ mod tests {
             }
         };
         tokio::select! {
+            biased;
             closed = server.shutdown() => closed.expect("it closes"),
             () = clock => panic!("it takes more than a minute"),
         }
+
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
     }
 
     #[tokio::test(start_paused = true)]

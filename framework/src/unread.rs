@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     task::{Context, Poll, ready},
 };
@@ -12,19 +12,45 @@ use std::{
 use http_body::{Body, Frame, SizeHint};
 
 /// Whether that is so of a connection's last request, whose client may then
-/// still be sending it.
+/// still be sending it. Any number but [`READ`] says that it is, and counts
+/// how often hyper has [looked for more](Unread::nothing_came) since.
 #[derive(Debug, Clone, Default)]
-pub struct Unread(Arc<AtomicBool>);
+pub struct Unread(Arc<AtomicU8>);
+
+const READ: u8 = 0;
+const DROPPED: u8 = 1;
+
+/// The most looks at a connection that hyper is about to close: one that had
+/// begun as another thread dropped the body, and one for the rest of it.
+const LAST_LOOK: u8 = DROPPED + 2;
 
 impl Unread {
     pub fn is_so(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(Ordering::Relaxed) != READ
+    }
+
+    /// Notes that hyper looked for more from the client, and nothing was
+    /// there.
+    ///
+    /// Once a body is dropped, hyper takes what is there of its rest. Where
+    /// that is not all, it never looks again, and closes the connection.
+    /// Where it is, as with a small one, hyper waits for the next request, so
+    /// it looks each time that it is woken, as it is here.
+    pub fn nothing_came(&self, cx: &Context<'_>) {
+        match self.0.load(Ordering::Relaxed) {
+            READ => {}
+            LAST_LOOK.. => self.0.store(READ, Ordering::Relaxed),
+            looks => {
+                self.0.store(looks + 1, Ordering::Relaxed);
+                cx.waker().wake_by_ref();
+            }
+        }
     }
 
     /// The body of a new request on the connection, which says it here if it
     /// is dropped before its end.
     pub fn watch<B: Body + Unpin>(&self, body: B) -> Watched<B> {
-        self.0.store(false, Ordering::Relaxed);
+        self.0.store(READ, Ordering::Relaxed);
         Watched {
             body,
             ended: false,
@@ -71,13 +97,15 @@ impl<B: Body + Unpin> Body for Watched<B> {
 impl<B: Body + Unpin> Drop for Watched<B> {
     fn drop(&mut self) {
         if !self.ended && !self.body.is_end_stream() {
-            self.unread.0.store(true, Ordering::Relaxed);
+            self.unread.0.store(DROPPED, Ordering::Relaxed);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::task::Waker;
+
     use axum::{body::Bytes, http::HeaderMap};
     use http_body_util::{BodyExt as _, Channel, Empty, Full};
 
@@ -127,5 +155,25 @@ mod tests {
         body.frame().await.expect("there is one").expect("it came");
         drop(body);
         assert!(!unread.is_so(), "nothing comes after the trailers");
+    }
+
+    #[test]
+    fn nor_is_one_after_which_hyper_goes_on_looking() {
+        let unread = Unread::default();
+        let cx = Context::from_waker(Waker::noop());
+
+        for looks_before in [0, 1, 7] {
+            for _ in 0..looks_before {
+                unread.nothing_came(&cx);
+                assert!(!unread.is_so(), "no body was dropped");
+            }
+            drop(unread.watch(Full::<Bytes>::from("hello")));
+            for _ in 0..2 {
+                unread.nothing_came(&cx);
+                assert!(unread.is_so(), "hyper may be about to close");
+            }
+            unread.nothing_came(&cx);
+            assert!(!unread.is_so(), "it waits for the next request");
+        }
     }
 }

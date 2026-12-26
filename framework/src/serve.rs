@@ -694,6 +694,49 @@ mod tests {
         assert!(answer.ends_with("no"), "{answer}");
     }
 
+    /// As one on a poor line does, or one that makes its request as it goes.
+    #[tokio::test]
+    async fn a_client_can_go_on_sending_after_an_early_answer() {
+        let (addr, _stop) = start_with(router_that_refuses(), LIMITS).await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        let head = format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {LARGE}\r\n\r\n");
+        client.write_all(head.as_bytes()).await.expect("writes it");
+        let mut answer = String::new();
+        let read = soon(client.read_to_string(&mut answer)).await;
+        read.expect("reading the answer");
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+
+        let sent = soon(client.write_all(&vec![0; LARGE])).await;
+
+        sent.expect("the server takes what it does not read");
+    }
+
+    /// Of a small request, hyper has it all by then.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_does_not_wait_for_an_idle_client_whose_request_went_unread() {
+        let limits = ConnectionLimits {
+            header_read_timeout: None,
+            ..LIMITS
+        };
+        let (addr, stop, stopped) = start_to_stop(router_that_refuses(), limits).await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        let request = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nabc";
+        let written = client.write_all(request.as_bytes()).await;
+        written.expect("writes it");
+        let mut status = [0; 12];
+        let read = soon(client.read_exact(&mut status)).await;
+        read.expect("reading the answer");
+        assert_eq!(&status, b"HTTP/1.1 403");
+        // The clock moves only once the server has nothing left to do.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        let began = Instant::now();
+        stop.send(()).expect("the server runs");
+        soon(stopped).await.expect("no panic");
+
+        assert_eq!(began.elapsed(), Duration::ZERO);
+    }
+
     /// Also where it left an earlier one unread.
     #[tokio::test]
     async fn a_client_whose_last_request_was_read_keeps_no_slot() {

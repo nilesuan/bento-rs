@@ -17,14 +17,15 @@ More answers will come early once uploads go to the store as they arrive (#57): 
 Alternatives:
 
 - **Read the rest of the body first, then answer.** Each refusal would take as long as the upload that it refuses, and an anonymous caller could keep the server at it until the request runs out of time, which ADR 0097 ended.
-- **Wait for up to 30 seconds while the client keeps sending, and for 5 of silence**, as nginx does (`lingering_time` and `lingering_timeout`). It serves a client that sends for longer than 5 seconds before it looks at anything. But the connection counts among `APP_MAX_CONNECTIONS` for as long, and it takes no token to get there.
+- **Wait for up to 30 seconds while the client keeps sending**, as nginx does (`lingering_time`). It serves a client that sends for longer than 5 seconds before it looks at anything. But the connection counts among `APP_MAX_CONNECTIONS` for as long, and it takes no token to get there.
+- **Give up on a client that is silent for a second.** One on a poor line is silent for longer each time that a few packets in a row are lost.
 - **Wait whenever the server closes a connection.** Those that a stop finds idle would hold it up for as long as their clients take to notice.
 - **Leave it to the proxy in front.** nginx reads the whole request before it passes any of it on, unless told otherwise (`proxy_request_buffering`). ADR 0098 decided that the server should do by itself what it can.
 
 ## Decision
 
-- **Where a connection closes and part of its last request's body was not read, the server first says that nothing more comes, then reads what the client still sends and throws it away**, until the client closes its side or sends nothing for a second, for 5 seconds at most. `Unread`, in [unread.rs](../../framework/src/unread.rs), notes whether a body is dropped before its end, and `TimedWrites`, in [timed_writes.rs](../../framework/src/timed_writes.rs), waits as hyper shuts the connection down.
-- **Every other connection closes at once**, as before, but for one: hyper reads the rest of a small body by itself, where it is there already, and keeps the connection. Nothing tells the server so. Where that request was the connection's last, its close waits for the second of silence, unless the client closes first.
+- **Where a connection closes and part of its last request's body was not read, the server first says that nothing more comes, then reads what the client still sends and throws it away**, until the client closes its side, for 5 seconds at most. `Unread`, in [unread.rs](../../framework/src/unread.rs), notes whether a body is dropped before its end, and `TimedWrites`, in [timed_writes.rs](../../framework/src/timed_writes.rs), waits as hyper shuts the connection down.
+- **Every other connection closes at once**, as before. hyper reads the rest of a small body by itself, where it is there already, and keeps the connection; that it then goes on to look for the next request tells `Unread` so. Only where such a connection closes right behind the answer, as one with `Connection: close` or at a stop does, may it wait for its client too.
 - **There is no setting.** 5 seconds are enough for a client that looks for an answer while it sends, and a stop gives the last client as long ([ADR 0147](0147-close-a-connection-whose-client-takes-nothing.md)).
 - `http-body` becomes a direct dependency of `framework`, for the body that notes how it ended. It was in the tree already, under axum.
 
