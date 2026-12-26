@@ -1,73 +1,54 @@
-//! Whether a request was answered before all of its body was read.
+//! Reads the rest of a request whose answer did not wait for all of it.
 
 use std::{
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
+    future::poll_fn,
+    pin::{Pin, pin},
     task::{Context, Poll, ready},
+    time::Duration,
 };
 
 use http_body::{Body, Frame, SizeHint};
+use tokio::{runtime::Handle, time::sleep};
+use tokio_util::task::TaskTracker;
 
-/// Whether that is so of a connection's last request, whose client may then
-/// still be sending it. Any number but [`READ`] says that it is, and counts
-/// how often hyper has [looked for more](Unread::nothing_came) since.
-#[derive(Debug, Clone, Default)]
-pub struct Unread(Arc<AtomicU8>);
+/// How long a client has, at most, to finish its request once the answer to
+/// it has begun.
+const TO_BE_HEARD: Duration = Duration::from_secs(5);
 
-const READ: u8 = 0;
-const DROPPED: u8 = 1;
-
-/// The most looks at a connection that hyper is about to close: one that had
-/// begun as another thread dropped the body, and one for the rest of it.
-const LAST_LOOK: u8 = DROPPED + 2;
-
-impl Unread {
-    pub fn is_so(&self) -> bool {
-        self.0.load(Ordering::Relaxed) != READ
-    }
-
-    /// Notes that hyper looked for more from the client, and nothing was
-    /// there.
-    ///
-    /// Once a body is dropped, hyper takes what is there of its rest. Where
-    /// that is not all, it never looks again, and closes the connection.
-    /// Where it is, as with a small one, hyper waits for the next request, so
-    /// it looks each time that it is woken, as it is here.
-    pub fn nothing_came(&self, cx: &Context<'_>) {
-        match self.0.load(Ordering::Relaxed) {
-            READ => {}
-            LAST_LOOK.. => self.0.store(READ, Ordering::Relaxed),
-            looks => {
-                self.0.store(looks + 1, Ordering::Relaxed);
-                cx.waker().wake_by_ref();
-            }
-        }
-    }
-
-    /// The body of a new request on the connection, which says it here if it
-    /// is dropped before its end.
-    pub fn watch<B: Body + Unpin>(&self, body: B) -> Watched<B> {
-        self.0.store(READ, Ordering::Relaxed);
-        Watched {
-            body,
-            ended: false,
-            unread: self.clone(),
-        }
-    }
-}
-
-/// See [`Unread::watch`].
+/// A request's body, the rest of which is read and thrown away where it is
+/// dropped before its end ([ADR 0149]).
+///
+/// hyper would close the connection behind the answer. The kernel resets one
+/// that is closed with something unread, or that still gets something after,
+/// and a client that is still sending may meet that before it has read its
+/// answer.
+///
+/// [ADR 0149]: ../../docs/adr/0149-hear-out-a-client-that-is-answered-early.md
 #[derive(Debug)]
-pub struct Watched<B: Body + Unpin> {
-    body: B,
-    ended: bool,
-    unread: Unread,
+pub struct HeardOut<B: Body + Send + Unpin + 'static> {
+    /// `None` once it has ended.
+    body: Option<B>,
+    /// Whether the client sends it unasked, or has been asked for it.
+    asked: bool,
+    /// Holds the request until its answer begins, or nobody waits for one.
+    answering: TaskTracker,
+    runtime: Handle,
 }
 
-impl<B: Body + Unpin> Body for Watched<B> {
+impl<B: Body + Send + Unpin + 'static> HeardOut<B> {
+    /// The body of a request that `answering` tracks, on the runtime that
+    /// serves it.
+    pub fn new(body: B, asked: bool, answering: TaskTracker) -> Self {
+        Self {
+            body: Some(body),
+            asked,
+            answering,
+            runtime: Handle::current(),
+        }
+    }
+}
+
+impl<B: Body + Send + Unpin + 'static> Body for HeardOut<B> {
     type Data = B::Data;
     type Error = B::Error;
 
@@ -76,104 +57,165 @@ impl<B: Body + Unpin> Body for Watched<B> {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        let frame = ready!(Pin::new(&mut this.body).poll_frame(cx));
-        this.ended = match &frame {
-            // Not every reader looks for the end behind the trailers.
-            Some(Ok(frame)) => frame.is_trailers(),
-            Some(Err(_)) | None => true,
+        this.asked = true;
+        let Some(body) = &mut this.body else {
+            return Poll::Ready(None);
         };
+        let frame = ready!(Pin::new(body).poll_frame(cx));
+        if !matches!(&frame, Some(Ok(frame)) if !frame.is_trailers()) {
+            this.body = None;
+        }
         Poll::Ready(frame)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.body.as_ref().is_none_or(Body::is_end_stream)
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        let body = self.body.as_ref();
+        body.map_or_else(|| SizeHint::with_exact(0), Body::size_hint)
     }
 }
 
-impl<B: Body + Unpin> Drop for Watched<B> {
+impl<B: Body + Send + Unpin + 'static> Drop for HeardOut<B> {
     fn drop(&mut self) {
-        if !self.ended && !self.body.is_end_stream() {
-            self.unread.0.store(DROPPED, Ordering::Relaxed);
+        if let Some(body) = self.body.take()
+            && self.asked
+            && !body.is_end_stream()
+        {
+            let rest = throw_away(body, self.answering.clone());
+            self.runtime.spawn(rest);
+        }
+    }
+}
+
+async fn throw_away<B: Body + Unpin>(mut body: B, answering: TaskTracker) {
+    let mut enough = pin!(async {
+        answering.wait().await;
+        sleep(TO_BE_HEARD).await;
+    });
+    loop {
+        tokio::select! {
+            // Before the rest, which never ends for one that sends fast enough.
+            biased;
+            () = &mut enough => break,
+            frame = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)) => {
+                if !matches!(frame, Some(Ok(_))) {
+                    break;
+                }
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::task::Waker;
-
     use axum::{body::Bytes, http::HeaderMap};
-    use http_body_util::{BodyExt as _, Channel, Empty, Full};
+    use http_body_util::{BodyExt as _, Channel, Full, channel::Sender};
+    use tokio::time::{Instant, advance};
 
     use super::*;
 
-    #[tokio::test]
-    async fn a_body_that_is_dropped_before_its_end_is_unread() {
-        let unread = Unread::default();
-        assert!(!unread.is_so());
+    /// A request whose answer has begun, and its client.
+    fn answered(asked: bool) -> (Sender<Bytes>, HeardOut<Channel<Bytes>>) {
+        let (client, body) = Channel::new(1);
+        let answering = TaskTracker::new();
+        answering.close();
+        (client, HeardOut::new(body, asked, answering))
+    }
 
-        drop(unread.watch(Full::<Bytes>::from("hello")));
-        assert!(unread.is_so());
+    /// For how many seconds its client can go on sending.
+    async fn heard_for(mut client: Sender<Bytes>) -> u64 {
+        let started = Instant::now();
+        while client.send_data("more".into()).await.is_ok() {
+            assert!(started.elapsed().as_secs() < 60, "there is no end to it");
+            sleep(Duration::from_millis(100)).await;
+        }
+        started.elapsed().as_secs()
+    }
 
-        // The next request is another matter, with a body or without.
-        drop(unread.watch(Empty::<Bytes>::new()));
-        assert!(!unread.is_so());
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_is_read_for_5_seconds_after_the_answer_has_begun() {
+        let (client, body) = answered(true);
+        drop(body);
+        assert_eq!(heard_for(client).await, 5);
 
-        let (mut client, body) = Channel::<Bytes>::new(2);
-        client.send_data("hello".into()).await.expect("it is there");
-        let mut body = unread.watch(body);
+        let (mut client, mut body) = answered(true);
+        client.send_data("some".into()).await.expect("it is there");
         body.frame().await.expect("there is one").expect("it came");
         drop(body);
-        assert!(unread.is_so(), "nobody knows that this was the last frame");
+        assert_eq!(heard_for(client).await, 5);
+
+        let (client, body) = Channel::<Bytes>::new(1);
+        let answering = TaskTracker::new();
+        let answer = answering.track_future(sleep(Duration::from_secs(7)));
+        answering.close();
+        drop(HeardOut::new(body, true, answering));
+        tokio::spawn(answer);
+        assert_eq!(heard_for(client).await, 12);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn and_no_longer_from_a_client_that_sends_as_fast_as_it_can() {
+        let (mut client, body) = answered(true);
+        drop(body);
+        let started = Instant::now();
+
+        let send = async { while client.send_data("more".into()).await.is_ok() {} };
+        let clock = async {
+            for _ in 0..6_000 {
+                advance(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = send => {}
+            () = clock => panic!("it takes more than a minute"),
+        }
+
+        assert_eq!(started.elapsed().as_secs(), 5);
+    }
+
+    /// It may be about to send its next request.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_was_not_asked_for_the_rest_is_not_waited_for() {
+        let (mut client, body) = answered(false);
+        drop(body);
+        client.send_data("more".into()).await.unwrap_err();
+
+        let (client, mut body) = answered(false);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut body).poll_frame(&mut cx).is_pending());
+        drop(body);
+        assert_eq!(heard_for(client).await, 5, "it was asked");
     }
 
     #[tokio::test]
-    async fn a_body_that_is_read_to_its_end_is_not() {
-        let unread = Unread::default();
-
-        let mut body = unread.watch(Full::<Bytes>::from("hello"));
+    async fn nothing_is_left_of_a_body_that_was_read_to_its_end() {
+        let answering = TaskTracker::new();
+        let full = Full::<Bytes>::from("hello");
+        let mut body = HeardOut::new(full, true, answering);
         assert_eq!(body.size_hint().exact(), Some(5));
+        assert!(!body.is_end_stream());
         body.frame().await.expect("there is one").expect("it came");
+        assert!(body.is_end_stream(), "it says that it holds no more");
         drop(body);
-        assert!(!unread.is_so(), "it said that it holds no more");
 
-        let (mut client, body) = Channel::<Bytes>::new(2);
-        client.send_data("hello".into()).await.expect("it is there");
-        drop(client);
-        let content = unread.watch(body).collect().await.expect("it came");
-        assert_eq!(content.to_bytes(), "hello");
-        assert!(!unread.is_so());
-
-        let (mut client, body) = Channel::<Bytes>::new(2);
+        let (mut client, mut body) = answered(true);
         let trailers = client.send_trailers(HeaderMap::new());
         trailers.await.expect("it is there");
-        let mut body = unread.watch(body);
         body.frame().await.expect("there is one").expect("it came");
+        assert!(body.is_end_stream(), "nothing comes after the trailers");
         drop(body);
-        assert!(!unread.is_so(), "nothing comes after the trailers");
-    }
 
-    #[test]
-    fn nor_is_one_after_which_hyper_goes_on_looking() {
-        let unread = Unread::default();
-        let cx = Context::from_waker(Waker::noop());
+        let (client, mut body) = answered(true);
+        drop(client);
+        assert!(body.frame().await.is_none());
+        assert!(body.frame().await.is_none(), "and it can be asked again");
+        assert_eq!(body.size_hint().exact(), Some(0));
+        drop(body);
 
-        for looks_before in [0, 1, 7] {
-            for _ in 0..looks_before {
-                unread.nothing_came(&cx);
-                assert!(!unread.is_so(), "no body was dropped");
-            }
-            drop(unread.watch(Full::<Bytes>::from("hello")));
-            for _ in 0..2 {
-                unread.nothing_came(&cx);
-                assert!(unread.is_so(), "hyper may be about to close");
-            }
-            unread.nothing_came(&cx);
-            assert!(!unread.is_so(), "it waits for the next request");
-        }
+        assert_eq!(Handle::current().metrics().num_alive_tasks(), 0);
     }
 }
