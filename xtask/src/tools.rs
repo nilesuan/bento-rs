@@ -11,10 +11,13 @@
 //! the hash. So each step that runs the action sets `fallback: none`, and
 //! `checksum` to nothing but `true`.
 //!
-//! The check reads the workflows line by line, as [`crate::fuzzing`] does,
-//! with spaces and tabs for blanks, as YAML reads them: other white space,
-//! such as a no-break space, may be part of a name. It skips the lines of
-//! each block scalar, such as a `run: |` script, which are text: those after
+//! The check reads the workflows line by line, as [`crate::fuzzing`] does.
+//! It refuses, and reads no further, a file with a line that holds white
+//! space other than spaces and tabs, such as a no-break space, which YAML
+//! reads as part of a name or a value, or a byte order mark after the
+//! file's start, which some YAML readers skip at the start of a line: YAML
+//! readers may read those otherwise than the check does. It skips the lines
+//! of each block scalar, such as a `run: |` script, which are text: those after
 //! a key or a `- ` whose `|` or `>` is on its line, whatever anchors and
 //! tags, `&name` and `!name`, come before it. It reads a key after its
 //! anchors, plain or in quotes, and `uses:` and `with:` in any case. It
@@ -57,6 +60,11 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
     for (path, text) in files {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let raw: Vec<&str> = text.lines().collect();
+        let misread = misread(path, &raw);
+        if !misread.is_empty() {
+            found.extend(misread);
+            continue;
+        }
         let lines = fuzzing::significant(&raw);
         for at in outside_block_scalars(&lines) {
             let line = lines[at];
@@ -91,6 +99,31 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
         }
     }
     found
+}
+
+/// A refusal for each line of `raw` that holds a character which YAML
+/// readers may read otherwise than the check does: white space other than a
+/// space or a tab, which Rust's `trim` takes for a blank, but YAML for part
+/// of a name or a value, or for a line break; and a byte order mark, which
+/// some YAML readers skip at the start of any line.
+fn misread(path: &str, raw: &[&str]) -> Vec<String> {
+    raw.iter()
+        .enumerate()
+        .filter_map(|(at, line)| {
+            let character = line.chars().find(|&character| {
+                (character.is_whitespace() && !matches!(character, ' ' | '\t'))
+                    || character == '\u{feff}'
+            })?;
+            Some(format!(
+                "{path}:{number}: the line holds U+{code:04X}, which YAML readers may read \
+                 otherwise than this check: white space other than a space or a tab, or a byte \
+                 order mark after the start of the file. Write a space, or take it out (ADR \
+                 0156).",
+                number = at + 1,
+                code = u32::from(character),
+            ))
+        })
+        .collect()
 }
 
 /// Whether `value`, what follows a `uses:`, names [`ACTION`] at some
@@ -298,14 +331,14 @@ fn without_properties(text: &str) -> &str {
 }
 
 /// `text` without the words, up to a blank, that start it and start with
-/// one of `marks`, and the blanks after each: spaces and tabs, as YAML
-/// reads them, and no other white space, which may be part of a name.
+/// one of `marks`, and the blanks after each: spaces and tabs.
 fn without_words<'a>(text: &'a str, marks: &[char]) -> &'a str {
+    const BLANKS: [char; 2] = [' ', '\t'];
     let mut text = text;
     while text.starts_with(marks) {
         text = text
-            .find(fuzzing::BLANKS)
-            .map_or("", |end| text[end..].trim_start_matches(fuzzing::BLANKS));
+            .find(BLANKS)
+            .map_or("", |end| text[end..].trim_start_matches(BLANKS));
     }
     text
 }
@@ -775,11 +808,6 @@ mod tests {
                 format!("      - !!str uses: actions/checkout@{COMMIT}\n"),
                 vec![],
             ),
-            // To YAML, a no-break space is no blank, but part of the key.
-            (
-                format!("      - \u{a0}uses: taiki-e/install-action@{COMMIT}\n"),
-                vec![elsewhere(7)],
-            ),
             (
                 format!("      - uses: taiki-e/install-action/tools@{COMMIT}\n"),
                 vec![unknown(7)],
@@ -813,45 +841,64 @@ mod tests {
     }
 
     #[test]
-    fn only_spaces_and_tabs_are_blanks() {
-        // To YAML, other white space, such as a no-break space, is text: a
-        // name or a value that holds it is another one, which the action
-        // does not read as `fallback: none`.
-        let unread = |number: usize| {
-            format!(
-                ".github/workflows/commit.yml:{number}: the check does not read this line of the \
-                 step's `with:`. Write each input on a line of its own, as `name: value`, the name \
-                 plain or in quotes (ADR 0156)."
-            )
+    fn a_line_that_yaml_readers_may_read_otherwise_is_refused() {
+        let misread = |number: usize, code: &str| {
+            vec![format!(
+                ".github/workflows/commit.yml:{number}: the line holds U+{code}, which YAML \
+                 readers may read otherwise than this check: white space other than a space or a \
+                 tab, or a byte order mark after the start of the file. Write a space, or take it \
+                 out (ADR 0156)."
+            )]
         };
+        // To YAML, a no-break space is part of a name or a value: the action
+        // gets no `fallback`, or another value.
         for input in [
             "&f \u{a0}fallback: none",
             "fallback\u{a0}: none",
-            "\u{a0}fallback: none",
+            "fallback: none\u{a0}",
         ] {
-            let found = check_one(&workflow(&install(&["tool: cargo-machete@0.10.1", input])));
-            assert_eq!(found.len(), 2, "{input:?}: {found:?}");
-            assert_eq!(found[0], unread(10), "{input:?}");
-            assert!(
-                found[1].starts_with(&format!(
-                    ".github/workflows/commit.yml:7: the step runs \
-                     `taiki-e/install-action@{COMMIT}` without `fallback: none`."
-                )),
-                "{input:?}: {found:?}"
-            );
+            let text = workflow(&install(&["tool: cargo-machete@0.10.1", input]));
+            assert_eq!(check_one(&text), misread(10, "00A0"), "{input:?}");
+        }
+        for (steps, wanted) in [
+            // No comment to YAML, which reads a step that runs the action.
+            (
+                format!(
+                    "      - {{name: Install\u{a0}# tools, uses: taiki-e/install-action@{COMMIT}}}\n"
+                ),
+                misread(7, "00A0"),
+            ),
+            // Some YAML readers skip a byte order mark at the start of a
+            // line, and read a `uses:` of the step above.
+            (
+                format!(
+                    "      - name: Install\n\u{feff}       uses: \"taiki-e/install\\x2daction@{COMMIT}\"\n        \
+                     with:\n          tool: cargo-machete@0.10.1\n"
+                ),
+                misread(8, "FEFF"),
+            ),
+            (
+                format!("      - \u{3000}uses: taiki-e/install-action@{COMMIT}\n"),
+                misread(7, "3000"),
+            ),
+        ] {
+            let text = workflow(&steps);
+            assert_eq!(check_one(&text), wanted, "{text:?}");
         }
 
-        let value = check_one(&workflow(&install(&[
-            "tool: cargo-machete@0.10.1",
-            "fallback: none\u{a0}",
-        ])));
-        assert_eq!(value.len(), 1, "{value:?}");
-        assert!(
-            value[0].starts_with(
-                ".github/workflows/commit.yml:10: the step's `with:` sets `fallback: none\u{a0}`."
-            ),
-            "{value:?}"
+        // A byte order mark at the start of the file is no line's, and a tab
+        // is a blank, or text in a script.
+        let marked = format!(
+            "\u{feff}{}",
+            workflow(&format!(
+                "      - run: |\n          printf 'a\tb'\n{}",
+                install(&[
+                    "tool: cargo-machete@0.10.1",
+                    "fallback: none\t# nothing else"
+                ])
+            ))
         );
+        assert_eq!(check_one(&marked), Vec::<String>::new(), "{marked:?}");
     }
 
     #[test]
