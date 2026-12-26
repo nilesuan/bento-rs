@@ -34,7 +34,7 @@ use std::{
     future::pending,
     net::SocketAddr,
     num::NonZeroUsize,
-    pin::pin,
+    pin::{Pin, pin},
     sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
@@ -42,7 +42,7 @@ use std::{
 
 use axum::{
     Router,
-    http::{Request, Version, header::EXPECT},
+    http::{Request, Response},
 };
 use http_body::Body;
 use hyper_util::{
@@ -62,7 +62,10 @@ use tokio_util::{
 };
 use tower::Service as _;
 
-use crate::{timed_writes::TimedWrites, unread::HeardOut};
+use crate::{
+    timed_writes::TimedWrites,
+    unread::{self, Watched},
+};
 
 /// How long a stop waits for a client to do its part: to send the rest of
 /// its request's headers, and at the end, to take the last answer.
@@ -308,15 +311,6 @@ fn is_connection_error(error: &std::io::Error) -> bool {
     )
 }
 
-/// Whether the client may be waiting for a `100 Continue` before it sends the
-/// body, by the rule that hyper has for sending one. Once such a client has
-/// its answer, it may never send that body, but its next request.
-fn waits_to_be_asked<B>(request: &Request<B>) -> bool {
-    let expected = request.headers().get(EXPECT);
-    request.version() > Version::HTTP_10
-        && expected.is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"))
-}
-
 /// Wraps the per-connection service so that the first request it serves fires
 /// a signal. That lets [`serve`] bound the time from a connection opening to
 /// its first request without bounding a long-lived request once it is under
@@ -334,14 +328,18 @@ struct WatchedRequests<S> {
     running: TaskTracker,
 }
 
-impl<S, B> tower::Service<Request<B>> for WatchedRequests<S>
+impl<S, B, T> tower::Service<Request<B>> for WatchedRequests<S>
 where
-    S: tower::Service<Request<HeardOut<B>>>,
+    S: tower::Service<Request<Watched<B>>, Response = Response<T>>,
+    S::Future: Send + 'static,
+    S::Error: Send,
     B: Body + Send + Unpin + 'static,
+    T: Send,
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = TrackedFuture<TrackedFuture<S::Future>>;
+    type Future =
+        TrackedFuture<Pin<Box<dyn Future<Output = Result<Response<T>, S::Error>> + Send>>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(cx)
@@ -353,12 +351,14 @@ where
         {
             let _ = sender.send(());
         }
-        let unasked = !waits_to_be_asked(&request);
-        let answering = TaskTracker::new();
-        let request = request.map(|body| HeardOut::new(body, unasked, answering.clone()));
-        let answer = answering.track_future(self.inner.call(request));
-        answering.close();
-        self.running.track_future(answer)
+        let (request, rest) = unread::watch(request);
+        let answer = self.inner.call(request);
+        self.running.track_future(Box::pin(async move {
+            // Its future is dropped with this, and with it what it held.
+            let mut answer = answer.await?;
+            rest.hear_out(&mut answer).await;
+            Ok(answer)
+        }))
     }
 }
 
@@ -368,7 +368,6 @@ mod tests {
 
     use axum::{
         Router,
-        body::Bytes,
         http::StatusCode,
         routing::{get, post},
     };
@@ -380,7 +379,7 @@ mod tests {
         time::{Instant, timeout},
     };
 
-    use super::*;
+    use super::{ConnectionLimits, serve};
 
     /// Limits that no test here reaches, but for those that it changes.
     const LIMITS: ConnectionLimits = ConnectionLimits {
@@ -686,29 +685,23 @@ mod tests {
 
     /// Answers what comes to `/` before it reads any of it.
     fn router_that_refuses() -> Router {
-        Router::new()
-            .route("/", post(|| async { (StatusCode::FORBIDDEN, "no") }))
-            .route("/read", post(|body: Bytes| async move { body }))
+        Router::new().route("/", post(|| async { (StatusCode::FORBIDDEN, "no") }))
     }
 
-    /// Sends the start of a request that this refuses, and takes the answer.
-    async fn ask_and_be_refused(addr: SocketAddr, start: &str) -> TcpStream {
-        let mut client = TcpStream::connect(addr).await.expect("connects");
-        let start = format!("POST / HTTP/1.1\r\nHost: localhost\r\n{start}");
-        let written = client.write_all(start.as_bytes()).await;
-        written.expect("writes the start");
-        read_refusal(&mut client).await;
-        client
-    }
-
-    async fn read_refusal(client: &mut TcpStream) {
+    /// Sends a request to it, or a part of one, and reads the answer.
+    async fn ask_and_be_refused(client: &mut TcpStream, rest: &str) -> String {
+        let request = format!("POST / HTTP/1.1\r\nHost: localhost\r\n{rest}");
+        let written = client.write_all(request.as_bytes()).await;
+        written.expect("writes it");
         let mut answer = Vec::new();
         while !answer.ends_with(b"\r\n\r\nno") {
             let read = soon(client.read_buf(&mut answer)).await;
             assert_ne!(read.expect("reading the answer"), 0, "it closed");
         }
-        assert!(answer.starts_with(b"HTTP/1.1 403 "));
+        String::from_utf8(answer).expect("text")
     }
+
+    const CLOSES: &str = "\r\nconnection: close\r\n";
 
     #[tokio::test]
     async fn a_client_that_sends_all_of_its_request_first_gets_an_early_answer() {
@@ -720,17 +713,42 @@ mod tests {
         let sent = soon(client.write_all(&vec![0; LARGE])).await;
 
         sent.expect("the server takes what it does not need");
-        read_refusal(&mut client).await;
-
-        // The connection is still good for the next request.
-        let next = "POST /read HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\
-                    Connection: close\r\n\r\nabc";
-        client.write_all(next.as_bytes()).await.expect("writes it");
         let mut answer = String::new();
         let read = soon(client.read_to_string(&mut answer)).await;
-        read.expect("reading the answer");
-        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
-        assert!(answer.ends_with("abc"), "{answer}");
+        read.expect("reading the answer, to the end of the connection");
+        assert!(answer.starts_with("HTTP/1.1 403 "), "another answer");
+        assert!(answer.contains(CLOSES), "it does not say what follows");
+        assert!(answer.ends_with("\r\n\r\nno"), "more or less than that");
+    }
+
+    /// Each comes in one piece, as from most clients, and is not worth a new
+    /// connection.
+    #[tokio::test]
+    async fn a_small_request_that_is_refused_keeps_its_connection() {
+        let (addr, _stop) = start_with(router_that_refuses(), LIMITS).await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        let sized = "Content-Length: 3\r\n\r\nabc";
+        let chunked = "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+
+        for rest in [sized, chunked, sized, chunked] {
+            let answer = ask_and_be_refused(&mut client, rest).await;
+            assert!(!answer.contains(CLOSES), "{rest:?} ends it");
+        }
+    }
+
+    /// Whoever sent it, and whatever it holds: see [`unread::Rest::hear_out`].
+    #[tokio::test]
+    async fn what_comes_behind_an_early_answer_is_no_request() {
+        let (addr, _stop) = start_with(router_that_refuses(), LIMITS).await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        let answer = ask_and_be_refused(&mut client, "Content-Length: 3\r\n\r\n").await;
+        assert!(answer.contains(CLOSES), "it does not say what follows");
+
+        let next = "abcPOST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+        client.write_all(next.as_bytes()).await.expect("writes it");
+
+        let read = soon(client.read(&mut [0])).await;
+        assert!(!matches!(read, Ok(1..)), "it was answered");
     }
 
     #[tokio::test(start_paused = true)]
@@ -740,29 +758,14 @@ mod tests {
             ..LIMITS
         };
         let (addr, _stop) = start_with(router_that_refuses(), limits).await;
-        let mut client = ask_and_be_refused(addr, "Content-Length: 3\r\n\r\na").await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        ask_and_be_refused(&mut client, "Content-Length: 3\r\n\r\na").await;
         let began = Instant::now();
 
         let read = soon(client.read(&mut [0])).await;
 
         assert_eq!(read.expect("reading its end"), 0, "the server closes it");
         assert_eq!(began.elapsed().as_secs(), 5);
-    }
-
-    #[test]
-    fn a_client_waits_to_be_asked_where_hyper_would_ask_it() {
-        assert!(!waits_to_be_asked(&Request::new(())));
-        for (version, expected, waits) in [
-            (Version::HTTP_11, "100-continue", true),
-            (Version::HTTP_11, "100-Continue", true),
-            (Version::HTTP_11, "something-else", false),
-            (Version::HTTP_10, "100-continue", false),
-        ] {
-            let request = Request::builder().version(version);
-            let request = request.header(EXPECT, expected).body(());
-            let request = request.expect("it is a request");
-            assert_eq!(waits_to_be_asked(&request), waits, "{version:?} {expected}");
-        }
     }
 
     /// Of a request with `Expect: 100-continue`, the rest may never come.
@@ -773,9 +776,11 @@ mod tests {
             ..LIMITS
         };
         let (addr, _stop) = start_with(router_that_refuses(), limits).await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
         let began = Instant::now();
         let start = "Content-Length: 3\r\nExpect: 100-continue\r\n\r\n";
-        let mut client = ask_and_be_refused(addr, start).await;
+        let answer = ask_and_be_refused(&mut client, start).await;
+        assert!(answer.starts_with("HTTP/1.1 403 "), "it was asked");
 
         let read = soon(client.read(&mut [0])).await;
 
@@ -790,7 +795,8 @@ mod tests {
             ..LIMITS
         };
         let (addr, stop, stopped) = start_to_stop(router_that_refuses(), limits).await;
-        let mut client = ask_and_be_refused(addr, "Content-Length: 3\r\n\r\na").await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        ask_and_be_refused(&mut client, "Content-Length: 3\r\n\r\na").await;
         let began = Instant::now();
 
         stop.send(()).expect("the server runs");
@@ -801,6 +807,24 @@ mod tests {
         assert_eq!(began.elapsed().as_secs(), 3);
         let read = soon(client.read(&mut [0])).await;
         assert_eq!(read.expect("reading its end"), 0, "nothing was lost");
+    }
+
+    /// It is dropped then, with what its handler was doing.
+    #[tokio::test]
+    async fn a_request_that_nobody_reads_ends_when_its_client_goes() {
+        let serving = Arc::new(Notify::new());
+        let router = router_that_waits(&serving, &Arc::default());
+        let (addr, stop, stopped) = start_to_stop(router, LIMITS).await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        let request = "GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nabc";
+        let written = client.write_all(request.as_bytes()).await;
+        written.expect("writes it");
+        soon(serving.notified()).await;
+
+        drop(client);
+
+        stop.send(()).expect("the server runs");
+        soon(stopped).await.expect("no request is waited for");
     }
 
     // Where the clock is paused, it jumps to the next limit once everything

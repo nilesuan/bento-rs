@@ -19,21 +19,23 @@ Alternatives:
 - **Read the rest of the body first, then answer.** Each refusal would take as long as the upload that it refuses, and an anonymous caller could keep the server at it until the request runs out of time, which ADR 0097 ended.
 - **Close in stages**: say that nothing more comes, read what does for a while, then close. hyper leaves room for that where it shuts a connection down, but nothing there tells whether its client is still sending. A wait for those that a stop finds idle would hold the stop up, and neither way to tell them apart was sound: a client on a poor line is silent too, and hyper does not always look for the next request where it waits for one.
 - **Read on for up to 30 seconds**, as nginx does (`lingering_time`). It serves a client that sends for longer than 5 seconds before it looks at anything. But the connection counts among `APP_MAX_CONNECTIONS` for as long, and it takes no token to get there.
+- **Keep the connection for a client that finishes in time.** It spares that client a new one. But an answer that comes before the request's body, on a connection that lives on, is what [request smuggling](https://portswigger.net/research/http1-must-die) looks for in a server: a proxy in front that took the request for sent passes the next one on, perhaps another caller's, and the server reads its start as the rest of the body, and what follows as a request.
 - **Leave it to the proxy in front.** nginx reads the whole request before it passes any of it on, unless told otherwise (`proxy_request_buffering`). ADR 0098 decided that the server should do by itself what it can.
 
 ## Decision
 
-- **Where a request's body is dropped before its end, the server reads the rest in the background and throws it away**, for 5 seconds at most once the answer has begun. That body is `HeardOut`, in [unread.rs](../../framework/src/unread.rs), which [serve.rs](../../framework/src/serve.rs) puts around hyper's own.
-- **A client that finishes in time keeps its connection**, for its next request. Where the time is up, hyper closes it, as before.
-- **A request with `Expect: 100-continue` whose body nobody asked for is not read on.** Its client may never send the rest once it has the answer, but its next request, which the server would take for that rest. hyper closes the connection behind the answer, as before.
+- **Where a client has not sent all of a request once it is answered, the answer says that the connection closes** (`Connection: close`), and the server reads what still comes in the background, for 5 seconds at most, and throws it away. Then hyper closes the connection, whether or not the client has finished, and nothing on it is taken for another request. This is in [unread.rs](../../framework/src/unread.rs), which puts a body of its own around hyper's, and [serve.rs](../../framework/src/serve.rs).
+- **A request that had come whole by then keeps its connection**, as before: most small ones do, though nobody read their body.
+- **A request with an `Expect` header is left to hyper**, which closes the connection behind an early answer at once, as before. Its client may be waiting for a `100 Continue`, and never send the rest once it has the answer.
 - **There is no setting.** 5 seconds are enough for a client that looks for an answer while it sends, and a stop gives the last client as long ([ADR 0147](0147-close-a-connection-whose-client-takes-nothing.md)).
 - `http-body` becomes a direct dependency of `framework`, for a body of its own. It was in the tree already, under axum.
 
 ## Consequences
 
 - On the same day, each of these clients got all of its answers.
-- A client that sends for more than 5 seconds after its answer, and does not look, still gets a reset. So does one that sent `Expect: 100-continue`, was not asked in time, and had begun to send when it was refused.
+- A client that sends for more than 5 seconds after its answer, and does not look, still gets a reset. So does one that sent an `Expect` header, and had begun to send the body when it was refused.
 - A client that stops sending once it has its answer, and then waits for the server to close, waits for those 5 seconds.
 - An upload with no user behind it is read after all, once its caller has the 401 or 403, and none of it is kept.
-- Such a connection counts among `APP_MAX_CONNECTIONS` until it ends. Nothing that it sends is kept: four clients that sent as fast as they could, 2 GB a second each, were cut off after 5.0 seconds, the server stayed under 70 MiB, and another caller got its answers within 6 ms.
+- Such a connection counts among `APP_MAX_CONNECTIONS` until it ends. Nothing that it sends is kept: four clients that sent as fast as they could, 3 GB a second each, were cut off after 5.0 seconds, the server stayed under 70 MiB, and another caller got its answers within 4 ms.
 - A stop may wait for such a client too, within the 10 seconds that ADR 0147 adds to `APP_REQUEST_TIMEOUT_SECS`.
+- A handler that gives the body to a task of its own, which drops it once the answer has begun, leaves it to hyper, as before. None here does.

@@ -4,7 +4,7 @@
 - Date: 2026-12-23
 - Amended by [0123](0123-serve-http1-only.md): the server serves HTTP/1 only, because once an HTTP/2 connection had sent its first request it was held with no idle timeout and kept its connection-cap slot, so the denial of service was not in fact "closed … for every protocol"
 - Amended by [0147](0147-close-a-connection-whose-client-takes-nothing.md): a connection whose client takes nothing of its answer is closed too, since nothing here bounded that
-- Amended by [0149](0149-hear-out-a-client-that-is-answered-early.md): a connection whose client is still sending a request that has its answer stays open for 5 seconds, so that the client can take that answer, and for longer if it finishes
+- Amended by [0149](0149-hear-out-a-client-that-is-answered-early.md): a connection whose client is still sending a request that has its answer stays open for up to 5 seconds, so that the client can take that answer
 
 ## Context
 
