@@ -83,6 +83,10 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
   A project takes `modules/files/application/src/erase_owner.rs`, the comments in `modules/files/domain/src/jobs.rs`, and the three checks of `enqueued_at` in `modules/jobs/infrastructure/tests/contract.rs`, which a queue of its own must pass too. One made from 0.1.0 or 0.2.0 first takes the entry for #279 in [0.3.0's section](#030---2026-12-25), which brings the job that carries a time. Until every worker runs the fix, leave a dead one: nothing sweeps it. Then check, as [RB-05](docs/product/runbook.md#rb-05-handle-dead-jobs) step 5 says, that the user had not enrolled again before it was queued.
 
+- **The outbox's check of a send that stalls no longer fails on a slow machine**: `a_send_that_outlives_its_claim_keeps_other_workers_away` claimed an email for 200 ms, then held it for a send. The outbox refuses that once the claim has ended, so the check failed whenever the two took longer. Its claim now lasts for 5 minutes, and the other workers ask with a clock on which it has ended.
+
+  The outbox itself does not change. A project copies the check into its own `modules/notifications/infrastructure/tests/contract.rs`.
+
 - **The page on policies left out what can make one allow more than it seems to** ([what they may do](docs/architecture.md#what-they-may-do)): `files:ContentType` is the type that the uploader gives, and nothing checks the content against it. A condition with `ForAllValues:`, or with a negated operator and no prefix, such as `NotIpAddress`, holds when the request lacks its key. The page now says so, and what a statement does with a variable that the request has no value for (#417, below).
 
   Nothing in the server changes. A project that has written policies with any of these reads them again.
