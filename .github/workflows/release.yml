@@ -27,10 +27,15 @@ on:
 # Nothing by default: the job asks for what it needs.
 permissions: {}
 
-# Two releases of the same ref never run at once, and neither is cancelled
-# halfway through publishing.
+# One release at a time, whatever its tag (ADR 0145). The Tag step reads
+# which patch of a line is the newest, then moves the line's tag, such as
+# 0.3: were a newer patch's release to end in between, that tag would go
+# back to the older one. The others wait, up to 100 of them, and none of
+# those is cancelled: not halfway through publishing, and not while it
+# waits, when another one comes, as without `queue: max`.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}
+  queue: max
   cancel-in-progress: false
 
 jobs:
