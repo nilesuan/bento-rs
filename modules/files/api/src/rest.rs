@@ -1,12 +1,22 @@
-use std::fmt::Write;
+use std::{
+    fmt::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    Extension,
+    body::Body,
+    extract::{DefaultBodyLimit, FromRequestParts, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
 };
 use files_application::{FileContent, FilesUseCases, UploadFileInput};
-use kernel::PageRequest;
+use http_body_util::BodyExt as _;
+use kernel::{AppError, PageRequest};
 use serde::Deserialize;
 use utoipa::IntoParams;
 use utoipa_axum::{
@@ -43,7 +53,73 @@ pub fn router(use_cases: FilesUseCases, max_bytes: usize) -> OpenApiRouter {
         .routes(routes!(list_files, upload_file).layer(DefaultBodyLimit::max(max_bytes)))
         .routes(routes!(get_file, delete_file))
         .routes(routes!(download_file))
+        .layer(Extension(Arc::new(Transfers::new(max_bytes))))
         .with_state(use_cases)
+}
+
+/// The most memory, in bytes, that uploads and downloads may hold at once
+/// when each is as large as `max_bytes` allows: an upload is buffered whole
+/// while it is stored, and a download whole while it is sent.
+const TRANSFER_MEMORY_BUDGET: usize = 256 * 1024 * 1024;
+
+/// The most uploads and downloads at once, however small `max_bytes` is.
+const MAX_CONCURRENT_TRANSFERS: usize = 64;
+
+/// How many uploads and downloads may be in flight at once: the aggregate
+/// bound on the memory the files routes buffer. Past it, a request gets a
+/// 429 before its body is read or its content loaded.
+#[derive(Debug)]
+struct Transfers {
+    in_flight: AtomicUsize,
+    limit: usize,
+}
+
+impl Transfers {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            in_flight: AtomicUsize::new(0),
+            limit: (TRANSFER_MEMORY_BUDGET / max_bytes.max(1)).clamp(1, MAX_CONCURRENT_TRANSFERS),
+        }
+    }
+
+    fn begin(self: &Arc<Self>) -> Result<Transfer, AppError> {
+        self.in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < self.limit).then_some(n + 1)
+            })
+            .map_err(|_| {
+                AppError::too_many_requests(
+                    "files.too_many_transfers",
+                    "too many uploads and downloads are in progress: try again shortly",
+                    Duration::from_secs(1),
+                )
+            })?;
+        Ok(Transfer(Arc::clone(self)))
+    }
+}
+
+/// One upload or download in flight, until it is dropped.
+#[derive(Debug)]
+struct Transfer(Arc<Transfers>);
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Takes a place among the transfers in flight, or rejects the request with
+/// 429. Put it before the extractor that reads the body.
+impl<S: Send + Sync> FromRequestParts<S> for Transfer {
+    type Rejection = web::ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let transfers = parts
+            .extensions
+            .get::<Arc<Transfers>>()
+            .ok_or_else(|| AppError::internal("the files routes have no transfer limit"))?;
+        Ok(transfers.begin()?)
+    }
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -76,6 +152,8 @@ async fn upload_file(
     // unauthenticated upload cannot tie up a worker reading its body
     // (GHSA-cwx3-gmf8-v3hc). The use case still authorizes the upload.
     CurrentUser(actor): CurrentUser,
+    // Before the body, which is held in memory whole: at most so many at once.
+    _transfer: Transfer,
     Query(params): Query<UploadParams>,
     headers: HeaderMap,
     Bytes(content): Bytes,
@@ -183,9 +261,16 @@ async fn get_file(
 async fn download_file(
     State(use_cases): State<FilesUseCases>,
     CurrentActor(actor): CurrentActor,
+    // Before the content is loaded, whole, and until it has been sent.
+    transfer: Transfer,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Response> {
     let FileContent { file, content } = use_cases.download_file.execute(&actor, id).await?;
+    // The body owns the place, so it is held while the content is sent.
+    let content = Body::new(Body::from(content).map_frame(move |frame| {
+        let _held = &transfer;
+        frame
+    }));
     let content_type = HeaderValue::from_str(&file.content_type)
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
     let headers = [
@@ -254,6 +339,27 @@ fn attachment(name: &str) -> HeaderValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfers_are_bounded_and_given_back_when_dropped() {
+        // 256 MiB / 128 MiB: two at once.
+        let transfers = Arc::new(Transfers::new(128 * 1024 * 1024));
+        let first = transfers.begin().unwrap();
+        let _second = transfers.begin().unwrap();
+        let refused = transfers.begin().unwrap_err();
+        assert_eq!(refused.code(), "files.too_many_transfers");
+        assert!(refused.retry_after().is_some());
+
+        drop(first);
+        assert!(transfers.begin().is_ok());
+    }
+
+    #[test]
+    fn the_limit_is_at_least_one_and_at_most_the_maximum() {
+        assert_eq!(Transfers::new(usize::MAX).limit, 1);
+        assert_eq!(Transfers::new(0).limit, MAX_CONCURRENT_TRANSFERS);
+        assert_eq!(Transfers::new(1024).limit, MAX_CONCURRENT_TRANSFERS);
+    }
 
     #[test]
     fn attachments_carry_the_name_in_utf8_and_in_plain_ascii() {
