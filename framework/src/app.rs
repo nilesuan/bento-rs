@@ -327,11 +327,14 @@ async fn graphql(
     web::Bytes(body): web::Bytes,
 ) -> Result<Response, ApiError> {
     let mut operations = read_operations(&body).await?;
-    let writes = holds_mutation(&mut operations);
-    let from_writer = writes && follows.is_some_and(|Extension(follows)| follows.writes(&actor));
     let who = Who::is(&actor);
     // Kept until the answers are JSON.
-    let sizes = answers.measure(who, &mut operations);
+    let sizes = match answers.measure(who, &mut operations) {
+        Ok(sizes) => sizes,
+        Err(refused) => return Ok(refused.response()),
+    };
+    let writes = holds_mutation(&mut operations);
+    let from_writer = writes && follows.is_some_and(|Extension(follows)| follows.writes(&actor));
     let operations = operations.data(actor).data(CostlyCalls::default());
     let execution = schema.execute_batch(operations);
     let answer = if from_writer {

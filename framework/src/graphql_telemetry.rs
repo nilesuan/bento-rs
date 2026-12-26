@@ -28,7 +28,7 @@ use async_graphql::{
         Extension, ExtensionContext, ExtensionFactory, NextExecute, NextPrepareRequest,
         NextRequest, NextResolve, ResolveInfo,
     },
-    parser::types::{ExecutableDocument, OperationType},
+    parser::types::{ExecutableDocument, OperationDefinition, OperationType},
 };
 use opentelemetry::{
     KeyValue,
@@ -180,16 +180,15 @@ struct Operation {
 impl Operation {
     /// The operation that `request` asks for, whose span begins now.
     fn of(request: &mut Request) -> Self {
-        let wanted = request.operation_name.clone();
-        // `read_operations` has parsed it, or found that it does not parse.
-        let document = if request.data.contains_key(&TypeId::of::<DoesNotParse>()) {
-            None
-        } else {
-            request.parsed_query().ok()
-        };
-        let (name, ty) = document
-            .and_then(|document| operation(document, wanted.as_deref()))
-            .unzip();
+        let named = operation_of(request).map(|(_, name, operation)| {
+            let ty = match operation.ty {
+                OperationType::Query => "query",
+                OperationType::Mutation => "mutation",
+                OperationType::Subscription => "subscription",
+            };
+            (name, ty)
+        });
+        let (name, ty) = named.unzip();
         let span = tracing::info_span!(
             "operation",
             otel.name = ty.unwrap_or("GraphQL Operation"),
@@ -206,27 +205,27 @@ impl Operation {
     }
 }
 
-/// The name and the type of the operation of `document` that async-graphql
-/// runs: the one called `wanted`, or, when the request names none, the only
-/// one there is. `None` where it refuses to choose.
-fn operation<'a>(
-    document: &'a ExecutableDocument,
-    wanted: Option<&str>,
-) -> Option<(Option<&'a Name>, &'static str)> {
+/// The operation of `request`'s document that async-graphql runs, with its
+/// name: the one that the request names, or else the only one there is. `None`
+/// where it refuses to choose, or the query does not parse.
+pub fn operation_of(
+    request: &mut Request,
+) -> Option<(&ExecutableDocument, Option<&Name>, &OperationDefinition)> {
+    // `read_operations` has parsed it, or found that it does not parse.
+    if request.data.contains_key(&TypeId::of::<DoesNotParse>()) {
+        return None;
+    }
+    let wanted = request.operation_name.clone();
+    let document = request.parsed_query().ok()?;
     let mut operations = document.operations.iter();
     let (name, operation) = match wanted {
         Some(wanted) => {
-            operations.find(|(name, _)| name.is_some_and(|name| name.as_str() == wanted))?
+            operations.find(|(name, _)| name.is_some_and(|name| *name.as_str() == *wanted))?
         }
         None if operations.len() == 1 => operations.next()?,
         None => return None,
     };
-    let ty = match operation.node.ty {
-        OperationType::Query => "query",
-        OperationType::Mutation => "mutation",
-        OperationType::Subscription => "subscription",
-    };
-    Some((name, ty))
+    Some((document, name, &operation.node))
 }
 
 /// Why an operation that answered `errors` failed, if it has any: the code
