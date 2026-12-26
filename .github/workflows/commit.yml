@@ -288,8 +288,8 @@ jobs:
               # A push to the default branch, compared with the branch
               # before the push: a migration that merged after a pull
               # request's checks ran, and that the pull request changed,
-              # fails here (ADR 0045). The push that creates the branch,
-              # as a new project's first does, has nothing before it: its
+              # fails here (ADR 0045). The push that creates the branch, as
+              # a new project's first may, has nothing before it: its
               # `before` is all zeros. One that the clone does not hold,
               # after a rewrite, fails.
               if [[ "$BEFORE" =~ [^0] ]]; then

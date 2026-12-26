@@ -371,7 +371,7 @@ jobs:
               ;;
             push)
               # The push that creates the branch, as a new project's first
-              # does, has nothing before it.
+              # may, has nothing before it.
               if ! [[ "$BEFORE" =~ [^0] ]]; then
                 echo "This push created the branch: no document before it."
                 exit 0

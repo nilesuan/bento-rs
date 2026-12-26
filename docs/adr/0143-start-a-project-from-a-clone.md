@@ -19,11 +19,11 @@ What can tell this repository from a project's:
 ## Decision
 
 - **CI goes by the program's name.** What changed, the job that the others wait for, reads it, and both steps run where it is Bento's. The workflow writes that name as `b[e]nto`, which the rename leaves as it is, as `.github/betterleaks.toml` does.
-- **A project starts from a clone, with a history of its own**, in the [guide](../guides/new-project.md#1-create-the-repository)'s one command. Its first commit is the copy as it came, and names the commit of Bento that it was made from. GitHub's template kept no such note, and the changelog says what to port by the commit that a project was made from. The project's own repository gets its first push once the copy has the project's name.
+- **A project starts from a clone, with a history of its own**, in the [guide](../guides/new-project.md#1-create-the-repository)'s one command. Its first commit is the copy as it came, and names the commit of Bento that it was made from. GitHub's template kept no such note, and the changelog says what to port by the commit that a project was made from. It is pushed at once, as the template did it, since REST compatibility, `cargo xtask migrations` and `cargo xtask affected` compare what follows with it. CI skips that push (`[skip ci]`): Bento's own CI has checked the commit.
 
 ## Consequences
 
 - No setting of GitHub's decides whether a check runs. If the mark comes back, nothing here changes.
 - Both steps now run in a fork of Bento too, whose pushes skipped them before, so a contributor who turns on Actions there learns sooner what a change breaks.
 - They would run in a project that keeps the name `bento` for its program.
-- A new project's first push has nothing before it, so REST compatibility and Migrations compare it with nothing. GitHub's template pushed the copy first, and a project that had then removed a module had to declare each route that went with it.
+- What makes a project is in the guide, and in no button: whoever starts one needs git and an empty repository, on GitHub or elsewhere.

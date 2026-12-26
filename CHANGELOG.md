@@ -53,7 +53,7 @@ Projects copy the template rather than depend on it, so they receive no change b
 
   Nothing in the binary changes. A project has a README of its own by now, so it takes none of this, unless it wants the pages.
 
-- **A project starts from a clone of this repository, which GitHub no longer marks as a template** ([ADR 0143](docs/adr/0143-start-a-project-from-a-clone.md)): [the guide](docs/guides/new-project.md#1-create-the-repository) has one command for it, whose first commit names the commit of Bento that the project starts from. Two of CI's steps, which try what a new project starts with, a renamed copy and a generated module, went by GitHub's mark and would have been skipped without a word. They go by the program's name now, so they run in a fork of Bento too.
+- **A project starts from a clone of this repository, which GitHub no longer marks as a template** ([ADR 0143](docs/adr/0143-start-a-project-from-a-clone.md)): [the guide](docs/guides/new-project.md#1-create-the-repository) has one command for it, and the project's first commit names the commit of Bento that it starts from. Two of CI's steps, which try what a new project starts with, a renamed copy and a generated module, went by GitHub's mark and would have been skipped without a word. They go by the program's name now, so they run in a fork of Bento too.
 
   A project has nothing to port: its program has another name, so CI skips both steps there, as it did.
 
