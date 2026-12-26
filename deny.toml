@@ -9,10 +9,14 @@
 all-features = true
 
 [advisories]
-# RustSec's database, fetched at each run. A vulnerability fails, whatever
-# its severity. So does a yanked version, and an unmaintained crate that a
-# workspace crate depends on itself.
+# RustSec's database, fetched at each run. An advisory fails for any crate
+# in the graph, whatever its severity: a vulnerability, a notice, or one
+# that calls the crate unsound, which safe code can bring to undefined
+# behaviour (ADR 0159). One that calls a crate unmaintained, which names no
+# flaw, fails only when a workspace crate depends on that crate itself. A
+# yanked version fails too.
 unmaintained = "workspace"
+unsound = "all"
 yanked = "deny"
 # An ignore needs the maintainer's agreement, its reason, and the date it
 # ends, as an ignore of the image scan does (.github/AGENTS.md). Once that

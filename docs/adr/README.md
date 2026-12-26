@@ -76,7 +76,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0053](0053-reach-only-the-services-a-command-uses.md) | Reach, as each command starts, only the services it uses | accepted; amended by 0101 |
 | [0054](0054-record-what-someone-does-to-another-users-data.md) | Record what someone does to another user's data | accepted |
 | [0055](0055-a-build-script-watches-the-migrations.md) | Give each module with migrations a build script that watches them | accepted |
-| [0056](0056-check-every-crates-advisories-and-licences.md) | Check every crate's advisories, licences and sources | accepted |
+| [0056](0056-check-every-crates-advisories-and-licences.md) | Check every crate's advisories, licences and sources | accepted; amended by 0066 and 0159 |
 | [0057](0057-keep-the-signing-key-to-version-tags.md) | Keep the signing key to version tags, in an environment only they may use | accepted |
 | [0058](0058-hold-times-in-the-kernels-own-types.md) | Hold times in the kernel's own types, on the time crate | accepted |
 | [0059](0059-check-the-workflows-security-with-zizmor.md) | Check the workflows' security with zizmor, and keep no token on disk | accepted; amended by 0073, 0075 and 0141 |
@@ -95,7 +95,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0072](0072-pin-buildkit-and-the-sbom-generator-and-give-the-releases-scan-its-own-settings.md) | Pin BuildKit and the SBOM generator by digest, and give the release's scan its own settings | accepted |
 | [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md) | Pin `dtolnay/rust-toolchain` by a commit of its master branch, in every job | accepted |
 | [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md) | Stop a deleted user's access tokens in the request that deletes the account | accepted; amended by 0093, 0094, 0096, 0099, 0144, 0155 and 0165 |
-| [0075](0075-check-that-workflows-pin-what-they-run.md) | Check in `cargo test` that the workflows pin what they run | accepted; amended by 0081 |
+| [0075](0075-check-that-workflows-pin-what-they-run.md) | Check in `cargo test` that the workflows pin what they run | accepted; amended by 0081 and 0158 |
 | [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) | Leave GraphiQL and introspection off unless set, and pin GraphiQL's scripts | accepted |
 | [0077](0077-ask-about-each-user-policy-and-service-account-a-list-returns.md) | Ask about each user, policy and service account a list returns | accepted |
 | [0078](0078-describe-the-rest-api-with-a-generated-openapi-document.md) | Describe the REST API with a generated OpenAPI document, committed as `server/openapi.json` and served at `/api/openapi.json` when `APP_OPENAPI` is on | accepted |
@@ -169,6 +169,8 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0151](0151-send-downloads-as-the-store-gives-them-a-limited-number-at-once.md) | Send downloads as the store gives them, a limited number at once, and ask S3 for a range at a time (amends 0011 and 0148) | accepted |
 | [0152](0152-count-a-connection-until-its-client-has-its-answers.md) | Count a connection until its client has taken its answers, and have the kernel hold 256 KiB of them at most, so that what it holds for clients that do not take them has a limit (amends 0098, 0147 and 0149) | accepted |
 | [0155](0155-let-users-change-their-own-password-by-a-default-policy.md) | Let signed-in users change their own password, by a default policy that an admin can take away (amends 0026, 0033, 0038, 0074, 0093, 0133 and 0137) | accepted |
-| [0156](0156-let-install-action-fall-back-to-nothing.md) | Let `taiki-e/install-action` fall back to nothing, in every step, and check it (amends 0045) | accepted |
+| [0156](0156-let-install-action-fall-back-to-nothing.md) | Let `taiki-e/install-action` fall back to nothing, in every step, and check it (amends 0045) | accepted; amended by 0158 |
 | [0157](0157-let-scorecard-skip-an-accepted-advisory-until-a-date.md) | Let Scorecard skip an advisory that the maintainer accepts, until a date (amends 0060) | accepted |
+| [0158](0158-refuse-a-blank-that-yaml-reads-otherwise-in-the-pin-check.md) | Refuse in the pin check a blank that YAML reads otherwise, and a reference that is not ASCII (amends 0075 and 0156) | accepted |
+| [0159](0159-fail-on-an-advisory-that-calls-any-crate-unsound.md) | Fail on an advisory that calls any crate unsound, as on a vulnerability (amends 0056) | accepted |
 | [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md) | Let people connect apps to their account on a page of this server, as sessions that open one part of the API (amends 0013, 0025, 0026, 0033, 0038, 0039, 0041, 0074, 0093, 0133 and 0137) | accepted |

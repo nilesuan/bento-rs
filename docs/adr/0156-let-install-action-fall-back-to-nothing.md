@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-26
 - Amends [0045](0045-test-in-tiers.md)
+- Amended by [0158](0158-refuse-a-blank-that-yaml-reads-otherwise-in-the-pin-check.md): the check refuses a line that holds a control character other than a tab too, with the function that the pin check uses
 
 ## Context
 
