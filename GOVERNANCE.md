@@ -2,7 +2,7 @@
 
 Who decides what in bento-rs, how, and what happens when people disagree.
 
-In short: bento-rs has one maintainer, who has the last word on everything in this repository. Coding agents do most of the work on the maintainer's behalf, by rules that checks enforce in part. Anyone may report a problem, propose a change, or send one.
+In short: bento-rs has one maintainer, who has the last word on everything in this repository. Coding agents do most of the work on the maintainer's behalf, by rules that checks enforce in part. Anyone may report a problem, propose a change, or send one. Someone else can take over if the maintainer can't go on ([below](#if-the-maintainer-is-away)).
 
 ## Roles
 
@@ -16,7 +16,7 @@ In short: bento-rs has one maintainer, who has the last word on everything in th
 ## How decisions are made
 
 - **What to work on:** the maintainer decides, from the roadmap and the [open issues](https://github.com/nilesuan/bento-rs/issues), and security comes first. A proposal is an issue that says what it is for, and how to know that it works.
-- **Whether a change goes in:** a pull request merges once every required check has passed, and a reviewer that did not write it has found nothing in its final commit that must be fixed first. GitHub refuses one whose checks have not passed, and lets nobody around that, the maintainer included, for as long as the ruleset of `main` says so. The review is a rule: GitHub does not require one.
+- **Whether a change goes in:** a pull request merges once every required check has passed, and a reviewer that did not write it has found nothing in its final commit that must be fixed first. GitHub refuses one whose checks have not passed, and lets nobody around that, the maintainer included, for as long as the ruleset of `main` says so. But a change to the workflows can skip a check, and whoever may push could have a workflow of their own report one as passed ([ADR 0141](docs/adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md#consequences)). The review is a rule: GitHub does not require one.
 - **What shapes the architecture:** a [decision record](docs/adr/README.md) gives the problem, the options and the choice, and merges with the change. A later record replaces it; nobody edits the decision away.
 - **What waits for the maintainer,** whoever wrote it:
   - a release: its version tag, its notes on GitHub, and its security advisories;
@@ -38,4 +38,14 @@ How people treat each other is not decided this way: the [code of conduct](CODE_
 
 ## If the maintainer is away
 
-There is no second maintainer yet. Until the maintainer is back, nothing that waits for them moves, a release included ([RISK-06](docs/product/risks.md#risks)). What was made from bento-rs keeps working: a project holds its own copy of the code, and the published images stay where they are. The [MIT License](LICENSE) lets anyone carry the code on in a repository of their own.
+Someone whom the maintainer trusts has had access of their own to this repository since 2026-12-26, to take over if the maintainer can't go on. From their own GitHub account they can:
+
+- create, answer and close issues;
+- merge a change once its required checks have passed;
+- [make a release](docs/product/build-and-deployment.md#make-a-release): they may push its version tag, and the images are signed without a stored key, so there is no key or password to hand over.
+
+While the maintainer can't go on, they decide what otherwise [waits for the maintainer](#how-decisions-are-made). Until then, it waits for the maintainer as before.
+
+Some things still take the maintainer's own account: the repository's settings and access, reading the reports that people send in private, and publishing advisories. So whoever takes over first names another way to send a report, in [SECURITY.md](SECURITY.md), the [code of conduct](CODE_OF_CONDUCT.md) and the link of the [New issue page](.github/ISSUE_TEMPLATE/config.yml), and says there that nobody reads GitHub's own form, which stays open. Should the settings have to change as well, the [MIT License](LICENSE) lets them, as it lets anyone, carry the code on in a repository of their own.
+
+What was made from bento-rs keeps working either way: a project holds its own copy of the code. The published images stay where they are for as long as the maintainer's account exists, to which they belong, as this repository does. What is left of the risk is [RISK-06](docs/product/risks.md#risks).

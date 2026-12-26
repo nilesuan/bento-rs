@@ -50,6 +50,7 @@ users-infrastructure.workspace = true
 async-graphql.workspace = true
 axum.workspace = true
 base64.workspace = true
+futures-util.workspace = true
 # `channel`: a request body that never ends, to run out the request's time.
 http-body-util = { workspace = true, features = ["channel"] }
 opentelemetry.workspace = true

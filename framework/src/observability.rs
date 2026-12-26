@@ -26,6 +26,7 @@ use tower_http::{
     trace::{DefaultOnBodyChunk, DefaultOnEos, DefaultOnRequest, DefaultOnResponse, TraceLayer},
 };
 use tracing::{Span, field::Empty};
+use web::Unlogged;
 
 /// Opens each request's span, which stays open until the response's body
 /// has been sent. Its `DEBUG` events log each request, as before; the
@@ -125,14 +126,6 @@ impl HttpMetrics {
         self.duration.record(took.as_secs_f64(), &attributes);
     }
 }
-
-/// On the response of a request that the server failed, when another that
-/// failed as it did was logged a moment before: [`observe`] leaves it out of
-/// the log, but not out of its span and the metrics. For a failure that
-/// callers can cause as often as they send requests, so that they do not
-/// decide how much is logged. Whatever sets it leaves the cause out too.
-#[derive(Debug, Clone, Copy)]
-pub struct Unlogged;
 
 /// Middleware, inside the span that [`trace`] opens and outside the
 /// timeout, so that it sees the timeout's 503s: runs the request with

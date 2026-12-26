@@ -4,8 +4,9 @@
 
 mod dto;
 mod graphql;
+mod places;
 mod rest;
 
 pub use dto::FileDto;
 pub use graphql::{FilesMutation, FilesQuery};
-pub use rest::router;
+pub use rest::{FileLimits, router};

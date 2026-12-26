@@ -31,7 +31,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026, 0038, 0039, 0085 and 0146 |
 | [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033, 0100, 0129 and 0140 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039, 0102 and 0103 |
-| [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted; amended by 0097 and 0148 |
+| [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted; amended by 0097, 0148 and 0150 |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096, 0104, 0113, 0132 and 0135 |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted; amended by 0128 and 0165 |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted; amended by 0134 |
@@ -117,8 +117,8 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0094](0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md) | Let only the latest last pass of an erasure erase, and make no account under an id being erased | accepted; amended by 0142 |
 | [0095](0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md) | End ClusterFuzzLite's listing of artifacts at the last page, and keep every target without looking for a coverage report | accepted; amended by 0141 |
 | [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md) | Pause the cache only when its server does not answer, and run the attempts' script as `serve` and `work` start | accepted; amended by 0084 |
-| [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) | Refuse an upload with no user behind it before its body is read, with a `web::CurrentUser` extractor | accepted |
-| [0098](0098-time-out-and-cap-connections-when-serving.md) | Time out a slow or idle connection and cap how many are served at once, serving through a hyper-util builder with a timer | accepted; amended by 0123 and 0147 |
+| [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) | Refuse an upload with no user behind it before its body is read, with a `web::CurrentUser` extractor | accepted; amended by 0149 and 0150 |
+| [0098](0098-time-out-and-cap-connections-when-serving.md) | Time out a slow or idle connection and cap how many are served at once, serving through a hyper-util builder with a timer | accepted; amended by 0123, 0147 and 0149 |
 | [0099](0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md) | Begin the list of revoked tokens again when another run of its server answers | accepted; amended by 0084 |
 | [0100](0100-give-a-role-by-the-users-id-never-by-an-address.md) | Give a role by the user's id, which the person reads with their own token, and never by an address | accepted; amended by 0127 |
 | [0101](0101-make-the-email-sender-only-where-email-is-sent.md) | Make the configured email sender only in a process that sends email | accepted |
@@ -164,6 +164,8 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0146](0146-do-the-same-for-every-address-that-asks-for-a-password-reset.md) | Do the same for every address that asks for a password reset (amends 0008, 0042 and 0103) | accepted |
 | [0147](0147-close-a-connection-whose-client-takes-nothing.md) | Close a connection whose client takes nothing of its answer, and limit how long a stop waits for clients (amends 0044 and 0098) | accepted |
 | [0148](0148-take-and-give-a-files-content-in-pieces.md) | Take and give a file's content in pieces, through the port that stores it, and send a large one to S3 in parts (amends 0011) | accepted |
+| [0149](0149-hear-out-a-client-that-is-answered-early.md) | Hear out a client that is answered while it still sends, so that it gets the answer (amends 0097 and 0098) | accepted |
+| [0150](0150-store-uploads-as-they-arrive-a-limited-number-at-once.md) | Store uploads as they arrive, a limited number at once, and a quarter of them for one caller (amends 0011 and 0097) | accepted |
 | [0155](0155-let-users-change-their-own-password-by-a-default-policy.md) | Let signed-in users change their own password, by a default policy that an admin can take away (amends 0026, 0033, 0038, 0074, 0093, 0133 and 0137) | accepted |
 | [0156](0156-let-install-action-fall-back-to-nothing.md) | Let `taiki-e/install-action` fall back to nothing, in every step, and check it (amends 0045) | accepted |
 | [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md) | Let people connect apps to their account on a page of this server, as sessions that open one part of the API (amends 0013, 0025, 0026, 0033, 0038, 0039, 0041, 0074, 0093, 0133 and 0137) | accepted |

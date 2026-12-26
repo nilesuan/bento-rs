@@ -1,13 +1,17 @@
 //! Files over REST and GraphQL: uploads and downloads, who may see and
 //! delete which files, and policies on what may be uploaded.
 
+use std::{convert::Infallible, io, task::Poll};
+
 use axum::{
-    body::Body,
-    http::{Method, StatusCode, header},
+    body::{Body, Bytes},
+    http::{HeaderName, Method, StatusCode, header},
 };
+use futures_util::{future::join_all, stream};
+use http_body_util::{BodyExt as _, Channel, Full};
 use serde_json::{Value, json};
 
-use crate::support::{MAX_UPLOAD_BYTES, TestApp, TestUser};
+use crate::support::{MAX_UPLOAD_BYTES, MAX_UPLOADS, TestApp, TestResponse, TestUser, bearer};
 
 /// Uploads `content` as `user` and returns the new file's id. `name` goes
 /// in the query string, so it must be percent-encoded.
@@ -172,25 +176,236 @@ async fn uploads_are_checked() {
     assert_eq!(listed.body["items"].as_array().map(Vec::len), Some(2));
 }
 
+/// A body that says it holds `size` bytes, and must not be read.
+fn unread(size: usize) -> Body {
+    Body::new(Full::from(vec![0; size]).inspect_frame(|_| panic!("it is read")))
+}
+
+/// A body that says nothing of its size, and must not be read.
+fn unread_of_unknown_size() -> Body {
+    let blocks =
+        stream::poll_fn(|_| -> Poll<Option<Result<Bytes, Infallible>>> { panic!("it is read") });
+    Body::from_stream(blocks)
+}
+
+/// A body that says nothing of its size, sent in blocks of 1,000 bytes.
+fn of_unknown_size(content: &[u8]) -> Body {
+    let blocks: Vec<_> = content.chunks(1000).map(Bytes::copy_from_slice).collect();
+    Body::from_stream(stream::iter(blocks.into_iter().map(Ok::<_, Infallible>)))
+}
+
+/// `size` bytes that show it if a part of them is lost, sent twice or moved.
+fn numbered(size: usize) -> Vec<u8> {
+    (0..size.div_ceil(4))
+        .flat_map(|number| u32::try_from(number).expect("small").to_le_bytes())
+        .take(size)
+        .collect()
+}
+
 #[tokio::test]
 async fn an_anonymous_upload_is_refused_before_its_body_is_read() {
     let app = TestApp::in_memory().await;
 
-    // A body over the upload limit, sent without a token, is refused with
-    // 401 because the caller is not a user, not 413 after the body has been
-    // read up to the limit: the authentication check runs before the body
-    // (GHSA-cwx3-gmf8-v3hc).
-    let over_the_limit = app
-        .send_raw(
-            Method::POST,
-            "/api/v1/files?name=big.bin",
-            Body::from(vec![0; MAX_UPLOAD_BYTES + 1]),
-            &[],
-        )
+    // With 401 because the caller is not a user, also where the body says
+    // that it is over the limit: the authentication check runs before
+    // anything of the body (GHSA-cwx3-gmf8-v3hc).
+    for size in [1, MAX_UPLOAD_BYTES + 1] {
+        let refused = app
+            .send_raw(
+                Method::POST,
+                "/api/v1/files?name=big.bin",
+                unread(size),
+                &[],
+            )
+            .await
+            .json();
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{refused:?}");
+        assert_eq!(refused.body["code"], "authentication.required");
+    }
+}
+
+#[tokio::test]
+async fn an_upload_that_may_not_be_stored_is_refused_before_its_body_is_read() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let admin = app.admin("admin@example.com").await;
+    let refused = |condition: Value| {
+        json!({
+            "Effect": "Deny",
+            "Action": "files:UploadFile",
+            "Resource": "*",
+            "Condition": condition,
+        })
+    };
+    app.grant(
+        &admin,
+        "authenticated",
+        "NoImagesAndNothingOver1KiB",
+        json!({ "Statement": [
+            refused(json!({ "StringLike": { "files:ContentType": "image/*" } })),
+            refused(json!({ "NumericGreaterThan": { "files:Size": 1024 } })),
+        ] }),
+    )
+    .await;
+
+    for (query, content_type, body, status, code) in [
+        (
+            "?name=big.bin",
+            "text/plain",
+            unread(MAX_UPLOAD_BYTES + 1),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request.too_large",
+        ),
+        (
+            "?name=big.bin",
+            "text/plain",
+            unread(1025),
+            StatusCode::FORBIDDEN,
+            "authorization.denied",
+        ),
+        (
+            "?name=a.png",
+            "image/png",
+            unread_of_unknown_size(),
+            StatusCode::FORBIDDEN,
+            "authorization.denied",
+        ),
+        (
+            "?name=..%2Fsecrets",
+            "text/plain",
+            unread(1024),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "files.invalid_name",
+        ),
+        (
+            "?name=a.txt",
+            "text",
+            unread_of_unknown_size(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "files.invalid_content_type",
+        ),
+        (
+            "",
+            "text/plain",
+            unread(1024),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "request.invalid_query",
+        ),
+    ] {
+        let refused = app
+            .send_raw(
+                Method::POST,
+                &format!("/api/v1/files{query}"),
+                body,
+                &upload_headers(&ada, content_type),
+            )
+            .await
+            .json();
+        assert_eq!(refused.status, status, "{refused:?}");
+        assert_eq!(refused.body["code"], code);
+        assert_eq!(
+            refused.content_type.as_deref(),
+            Some("application/problem+json")
+        );
+    }
+    assert_eq!(app.file_contents(), 0);
+}
+
+fn upload_headers(user: &TestUser, content_type: &str) -> [(HeaderName, String); 2] {
+    [
+        (header::AUTHORIZATION, bearer(user)),
+        (header::CONTENT_TYPE, content_type.to_owned()),
+    ]
+}
+
+/// Uploads `body` as `user`, as a file of plain text.
+async fn upload_body(app: &TestApp, user: &TestUser, body: Body) -> TestResponse {
+    let headers = upload_headers(user, "text/plain");
+    app.send_raw(Method::POST, "/api/v1/files?name=notes.txt", body, &headers)
         .await
-        .json();
-    assert_eq!(over_the_limit.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(over_the_limit.body["code"], "authentication.required");
+        .json()
+}
+
+#[tokio::test]
+async fn a_file_comes_back_as_it_was_sent_whether_or_not_it_said_how_large_it_is() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let content = numbered(MAX_UPLOAD_BYTES);
+
+    for body in [Body::from(content.clone()), of_unknown_size(&content)] {
+        let uploaded = upload_body(&app, &ada, body).await;
+
+        assert_eq!(uploaded.status, StatusCode::CREATED, "{uploaded:?}");
+        assert_eq!(uploaded.body["sizeBytes"], MAX_UPLOAD_BYTES);
+        let id = uploaded.body["id"].as_str().expect("an id");
+        let downloaded = app
+            .download_as(&ada, &format!("/api/v1/files/{id}/content"))
+            .await;
+        assert_eq!(downloaded.status, StatusCode::OK);
+        assert!(downloaded.body == content, "it is another content");
+    }
+
+    let over = upload_body(&app, &ada, of_unknown_size(&numbered(MAX_UPLOAD_BYTES + 1))).await;
+    assert_eq!(over.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(over.body["code"], "request.too_large");
+}
+
+#[tokio::test]
+async fn an_upload_that_breaks_off_leaves_nothing_behind() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+
+    let blocks = [
+        Ok(Bytes::from(numbered(1000))),
+        Err(io::Error::other("the line went dead")),
+    ];
+    let cut = upload_body(&app, &ada, Body::from_stream(stream::iter(blocks))).await;
+
+    assert_eq!(cut.status, StatusCode::UNPROCESSABLE_ENTITY, "{cut:?}");
+    assert_eq!(cut.body["code"], "request.invalid_body");
+    assert_eq!(app.file_contents(), 0);
+    let listed = app.get_as(&ada, "/api/v1/files").await;
+    assert_eq!(listed.body["items"], json!([]));
+}
+
+/// The process carries [`MAX_UPLOADS`] at once, and one caller a quarter of
+/// them.
+#[tokio::test]
+async fn a_caller_with_too_many_uploads_at_once_is_told_to_try_again() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    // No wait below takes any time.
+    tokio::time::pause();
+    let mut clients = Vec::new();
+    let under_way: Vec<_> = (0..MAX_UPLOADS.get() / 4)
+        .map(|_| {
+            let (client, body) = Channel::<Bytes, Infallible>::new(1);
+            clients.push(client);
+            upload_body(&app, &ada, Body::new(body))
+        })
+        .collect();
+    let mut under_way = join_all(under_way);
+
+    let one_more = tokio::select! {
+        biased;
+        uploaded = &mut under_way => panic!("they are still being sent: {uploaded:?}"),
+        one_more = upload_body(&app, &ada, unread(5)) => one_more,
+    };
+
+    assert_eq!(one_more.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(one_more.body["code"], "files.too_many_transfers");
+    assert_eq!(one_more.headers[header::RETRY_AFTER], "5");
+    let bobs = upload_body(&app, &bob, "hello".into()).await;
+    assert_eq!(bobs.status, StatusCode::CREATED, "{bobs:?}");
+
+    // Once hers have ended, there is room again.
+    drop(clients);
+    for uploaded in under_way.await {
+        assert_eq!(uploaded.status, StatusCode::CREATED, "{uploaded:?}");
+    }
+    let one_more = upload_body(&app, &ada, "hello".into()).await;
+    assert_eq!(one_more.status, StatusCode::CREATED, "{one_more:?}");
 }
 
 #[tokio::test]

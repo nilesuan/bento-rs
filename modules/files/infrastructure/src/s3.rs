@@ -2,7 +2,7 @@ use std::{borrow::Cow, mem, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use files_domain::{BlobKey, BlobStore, Content, Pieces};
+use files_domain::{BlobKey, BlobStore, Content, Pieces, buffer};
 use futures_util::{
     FutureExt as _, TryStreamExt as _,
     future::try_join,
@@ -276,7 +276,7 @@ impl Parts {
     /// The next part. The last one may be smaller than the others, and an
     /// empty one says that there are no more.
     async fn next(&mut self) -> Result<Vec<u8>, AppError> {
-        let mut part = Vec::with_capacity(PART);
+        let mut part = buffer(PART)?;
         while part.len() < PART {
             if self.rest.is_empty() {
                 let Some(piece) = self.content.next().await? else {

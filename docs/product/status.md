@@ -99,6 +99,8 @@ Done on 2026-12-25: 0.3.0 released. The decision merged, the release gates passe
 
 Done on 2026-12-25: SECURITY.md and the [maintenance plan](maintenance-plan.md#change-handling) give the order that the maintainer decided on 2026-12-23 for a vulnerability, while nobody is known to run bento-rs: fixed at once and in public, released, then published ([known issues](known-issues.md#ki-27-five-vulnerabilities-of-010)). The same day, [GOVERNANCE.md](../../GOVERNANCE.md) says who decides what, and the [security assurance case](assurance-case.md) why each promise about security should hold.
 
+Done on 2026-12-26: someone else can take over if the maintainer can't go on, with access of their own ([GOVERNANCE.md](../../GOVERNANCE.md#if-the-maintainer-is-away), [RISK-06](risks.md#risks)), and the steps of a release are written down ([make a release](build-and-deployment.md#make-a-release)).
+
 The next actions, in order:
 1. Run T-08's review, the last of those accepted as NOT RUN for 0.1.0 (#133).
 2. Decide, as the Maintainer, whether to accept NFR-17's result for 0.1.0 ([nonfunctional requirements](nonfunctional-requirements.md#evidence), #136).

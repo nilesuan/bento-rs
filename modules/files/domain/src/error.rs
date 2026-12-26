@@ -10,12 +10,15 @@ pub enum FileError {
     InvalidName,
     #[error("content type must be a media type, such as image/png or text/plain; charset=utf-8")]
     InvalidContentType,
+    #[error("a file over 10 MiB has to say how large it is before it is sent (Content-Length)")]
+    SizeRequired,
     #[error("file not found")]
     NotFound,
 }
 
-/// Where the module's error codes are defined. Codes are part of the API:
-/// never change one that has shipped.
+/// Where the module's error codes are defined, but for the two of the limit
+/// on uploads at once, which only `files-api` knows (`places.rs`). Codes are
+/// part of the API: never change one that has shipped.
 impl From<FileError> for AppError {
     fn from(err: FileError) -> Self {
         let message = err.to_string();
@@ -24,6 +27,7 @@ impl From<FileError> for AppError {
             FileError::InvalidContentType => {
                 AppError::validation("files.invalid_content_type", message)
             }
+            FileError::SizeRequired => AppError::too_large("files.size_required", message),
             FileError::NotFound => AppError::not_found("files.not_found", message),
         }
     }
