@@ -10,6 +10,7 @@ This guide does so on a running server. [What they may do](../architecture.md#wh
 | --- | --- | --- |
 | Every signed-in user, through the role `authenticated` | read their own profile | `UsersSelfService` |
 | | change their own password | `IdentityUserSelfService` |
+| | connect apps to their own account, where the server [lets apps in](let-people-connect-apps.md), and list and disconnect them | `IdentityConnectedApps` |
 | | see their own roles, groups and policies | `AccessSelfService` |
 | | upload, read, list and delete their own files | `FilesSelfService` |
 | | place, read, list and cancel their own orders | `OrdersSelfService` |
@@ -24,7 +25,7 @@ Everything else is refused until a policy allows it. The policies that come atta
 
 - **Some things ask no policy:** signing up, signing in and out, confirming an address, and resetting a forgotten password. They find out who someone is, so there is nobody to ask about yet ([ADR 0033](../adr/0033-who-authorizes.md)). So a user who may not change their password can still reset it, with a link sent to their address.
 - **What is not built has no default yet:** a second factor, and a new email address. When they come, what users do about their own joins `IdentityUserSelfService` ([ADR 0155](../adr/0155-let-users-change-their-own-password-by-a-default-policy.md)).
-- **Behind an identity provider**, passwords are the provider's: changing one here answers 404 `identity.provider_managed`, whatever the policies say. The rest of this guide holds.
+- **Behind an identity provider**, passwords and connected apps are the provider's: changing a password here, or listing apps, answers 404 `identity.provider_managed`, whatever the policies say. The rest of this guide holds.
 
 ## Before you start
 

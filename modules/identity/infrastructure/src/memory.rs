@@ -79,6 +79,30 @@ pub struct InMemoryRefreshTokenRepository {
     tokens: Shared<TokenHash, RefreshToken>,
 }
 
+impl InMemoryRefreshTokenRepository {
+    /// Its tokens, for a store that writes to them with its own.
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<TokenHash, RefreshToken>> {
+        lock(&self.tokens)
+    }
+}
+
+/// Revokes every token of the session in `tokens`. Returns whether that
+/// ended it: whether it had a token to revoke.
+pub(crate) fn end_session(
+    tokens: &mut HashMap<TokenHash, RefreshToken>,
+    session_id: SessionId,
+    at: Timestamp,
+) -> bool {
+    let mut ended = false;
+    for token in tokens.values_mut() {
+        if token.session_id() == session_id && token.revoked_at().is_none() {
+            token.revoke(at);
+            ended = true;
+        }
+    }
+    ended
+}
+
 #[async_trait]
 impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
     async fn insert(&self, token: &RefreshToken) -> Result<(), AppError> {
@@ -96,15 +120,7 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
     }
 
     async fn revoke_session(&self, session_id: SessionId, at: Timestamp) -> Result<bool, AppError> {
-        let mut tokens = lock(&self.tokens);
-        let mut ended = false;
-        for token in tokens.values_mut() {
-            if token.session_id() == session_id && token.revoked_at().is_none() {
-                token.revoke(at);
-                ended = true;
-            }
-        }
-        Ok(ended)
+        Ok(end_session(&mut lock(&self.tokens), session_id, at))
     }
 
     async fn revoke_others(
@@ -166,7 +182,7 @@ impl RefreshTokenRepository for InMemoryRefreshTokenRepository {
 
 /// Stores a refresh token in `tokens`. Refuses the token of a session that
 /// has ended.
-fn insert_refresh_token(
+pub(crate) fn insert_refresh_token(
     tokens: &mut HashMap<TokenHash, RefreshToken>,
     token: &RefreshToken,
 ) -> Result<(), AppError> {
@@ -208,7 +224,7 @@ fn revoke_every_session(
 
 /// The keys of up to `limit` of `entries`, each an expiry and a key, that
 /// expired before `before`, those that expired first first.
-fn first_expired<K>(
+pub(crate) fn first_expired<K>(
     entries: impl Iterator<Item = (Timestamp, K)>,
     before: Timestamp,
     limit: u32,

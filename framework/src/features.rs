@@ -37,12 +37,8 @@ impl CountedFlags {
                 .build(),
         }
     }
-}
 
-#[async_trait]
-impl FeatureFlags for CountedFlags {
-    async fn is_on(&self, actor: &Actor, feature: Feature) -> bool {
-        let on = self.inner.is_on(actor, feature).await;
+    fn count(&self, feature: Feature, on: bool) {
         // The names that OpenTelemetry gives a flag's evaluation.
         self.checks.add(
             1,
@@ -51,6 +47,20 @@ impl FeatureFlags for CountedFlags {
                 KeyValue::new("feature_flag.result.variant", if on { "on" } else { "off" }),
             ],
         );
+    }
+}
+
+#[async_trait]
+impl FeatureFlags for CountedFlags {
+    async fn is_on(&self, actor: &Actor, feature: Feature) -> bool {
+        let on = self.inner.is_on(actor, feature).await;
+        self.count(feature, on);
+        on
+    }
+
+    async fn is_on_for_anyone(&self, feature: Feature) -> bool {
+        let on = self.inner.is_on_for_anyone(feature).await;
+        self.count(feature, on);
         on
     }
 }
@@ -70,16 +80,6 @@ mod tests {
     const REORDER: Feature = Feature::new("orders:Reorder", "Place an order again.");
     const REFUNDS: Feature = Feature::new("orders:Refunds", "Pay an order back.");
 
-    /// On for one user.
-    struct OnFor(Uuid);
-
-    #[async_trait]
-    impl FeatureFlags for OnFor {
-        async fn is_on(&self, actor: &Actor, _: Feature) -> bool {
-            actor.is(self.0)
-        }
-    }
-
     #[tokio::test]
     async fn checks_are_counted_by_feature_and_answer_and_not_by_caller() {
         let exporter = InMemoryMetricExporter::default();
@@ -87,13 +87,17 @@ mod tests {
             .with_periodic_exporter(exporter.clone())
             .build();
         let ada = Uuid::now_v7();
-        let flags = CountedFlags::with_meter(Arc::new(OnFor(ada)), &provider.meter("test"));
+        let for_ada = Arc::new(FakeFeatures::on_for(ada, &[REORDER]));
+        let flags = CountedFlags::with_meter(for_ada, &provider.meter("test"));
 
         assert!(flags.is_on(&Actor::user(ada), REORDER).await);
         assert!(flags.require(&Actor::user(ada), REORDER).await.is_ok());
         // Someone whom it then refuses.
         let other = Actor::user(Uuid::now_v7());
         assert!(flags.require(&other, REORDER).await.is_err());
+        // Before anyone has signed in.
+        assert!(flags.require_for_anyone(REORDER).await.is_ok());
+        assert!(!flags.is_on_for_anyone(REFUNDS).await);
 
         provider.force_flush().unwrap();
         let mut points = Vec::new();
@@ -115,10 +119,17 @@ mod tests {
             }
         }
         points.sort();
-        let of = |answer| {
-            format!("feature_flag.key=orders:Reorder feature_flag.result.variant={answer}")
+        let of = |feature: Feature, answer| {
+            format!("feature_flag.key={feature} feature_flag.result.variant={answer}")
         };
-        assert_eq!(points, [(of("off"), 1), (of("on"), 2)]);
+        assert_eq!(
+            points,
+            [
+                (of(REFUNDS, "off"), 1),
+                (of(REORDER, "off"), 1),
+                (of(REORDER, "on"), 3),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -128,9 +139,16 @@ mod tests {
 
         assert!(flags.is_on(&caller, REORDER).await);
         assert!(flags.require(&caller, REORDER).await.is_ok());
+        assert!(flags.is_on_for_anyone(REORDER).await);
         assert!(!flags.is_on(&caller, REFUNDS).await);
-        let refused = flags.require(&caller, REFUNDS).await.unwrap_err();
-        assert_eq!(refused.kind(), ErrorKind::NotFound);
-        assert_eq!(refused.code(), "feature.unavailable");
+        assert!(!flags.is_on_for_anyone(REFUNDS).await);
+        for refused in [
+            flags.require(&caller, REFUNDS).await,
+            flags.require_for_anyone(REFUNDS).await,
+        ] {
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::NotFound);
+            assert_eq!(refused.code(), "feature.unavailable");
+        }
     }
 }

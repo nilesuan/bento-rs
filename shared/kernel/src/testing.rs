@@ -79,7 +79,7 @@ impl Authorizer for FakeAuthorizer {
 
 /// [`FeatureFlags`] for use-case tests: every feature is off, as it is until
 /// someone turns it on, except those given to [`FakeFeatures::on`], which
-/// are on for everyone.
+/// are on for everyone, or to [`FakeFeatures::on_for`], for one user.
 ///
 /// Test a use case behind a feature both ways: what callers get while it is
 /// off, and what it does when it is on. Who a rollout includes is tested in
@@ -87,6 +87,8 @@ impl Authorizer for FakeAuthorizer {
 #[derive(Debug, Default)]
 pub struct FakeFeatures {
     on: Vec<Feature>,
+    /// The only user whom they are on for, if they are not for everyone.
+    user: Option<Uuid>,
 }
 
 impl FakeFeatures {
@@ -99,13 +101,26 @@ impl FakeFeatures {
     pub fn on(features: &[Feature]) -> Self {
         Self {
             on: features.to_vec(),
+            user: None,
+        }
+    }
+
+    /// `features` on for `user` alone; every other one off.
+    pub fn on_for(user: Uuid, features: &[Feature]) -> Self {
+        Self {
+            on: features.to_vec(),
+            user: Some(user),
         }
     }
 }
 
 #[async_trait]
 impl FeatureFlags for FakeFeatures {
-    async fn is_on(&self, _: &Actor, feature: Feature) -> bool {
+    async fn is_on(&self, actor: &Actor, feature: Feature) -> bool {
+        self.on.contains(&feature) && self.user.is_none_or(|user| actor.is(user))
+    }
+
+    async fn is_on_for_anyone(&self, feature: Feature) -> bool {
         self.on.contains(&feature)
     }
 }
@@ -584,6 +599,28 @@ mod tests {
     /// A job of `kind` unique by `key`.
     fn unique(kind: JobKind, key: &str) -> NewJob {
         NewJob::new(kind, &key).unwrap().unique_by(key)
+    }
+
+    #[tokio::test]
+    async fn fake_features_are_on_for_whom_a_test_says() {
+        const EXPORT: Feature = Feature::new("reports:Export", "Export a report.");
+        const SHARE: Feature = Feature::new("reports:Share", "Share a report.");
+        let ada = Uuid::now_v7();
+        let others = [Actor::user(Uuid::now_v7()), Actor::anonymous()];
+
+        for (features, for_ada, for_others) in [
+            (FakeFeatures::off(), false, false),
+            (FakeFeatures::on_for(ada, &[EXPORT]), true, false),
+            (FakeFeatures::on(&[EXPORT]), true, true),
+        ] {
+            assert_eq!(features.is_on(&Actor::user(ada), EXPORT).await, for_ada);
+            assert_eq!(features.is_on_for_anyone(EXPORT).await, for_ada);
+            for other in &others {
+                assert_eq!(features.is_on(other, EXPORT).await, for_others, "{other:?}");
+            }
+            assert!(!features.is_on(&Actor::user(ada), SHARE).await);
+            assert!(!features.is_on_for_anyone(SHARE).await);
+        }
     }
 
     #[tokio::test]

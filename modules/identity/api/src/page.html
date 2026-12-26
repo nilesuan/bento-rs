@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="robots" content="noindex">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Connect an app</title>
+        <link rel="icon" href="data:,">
+        <style>
+            :root {
+                color-scheme: light dark;
+                --page: #f4f5f7;
+                --card: #ffffff;
+                --text: #1c2024;
+                --quiet: #59616b;
+                --line: #c5cad1;
+                --edge: #7d8590;
+                --strong: #1f5fbf;
+                --on-strong: #ffffff;
+                --warning: #fff3d6;
+                --warning-line: #b7791f;
+                --problem: #b42318;
+            }
+
+            @media (prefers-color-scheme: dark) {
+                :root {
+                    --page: #121417;
+                    --card: #1c1f24;
+                    --text: #eceef1;
+                    --quiet: #a7afba;
+                    --line: #4a525d;
+                    --edge: #747e8b;
+                    --strong: #8ab4f8;
+                    --on-strong: #10131a;
+                    --warning: #3a2e12;
+                    --warning-line: #e0b252;
+                    --problem: #ff9b8f;
+                }
+            }
+
+            * {
+                box-sizing: border-box;
+            }
+
+            [hidden] {
+                display: none !important;
+            }
+
+            body {
+                background: var(--page);
+                color: var(--text);
+                font: 1rem/1.5 system-ui, sans-serif;
+                margin: 0;
+                padding: 1.5rem 1rem;
+            }
+
+            main {
+                background: var(--card);
+                border: 1px solid var(--line);
+                border-radius: 0.75rem;
+                margin: 0 auto;
+                max-width: 30rem;
+                overflow-wrap: anywhere;
+                padding: 1.5rem;
+            }
+
+            h1 {
+                font-size: 1.375rem;
+                line-height: 1.3;
+                margin: 0 0 1rem;
+                outline: none;
+            }
+
+            p {
+                margin: 0 0 1rem;
+            }
+
+            dl {
+                margin: 0 0 1rem;
+            }
+
+            dt {
+                color: var(--quiet);
+                font-size: 0.875rem;
+            }
+
+            dd {
+                margin: 0 0 0.75rem;
+            }
+
+            label {
+                display: block;
+                font-weight: 600;
+                margin-bottom: 0.25rem;
+            }
+
+            input {
+                background: var(--card);
+                border: 1px solid var(--edge);
+                border-radius: 0.375rem;
+                color: inherit;
+                font: inherit;
+                margin-bottom: 1rem;
+                padding: 0.5rem 0.625rem;
+                width: 100%;
+            }
+
+            button {
+                background: none;
+                border: 1px solid var(--edge);
+                border-radius: 0.375rem;
+                color: inherit;
+                cursor: pointer;
+                font: inherit;
+                padding: 0.5rem 1rem;
+            }
+
+            button[type="submit"] {
+                background: var(--strong);
+                border-color: var(--strong);
+                color: var(--on-strong);
+                font-weight: 600;
+            }
+
+            button:disabled {
+                cursor: default;
+                opacity: 0.55;
+            }
+
+            input:focus-visible,
+            button:focus-visible {
+                outline: 3px solid var(--strong);
+                outline-offset: 2px;
+            }
+
+            .buttons {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 0.75rem;
+            }
+
+            .warning {
+                background: var(--warning);
+                border-left: 4px solid var(--warning-line);
+                padding: 0.75rem;
+            }
+
+            .problem {
+                color: var(--problem);
+                font-weight: 600;
+            }
+
+            #status:empty,
+            .problem:empty {
+                margin: 0;
+            }
+
+            .quiet {
+                color: var(--quiet);
+                font-size: 0.875rem;
+            }
+        </style>
+    </head>
+    <body>
+        <main>
+            <noscript>
+                <p>Turn on JavaScript to use this page: without it, no app can be connected.</p>
+            </noscript>
+
+            <p id="status" role="status"></p>
+
+            <section id="refused" hidden>
+                <h1 tabindex="-1">This app cannot be connected</h1>
+                <p id="reason"></p>
+                <p>It was given nothing. You can close this page.</p>
+                <p class="quiet" id="for-its-maker" hidden>
+                    For whoever makes the app: <code id="code"></code>
+                </p>
+            </section>
+
+            <form id="ask" method="post" hidden>
+                <h1 tabindex="-1">Connect <bdi data-app></bdi> to your account?</h1>
+                <p>
+                    The app at <b><bdi data-app></bdi></b> asks to use your account at
+                    <b><bdi id="here"></bdi></b>.
+                </p>
+                <dl>
+                    <!-- On a line of its own, below what it is: an app may
+                         call itself a whole sentence, which among this
+                         page's own would read as one of them. -->
+                    <div id="calls-itself" hidden>
+                        <dt>What it calls itself</dt>
+                        <dd><bdi id="name"></bdi></dd>
+                    </div>
+                    <div>
+                        <dt>What it could do</dt>
+                        <dd>
+                            Everything that you can do at <code id="resource"></code>, as you,
+                            until you disconnect it.
+                        </dd>
+                    </div>
+                    <div>
+                        <dt>Where you go next</dt>
+                        <dd id="to-its-site" hidden>To <b><bdi data-returns-to></bdi></b>.</dd>
+                        <dd id="to-this-computer" hidden>
+                            To a program on this computer, at <b><bdi data-returns-to></bdi></b>.
+                        </dd>
+                    </div>
+                </dl>
+                <p class="warning" id="warning" hidden>
+                    Any program on this computer can say that it is <bdi data-app></bdi>. Go on
+                    only if you started this yourself, on this computer, just now.
+                </p>
+                <p id="reminder" hidden>Go on only if you started this yourself, just now.</p>
+
+                <!-- Not type="email": browsers write some addresses in
+                     another way, and take no letters outside ASCII. -->
+                <label for="email">Email</label>
+                <input
+                    id="email"
+                    type="text"
+                    inputmode="email"
+                    autocomplete="username"
+                    autocapitalize="none"
+                    autocorrect="off"
+                    spellcheck="false"
+                    required
+                >
+                <label for="password">Password</label>
+                <input
+                    id="password"
+                    type="password"
+                    autocomplete="current-password"
+                    required
+                >
+                <p class="problem" id="problem" role="alert"></p>
+                <div class="buttons">
+                    <button id="connect" type="submit" disabled>Connect</button>
+                    <button id="decline" type="button">Don't connect</button>
+                </div>
+            </form>
+        </main>
+        <script>
+            "use strict";
+
+            // What the app asks with is this page's own query, which goes on
+            // to the API as it came. Everything that comes back is put on
+            // the page as text, never as HTML.
+            const API = `/api/v1/auth/authorize${location.search}`;
+
+            // How long the button to connect takes no click once the page
+            // shows, or gets the focus back: one that was meant for another
+            // window, or for what was here before, connects nothing.
+            const PAUSE = 1000;
+
+            const element = (id) => document.getElementById(id);
+            const write = (selector, text) => {
+                for (const place of document.querySelectorAll(selector)) {
+                    place.textContent = text;
+                }
+            };
+            const show = (id) => {
+                element(id).hidden = false;
+            };
+
+            // The answer, and its body: one that is not JSON, such as a
+            // proxy's page, says nothing here.
+            async function call(options) {
+                const answer = await fetch(API, { cache: "no-store", ...options });
+                const body = await answer.json().catch(() => null);
+                return { answer, body: body ?? {} };
+            }
+
+            // What went wrong, for a person to read.
+            function told({ answer, body }) {
+                const wait = Number(answer.headers.get("retry-after"));
+                if (answer.status === 429 && wait > 0) {
+                    const minutes = Math.ceil(wait / 60);
+                    const unit = minutes === 1 ? "minute" : "minutes";
+                    return `Too many attempts. Try again in ${minutes} ${unit}.`;
+                }
+                if (typeof body.detail !== "string" || body.detail === "") {
+                    return `The server answered with an error (${answer.status}). Try again.`;
+                }
+                return `${body.detail[0].toUpperCase()}${body.detail.slice(1)}.`;
+            }
+
+            const UNREACHABLE = "The server does not answer. Try again in a moment.";
+
+            function refuse(reason, code) {
+                write("#reason", reason);
+                if (typeof code === "string") {
+                    write("#code", code);
+                    show("for-its-maker");
+                }
+                show("refused");
+                element("refused").querySelector("h1").focus();
+            }
+
+            let paused = true;
+            let busy = false;
+            let timer;
+
+            function update() {
+                element("connect").disabled = paused || busy;
+                element("decline").disabled = busy;
+            }
+
+            function pause() {
+                paused = true;
+                update();
+                clearTimeout(timer);
+                timer = setTimeout(() => {
+                    paused = false;
+                    update();
+                }, PAUSE);
+            }
+
+            // Leaves the page for `url`, which the server made from an
+            // address in the app's own document. It leaves no trace in the
+            // browser's history, so that going back does not ask again.
+            function leave(url, status) {
+                element("ask").hidden = true;
+                write("#status", status);
+                location.replace(url);
+            }
+
+            function ask(request) {
+                document.title = `Connect ${request.host}`;
+                write("[data-app]", request.host);
+                write("[data-returns-to]", request.returnsTo);
+                write("#here", location.host);
+                write("#resource", request.resource);
+                if (request.name) {
+                    write("#name", request.name);
+                    show("calls-itself");
+                }
+                if (request.returnsToThisComputer) {
+                    show("to-this-computer");
+                    show("warning");
+                } else {
+                    show("to-its-site");
+                    show("reminder");
+                }
+                element("decline").addEventListener("click", () => {
+                    leave(request.declineUrl, `Not connected. Going back to ${request.returnsTo}…`);
+                });
+                element("ask").addEventListener("submit", (event) => {
+                    event.preventDefault();
+                    if (!paused && !busy) {
+                        connect(request);
+                    }
+                });
+                addEventListener("focus", pause);
+                document.addEventListener("visibilitychange", pause);
+                // So that nobody finds the password by going back.
+                addEventListener("pagehide", () => element("ask").reset());
+                pause();
+                show("ask");
+                element("ask").querySelector("h1").focus();
+            }
+
+            async function connect(request) {
+                busy = true;
+                update();
+                write("#problem", "");
+                let problem = UNREACHABLE;
+                try {
+                    const answered = await call({
+                        method: "POST",
+                        headers: { "content-type": "application/json" },
+                        body: JSON.stringify({
+                            email: element("email").value,
+                            password: element("password").value,
+                        }),
+                    });
+                    if (answered.answer.ok) {
+                        leave(
+                            answered.body.returnUrl,
+                            `Connected. Going back to ${request.returnsTo}…`,
+                        );
+                        return;
+                    }
+                    problem = told(answered);
+                } catch {
+                    // No answer: `problem` says so.
+                }
+                busy = false;
+                update();
+                write("#problem", problem);
+                element("password").focus();
+                element("password").select();
+            }
+
+            write("#status", "Looking up which app is asking…");
+            call()
+                .then((answered) => {
+                    if (answered.answer.ok) {
+                        ask(answered.body);
+                    } else {
+                        refuse(told(answered), answered.body.code);
+                    }
+                })
+                .catch(() => refuse(UNREACHABLE))
+                .finally(() => write("#status", ""));
+        </script>
+    </body>
+</html>

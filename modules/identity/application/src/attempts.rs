@@ -18,7 +18,7 @@ pub struct FlowLimits {
     /// At one account: by the email given, whether or not an account has
     /// it, to sign in, sign up or reset a password; by the user, to send a
     /// new verification link or change their password. Never at the token
-    /// endpoint (ADR 0038).
+    /// endpoint (ADR 0038), nor to look up an app.
     pub per_account: Option<Limit>,
 }
 
@@ -48,6 +48,10 @@ pub struct AttemptLimits {
     /// per client id would let anyone who knows the id keep its program
     /// from getting tokens.
     pub client_credentials: FlowLimits,
+    /// Looking up which app asks a person for their account: its document
+    /// is read from wherever the caller says. Per address only: nobody has
+    /// signed in yet.
+    pub connect_app: FlowLimits,
 }
 
 impl AttemptLimits {
@@ -61,6 +65,7 @@ impl AttemptLimits {
             email_verification: FlowLimits::default(),
             password_change: FlowLimits::default(),
             client_credentials: FlowLimits::default(),
+            connect_app: FlowLimits::default(),
         }
     }
 
@@ -72,6 +77,7 @@ impl AttemptLimits {
             AttemptFlow::EmailVerification => self.email_verification,
             AttemptFlow::PasswordChange => self.password_change,
             AttemptFlow::ClientCredentials => self.client_credentials,
+            AttemptFlow::ConnectApp => self.connect_app,
             // The server counts requests, against limits of its own
             // (ADR 0084): no use case of this module counts them.
             AttemptFlow::Request => FlowLimits::default(),

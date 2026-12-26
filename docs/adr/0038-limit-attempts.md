@@ -10,6 +10,7 @@
 - Amended by [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md): signing out of every other session is not limited either: it takes a refresh token, and hashes and emails nothing
 - Amended by [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md): "What is recorded": the INFO event, now `too many attempts: refused; …`, is logged once every 5 seconds at most for each flow, in each process; the counter still counts each refusal
 - Amended by [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): changing one's password while signed in is limited too, per address and per user: `password_change`, `AUTH_LIMIT_PASSWORD_CHANGE_PER_ADDRESS` 50 and `AUTH_LIMIT_PASSWORD_CHANGE_PER_USER` 10
+- Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): looking up which app asks people for their account is limited too, per address: `connect_app`, `AUTH_LIMIT_CONNECT_APP_PER_ADDRESS` 50; letting it in counts with the sign-ins; and an app's grants at the token endpoint are not limited, since each takes a token that cannot be guessed
 
 ## Context
 

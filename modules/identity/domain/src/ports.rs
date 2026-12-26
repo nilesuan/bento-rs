@@ -6,9 +6,9 @@ use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, TimeDelta, Times
 use uuid::Uuid;
 
 use crate::{
-    ClientSecret, Credential, ExternalClaims, ExternalIdentity, OneTimeToken, OtherSessions,
-    Password, PasswordHash, RefreshToken, SecretToken, ServiceAccount, SessionId, TokenHash,
-    TokenPurpose,
+    AppAddress, AppDocument, ClientSecret, ConnectedApp, Credential, ExternalClaims,
+    ExternalIdentity, OneTimeToken, OtherSessions, Password, PasswordHash, RefreshToken,
+    SecretToken, ServiceAccount, SessionId, TokenHash, TokenPurpose,
 };
 
 /// Where credentials are kept (Postgres and in-memory).
@@ -97,6 +97,88 @@ pub trait RefreshTokenRepository: Send + Sync {
     /// longer ends its session as a reuse. Callers that run at once delete
     /// different tokens, and none waits for a token another holds.
     async fn delete_expired(&self, before: Timestamp, limit: u32) -> Result<u64, AppError>;
+}
+
+/// Where the apps that people connected are kept (Postgres and in-memory).
+///
+/// An app's tokens are refresh tokens of the person's, its code the first
+/// of them, and are kept where theirs are ([`RefreshTokenRepository`]). So
+/// whatever ends or deletes sessions there ends the connection here: it
+/// goes on for as long as a token of its session is kept that is neither
+/// revoked nor expired. What writes to both does so in one transaction.
+#[async_trait]
+pub trait ConnectedAppRepository: Send + Sync {
+    /// Saves the connection with `code`, the first token of its session,
+    /// and records `change`, all or nothing.
+    async fn insert(
+        &self,
+        app: &ConnectedApp,
+        code: &RefreshToken,
+        change: &Change,
+    ) -> Result<(), AppError>;
+
+    /// The connection, whether it goes on or has ended: one that ended is
+    /// kept until [`delete_expired`](Self::delete_expired) deletes it.
+    async fn find(&self, id: SessionId) -> Result<Option<ConnectedApp>, AppError>;
+
+    /// Exchanges the token of `used` for `next`, the next of its session,
+    /// as of `next.issued_at()`: marks the one used, stores the other, and
+    /// has the connection go on until that one expires. All or nothing, and
+    /// says which: of the calls that bring one token at once, one gets
+    /// [`Exchange::Done`].
+    async fn exchange(&self, used: &TokenHash, next: &RefreshToken) -> Result<Exchange, AppError>;
+
+    /// The connections of the user that go on at `now`, a page at a time,
+    /// the latest first. May lag a moment behind the writes.
+    async fn list(
+        &self,
+        user_id: Uuid,
+        now: Timestamp,
+        page: PageRequest,
+    ) -> Result<Page<ConnectedApp>, AppError>;
+
+    /// Ends the connection at `change.at`, and records `change`, unless it
+    /// has ended already. Returns whether this call did.
+    async fn end(&self, id: SessionId, change: &Change) -> Result<bool, AppError>;
+
+    /// Deletes every connection of the user, whose account was deleted, but
+    /// not its tokens, which [`RefreshTokenRepository::delete_all`] does. It
+    /// waits for a connection of theirs that is being saved, as `insert`
+    /// waits for it, so that one saved just before is deleted too.
+    async fn delete_all(&self, user_id: Uuid) -> Result<(), AppError>;
+
+    /// Deletes up to `limit` connections that expired before `before`, those
+    /// that expired first first, and returns how many it deleted. Callers
+    /// that run at once delete different ones, and none waits for one that
+    /// another holds.
+    async fn delete_expired(&self, before: Timestamp, limit: u32) -> Result<u64, AppError>;
+}
+
+/// What became of a token that an app exchanged for the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exchange {
+    /// It was used up, and the next one was stored.
+    Done,
+    /// It had been used: another request came first. Nothing changed.
+    UsedBefore,
+    /// The connection has ended, or was deleted. Nothing changed.
+    Ended,
+}
+
+/// Reads the documents in which apps say who they are (`HttpAppDocuments`,
+/// over HTTPS).
+///
+/// Whoever writes an address decides what this server asks for, and of
+/// whom. So an implementation asks only servers that anyone can reach, never
+/// one inside a network of its own, follows no redirect, and gives up on a
+/// document that is too long, or takes too long.
+#[async_trait]
+pub trait AppDocuments: Send + Sync {
+    /// The document at `address`, as it is now, or was some minutes ago.
+    /// Fails with `identity.unreadable_app` whenever there is none to be
+    /// had, even when its server fails: that is the app's failure, not this
+    /// server's.
+    async fn read(&self, address: &AppAddress) -> Result<AppDocument, AppError>;
 }
 
 /// Where the tokens in email links are kept (Postgres and in-memory).
@@ -208,9 +290,9 @@ pub trait OneTimeTokenRepository: Send + Sync {
 pub trait PasswordHasher: Send + Sync {
     async fn hash(&self, password: &Password) -> Result<PasswordHash, AppError>;
 
-    /// Whether `password` matches `hash`. Takes any string: passwords set
-    /// under an older policy still work.
-    async fn verify(&self, password: &str, hash: &PasswordHash) -> Result<bool, AppError>;
+    /// Whether `typed`, what somebody gave as the password, matches `hash`.
+    /// Takes any string: passwords set under an older policy still work.
+    async fn verify(&self, typed: &str, hash: &PasswordHash) -> Result<bool, AppError>;
 
     /// Whether `hash` was made with other settings than
     /// [`hash`](Self::hash) works with now, stronger or weaker: `false` for
@@ -228,7 +310,7 @@ pub trait PasswordHasher: Send + Sync {
     /// hash. Signing in with an unknown email calls it, so that it takes as
     /// long as a wrong password and response times do not reveal which
     /// emails have accounts.
-    async fn verify_decoy(&self, password: &str) -> Result<(), AppError>;
+    async fn verify_decoy(&self, typed: &str) -> Result<(), AppError>;
 }
 
 /// Who an access token names.
@@ -258,6 +340,15 @@ pub struct AccessClaims {
     /// in a token signed before tokens carried it, which a session's end
     /// cannot stop; it expires within the access tokens' lifetime.
     pub session: Option<SessionId>,
+    /// The one thing that the token is for, by its address (`aud`): what
+    /// whoever got it asked for as its OAuth `resource` (RFC 8707). `None`
+    /// in a token for all that REST and GraphQL offer, and those take no
+    /// other.
+    pub resource: Option<String>,
+    /// The app that the token was given to, to act for the user
+    /// (`client_id`). `None` when it was given to the user, or to a service
+    /// account. A token with an app always has a resource.
+    pub app: Option<AppAddress>,
     pub issued_at: Timestamp,
     pub expires_at: Timestamp,
 }

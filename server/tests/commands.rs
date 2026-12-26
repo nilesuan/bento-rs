@@ -2324,6 +2324,8 @@ mod binary {
             .sign(&AccessClaims {
                 subject: Subject::User(Uuid::now_v7()),
                 session: None,
+                app: None,
+                resource: None,
                 issued_at: now,
                 expires_at: now + TimeDelta::minutes(15),
             })

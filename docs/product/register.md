@@ -75,7 +75,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 |---|---|---|---|
 | Stakeholder map | N/A | One maintainer, and no other stakeholder yet | A second maintainer or a sponsor |
 | User research | Missing | No research beyond the maintainer's own need ([product brief](product-brief.md)) | A second adopter |
-| UX design and design specifications | N/A | No user interface; GraphiQL is a developer tool | A project adds a user interface |
+| UX design and design specifications | Combined | One page for people, where they let an app into their account: what it says, and why, in [ADR 0165](../adr/0165-let-people-connect-apps-on-a-page-of-this-server.md), and how it looks in the [guide](../guides/let-people-connect-apps.md#2-what-people-see). GraphiQL is a developer tool | A second page, or a project's user interface |
 | Security design | Combined | In the [threat model](threat-model.md), with [architecture.md](../architecture.md#security), and the [assurance case](assurance-case.md), which argues why it should hold; the limits on attempts at the account flows and the token endpoint in [ADR 0038](../adr/0038-limit-attempts.md) | None |
 | Build notes and environment guide | Combined | In the [README](../../README.md), [commands](../commands.md), `.env.example` and [build and deployment](build-and-deployment.md) | None |
 | Alert catalog, dashboard catalog, SLOs and error budgets, service tier, service ownership | N/A for Bento; conditional for a project | Nothing is deployed. The [observability plan](observability-plan.md) holds the signals a project builds them from | A project deploys |
@@ -112,7 +112,7 @@ The handbook's areas, and what this repository does with each. Every decision is
 | Support and on-call, business continuity | N/A | No service; GitHub holds the repository | A project deploys |
 | Data operations | Combined | The [data model](data-model.md) | None |
 | Trust and safety | N/A | Files are private to their owner, and nothing is published | A project shares files or publishes content |
-| Accessibility operations | N/A | No user interface | A project adds one |
+| Accessibility operations | Combined | [NFR-14](nonfunctional-requirements.md#quality-requirements), for the one page that people see | A project adds a user interface |
 | Acquisition and due diligence | N/A | None | An acquisition |
 
 ## Gaps and actions

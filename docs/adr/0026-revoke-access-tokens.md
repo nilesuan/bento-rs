@@ -11,6 +11,7 @@
 - Amended by [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md): signing out of every other session ends and lists the rest of the user's sessions, with the refresh token of the one to keep
 - Amended by [0144](0144-refuse-every-token-of-a-deleted-user-or-service-account.md): a deleted service account's entry lives as long as a deleted user's, twice `APP_REQUEST_TIMEOUT_SECS` longer than an hour and a minute, since its secrets buy tokens until the account goes
 - Amended by [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): changing one's password while signed in ends every session of the user too, and lists them as a password reset does; the session that it answers with goes on
+- Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): an app's connection is a session of the person's, which a sign-out from every other session, a password reset and the rest end too; disconnecting the app ends that one alone, and lists it
 
 ## Context
 

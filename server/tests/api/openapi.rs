@@ -326,9 +326,9 @@ async fn the_openapi_document_has_every_path_and_operation() {
 
 /// How many paths and operations the REST API has, and how many of its
 /// operations read a list a page at a time: change them with a route.
-const PATHS: usize = 55;
-const OPERATIONS: usize = 75;
-const LISTS: usize = 9;
+const PATHS: usize = 58;
+const OPERATIONS: usize = 79;
+const LISTS: usize = 10;
 
 /// The body of `GET /api/v1/orders/{id}` has the properties of `OrderDto`,
 /// `totalCents` included, which GraphQL reads through a resolver, and an
@@ -395,7 +395,20 @@ async fn the_openapi_document_describes_the_token_endpoint_as_oauth() {
     let form = &token["requestBody"]["content"]["application/x-www-form-urlencoded"]["schema"];
     assert_eq!(
         properties(form),
-        BTreeSet::from(["grant_type", "client_id", "client_secret", "scope"].map(String::from))
+        BTreeSet::from(
+            [
+                "grant_type",
+                "client_id",
+                "client_secret",
+                "code",
+                "code_verifier",
+                "redirect_uri",
+                "refresh_token",
+                "resource",
+                "scope",
+            ]
+            .map(String::from)
+        )
     );
     // Every grant names its type: a form without it is refused, so a
     // client generated from the document always sends it.
@@ -404,7 +417,15 @@ async fn the_openapi_document_describes_the_token_endpoint_as_oauth() {
     assert_eq!(form["properties"]["grant_type"]["type"], "string");
     assert_eq!(
         properties(&token["responses"]["200"]["content"]["application/json"]["schema"]),
-        BTreeSet::from(["access_token", "token_type", "expires_in"].map(String::from))
+        BTreeSet::from(
+            ["access_token", "token_type", "expires_in", "refresh_token"].map(String::from)
+        )
+    );
+    // Only an app gets one, so a service account's client cannot rely on it.
+    let answer = &document["components"]["schemas"]["TokenResponse"];
+    assert_eq!(
+        answer["required"],
+        serde_json::json!(["access_token", "token_type", "expires_in"])
     );
     for status in ["400", "401", "429", "500"] {
         assert_eq!(
@@ -449,13 +470,16 @@ async fn the_openapi_document_names_each_error_of_the_token_endpoint() {
         document["components"]["schemas"]["TokenError"]["properties"]["error"]["description"]
             .as_str()
             .expect("the codes of OAuth's error body");
-    let app = TestApp::in_memory().await;
+    let app = TestApp::with_apps().await;
 
     for form in [
         "",
         "grant_type=password&username=ada&password=hunter2",
         "grant_type=client_credentials&scope=orders",
         "grant_type=client_credentials",
+        "grant_type=client_credentials&client_id=a&client_secret=secret&resource=orders",
+        "grant_type=refresh_token&client_id=https%3A%2F%2Fclaude.ai%2Fclient&refresh_token=token",
+        "grant_type=refresh_token&client_id=https%3A%2F%2Fevil.example%2F&refresh_token=token",
     ] {
         let response = app
             .send_raw(

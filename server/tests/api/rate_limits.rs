@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use axum::http::{HeaderName, Method, StatusCode, header};
 use framework::{OPENAPI_PATH, RequestCounters, RouteLimit, TOO_MANY_REQUESTS};
+use identity_api::{AUTHORIZE_PATH, METADATA_PATH};
 use identity_infrastructure::testing::FakeProvider;
 use platform::config::RequestLimitsConfig;
 use serde_json::{Value, json};
@@ -260,9 +261,9 @@ async fn the_health_probes_are_never_limited() {
 }
 
 /// The limits in `limits` whose method and route are no route's, as the
-/// OpenAPI document `document` lists them, or GraphQL's or the document's
-/// own: no request ever counts against those. A route's `GET` answers
-/// `HEAD` too.
+/// OpenAPI document `document` lists them, or GraphQL's, the document's own,
+/// or OAuth's, which it does not list: no request ever counts against those.
+/// A route's `GET` answers `HEAD` too.
 fn without_a_route(document: &Value, limits: &[RouteLimit]) -> Vec<String> {
     let mut routes: Vec<(String, String)> = openapi::operations(document)
         .into_iter()
@@ -272,6 +273,8 @@ fn without_a_route(document: &Value, limits: &[RouteLimit]) -> Vec<String> {
         ("GET", "/graphql"),
         ("POST", "/graphql"),
         ("GET", OPENAPI_PATH),
+        ("GET", AUTHORIZE_PATH),
+        ("GET", METADATA_PATH),
     ] {
         routes.push((method.to_owned(), path.to_owned()));
     }
@@ -314,6 +317,8 @@ async fn each_limit_of_a_routes_own_names_a_route() {
         limit(Method::HEAD, "/api/v1/orders/{id}"),
         limit(Method::POST, "/graphql"),
         limit(Method::GET, OPENAPI_PATH),
+        limit(Method::GET, AUTHORIZE_PATH),
+        limit(Method::GET, METADATA_PATH),
     ];
     assert_eq!(without_a_route(&document, &named), none);
     let mistaken = [

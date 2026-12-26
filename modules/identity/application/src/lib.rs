@@ -15,6 +15,14 @@
 //! tokens are mapped to principals: the provider's machine-to-machine tokens
 //! name no user, and are refused.
 //!
+//! Where the settings let apps in, people sign in to one, such as an AI
+//! assistant, with their account here ([`AppSignInUseCases`], ADR 0165): the
+//! app gets tokens for one part of the API, which it calls as them. They see
+//! which apps they let in, and disconnect them ([`ConnectedAppUseCases`]).
+//! Letting apps in is a feature, `identity_domain::features::CONNECTED_APPS`,
+//! which is off until an admin turns it on. While it is off for someone,
+//! their apps get nothing, and what they let in before waits for it.
+//!
 //! The flows that check or hash a password, send an email, or look up a
 //! client secret count their attempts first, from the caller's address and
 //! at the account they aim at, and refuse those past [`AttemptLimits`] with
@@ -36,26 +44,36 @@
 //! account has it or not: it queues a job, and [`SendPasswordReset`], which
 //! runs it, emails the link if one has (ADR 0146).
 
+mod app_request;
+mod app_sessions;
+mod app_settings;
 mod attempts;
 mod authenticate;
 mod change_password;
+mod connect_app;
 mod create_client_secret;
 mod create_service_account;
 mod credentials;
 mod delete_expired_tokens;
 mod delete_service_account;
+mod describe_app_request;
+mod describe_app_sign_in;
 mod directory;
+mod disconnect_app;
 mod erase_user;
+mod exchange_app_code;
 mod get_service_account;
 mod issue_service_token;
 mod links;
 mod list_changes;
 mod list_client_secrets;
+mod list_connected_apps;
 mod list_revoked_tokens;
 mod list_service_accounts;
 mod password_reset;
 mod provider;
 mod quiet;
+mod refresh_app_session;
 mod refresh_session;
 mod refresh_tokens;
 mod revocations;
@@ -72,33 +90,43 @@ mod verify_email;
 use std::{sync::Arc, time::Duration};
 
 use identity_domain::{
-    AccessTokens, AttemptLimiter, ChangeLog, ClientSecretRepository, CredentialRepository,
-    ExternalIdentityRepository, ExternalTokens, IdentityError, IdentityMailer,
-    OneTimeTokenRepository, PasswordHasher, PrincipalGrants, RefreshTokenRepository, RevokedTokens,
-    ServiceAccountRepository, UserAccounts,
+    AccessTokens, AppDocuments, AttemptLimiter, ChangeLog, ClientSecretRepository,
+    ConnectedAppRepository, CredentialRepository, ExternalIdentityRepository, ExternalTokens,
+    IdentityError, IdentityMailer, OneTimeTokenRepository, PasswordHasher, PrincipalGrants,
+    RefreshTokenRepository, RevokedTokens, ServiceAccountRepository, UserAccounts,
     jobs::{LIST_REVOKED_TOKENS, SEND_PASSWORD_RESET},
 };
-use kernel::{AppError, Authorizer, ChangeRecords, Clock, JobHandler, JobKind, Jobs};
+use kernel::{AppError, Authorizer, ChangeRecords, Clock, FeatureFlags, JobHandler, JobKind, Jobs};
 
+pub use app_request::AppRequest;
+pub use app_sessions::AppTokens;
+pub use app_settings::{AppSettings, AppSignInSettings};
 pub use attempts::{AttemptLimits, FlowLimits};
 pub use authenticate::Authenticate;
 pub use change_password::{ChangePassword, ChangePasswordInput};
+pub use connect_app::{ConnectApp, ConnectAppInput, ReturnToApp};
 pub use create_client_secret::CreateClientSecret;
 pub use create_service_account::CreateServiceAccount;
 pub use delete_expired_tokens::{DeleteExpiredTokens, DeletedTokens};
 pub use delete_service_account::DeleteServiceAccount;
+pub use describe_app_request::{AppRequestView, DescribeAppRequest};
+pub use describe_app_sign_in::DescribeAppSignIn;
 pub use directory::ServiceAccountDirectoryService;
+pub use disconnect_app::DisconnectApp;
 pub use erase_user::{EraseUserIdentity, IdentityStores};
+pub use exchange_app_code::{AppCodeInput, ExchangeAppCode};
 pub use get_service_account::GetServiceAccount;
 pub use issue_service_token::IssueServiceToken;
 pub use list_changes::ListChanges;
 pub use list_client_secrets::ListClientSecrets;
+pub use list_connected_apps::{ConnectedAppView, ListConnectedApps};
 pub use list_revoked_tokens::ListRevokedTokens;
 pub use list_service_accounts::ListServiceAccounts;
 pub use password_reset::{
     RequestPasswordReset, ResetPassword, ResetPasswordInput, SendPasswordReset,
 };
 pub use provider::ProviderSettings;
+pub use refresh_app_session::{AppRefreshInput, RefreshAppSession};
 pub use refresh_session::RefreshSession;
 pub use revoke_client_secret::RevokeClientSecret;
 pub use service_account_view::{
@@ -125,13 +153,20 @@ pub struct IdentityPorts {
     pub mailer: Arc<dyn IdentityMailer>,
     /// Decides who may change their password, and manage service accounts.
     pub authorizer: Arc<dyn Authorizer>,
+    /// Says whose apps get in (`identity_domain::features`).
+    pub features: Arc<dyn FeatureFlags>,
     pub service_accounts: Arc<dyn ServiceAccountRepository>,
     pub client_secrets: Arc<dyn ClientSecretRepository>,
-    /// The records of who created and deleted service accounts, and
-    /// created and revoked their secrets (ADR 0041).
+    /// The records of who created and deleted service accounts, created and
+    /// revoked their secrets, and connected and disconnected apps
+    /// (ADR 0041).
     pub changes: Arc<dyn ChangeLog>,
     /// What deleted service accounts were given to do, to take away.
     pub grants: Arc<dyn PrincipalGrants>,
+    /// The apps that people let into their accounts.
+    pub connected_apps: Arc<dyn ConnectedAppRepository>,
+    /// Reads what an app that asks says of itself.
+    pub app_documents: Arc<dyn AppDocuments>,
     /// The access tokens refused before they expire. Every instance of the
     /// server must share it (ADR 0026).
     pub revoked_tokens: Arc<dyn RevokedTokens>,
@@ -167,29 +202,41 @@ pub struct IdentityUseCases {
     /// `None` when an identity provider keeps the accounts.
     service_accounts: Option<ServiceAccountUseCases>,
     /// `None` when an identity provider keeps the accounts.
+    connected_apps: Option<ConnectedAppUseCases>,
+    /// `None` too when the settings let no app in.
+    app_sign_in: Option<AppSignInUseCases>,
+    /// `None` when an identity provider keeps the accounts.
     delete_expired_tokens: Option<DeleteExpiredTokens>,
 }
 
 impl IdentityUseCases {
     /// This server keeps the accounts: people sign up and in with a
     /// password, and it signs their access tokens. `limits` says how often
-    /// each flow may be tried, and `request_timeout` how long a request may
-    /// run (`APP_REQUEST_TIMEOUT_SECS`).
+    /// each flow may be tried, `apps` which apps people may sign in to with
+    /// their accounts, and `request_timeout` how long a request may run
+    /// (`APP_REQUEST_TIMEOUT_SECS`).
     pub fn new(
         ports: &IdentityPorts,
         settings: SessionSettings,
         limits: &AttemptLimits,
+        apps: &AppSettings,
         request_timeout: Duration,
     ) -> Self {
         Self {
-            authenticate: Authenticate::new(ports),
+            authenticate: Authenticate::new(ports, apps),
             accounts: Some(AccountUseCases::new(ports, settings, limits)),
             service_accounts: Some(ServiceAccountUseCases::new(
                 ports,
                 settings,
                 limits,
+                apps,
                 request_timeout,
             )),
+            connected_apps: Some(ConnectedAppUseCases::new(ports)),
+            app_sign_in: apps
+                .sign_in
+                .as_ref()
+                .map(|sign_in| AppSignInUseCases::new(ports, settings, limits, apps, sign_in)),
             delete_expired_tokens: Some(DeleteExpiredTokens::new(ports, settings)),
         }
     }
@@ -203,6 +250,8 @@ impl IdentityUseCases {
             authenticate: Authenticate::with_provider(ports, settings),
             accounts: None,
             service_accounts: None,
+            connected_apps: None,
+            app_sign_in: None,
             delete_expired_tokens: None,
         }
     }
@@ -222,6 +271,25 @@ impl IdentityUseCases {
         self.service_accounts
             .as_ref()
             .ok_or_else(|| IdentityError::ProviderManaged.into())
+    }
+
+    /// The apps that people let into their accounts, or
+    /// `identity.provider_managed` (404) when an identity provider keeps the
+    /// accounts: people connect apps there then.
+    pub fn connected_apps(&self) -> Result<&ConnectedAppUseCases, AppError> {
+        self.connected_apps
+            .as_ref()
+            .ok_or_else(|| IdentityError::ProviderManaged.into())
+    }
+
+    /// Signing in to an app, or `identity.provider_managed` (404) when an
+    /// identity provider keeps the accounts, and
+    /// `identity.connected_apps_off` (404) when the settings let no app in.
+    pub fn app_sign_in(&self) -> Result<&AppSignInUseCases, AppError> {
+        self.connected_apps()?;
+        self.app_sign_in
+            .as_ref()
+            .ok_or_else(|| IdentityError::ConnectedAppsOff.into())
     }
 
     /// The sweep of the tokens that stopped working long ago, which
@@ -263,6 +331,7 @@ impl ServiceAccountUseCases {
         ports: &IdentityPorts,
         settings: SessionSettings,
         limits: &AttemptLimits,
+        apps: &AppSettings,
         request_timeout: Duration,
     ) -> Self {
         Self {
@@ -273,8 +342,59 @@ impl ServiceAccountUseCases {
             list_client_secrets: ListClientSecrets::new(ports),
             create_client_secret: CreateClientSecret::new(ports),
             revoke_client_secret: RevokeClientSecret::new(ports),
-            issue_service_token: IssueServiceToken::new(ports, settings, limits),
+            issue_service_token: IssueServiceToken::new(ports, settings, limits, apps),
             list_changes: ListChanges::new(ports),
+        }
+    }
+}
+
+/// The apps that people let into their accounts: theirs to see and to
+/// disconnect, also on a server that lets no more in.
+#[derive(Clone)]
+pub struct ConnectedAppUseCases {
+    pub list_connected_apps: ListConnectedApps,
+    pub disconnect_app: DisconnectApp,
+}
+
+impl ConnectedAppUseCases {
+    pub fn new(ports: &IdentityPorts) -> Self {
+        Self {
+            list_connected_apps: ListConnectedApps::new(ports),
+            disconnect_app: DisconnectApp::new(ports),
+        }
+    }
+}
+
+/// Signing in to an app with an account here (ADR 0165), as OAuth 2.1's
+/// authorization code grant has it: the app opens a page, which says who
+/// asks and takes the person's answer, and gets a code there, which it
+/// exchanges for tokens.
+///
+/// Each asks whether the feature is on: for anyone at all, until the person
+/// has signed in, and from then on for them.
+#[derive(Clone)]
+pub struct AppSignInUseCases {
+    pub describe_app_sign_in: DescribeAppSignIn,
+    pub describe_app_request: DescribeAppRequest,
+    pub connect_app: ConnectApp,
+    pub exchange_app_code: ExchangeAppCode,
+    pub refresh_app_session: RefreshAppSession,
+}
+
+impl AppSignInUseCases {
+    pub fn new(
+        ports: &IdentityPorts,
+        settings: SessionSettings,
+        limits: &AttemptLimits,
+        apps: &AppSettings,
+        sign_in: &AppSignInSettings,
+    ) -> Self {
+        Self {
+            describe_app_sign_in: DescribeAppSignIn::new(ports, sign_in),
+            describe_app_request: DescribeAppRequest::new(ports, limits, apps, sign_in),
+            connect_app: ConnectApp::new(ports, limits, apps, sign_in),
+            exchange_app_code: ExchangeAppCode::new(ports, settings, apps),
+            refresh_app_session: RefreshAppSession::new(ports, settings, apps),
         }
     }
 }
