@@ -265,6 +265,7 @@ pub async fn serve(
                     first_request,
                     head_timeout,
                     too_late,
+                    still_sending.clone(),
                 ));
                 // In a task of its own, so that it runs whatever ends that one,
                 // a handler that panics too.
@@ -335,11 +336,16 @@ fn hold_little_unread(socket: SockRef<'_>) {
 /// with no further deadline, so a long-lived response is not cut off; an idle
 /// kept-alive connection is then closed by hyper: by its header-read timeout,
 /// or as a stop begins.
+///
+/// A request that hyper cannot read, such as one with too long headers, it
+/// answers itself, and ends the connection. More of it may come, so its client
+/// is `still_sending`, as one is that a handler answers early.
 async fn serve_connection<F>(
     connection: F,
     first_request: oneshot::Receiver<()>,
     head_timeout: Option<Duration>,
     too_late: CancellationToken,
+    still_sending: Arc<AtomicBool>,
 ) where
     F: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>>,
 {
@@ -350,26 +356,35 @@ async fn serve_connection<F>(
         }
     };
     tokio::pin!(connection);
-    tokio::select! {
+    let ended = tokio::select! {
         // `biased`, so a connection that has already ended is seen as ended,
         // never mistaken for one still waiting for its first request.
         biased;
-        result = &mut connection => log_connection_end(result),
-        _ = first_request => log_connection_end(connection.await),
-        () = head_timeout => tracing::debug!(
-            "closing a connection that sent no complete request within the header-read timeout"
-        ),
-        () = too_late.cancelled() => tracing::debug!(
-            "closing a connection that had sent no complete request 5 seconds into the stop"
-        ),
-    }
-}
-
-/// Logs a connection that ended with an error, at `DEBUG`: a peer resetting
-/// mid-request is routine, not a fault of the server.
-fn log_connection_end(result: Result<(), Box<dyn std::error::Error + Send + Sync>>) {
-    if let Err(error) = result {
+        ended = &mut connection => ended,
+        _ = first_request => connection.await,
+        () = head_timeout => {
+            tracing::debug!(
+                "closing a connection that sent no complete request within the header-read timeout"
+            );
+            return;
+        }
+        () = too_late.cancelled() => {
+            tracing::debug!(
+                "closing a connection that had sent no complete request 5 seconds into the stop"
+            );
+            return;
+        }
+    };
+    if let Err(error) = ended {
+        // At `DEBUG`: a peer resetting mid-request is routine, not a fault of
+        // the server.
         tracing::debug!(%error, "serving a connection ended");
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_parse)
+        {
+            still_sending.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -447,7 +462,6 @@ where
 #[cfg(test)]
 mod tests {
     use std::{
-        future::pending,
         net::SocketAddr,
         num::NonZeroUsize,
         sync::{Arc, Mutex},
@@ -460,7 +474,6 @@ mod tests {
         http::StatusCode,
         routing::{get, post},
     };
-    use socket2::SockRef;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
@@ -469,7 +482,7 @@ mod tests {
         time::{Instant, timeout},
     };
 
-    use super::{ConnectionLimits, MOST_GATHERED, MOST_UNREAD, serve};
+    use super::{ConnectionLimits, MOST_GATHERED, serve};
 
     /// Limits that no test here reaches, but for those that it changes.
     const LIMITS: ConnectionLimits = ConnectionLimits {
@@ -809,6 +822,24 @@ mod tests {
         assert!(answer.starts_with("HTTP/1.1 403 "), "another answer");
         assert!(answer.contains(CLOSES), "it does not say what follows");
         assert!(answer.ends_with("\r\n\r\nno"), "more or less than that");
+    }
+
+    /// hyper answers it, and no handler does.
+    #[tokio::test]
+    async fn a_client_whose_headers_are_far_too_long_gets_the_answer() {
+        let (addr, _stop) = start(LIMITS).await;
+        let mut client = TcpStream::connect(addr).await.expect("connects");
+        let start = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Long: ";
+        client.write_all(start).await.expect("writes it");
+
+        let sent = soon(client.write_all(&vec![b'x'; LARGE])).await;
+
+        sent.expect("the server takes what it does not need");
+        let mut answer = String::new();
+        let read = soon(client.read_to_string(&mut answer)).await;
+        read.expect("reading the answer, to the end of the connection");
+        assert!(answer.starts_with("HTTP/1.1 431 "), "another answer");
+        assert!(answer.contains(CLOSES), "it does not say what follows");
     }
 
     /// Each comes in one piece, as from most clients, and is not worth a new
@@ -1254,6 +1285,9 @@ mod tests {
     async fn the_server_holds_little_of_what_it_does_not_read() {
         use axum::body::Body;
         use http_body_util::BodyExt as _;
+        use socket2::SockRef;
+
+        use super::MOST_UNREAD;
 
         let reads_it_all = post(|mut body: Body| async move {
             while body.frame().await.is_some() {}
@@ -1292,6 +1326,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_connection_has_the_limit_from_its_listener() {
+        use std::future::pending;
+
+        use socket2::SockRef;
+
+        use super::MOST_UNREAD;
+
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
         let addr = listener.local_addr().expect("the bound address");
         let socket = SockRef::from(&listener)

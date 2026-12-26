@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-26
-- Amends [0098](0098-time-out-and-cap-connections-when-serving.md) and [0152](0152-count-a-connection-until-its-client-has-its-answers.md)
+- Amends [0098](0098-time-out-and-cap-connections-when-serving.md), [0149](0149-hear-out-a-client-that-is-answered-early.md) and [0152](0152-count-a-connection-until-its-client-has-its-answers.md)
 
 ## Context
 
@@ -26,13 +26,17 @@ Alternatives:
 - **The kernel holds 256 KiB at most of what a connection has sent and the server has not read**, with what it keeps beside the bytes themselves. In [serve.rs](../../framework/src/serve.rs), the listener has a receive buffer of that size (`SO_RCVBUF`), which each connection takes over from it, so that Linux goes by it from the first packet on. A connection that came before the listener had it gets it as it is accepted.
 - **hyper's two buffers hold some 64 KiB each** (`max_buf_size`): what it reads ahead, and what it gathers of an answer before it writes that.
 - **So a request's line and headers may take 64 KiB.** One whose headers have not ended by then gets hyper's 431, as at 408 KiB before. A longer one may still pass, up to some 110 KiB, where all of it comes at once. Node takes [16 KiB](https://nodejs.org/api/http.html#httpmaxheadersize) by default.
+- **A client whose request hyper refuses by itself, as that one, is heard out too**, as [ADR 0149](0149-hear-out-a-client-that-is-answered-early.md) has it for one that a handler answers early: it may still be sending, and a reset would take the answer from it.
+- **A client is heard out for 10 seconds at most**, where ADR 0149 had 5. Many look for the answer only once they have sent all, and that takes longer now for one that is far away.
 - There is no setting.
 
 ## Consequences
 
-- **What a connection holds has a limit both ways**: 0.5 MiB with the kernel, and some 0.15 with the server. That is some 670 MiB for the default of 1,024, whatever clients do, beside the files that they carry. In the trial above, 207 connections now left 24 MiB of requests with the kernel, 0.2 MiB each at most, and the server went from 37 to 60 MiB. With all 1,024 slots taken so, by clients with small buffers, the kernel held 528 MiB for both ends of the connections, and the server took 116.
+- **What a connection holds has a limit both ways**: 0.5 MiB with the kernel, and some 0.15 with the server. That is some 670 MiB for the default of 1,024, beside the files that they carry, and beside each answer of more than 64 KiB: hyper's limit counts pieces, and it keeps an answer that is one, as JSON is, until its client has taken it, however large it is. Nothing limits those yet (#484). In the trial above, 207 connections now left 24 MiB of requests with the kernel, 0.2 MiB each at most, and the server went from 37 to 60 MiB. With all 1,024 slots taken so, by clients with small buffers, the kernel held 528 MiB for both ends of the connections, and the server took 116.
 - **That does not leave room for everything at once in the 768 MiB of the Kubernetes example**: the files that a server carries at once may take up to 528 of them ([ADR 0151](0151-send-downloads-as-the-store-gives-them-a-limited-number-at-once.md)). No such client gets past a proxy that takes each request whole and reads each answer as it comes. For a server without one, the [guide](../guides/run-the-image.md) says how much memory to give it, or how many connections.
 - **A client far away sends a large file more slowly**, unless a proxy beside the server takes it in: some 160 to 220 KiB go in each round trip, by the size of the packets, and 128 at most before Linux 6.6. Over a simulated line of 20 ms, a file of 20 MiB went at 7.6 MB a second, and over one of 100 ms at 1.5, where it had gone at 58 and 12. ADR 0152 has the same cost for downloads. Near the server nothing changes: ten uploads of 100 MiB at once, on loopback, took 1.0 second in each of three rounds, before and after.
+- **So an upload from far away may run out of its time**, `APP_REQUEST_TIMEOUT_SECS`, 30 seconds by default. From 100 ms away some 45 MB come in that time, and from 600, as by satellite, some 7, which is less than the 10 MiB that are taken by default. Without such a proxy, a project that takes larger files, or takes them from further away, needs more time for them.
+- Over the line of 100 ms, a client that sent 10 MiB without a token, and looked for its 401 only then, lost it with ADR 0149's 5 seconds. With 10 it got it after 6.4 seconds, and from 150 ms away after 9.7. One that sends for longer still gets a reset.
 - A project that takes large files from far away, with no such proxy, can raise `MOST_UNREAD` in `serve.rs`, and `net.core.rmem_max` with it, at that much more memory for each connection.
 - Connections that wait to be accepted, once every slot is taken, hold as much, and count towards nothing. 128 of them wait at most (#480), so that is 32 MiB.
 - On a system other than Linux, the receive buffer has that size too, and what the kernel holds of answers has no limit, as before.

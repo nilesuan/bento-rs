@@ -157,7 +157,7 @@ pub struct HttpConfig {
     /// connections cannot exhaust the process's memory or file descriptors.
     /// A deployment facing the internet without a proxy that limits
     /// connections may need a higher value, and 0.65 MiB of memory for each,
-    /// beside the files that they carry ([ADR 0153]).
+    /// beside the files and the large answers that they carry ([ADR 0153]).
     ///
     /// [ADR 0153]: ../../../docs/adr/0153-hold-little-of-what-the-server-has-not-read.md
     pub max_connections: NonZeroUsize,
