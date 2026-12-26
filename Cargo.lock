@@ -1875,6 +1875,7 @@ dependencies = [
  "async-graphql",
  "axum",
  "files-application",
+ "http-body-util",
  "kernel",
  "serde",
  "tokio",

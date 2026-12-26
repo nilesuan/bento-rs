@@ -1,13 +1,17 @@
-use std::fmt::Write;
+use std::{fmt::Write, sync::Arc, time::Duration};
 
 use axum::{
+    Extension,
+    body::Body,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use files_application::{FileContent, FilesUseCases, UploadFileInput};
-use kernel::PageRequest;
+use http_body_util::{BodyExt as _, Full};
+use kernel::{AppError, PageRequest};
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 use utoipa::IntoParams;
 use utoipa_axum::{
     router::{OpenApiRouter, UtoipaMethodRouterExt},
@@ -42,9 +46,17 @@ pub fn router(use_cases: FilesUseCases, max_bytes: usize) -> OpenApiRouter {
     OpenApiRouter::default()
         .routes(routes!(list_files, upload_file).layer(DefaultBodyLimit::max(max_bytes)))
         .routes(routes!(get_file, delete_file))
-        .routes(routes!(download_file))
+        .routes(routes!(download_file).layer(Extension(Arc::new(Semaphore::new(
+            MAX_CONCURRENT_DOWNLOADS,
+        )))))
         .with_state(use_cases)
 }
+
+/// How many downloads may be in flight at once. A download holds the whole
+/// content in memory until the client has read it, so this bounds the
+/// memory that downloads can pin to this many files of `FILES_MAX_BYTES`.
+/// Another download gets a 429 until one finishes.
+const MAX_CONCURRENT_DOWNLOADS: usize = 32;
 
 #[derive(Debug, Deserialize, IntoParams)]
 struct UploadParams {
@@ -182,10 +194,26 @@ async fn get_file(
 )]
 async fn download_file(
     State(use_cases): State<FilesUseCases>,
+    Extension(downloads): Extension<Arc<Semaphore>>,
     CurrentActor(actor): CurrentActor,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Response> {
+    // Take a slot before the content is read into memory: a refused download
+    // costs nothing, and the slot is held until the response body is dropped.
+    let permit = downloads.try_acquire_owned().map_err(|_| {
+        AppError::too_many_requests(
+            "files.too_many_downloads",
+            "too many downloads are in progress; try again shortly",
+            Duration::from_secs(1),
+        )
+    })?;
     let FileContent { file, content } = use_cases.download_file.execute(&actor, id).await?;
+    // The body owns the permit, so the buffer is counted for as long as a
+    // slow client keeps it alive, not only while the handler runs.
+    let body = Body::new(Full::new(axum::body::Bytes::from(content)).map_frame(move |frame| {
+        let _held = &permit;
+        frame
+    }));
     let content_type = HeaderValue::from_str(&file.content_type)
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
     let headers = [
@@ -204,7 +232,7 @@ async fn download_file(
             HeaderValue::from_static("private, no-store"),
         ),
     ];
-    Ok((headers, content).into_response())
+    Ok((headers, body).into_response())
 }
 
 /// Deletes a file.
