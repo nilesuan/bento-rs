@@ -690,6 +690,22 @@ mod tests {
     }
 
     #[test]
+    fn the_workflows_under_the_root_are_checked() {
+        let root = tempfile::tempdir().expect("a temporary folder");
+        let workflows = root.path().join(WORKFLOWS);
+        fs::create_dir_all(&workflows).expect("the folders");
+        let text = workflow(&fuzz_step("build-fuzzers", RUN));
+        fs::write(workflows.join("fuzz.yml"), text).expect("a workflow");
+
+        let found = check(root.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(".github/workflows/fuzz.yml:17: the step's `args` do not run "),
+            "{found:?}"
+        );
+    }
+
+    #[test]
     fn a_step_that_runs_another_entrypoint_or_program_is_refused() {
         let other = check_one(&workflow(&fuzz_step("build-fuzzers", RUN)));
         assert_eq!(other.len(), 1, "{other:?}");

@@ -842,6 +842,32 @@ mod tests {
     }
 
     #[test]
+    fn what_follows_a_block_scalar_at_its_column_is_read() {
+        let after_a_key = workflow(&format!(
+            "      - name: Install\n        if: |\n          always()\n        \
+             uses: taiki-e/install-action@{COMMIT}\n        with:\n          \
+             tool: cargo-machete@0.10.1\n"
+        ));
+        let found = check_one(&after_a_key);
+        assert_eq!(found.len(), 1, "{after_a_key}\n{found:?}");
+        assert!(
+            found[0].starts_with(".github/workflows/commit.yml:10: the step runs "),
+            "{found:?}"
+        );
+
+        let after_an_item = workflow(&format!(
+            "      - |\n        echo\n      - uses: taiki-e/install-action@{COMMIT}\n        \
+             with:\n          tool: cargo-machete@0.10.1\n"
+        ));
+        let found = check_one(&after_an_item);
+        assert_eq!(found.len(), 1, "{after_an_item}\n{found:?}");
+        assert!(
+            found[0].starts_with(".github/workflows/commit.yml:9: the step runs "),
+            "{found:?}"
+        );
+    }
+
+    #[test]
     fn a_line_that_yaml_readers_may_read_otherwise_is_refused() {
         let misread = |number: usize, code: &str| {
             vec![format!(
@@ -946,5 +972,30 @@ mod tests {
             found[1].starts_with(".github/workflows/rescan.yml:7: "),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn each_workflow_under_the_root_is_read() {
+        let root = tempfile::tempdir().expect("a temporary folder");
+        let workflows = root.path().join(".github/workflows");
+        std::fs::create_dir_all(workflows.join("folder.yml")).expect("the folders");
+        let bad = workflow(&install(&["tool: cargo-machete@0.10.1"]));
+        for name in ["rescan.YAML", "notes.md", "commit.yml"] {
+            std::fs::write(workflows.join(name), &bad).expect("a workflow");
+        }
+
+        let found = check(root.path());
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found[0].starts_with(".github/workflows/commit.yml:7: the step runs "),
+            "{found:?}"
+        );
+        assert!(
+            found[1].starts_with(".github/workflows/rescan.YAML:7: the step runs "),
+            "{found:?}"
+        );
+
+        let none = check(&root.path().join("elsewhere"));
+        assert_eq!(none, Vec::<String>::new());
     }
 }
