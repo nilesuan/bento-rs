@@ -49,7 +49,7 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
 - **Scorecard skips chrono's advisory, which names no flaw, until 2027-03-26** ([ADR 0157](docs/adr/0157-let-scorecard-skip-an-accepted-advisory-until-a-date.md), which amends [ADR 0060](docs/adr/0060-score-the-supply-chain-with-openssf-scorecard.md)): its Vulnerabilities check scored 9 for RUSTSEC-2026-0543, chrono is unmaintained, which only object_store still needs. `osv-scanner.toml`, beside `Cargo.lock`, now names it, with the maintainer's agreement, its reason and that date, from which it counts again.
 
-  A project built on Bento that publishes its own score takes `osv-scanner.toml` as it is, while its `Cargo.lock` holds chrono.
+  A project built on Bento keeps that ignore only with its own maintainer's agreement, while `cargo tree -i chrono` shows object_store alone: it names the advisory wherever chrono comes from. Otherwise it deletes `osv-scanner.toml`.
 
 - **A file store takes and gives a content in pieces** (#57, [ADR 0148](docs/adr/0148-take-and-give-a-files-content-in-pieces.md), which amends [ADR 0011](docs/adr/0011-file-storage.md)): `BlobStore::put` takes a `Content` and `get` returns one, which is a size that is known from the start, and the pieces as they come. Both held the whole content as a `Vec<u8>`. One that breaks off, or holds more or less than it said, is an error, and leaves what was there. The directory takes and gives each piece in turn, and S3 gets a content of more than 10 MiB in parts of 5. For clients, nothing changes yet, since the use cases still hold each file whole: the next changes of #57 end that.
 
