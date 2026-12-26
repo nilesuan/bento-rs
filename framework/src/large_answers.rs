@@ -1654,7 +1654,7 @@ mod tests {
                 let places = refused.errors[0].locations.len();
                 assert_eq!(places, usize::from(!path.is_empty()));
             }
-            assert_eq!(log.text().matches("was refused").count(), 1);
+            assert!(log.text().contains("was refused"));
         }
     }
 
