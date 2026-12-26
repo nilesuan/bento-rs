@@ -329,9 +329,9 @@ mod binary {
         assert_eq!(get(port, "/api/v1/users/me", deadline), Some(404));
         assert_eq!(get(port, "/graphql", deadline), Some(404));
 
-        // Once the workers have ended, nobody needs a probe's answer: one that
-        // sent half a request holds the stop for 5 seconds, not for the 30 it
-        // has to send the rest.
+        // Nobody needs a probe's answer once the workers have ended, so half a
+        // request holds up nothing, though its client has 30 seconds to send
+        // the rest.
         let mut half = TcpStream::connect(("127.0.0.1", port)).expect("connects");
         half.write_all(b"GET /health/live HTTP/1.1\r\n")
             .expect("writes half a request");
