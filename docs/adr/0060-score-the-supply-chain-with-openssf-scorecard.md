@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-13
+- Amended by [0157](0157-let-scorecard-skip-an-accepted-advisory-until-a-date.md): an advisory that the Vulnerabilities check counts, with no fix to take, may be skipped in `osv-scanner.toml` until a date, where its alert was fixed or dismissed
 
 ## Context
 

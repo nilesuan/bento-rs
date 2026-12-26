@@ -109,6 +109,7 @@ The server does not start with a previous secret that is shorter than 32 bytes, 
 - In `CONTRIBUTING.md`, say who reviews your pull requests and merges them. Step 7 of its workflow says who does in Bento's repository.
 - Rewrite `GOVERNANCE.md`: it names Bento's maintainer, and lists what waits for them, a list that `AGENTS.md` sends coding agents to. If you keep `CODE_OF_CONDUCT.md`, say in its "Reporting an Issue" who receives a report in your project, and how one reaches them.
 - Check the copyright holder in `LICENSE`, or replace the license.
+- `osv-scanner.toml` has Scorecard skip RUSTSEC-2026-0543, chrono is unmaintained, until its `effectiveUntil`, as Bento's maintainer agreed. Keep it only if you agree too, and while `cargo tree -i chrono` shows object_store alone, since it skips the advisory wherever chrono comes from; otherwise delete the file ([ADR 0157](../adr/0157-let-scorecard-skip-an-accepted-advisory-until-a-date.md)).
 - Update the first section of `AGENTS.md` ("What this is") so agents know what the product does. Codex reads 32,768 bytes of the root's and a folder's together: `cargo xtask architecture`, part of `cargo test`, names those that hold more.
 - Give a module of yours that has rules of its own an `AGENTS.md`, a `CLAUDE.md` beside it holding `@AGENTS.md`, and a row in the root's "Where things are". `cargo xtask architecture` checks all three ([ADR 0031](../adr/0031-instructions-per-folder.md)).
 - Keep `docs/adr/`. The records explain the architecture you inherited. Number your own after the last of them.
