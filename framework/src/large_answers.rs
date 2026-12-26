@@ -13,6 +13,7 @@ use std::{
     collections::HashMap,
     io, mem,
     pin::Pin,
+    slice,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     task::{Context, Poll, Waker},
     time::{Duration, Instant},
@@ -37,6 +38,8 @@ use axum::{
 };
 use http_body::{Frame, SizeHint};
 use kernel::AppError;
+use serde::Serialize;
+use tokio::sync::OwnedMutexGuard;
 use web::{ApiError, CurrentActor, Unlogged, Who, graphql_error, problem, retry_after_secs};
 
 use crate::rate_limits::{GRAPHQL_RESPONSE, LOG_EVERY, LastLogged};
@@ -113,12 +116,14 @@ impl LargeAnswers {
     /// they are JSON.
     pub fn measure(&self, who: Who, operations: &mut BatchRequest) -> Vec<AnswerSize> {
         let room = Arc::new(Mutex::new(self.under_way.room(who)));
+        let turn = Arc::default();
         let measured = operations.iter_mut().map(|operation| {
             let size = AnswerSize(Arc::new(Mutex::new(Size {
                 bytes: 0,
                 most: 0,
                 has: 0,
                 room: room.clone(),
+                turn: Arc::clone(&turn),
                 refused: None,
                 has_mutated: false,
             })));
@@ -130,8 +135,8 @@ impl LargeAnswers {
 
     /// The response to a request of `who`'s: `answer` as JSON, which has room
     /// until its client has taken it. If there is none, it is not even
-    /// written. But those `operations` of a batch that ran a mutation keep
-    /// their answers, if there is room for them alone.
+    /// written. But where one of its `operations` ran a mutation, only the
+    /// others are left out, if there is room for that one's then.
     pub fn respond(
         &self,
         who: Who,
@@ -141,25 +146,17 @@ impl LargeAnswers {
         let mut room = self.unread.room(who);
         let mut length = json_length(&answer);
         if let Err(refused) = room.resize(length) {
-            let has_mutated = |operation: &AnswerSize| operation.lock().has_mutated;
-            if !operations.iter().any(has_mutated) {
+            if !operations.iter().any(AnswerSize::has_mutated) {
                 return refused.response(false);
             }
-            if let BatchResponse::Batch(answers) = &mut answer {
-                for (answer, operation) in answers.iter_mut().zip(operations) {
-                    if !has_mutated(operation) {
-                        let error = of_the_operation(refused);
-                        *answer = async_graphql::Response::from_errors(vec![error]);
-                    }
-                }
-            }
-            length = json_length(&answer);
-            if let Err(refused) = room.resize(length) {
+            if let Err(refused) = leave_out_others(&mut answer, length, operations, &mut room) {
                 return refused.response(true);
             }
+            length = json_length(&answer);
         }
         let mut json = Vec::with_capacity(length);
         write_json(&answer, &mut json);
+        debug_assert_eq!(json.len(), length, "it takes the memory that it needs");
         let body = Body::from(Bytes::from_owner(Held { json, _room: room }));
         let content_type = [(header::CONTENT_TYPE, GRAPHQL_RESPONSE)];
         let mut response = (content_type, body).into_response();
@@ -169,11 +166,40 @@ impl LargeAnswers {
     }
 }
 
-fn write_json(answer: &BatchResponse, to: impl io::Write) {
+/// Leaves out what those `operations` answer that ran no mutation, the largest
+/// first, until `room` is large enough for the rest of `answer`, whose JSON
+/// has `length` bytes. What each gets in its place is short, and needs none.
+fn leave_out_others(
+    answer: &mut BatchResponse,
+    mut length: usize,
+    operations: &[AnswerSize],
+    room: &mut Room,
+) -> Result<(), Refused> {
+    let answers = match answer {
+        BatchResponse::Single(answer) => slice::from_mut(answer),
+        BatchResponse::Batch(answers) => answers,
+    };
+    let mut others: Vec<_> = answers
+        .iter_mut()
+        .zip(operations)
+        .filter(|(_, operation)| !operation.has_mutated())
+        .map(|(answer, _)| (json_length(answer), answer))
+        .collect();
+    others.sort_by_key(|(length, _)| *length);
+    while let Err(refused) = room.resize(length) {
+        let (its_length, largest) = others.pop().ok_or(refused)?;
+        *largest = async_graphql::Response::from_errors(vec![of_the_operation(refused)]);
+        length -= its_length;
+    }
+    Ok(())
+}
+
+/// One answer, or those to a batch.
+fn write_json(answer: &impl Serialize, to: impl io::Write) {
     serde_json::to_writer(to, answer).expect("its keys are text, and its writer takes all of it");
 }
 
-fn json_length(answer: &BatchResponse) -> usize {
+fn json_length(answer: &impl Serialize) -> usize {
     let mut length = Length(0);
     write_json(answer, &mut length);
     length.0
@@ -561,6 +587,8 @@ struct Size {
     has: usize,
     /// The room of its request.
     room: Arc<Mutex<Room>>,
+    /// Whose turn it is of the mutations of its request.
+    turn: Arc<tokio::sync::Mutex<()>>,
     /// Once this is set, no more of the answer is put together.
     refused: Option<Refused>,
     /// Whether one of its mutations has begun.
@@ -602,12 +630,29 @@ impl AnswerSize {
         self.lock().grow(bytes)
     }
 
+    fn has_mutated(&self) -> bool {
+        self.lock().has_mutated
+    }
+
+    /// Waits until no other mutation of its request runs, nor will while the
+    /// result is kept. GraphQL has those of an operation run one after the
+    /// other, and so do those of a batch here: they would keep each other from
+    /// running, if all looked for room [`AHEAD`] at once.
+    async fn turn(&self) -> OwnedMutexGuard<()> {
+        let turn = self.lock().turn.clone();
+        turn.lock_owned().await
+    }
+
     /// Counts a value that is not done, with the `places` of its fields: those
     /// that are done wait in it for the others. There is room for `ahead` more
     /// from then on.
     fn under_way(&self, places: usize, ahead: usize) -> Result<UnderWay<'_>, Refused> {
         let bytes = UNDER_WAY + places;
-        let value = UnderWay { size: self, bytes };
+        let value = UnderWay {
+            size: self,
+            bytes,
+            ahead,
+        };
         let mut size = self.lock();
         let found = size.grow(bytes + ahead);
         size.bytes -= ahead;
@@ -620,6 +665,8 @@ impl AnswerSize {
 struct UnderWay<'a> {
     size: &'a AnswerSize,
     bytes: usize,
+    /// What it found room for beside.
+    ahead: usize,
 }
 
 impl UnderWay<'_> {
@@ -627,7 +674,14 @@ impl UnderWay<'_> {
     fn done(mut self, bytes: usize) -> Result<(), Refused> {
         let mut size = self.size.lock();
         size.bytes -= mem::take(&mut self.bytes);
-        size.grow(bytes)
+        size.grow(bytes)?;
+        if self.ahead > 0 {
+            // The next one may have what it did not need of that.
+            size.most = size.bytes;
+            let so_far = size.bytes;
+            size.find_room(so_far).ok();
+        }
+        Ok(())
     }
 }
 
@@ -761,17 +815,22 @@ impl Extension for Measured {
         let is_of_the_operation = info.path_node.parent.is_none();
         let is_an_item = matches!(info.path_node.segment, QueryPathSegment::Index(_));
         let mutations = ctx.schema_env.registry.mutation_type.as_deref();
-        let is_a_mutation = mutations == Some(info.parent_type);
+        // One inside another is a part of it, and must not wait until it is done.
+        let is_a_mutation = is_of_the_operation && mutations == Some(info.parent_type);
 
+        let (_turn, ahead) = if is_a_mutation {
+            (Some(size.turn().await), AHEAD)
+        } else {
+            (None, 0)
+        };
         let of_its_fields = self.places_for(&field.selection_set.node);
-        let ahead = if is_a_mutation { AHEAD } else { 0 };
         let under_way = match size.under_way(of_its_fields, ahead) {
             Ok(under_way) => under_way,
             // What it is a part of is dropped.
             Err(_) if !is_of_the_operation => return Ok(Some(Value::Null)),
             Err(refused) if is_a_mutation => {
-                let one_ran = size.lock().has_mutated;
-                return Err(of_a_field(refused.error_of_a_mutation(one_ran), field));
+                let error = refused.error_of_a_mutation(size.has_mutated());
+                return Err(of_a_field(error, field));
             }
             Err(refused) => return Err(of_a_field(refused.error(), field)),
         };
@@ -934,6 +993,7 @@ mod tests {
     use http_body_util::BodyExt as _;
     use kernel::Actor;
     use serde_json::json;
+    use tokio::time::timeout;
     use tower::ServiceExt as _;
     use uuid::Uuid;
 
@@ -1038,6 +1098,10 @@ mod tests {
         async fn make(&self, ctx: &Context<'_>) -> Thing {
             count(ctx);
             Thing
+        }
+
+        async fn more(&self) -> Mutation {
+            Mutation
         }
     }
 
@@ -1531,6 +1595,36 @@ mod tests {
         assert!((1..answers.len()).contains(&told.len()));
     }
 
+    /// They run one after the other, so that they do not keep each other out.
+    #[tokio::test]
+    async fn small_mutations_of_a_batch_run_however_full_the_room_is() {
+        let answers = LargeAnswers::default();
+        let _everyones = everyones(&answers.under_way);
+        let make = "make { waits text(bytes: 500) }";
+        let two = format!("mutation {{ a: {make} b: {make} }}");
+
+        let (answers, _, ran) = ask(&answers, &[&*two; 10]).await;
+
+        for answer in &answers {
+            assert_eq!(answer.errors, []);
+        }
+        // `make` and `waits`.
+        assert_eq!(ran, 2 * 2 * 10);
+    }
+
+    /// Any type may have a field of the type `Mutation`.
+    #[tokio::test]
+    async fn a_mutation_does_not_wait_for_the_one_that_it_is_in() {
+        let answers = LargeAnswers::default();
+        let asked = ask_one(&answers, "mutation { more { more { write(bytes: 1) } } }");
+
+        let done = timeout(Duration::from_secs(5), asked).await;
+
+        let (answer, _, ran) = done.expect("it is done");
+        assert_eq!(answer.errors, []);
+        assert_eq!(ran, 1);
+    }
+
     /// Else a few callers who take none of theirs would keep everyone from
     /// ordinary pages.
     #[tokio::test]
@@ -1717,43 +1811,56 @@ mod tests {
     async fn of_a_batch_that_finds_no_room_those_that_ran_a_mutation_keep_their_answers() {
         let answers = LargeAnswers::default();
         let _taken = everyones(&answers.unread);
+        // To answers of so many bytes, each with whether a mutation ran for it.
         let respond = async |batch: &[(usize, bool)]| {
-            let texts = batch
-                .iter()
-                .map(|(bytes, _)| Answer::new("x".repeat(*bytes)));
-            let operations = batch.iter().map(|(_, ran)| operation(&answers, *ran));
-            let operations: Vec<_> = operations.collect();
-            let answer = BatchResponse::Batch(texts.collect());
-            let response = answers.respond(Who::is(&ADA), answer, &operations);
-            let (status, wait) = (
-                response.status(),
-                response.headers().get(header::RETRY_AFTER),
-            );
-            let wait = wait.is_some();
+            let texts = batch.iter().map(|(bytes, _)| "x".repeat(*bytes));
+            let answer = BatchResponse::Batch(texts.map(Answer::new).collect());
+            let ran = batch.iter().map(|(_, ran)| operation(&answers, *ran));
+            let ran: Vec<_> = ran.collect();
+            let response = answers.respond(Who::is(&ADA), answer, &ran);
+            let status = response.status();
+            let waits = response.headers().contains_key(header::RETRY_AFTER);
             let body = to_bytes(response.into_body(), usize::MAX).await;
             let body = serde_json::from_slice(&body.expect("it is whole"));
-            (status, wait, body.expect("it is JSON"))
+            let body: serde_json::Value = body.expect("it is JSON");
+            (status, waits, body)
         };
 
-        let (status, _, body): (_, _, serde_json::Value) =
-            respond(&[(3, true), (SMALL, false), (1, false), (2, true)]).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!([&body[0]["data"], &body[3]["data"]], ["xxx", "xx"]);
-        for refused in [&body[1], &body[2]] {
-            assert_eq!(refused["data"], json!(null));
-            let more = &refused["errors"][0]["extensions"];
-            assert_eq!(more["reason"], "request.at_capacity");
-            assert_eq!(more["retryAfter"], 5);
+        // Beside the brackets and the commas, all that there is without room.
+        let all = SMALL - r#"[{"data":""},,]"#.len();
+        for (batch, left_out) in [
+            // The largest first, until there is room for the others.
+            (vec![(3, true), (1, false), (SMALL, false)], vec![2]),
+            (
+                vec![(all / 2, false), (all / 2, true), (2, false), (all, false)],
+                vec![0, 3],
+            ),
+            // The error that they get needs no room.
+            (vec![(1, false), (all, true), (1, false)], vec![0, 2]),
+        ] {
+            let (status, _, body) = respond(&batch).await;
+            assert_eq!(status, StatusCode::OK);
+            for (i, (bytes, _)) in batch.iter().enumerate() {
+                if left_out.contains(&i) {
+                    assert_eq!(body[i]["data"], json!(null), "{i} of {left_out:?}");
+                    let more = &body[i]["errors"][0]["extensions"];
+                    assert_eq!(more["reason"], "request.at_capacity");
+                    assert_eq!(more["retryAfter"], 5);
+                } else {
+                    let text = body[i]["data"].as_str().map(str::len);
+                    assert_eq!(text, Some(*bytes), "{i}, but not {left_out:?}");
+                }
+            }
         }
 
-        for (batch, waits) in [
+        for (batch, waits_first) in [
             ([(SMALL, false), (1, false)], true),
             ([(SMALL, true), (1, false)], false),
         ] {
-            let (status, wait, body) = respond(&batch).await;
+            let (status, waits, body) = respond(&batch).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(body["code"], "request.at_capacity");
-            assert_eq!(wait, waits);
+            assert_eq!(waits, waits_first);
         }
     }
 

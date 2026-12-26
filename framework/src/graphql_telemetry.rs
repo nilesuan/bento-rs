@@ -233,23 +233,23 @@ fn operation<'a>(
 /// of its error, as `web::graphql_error` puts it in `extensions.reason`, or
 /// `_OTHER`, OpenTelemetry's word for an error without a name, for one that
 /// async-graphql makes, such as for a query that does not parse or asks for
-/// a field that no type has. Its fields may fail apart: what the server
-/// failed at counts before what the caller got wrong, or else the first
+/// a field that no type has. Of a mutation that ran, and whose answer is left
+/// out, it is the `cause`: the server may have had no room for it, or its
+/// caller may have asked for too much. Its fields may fail apart: what the
+/// server failed at counts before what the caller got wrong, or else the first
 /// error.
 fn failure(errors: &[ServerError]) -> Option<&str> {
     let servers = errors.iter().find(|error| is_the_servers(error));
     let error = servers.or(errors.first())?;
-    Some(extension(error, "reason").unwrap_or("_OTHER"))
+    let code = extension(error, "cause").or_else(|| extension(error, "reason"));
+    Some(code.unwrap_or("_OTHER"))
 }
 
 /// Whether the server is what failed: over REST, a 5xx.
 fn is_the_servers(error: &ServerError) -> bool {
-    match extension(error, "code") {
-        Some("INTERNAL_SERVER_ERROR" | "SERVICE_UNAVAILABLE") => true,
-        // A mutation ran, and its caller may be who asked for too much.
-        Some("ANSWER_LEFT_OUT") => extension(error, "cause") == Some("request.at_capacity"),
-        _ => false,
-    }
+    let code = extension(error, "code");
+    matches!(code, Some("INTERNAL_SERVER_ERROR" | "SERVICE_UNAVAILABLE"))
+        || extension(error, "cause") == Some("request.at_capacity")
 }
 
 /// The text that `error`'s extensions give `key`.
@@ -579,12 +579,12 @@ mod tests {
             ("{ full }", "request.at_capacity", true),
             (
                 r#"{ leftOut(cause: "request.at_capacity") }"#,
-                "graphql.answer_left_out",
+                "request.at_capacity",
                 true,
             ),
             (
                 r#"{ leftOut(cause: "graphql.answer_too_large") }"#,
-                "graphql.answer_left_out",
+                "graphql.answer_too_large",
                 false,
             ),
             // What the caller got wrong does not hide what the server did.

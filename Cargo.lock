@@ -2032,6 +2032,7 @@ dependencies = [
  "platform",
  "rustix",
  "rustls",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "socket2",

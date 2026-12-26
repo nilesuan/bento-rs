@@ -3,9 +3,9 @@
 Loaded through SCHEMATHESIS_HOOKS, they add:
 
 - `server_failure`, the one check the workflow runs: a 5xx, or a GraphQL
-  error that the server marks as its own failure (`_is_the_servers`).
-  Schemathesis' own `not_a_server_error` counts as the server's every error
-  that names a field: a missing record (NOT_FOUND), a refused attempt
+  error that the server marks as its own failure (`SERVERS`). Schemathesis'
+  own `not_a_server_error` counts as the server's every error that names a
+  field: a missing record (NOT_FOUND), a refused attempt
   (TOO_MANY_REQUESTS), or an argument that async-graphql refuses. Those are
   answers, not failures.
 - values for the schema's JSON scalar, the policy document of `putPolicy`,
@@ -17,14 +17,9 @@ import schemathesis
 from hypothesis import strategies as st
 from schemathesis.graphql import nodes
 
-
-def _is_the_servers(extensions):
-    """Whether the server is what failed, as `is_the_servers` says in
-    framework/src/graphql_telemetry.rs."""
-    code = extensions.get("code")
-    if code == "ANSWER_LEFT_OUT":
-        return extensions.get("cause") == "request.at_capacity"
-    return code in ("INTERNAL_SERVER_ERROR", "SERVICE_UNAVAILABLE")
+# The codes of what the server failed at, as `is_the_servers` has them in
+# framework/src/graphql_telemetry.rs.
+SERVERS = {"INTERNAL_SERVER_ERROR", "SERVICE_UNAVAILABLE"}
 
 
 @schemathesis.check
@@ -39,7 +34,10 @@ def server_failure(ctx, response, case):
     errors = payload.get("errors") if isinstance(payload, dict) else None
     for error in errors if isinstance(errors, list) else []:
         extensions = error.get("extensions") if isinstance(error, dict) else None
-        if isinstance(extensions, dict) and _is_the_servers(extensions):
+        if not isinstance(extensions, dict):
+            continue
+        # A mutation that ran, but whose answer is left out, says why in `cause`.
+        if extensions.get("code") in SERVERS or extensions.get("cause") == "request.at_capacity":
             raise AssertionError(f"The server failed: {error.get('message')}")
 
 

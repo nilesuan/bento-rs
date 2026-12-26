@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-23
 - Amends [0017](0017-observability.md)
-- Amended by [0154](0154-limit-what-large-answers-take.md): the server also fails an operation whose answer finds no room, with `request.at_capacity` or `graphql.answer_left_out`
+- Amended by [0154](0154-limit-what-large-answers-take.md): the server also fails an operation whose answer finds no room, with `request.at_capacity`, and the `error.type` of a mutation that ran, and whose answer is left out, is the `cause` of that
 
 ## Context
 
