@@ -792,6 +792,55 @@ mod tests {
         assert!(again.is_empty() && again.newer.is_empty(), "{again:?}");
     }
 
+    /// Admins say who has a default: an upgrade that changes the policy's
+    /// document leaves it detached where an admin detached it, and attached
+    /// where an admin attached it. One that is new in the release is
+    /// attached as it ships.
+    #[tokio::test]
+    async fn an_upgrade_leaves_a_default_where_admins_put_it() {
+        const V2: ModuleAccess = ModuleAccess {
+            policies: &[
+                BuiltInPolicy {
+                    name: "ReportsRead",
+                    description: "v2",
+                    document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:*", "Resource": "*" } }"#,
+                    attach_to: &["support"],
+                },
+                BuiltInPolicy {
+                    name: "ReportsWrite",
+                    description: "New in v2",
+                    document: r#"{ "Statement": { "Effect": "Allow", "Action": "reports:Write", "Resource": "*" } }"#,
+                    attach_to: &["support"],
+                },
+            ],
+            ..REPORTS_V1
+        };
+        let harness = Harness::new().await;
+        let (admin, access) = (Actor::system(), &harness.use_cases);
+        let first = install(&harness, release(1, REPORTS_V1));
+        first.execute().await.unwrap();
+        let detach = &access.detach_role_policy;
+        detach
+            .execute(&admin, "support", "ReportsRead")
+            .await
+            .unwrap();
+        access.put_group.execute(&admin, "staff", "").await.unwrap();
+        let attach = &access.attach_group_policy;
+        attach
+            .execute(&admin, "staff", "ReportsRead")
+            .await
+            .unwrap();
+
+        let upgrade = install(&harness, release(2, V2)).execute().await.unwrap();
+
+        assert_eq!(upgrade.updated, ["urn:bento::access:policy/ReportsRead"]);
+        assert_eq!(upgrade.created, ["urn:bento::access:policy/ReportsWrite"]);
+        assert_eq!(harness.policies_of("support").await, ["ReportsWrite"]);
+        let groups = access.list_groups.execute(&admin).await.unwrap();
+        assert_eq!(groups[0].policies, ["ReportsRead"]);
+        assert_eq!(harness.get_policy("ReportsRead").await.description, "v2");
+    }
+
     /// A newer build retired a policy that the older one ships, and deleted
     /// it, with the attachment an admin made: nothing is left to record the
     /// later revision on. The older build creates it again on its own roles

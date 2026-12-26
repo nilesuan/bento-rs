@@ -9,6 +9,7 @@ use axum::http::{HeaderName, Method, StatusCode, header};
 use identity_domain::Limit;
 use kernel::TimeDelta;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::support::{CLIENT_IP_HEADER, PASSWORD, TestApp, TestResponse};
 
@@ -166,6 +167,50 @@ async fn an_address_that_tries_too_often_is_refused_whatever_it_tries() {
     )
     .await;
     assert_eq!(elsewhere.status, StatusCode::OK, "{elsewhere:?}");
+}
+
+const CHANGE_PASSWORD: &str = "mutation($input: ChangePasswordInput!) {
+    changePassword(input: $input) { userId }
+}";
+
+/// Someone who got hold of a user's access token can guess the password
+/// here, where a sign-in's limits would not count it.
+#[tokio::test]
+async fn a_user_who_gives_a_wrong_password_too_often_may_not_change_it() {
+    // The defaults: 10 changes of a user's password in 15 minutes, from
+    // anywhere.
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let uri = "/api/v1/auth/change-password";
+    let new = Uuid::now_v7().to_string();
+    let change = |current: &str| json!({ "currentPassword": current, "newPassword": new });
+    for n in 0..10 {
+        let headers = [
+            (
+                HeaderName::from_static(CLIENT_IP_HEADER),
+                format!("198.51.100.{n}"),
+            ),
+            (
+                header::AUTHORIZATION,
+                format!("Bearer {}", ada.access_token),
+            ),
+        ];
+        let body = Some(change("a wrong guess").to_string());
+        let wrong = app.send_with(Method::POST, uri, body, &headers).await;
+        assert_eq!(wrong.body["code"], "identity.wrong_password", "{wrong:?}");
+    }
+
+    let right = app.post_as(&ada, uri, change(PASSWORD)).await;
+    let input = json!({ "input": change(PASSWORD) });
+    let over_graphql = app.graphql_as(&ada, CHANGE_PASSWORD, input).await;
+
+    assert_refused(&right);
+    assert_refused_over_graphql(&over_graphql);
+    let another = app.post_as(&bob, uri, change(PASSWORD)).await;
+    assert_eq!(another.status, StatusCode::OK, "{another:?}");
+    let signed_in = app.sign_in("ada@example.com", PASSWORD).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "sign-ins count apart");
 }
 
 #[tokio::test]

@@ -220,7 +220,7 @@ pub enum Authentication {
         sessions: SessionSettings,
         /// How often the account flows and the token endpoint may be
         /// tried (`AUTH_LIMIT_*`).
-        attempts: AttemptLimits,
+        attempts: Box<AttemptLimits>,
         /// Signs access tokens, and reads them. At least 32 bytes.
         jwt_secret: String,
         /// The secrets that `jwt_secret` replaced: they sign no more, and
@@ -302,7 +302,7 @@ impl Settings {
                         refresh_token_ttl: refresh_token_ttl(auth.refresh_token_ttl)?,
                         token_retention: retention(auth.token_retention),
                     },
-                    attempts: attempt_limits(&auth.limits, counted_by)?,
+                    attempts: Box::new(attempt_limits(&auth.limits, counted_by)?),
                     jwt_previous_secrets: auth.jwt_previous_secrets.clone(),
                     jwt_secret,
                     jwt_issuer: auth.jwt_issuer.clone(),
@@ -352,8 +352,10 @@ impl Settings {
         Self {
             authentication: Authentication::Builtin {
                 sessions: SessionSettings::default(),
-                attempts: attempt_limits(&AttemptLimitsConfig::default(), jwt_secret)
-                    .expect("the default limits are valid"),
+                attempts: Box::new(
+                    attempt_limits(&AttemptLimitsConfig::default(), jwt_secret)
+                        .expect("the default limits are valid"),
+                ),
                 jwt_secret: jwt_secret.to_owned(),
                 jwt_previous_secrets: Vec::new(),
                 jwt_issuer: "tests".to_owned(),
@@ -1095,11 +1097,11 @@ pub async fn check_eviction_policy(cache_server: Option<&RedisCache>) {
 /// `identity:revoked:principal:<id>`, each for a fresh id that no token
 /// carries and for a second (ADR 0074). A server that refuses it on either,
 /// as one whose ACL does not allow `EVAL`, or `PTTL` and `SET` on that kind
-/// of key, does, would fail each sign-out, password reset, reuse of a
-/// refresh token, revocation of a client secret, deletion of a user or of a
-/// service account, and erasure until it is changed, and the tokens they
-/// revoke would keep working until it is, and a job or a new try lists
-/// them (ADR 0093): `serve` and `work`, which use the list, call
+/// of key, does, would fail each sign-out, reset or change of a password,
+/// reuse of a refresh token, revocation of a client secret, deletion of a
+/// user or of a service account, and erasure until it is changed, and the
+/// tokens they revoke would keep working until it is, and a job or a new
+/// try lists them (ADR 0093): `serve` and `work`, which use the list, call
 /// it once as they start, and stop on the error it returns, which names the
 /// variable that set the server's URL, never the URL, and what the server
 /// answered. It checks nothing else: what reads the list,
@@ -1258,7 +1260,7 @@ mod tests {
     /// The limits on attempts of an environment that holds `vars`.
     fn attempts_of(vars: &[(&str, &str)]) -> AttemptLimits {
         match settings_of(vars).unwrap().authentication {
-            Authentication::Builtin { attempts, .. } => attempts,
+            Authentication::Builtin { attempts, .. } => *attempts,
             Authentication::Provider { .. } => panic!("this server keeps the accounts"),
         }
     }

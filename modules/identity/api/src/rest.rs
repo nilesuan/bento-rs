@@ -13,9 +13,10 @@ use web::{ApiResult, ChangeDto, ChangeQuery, CurrentActor, Json, PageDto, Path, 
 
 use crate::{
     dto::{
-        ClientSecretDto, CreateClientSecretRequest, CreateServiceAccountRequest, EmailRequest,
-        LinkTokenRequest, NewClientSecretDto, RefreshTokenRequest, ResetPasswordRequest,
-        ServiceAccountDto, SessionDto, SignInRequest, SignUpRequest,
+        ChangePasswordRequest, ClientSecretDto, CreateClientSecretRequest,
+        CreateServiceAccountRequest, EmailRequest, LinkTokenRequest, NewClientSecretDto,
+        RefreshTokenRequest, ResetPasswordRequest, ServiceAccountDto, SessionDto, SignInRequest,
+        SignUpRequest,
     },
     oauth::{self, Challenge},
 };
@@ -24,11 +25,11 @@ use crate::{
 /// keeps the accounts, each answers 404 `identity.provider_managed`.
 ///
 /// None of the account flows needs an access token, except
-/// `resend-verification`. Sign-up, sign-in, `resend-verification` and
-/// `request-password-reset` count their attempts, and answer 429
-/// `identity.too_many_attempts` with `Retry-After` past their limits; the
-/// others take a token that cannot be guessed, and are not limited
-/// (ADR 0038):
+/// `resend-verification` and `change-password`. Sign-up, sign-in,
+/// `resend-verification`, `request-password-reset` and `change-password`
+/// count their attempts, and answer 429 `identity.too_many_attempts` with
+/// `Retry-After` past their limits; the others take a token that cannot be
+/// guessed, and are not limited (ADR 0038):
 ///
 /// - `POST /api/v1/auth/sign-up` creates an account and signs in (201)
 /// - `POST /api/v1/auth/sign-in` starts a session
@@ -42,6 +43,10 @@ use crate::{
 /// - `POST /api/v1/auth/resend-verification` emails a new link (204)
 /// - `POST /api/v1/auth/request-password-reset` emails a reset link (202)
 /// - `POST /api/v1/auth/reset-password` sets a new password (204)
+/// - `POST /api/v1/auth/change-password` changes the caller's own password,
+///   given the current one, ends every session of theirs, and starts a new
+///   one (`identity:ChangePassword`, which `IdentityUserSelfService` allows
+///   every user on themselves)
 ///
 /// A service account exchanges a client secret for an access token, in
 /// OAuth 2.0's format rather than this API's (see `oauth`). It counts its
@@ -88,6 +93,7 @@ pub fn router(use_cases: IdentityUseCases, program: &str) -> OpenApiRouter {
         .routes(routes!(resend_verification))
         .routes(routes!(request_password_reset))
         .routes(routes!(reset_password))
+        .routes(routes!(change_password))
         .with_state(Shared {
             use_cases,
             challenge: Challenge::new(program),
@@ -321,6 +327,34 @@ async fn reset_password(
         .execute(request.into())
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Changes the caller's own password.
+///
+/// Given the current one: a wrong one is 422 `identity.wrong_password`, and
+/// a new one that is the same is 422 `identity.same_password`.
+/// Every session of the user ends, the caller's included, and the answer is
+/// a new one to go on with. Needs `identity:ChangePassword` on
+/// `urn:bento::users:user/<id>`, which every user has on themselves unless
+/// an admin takes it away. Counts its attempts, and answers 429
+/// `identity.too_many_attempts` with `Retry-After` past its limit.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/change-password",
+    tag = "identity",
+    responses((status = OK, description = "Changed: the new session.", body = SessionDto, headers(("Cache-Control" = String, description = "`no-store`: the tokens must not be cached."))))
+)]
+async fn change_password(
+    State(use_cases): State<IdentityUseCases>,
+    CurrentActor(actor): CurrentActor,
+    Json(request): Json<ChangePasswordRequest>,
+) -> ApiResult<Response> {
+    let session = use_cases
+        .accounts()?
+        .change_password
+        .execute(&actor, request.into())
+        .await?;
+    Ok(tokens(StatusCode::OK, session))
 }
 
 #[derive(Debug, Deserialize, IntoParams)]

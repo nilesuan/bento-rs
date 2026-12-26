@@ -19,7 +19,9 @@
 //! client secret count their attempts first, from the caller's address and
 //! at the account they aim at, and refuse those past [`AttemptLimits`] with
 //! `identity.too_many_attempts` (429, ADR 0038). They take the actor for its
-//! address: they authorize nothing, since they prove who is calling.
+//! address: they authorize nothing, since they prove who is calling. All
+//! but [`ChangePassword`], whose caller has signed in: policies say who may
+//! change their password (ADR 0155).
 //!
 //! When a user is deleted, [`TokenRevocationService`] stops their tokens as
 //! the users module deletes the account, and [`EraseUserIdentity`] stops
@@ -32,6 +34,7 @@
 
 mod attempts;
 mod authenticate;
+mod change_password;
 mod create_client_secret;
 mod create_service_account;
 mod credentials;
@@ -74,6 +77,7 @@ use kernel::{AppError, Authorizer, ChangeRecords, Clock, JobHandler, JobKind, Jo
 
 pub use attempts::{AttemptLimits, FlowLimits};
 pub use authenticate::Authenticate;
+pub use change_password::{ChangePassword, ChangePasswordInput};
 pub use create_client_secret::CreateClientSecret;
 pub use create_service_account::CreateServiceAccount;
 pub use delete_expired_tokens::{DeleteExpiredTokens, DeletedTokens};
@@ -112,7 +116,7 @@ pub struct IdentityPorts {
     pub access_tokens: Arc<dyn AccessTokens>,
     pub accounts: Arc<dyn UserAccounts>,
     pub mailer: Arc<dyn IdentityMailer>,
-    /// Decides who may manage service accounts.
+    /// Decides who may change their password, and manage service accounts.
     pub authorizer: Arc<dyn Authorizer>,
     pub service_accounts: Arc<dyn ServiceAccountRepository>,
     pub client_secrets: Arc<dyn ClientSecretRepository>,
@@ -250,8 +254,8 @@ impl ServiceAccountUseCases {
     }
 }
 
-/// Signing up and in, sessions and email links: what this server does when
-/// it keeps the accounts.
+/// Signing up and in, sessions, passwords and email links: what this server
+/// does when it keeps the accounts.
 #[derive(Clone)]
 pub struct AccountUseCases {
     pub sign_up: SignUp,
@@ -263,6 +267,7 @@ pub struct AccountUseCases {
     pub resend_email_verification: ResendEmailVerification,
     pub request_password_reset: RequestPasswordReset,
     pub reset_password: ResetPassword,
+    pub change_password: ChangePassword,
 }
 
 impl AccountUseCases {
@@ -277,6 +282,7 @@ impl AccountUseCases {
             resend_email_verification: ResendEmailVerification::new(ports, limits),
             request_password_reset: RequestPasswordReset::new(ports, limits),
             reset_password: ResetPassword::new(ports),
+            change_password: ChangePassword::new(ports, settings, limits),
         }
     }
 }

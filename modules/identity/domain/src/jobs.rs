@@ -9,8 +9,9 @@ use uuid::Uuid;
 /// revoked tokens could not list them as the request ran, as when its
 /// server refuses the list's script, or answers too slowly to list them
 /// all within [`LISTING_BUDGET`] (ADR 0093): a sign-out, of one session or
-/// of every other, a reused refresh token, a password reset, the revocation
-/// of a client secret. Its payload is a [`RevocationToList`].
+/// of every other, a reused refresh token, a password reset, a change of
+/// password, the revocation of a client secret. Its payload is a
+/// [`RevocationToList`].
 ///
 /// While the list refuses, it is tried again until the revocation's
 /// entries would have expired, an hour and a minute after the flow failed
@@ -35,8 +36,8 @@ pub const LIST_REVOKED_TOKENS: JobKind =
     JobKind::new("identity:ListRevokedTokens").with_max_attempts(12);
 
 /// The most sessions that one `identity:ListRevokedTokens` job carries: a
-/// password reset, or a sign-out of every other session, that ends more
-/// queues one job for each 100.
+/// password reset, a change of password, or a sign-out of every other
+/// session, that ends more queues one job for each 100.
 ///
 /// A try must list them all within the kind's timeout, 60 seconds, since a
 /// try that is cut off is tried again from the first session. The list in
@@ -135,6 +136,9 @@ pub enum RevocationFlow {
     /// A user set a new password with a reset link, which signs them out
     /// everywhere.
     PasswordReset,
+    /// A signed-in user changed their password, which ends every session of
+    /// theirs and begins a new one (ADR 0155).
+    PasswordChange,
     /// A client secret was revoked, and the tokens it bought with it.
     ClientSecretRevocation,
 }
@@ -147,6 +151,7 @@ impl RevocationFlow {
             Self::SignOutOthers => "sign_out_others",
             Self::RefreshTokenReuse => "refresh_token_reuse",
             Self::PasswordReset => "password_reset",
+            Self::PasswordChange => "password_change",
             Self::ClientSecretRevocation => "client_secret_revocation",
         }
     }

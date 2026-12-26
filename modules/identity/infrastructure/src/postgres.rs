@@ -48,7 +48,8 @@ async fn lock_user(tx: &mut sqlx::PgTransaction<'_>, user_id: Uuid) -> Result<()
 /// Revokes every token of every session of the user, in `tx`, which holds
 /// their lock, and returns the sessions that issued a token at or after
 /// `issued_since`, revoked before or not: what
-/// [`OneTimeTokenRepository::complete_reset`] returns.
+/// [`OneTimeTokenRepository::complete_reset`] and
+/// [`OneTimeTokenRepository::change_password`] return.
 async fn revoke_every_session(
     tx: &mut sqlx::PgTransaction<'_>,
     user_id: Uuid,
@@ -75,6 +76,40 @@ async fn revoke_every_session(
     .await
     .map_err(AppError::internal)?;
     Ok(sessions.into_iter().map(SessionId::from_uuid).collect())
+}
+
+/// Stores a refresh token, in `tx`, which holds its user's lock. Refuses the
+/// token of a session that has ended.
+async fn insert_refresh_token(
+    tx: &mut sqlx::PgTransaction<'_>,
+    token: &RefreshToken,
+) -> Result<(), AppError> {
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM identity.refresh_tokens WHERE session_id=$1 AND revoked_at IS \
+         NOT NULL)",
+    )
+    .bind(token.session_id().as_uuid()).fetch_one(&mut **tx).await.map_err(AppError::internal)?;
+    if revoked {
+        return Err(IdentityError::InvalidRefreshToken.into());
+    }
+    sqlx::query(
+        "INSERT INTO identity.refresh_tokens \
+             (id, token_hash, session_id, user_id, issued_at, expires_at, used_at, revoked_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    // The row's key; the token is found by its hash (ADR 0028).
+    .bind(Uuid::now_v7())
+    .bind(token.hash().as_bytes().as_slice())
+    .bind(token.session_id().as_uuid())
+    .bind(token.user_id())
+    .bind(PgTimestamp::from(token.issued_at()))
+    .bind(PgTimestamp::from(token.expires_at()))
+    .bind(token.used_at().map(PgTimestamp::from))
+    .bind(token.revoked_at().map(PgTimestamp::from))
+    .execute(&mut **tx)
+    .await
+    .map_err(AppError::internal)?;
+    Ok(())
 }
 
 /// [`CredentialRepository`] over `identity.credentials`.
@@ -162,11 +197,11 @@ impl CredentialRepository for PgCredentialRepository {
         let replace = async {
             let mut tx = self.db.writer().begin_with(BEGIN_REPLACE_HASH).await?;
             // One statement, which compares the hash in the row that it
-            // locks, so a password that a reset has set meanwhile stays; and
-            // an UPDATE brings back no row that an erasure has deleted. SKIP
-            // LOCKED: it leaves a row that another transaction holds,
-            // however long that one takes, since a sign-in waits for the
-            // answer.
+            // locks, so a password that a reset or a change has set meanwhile
+            // stays; and an UPDATE brings back no row that an erasure has
+            // deleted. SKIP LOCKED: it leaves a row that another transaction
+            // holds, however long that one takes, since a sign-in waits for
+            // the answer.
             let result = sqlx::query(
                 "WITH unchanged AS ( \
                      SELECT user_id FROM identity.credentials \
@@ -197,8 +232,8 @@ impl CredentialRepository for PgCredentialRepository {
     }
 
     async fn delete(&self, user_id: Uuid) -> Result<(), AppError> {
-        // Under the user's lock, as a password reset sets the credential,
-        // so that one it sets just before is deleted too.
+        // Under the user's lock, as a reset or a change of the password sets
+        // the credential, so that one set just before is deleted too.
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         lock_user(&mut tx, user_id).await?;
         sqlx::query("DELETE FROM identity.credentials WHERE user_id = $1")
@@ -240,31 +275,7 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
     async fn insert(&self, token: &RefreshToken) -> Result<(), AppError> {
         let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
         lock_user(&mut tx, token.user_id()).await?;
-        let revoked: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM identity.refresh_tokens WHERE session_id=$1 AND revoked_at IS \
-             NOT NULL)",
-        )
-        .bind(token.session_id().as_uuid()).fetch_one(&mut *tx).await.map_err(AppError::internal)?;
-        if revoked {
-            return Err(IdentityError::InvalidRefreshToken.into());
-        }
-        sqlx::query(
-            "INSERT INTO identity.refresh_tokens \
-                 (id, token_hash, session_id, user_id, issued_at, expires_at, used_at, revoked_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-        )
-        // The row's key; the token is found by its hash (ADR 0028).
-        .bind(Uuid::now_v7())
-        .bind(token.hash().as_bytes().as_slice())
-        .bind(token.session_id().as_uuid())
-        .bind(token.user_id())
-        .bind(PgTimestamp::from(token.issued_at()))
-        .bind(PgTimestamp::from(token.expires_at()))
-        .bind(token.used_at().map(PgTimestamp::from))
-        .bind(token.revoked_at().map(PgTimestamp::from))
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
+        insert_refresh_token(&mut tx, token).await?;
         tx.commit().await.map_err(AppError::internal)
     }
 
@@ -584,6 +595,51 @@ impl OneTimeTokenRepository for PgOneTimeTokenRepository {
         .await
         .map_err(AppError::internal)?;
         let sessions = revoke_every_session(&mut tx, user_id, at, issued_since).await?;
+        tx.commit().await.map_err(AppError::internal)?;
+        Ok(Some(sessions))
+    }
+
+    async fn change_password(
+        &self,
+        current: &PasswordHash,
+        new: PasswordHash,
+        first: &RefreshToken,
+        issued_since: Timestamp,
+    ) -> Result<Option<Vec<SessionId>>, AppError> {
+        let (user_id, at) = (first.user_id(), first.issued_at());
+        let mut tx = self.db.writer().begin().await.map_err(AppError::internal)?;
+        // A reset, another change and an erasure of the user take this lock
+        // too, so each of them finds all of this, or none.
+        lock_user(&mut tx, user_id).await?;
+        // A sign-in that hashes the password again does not take it: the
+        // UPDATE waits for the row, then compares the hash that it finds.
+        let changed = sqlx::query(
+            "UPDATE identity.credentials SET password_hash = $3, updated_at = $4 \
+             WHERE user_id = $1 AND password_hash = $2",
+        )
+        .bind(user_id)
+        .bind(current.as_str())
+        .bind(new.as_str())
+        .bind(PgTimestamp::from(at))
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        if changed.rows_affected() == 0 {
+            return Ok(None);
+        }
+        // Claimed by a reset still in flight or not: that reset then finds
+        // no link, and writes nothing.
+        sqlx::query(
+            "DELETE FROM identity.one_time_tokens \
+             WHERE user_id = $1 AND purpose = 'reset_password'",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::internal)?;
+        let sessions = revoke_every_session(&mut tx, user_id, at, issued_since).await?;
+        // After the others end, so that it is neither revoked nor returned.
+        insert_refresh_token(&mut tx, first).await?;
         tx.commit().await.map_err(AppError::internal)?;
         Ok(Some(sessions))
     }

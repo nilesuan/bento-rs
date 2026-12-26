@@ -17,7 +17,8 @@ pub struct FlowLimits {
     pub per_address: Option<Limit>,
     /// At one account: by the email given, whether or not an account has
     /// it, to sign in, sign up or reset a password; by the user, to send a
-    /// new verification link. Never at the token endpoint (ADR 0038).
+    /// new verification link or change their password. Never at the token
+    /// endpoint (ADR 0038).
     pub per_account: Option<Limit>,
 }
 
@@ -39,6 +40,9 @@ pub struct AttemptLimits {
     pub password_reset: FlowLimits,
     /// Asking for a new verification link.
     pub email_verification: FlowLimits,
+    /// Changing one's password: the current one checked, and the new one
+    /// hashed.
+    pub password_change: FlowLimits,
     /// Exchanging a client secret for an access token. Per address only,
     /// whatever `per_account` says: a secret cannot be guessed, and a count
     /// per client id would let anyone who knows the id keep its program
@@ -55,6 +59,7 @@ impl AttemptLimits {
             sign_up: FlowLimits::default(),
             password_reset: FlowLimits::default(),
             email_verification: FlowLimits::default(),
+            password_change: FlowLimits::default(),
             client_credentials: FlowLimits::default(),
         }
     }
@@ -65,6 +70,7 @@ impl AttemptLimits {
             AttemptFlow::SignUp => self.sign_up,
             AttemptFlow::PasswordReset => self.password_reset,
             AttemptFlow::EmailVerification => self.email_verification,
+            AttemptFlow::PasswordChange => self.password_change,
             AttemptFlow::ClientCredentials => self.client_credentials,
             // The server counts requests, against limits of its own
             // (ADR 0084): no use case of this module counts them.
