@@ -158,4 +158,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0140](0140-follow-iam-in-a-deny-whose-variable-has-no-value.md) | Follow IAM in a `Deny` whose variable has no value (amends 0009) | accepted |
 | [0142](0142-delete-by-an-old-files-job-only-what-was-created-until-it-was-queued.md) | Delete by an old files job only what was created until it was queued (amends 0094) | accepted |
 | [0143](0143-start-a-project-from-a-clone.md) | Start a project from a clone, and have CI know Bento's repository by its program's name (amends 0106) | accepted |
-| [0147](0147-close-a-connection-whose-client-takes-nothing.md) | Close a connection whose client takes nothing of its answer, and give clients as long as a request may take when stopping (amends 0044 and 0098) | accepted |
+| [0147](0147-close-a-connection-whose-client-takes-nothing.md) | Close a connection whose client takes nothing of its answer, and limit how long a stop waits (amends 0044 and 0098) | accepted |

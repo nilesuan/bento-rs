@@ -10,6 +10,8 @@
 
 It took no token. On 2026-12-26, a release build of `a119139` ran with `APP_MAX_CONNECTIONS=5`, a header-read timeout of 2 seconds and a request timeout of 3. Five connections each sent 71,500 requests for `GET /api/v1/users/me`, about 3.8 MB, and read nothing. After 15 seconds the server still held all five, and another caller's `GET /health/live` had got no answer (KI-59). Fifty connections that each asked for a file of 10 MiB, and read nothing, kept all fifty files in memory too.
 
+A connection that closes in the usual way leaves the last of its answer with the kernel, which goes on offering it, beside the connections that count: on the same day, Linux 6.18 kept 140 KiB for a client that read nothing, for 338 seconds.
+
 A stop waited for such a client too. `bento serve` finishes the requests in flight before it ends ([ADR 0044](0044-drain-probe-workers-and-name-the-commit.md)), and had no limit on that, though the guides gave it `APP_REQUEST_TIMEOUT_SECS`. So one client could hold an instance until it was killed, without the last of its telemetry.
 
 The kernel makes it harder to tell a client that takes nothing from a slow one. Linux takes up to 4 MiB of an answer ahead of its client, and says that there is room again once a third of that has gone. A client that read 20 KB in each second, without a pause, looked for 50 seconds as if it took nothing, which is when the measurement ended. Cloudflare's customers [lost downloads](https://blog.cloudflare.com/the-curious-case-of-slow-downloads/) to nginx's own limit that way.
@@ -18,26 +20,29 @@ Alternatives:
 
 - **A limit on the time for the whole answer**, as Go's `WriteTimeout` is. It would cut off a large download over a slow line, however steadily it is read.
 - **The least rate at which an answer must be taken**, as Kestrel has it. It ends a client that takes a few bytes now and then, which this does not. It also needs a rate that is right for each network, and a count of what each connection has taken.
-- **`TCP_USER_TIMEOUT`, which has the kernel do it.** It exists on Linux alone, no test can drive its clock, and a client that takes a byte each minute passes.
+- **`TCP_USER_TIMEOUT` alone, which has the kernel do it.** It exists on Linux alone, no test can drive its clock, and a client that takes a byte each minute passes. It is the only limit on what a closed connection leaves with the kernel, so it is used for that.
 - **A crate for the timed stream**, `tokio-io-timeout`. What is needed of it is 40 lines.
 - **Leave it to the proxy in front.** nginx closes such a connection after 60 seconds (`send_timeout`). ADR 0098 decided that the server should not depend on a proxy for a defence that it can hold itself.
 
 ## Decision
 
-- **A write that has waited for `APP_WRITE_TIMEOUT_SECS` without its client taking anything closes the connection**: 60 seconds by default, as nginx's `send_timeout`, and `0` turns it off. `TimedWrites`, in [timed_writes.rs](../../framework/src/timed_writes.rs), wraps each connection's stream. It counts only while a write waits, so a server that takes its time over an answer is not the client's fault, and starts again each time the client takes something. So a slow download is served to its end, unless it is a crawl (see the consequences). The connection ends with a reset, which has the kernel let go of what it holds of the answer: it would go on offering that to the client otherwise, outside the cap on connections. On 2026-12-26, a socket that Linux 6.18 closed as usual kept 140 KiB for 338 seconds, and one that it reset kept nothing.
+- **A write that has waited for `APP_WRITE_TIMEOUT_SECS` without its client taking anything closes the connection**: 60 seconds by default, as nginx's `send_timeout`, and `0` turns it off. `TimedWrites`, in [timed_writes.rs](../../framework/src/timed_writes.rs), wraps each connection's stream. It counts only while a write waits, so a server that takes its time over an answer is not the client's fault, and starts again each time the client takes something. So a slow download is served to its end, unless it is a crawl (see the consequences).
+- **The kernel gives up on such a client after as long** (`TCP_USER_TIMEOUT`), on Linux, also once the server has closed the connection. With a limit of 60 seconds, it let go of those 140 KiB after 59.9.
 - **The kernel takes at most 128 KiB of an answer ahead of what it sends** (`TCP_NOTSENT_LOWAT`), on Linux. The client that reads 20 KB in each second then took something every 6.5 seconds or less. The kernel also holds 0.2 MiB for a client that does not read, in place of 4, which a container's memory limit counts.
-- **A stop gives clients `APP_REQUEST_TIMEOUT_SECS` to take their answers.** Each request in flight has its answer by then, or the 503 that ends it. One whose headers were still arriving as the stop began may not, so the stop waits for that one's answer too: what it writes, and the jobs it queues, are not cut off halfway. Then the stop goes on, and what clients have not taken is lost as the process ends.
+- **A stop waits for `APP_REQUEST_TIMEOUT_SECS`, and 5 seconds more, at most.** Each request in flight has its answer by the first, or the 503 that ends it, and the client of the last one has 5 seconds to take it. What clients have not taken by then is lost as the process ends.
+- **No request starts once a stop has begun.** One whose headers were still arriving would still run as the process ends, and what it writes would be cut off halfway. Its connection closes without an answer, as an idle one does, so that its client, or a proxy in front, asks again. A 503 would tell them no more.
 - The connections of `bento work`'s health probes get all of this too.
-- `socket2` becomes a direct dependency of `framework`, for that option. It was in the tree already, under tokio.
+- `socket2` becomes a direct dependency of `framework`, for the kernel's two options. It was in the tree already, under tokio.
 
 ## Consequences
 
 - With a limit of 4 seconds, the server had closed the same five connections 5 seconds after they stopped sending, and answered another caller in 1 ms. With one of 5 seconds, a client that read 40 KB in each second got a file of 1.5 MiB whole, in 38 seconds.
-- Downloads are no slower: ten of 100 MiB at once, on loopback, took 0.37 to 0.42 seconds over six runs, and 0.50 to 0.60 before.
+- Downloads are no slower: ten of 100 MiB at once, on loopback, took 0.36 to 0.42 seconds over six runs, and 0.54 to 0.65 before.
 - A client that pauses a download for more than a minute loses it, and starts again, since the server answers no range of a file.
 - **A client that crawls may be cut off**, as it would be behind nginx, since the kernels at both ends pass an answer on in batches. The longest time that a client which read steadily looked as if it took nothing, over 110 seconds on loopback, was 19 seconds at 10 KB in each second, 45 at 3 KB and 68 at 2 KB. For one that had read 40 MiB fast first, so that its own kernel had made room for megabytes, it was 56 seconds at 10 KB and 99 at 5 KB. So with 60 seconds, 10 KB in each second is enough; a lower limit asks for more.
 - A client that takes some 200 KB in each minute keeps its connection, as one that sends a request every 29 seconds does. The cap on connections, a proxy in front, and the limits on what a caller may do bound what that costs.
-- With a request timeout of 3 seconds, and one client that read nothing of a file of 10 MiB, `bento serve` stopped in 3.1 seconds, having sent its telemetry. Before, it was still there after 15, and had to be killed.
+- With a request timeout of 3 seconds, and one client that read nothing of a file of 10 MiB, `bento serve` stopped in 8 seconds, having sent its telemetry. Before, it was still there after 15, and had to be killed.
 - A large download over a slow line may be cut off as an instance stops. Before, it had until the instance was killed.
-- A stop may take longer than `APP_REQUEST_TIMEOUT_SECS` for a request whose headers were still arriving as it began: by `APP_HEADER_READ_TIMEOUT_SECS` at most.
+- **A grace period covers 5 seconds more**: 60 seconds, not 55, for the image with `APP_RUN_WORKERS=false`. With the workers, the longest job decides, as before.
+- What a closed connection leaves with the kernel, some 140 KiB, still counts towards no cap of the server's, for `APP_WRITE_TIMEOUT_SECS` at most. A container's memory limit counts it, and Linux limits how many such sockets there are (`net.ipv4.tcp_max_orphans`).
 - **For a project:** `framework::ConnectionLimits` has two more fields, `write_timeout` and `stop_timeout`, which a project that calls `framework::serve` itself sets.
