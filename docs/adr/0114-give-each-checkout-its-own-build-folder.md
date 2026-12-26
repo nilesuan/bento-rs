@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-23
+- Amended by [0161](0161-count-only-the-versions-left-out-that-cargo-fetch-brings-back.md): the command counts only the versions that it left out and that `cargo fetch` brings back, those that `Cargo.lock` names from a registry or from git, so that the line goes once its advice is followed
 
 ## Context
 
