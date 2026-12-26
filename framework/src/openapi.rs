@@ -7,7 +7,10 @@
 //! document, which `tests/api/openapi.rs` checks against the code:
 //! `UPDATE_SNAPSHOTS=1 cargo test -p server --test api openapi` rewrites it.
 
+use std::num::NonZeroUsize;
+
 use axum::{body::Bytes, http::header, response::IntoResponse};
+use files_api::FileLimits;
 use platform::telemetry::Service;
 use utoipa::{
     Modify,
@@ -21,9 +24,9 @@ use crate::{Modules, app::MAX_BODY_BYTES};
 /// Where the document is served, to anyone, as GraphQL's schema is.
 pub const OPENAPI_PATH: &str = "/api/openapi.json";
 
-/// Every module's REST routes, each with its entry in the document, and
-/// the upload route's body limit, `max_upload_bytes`.
-pub(crate) fn rest(modules: &Modules, max_upload_bytes: usize) -> OpenApiRouter {
+/// Every module's REST routes, each with its entry in the document. `files`
+/// limits uploads.
+pub(crate) fn rest(modules: &Modules, files: FileLimits) -> OpenApiRouter {
     let own = OpenApiRouter::with_openapi(root(&modules.service))
         .merge(identity_api::router(
             modules.identity.clone(),
@@ -32,7 +35,7 @@ pub(crate) fn rest(modules: &Modules, max_upload_bytes: usize) -> OpenApiRouter 
         .merge(users_api::router(modules.users.clone()))
         .merge(access_api::router(modules.access.clone()))
         .merge(audit_api::router(modules.audit.clone()))
-        .merge(files_api::router(modules.files.clone(), max_upload_bytes))
+        .merge(files_api::router(modules.files.clone(), files))
         .merge(features_api::router(modules.features.clone()))
         .merge(jobs_api::router(modules.jobs.clone()));
     let project = modules.plugged.routes.iter().cloned();
@@ -45,8 +48,12 @@ pub(crate) fn rest(modules: &Modules, max_upload_bytes: usize) -> OpenApiRouter 
 /// leads apps to it ([`identity_api::oauth_router`]), and the document
 /// itself are not in it.
 pub fn openapi(modules: &Modules) -> OpenApi {
-    // The upload's body limit is no part of the document.
-    finish(rest(modules, MAX_BODY_BYTES).into_openapi())
+    // The limits on uploads are no part of the document.
+    let files = FileLimits {
+        max_bytes: MAX_BODY_BYTES,
+        max_uploads: NonZeroUsize::MIN,
+    };
+    finish(rest(modules, files).into_openapi())
 }
 
 /// The document of the modules' routes, with what every route shares.

@@ -1,0 +1,50 @@
+# 0150. Store uploads as they arrive, a limited number at once
+
+- Status: accepted
+- Date: 2026-12-26
+- Amends [0011](0011-file-storage.md) and [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md)
+
+## Context
+
+A store takes a content in pieces since [ADR 0148](0148-take-and-give-a-files-content-in-pieces.md), but the upload route still read the whole body before its use case ran. Ten uploads of 100 MiB at once took up to 1.8 GiB of memory, and a caller whom a policy refuses had to send all of the file to learn so.
+
+Pieces alone put no bound on the memory. With S3, an upload holds up to 10 MiB for as long as its client takes, which may be all of `APP_REQUEST_TIMEOUT_SECS`, and `APP_MAX_CONNECTIONS` lets 1,024 clients in. The limits on requests ([ADR 0084](0084-limit-requests-to-every-route.md)) do not help: they are off until a project sets them, they count a request once however long it takes, and they count for every instance together, where each has a memory of its own. So one caller could still take it all, as Aikido's scan said on 2026-12-25.
+
+And not every upload says how large it is: one sent in chunks does not. Policies test `files:Size` before the store sees a byte, and S3 wants the size of what it takes in one request.
+
+Alternatives:
+
+- **Count the bytes under way, not the uploads.** But an upload has 10 MiB at most in memory, however large it is, so to count uploads is to bound the bytes too, and easier to explain.
+- **Refuse at once where all places are taken.** A web app that sends ten files at a time would see four refused, though each could have gone a moment later.
+- **Wait for as long as it takes.** Requests would pile up, each with its connection, until they run out of time.
+- **Count in the cache server, for all instances together.** What is short is one process's memory. A count kept elsewhere would have to be corrected for a process that ends without giving its places back.
+- **Refuse every upload that does not say how large it is**, with a 411. A client that makes its content as it goes, such as `curl -T -`, cannot say.
+- **Keep such an upload in a temporary file.** It would be written twice, and the image's file system may be read-only.
+
+## Decision
+
+- **The route hands the body on as it arrives.** `web::Blocks`, an extractor, gives it in blocks of 64 KiB, each a buffer of its own ([KI-58](../product/known-issues.md)), and reads nothing before it is asked for one. The use case authorizes with the size that the client declared, and only then does the store ask. A client that waits to be asked (`Expect: 100-continue`) and is refused has sent nothing, and any other gets its answer while it sends ([ADR 0149](0149-hear-out-a-client-that-is-answered-early.md)).
+- **An upload that does not say how large it is** is held in memory until all of it is here, up to 10 MiB. Past that it gets a 413, `request.too_large`, which asks for a `Content-Length`.
+- **A process carries `FILES_MAX_UPLOADS` uploads at once, 24 by default, and a quarter of them for one caller**, but one at least. An upload has its place before any of its body is read, and until it is stored. One that finds none waits for up to 5 seconds, unread, and then gets a 429, `files.too_many_transfers`, if its caller has their share, or a 503, `files.at_capacity`, if the process is full. Both say `Retry-After: 5`. The log says that the process is full with a `WARN`, once in 5 seconds at most.
+- **24**, since a server that carried as many took 341 MiB at most, as measured below, of the 512 MiB that the [guide's](../guides/run-the-image.md) example gives a pod. A quarter of them, 6, is as many connections as a browser opens to one host over HTTP/1.1.
+- **What is in memory as a whole**, a part for S3 or an upload of unknown size, is in a buffer that asks for more than 32 MiB of room, of which it uses 10 MiB at most (`files_domain::buffer`). glibc gives such a buffer pages of its own, which the system has back as soon as it is freed. It takes smaller ones from pools that it keeps: with those, 24 uploads took up to 446 MiB.
+- An upload has as long as any request, `APP_REQUEST_TIMEOUT_SECS`, as before.
+
+## Consequences
+
+- Measured on 2026-12-26 with release builds, on one machine, the server's memory at its peak:
+
+  | Uploads at once | Files in | Before | Since |
+  |---|---|---|---|
+  | 10 of 100 MiB (with `FILES_MAX_BYTES` and `FILES_MAX_UPLOADS` raised to fit) | a directory | 1,831 MiB | 80 MiB |
+  | | S3Mock | 1,670 MiB | 177 MiB |
+  | 24 of 10 or 40 MiB, each held at its last byte | a directory | | 100 MiB |
+  | | S3Mock | | 341 MiB |
+  | 24 of 10 MiB that do not say how large they are | either | | 330 MiB |
+
+  Before any of them, it took 40 to 60 MiB. So an upload takes up to 13 MiB with S3, or where it does not say how large it is, and otherwise 3 MiB with a directory.
+- An upload of over 10 MiB has to say how large it is. Browsers, curl and HTTP libraries do for a file or a buffer.
+- A caller is a user, since each file has an owner. Whoever has four accounts can take all the places. The limits on sign-ups ([ADR 0038](0038-limit-attempts.md)) are what stands in the way.
+- Each process counts for itself: three replicas carry three times as many.
+- **For a project:** `App` has `files`, a `FileLimits`, in place of `max_upload_bytes`; `UploadFileInput` holds a `Content`, which a `Vec<u8>` becomes with `into()`; and `files_api::router` takes the `FileLimits`.
+- Downloads are still held in memory whole, until the next pull request of #57.

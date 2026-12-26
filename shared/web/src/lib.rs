@@ -14,6 +14,8 @@
 //!   as a method that a route does not take.
 //! - [`Json`], [`Path`], [`Query`] and [`Bytes`] replace axum's extractors
 //!   so that bad input is rejected in that same format. Always use these.
+//!   [`Blocks`] reads a large body a block at a time, for a route that passes
+//!   it on.
 //! - [`CurrentActor`] and [`graphql_actor`] give handlers and resolvers the
 //!   caller, to pass to use cases. [`CurrentUser`] is the same but rejects a
 //!   caller who is not a user before the handler runs, so a handler that
@@ -31,6 +33,7 @@
 //!   each answers an error with.
 
 mod actor;
+mod blocks;
 mod change;
 mod costly;
 mod date_time;
@@ -41,6 +44,7 @@ mod openapi;
 mod page;
 
 pub use actor::{CurrentActor, CurrentUser, graphql_actor};
+pub use blocks::Blocks;
 pub use change::{ActorKindDto, ChangeDto, ChangeQuery};
 pub use costly::{Costly, CostlyCalls};
 pub use date_time::DateTime;

@@ -2,7 +2,7 @@
 //! of `library.rs`.
 
 use std::{
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -14,7 +14,7 @@ use axum::{
 };
 use framework::{
     App, Bento, ClientIp, Health, InMemory, Modules, Program, RequestCounters, RequestLimits,
-    Service, Settings, Sweeper, Swept, Worker,
+    Service, Settings, Sweeper, Swept, Worker, files::FileLimits,
 };
 use http_body_util::BodyExt;
 use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp};
@@ -94,7 +94,10 @@ pub async fn try_start(program: &Program, variables: &[(&str, &str)]) -> anyhow:
         health: Health::default(),
         request_timeout,
         client_ip: ClientIp::Header(HeaderName::from_static("x-forwarded-for")),
-        max_upload_bytes: 1024,
+        files: FileLimits {
+            max_bytes: 1024,
+            max_uploads: NonZeroUsize::MIN,
+        },
         cors_allowed_origins: Vec::new(),
         graphiql: false,
         introspection: false,

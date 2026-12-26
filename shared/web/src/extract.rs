@@ -131,10 +131,18 @@ impl From<BytesRejection> for ApiError {
 /// with it is `request.invalid_body` (422).
 fn body_error(status: StatusCode, text: String) -> AppError {
     if status == StatusCode::PAYLOAD_TOO_LARGE {
-        AppError::too_large("request.too_large", "the request body is too large")
+        too_large()
     } else {
-        AppError::validation("request.invalid_body", text)
+        unreadable(text)
     }
+}
+
+pub(crate) fn too_large() -> AppError {
+    AppError::too_large("request.too_large", "the request body is too large")
+}
+
+pub(crate) fn unreadable(why: String) -> AppError {
+    AppError::validation("request.invalid_body", why)
 }
 
 impl From<PathRejection> for ApiError {
@@ -170,6 +178,7 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
+    use crate::Blocks;
 
     /// A piece of a body: one byte, in a buffer of its own that is counted
     /// for as long as something keeps it.
@@ -234,6 +243,22 @@ mod tests {
         note: String,
     }
 
+    /// Every block of a body, as a route might keep them that should not.
+    struct Kept(Vec<axum::body::Bytes>);
+
+    impl FromRequest<()> for Kept {
+        type Rejection = ApiError;
+
+        async fn from_request(request: Request, (): &()) -> Result<Self, Self::Rejection> {
+            let mut blocks = Blocks::from_request(request, &()).await?;
+            let mut kept = Vec::new();
+            while let Some(block) = blocks.next().await? {
+                kept.push(block);
+            }
+            Ok(Self(kept))
+        }
+    }
+
     /// Each buffer that hyper reads into is 8 KiB or more, however little
     /// of a body it holds (KI-58).
     #[tokio::test]
@@ -243,12 +268,15 @@ mod tests {
 
         let (Json(order), of_json) = read_a_byte_at_a_time::<Json<Order>>(&content).await;
         let (Bytes(bytes), of_bytes) = read_a_byte_at_a_time::<Bytes>(&content).await;
+        let (Kept(blocks), of_blocks) = read_a_byte_at_a_time::<Kept>(&content).await;
 
         assert_eq!(order, Order { note });
         assert_eq!(bytes, content);
+        assert_eq!(blocks.concat(), content.as_bytes());
         // One being sent, one in the channel, one being read.
         assert!(of_json <= 3, "{of_json} buffers were kept at once");
         assert!(of_bytes <= 3, "{of_bytes} buffers were kept at once");
+        assert!(of_blocks <= 3, "{of_blocks} buffers were kept at once");
     }
 
     #[tokio::test]

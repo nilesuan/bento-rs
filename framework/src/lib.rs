@@ -99,8 +99,10 @@ pub mod notifications {
 }
 
 /// What a project may use of the files module: the port that
-/// [`Bento::blob_store`] takes, with the contents that it takes and gives.
+/// [`Bento::blob_store`] takes, with the contents that it takes and gives,
+/// and the limits that an [`App`] takes.
 pub mod files {
+    pub use files_api::FileLimits;
     pub use files_domain::{BlobKey, BlobStore, Content, Pieces};
 }
 

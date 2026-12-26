@@ -1873,11 +1873,16 @@ name = "files-api"
 version = "0.3.0"
 dependencies = [
  "async-graphql",
+ "async-trait",
  "axum",
  "files-application",
+ "futures-util",
  "kernel",
  "serde",
+ "serde_json",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "utoipa",
  "utoipa-axum",
  "uuid",
@@ -1889,6 +1894,7 @@ name = "files-application"
 version = "0.3.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "files-domain",
  "files-infrastructure",
  "kernel",
@@ -4987,6 +4993,7 @@ dependencies = [
  "files-domain",
  "files-infrastructure",
  "framework",
+ "futures-util",
  "http-body-util",
  "identity-api",
  "identity-application",

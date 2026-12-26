@@ -918,14 +918,18 @@ impl FromStr for TransportKind {
 /// `sizeBytes` can always be sent.
 pub const MAX_FILES_MAX_BYTES: usize = i32::MAX as usize;
 
-/// The files module: where uploads are kept, and how large they may be.
+/// The files module: where uploads are kept, how large they may be, and how
+/// many run at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilesConfig {
     pub storage: FileStorage,
     /// The largest upload accepted, in bytes, at most
-    /// [`MAX_FILES_MAX_BYTES`]. An upload is held in memory while it is
-    /// stored.
+    /// [`MAX_FILES_MAX_BYTES`].
     pub max_bytes: usize,
+    /// How many uploads the process carries at once (`FILES_MAX_UPLOADS`, 24
+    /// by default), and one caller a quarter of them. Each takes up to 13 MiB
+    /// of memory with S3, whatever its size, and less with a directory.
+    pub max_uploads: NonZeroUsize,
 }
 
 /// Where uploaded files are kept: `FILES_STORAGE`.
@@ -1124,21 +1128,7 @@ impl Config {
                 ),
                 header_read_timeout: env.seconds_or_off("APP_HEADER_READ_TIMEOUT_SECS", "30")?,
                 write_timeout: env.seconds_or_off("APP_WRITE_TIMEOUT_SECS", "60")?,
-                max_connections: {
-                    let value: NonZeroUsize = env.parse_or("APP_MAX_CONNECTIONS", "1024")?;
-                    // `framework` caps connections with a
-                    // `tokio::sync::Semaphore`, which panics above its
-                    // `MAX_PERMITS` (`usize::MAX >> 3`). Refuse such a value
-                    // with a clear error, not a startup panic.
-                    if value.get() > usize::MAX >> 3 {
-                        return Err(ConfigError::Invalid {
-                            name: "APP_MAX_CONNECTIONS",
-                            value: value.to_string(),
-                            reason: format!("must be at most {}", usize::MAX >> 3),
-                        });
-                    }
-                    value
-                },
+                max_connections: env.at_once("APP_MAX_CONNECTIONS", "1024")?,
                 shutdown_delay: Duration::from_secs(env.parse_or("APP_SHUTDOWN_DELAY_SECS", "0")?),
                 web_url: env.parse_or("APP_WEB_URL", "http://localhost:3000")?,
                 public_url: env.public_url()?,
@@ -1237,6 +1227,7 @@ impl Config {
                     }),
                 },
                 max_bytes: env.files_max_bytes()?,
+                max_uploads: env.at_once("FILES_MAX_UPLOADS", "24")?,
             },
             jobs: JobsConfig {
                 queue: match env.parse_or("JOBS_QUEUE", "postgres")? {
@@ -1732,6 +1723,26 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
                 reason: "expected `true` or `false`".to_owned(),
             }),
         }
+    }
+
+    /// How many of something the process carries at once: 1 or more. It is
+    /// held to that with a `tokio::sync::Semaphore`, which panics above its
+    /// `MAX_PERMITS` (`usize::MAX >> 3`), so such a value is refused with a
+    /// clear error instead.
+    fn at_once(
+        &self,
+        name: &'static str,
+        default: &'static str,
+    ) -> Result<NonZeroUsize, ConfigError> {
+        let value: NonZeroUsize = self.parse_or(name, default)?;
+        if value.get() > usize::MAX >> 3 {
+            return Err(ConfigError::Invalid {
+                name,
+                value: value.to_string(),
+                reason: format!("must be at most {}", usize::MAX >> 3),
+            });
+        }
+        Ok(value)
     }
 
     /// `FILES_MAX_BYTES`, 10 MiB by default, and at most
@@ -2508,6 +2519,7 @@ mod tests {
                     dir: PathBuf::from("data/files")
                 },
                 max_bytes: 10 * 1024 * 1024,
+                max_uploads: NonZeroUsize::new(24).unwrap(),
             }
         );
         assert_eq!(config.jobs.queue, JobQueueConfig::Postgres);
@@ -3074,6 +3086,31 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_process_carries_one_upload_at_once_or_more() {
+        let uploads = |value: &str| {
+            config(&[DATABASE, SECRET, ("FILES_MAX_UPLOADS", value)])
+                .map(|config| config.files.max_uploads.get())
+        };
+
+        assert_eq!(uploads("3").unwrap(), 3);
+        // The last is more than a semaphore holds.
+        let too_many = ((usize::MAX >> 3) + 1).to_string();
+        for value in ["0", "-1", "many", &too_many] {
+            let error = uploads(value).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ConfigError::Invalid {
+                        name: "FILES_MAX_UPLOADS",
+                        ..
+                    }
+                ),
+                "{value}: {error}"
+            );
+        }
     }
 
     #[test]

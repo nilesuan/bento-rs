@@ -1131,7 +1131,7 @@
           "files"
         ],
         "summary": "Uploads a file.",
-        "description": "The request body, whatever its media type, for the signed-in user\n(`files:UploadFile`). Its `Content-Type` is the file's media type,\n`application/octet-stream` if absent. A body over `FILES_MAX_BYTES`\ngets a 413. GraphQL has no upload: a GraphQL request is JSON.",
+        "description": "The request body, whatever its media type, for the signed-in user\n(`files:UploadFile`). Its `Content-Type` is the file's media type,\n`application/octet-stream` if absent. A body over `FILES_MAX_BYTES`\ngets a 413, and so does one over 10 MiB that does not say how large it is\n(`Content-Length`). Where the caller, or the server, has as many uploads\nunder way as it may, one more waits for up to 5 seconds, then gets a 429\nor a 503, whose `Retry-After` says when to try again. GraphQL has no\nupload: a GraphQL request is JSON.",
         "operationId": "upload_file",
         "parameters": [
           {

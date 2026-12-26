@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use files_domain::{
-    BlobStore, ContentType, File, FileInsertNotSaved, FileName, FileRepository, OwnerId,
+    BlobStore, Content, ContentType, File, FileInsertNotSaved, FileName, FileRepository, OwnerId,
     authorization::{UPLOAD_FILE, on_file},
     jobs::DELETE_CONTENT,
 };
@@ -9,13 +9,14 @@ use kernel::{Actor, AppError, Authorizer, Clock, Jobs, NewJob};
 
 use crate::{FileView, delete_content::ContentToDelete};
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct UploadFileInput {
     /// What the file is called: what a download is saved as.
     pub name: String,
     /// Its media type; `None` for `application/octet-stream`.
     pub content_type: Option<String>,
-    pub content: Vec<u8>,
+    /// Read only once the caller may upload it, and as the store takes it.
+    pub content: Content,
 }
 
 /// Stores a file for the signed-in user, who becomes its owner.
@@ -76,16 +77,14 @@ impl UploadFile {
             owner_id,
             name,
             content_type,
-            input.content.len() as u64,
+            input.content.size(),
             self.clock.now(),
         );
         self.authorizer
             .authorize(actor, &on_file(UPLOAD_FILE, &file))
             .await?;
 
-        self.blobs
-            .put(file.blob_key(), input.content.into())
-            .await?;
+        self.blobs.put(file.blob_key(), input.content).await?;
         if let Err(err) = self.files.insert(&file).await {
             if FileInsertNotSaved::is_reported_by(&err) {
                 if let Err(cleanup) = self.blobs.delete(file.blob_key()).await {
@@ -130,7 +129,8 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use files_domain::{BlobKey, Content, FileId, authorization::SIZE};
+    use bytes::Bytes;
+    use files_domain::{BlobKey, FileId, Pieces, authorization::SIZE};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use kernel::{
         Change, Page, PageRequest,
@@ -145,7 +145,24 @@ mod tests {
         UploadFileInput {
             name: "notes.txt".to_owned(),
             content_type: content_type.map(str::to_owned),
-            content: b"hello".to_vec(),
+            content: b"hello".to_vec().into(),
+        }
+    }
+
+    /// One whose content must not be read.
+    fn unread(input: UploadFileInput) -> UploadFileInput {
+        struct Unread;
+
+        #[async_trait]
+        impl Pieces for Unread {
+            async fn next(&mut self) -> Result<Option<Bytes>, AppError> {
+                panic!("it is read");
+            }
+        }
+
+        UploadFileInput {
+            content: Content::new(5_000_000_000, Unread),
+            ..input
         }
     }
 
@@ -210,20 +227,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nothing_is_stored_unless_the_caller_may_upload_it() {
+    async fn nothing_is_read_or_stored_unless_the_caller_may_upload_it() {
         let files = Arc::new(InMemoryFileRepository::default());
         let blobs = Arc::new(InMemoryBlobStore::default());
-        let denied = upload(Arc::new(FakeAuthorizer::deny_all()), files.clone(), &blobs);
+        let authorizer = Arc::new(FakeAuthorizer::deny_all());
+        let denied = upload(authorizer.clone(), files.clone(), &blobs);
         let ada = Uuid::now_v7();
 
-        let err = denied.execute(&user(ada), input(None)).await.unwrap_err();
+        let err = denied
+            .execute(&user(ada), unread(input(None)))
+            .await
+            .unwrap_err();
         let anonymous = denied
-            .execute(&Actor::anonymous(), input(None))
+            .execute(&Actor::anonymous(), unread(input(None)))
             .await
             .unwrap_err();
 
         assert_eq!(err.code(), "authorization.denied");
         assert_eq!(anonymous.code(), "authentication.required");
+        let asked = authorizer.asked();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].values(SIZE), Some(&["5000000000".to_owned()][..]));
         let listed = files
             .list_by_owner(OwnerId::from_uuid(ada), PageRequest::default())
             .await
@@ -247,13 +271,13 @@ mod tests {
                 &ada,
                 UploadFileInput {
                     name: "../secrets".to_owned(),
-                    ..input(None)
+                    ..unread(input(None))
                 },
             )
             .await
             .unwrap_err();
         let content_type = uploader
-            .execute(&ada, input(Some("not a type")))
+            .execute(&ada, unread(input(Some("not a type"))))
             .await
             .unwrap_err();
 

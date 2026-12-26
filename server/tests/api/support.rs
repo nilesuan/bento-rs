@@ -1,5 +1,5 @@
 use std::{
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -13,7 +13,7 @@ use axum::{
 use files_infrastructure::InMemoryBlobStore;
 use framework::{
     App, Authentication, ClientIp, Health, InMemory, Modules, RequestCounters, RequestLimits,
-    RouteLimit, SetRollout, Settings, Sweeper, Swept, Worker,
+    RouteLimit, SetRollout, Settings, Sweeper, Swept, Worker, files::FileLimits,
 };
 use http_body_util::BodyExt;
 use identity_application::{AppSettings, AppSignInSettings, AttemptLimits, ProviderSettings};
@@ -43,6 +43,10 @@ pub const CLIENT_IP_HEADER: &str = "x-forwarded-for";
 /// go over it cheaply, but over the limit for other bodies, 64 KiB, which
 /// must not apply to uploads.
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
+
+/// How many uploads the test app carries at once, and one caller a quarter of
+/// them.
+pub const MAX_UPLOADS: NonZeroUsize = NonZeroUsize::new(8).expect("it is not 0");
 
 /// An app that [`TestApp::with_apps`] lets in: the address of its document,
 /// and where it has people sent back to.
@@ -514,7 +518,10 @@ impl TestApp {
             health: health.clone(),
             request_timeout,
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
-            max_upload_bytes: MAX_UPLOAD_BYTES,
+            files: FileLimits {
+                max_bytes: MAX_UPLOAD_BYTES,
+                max_uploads: MAX_UPLOADS,
+            },
             cors_allowed_origins: http.cors_allowed_origins,
             graphiql: http.graphiql,
             introspection: http.introspection,
@@ -1009,7 +1016,7 @@ impl TestApp {
     }
 }
 
-fn bearer(user: &TestUser) -> String {
+pub fn bearer(user: &TestUser) -> String {
     format!("Bearer {}", user.access_token)
 }
 

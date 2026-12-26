@@ -10,6 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use files_api::FileLimits;
 use kernel::AppError;
 use opentelemetry::global;
 use platform::database::{ReadYourWrites, reading_from_writer};
@@ -50,9 +51,8 @@ pub struct App {
     pub request_timeout: Duration,
     /// Where callers' addresses come from.
     pub client_ip: ClientIp,
-    /// The largest file upload accepted, in bytes (`FILES_MAX_BYTES`).
-    /// Larger ones get a 413.
-    pub max_upload_bytes: usize,
+    /// How large an upload may be, and how many run at once.
+    pub files: FileLimits,
     /// The origins whose web apps may call the API from a browser
     /// (`APP_CORS_ALLOWED_ORIGINS`), exactly as browsers send them. Empty,
     /// CORS is off.
@@ -107,7 +107,7 @@ impl App {
     /// may have written. With origins to allow,
     /// [`cors`] answers browsers' preflight requests before that, so they
     /// need no token. The body limit is [`MAX_BODY_BYTES`], or
-    /// `max_upload_bytes` on the upload route. The extractor rejects a
+    /// `files.max_bytes` on the upload route. The extractor rejects a
     /// body frame that would push the total over the limit with 413
     /// `request.too_large`.
     ///
@@ -135,8 +135,7 @@ impl App {
         };
 
         // The REST routes and their document, from the same routers.
-        let (mut rest, document) =
-            openapi::rest(&self.modules, self.max_upload_bytes).split_for_parts();
+        let (mut rest, document) = openapi::rest(&self.modules, self.files).split_for_parts();
         // Off, the path is one that no route has.
         if self.openapi {
             let document = Bytes::from(openapi_json(&openapi::finish(document)));
