@@ -58,8 +58,9 @@ impl fmt::Debug for UploadContent {
 /// uploader's word: nothing checks the content against it.
 ///
 /// Nothing is read of what the caller may not upload. Where they did not say
-/// how large it is, the authorizer is asked twice: about a file of one byte
-/// before it is read, and then about the file.
+/// how large it is, the authorizer is asked about a file of one byte before
+/// it is read, and about the file after that: so a policy on the size may
+/// refuse one that is in memory already.
 ///
 /// The content is stored before the record. A failure in between leaves
 /// content that no record points to, never a record without content. If
