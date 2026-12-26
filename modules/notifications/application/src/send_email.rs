@@ -484,15 +484,14 @@ mod tests {
     }
 
     /// Whether `text` holds `number` as a number of its own, and not among
-    /// the digits of a word or a decimal, such as an id or a wait.
+    /// the letters and digits of a longer word, such as an id or a wait.
     fn holds_number(text: &str, number: &str) -> bool {
-        let in_a_word = |c: char| c.is_ascii_alphanumeric() || c == '.';
         text.match_indices(number).any(|(at, _)| {
             let before = text.get(..at).and_then(|it| it.chars().next_back());
             let after = text
                 .get(at + number.len()..)
                 .and_then(|it| it.chars().next());
-            !before.is_some_and(in_a_word) && !after.is_some_and(in_a_word)
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
         })
     }
 
@@ -500,6 +499,7 @@ mod tests {
     fn a_status_is_found_as_a_number_of_its_own_and_not_among_other_digits() {
         assert!(holds_number("451 <ada@example.com> try later", "451"));
         assert!(holds_number("email 1 was not sent: (451)", "451"));
+        assert!(holds_number("the mail server answered 451.", "451"));
         assert!(holds_number("SendGrid answered 401: no mail", "401"));
         // Digits of an id, as on `main` once, and of a wait.
         for told in [
@@ -508,7 +508,9 @@ mod tests {
         ] {
             assert!(!holds_number(told, "451"), "{told}");
         }
-        assert!(!holds_number("retry_after: Some(59.999401s)", "401"));
+        for wait in ["Some(59.999401s)", "Some(59.401s)", "Some(401µs)"] {
+            assert!(!holds_number(wait, "401"), "{wait}");
+        }
     }
 
     /// Refuses every email, with a reply that repeats the address, as mail
