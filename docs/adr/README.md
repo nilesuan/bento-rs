@@ -33,7 +33,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039, 0102 and 0103 |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted; amended by 0097 and 0148 |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096, 0104, 0113, 0132 and 0135 |
-| [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted; amended by 0128 |
+| [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted; amended by 0128 and 0165 |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted; amended by 0134 |
 | [0015](0015-identity-providers.md) | Let an identity provider keep the accounts, over OpenID Connect | accepted; amended by 0043 and 0053 |
 | [0016](0016-email-providers.md) | Send email through a provider's HTTP API, or over SMTP | accepted; amended by 0048 and 0102 |
@@ -42,30 +42,30 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0019](0019-background-jobs.md) | Run background jobs from a queue behind a port, with retries and dead jobs | accepted; narrowed by 0020, amended by 0039, 0040, 0071, 0086, 0103, 0112 and 0124 |
 | [0020](0020-jobs-on-sqs.md) | Let jobs wait in SQS, and have every queue promise only what all of them keep | accepted; amended by 0040, 0086 and 0112 |
 | [0021](0021-jobs-on-rabbitmq.md) | Let jobs wait in RabbitMQ 4.4 or later, in a quorum queue | accepted; amended by 0112 |
-| [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted; amended by 0045, 0089 and 0106 |
+| [0022](0022-check-what-a-change-affects.md) | Check only what a change can affect | accepted; amended by 0045, 0089, 0106 and 0141 |
 | [0023](0023-minimum-rust-1-94-1.md) | Raise the minimum Rust version to 1.94.1, and check exactly that | superseded by 0079 |
 | [0024](0024-groups-and-policies-on-users.md) | Let groups hold users, and attach policies to groups and to users | accepted; widened by 0025, amended by 0028 |
-| [0025](0025-service-accounts.md) | Let programs sign in as service accounts, with client secrets that expire, over OAuth's client credentials grant | accepted; amended by 0026, 0028, 0038 and 0039 |
-| [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted; amended by 0042, 0074, 0085, 0093, 0099, 0131, 0144 and 0155 |
+| [0025](0025-service-accounts.md) | Let programs sign in as service accounts, with client secrets that expire, over OAuth's client credentials grant | accepted; amended by 0026, 0028, 0038, 0039 and 0165 |
+| [0026](0026-revoke-access-tokens.md) | Refuse revoked access tokens through a list in Redis that keeps each entry until the tokens it stops expire | accepted; amended by 0042, 0074, 0085, 0093, 0099, 0131, 0144, 0155 and 0165 |
 | [0027](0027-merged-means-on-the-default-branch.md) | A migration is merged once it is on the default branch: until then, a pull request may rewrite it | accepted; amended by 0126 |
 | [0028](0028-uuid-primary-keys.md) | Every table's primary key is made of UUIDs | accepted |
 | [0029](0029-urn-resource-names.md) | Name resources with URNs | accepted |
 | [0030](0030-pin-scan-and-sign-the-image.md) | Pin what builds the image, scan it, describe it and sign it | accepted; amended by 0035, 0045, 0056, 0057, 0066, 0072, 0073, 0075 and 0145 |
 | [0031](0031-instructions-per-folder.md) | Give each folder with rules of its own an AGENTS.md | accepted; amended by 0139 |
 | [0032](0032-retire-built-ins-by-name.md) | Retire built-in roles and policies by name, and leave the ones a build does not know | accepted; amended by 0040, 0126 and 0134 |
-| [0033](0033-who-authorizes.md) | Authorize before returning or changing anything, and let identity's own flows prove who is calling instead | accepted; amended by 0038, 0080, 0131 and 0155 |
+| [0033](0033-who-authorizes.md) | Authorize before returning or changing anything, and let identity's own flows prove who is calling instead | accepted; amended by 0038, 0080, 0131, 0155 and 0165 |
 | [0034](0034-delivery-errors.md) | Let email senders report a failure as permanent or temporary, outside the one error type | accepted; amended by 0102 |
 | [0035](0035-image-without-openssl.md) | Run the image on distroless without OpenSSL, with libgcc from the build stage | accepted |
 | [0036](0036-version-numbers-say-what-porting-costs.md) | Number the template's releases by what taking them costs a project | accepted |
 | [0037](0037-what-the-api-promises-its-clients.md) | What the API promises its clients across releases: breaking changes, deprecation, the changelog | accepted; amended by 0078 and 0090 |
-| [0038](0038-limit-attempts.md) | Limit how often the account flows and the token endpoint are tried, per address and per account, in the identity module | accepted; amended by 0084, 0085, 0096, 0131, 0137 and 0155 |
-| [0039](0039-delete-rows-past-their-retention-period.md) | Delete what the modules keep once its retention period has passed, a batch at a time, from each module's own use case | accepted; amended by 0042, 0094 and 0103 |
+| [0038](0038-limit-attempts.md) | Limit how often the account flows and the token endpoint are tried, per address and per account, in the identity module | accepted; amended by 0084, 0085, 0096, 0131, 0137, 0155 and 0165 |
+| [0039](0039-delete-rows-past-their-retention-period.md) | Delete what the modules keep once its retention period has passed, a batch at a time, from each module's own use case | accepted; amended by 0042, 0094, 0103 and 0165 |
 | [0040](0040-leave-a-newer-releases-jobs-and-built-ins.md) | Leave what a newer release queued or wrote: pass jobs over, and record which revision wrote each built-in | accepted; amended by 0103, 0122 and 0134 |
-| [0041](0041-record-changes-to-who-may-do-what.md) | Record each change to who may do what, with its author, in the module's schema and the change's transaction | accepted; amended by 0046, 0047 and 0049 |
+| [0041](0041-record-changes-to-who-may-do-what.md) | Record each change to who may do what, with its author, in the module's schema and the change's transaction | accepted; amended by 0046, 0047, 0049 and 0165 |
 | [0042](0042-erase-a-user-in-every-module.md) | Erase a deleted user in every module, through a port each module implements and one job that runs them all | accepted; amended by 0052, 0074, 0094, 0134, 0144 and 0146 |
 | [0043](0043-only-confirmed-provider-addresses.md) | Use only the addresses a provider says it has confirmed, unless the operator vouches for every address it sends | accepted |
 | [0044](0044-drain-probe-workers-and-name-the-commit.md) | Drain before stopping, probe the workers on a port of their own, and name the build's commit | accepted; amended by 0103 and 0147 |
-| [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted; amended by 0057 |
+| [0045](0045-test-in-tiers.md) | Check each push without services, a pull request with the services its change touches, and `main` with everything | accepted; amended by 0057 and 0141 |
 | [0046](0046-refuse-edits-to-records-of-changes.md) | Refuse, in the database, to edit or remove a record of changes | accepted; amended by 0105 |
 | [0047](0047-one-list-of-every-modules-changes.md) | Give admins every module's records of changes in one list | accepted; amended by 0049 |
 | [0048](0048-amazon-ses-api.md) | Send email through Amazon SES's API, signed with the AWS SDK's credentials | accepted; amended by 0050, 0101 and 0102 |
@@ -79,13 +79,13 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0056](0056-check-every-crates-advisories-and-licences.md) | Check every crate's advisories, licences and sources | accepted |
 | [0057](0057-keep-the-signing-key-to-version-tags.md) | Keep the signing key to version tags, in an environment only they may use | accepted |
 | [0058](0058-hold-times-in-the-kernels-own-types.md) | Hold times in the kernel's own types, on the time crate | accepted |
-| [0059](0059-check-the-workflows-security-with-zizmor.md) | Check the workflows' security with zizmor, and keep no token on disk | accepted; amended by 0073 and 0075 |
+| [0059](0059-check-the-workflows-security-with-zizmor.md) | Check the workflows' security with zizmor, and keep no token on disk | accepted; amended by 0073, 0075 and 0141 |
 | [0060](0060-score-the-supply-chain-with-openssf-scorecard.md) | Score the supply chain with OpenSSF Scorecard | accepted |
 | [0061](0061-scan-every-commit-for-secrets-with-betterleaks.md) | Scan every commit for secrets with Betterleaks | accepted |
-| [0062](0062-fuzz-the-parsers-of-untrusted-text.md) | Fuzz the parsers of untrusted text, with cargo-fuzz and ClusterFuzzLite | accepted; amended by 0095 |
+| [0062](0062-fuzz-the-parsers-of-untrusted-text.md) | Fuzz the parsers of untrusted text, with cargo-fuzz and ClusterFuzzLite | accepted; amended by 0095 and 0141 |
 | [0063](0063-refuse-indexing-slicing-and-panic-outside-tests.md) | Refuse indexing, slicing and `panic!` outside tests | accepted |
 | [0064](0064-run-codeqls-extended-query-suite.md) | Run CodeQL's extended query suite | accepted |
-| [0065](0065-test-the-running-server-from-outside.md) | Test the running server from outside: Schemathesis, graphql-cop, ZAP and Nuclei | accepted; amended by 0076 |
+| [0065](0065-test-the-running-server-from-outside.md) | Test the running server from outside: Schemathesis, graphql-cop, ZAP and Nuclei | accepted; amended by 0076 and 0141 |
 | [0066](0066-rescan-the-released-image-and-mains-crates-every-week.md) | Rescan the released image and `main`'s crates every week | accepted |
 | [0067](0067-check-the-code-for-forbidden-patterns-with-ast-grep.md) | Check the code for the patterns that the rules forbid, with ast-grep | accepted; amended by 0107, 0120 and 0125 |
 | [0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md) | Record what each CI job connects to, with Harden-Runner | accepted; amended by 0070 |
@@ -94,7 +94,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0071](0071-ask-about-each-item-a-list-returns.md) | Ask about each item a list returns, and refuse the page when one is refused | accepted; amended by 0077 and 0133 |
 | [0072](0072-pin-buildkit-and-the-sbom-generator-and-give-the-releases-scan-its-own-settings.md) | Pin BuildKit and the SBOM generator by digest, and give the release's scan its own settings | accepted |
 | [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md) | Pin `dtolnay/rust-toolchain` by a commit of its master branch, in every job | accepted |
-| [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md) | Stop a deleted user's access tokens in the request that deletes the account | accepted; amended by 0093, 0094, 0096, 0099, 0144 and 0155 |
+| [0074](0074-stop-a-deleted-users-tokens-as-the-account-is-deleted.md) | Stop a deleted user's access tokens in the request that deletes the account | accepted; amended by 0093, 0094, 0096, 0099, 0144, 0155 and 0165 |
 | [0075](0075-check-that-workflows-pin-what-they-run.md) | Check in `cargo test` that the workflows pin what they run | accepted; amended by 0081 |
 | [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md) | Leave GraphiQL and introspection off unless set, and pin GraphiQL's scripts | accepted |
 | [0077](0077-ask-about-each-user-policy-and-service-account-a-list-returns.md) | Ask about each user, policy and service account a list returns | accepted |
@@ -113,9 +113,9 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0090](0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md) | Fail a change that breaks a REST client, by oasdiff's level ERR, unless `server/openapi-breaking.md` declares it: the REST compatibility job of pull requests and of pushes to `main` | accepted |
 | [0091](0091-prove-what-tests-cannot-cover-with-verus.md) | Prove what tests cannot cover, with Verus | accepted |
 | [0092](0092-count-only-the-asks-that-every-build-without-tests-makes.md) | Count only the asks that every build without tests makes | accepted; amended by 0120 |
-| [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md) | List the revoked access tokens that a flow could not, with a job that runs once the list answers | accepted; amended by 0084, 0131 and 0155 |
+| [0093](0093-list-revoked-tokens-later-when-the-list-cannot.md) | List the revoked access tokens that a flow could not, with a job that runs once the list answers | accepted; amended by 0084, 0131, 0155 and 0165 |
 | [0094](0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md) | Let only the latest last pass of an erasure erase, and make no account under an id being erased | accepted; amended by 0142 |
-| [0095](0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md) | End ClusterFuzzLite's listing of artifacts at the last page, and keep every target without looking for a coverage report | accepted |
+| [0095](0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md) | End ClusterFuzzLite's listing of artifacts at the last page, and keep every target without looking for a coverage report | accepted; amended by 0141 |
 | [0096](0096-pause-the-cache-only-when-its-server-does-not-answer.md) | Pause the cache only when its server does not answer, and run the attempts' script as `serve` and `work` start | accepted; amended by 0084 |
 | [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md) | Refuse an upload with no user behind it before its body is read, with a `web::CurrentUser` extractor | accepted |
 | [0098](0098-time-out-and-cap-connections-when-serving.md) | Time out a slow or idle connection and cap how many are served at once, serving through a hyper-util builder with a timer | accepted; amended by 0123 and 0147 |
@@ -148,14 +148,15 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0130](0130-refuse-to-start-where-postgres-runs-transactions-at-another-isolation-level.md) | Refuse to start where Postgres runs transactions at another isolation level than `READ COMMITTED` | accepted |
 | [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md) | Sign out of every other session with the refresh token of the one to keep | accepted |
 | [0132](0132-check-tokens-over-a-connection-and-a-thread-of-their-own.md) | Check whether a token is revoked over a connection and a thread of its own (amends 0012 and 0084) | accepted |
-| [0133](0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md) | Log a refresh token used twice and a refused sign-in, and count denials, never saying whose (amends 0017, 0071 and 0080) | accepted; amended by 0137 and 0155 |
+| [0133](0133-log-reused-tokens-and-refused-sign-ins-and-count-denials.md) | Log a refresh token used twice and a refused sign-in, and count denials, never saying whose (amends 0017, 0071 and 0080) | accepted; amended by 0137, 0155 and 0165 |
 | [0134](0134-plug-modules-in-through-one-trait.md) | Plug modules in through one trait, and keep what every program shares in a crate of its own (amends 0001, 0014, 0032, 0040, 0042, 0082, 0084, 0117 and 0129) | accepted |
 | [0135](0135-have-a-remote-postgres-prove-who-it-is.md) | Have a Postgres server on another machine prove who it is over TLS, unless its URL or `PGSSLMODE` says otherwise (amends 0012) | accepted |
 | [0136](0136-keep-each-pools-connections-open.md) | Keep each database pool's connections open in `serve` (amends 0113) | accepted |
-| [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md) | Log the attempts refused past their limits once every 5 seconds at most for each flow (amends 0038 and 0133) | accepted; amended by 0155 |
+| [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md) | Log the attempts refused past their limits once every 5 seconds at most for each flow (amends 0038 and 0133) | accepted; amended by 0155 and 0165 |
 | [0138](0138-put-the-token-of-an-emailed-link-after-the-hash.md) | Put the token of an emailed link after the `#`, where no server gets it | accepted |
 | [0139](0139-pass-over-uploads-in-the-checks-of-the-working-tree.md) | Pass over what people upload in the checks that read the working tree (amends 0031 and 0089) | accepted |
 | [0140](0140-follow-iam-in-a-deny-whose-variable-has-no-value.md) | Follow IAM in a `Deny` whose variable has no value (amends 0009) | accepted |
+| [0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md) | Let no pull request choose its checks, or get a token (amends 0022, 0045, 0059, 0062, 0065 and 0095) | accepted |
 | [0142](0142-delete-by-an-old-files-job-only-what-was-created-until-it-was-queued.md) | Delete by an old files job only what was created until it was queued (amends 0094) | accepted |
 | [0143](0143-start-a-project-from-a-clone.md) | Start a project from a clone, and have CI know Bento's repository by its program's name (amends 0106) | accepted |
 | [0144](0144-refuse-every-token-of-a-deleted-user-or-service-account.md) | Refuse every token of a deleted user or service account, however the deletion runs (amends 0026, 0042 and 0074) | accepted |
@@ -164,3 +165,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0147](0147-close-a-connection-whose-client-takes-nothing.md) | Close a connection whose client takes nothing of its answer, and limit how long a stop waits for clients (amends 0044 and 0098) | accepted |
 | [0148](0148-take-and-give-a-files-content-in-pieces.md) | Take and give a file's content in pieces, through the port that stores it, and send a large one to S3 in parts (amends 0011) | accepted |
 | [0155](0155-let-users-change-their-own-password-by-a-default-policy.md) | Let signed-in users change their own password, by a default policy that an admin can take away (amends 0026, 0033, 0038, 0074, 0093, 0133 and 0137) | accepted |
+| [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md) | Let people connect apps to their account on a page of this server, as sessions that open one part of the API (amends 0013, 0025, 0026, 0033, 0038, 0039, 0041, 0074, 0093, 0133 and 0137) | accepted |

@@ -81,7 +81,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        IssueServiceToken, MAX_ACCESS_TOKEN_TTL, SessionSettings,
+        AppSettings, IssueServiceToken, MAX_ACCESS_TOKEN_TTL, SessionSettings,
         testing::{Harness, MovingClock, NotedRevocations},
     };
 
@@ -102,7 +102,7 @@ mod tests {
             self.clock.advance(self.takes);
             let token = self
                 .issue
-                .execute(&Actor::anonymous(), &id.to_string(), &self.secret)
+                .execute(&Actor::anonymous(), &id.to_string(), &self.secret, None)
                 .await?;
             *self.bought.lock().unwrap() = Some(token.access_token);
             Ok(())
@@ -136,6 +136,7 @@ mod tests {
                     ..SessionSettings::default()
                 },
                 &harness.limits(),
+                &AppSettings::default(),
             ),
             secret,
             bought: Mutex::default(),
@@ -175,7 +176,7 @@ mod tests {
         let token = harness
             .service_accounts
             .issue_service_token
-            .execute(&Actor::anonymous(), &id.to_string(), &secret.value)
+            .execute(&Actor::anonymous(), &id.to_string(), &secret.value, None)
             .await
             .unwrap()
             .access_token;

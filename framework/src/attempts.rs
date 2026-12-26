@@ -82,6 +82,7 @@ pub fn attempt_limits(config: &AttemptLimitsConfig, key: &str) -> anyhow::Result
             config.verification_per_user,
         ),
         client_credentials: limits(config.token_per_address, 0),
+        connect_app: limits(config.connect_app_per_address, 0),
         ..AttemptLimits::unlimited(AttemptKeys::derived_from(key.as_bytes()))
     })
 }
@@ -115,7 +116,7 @@ pub fn attempt_limiter(cache_server: Option<RedisCache>) -> Arc<dyn AttemptLimit
 /// set the server's URL, never the URL, and what the server answered.
 /// `work` counts no attempts, but shares the server, and its user, with
 /// `serve`. They call it only where this server keeps the accounts and a
-/// limit on attempts is on (`AttemptLimitsConfig::counts_attempts`): behind
+/// limit on attempts is on (`BuiltinAuthConfig::counts_attempts`): behind
 /// an identity provider, or with every `AUTH_LIMIT_*` count at 0, nothing
 /// counts attempts. A server that does not answer is no refusal: it warns,
 /// and the command starts. Without a cache server, the counts are in this
@@ -162,8 +163,8 @@ impl CountedAttempts {
                 .with_unit("{attempt}")
                 .with_description(
                     "Attempts refused past their limits, by flow: sign_in, sign_up, \
-                     password_reset, password_change, email_verification or \
-                     client_credentials.",
+                     password_reset, password_change, email_verification, client_credentials or \
+                     connect_app.",
                 )
                 .build(),
         }
@@ -224,6 +225,8 @@ mod tests {
         assert_eq!(limits.email_verification.per_account, limit(3));
         assert_eq!(limits.client_credentials.per_address, limit(300));
         assert_eq!(limits.client_credentials.per_account, None);
+        assert_eq!(limits.connect_app.per_address, limit(50));
+        assert_eq!(limits.connect_app.per_account, None);
         let id = Uuid::now_v7();
         assert_eq!(
             limits.keys.principal(AttemptFlow::SignIn, id),

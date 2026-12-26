@@ -198,6 +198,8 @@ impl SessionIssuer {
         let access_token = self.access_tokens.sign(&AccessClaims {
             subject: Subject::User(user_id),
             session: Some(session_id),
+            resource: None,
+            app: None,
             issued_at: at,
             expires_at: at + self.settings.access_token_ttl,
         })?;
@@ -313,7 +315,7 @@ mod tests {
                     let bought = use_cases
                         .service_accounts()?
                         .issue_service_token
-                        .execute(&anyone, &self.etl.to_string(), &self.secret.value)
+                        .execute(&anyone, &self.etl.to_string(), &self.secret.value, None)
                         .await?;
                     return Ok(bought.access_token);
                 }

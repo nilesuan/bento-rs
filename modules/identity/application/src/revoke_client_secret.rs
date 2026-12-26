@@ -121,7 +121,7 @@ mod tests {
         let refused = harness
             .service_accounts
             .issue_service_token
-            .execute(&Actor::anonymous(), &id.to_string(), &secret.value)
+            .execute(&Actor::anonymous(), &id.to_string(), &secret.value, None)
             .await;
         assert_eq!(refused.unwrap_err().code(), "identity.invalid_client");
     }
@@ -135,7 +135,7 @@ mod tests {
             let issue = harness.service_accounts.issue_service_token.clone();
             async move {
                 issue
-                    .execute(&Actor::anonymous(), &id.to_string(), &value)
+                    .execute(&Actor::anonymous(), &id.to_string(), &value, None)
                     .await
                     .unwrap()
                     .access_token
@@ -170,6 +170,7 @@ mod tests {
                 &anonymous,
                 &client_id,
                 &secret.value,
+                None,
             )
         };
         let bought = buy().await.unwrap().access_token;
@@ -218,7 +219,7 @@ mod tests {
             let issue = harness.service_accounts.issue_service_token.clone();
             async move {
                 issue
-                    .execute(&Actor::anonymous(), &id.to_string(), &value)
+                    .execute(&Actor::anonymous(), &id.to_string(), &value, None)
                     .await
                     .unwrap()
                     .access_token
@@ -276,7 +277,7 @@ mod tests {
         let bought = harness
             .service_accounts
             .issue_service_token
-            .execute(&Actor::anonymous(), &id.to_string(), &secret.value)
+            .execute(&Actor::anonymous(), &id.to_string(), &secret.value, None)
             .await
             .unwrap()
             .access_token;

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use features_domain::{FeatureCatalog, FeatureStore};
+use features_domain::{FeatureCatalog, FeatureStore, Rollout};
 use kernel::{Actor, Feature, FeatureFlags};
 
 /// The features module's [`FeatureFlags`], which `framework` gives to every
@@ -20,6 +20,30 @@ impl RolloutFlags {
     pub fn new(store: Arc<dyn FeatureStore>, catalog: Arc<FeatureCatalog>) -> Self {
         Self { store, catalog }
     }
+
+    /// The rollout of `feature`, now: one that includes no one where none
+    /// was set, and in doubt.
+    async fn rollout(&self, feature: Feature) -> Rollout {
+        if self.catalog.find(feature.name()).is_none() {
+            tracing::warn!(
+                feature = feature.name(),
+                "a feature that no module declares is off; list it in its module's FEATURES"
+            );
+            return Rollout::off();
+        }
+        match self.store.find(feature.name()).await {
+            Ok(Some(state)) => state.rollout,
+            Ok(None) => Rollout::off(),
+            Err(err) => {
+                tracing::warn!(
+                    feature = feature.name(),
+                    error = ?err,
+                    "the feature's rollout cannot be read, so it is off for this request"
+                );
+                Rollout::off()
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -28,25 +52,11 @@ impl FeatureFlags for RolloutFlags {
     // caller before its Authorizer (AGENTS.md rule 15); no request calls it
     // (ADR 0080).
     async fn is_on(&self, actor: &Actor, feature: Feature) -> bool {
-        if self.catalog.find(feature.name()).is_none() {
-            tracing::warn!(
-                feature = feature.name(),
-                "a feature that no module declares is off; list it in its module's FEATURES"
-            );
-            return false;
-        }
-        match self.store.find(feature.name()).await {
-            Ok(Some(state)) => state.rollout.includes(feature.name(), actor),
-            Ok(None) => false,
-            Err(err) => {
-                tracing::warn!(
-                    feature = feature.name(),
-                    error = ?err,
-                    "the feature's rollout cannot be read, so it is off for this request"
-                );
-                false
-            }
-        }
+        self.rollout(feature).await.includes(feature.name(), actor)
+    }
+
+    async fn is_on_for_anyone(&self, feature: Feature) -> bool {
+        !self.rollout(feature).await.is_off()
     }
 }
 
@@ -76,6 +86,7 @@ mod tests {
         ] {
             assert!(!flags.is_on(&caller, REORDER).await);
         }
+        assert!(!flags.is_on_for_anyone(REORDER).await);
     }
 
     #[tokio::test]
@@ -102,6 +113,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_feature_is_on_for_anyone_unless_its_rollout_includes_no_one() {
+        let store = InMemoryFeatureStore::default();
+        let flags = flags(&store);
+
+        for (rollout, on) in [
+            (Rollout::new(false, 0, [Uuid::now_v7()]), true),
+            (Rollout::new(false, 1, []), true),
+            (Rollout::new(true, 0, []), true),
+            (Rollout::new(false, 0, []), false),
+        ] {
+            let rollout = rollout.unwrap();
+            set(&store, REORDER.name(), rollout.clone()).await;
+            assert_eq!(flags.is_on_for_anyone(REORDER).await, on, "{rollout:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_feature_no_module_declares_is_off_whatever_is_stored() {
         let store = InMemoryFeatureStore::default();
         let undeclared = Feature::new("orders:Refunds", "Not in the catalog.");
@@ -112,7 +140,9 @@ mod tests {
         )
         .await;
 
-        assert!(!flags(&store).is_on(&Actor::system(), undeclared).await);
+        let flags = flags(&store);
+        assert!(!flags.is_on(&Actor::system(), undeclared).await);
+        assert!(!flags.is_on_for_anyone(undeclared).await);
     }
 
     /// A store that is down.
@@ -147,6 +177,7 @@ mod tests {
         let flags = RolloutFlags::new(Arc::new(Down), catalog());
 
         assert!(!flags.is_on(&Actor::system(), REORDER).await);
+        assert!(!flags.is_on_for_anyone(REORDER).await);
         let err = flags.require(&Actor::system(), REORDER).await.unwrap_err();
         assert_eq!(err.code(), "feature.unavailable");
     }

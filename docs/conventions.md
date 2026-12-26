@@ -55,9 +55,10 @@ Rust code follows the [Rust Style Guide](https://doc.rust-lang.org/style-guide/)
 
 ## Feature flags
 
-- A use case behind a feature asks first, `self.features.require(actor, REORDER).await?`, so that a caller it is off for learns nothing else. Transports and adapters never check a feature.
+- A use case behind a feature asks first, `self.features.require(actor, REORDER).await?`, so that a caller it is off for learns nothing else. One that runs before its caller has signed in asks `require_for_anyone`, and leaves the caller to the use case that learns who they are. Transports and adapters never check a feature.
 - Describe what turning the feature on changes: the description is what an admin reads before deciding.
 - Leave the code for off as it was until the feature is removed, so that turning it off gives users back what they had.
+- A feature that is to stay, to stop a part of the server at once, says so where it is declared, as `identity:ConnectedApps` does. Any other goes once it is on for everyone.
 - A feature says whether something is released, never who may use it: that is a policy.
 
 ## Errors

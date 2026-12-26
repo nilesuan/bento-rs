@@ -1,6 +1,8 @@
 //! The names in what the server exports are a promise (ADR 0110), which the
 //! tables under "Stable names" in docs/product/observability-plan.md make.
-//! This does what is recorded, and compares what comes out with them.
+//! This does what is recorded, and compares what comes out with them. No
+//! secret may come out with it, nor reach a line of the log, however much
+//! the log is asked to say, so it looks for those that it used too.
 //!
 //! It is a test binary of its own because the server takes its meter from
 //! the process's provider, which every other test would write to as well.
@@ -11,6 +13,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::{Read as _, Seek as _},
     num::NonZeroU32,
     sync::Arc,
     time::Duration,
@@ -40,7 +43,7 @@ use platform::{
     resources::{Opening, Resources},
 };
 use serde_json::json;
-use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::{EnvFilter, Layer as _, filter::LevelFilter, fmt, layer::SubscriberExt};
 use users_domain::{
     authorization::{ALL_USERS, LIST_USERS},
     jobs::ERASE_USER_DATA,
@@ -52,7 +55,10 @@ use uuid::Uuid;
 #[path = "api/support.rs"]
 mod support;
 
-use support::{CLIENT_IP_HEADER, PASSWORD, TestApp, TestResponse, TestUser};
+use support::{
+    APP, APP_CHALLENGE, APP_RESOURCE, APP_RETURN, APP_VERIFIER, CLIENT_IP_HEADER, PASSWORD,
+    TestApp, TestResponse, TestUser,
+};
 
 #[tokio::test]
 async fn the_server_exports_the_names_that_are_promised_and_no_other() {
@@ -71,9 +77,16 @@ async fn the_server_exports_the_names_that_are_promised_and_no_other() {
         .with_target(false)
         .with_tracked_inactivity(false)
         .with_error_records_to_exceptions(false);
+    let log = Arc::new(tempfile::tempfile().expect("a file"));
     let subscriber = tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::new("info"))
-        .with(layer);
+        .with(layer.with_filter(EnvFilter::new("info")))
+        // All that the log can say, of every crate.
+        .with(
+            fmt::layer()
+                .with_ansi(false)
+                .with_writer(log.clone())
+                .with_filter(LevelFilter::TRACE),
+        );
     tracing::subscriber::set_global_default(subscriber).expect("no other subscriber");
     let metrics = InMemoryMetricExporter::default();
     let meters = SdkMeterProvider::builder()
@@ -82,18 +95,41 @@ async fn the_server_exports_the_names_that_are_promised_and_no_other() {
     global::set_meter_provider(meters.clone());
 
     do_what_is_recorded().await;
+    let hidden = connect_an_app().await;
     // On another thread: this one runs what the gauges of what waits read.
     tokio::task::spawn_blocking(move || meters.force_flush())
         .await
         .expect("no panic")
         .expect("the metrics are exported");
 
+    let spans = spans.get_finished_spans().expect("spans");
+    let metrics = metrics.get_finished_metrics().expect("metrics");
+    let mut lines = String::new();
+    let mut log = &*log;
+    log.rewind().expect("the file's start");
+    log.read_to_string(&mut lines).expect("text");
+    // What a secret could have come with is there.
+    for event in [
+        "a sign-in was refused",
+        "a refresh token was used twice",
+        "an app's code was used twice",
+        "change recorded",
+    ] {
+        assert!(lines.contains(event), "no {event:?} in the log:\n{lines}");
+    }
+    for (recorded, what) in [
+        (format!("{spans:?}"), "a span"),
+        (format!("{metrics:?}"), "a metric"),
+        (lines, "the log"),
+    ] {
+        for (value, name) in &hidden {
+            assert!(!recorded.contains(value), "{what} holds {name}");
+        }
+    }
+
     let plan = Plan::read();
     let promised = plan.promises();
-    let exported = plan.facts_of(
-        &spans.get_finished_spans().expect("spans"),
-        &metrics.get_finished_metrics().expect("metrics"),
-    );
+    let exported = plan.facts_of(&spans, &metrics);
     let missing: Vec<_> = promised.difference(&exported).collect();
     let unlisted: Vec<_> = exported.difference(&promised).collect();
     assert!(
@@ -114,13 +150,14 @@ async fn do_what_is_recorded() {
         max: NonZeroU32::MIN,
         window: TimeDelta::minutes(15),
     });
-    let app = TestApp::with_attempt_limits(|limits| {
+    let app = TestApp::with_apps_and_attempt_limits(|limits| {
         limits.sign_in.per_address = once;
         limits.sign_up.per_address = once;
         limits.password_reset.per_address = once;
         limits.password_change.per_address = once;
         limits.email_verification.per_address = once;
         limits.client_credentials.per_address = once;
+        limits.connect_app.per_address = once;
     })
     .await;
 
@@ -151,6 +188,16 @@ async fn do_what_is_recorded() {
             StatusCode::TOO_MANY_REQUESTS,
             "{uri}: {refused:?}"
         );
+    }
+
+    // The page where a person lets an app in asks with a GET.
+    let ip = "203.0.113.7";
+    for status in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+        let headers = [(HeaderName::from_static(CLIENT_IP_HEADER), ip.to_owned())];
+        let asked = app
+            .send_with(Method::GET, &authorize(), None, &headers)
+            .await;
+        assert_eq!(asked.status, status, "{asked:?}");
     }
 
     // A request denied to each kind of caller: to a user by a use case of
@@ -215,6 +262,83 @@ async fn do_what_is_recorded() {
     app.begin_stopping();
     let stopping = app.get("/health/ready").await;
     assert_eq!(stopping.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// What the page where a person lets an app in asks and answers, for the
+/// request that the app opened it with.
+fn authorize() -> String {
+    let request = [
+        ("response_type", "code"),
+        ("client_id", APP),
+        ("redirect_uri", APP_RETURN),
+        ("code_challenge", APP_CHALLENGE),
+        ("code_challenge_method", "S256"),
+        ("resource", APP_RESOURCE),
+        ("state", "the-state-of-the-app"),
+    ];
+    let request = serde_urlencoded::to_string(request).expect("a query");
+    format!("/api/v1/auth/authorize?{request}")
+}
+
+/// Has a person let an app into their account, with all that can go wrong
+/// on the way and is logged: a wrong password, and a refresh token and a
+/// code that come back, each of which ends the connection. Returns each
+/// secret that was used, and what it is.
+async fn connect_an_app() -> Vec<(String, &'static str)> {
+    let app = TestApp::with_apps().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let mut hidden = vec![
+        (PASSWORD.to_owned(), "a password"),
+        ("hunter2".to_owned(), "a wrong password"),
+        (APP_VERIFIER.to_owned(), "the app's PKCE secret"),
+        ("the-state-of-the-app".to_owned(), "the app's state"),
+        (ada.access_token.clone(), "a person's access token"),
+        (ada.refresh_token.clone(), "a person's refresh token"),
+    ];
+    let asked = app.get(&authorize()).await;
+    assert_eq!(asked.status, StatusCode::OK, "{asked:?}");
+    let says = async |password: &str| {
+        let person = json!({ "email": ada.email, "password": password });
+        app.post(&authorize(), person).await
+    };
+    let wrong = says("hunter2").await;
+    assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{wrong:?}");
+
+    for comes_back in ["refresh_token", "code"] {
+        let yes = says(PASSWORD).await;
+        assert_eq!(yes.status, StatusCode::OK, "{yes:?}");
+        let back = yes.body["returnUrl"].as_str().expect("an address");
+        let (_, code) = back.split_once("?code=").expect("a code");
+        let (code, _) = code.split_once('&').expect("more after it");
+        hidden.push((code.to_owned(), "a code"));
+
+        let code = format!(
+            "grant_type=authorization_code&client_id={APP}&code={code}\
+             &code_verifier={APP_VERIFIER}&redirect_uri={APP_RETURN}&resource={APP_RESOURCE}"
+        );
+        let mut grants = vec![code];
+        // The code, then the refresh token that it was exchanged for.
+        for _ in 0..2 {
+            let grant = grants.last().expect("a code");
+            let granted = post(&app, "/api/v1/auth/token", grant, None).await;
+            assert_eq!(granted.status, StatusCode::OK, "{granted:?}");
+            let token = |name: &str| granted.body[name].as_str().expect("a token").to_owned();
+            hidden.push((token("access_token"), "an app's access token"));
+            let refresh = token("refresh_token");
+            grants.push(format!(
+                "grant_type=refresh_token&client_id={APP}&refresh_token={refresh}\
+                 &resource={APP_RESOURCE}"
+            ));
+            hidden.push((refresh, "an app's refresh token"));
+        }
+        let used = grants
+            .iter()
+            .find(|grant| grant.contains(&format!("&{comes_back}=")));
+        let used = used.expect("it was used");
+        let refused = post(&app, "/api/v1/auth/token", used, None).await;
+        assert_eq!(refused.body["error"], "invalid_grant", "{refused:?}");
+    }
+    hidden
 }
 
 /// POSTs `body`, JSON or a form, from one address, with `token` if any.

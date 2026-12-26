@@ -105,8 +105,9 @@ curl -X POST http://localhost:8080/api/v1/auth/token \
 | --- | --- | --- |
 | 200 | The token | Use it until shortly before `expires_in` |
 | 400 `invalid_request` | The form is malformed, repeats a field, lacks `grant_type`, or sends the credentials both ways | Fix the request |
-| 400 `unsupported_grant_type` | Not `client_credentials` | Use the client credentials grant |
+| 400 `unsupported_grant_type` | Not `client_credentials`. The other grants here, where the server has them, are for [apps that people connect](let-people-connect-apps.md) | Use the client credentials grant |
 | 400 `invalid_scope` | A `scope` was sent | Leave it out |
+| 400 `invalid_target` | A `resource` was sent that is no part of this API which takes tokens of its own. None does yet | Leave it out: the token is then for REST and GraphQL |
 | 401 `invalid_client` | Unknown client id; a wrong, expired or revoked secret; or no credentials. The answer does not say which | Check the secret store; if the secret was rotated away, alert a person |
 | 404 `identity.provider_managed` | The server is behind an identity provider | None yet: see [Behind an identity provider](#behind-an-identity-provider) |
 | 429 `temporarily_unavailable` | Your address asked for more tokens than `AUTH_LIMIT_TOKEN_PER_ADDRESS` allows, 300 in a 15-minute window by default, whichever service accounts asked ([ADR 0038](../adr/0038-limit-attempts.md)) | Wait as many seconds as `Retry-After` says. Ask for a token once and use it until it nearly expires, rather than for each call |

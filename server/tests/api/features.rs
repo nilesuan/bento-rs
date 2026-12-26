@@ -18,8 +18,12 @@ const REORDER: &str = "/api/v1/features/orders:Reorder";
 async fn listed_reorder(app: &TestApp, admin: &TestUser) -> Value {
     let listed = app.get_as(admin, "/api/v1/features").await;
     assert_eq!(listed.status, StatusCode::OK, "{listed:?}");
-    listed
-        .body
+    reorder_in(&listed.body)
+}
+
+/// `orders:Reorder` in a list that holds every module's features.
+fn reorder_in(features: &Value) -> Value {
+    features
         .as_array()
         .expect("a list")
         .iter()
@@ -62,16 +66,14 @@ async fn a_feature_is_off_until_an_admin_turns_it_on() {
     assert_eq!(off.status, StatusCode::NOT_FOUND, "{off:?}");
     assert_eq!(off.body["code"], "feature.unavailable");
     assert_eq!(enabled_for(&app, Some(&ada)).await, json!([]));
-    let listed = app.get_as(&admin, "/api/v1/features").await;
-    assert_eq!(listed.status, StatusCode::OK, "{listed:?}");
-    assert_eq!(listed.body[0]["name"], "orders:Reorder");
-    assert!(listed.body[0]["description"].is_string());
+    let listed = listed_reorder(&app, &admin).await;
+    assert!(listed["description"].is_string());
     assert_eq!(
-        listed.body[0]["rollout"],
+        listed["rollout"],
         json!({ "everyone": false, "percent": 0, "users": [] })
     );
-    assert_eq!(listed.body[0]["updatedAt"], Value::Null);
-    assert_eq!(listed.body[0]["version"], Value::Null, "never set");
+    assert_eq!(listed["updatedAt"], Value::Null);
+    assert_eq!(listed["version"], Value::Null, "never set");
 
     let on = app
         .put_json_as(&admin, REORDER, json!({ "everyone": true }))
@@ -201,8 +203,8 @@ async fn unknown_features_and_impossible_rollouts_are_refused() {
     assert_eq!(misspelt.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(misspelt.body["code"], "request.invalid_body");
 
-    let listed = app.get_as(&admin, "/api/v1/features").await;
-    assert_eq!(listed.body[0]["updatedAt"], Value::Null, "nothing was set");
+    let listed = listed_reorder(&app, &admin).await;
+    assert_eq!(listed["updatedAt"], Value::Null, "nothing was set");
 }
 
 #[tokio::test]
@@ -255,8 +257,8 @@ async fn graphql_sees_and_sets_rollouts_too() {
         .graphql_as(&admin, "{ features { name rollout { users } } }", json!({}))
         .await;
     assert_eq!(
-        listed["data"]["features"],
-        json!([{ "name": "orders:Reorder", "rollout": { "users": [ada.id] } }])
+        reorder_in(&listed["data"]["features"]),
+        json!({ "name": "orders:Reorder", "rollout": { "users": [ada.id] } })
     );
 }
 
@@ -395,8 +397,8 @@ async fn graphql_refuses_a_change_made_from_a_stale_read_too() {
         .graphql_as(&admin, "{ features { name version } }", json!({}))
         .await;
     assert_eq!(
-        listed["data"]["features"],
-        json!([{ "name": "orders:Reorder", "version": read }])
+        reorder_in(&listed["data"]["features"]),
+        json!({ "name": "orders:Reorder", "version": read })
     );
 
     app.advance(TimeDelta::seconds(1));
@@ -446,16 +448,17 @@ async fn graphql_refuses_a_change_made_from_a_stale_read_too() {
     let listed = app
         .graphql_as(
             &admin,
-            "{ features { rollout { everyone users } version } }",
+            "{ features { name rollout { everyone users } version } }",
             json!({}),
         )
         .await;
     assert_eq!(
-        listed["data"]["features"],
-        json!([{
+        reorder_in(&listed["data"]["features"]),
+        json!({
+            "name": "orders:Reorder",
             "rollout": { "everyone": true, "users": [] },
             "version": current,
-        }]),
+        }),
         "nothing changed"
     );
 }

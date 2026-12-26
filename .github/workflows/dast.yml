@@ -46,7 +46,9 @@ jobs:
   # Whether the change can affect the server or its scans (ADRs 0022 and
   # 0045): a change to a crate that the binary links, to its dependencies,
   # to the toolchain, to a workflow, or to .github/dast/. Outside a pull
-  # request, always.
+  # request, always, and on one that changes what xtask is built from: as in
+  # commit.yml, xtask is asked only while the change leaves all of that as
+  # main has it, and the job restores no cache (ADR 0141).
   scope:
     name: DAST scope
     runs-on: ubuntu-latest
@@ -56,30 +58,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request'
         with:
-          # A pull request is checked out as its merge into the base branch,
-          # whose first parent is the base: those two commits hold the change.
-          fetch-depth: 2
+          # Every branch and its history, to find where this one left main.
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: github.event_name == 'pull_request'
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: github.event_name == 'pull_request'
+      # `xtask` lists all that xtask is built from. A test holds this script
+      # to its word (xtask/tests/selector.rs).
       - name: Find whether the server is affected
         id: affected
+        env:
+          BASE: refs/remotes/origin/${{ github.event.repository.default_branch }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+          xtask=(.cargo .gitattributes Cargo.lock Cargo.toml rust-toolchain rust-toolchain.toml target xtask)
+          if [ "$GITHUB_EVENT_NAME" != pull_request ] || ! git diff --quiet "$BASE...HEAD" -- "${xtask[@]}"; then
+            echo "Not a pull request, or one that touches what xtask is built from: the server is scanned."
             echo "server=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          packages=$(cargo --locked xtask affected --base HEAD^1)
+          packages=$(cargo --locked xtask affected --base "$BASE")
           case " $packages " in
             *" --workspace "* | *" -p server "*) server=true ;;
             *) server=false ;;
           esac
           # xtask gives the scans' own settings to no package.
-          if [ -n "$(git diff --name-only HEAD^1 HEAD -- .github/dast)" ]; then
+          if ! git diff --quiet "$BASE...HEAD" -- .github/dast; then
             server=true
           fi
           echo "Packages: ${packages:-none}; the server is affected: $server"

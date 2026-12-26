@@ -210,11 +210,10 @@ Only `server` uses it. Billing offers it on its parts, `.contract::<dyn InvoiceT
 
 The command writes end-to-end tests of its routes and fields, in `server/tests/api/billing.rs`, registered in `server/tests/api/main.rs`. Add yours to them: sign users up with `app.sign_up(...)`, call the routes with `get_as` and `post_as`, and cover each kind of caller: the owner, someone a policy allows (`app.user_with_role(...)`), another user, and an anonymous caller.
 
-Some of the tests in `server/tests/api/` list what every module declares. The commands add billing's part to the first two, and you add that of what you write by hand:
+Some of the tests in `server/tests/api/` list what every module declares. The commands add billing's part, and you add that of what you write by hand:
 
 - `refusals.rs`: each route and field has its rows, one for each action that it asks for, `World::new` makes what they name, and `STATE` holds the lists that show what they change ([testing](../testing.md#writing-tests)). If billing keeps a feature, turn it on in `SETUP`.
 - `openapi.rs`: `PATHS`, `OPERATIONS` and `LISTS` count the paths, operations and paged lists.
-- `features.rs`, if billing keeps a feature: add it where a test compares the whole list of features, or reads the first one.
 
 Then:
 

@@ -30,7 +30,10 @@ use users_application::{OwnSteps, RegisterUserInput, UserErasers, UserView};
 use users_domain::jobs::ERASE_USER_DATA;
 use uuid::Uuid;
 
-use crate::support::{PASSWORD, TestApp, TestUser};
+use crate::{
+    connected_apps::{APPS, caller, connect},
+    support::{PASSWORD, TestApp, TestUser},
+};
 
 fn user_uri(user: &TestUser) -> String {
     format!("/api/v1/users/{}", user.id)
@@ -345,12 +348,15 @@ async fn an_account_made_again_with_the_address_keeps_what_is_its_own() {
 
 #[tokio::test]
 async fn a_deleted_user_leaves_nothing_behind_in_any_module() {
-    let app = TestApp::in_memory().await;
+    let app = TestApp::with_apps().await;
     let admin = app.admin("admin@example.com").await;
     let bob = app.sign_up("bob@example.com").await;
-    // Identity: a session, an email link to verify the address, and one to
-    // reset the password still in the outbox, since the mail server is down.
+    // Identity: a session, an app that she let in, an email link to verify
+    // the address, and one to reset the password still in the outbox, since
+    // the mail server is down.
     let ada = app.sign_up("ada@example.com").await;
+    let her_app = connect(&app, &ada).await;
+    assert_eq!(caller(&app, &her_app.access).await, Some(ada.uuid()));
     let verify = app.emailed_token("ada@example.com", "verify-email").await;
     app.refuse_emails(DeliveryError::temporary);
     let reset = app
@@ -448,9 +454,14 @@ async fn a_deleted_user_leaves_nothing_behind_in_any_module() {
             .all(|user| user["id"] != ada.id.as_str()),
         "{listed:?}"
     );
-    // Identity: no token, no password and no link of hers works.
+    // Identity: no token, no app, no password and no link of hers works.
     let token = app.get_as(&ada, "/api/v1/users/me").await;
     assert_eq!(token.status, StatusCode::UNAUTHORIZED, "{token:?}");
+    assert_eq!(caller(&app, &her_app.access).await, None);
+    let hers = format!("{APPS}?userId={}", ada.id);
+    let apps = app.get_as(&admin, &hers).await;
+    assert_eq!(apps.status, StatusCode::OK, "{apps:?}");
+    assert_eq!(apps.body["items"], json!([]));
     let refreshed = app
         .post(
             "/api/v1/auth/refresh",

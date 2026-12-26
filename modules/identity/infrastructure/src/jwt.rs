@@ -1,4 +1,4 @@
-use identity_domain::{AccessClaims, AccessTokens, SessionId, Subject};
+use identity_domain::{AccessClaims, AccessTokens, AppAddress, SessionId, Subject};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use kernel::{AppError, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -69,8 +69,9 @@ impl Key {
 }
 
 /// What the JWT carries: registered claims (RFC 7519), `sid`, and
-/// `client_id` in a service account's token. What the caller may do is not
-/// in the token; the authorizer decides on every request.
+/// `client_id` in the token of a service account, or of an app that acts
+/// for a user. What the caller may do is not in the token; the authorizer
+/// decides on every request.
 #[derive(Serialize, Deserialize)]
 struct Claims {
     /// A user's id, or `service-account:<id>` for a service account, the
@@ -78,9 +79,16 @@ struct Claims {
     /// accounts read `sub` as a user's id, and refuse a token whose `sub` is
     /// not one: a service account's token must never pass there for a user's.
     sub: String,
-    /// Only in a service account's token: its id.
+    /// Which client the token was given to, unless it was the user's own: a
+    /// service account, by its id, or an app, by its address. Releases
+    /// before apps take an id alone, and refuse an app's token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    client_id: Option<Uuid>,
+    client_id: Option<String>,
+    /// The one thing that the token is for, by its address: absent from a
+    /// token for REST and GraphQL. Releases before resources refuse a token
+    /// that has it, since they expect no audience.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aud: Option<String>,
     /// What revoking stops the token by: the user's session, as in OpenID
     /// Connect, or the client secret it was bought with. Optional when
     /// read, so that tokens signed before it existed keep working, during
@@ -137,6 +145,9 @@ impl JwtAccessTokens {
         let mut validation = Validation::new(Algorithm::HS256);
         // The use case checks expiry against its clock, so tests can move time.
         validation.validate_exp = false;
+        // As it checks what the token is for, which each part of the API
+        // knows of itself.
+        validation.validate_aud = false;
         validation.set_required_spec_claims(&["exp", "iat", "iss", "sub"]);
         validation.set_issuer(&[issuer]);
         Ok(Self {
@@ -221,13 +232,25 @@ impl JwtAccessTokens {
 
 impl AccessTokens for JwtAccessTokens {
     fn sign(&self, claims: &AccessClaims) -> Result<String, AppError> {
-        let (sub, client_id) = match claims.subject {
-            Subject::User(id) => (id.to_string(), None),
-            Subject::ServiceAccount(id) => (service_account_subject(id), Some(id)),
+        let (sub, client_id) = match (claims.subject, &claims.app) {
+            (Subject::User(id), None) => (id.to_string(), None),
+            (Subject::User(id), Some(app)) if claims.resource.is_some() => {
+                (id.to_string(), Some(app.as_str().to_owned()))
+            }
+            (Subject::ServiceAccount(id), None) => {
+                (service_account_subject(id), Some(id.to_string()))
+            }
+            // `read` would refuse it.
+            (_, Some(_)) => {
+                return Err(AppError::internal(
+                    "an app's token is for a user, and for one resource",
+                ));
+            }
         };
         let claims = Claims {
             sub,
             client_id,
+            aud: claims.resource.clone(),
             sid: claims.session.map(SessionId::as_uuid),
             iss: self.issuer.clone(),
             iat: claims.issued_at.timestamp(),
@@ -240,17 +263,27 @@ impl AccessTokens for JwtAccessTokens {
 
     fn read(&self, token: &str) -> Option<AccessClaims> {
         let claims = self.verified(token)?;
-        let subject = match claims.client_id {
-            None => Subject::User(Uuid::parse_str(&claims.sub).ok()?),
-            Some(client) if claims.sub == service_account_subject(client) => {
-                Subject::ServiceAccount(client)
-            }
-            // Never issued here: a token for a user, through a client.
-            Some(_) => return None,
+        let (subject, app) = match claims.client_id.as_deref() {
+            None => (Subject::User(Uuid::parse_str(&claims.sub).ok()?), None),
+            Some(client) => match Uuid::parse_str(client) {
+                Ok(id) if claims.sub == service_account_subject(id) => {
+                    (Subject::ServiceAccount(id), None)
+                }
+                // Never issued here: a token for a user, through a service
+                // account; nor an app's, for no resource.
+                Ok(_) => return None,
+                Err(_) if claims.aud.is_none() => return None,
+                Err(_) => (
+                    Subject::User(Uuid::parse_str(&claims.sub).ok()?),
+                    Some(AppAddress::parse(client).ok()?),
+                ),
+            },
         };
         Some(AccessClaims {
             subject,
             session: claims.sid.map(SessionId::from_uuid),
+            resource: claims.aud,
+            app,
             issued_at: Timestamp::from_timestamp_clamped(claims.iat)?,
             expires_at: Timestamp::from_timestamp_clamped(claims.exp)?,
         })
@@ -279,19 +312,130 @@ mod tests {
         AccessClaims {
             subject,
             session: Some(SessionId::new()),
+            resource: None,
+            app: None,
             issued_at: now,
             expires_at: now + TimeDelta::minutes(15),
+        }
+    }
+
+    const RESOURCE: &str = "https://api.example.com/mcp";
+    const APP: &str = "https://claude.ai/oauth/client";
+
+    /// What the token of an app that acts for a user says.
+    fn claims_of_an_app() -> AccessClaims {
+        AccessClaims {
+            resource: Some(RESOURCE.to_owned()),
+            app: Some(AppAddress::parse(APP).unwrap()),
+            ..claims()
         }
     }
 
     #[test]
     fn reads_back_what_it_signed() {
         let tokens = JwtAccessTokens::new(SECRET, "bento").unwrap();
-        for claims in [claims(), claims_of(Subject::ServiceAccount(Uuid::now_v7()))] {
+        let service = claims_of(Subject::ServiceAccount(Uuid::now_v7()));
+        let for_a_resource = |claims: &AccessClaims| AccessClaims {
+            resource: Some(RESOURCE.to_owned()),
+            ..claims.clone()
+        };
+        for claims in [
+            for_a_resource(&service),
+            service,
+            for_a_resource(&claims()),
+            claims(),
+            claims_of_an_app(),
+        ] {
             let token = tokens.sign(&claims).unwrap();
 
             assert_eq!(tokens.read(&token), Some(claims));
         }
+    }
+
+    #[test]
+    fn an_apps_token_names_it_and_the_one_thing_that_it_is_for() {
+        let tokens = JwtAccessTokens::new(SECRET, "bento").unwrap();
+        let claims = claims_of_an_app();
+
+        let said = payload(&tokens.sign(&claims).unwrap());
+
+        assert_eq!(said["sub"], claims.subject.id().to_string());
+        assert_eq!(said["client_id"], APP);
+        assert_eq!(said["aud"], RESOURCE);
+        assert_eq!(
+            payload(&tokens.sign(&self::claims()).unwrap()).get("aud"),
+            None
+        );
+
+        // Never issued here, and neither signed nor read.
+        for never in [
+            AccessClaims {
+                resource: None,
+                ..claims.clone()
+            },
+            AccessClaims {
+                subject: Subject::ServiceAccount(claims.subject.id()),
+                ..claims
+            },
+        ] {
+            assert!(tokens.sign(&never).is_err());
+        }
+        for (client_id, aud) in [
+            (APP, None),
+            ("not an address", Some(RESOURCE)),
+            ("", Some(RESOURCE)),
+        ] {
+            let forged = Claims {
+                sub: Uuid::now_v7().to_string(),
+                client_id: Some(client_id.to_owned()),
+                aud: aud.map(str::to_owned),
+                sid: None,
+                iss: "bento".to_owned(),
+                iat: Timestamp::now().timestamp(),
+                exp: Timestamp::now().timestamp() + 60,
+            };
+            let key = EncodingKey::from_secret(SECRET).unwrap();
+            let forged = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &forged, &key);
+            assert_eq!(tokens.read(&forged.unwrap()), None, "{client_id:?} {aud:?}");
+        }
+    }
+
+    /// The release before apps took a `client_id` that is a service
+    /// account's id alone, and no audience. During a rollout, or after a
+    /// rollback, it must refuse a token that is for one resource, not take
+    /// it for one that is for all.
+    #[test]
+    fn a_release_before_apps_refuses_a_token_for_one_resource() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)] // Read only to see whether the token decodes.
+        struct EarlierClaims {
+            sub: String,
+            #[serde(default)]
+            client_id: Option<Uuid>,
+            iss: String,
+            iat: i64,
+            exp: i64,
+        }
+        let tokens = JwtAccessTokens::new(SECRET, "bento").unwrap();
+        let read_earlier = |claims: &AccessClaims, validate_aud| {
+            let token = tokens.sign(claims).unwrap();
+            let mut earlier = tokens.validation.clone();
+            earlier.validate_aud = validate_aud;
+            jsonwebtoken::decode::<EarlierClaims>(&token, &tokens.current.decoding, &earlier)
+                .is_ok()
+        };
+        let service = claims_of(Subject::ServiceAccount(Uuid::now_v7()));
+
+        for whole in [claims(), service.clone()] {
+            assert!(read_earlier(&whole, true));
+            let of_one = AccessClaims {
+                resource: Some(RESOURCE.to_owned()),
+                ..whole
+            };
+            assert!(!read_earlier(&of_one, true), "it expects no audience");
+        }
+        assert!(!read_earlier(&claims_of_an_app(), true));
+        assert!(!read_earlier(&claims_of_an_app(), false), "for its app too");
     }
 
     /// `iat` and `exp` past the year 9999 read as `Timestamp::MAX`, later
@@ -305,6 +449,7 @@ mod tests {
             let claims = Claims {
                 sub: Uuid::now_v7().to_string(),
                 client_id: None,
+                aud: None,
                 sid: None,
                 iss: "bento".to_owned(),
                 iat: seconds,
@@ -342,7 +487,8 @@ mod tests {
         // here, and is refused.
         let mut other = Claims {
             sub: id.to_string(),
-            client_id: Some(Uuid::now_v7()),
+            client_id: Some(Uuid::now_v7().to_string()),
+            aud: None,
             sid: None,
             iss: "bento".to_owned(),
             iat: Timestamp::now().timestamp(),
@@ -351,7 +497,7 @@ mod tests {
         let key = EncodingKey::from_secret(SECRET).unwrap();
         let forged = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &other, &key).unwrap();
         assert_eq!(tokens.read(&forged), None);
-        other.client_id = Some(id);
+        other.client_id = Some(id.to_string());
         let as_user = jsonwebtoken::encode(&Header::new(Algorithm::HS256), &other, &key).unwrap();
         assert_eq!(
             tokens.read(&as_user),
@@ -473,6 +619,7 @@ mod tests {
         let claims = Claims {
             sub: id.to_string(),
             client_id: None,
+            aud: None,
             sid: claims.session.map(SessionId::as_uuid),
             iss: "bento".to_owned(),
             iat: claims.issued_at.timestamp(),

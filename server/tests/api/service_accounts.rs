@@ -14,7 +14,11 @@ use uuid::Uuid;
 use crate::support::{CLIENT_IP_HEADER, TestApp, TestResponse, TestUser, names};
 
 /// Posts `form` to the token endpoint, form-encoded.
-async fn token(app: &TestApp, form: &str, authorization: Option<String>) -> TestResponse {
+pub(crate) async fn token(
+    app: &TestApp,
+    form: &str,
+    authorization: Option<String>,
+) -> TestResponse {
     let mut headers = vec![(
         header::CONTENT_TYPE,
         "application/x-www-form-urlencoded".to_owned(),

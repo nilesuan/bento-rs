@@ -1,10 +1,13 @@
 use std::sync::Arc;
 
-use identity_domain::{AccessTokens, IdentityError, RevokedTokens, Subject};
-use kernel::{Actor, AppError, Clock};
+use identity_domain::{
+    AccessTokens, IdentityError, RevokedTokens, Subject, features::CONNECTED_APPS,
+};
+use kernel::{Actor, AppError, Clock, FeatureFlags};
 
 use crate::{
-    IdentityPorts, MAX_ACCESS_TOKEN_TTL, ProviderPorts, ProviderSettings, provider::ProviderSignIn,
+    AppSettings, IdentityPorts, MAX_ACCESS_TOKEN_TTL, ProviderPorts, ProviderSettings,
+    provider::ProviderSignIn,
 };
 
 /// Turns the access token a request carries into the [`Actor`] that use
@@ -17,15 +20,23 @@ use crate::{
 /// A token this server signed costs no database query: it checks the
 /// signature and the expiry, then asks the list of revoked tokens, one
 /// round trip to Redis (ADR 0026). When the list cannot answer, the request
-/// fails (500) rather than let a revoked token in. An identity provider's
-/// token costs a lookup of the account it is linked to instead, and the
-/// first one of each of the provider's users makes that account (see
+/// fails (500) rather than let a revoked token in. An app's token alone
+/// costs one more look: whether the feature is on for its user. An identity
+/// provider's token costs a lookup of the account it is linked to instead,
+/// and the first one of each of the provider's users makes that account (see
 /// [`IdentityUseCases::with_provider`](crate::IdentityUseCases::with_provider)).
 /// Revoking it is the provider's business.
 ///
 /// The token names the user or the service account only: what it may do
 /// is decided on each request by the `kernel::Authorizer`, from the current
 /// policies of its roles, groups and its own.
+///
+/// A token may be for one part of the API alone, by its address: each that
+/// an app got, to act for the user who let it in (ADR 0165), and those that
+/// a service account asked for so. That part takes it, by
+/// [`for_resource`](Self::for_resource), and no other token of this
+/// server's; [`execute`](Self::execute), which REST and GraphQL ask, never
+/// does.
 #[derive(Clone)]
 pub struct Authenticate(Tokens);
 
@@ -37,17 +48,21 @@ enum Tokens {
         access_tokens: Arc<dyn AccessTokens>,
         revoked: Arc<dyn RevokedTokens>,
         clock: Arc<dyn Clock>,
+        apps: AppSettings,
+        features: Arc<dyn FeatureFlags>,
     },
     /// An identity provider: a token names one of the provider's users.
     Provider(ProviderSignIn),
 }
 
 impl Authenticate {
-    pub fn new(ports: &IdentityPorts) -> Self {
+    pub fn new(ports: &IdentityPorts, apps: &AppSettings) -> Self {
         Self(Tokens::Own {
             access_tokens: ports.access_tokens.clone(),
             revoked: ports.revoked_tokens.clone(),
             clock: ports.clock.clone(),
+            apps: apps.clone(),
+            features: ports.features.clone(),
         })
     }
 
@@ -55,19 +70,53 @@ impl Authenticate {
         Self(Tokens::Provider(ProviderSignIn::new(ports, settings)))
     }
 
+    /// The caller of REST and GraphQL, which take only a token for the
+    /// whole API: one that is for a part of it alone is no token there.
     pub async fn execute(&self, access_token: &str) -> Result<Actor, AppError> {
+        self.actor(access_token, None).await
+    }
+
+    /// The caller of the part of the API at `resource`, one of
+    /// [`AppSettings::resources`], which takes only tokens for it: a user's
+    /// own, and a service account's that asked for none, are refused there.
+    /// An app's token gets the user who let the app in, and works only
+    /// while the server still lets that app in, and the feature is on for
+    /// that user.
+    ///
+    /// An identity provider's token is for the audience that the settings
+    /// name (`AUTH_OIDC_AUDIENCE`), which is this whole API, so it opens
+    /// this part of it too.
+    pub async fn for_resource(
+        &self,
+        access_token: &str,
+        resource: &str,
+    ) -> Result<Actor, AppError> {
+        self.actor(access_token, Some(resource)).await
+    }
+
+    async fn actor(&self, access_token: &str, resource: Option<&str>) -> Result<Actor, AppError> {
         match &self.0 {
             Tokens::Own {
                 access_tokens,
                 revoked,
                 clock,
+                apps,
+                features,
             } => {
                 let claims = access_tokens
                     .read(access_token)
                     .ok_or(IdentityError::InvalidToken)?;
+                // An app never gets a token for the whole API. Should one
+                // ever be signed, it opens nothing all the same.
+                let app_is_out = claims
+                    .app
+                    .as_ref()
+                    .is_some_and(|app| resource.is_none() || !apps.allow(app));
                 // A longer life than any setting allows would outlast its
                 // revocation, which is kept for that long and no longer.
-                if claims.expires_at <= clock.now()
+                if claims.resource.as_deref() != resource
+                    || app_is_out
+                    || claims.expires_at <= clock.now()
                     || claims.expires_at - claims.issued_at > MAX_ACCESS_TOKEN_TTL
                     || revoked
                         .is_revoked(claims.subject.id(), claims.session, claims.issued_at)
@@ -75,10 +124,14 @@ impl Authenticate {
                 {
                     return Err(IdentityError::InvalidToken.into());
                 }
-                Ok(match claims.subject {
+                let caller = match claims.subject {
                     Subject::User(id) => Actor::user(id),
                     Subject::ServiceAccount(id) => Actor::service_account(id),
-                })
+                };
+                if claims.app.is_some() && !features.is_on(&caller, CONNECTED_APPS).await {
+                    return Err(IdentityError::InvalidToken.into());
+                }
+                Ok(caller)
             }
             Tokens::Provider(provider) => Ok(Actor::user(provider.user_id(access_token).await?)),
         }
@@ -87,11 +140,16 @@ impl Authenticate {
 
 #[cfg(test)]
 mod tests {
-    use identity_domain::{AccessClaims, Subject};
-    use kernel::{ErrorKind, TimeDelta};
+    use async_trait::async_trait;
+    use identity_domain::{AccessClaims, AllowedApps, AppAddress};
+    use kernel::{ErrorKind, Feature, TimeDelta, testing::FakeFeatures};
     use uuid::Uuid;
 
-    use crate::testing::Harness;
+    use super::*;
+    use crate::{
+        AppSignInSettings,
+        testing::{APP, Harness, ISSUER, OTHER_RESOURCE, RESOURCE, app_settings},
+    };
 
     #[tokio::test]
     async fn the_actor_is_the_signed_in_user() {
@@ -171,6 +229,8 @@ mod tests {
         let token = harness.sign(&AccessClaims {
             subject: Subject::User(user),
             session: None,
+            resource: None,
+            app: None,
             issued_at: harness.now(),
             expires_at: harness.now() + TimeDelta::minutes(15),
         });
@@ -188,6 +248,8 @@ mod tests {
         let claims = |lifetime| AccessClaims {
             subject: Subject::User(Uuid::now_v7()),
             session: None,
+            resource: None,
+            app: None,
             issued_at: harness.now(),
             expires_at: harness.now() + lifetime,
         };
@@ -203,5 +265,173 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), "identity.invalid_token");
+    }
+
+    /// Each part of the API takes the tokens that are for it alone, so that
+    /// none can be carried from one to another.
+    #[tokio::test]
+    async fn a_token_opens_what_it_is_for_and_nothing_else() {
+        let harness = Harness::new();
+        let user = Uuid::now_v7();
+        let token_for = |resource: Option<&str>| {
+            harness.sign(&AccessClaims {
+                subject: Subject::User(user),
+                session: None,
+                resource: resource.map(str::to_owned),
+                app: None,
+                issued_at: harness.now(),
+                expires_at: harness.now() + TimeDelta::minutes(15),
+            })
+        };
+        let all = [None, Some(RESOURCE), Some(OTHER_RESOURCE)];
+
+        for token_is_for in all {
+            let token = token_for(token_is_for);
+            for asked_at in all {
+                let authenticate = &harness.use_cases.authenticate;
+                let actor = match asked_at {
+                    None => authenticate.execute(&token).await,
+                    Some(resource) => authenticate.for_resource(&token, resource).await,
+                };
+                let opened = actor.map(|actor| actor.user_id());
+                if token_is_for == asked_at {
+                    assert_eq!(opened.unwrap(), Some(user));
+                } else {
+                    let refused = opened.expect_err("for something else");
+                    assert_eq!(refused.code(), "identity.invalid_token");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_apps_tokens_stop_as_soon_as_the_settings_name_it_no_more() {
+        let harness = Harness::new();
+        harness.sign_up("ada@example.com").await;
+        let app = harness.connected("ada@example.com").await;
+        let opens = async |apps: &AppSettings| {
+            let authenticate = harness.letting_in(apps).authenticate;
+            let actor = authenticate.for_resource(&app.access_token, RESOURCE).await;
+            actor.is_ok()
+        };
+
+        assert!(opens(&app_settings()).await);
+        let without_its_host = AppSettings {
+            sign_in: Some(AppSignInSettings {
+                issuer: ISSUER.to_owned(),
+                allowed: AllowedApps::parse(&["chatgpt.com"]).unwrap(),
+            }),
+            ..app_settings()
+        };
+        assert!(!opens(&without_its_host).await);
+        let off = AppSettings {
+            sign_in: None,
+            ..app_settings()
+        };
+        assert!(!opens(&off).await);
+    }
+
+    #[tokio::test]
+    async fn an_apps_token_opens_nothing_while_the_feature_is_off_for_its_user() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await.user_id;
+        let app = harness.connected("ada@example.com").await;
+
+        for (features, opens) in [
+            (FakeFeatures::on(&[CONNECTED_APPS]), true),
+            (FakeFeatures::on_for(ada, &[CONNECTED_APPS]), true),
+            (
+                FakeFeatures::on_for(Uuid::now_v7(), &[CONNECTED_APPS]),
+                false,
+            ),
+            (FakeFeatures::off(), false),
+        ] {
+            let authenticate = harness.with_features(features).authenticate;
+            let actor = authenticate.for_resource(&app.access_token, RESOURCE).await;
+            let actor = actor.map(|actor| actor.user_id());
+            if opens {
+                assert_eq!(actor.unwrap(), Some(ada));
+            } else {
+                assert_eq!(actor.unwrap_err().code(), "identity.invalid_token");
+            }
+        }
+    }
+
+    /// Feature flags that must not be asked: each look is a query.
+    struct Unasked;
+
+    #[async_trait]
+    impl FeatureFlags for Unasked {
+        async fn is_on(&self, _: &Actor, feature: Feature) -> bool {
+            unreachable!("{feature} was asked for")
+        }
+
+        async fn is_on_for_anyone(&self, feature: Feature) -> bool {
+            unreachable!("{feature} was asked for")
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_apps_token_costs_a_look_at_the_feature() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await;
+        let robot = Uuid::now_v7();
+        let robots = harness.sign(&AccessClaims {
+            subject: Subject::ServiceAccount(robot),
+            session: None,
+            resource: Some(RESOURCE.to_owned()),
+            app: None,
+            issued_at: harness.now(),
+            expires_at: harness.now() + TimeDelta::minutes(15),
+        });
+        let ports = IdentityPorts {
+            features: Arc::new(Unasked),
+            ..harness.ports()
+        };
+        let authenticate = Authenticate::new(&ports, &app_settings());
+
+        let person = authenticate.execute(&ada.access_token).await.unwrap();
+        let program = authenticate.for_resource(&robots, RESOURCE).await.unwrap();
+
+        assert_eq!(person.user_id(), Some(ada.user_id));
+        assert_eq!(program.service_account_id(), Some(robot));
+    }
+
+    /// Reads the same claims from whatever token it is given.
+    struct Says(AccessClaims);
+
+    impl AccessTokens for Says {
+        fn sign(&self, _: &AccessClaims) -> Result<String, AppError> {
+            unreachable!("nothing is signed")
+        }
+
+        fn read(&self, _: &str) -> Option<AccessClaims> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// None is ever signed: an app that had one would have all of the API.
+    #[tokio::test]
+    async fn an_apps_token_that_names_no_part_of_the_api_opens_nothing() {
+        let harness = Harness::new();
+        let claims = |app| AccessClaims {
+            subject: Subject::User(Uuid::now_v7()),
+            session: None,
+            resource: None,
+            app,
+            issued_at: harness.now(),
+            expires_at: harness.now() + TimeDelta::minutes(15),
+        };
+        let opens = async |claims| {
+            let ports = IdentityPorts {
+                access_tokens: Arc::new(Says(claims)),
+                ..harness.ports()
+            };
+            let authenticate = Authenticate::new(&ports, &app_settings());
+            authenticate.execute("a token").await.is_ok()
+        };
+
+        assert!(opens(claims(None)).await);
+        assert!(!opens(claims(Some(AppAddress::parse(APP).unwrap()))).await);
     }
 }

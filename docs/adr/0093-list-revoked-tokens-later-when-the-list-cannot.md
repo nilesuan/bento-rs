@@ -6,6 +6,7 @@
 - Amended by [0084](0084-limit-requests-to-every-route.md): the 5 seconds that listing ten sessions takes at most, and the 50 that a job's 100 take, are limits of their own, since a command may wait for its place first
 - Amended by [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md): signing out of every other session lists its sessions so too, those that had ended before it included, and queues jobs for those as well, each unique by the sessions that it lists
 - Amended by [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): changing one's password while signed in lists its sessions so too, and queues its job for all of them, as a password reset does
+- Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): disconnecting an app lists its session so too
 
 ## Context
 

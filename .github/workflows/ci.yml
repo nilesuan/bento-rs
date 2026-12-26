@@ -31,11 +31,6 @@ jobs:
   pull-request:
     name: Pull request checks
     uses: ./.github/workflows/pull-request.yml # zizmor: ignore[self-repository] the reason is above `commit`
-    # A called workflow's jobs get no more than its call grants, and the
-    # Fuzzing job reads the corpus that fuzz.yml keeps (ADR 0062).
-    permissions:
-      contents: read
-      actions: read
     with:
       all: true
 

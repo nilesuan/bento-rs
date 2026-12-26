@@ -21,6 +21,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::{
+    connected_apps::{apps_of, connect},
     jobs::doomed,
     openapi::{document, operations},
     service_accounts::signed_in,
@@ -31,7 +32,8 @@ use crate::{
 /// that they ask for. A route that asks for two has a row for each.
 ///
 /// `<order>` and the like stand for the ids of what [`World`] holds, and
-/// `<password>` for the one that every caller has.
+/// `<password>` for the one that every caller has, `<caller>` for the email
+/// of whoever sends the request.
 #[derive(Clone, Copy)]
 struct Ask {
     action: &'static str,
@@ -533,6 +535,35 @@ const ASKS: &[Ask] = &[
     )
     .with_body(r#"{ "currentPassword": "<password>", "newPassword": "<new password>" }"#)
     .allowed_to_all_by("IdentityUserSelfService"),
+    // Not of the caller, but of the person whose password it sends, here its
+    // own. REST only, since it takes the query that the app opened the page
+    // with.
+    rest_only(
+        "identity:ConnectApp",
+        "identity:connected-app/*",
+        Denied,
+        "POST /api/v1/auth/authorize?response_type=code&code_challenge_method=S256\
+         &client_id=https%3A%2F%2Fclaude.ai%2Foauth%2Fclient\
+         &redirect_uri=https%3A%2F%2Fclaude.ai%2Fcallback\
+         &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM\
+         &resource=https%3A%2F%2Fapi.example.com%2Fmcp",
+    )
+    .with_body(r#"{ "email": "<caller>", "password": "correct horse battery staple" }"#)
+    .allowed_to_all_by("IdentityConnectedApps"),
+    ask(
+        "identity:ListConnectedApps",
+        "identity:connected-app/*",
+        Denied,
+        "GET /api/v1/auth/connected-apps?userId=<owner>",
+        r#"{ connectedApps(userId: "<owner>") { nodes { host } } }"#,
+    ),
+    ask(
+        "identity:DisconnectApp",
+        "identity:connected-app/<app>",
+        HiddenUnlessReadable("identity.unknown_connected_app"),
+        "DELETE /api/v1/auth/connected-apps/<app>",
+        r#"mutation { disconnectApp(id: "<app>") }"#,
+    ),
     // jobs
     ask(
         "jobs:ListDeadJobs",
@@ -716,7 +747,13 @@ const ASK_FOR_NOTHING: &[(&str, Option<&str>, &str)] = &[
     (
         "POST /api/v1/auth/token",
         None,
-        "proves which service account the caller is with a client secret",
+        "proves which service account the caller is with a client secret, or which app that a \
+         person let in, with a code or a refresh token",
+    ),
+    (
+        "GET /api/v1/auth/authorize",
+        None,
+        "says which app asks a person for their account, before they sign in",
     ),
 ];
 
@@ -763,6 +800,10 @@ const STATE: &[&str] = &[
     "/api/v1/service-accounts/<robot>/roles",
     "/api/v1/service-accounts/<robot>/policies",
     "/api/v1/service-accounts/<robot>/secrets",
+    "/api/v1/auth/connected-apps?userId=<owner>",
+    "/api/v1/auth/connected-apps?userId=<plain>",
+    "/api/v1/auth/connected-apps?userId=<broad>",
+    "/api/v1/auth/connected-apps?userId=<allowed>",
     "/api/v1/features",
     "/api/v1/files?ownerId=<owner>",
     "/api/v1/files?ownerId=<plain>",
@@ -781,7 +822,7 @@ const STATE: &[&str] = &[
 struct World {
     app: TestApp,
     admin: TestUser,
-    /// Has the order and the file.
+    /// Has the order and the file, and let an app in.
     owner: TestUser,
     /// A service account, signed in.
     robot: TestUser,
@@ -799,7 +840,7 @@ struct World {
 
 impl World {
     async fn new(ask: &Ask) -> Self {
-        let app = TestApp::in_memory().await;
+        let app = TestApp::with_apps().await;
         let admin = app.admin("admin@example.com").await;
         let owner = app.sign_up("owner@example.com").await;
         let plain = app.sign_up("plain@example.com").await;
@@ -810,6 +851,9 @@ impl World {
         let order = app.seed_order(&owner, 1250).await.to_string();
         let files = "/api/v1/files?name=notes.txt";
         let file = id(app.upload_as(&owner, files, None, b"Notes.").await);
+        connect(&app, &owner).await;
+        let connected = apps_of(&app, &owner).await[0]["id"].clone();
+        let connected = connected.as_str().expect("an id").to_owned();
         let robots = "/api/v1/service-accounts";
         let robot = json!({ "name": "robot" });
         let robot = id(app.post_as(&admin, robots, robot).await);
@@ -827,6 +871,7 @@ impl World {
             ("<allowed>", allowed.id.clone()),
             ("<order>", order),
             ("<file>", file),
+            ("<app>", connected),
             ("<secret>", id(secret)),
             ("<job>", job),
             // For a policy: any id, which is 36 characters long, and no `*`.
@@ -923,7 +968,8 @@ impl World {
             headers.push((header::CONTENT_TYPE, "application/json".to_owned()));
         }
         let method = Method::from_bytes(method.as_bytes()).expect("a method");
-        let body = Body::from(self.fill(body.unwrap_or_default()));
+        let body = body.unwrap_or_default().replace("<caller>", &user.email);
+        let body = Body::from(self.fill(&body));
         let response = self.app.send_raw(method, path, body, &headers).await;
         // A file's content is not JSON: `null` stands for it.
         let body: Value = serde_json::from_slice(&response.body).unwrap_or_default();

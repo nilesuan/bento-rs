@@ -54,7 +54,9 @@ base64.workspace = true
 http-body-util = { workspace = true, features = ["channel"] }
 opentelemetry.workspace = true
 serde_json.workspace = true
-# The hash of GraphiQL's own script, which its page's policy must name.
+# The query that an app opens the page with where a person lets it in.
+serde_urlencoded.workspace = true
+# The hashes of the pages' own scripts, which their policies must name.
 sha2.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true

@@ -21,6 +21,7 @@
 | [guides/change-the-default-policies.md](guides/change-the-default-policies.md) | see what users may do by default, and change it, for everyone, for a group or for one user |
 | [guides/use-an-identity-provider.md](guides/use-an-identity-provider.md) | let Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak keep the accounts, and get single sign-on (SSO) with it |
 | [guides/call-the-api-from-another-service.md](guides/call-the-api-from-another-service.md) | let a program call the API as a service account, and rotate its secrets |
+| [guides/let-people-connect-apps.md](guides/let-people-connect-apps.md) | let people connect an app that acts for them, such as an AI assistant, and see what they connected, and end it |
 | [guides/send-email.md](guides/send-email.md) | send email over SMTP or through a provider's API |
 | [guides/observability.md](guides/observability.md) | send traces, metrics, logs and errors to a backend |
 | [adr/](adr/) | learn why things are the way they are, and record new decisions |
