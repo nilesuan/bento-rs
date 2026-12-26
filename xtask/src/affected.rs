@@ -693,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn how_the_template_is_renamed_affects_everything() {
+    fn how_a_project_gets_its_name_affects_everything() {
         // It is xtask's code, but it writes the renamed copy of every
         // package that Format and lint compiles.
         let affected = changing(&["xtask/src/rename.rs"]);

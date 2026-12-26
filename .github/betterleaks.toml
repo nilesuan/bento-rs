@@ -11,10 +11,10 @@ useDefault = true
 
 # The development services' credentials, `bento`, in docker-compose.yml,
 # .env.example and the commands that test against them, and the placeholders
-# that docs and tests write in a URL's password. `b[e]nto` matches the
-# template's own credentials: `cargo xtask rename` rewrites the plain value
-# beside it to a project's name, and leaves this one, which a project made
-# from the template still needs for the template's first commit.
+# that docs and tests write in a URL's password. `b[e]nto` matches Bento's
+# own credentials: `cargo xtask rename` rewrites the plain value beside it to
+# a project's name, and leaves this one, which the project still needs for its
+# first commit, the copy of Bento's repository that it starts as.
 [[allowlists]]
 description = "Development credentials and placeholders in URLs"
 targetRules = ["generic-credential-uri"]

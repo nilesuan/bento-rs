@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <b>A Rust API boilerplate: a modular monolith that serves REST and GraphQL from one binary.</b><br>
+  <b>A framework for Rust APIs: plug in your modules, and one binary serves them over REST and GraphQL.</b><br>
   Accounts, access policies, feature flags, email, files, background jobs and an audit log come ready to use.<br>
   You bring the main dish.
 </p>
@@ -29,7 +29,24 @@
 
 Every API needs the same things before its first real feature: sign-in, permissions, email, uploads, background work, migrations, logs, CI. Built by hand, they take days, and they come out different each time.
 
-Here they are packed already, the way a bento is: one box, separate compartments. Each module keeps its own code and its own data, and none depends on another, so you can open one, understand it and change it without spilling the rest.
+Bento brings them packed already: one box, separate compartments. Each module keeps its own code and its own data, and none depends on another, so you can open one, understand it and change it without spilling the rest.
+
+Your modules go in beside Bento's, with a line each:
+
+```rust
+pub fn program() -> Program {
+    Bento::new(Service {
+        name: "my-api",
+        version: env!("CARGO_PKG_VERSION"),
+        commit: commit(option_env!("GIT_COMMIT")),
+    })
+    .module(billing::Billing)
+    .module(shipping::Shipping)
+    .build()
+}
+```
+
+That is the whole program, but for the modules and the file that plugs each one in. The framework serves their routes and GraphQL fields, signs callers in, decides what each may do, runs the jobs, applies the migrations and reports what happens.
 
 ## What's in the box
 
@@ -159,7 +176,7 @@ curl localhost:8080/api/v1/orders -H "authorization: Bearer <accessToken>"
 
 ## Start a new project
 
-A project starts as a copy of this repository. [Make yours](docs/guides/new-project.md#1-create-the-repository), then give it your name, and its first module:
+Bento is not on crates.io yet ([the plan](docs/adr/0117-ship-bento-as-packages.md)), so a project starts as a copy of this repository, with the framework in it. [Make yours](docs/guides/new-project.md#1-create-the-repository), then give it your name, and its first module:
 
 ```sh
 cargo xtask rename my-api                          # the binary, the database, the docs and the links
@@ -167,9 +184,11 @@ cargo xtask new-module billing --entity invoice    # a module, from its table to
 cargo xtask new-use-case billing GetInvoice        # and one more thing that it can do
 ```
 
-What these write compiles, passes its tests and follows the rules, for you to make yours. [Start a new project](docs/guides/new-project.md) has every step, from removing `orders` to protecting your `main` branch.
+What these write compiles, passes its tests and follows the rules, for you to make yours. Your code goes in `modules/` and `server/`. Leave `framework/` and `shared/` as they are, and a later release is easier to take. [Start a new project](docs/guides/new-project.md) has every step, from removing `orders` to protecting your `main` branch.
 
 ## How it fits together
+
+What you build is a [modular monolith](docs/architecture.md#why-a-modular-monolith): one binary to deploy and watch, made of modules as separate as services would be. This is a module, cut open:
 
 <p align="center">
   <picture>
@@ -180,7 +199,7 @@ What these write compiles, passes its tests and follows the rules, for you to ma
 
 Each layer is a crate of its own, so the compiler keeps it in its place. The domain declares what it needs as traits, and the infrastructure answers them, which is why the tests can run in memory and why you can swap a database or a queue without touching a rule.
 
-Modules don't know each other either. When `orders` must know whether a customer exists, it declares a trait that asks, and [one file](server/src/orders.rs) answers it with `users`.
+Modules don't know each other either. When `orders` must know whether a customer exists, it declares a trait that asks, and [the file that plugs it in](server/src/orders.rs) answers it with `users`.
 
 To see it in code, follow an order: [the rule](modules/orders/domain/src/order.rs), [the use case](modules/orders/application/src/place_order.rs), [its REST route](modules/orders/api/src/rest.rs) and [its GraphQL field](modules/orders/api/src/graphql.rs). [Where things are](AGENTS.md#where-things-are) maps the folders, [the architecture](docs/architecture.md) explains the rest, and [the decision records](docs/adr/README.md) say why.
 
@@ -207,7 +226,7 @@ To see it in code, follow an order: [the rule](modules/orders/domain/src/order.r
 
 <img align="right" width="30%" src="docs/assets/crab.svg" alt="">
 
-Come and cook with us, whether you write the code yourself or with an agent. bento-rs is young, so what you add shapes what it becomes.
+Come and cook with us, whether you write the code yourself or with an agent. Bento is young, so what you add shapes what it becomes.
 
 - **New here?** Take a [good first issue](https://github.com/nilesuan/bento-rs/labels/good%20first%20issue). Each says what to change, where, and how you will know that it works.
 - **Something broke?** [Report it](https://github.com/nilesuan/bento-rs/issues/new?template=bug.yml).

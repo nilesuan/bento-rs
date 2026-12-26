@@ -1,6 +1,6 @@
 # What is included
 
-What a project made from bento-rs starts with, in more detail than the [README](../README.md). [The architecture](architecture.md) explains how each part works, and lists [what is not included](architecture.md#not-included-yet).
+What a project built on Bento starts with, in more detail than the [README](../README.md). [The architecture](architecture.md) explains how each part works, and lists [what is not included](architecture.md#not-included-yet).
 
 ## The design
 
