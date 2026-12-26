@@ -2336,6 +2336,10 @@ jobs:
             problems(PATH, &format!("\u{feff}{SOUND}")),
             Vec::<String>::new()
         );
+        // The check refuses such a line wherever it is, as in a script, since
+        // it cannot tell where a value ends before it reads the file.
+        let script = "jobs:\n  build:\n    steps:\n      - run: |\n          echo\u{a0}done\n";
+        assert_eq!(problems(PATH, script), refused(5, "00A0"));
     }
 
     /// The names of repositories and images, commits and digests are ASCII,
@@ -2384,6 +2388,11 @@ jobs:
         ] {
             assert_eq!(problems(PATH, &step(path)), Vec::<String>::new(), "{path}");
         }
+        // A comment is no part of the reference.
+        let commented = step(&format!(
+            "actions/checkout@{commit} # v7.0.1, \u{e9}t\u{e9}"
+        ));
+        assert_eq!(problems(PATH, &commented), Vec::<String>::new());
     }
 
     /// Some YAML readers, libyaml's family among them, read the lines of a
