@@ -225,6 +225,9 @@ redis = { version = "1.8.3", default-features = false, features = [
     "tokio-rustls-comp",
     "tls-rustls-webpki-roots",
 ] }
+# Asks the kernel whether it has room for more of an answer (`poll`), which
+# neither tokio nor socket2 does.
+rustix = { version = "1.1.7", features = ["event"] }
 # Only to choose rustls's crypto provider at startup, in
 # framework/src/commands.rs.
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }

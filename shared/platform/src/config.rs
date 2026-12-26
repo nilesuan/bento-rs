@@ -145,8 +145,9 @@ pub struct HttpConfig {
     /// How long `serve` waits for a client that takes nothing of its answer
     /// before it closes the connection (`APP_WRITE_TIMEOUT_SECS`, 60 by
     /// default; `0` turns it off). A client that reads slowly is served to
-    /// the end, however long that takes, if it takes about 200 KB in that
-    /// time, or about 2 MiB once it has read fast ([ADR 0147]).
+    /// the end, however long that takes, if it takes 256 KiB in that time,
+    /// or about 2 MiB once it has read fast ([ADR 0147]). It is also how long
+    /// a client has to take the end of its last answer.
     ///
     /// [ADR 0147]: ../../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
     pub write_timeout: Option<Duration>,
@@ -155,7 +156,10 @@ pub struct HttpConfig {
     /// stops accepting new ones until one ends, so a flood of slow or idle
     /// connections cannot exhaust the process's memory or file descriptors.
     /// A deployment facing the internet without a proxy that limits
-    /// connections may need a higher value.
+    /// connections may need a higher value, and 0.25 MiB of memory for each,
+    /// the most that the kernel holds of one's answers ([ADR 0152]).
+    ///
+    /// [ADR 0152]: ../../../docs/adr/0152-count-a-connection-until-its-client-has-its-answers.md
     pub max_connections: NonZeroUsize,
     /// How long `serve` goes on serving after it is told to stop,
     /// while `/health/ready` answers 503, so that load balancers stop
