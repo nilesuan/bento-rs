@@ -80,7 +80,7 @@ mod tests {
         handler.handle(&run).await.unwrap();
         handler.handle(&run).await.unwrap();
 
-        assert_eq!(blobs.get(file.blob_key()).await.unwrap(), None);
+        assert!(blobs.get(file.blob_key()).await.unwrap().is_none());
     }
 
     #[tokio::test]

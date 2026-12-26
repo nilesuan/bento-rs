@@ -1903,9 +1903,11 @@ name = "files-domain"
 version = "0.3.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "kernel",
  "proptest",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 
@@ -1914,13 +1916,16 @@ name = "files-infrastructure"
 version = "0.3.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "files-domain",
+ "futures-util",
  "kernel",
  "object_store",
  "platform",
  "sqlx",
  "tempfile",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

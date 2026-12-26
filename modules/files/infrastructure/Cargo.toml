@@ -13,9 +13,12 @@ kernel.workspace = true
 platform.workspace = true
 files-domain.workspace = true
 async-trait.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
 object_store.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["fs"] }
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

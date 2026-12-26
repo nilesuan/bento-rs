@@ -83,7 +83,9 @@ impl UploadFile {
             .authorize(actor, &on_file(UPLOAD_FILE, &file))
             .await?;
 
-        self.blobs.put(file.blob_key(), input.content).await?;
+        self.blobs
+            .put(file.blob_key(), input.content.into())
+            .await?;
         if let Err(err) = self.files.insert(&file).await {
             if FileInsertNotSaved::is_reported_by(&err) {
                 if let Err(cleanup) = self.blobs.delete(file.blob_key()).await {
@@ -128,7 +130,7 @@ mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use files_domain::{BlobKey, FileId, authorization::SIZE};
+    use files_domain::{BlobKey, Content, FileId, authorization::SIZE};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use kernel::{
         Change, Page, PageRequest,
@@ -137,7 +139,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::testing::{clock, user};
+    use crate::testing::{clock, stored_content, user};
 
     fn input(content_type: Option<&str>) -> UploadFileInput {
         UploadFileInput {
@@ -182,10 +184,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            blobs.get(stored.blob_key()).await.unwrap(),
-            Some(b"hello".to_vec())
-        );
+        assert_eq!(stored_content(&blobs, &stored).await, b"hello");
         assert_eq!(authorizer.asked(), [on_file(UPLOAD_FILE, &stored)]);
         assert_eq!(
             authorizer.asked()[0].values(SIZE),
@@ -328,12 +327,12 @@ mod tests {
 
     #[async_trait]
     impl BlobStore for CannotRemove {
-        async fn put(&self, key: &BlobKey, _: Vec<u8>) -> Result<(), AppError> {
+        async fn put(&self, key: &BlobKey, _: Content) -> Result<(), AppError> {
             self.keys.lock().unwrap().push(key.to_string());
             Ok(())
         }
 
-        async fn get(&self, _: &BlobKey) -> Result<Option<Vec<u8>>, AppError> {
+        async fn get(&self, _: &BlobKey) -> Result<Option<Content>, AppError> {
             Ok(None)
         }
 
@@ -395,9 +394,6 @@ mod tests {
             .unwrap()
             .into_items();
         assert_eq!(records.len(), 1);
-        assert_eq!(
-            blobs.get(records[0].blob_key()).await.unwrap(),
-            Some(b"hello".to_vec())
-        );
+        assert_eq!(stored_content(&blobs, &records[0]).await, b"hello");
     }
 }

@@ -24,6 +24,14 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
 ### Changed
 
+- **A file store takes and gives a content in pieces** (#57, [ADR 0148](docs/adr/0148-take-and-give-a-files-content-in-pieces.md), which amends [ADR 0011](docs/adr/0011-file-storage.md)): `BlobStore::put` takes a `Content` and `get` returns one, which is a size that is known from the start, and the pieces as they come. Both held the whole content as a `Vec<u8>`. One that breaks off, or holds more or less than it said, is an error, and leaves what was there. The directory takes and gives each piece in turn, and S3 gets a content of more than 10 MiB in parts of 5. For clients, nothing changes yet, since the use cases still hold each file whole: the next changes of #57 end that.
+
+  **For a deployment with files in S3**, where `FILES_MAX_BYTES` is over 10 MiB: give the bucket a lifecycle rule with `AbortIncompleteMultipartUpload`, since S3 keeps, and charges for, the parts of an upload during which the server was killed, and have a VPC endpoint's policy, if there is one, allow `s3:AbortMultipartUpload`. S3 now has as long as it likes for a whole answer, and 30 seconds for its next bytes, where it had 30 seconds in all: `AWS_TIMEOUT` and `AWS_READ_TIMEOUT` set both.
+
+  **Breaking**, for a project with a file store of its own (`Bento::blob_store`): its `put` takes `content: Content`, and begins with `let content = content.collect().await?;` for the `Vec<u8>` that it had, and its `get` returns `Ok(Some(content.into()))`. `framework` gives it both types, `Content` and `Pieces`. A store that reads the pieces as they come holds less.
+
+  A project takes the files module whole, if it has changed nothing in it, with `bytes` in `INNER_CRATES`, in `xtask/src/architecture.rs`, whose tests now name `smallvec` where they named `bytes`, and what `framework/src/lib.rs` gives of the module, with the store in the tests of `commands.rs` beside it.
+
 - **SECURITY.md says what happens to a vulnerability now**: it is fixed at once and in public, then released, then published as an advisory, as has been done since 2026-12-23. It said that a vulnerability is fixed in private, and published once a release holds the fix. The new order suits a framework that nobody is known to run yet.
 
   A project keeps the old order once people run it: [make it yours](docs/guides/new-project.md#5-make-it-yours) says why.
