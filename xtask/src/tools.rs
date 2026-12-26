@@ -12,12 +12,23 @@
 //! `checksum` to nothing but `true`.
 //!
 //! The check reads the workflows line by line, as [`crate::fuzzing`] does,
-//! in the block style that [`crate::workflows`] requires where a job or a
-//! step may be: one key a line. It looks at each step whose `uses:` names
-//! the action, [`ACTION`], in any case, and reads its `with:` as a block
-//! mapping, one input a line. It refuses a `with:` written otherwise, as in
-//! flow style or as an alias, since it cannot read what that holds. What an
-//! `env:` gives the action is left to review.
+//! and skips the lines of each block scalar, such as a `run: |` script,
+//! which are text. It reads a key after its anchors, `&name`, plain or in
+//! quotes, and `uses:` and `with:` in any case. It looks at each step whose
+//! `uses:` names the action, [`ACTION`], in any case, and refuses what it
+//! does not read rather than guess:
+//!
+//! - any other line that names the action, and a `uses:` whose value may
+//!   name it but is not a scalar on its line, plain or in quotes, such as an
+//!   alias, a tag or an escape;
+//! - in such a step, a line that is not such a key, a second `with:`, and a
+//!   `with:` that is not a block mapping of one input a line, such as one in
+//!   flow style or an alias;
+//! - a `fallback` or a `checksum` whose value goes on to the next line, or
+//!   whose name is not in lower case, as the action declares it: the check
+//!   does not rely on how GitHub matches the names of inputs.
+//!
+//! What an `env:` gives the action is left to review.
 
 use std::path::Path;
 
@@ -43,43 +54,109 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let raw: Vec<&str> = text.lines().collect();
         let lines = fuzzing::significant(&raw);
-        for (at, key, value) in fuzzing::keys(&lines) {
-            let action = fuzzing::unquoted(value);
-            if key == "uses" && runs_the_action(action) {
-                found.extend(step(path, &lines, at, action));
+        for at in outside_block_scalars(&lines) {
+            let line = lines[at];
+            let uses = read(fuzzing::item(line.text))
+                .filter(|(key, _)| key.eq_ignore_ascii_case("uses"))
+                .map(|(_, value)| value);
+            match uses.map(names) {
+                Some(Some(true)) => found.extend(step(path, &lines, at)),
+                Some(Some(false)) => {}
+                Some(None) => found.push(format!(
+                    "{path}:{number}: the check cannot tell whether this `uses:` runs `{ACTION}`. \
+                     Write what it runs on the line of `uses:`, plain or in quotes, without an \
+                     alias, a tag or an escape (ADR 0156).",
+                    number = line.number,
+                )),
+                None if line.text.to_ascii_lowercase().contains(ACTION) => found.push(format!(
+                    "{path}:{number}: the line names `{ACTION}`, but not in a `uses:` that the \
+                     check reads. Name the action only in the `uses:` of a step, on its line: \
+                     `uses: {ACTION}@<commit>` (ADR 0156).",
+                    number = line.number,
+                )),
+                None => {}
             }
         }
     }
     found
 }
 
-/// Whether `action`, as a step's `uses:` names it, is [`ACTION`] at some
-/// version. GitHub reads the owner and the repository in any case.
-fn runs_the_action(action: &str) -> bool {
-    action
-        .to_ascii_lowercase()
-        .strip_prefix(ACTION)
-        .is_some_and(|version| version.starts_with('@'))
+/// Whether `value`, what follows a `uses:`, names [`ACTION`] at some
+/// version: `None` where the check cannot tell, since `value` is not a
+/// scalar that it reads, plain or in quotes, on the line.
+fn names(value: &str) -> Option<bool> {
+    let value = fuzzing::unquoted(without_anchors(value));
+    let read = !value.is_empty()
+        && !value.starts_with(['*', '!', '|', '>', '"', '\'', '&', '{', '['])
+        && !value.contains('\\');
+    if !read {
+        return None;
+    }
+    let value = value.trim().to_ascii_lowercase();
+    match value.strip_prefix(ACTION).map(|rest| rest.chars().next()) {
+        // GitHub reads the owner and the repository in any case.
+        Some(Some('@')) => Some(true),
+        // Another repository, whose name only starts with the action's.
+        Some(Some(next)) if next.is_ascii_alphanumeric() || matches!(next, '-' | '_' | '.') => {
+            Some(false)
+        }
+        // No version, or a path in the action's repository.
+        Some(_) => None,
+        None => Some(false),
+    }
 }
 
-/// What is wrong with the step whose `uses:`, on line `at`, names `action`.
-fn step(path: &str, lines: &[Line], at: usize, action: &str) -> Vec<String> {
+/// What is wrong with the step whose `uses:`, on line `at`, names the
+/// action.
+fn step(path: &str, lines: &[Line], at: usize) -> Vec<String> {
     let uses = lines[at];
+    let action = read(fuzzing::item(uses.text)).map_or("", |(_, value)| value);
+    let action = fuzzing::unquoted(without_anchors(action));
     let Some(dash) = fuzzing::step_start(lines, at) else {
         return vec![format!(
             "{path}:{number}: the check cannot find the step that this `uses:` is part of. Write \
-             the step as a block mapping, one key a line, under `- `.",
+             the step as a block mapping, one key a line, under `- ` (ADR 0156).",
             number = uses.number,
         )];
     };
+    // The step's keys, which are where those of the line `- …` are.
     let column = fuzzing::key_column(lines[dash]);
     let mut keys = vec![dash];
     keys.extend(fuzzing::keys_at(lines, dash + 1, column));
-    let Some(with) = fuzzing::key(lines, &keys, "with") else {
-        return vec![no_fallback(path, uses.number, action)];
+    let mut withs = Vec::new();
+    for &key in &keys {
+        // The line `- …` holds the step's first key; any other that starts
+        // an item holds none.
+        let text = if key == dash {
+            fuzzing::item(lines[key].text)
+        } else {
+            lines[key].text
+        };
+        match read(text) {
+            Some((name, value)) if name.eq_ignore_ascii_case("with") => withs.push((key, value)),
+            Some(_) => {}
+            None => {
+                return vec![format!(
+                    "{path}:{number}: the check does not read this line of a step that runs \
+                     `{ACTION}`. Write each key of the step on a line of its own, as `name: \
+                     value`, the name plain or in quotes (ADR 0156).",
+                    number = lines[key].number,
+                )];
+            }
+        }
+    }
+    let (with, given) = match withs[..] {
+        [] => return vec![no_fallback(path, uses.number, action)],
+        [with] => with,
+        [_, (second, _), ..] => {
+            return vec![format!(
+                "{path}:{number}: the step has a second `with:`. Give it one, as a block \
+                 mapping, one input a line, `fallback: none` among them (ADR 0156).",
+                number = lines[second].number,
+            )];
+        }
     };
-    let (_, given) = fuzzing::entry(fuzzing::item(lines[with].text)).unwrap_or_default();
-    if !given.is_empty() {
+    if !without_anchors(given).is_empty() {
         return vec![format!(
             "{path}:{number}: the step's `with:` is `{given}`, which the check does not read. \
              Write it as a block mapping, one input a line, `fallback: none` among them (ADR \
@@ -87,19 +164,67 @@ fn step(path: &str, lines: &[Line], at: usize, action: &str) -> Vec<String> {
             number = lines[with].number,
         )];
     }
-    // Each input: the number of its line, its name and its value, as written.
-    let inputs: Vec<(usize, &str, &str)> = fuzzing::below(lines, with)
-        .into_iter()
-        .filter_map(|at| {
-            fuzzing::entry(lines[at].text).map(|(name, value)| (lines[at].number, name, value))
-        })
-        .collect();
+    // The lines of the `with:`: those below it, up to the step's next key.
+    let end = (with + 1..lines.len())
+        .find(|&next| lines[next].indent <= column)
+        .unwrap_or(lines.len());
+    let Some(first) = lines.get(with + 1..end).and_then(<[Line]>::first) else {
+        return vec![no_fallback(path, uses.number, action)];
+    };
     let mut found = Vec::new();
-    if !inputs.iter().any(|&(_, name, _)| name == "fallback") {
-        found.push(no_fallback(path, uses.number, action));
+    // Each input: the number of its line, its name and its value, as written.
+    let mut inputs = Vec::new();
+    // The name of the input on the lines above, and whether its value going
+    // on to the next line was refused yet.
+    let mut above: Option<(&str, bool)> = None;
+    for line in &lines[with + 1..end] {
+        if line.indent > first.indent {
+            if let Some((name, refused)) = above.as_mut()
+                && !*refused
+                && matters(name)
+            {
+                found.push(format!(
+                    "{path}:{number}: the value of `{name}` goes on to this line, which the check \
+                     does not read. Write `{name}` and its value on one line (ADR 0156).",
+                    number = line.number,
+                ));
+                *refused = true;
+            }
+            continue;
+        }
+        match read(line.text).filter(|_| line.indent == first.indent) {
+            Some((name, value)) => {
+                inputs.push((line.number, name, value));
+                above = Some((name, false));
+            }
+            None => {
+                found.push(format!(
+                    "{path}:{number}: the check does not read this line of the step's `with:`. \
+                     Write each input on a line of its own, as `name: value`, the name plain or \
+                     in quotes (ADR 0156).",
+                    number = line.number,
+                ));
+                above = None;
+            }
+        }
     }
-    for &(number, name, value) in &inputs {
-        if name == "fallback" && fuzzing::unquoted(value) != "none" {
+    let mut fallbacks = 0;
+    for (number, name, value) in inputs {
+        let lower = name.to_ascii_lowercase();
+        if !matters(&lower) {
+            continue;
+        }
+        if lower == "fallback" {
+            fallbacks += 1;
+        }
+        let read = fuzzing::unquoted(without_anchors(value));
+        if name != lower {
+            found.push(format!(
+                "{path}:{number}: the step's `with:` names the input `{name}`, which the action \
+                 calls `{lower}`. Write it `{lower}`, so that what the step gives the action does \
+                 not hang on how GitHub matches the names of inputs (ADR 0156)."
+            ));
+        } else if lower == "fallback" && read != "none" {
             found.push(format!(
                 "{path}:{number}: the step's `with:` sets `fallback: {value}`. Where the action's \
                  manifest, at the commit that the step names, holds no hash for the tool's \
@@ -107,8 +232,7 @@ fn step(path: &str, lines: &[Line], at: usize, action: &str) -> Vec<String> {
                  manifest checks, and the job still passes. Set `fallback: none`, so that the job \
                  fails instead (ADR 0156)."
             ));
-        }
-        if name == "checksum" && fuzzing::unquoted(value) != "true" {
+        } else if lower == "checksum" && read != "true" {
             found.push(format!(
                 "{path}:{number}: the step's `with:` sets `checksum: {value}`. Anything but \
                  `true`, the action's default, can turn off its check of the tool's release \
@@ -117,7 +241,16 @@ fn step(path: &str, lines: &[Line], at: usize, action: &str) -> Vec<String> {
             ));
         }
     }
+    if fallbacks == 0 {
+        found.push(no_fallback(path, uses.number, action));
+    }
     found
+}
+
+/// Whether the input `name` is one whose value the check reads: `fallback`
+/// or `checksum`, in any case.
+fn matters(name: &str) -> bool {
+    name.eq_ignore_ascii_case("fallback") || name.eq_ignore_ascii_case("checksum")
 }
 
 /// What to say of the step whose `uses:`, on line `number`, names `action`,
@@ -130,6 +263,53 @@ fn no_fallback(path: &str, number: usize, action: &str) -> String {
          job still passes. Give the step, at the indentation of its `uses:`:\n\nwith:\n  tool: \
          <tool>@<version>\n  fallback: none\n\nso that the job fails instead (ADR 0156)."
     )
+}
+
+/// The key of `text`, a line of a block mapping, and what follows its
+/// colon: the key after its anchors, if it is a name, plain or in quotes.
+fn read(text: &str) -> Option<(&str, &str)> {
+    fuzzing::entry(without_anchors(text))
+}
+
+/// `text` without the anchors, `&name`, that start it, and the blanks after
+/// each. YAML reads the node that follows an anchor as it reads one without.
+fn without_anchors(text: &str) -> &str {
+    let mut text = text;
+    while let Some(anchored) = text.strip_prefix('&') {
+        text = anchored
+            .find([' ', '\t'])
+            .map_or("", |end| anchored[end..].trim_start());
+    }
+    text
+}
+
+/// The index of each line of `lines` but those of a block scalar, such as a
+/// `run: |` script, which are text, whatever they hold.
+fn outside_block_scalars(lines: &[Line]) -> Vec<usize> {
+    let mut outside = Vec::new();
+    // The column that the lines of the block scalar above are indented
+    // further than.
+    let mut scalar = None;
+    for (at, line) in lines.iter().enumerate() {
+        if let Some(column) = scalar {
+            if line.indent > column {
+                continue;
+            }
+            scalar = None;
+        }
+        outside.push(at);
+        // A block scalar is a key's value, or an item, that starts with `|`
+        // or `>`, after its anchors.
+        let item = fuzzing::item(line.text);
+        let (value, column) = match read(item) {
+            Some((_, value)) => (value, fuzzing::key_column(*line)),
+            None => (item, line.indent),
+        };
+        if without_anchors(value).starts_with(['|', '>']) {
+            scalar = Some(column);
+        }
+    }
+    outside
 }
 
 #[cfg(test)]
@@ -253,21 +433,23 @@ mod tests {
 
     #[test]
     fn a_step_that_may_turn_the_checksum_off_is_refused() {
-        let found = check_one(&workflow(&install(&[
-            "tool: cargo-machete@0.10.1",
-            "checksum: false",
-            "fallback: none",
-        ])));
-        assert_eq!(
-            found,
-            vec![
-                ".github/workflows/commit.yml:10: the step's `with:` sets `checksum: false`. \
-                 Anything but `true`, the action's default, can turn off its check of the tool's \
-                 release against the hash that its manifest holds. Leave `checksum` out, or set it \
-                 to `true` (ADR 0156)."
-                    .to_owned()
-            ]
-        );
+        for value in ["false", "\"false\"", "${{ inputs.checksum }}", "yes"] {
+            let found = check_one(&workflow(&install(&[
+                "tool: cargo-machete@0.10.1",
+                &format!("checksum: {value}"),
+                "fallback: none",
+            ])));
+            assert_eq!(
+                found,
+                vec![format!(
+                    ".github/workflows/commit.yml:10: the step's `with:` sets `checksum: {value}`. \
+                     Anything but `true`, the action's default, can turn off its check of the \
+                     tool's release against the hash that its manifest holds. Leave `checksum` \
+                     out, or set it to `true` (ADR 0156)."
+                )],
+                "{value}"
+            );
+        }
     }
 
     #[test]
@@ -275,7 +457,8 @@ mod tests {
         for given in [
             "{tool: cargo-machete@0.10.1, fallback: none}",
             "*inputs",
-            "&inputs",
+            "&inputs {tool: cargo-machete@0.10.1, fallback: none}",
+            "|",
         ] {
             let text = workflow(&format!(
                 "      - uses: taiki-e/install-action@{COMMIT}\n        with: {given}\n"
@@ -290,6 +473,279 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn keys_after_an_anchor_are_read() {
+        let no_fallback = check_one(&workflow(&format!(
+            "      - &step uses: taiki-e/install-action@{COMMIT}\n        with:\n          \
+             tool: cargo-machete@0.10.1\n"
+        )));
+        assert_eq!(no_fallback.len(), 1, "{no_fallback:?}");
+        assert!(
+            no_fallback[0].starts_with(&format!(
+                ".github/workflows/commit.yml:7: the step runs `taiki-e/install-action@{COMMIT}` \
+                 without `fallback: none`."
+            )),
+            "{no_fallback:?}"
+        );
+
+        let checksum = check_one(&workflow(&install(&[
+            "tool: cargo-machete@0.10.1",
+            "fallback: none",
+            "&off checksum: false",
+        ])));
+        assert_eq!(checksum.len(), 1, "{checksum:?}");
+        assert!(
+            checksum[0].starts_with(
+                ".github/workflows/commit.yml:11: the step's `with:` sets `checksum: false`."
+            ),
+            "{checksum:?}"
+        );
+
+        for passes in [
+            workflow(&install(&[
+                "tool: cargo-machete@0.10.1",
+                "&none fallback: &n none",
+            ])),
+            workflow(&format!(
+                "      - uses: &action taiki-e/install-action@{COMMIT}\n        with: &inputs\n          \
+                 tool: cargo-machete@0.10.1\n          fallback: none\n"
+            )),
+        ] {
+            assert_eq!(check_one(&passes), Vec::<String>::new(), "{passes}");
+        }
+    }
+
+    #[test]
+    fn keys_in_another_case_are_read() {
+        let uses = check_one(&workflow(&format!(
+            "      - Uses: taiki-e/install-action@{COMMIT}\n        With:\n          \
+             tool: cargo-machete@0.10.1\n"
+        )));
+        assert_eq!(uses.len(), 1, "{uses:?}");
+        assert!(
+            uses[0].starts_with(".github/workflows/commit.yml:7: the step runs "),
+            "{uses:?}"
+        );
+
+        let with = workflow(&format!(
+            "      - USES: taiki-e/install-action@{COMMIT}\n        WITH:\n          \
+             tool: cargo-machete@0.10.1\n          fallback: none\n"
+        ));
+        assert_eq!(check_one(&with), Vec::<String>::new(), "{with}");
+
+        for (input, name) in [
+            ("CHECKSUM: false", "CHECKSUM"),
+            ("Checksum: true", "Checksum"),
+            ("Fallback: none", "Fallback"),
+        ] {
+            let found = check_one(&workflow(&install(&[
+                "tool: cargo-machete@0.10.1",
+                input,
+                if name.eq_ignore_ascii_case("fallback") {
+                    "tool-cache: true"
+                } else {
+                    "fallback: none"
+                },
+            ])));
+            let lower = name.to_ascii_lowercase();
+            assert_eq!(
+                found,
+                vec![format!(
+                    ".github/workflows/commit.yml:10: the step's `with:` names the input \
+                     `{name}`, which the action calls `{lower}`. Write it `{lower}`, so that what \
+                     the step gives the action does not hang on how GitHub matches the names of \
+                     inputs (ADR 0156)."
+                )],
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_goes_on_to_the_next_line_is_refused() {
+        for (inputs, wanted) in [
+            (
+                vec![
+                    "tool: cargo-machete@0.10.1",
+                    "fallback: none",
+                    "  cargo-binstall",
+                ],
+                vec![
+                    ".github/workflows/commit.yml:11: the value of `fallback` goes on to this \
+                     line, which the check does not read. Write `fallback` and its value on one \
+                     line (ADR 0156).",
+                ],
+            ),
+            (
+                vec!["fallback: none", "checksum: >-", "  true", "  false"],
+                vec![
+                    ".github/workflows/commit.yml:11: the value of `checksum` goes on to this \
+                     line, which the check does not read. Write `checksum` and its value on one \
+                     line (ADR 0156).",
+                    ".github/workflows/commit.yml:10: the step's `with:` sets `checksum: >-`. \
+                     Anything but `true`, the action's default, can turn off its check of the \
+                     tool's release against the hash that its manifest holds. Leave `checksum` \
+                     out, or set it to `true` (ADR 0156).",
+                ],
+            ),
+        ] {
+            let found = check_one(&workflow(&install(&inputs)));
+            assert_eq!(found, wanted, "{inputs:?}");
+        }
+
+        // The value of another input may go on: the check does not read it.
+        let tool = workflow(&install(&[
+            "tool: |",
+            "  cargo-machete@0.10.1",
+            "fallback: none",
+        ]));
+        assert_eq!(check_one(&tool), Vec::<String>::new(), "{tool}");
+    }
+
+    #[test]
+    fn a_step_that_the_check_does_not_read_is_refused() {
+        let unread_key = |number: usize| {
+            format!(
+                ".github/workflows/commit.yml:{number}: the check does not read this line of a \
+                 step that runs `taiki-e/install-action`. Write each key of the step on a line of \
+                 its own, as `name: value`, the name plain or in quotes (ADR 0156)."
+            )
+        };
+        for (step, wanted) in [
+            (
+                format!(
+                    "      - uses: taiki-e/install-action@{COMMIT}\n        ? with\n        : {{fallback: none}}\n"
+                ),
+                unread_key(8),
+            ),
+            (
+                format!(
+                    "      - uses: taiki-e/install-action@{COMMIT}\n        \"wi\\x74h\":\n          \
+                     fallback: none\n"
+                ),
+                unread_key(8),
+            ),
+            (
+                format!(
+                    "      - <<: *base\n        uses: taiki-e/install-action@{COMMIT}\n        \
+                     with:\n          fallback: none\n"
+                ),
+                unread_key(7),
+            ),
+            (
+                format!(
+                    "      - uses: taiki-e/install-action@{COMMIT}\n        env:\n        - with:\n            \
+                     fallback: none\n"
+                ),
+                unread_key(9),
+            ),
+            (
+                format!(
+                    "      - uses: taiki-e/install-action@{COMMIT}\n        with:\n          \
+                     fallback: none\n        With:\n          fallback: cargo-binstall\n"
+                ),
+                ".github/workflows/commit.yml:10: the step has a second `with:`. Give it one, as \
+                 a block mapping, one input a line, `fallback: none` among them (ADR 0156)."
+                    .to_owned(),
+            ),
+        ] {
+            let text = workflow(&step);
+            assert_eq!(check_one(&text), vec![wanted], "{text}");
+        }
+
+        let unread_input = |number: usize| {
+            format!(
+                ".github/workflows/commit.yml:{number}: the check does not read this line of the \
+                 step's `with:`. Write each input on a line of its own, as `name: value`, the \
+                 name plain or in quotes (ADR 0156)."
+            )
+        };
+        let merged = check_one(&workflow(&install(&["<<: *inputs", "fallback: none"])));
+        assert_eq!(merged, vec![unread_input(9)]);
+        let listed = check_one(&workflow(&install(&["- fallback: none"])));
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert_eq!(listed[0], unread_input(9));
+        let less = check_one(&workflow(&install(&[
+            "  tool: cargo-machete@0.10.1",
+            "fallback: none",
+        ])));
+        assert_eq!(less.len(), 2, "{less:?}");
+        assert_eq!(less[0], unread_input(10));
+    }
+
+    #[test]
+    fn lines_that_name_the_action_elsewhere_are_refused() {
+        let elsewhere = |number: usize| {
+            format!(
+                ".github/workflows/commit.yml:{number}: the line names \
+                 `taiki-e/install-action`, but not in a `uses:` that the check reads. Name the \
+                 action only in the `uses:` of a step, on its line: `uses: \
+                 taiki-e/install-action@<commit>` (ADR 0156)."
+            )
+        };
+        let unknown = |number: usize| {
+            format!(
+                ".github/workflows/commit.yml:{number}: the check cannot tell whether this \
+                 `uses:` runs `taiki-e/install-action`. Write what it runs on the line of `uses:`, \
+                 plain or in quotes, without an alias, a tag or an escape (ADR 0156)."
+            )
+        };
+        for (steps, wanted) in [
+            (
+                format!("      - uses:\n          taiki-e/install-action@{COMMIT}\n"),
+                vec![unknown(7), elsewhere(8)],
+            ),
+            (
+                format!(
+                    "      - {{uses: taiki-e/install-action@{COMMIT}, with: {{tool: cargo-machete}}}}\n"
+                ),
+                vec![elsewhere(7)],
+            ),
+            (
+                format!(
+                    "      - name: Install with taiki-e/install-action@v2\n        uses: \
+                     actions/checkout@{COMMIT}\n"
+                ),
+                vec![elsewhere(7)],
+            ),
+            ("      - uses: *install\n".to_owned(), vec![unknown(7)]),
+            (
+                format!("      - uses: !!str taiki-e/install-action@{COMMIT}\n"),
+                vec![unknown(7)],
+            ),
+            (
+                format!("      - uses: \"taiki-e/install-action\\x40{COMMIT}\"\n"),
+                vec![unknown(7)],
+            ),
+            (
+                format!("      - uses: taiki-e/install-action/tools@{COMMIT}\n"),
+                vec![unknown(7)],
+            ),
+            (
+                "      - uses: taiki-e/install-action\n".to_owned(),
+                vec![unknown(7)],
+            ),
+            (
+                format!("      - uses: |-\n          taiki-e/install-action@{COMMIT}\n"),
+                vec![unknown(7)],
+            ),
+        ] {
+            let text = workflow(&steps);
+            assert_eq!(check_one(&text), wanted, "{text}");
+        }
+    }
+
+    #[test]
+    fn block_scalars_are_text_after_an_anchor_and_as_items() {
+        let text = format!(
+            "name: Commit\non:\n  push:\n    branches:\n      - >-\n        \
+             taiki-e/install-action@{COMMIT}\njobs:\n  unused:\n    runs-on: ubuntu-latest\n    \
+             steps:\n      - run: &script |\n          uses: taiki-e/install-action@{COMMIT}\n      \
+             - run: echo\n        env:\n          NOTE: >\n            taiki-e/install-action@{COMMIT}\n"
+        );
+        assert_eq!(check_one(&text), Vec::<String>::new(), "{text}");
     }
 
     #[test]

@@ -120,8 +120,22 @@ pub fn problems(files: &[(String, String)]) -> Vec<String> {
         let raw: Vec<&str> = text.lines().collect();
         let lines = significant(&raw);
         let reviewed = runs_what_was_reviewed(&lines);
-        for (at, key, value) in keys(&lines) {
-            let line = &lines[at];
+        // The column of the key whose block scalar the lines below belong to,
+        // such as a `run: |` script: text, whatever they hold.
+        let mut scalar = None;
+        for (at, line) in lines.iter().enumerate() {
+            if let Some(column) = scalar {
+                if line.indent > column {
+                    continue;
+                }
+                scalar = None;
+            }
+            let Some((key, value)) = entry(item(line.text)) else {
+                continue;
+            };
+            if value.starts_with(['|', '>']) {
+                scalar = Some(key_column(*line));
+            }
             if key == SCRIPT {
                 match block(&raw, line, value, '|') {
                     Some(script) => scripts.push((path.clone(), line.number, script)),
@@ -323,7 +337,7 @@ fn runs_what_was_reviewed(lines: &[Line]) -> bool {
 }
 
 /// The line of the key `name`, if it is one of the keys on the lines `keys`.
-pub(crate) fn key(lines: &[Line], keys: &[usize], name: &str) -> Option<usize> {
+fn key(lines: &[Line], keys: &[usize], name: &str) -> Option<usize> {
     keys.iter()
         .copied()
         .find(|&at| entry(item(lines[at].text)).is_some_and(|(key, _)| key == name))
@@ -447,31 +461,6 @@ pub(crate) fn significant<'a>(raw: &[&'a str]) -> Vec<Line<'a>> {
         .collect()
 }
 
-/// Each line of `lines` that holds a key, but those of a block scalar, such
-/// as a `run: |` script, which are text, whatever they hold: the index of
-/// the line, its key, and what follows the key's colon.
-pub(crate) fn keys<'a>(lines: &[Line<'a>]) -> Vec<(usize, &'a str, &'a str)> {
-    let mut keys = Vec::new();
-    // The column of the key whose block scalar the lines below belong to.
-    let mut scalar = None;
-    for (at, line) in lines.iter().enumerate() {
-        if let Some(column) = scalar {
-            if line.indent > column {
-                continue;
-            }
-            scalar = None;
-        }
-        let Some((key, value)) = entry(item(line.text)) else {
-            continue;
-        };
-        if value.starts_with(['|', '>']) {
-            scalar = Some(key_column(*line));
-        }
-        keys.push((at, key, value));
-    }
-    keys
-}
-
 /// `text` without the `- ` that starts an item of a list, and the blanks
 /// after it.
 pub(crate) fn item(text: &str) -> &str {
@@ -538,7 +527,7 @@ pub(crate) fn keys_at(lines: &[Line], from: usize, column: usize) -> Vec<usize> 
 /// value of the key on line `at`: the lines below it, as far as they are
 /// indented further, at the indentation of the first. A list among the keys
 /// may be no further indented than they are: its items are none of them.
-pub(crate) fn below(lines: &[Line], at: usize) -> Vec<usize> {
+fn below(lines: &[Line], at: usize) -> Vec<usize> {
     let column = key_column(lines[at]);
     match lines.get(at + 1) {
         Some(&next) if next.indent > column => keys_at(lines, at + 1, next.indent)
