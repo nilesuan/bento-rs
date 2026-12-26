@@ -686,7 +686,8 @@ async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String
 /// same only if they hold the same key, written the same way, under the
 /// same id, whatever else they say about themselves: the same key written
 /// otherwise, such as in base64 with padding, says another. `None` for a
-/// key without an id, or of another type.
+/// key of another type, or without an id or one of those members, or where
+/// one of them is not a string.
 fn identity(key: &Value) -> Option<String> {
     let members: &[&str] = match key.get("kty")?.as_str()? {
         "RSA" => &["e", "kty", "n"],
@@ -1473,7 +1474,7 @@ mod tests {
         key
     }
 
-    /// A provider that still publishes a key that it signs with, the same
+    /// A provider that still publishes a key that it signed with, the same
     /// public key, written the same way, under the same id, but in a form
     /// that this server cannot read, has not withdrawn it: the key is kept.
     /// One that it withdrew meanwhile stops working: a token signed with it
@@ -1762,7 +1763,7 @@ mod tests {
             (json!({"use": "other"}), true),
             (json!({"key_ops": ["verify"]}), true),
             (json!({"key_ops": ["sign", "verify"]}), true),
-            // Not a list, nor a name: such a key cannot be read, and counts.
+            // A name, not a list: such a key cannot be read, and counts.
             (json!({"key_ops": "verify"}), true),
             (json!({"alg": 7}), true),
             (json!({"alg": "made-up"}), true),
