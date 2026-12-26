@@ -15,7 +15,7 @@ identity-domain.workspace = true
 argon2.workspace = true
 async-trait.workspace = true
 base64.workspace = true
-# Leaves out an identity provider's Ed25519 key that anyone can sign for.
+# Leaves out an identity provider's Ed25519 key of small order.
 ed25519-dalek.workspace = true
 jsonwebtoken.workspace = true
 # The list of revoked tokens, through platform's RedisCache.

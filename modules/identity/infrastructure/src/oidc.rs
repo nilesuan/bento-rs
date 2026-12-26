@@ -1479,6 +1479,25 @@ mod tests {
         assert_eq!(verify(&tokens, &tampered).await, None);
     }
 
+    /// A key that names its algorithm checks that one alone, though its
+    /// type checks others (ADR 0015): an RSA key that says PS256 refuses a
+    /// token signed with it for RS256.
+    #[tokio::test]
+    async fn a_key_that_names_its_algorithm_checks_that_one_alone() {
+        let provider = FakeProvider::start().await;
+        let mut for_ps256 = rsa_key(RS256_MODULUS);
+        for_ps256["alg"] = json!("PS256");
+        provider.publish(for_ps256);
+        let tokens = OidcTokens::discover(OidcSettings {
+            jwks_url: Some(provider.jwks_url()),
+            ..OidcSettings::new("https://issuer.example", AUDIENCE)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(verify(&tokens, &RS256_TOKEN.concat()).await, None);
+    }
+
     // The same claims, signed with a key of 2047 bits.
     const SHORT_KEY_TOKEN: &[&str] = &[
         "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJzYS1maXh0dXJlIn0.eyJpc3MiOiJodHRwczovL2lzc3",
@@ -1697,14 +1716,14 @@ mod tests {
     /// The JWT library checks an Ed25519 signature with ed25519-dalek's
     /// `verify`, which takes a key of small order: with the neutral point
     /// for R and zero for s, a signature that anyone can make holds for
-    /// every message where the key is the neutral point, written either of
-    /// the ways that it can be, and for one message in four where the key
-    /// is of order 4. So whoever sent such a token signed in as anyone that
+    /// every message where the key is the neutral point, here written two
+    /// of the four ways that ed25519-dalek reads it, and for one message in
+    /// four where the key is of order 4. So whoever sent such a token signed in as anyone that
     /// they named, where the provider published such a key. Neither is
     /// used now, nor a key that is not a point on the curve, which checks
     /// no signature; each fetch of the keys says so once for each (#433).
     #[tokio::test]
-    async fn uses_no_ed25519_key_that_anyone_can_sign_for() {
+    async fn uses_no_ed25519_key_of_small_order() {
         let (log, _logging) = logged();
         let mut neutral = [0; 32];
         neutral[0] = 1;

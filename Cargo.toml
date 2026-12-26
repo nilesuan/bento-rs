@@ -144,8 +144,9 @@ base64 = "0.22.1"
 bytes = "1.12.2"
 dotenvy = "0.15.7"
 # Reads an identity provider's Ed25519 keys before they are used, to leave
-# out one that anyone can sign for (#433): jsonwebtoken, which brings this
-# crate, checks signatures with any. Keep it at the version jsonwebtoken uses.
+# out one of small order, for which anyone can make a signature (#433):
+# jsonwebtoken, which brings this crate, checks signatures with any. Keep it
+# at the version that jsonwebtoken uses.
 ed25519-dalek = { version = "3.0.0", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 getrandom = "0.4.3"
