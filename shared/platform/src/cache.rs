@@ -2161,10 +2161,11 @@ pub(crate) mod tests {
     /// that thread busy. Each turn polls `work` once; the thread is then
     /// away for `busy`, as a flood's requests would keep it; and only then
     /// does the runtime run once: the tasks that are ready, such as those
-    /// that `work` spawned, then one look at the network and the timers.
-    /// What that look wakes runs at the next turn, after the next wait. A
-    /// command needs a few turns there: one to be sent, others for its
-    /// answer to be read, and to reach who asked.
+    /// that `work` spawned, up to its event interval, 61 by default; then
+    /// one look at the network and the timers. Tasks woken by that look run
+    /// at the next turn, after the next wait. A command needs a few turns
+    /// there: one to be sent, others for its answer to be read, and to
+    /// reach who asked.
     ///
     /// The thread waits between turns, outside the runtime. That holds up
     /// everything on it as a flood would, and blocks no async code. A wake
