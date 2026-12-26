@@ -1194,6 +1194,7 @@ pub(crate) mod tests {
         net::{Ipv4Addr, TcpListener, TcpStream},
         pin::pin,
         sync::{LazyLock, atomic::AtomicUsize},
+        task::Poll,
     };
 
     use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer};
@@ -2156,44 +2157,50 @@ pub(crate) mod tests {
         (listener, format!("redis://{address}"))
     }
 
-    /// Keeps this thread at work for `time`, as a request keeps a thread of
-    /// the runtime that serves requests: nothing else on that runtime runs
-    /// until it ends, though the machine's other threads do. It works, as a
-    /// flood does, rather than sleeps: scanners count a sleep in async code
-    /// as a bug, and one here would be a false alarm.
-    pub(crate) fn work_for(time: Duration) {
-        let until = Instant::now() + time;
-        while Instant::now() < until {
-            std::thread::yield_now();
-        }
-    }
-
-    /// What `work` returns on a runtime of one thread that a flood keeps
-    /// busy: before each of its turns, everything else on it waits for as
-    /// long as an answer may take. A command needs a few turns there: one to
-    /// be sent, others for its answer to be read, and to reach who asked.
-    pub(crate) async fn on_a_busy_runtime<T>(work: impl Future<Output = T>) -> T {
-        let flood = async {
-            loop {
-                work_for(RedisCache::TIMEOUT);
-                tokio::task::yield_now().await;
+    /// What `work` returns on `runtime`, of one thread, while a flood keeps
+    /// that thread busy. Each turn polls `work` once; the thread is then
+    /// away for `busy`, as a flood's requests would keep it; and only then
+    /// does everything else on the runtime run once: the tasks that `work`
+    /// spawned or woke, and what the network and the timers brought in the
+    /// meantime. A command needs a few turns there: one to be sent, others
+    /// for its answer to be read, and to reach who asked.
+    ///
+    /// The thread waits between turns, outside the runtime. That holds up
+    /// everything on it as a flood would, and blocks no async code.
+    pub(crate) fn on_a_busy_runtime<T>(
+        runtime: &Runtime,
+        busy: Duration,
+        work: impl Future<Output = T>,
+    ) -> T {
+        let mut work = pin!(work);
+        loop {
+            // `block_on` polls its own future before anything else on the
+            // runtime, and returns once that is ready, as this one is at
+            // once.
+            let polled = runtime.block_on(std::future::poll_fn(|context| {
+                Poll::Ready(work.as_mut().poll(context))
+            }));
+            if let Poll::Ready(output) = polled {
+                return output;
             }
-        };
-        tokio::select! {
-            output = work => output,
-            never = flood => never,
+            std::thread::sleep(busy);
+            runtime.block_on(tokio::task::yield_now());
         }
     }
 
     /// What keeps the runtime that serves requests busy, such as refusing a
     /// flood, holds up no command on a connection apart.
-    #[tokio::test]
-    async fn a_busy_runtime_holds_up_no_command_on_a_connection_apart() {
+    #[test]
+    fn a_busy_runtime_holds_up_no_command_on_a_connection_apart() {
         let server = FakeServer::answering(as_a_primary);
         let cache = on(redis_connection_apart(&server.url));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
 
         let command = cache.command::<String>(::redis::cmd("GET"));
-        let answer = on_a_busy_runtime(command).await;
+        let answer = on_a_busy_runtime(&runtime, RedisCache::TIMEOUT, command);
 
         assert_eq!(answer.expect("the server's answer"), "value");
     }
