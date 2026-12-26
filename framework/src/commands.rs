@@ -877,6 +877,7 @@ async fn serve(
         files: FileLimits {
             max_bytes: config.files.max_bytes,
             max_uploads: config.files.max_uploads,
+            max_downloads: config.files.max_downloads,
         },
         cors_allowed_origins,
         graphiql: config.http.graphiql,

@@ -18,7 +18,7 @@
 - **Expected traffic, concurrency, payloads and data growth:** unknown. Bento has no production traffic, and each project defines its own workload. Three limits are built in:
   - job payloads of at most 64 KiB;
   - request bodies of at most 64 KiB, but uploads, since #185 ([KI-27](known-issues.md));
-  - uploads up to `FILES_MAX_BYTES`, and `FILES_MAX_UPLOADS` of them at once in each process ([architecture](../architecture.md#configuration)).
+  - uploads up to `FILES_MAX_BYTES`, `FILES_MAX_UPLOADS` of them at once in each process, and `FILES_MAX_DOWNLOADS` downloads ([architecture](../architecture.md#configuration)).
 - **Supported clients, environments and regions:**
   - clients: any HTTP client, over REST or GraphQL;
   - building: Rust 1.95.0 or later, on Linux or macOS;

@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-26
 - Amends [0011](0011-file-storage.md)
+- Amended by [0151](0151-send-downloads-as-the-store-gives-them-a-limited-number-at-once.md): a read asks S3 for 512 KiB at a time, each like any other request, where it asked for all of the object at once, with a client and limits of its own
 
 ## Context
 

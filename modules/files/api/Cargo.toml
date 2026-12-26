@@ -15,6 +15,7 @@ web.workspace = true
 async-graphql.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -23,7 +24,6 @@ utoipa-axum.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-futures-util.workspace = true
 kernel = { workspace = true, features = ["testing"] }
 serde_json.workspace = true
 # `test-util`: tests that stop the clock, so that a wait takes no time.

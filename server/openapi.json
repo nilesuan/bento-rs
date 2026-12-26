@@ -1244,7 +1244,7 @@
           "files"
         ],
         "summary": "Downloads a file's content.",
-        "description": "As an attachment, in its own media type (`files:GetFile`). Browsers\nsave it rather than show it, and would not run anything in it even if\nshown: whatever users upload, HTML included, cannot act as a page of\nthis API.",
+        "description": "As an attachment, in its own media type (`files:GetFile`). Browsers\nsave it rather than show it, and would not run anything in it even if\nshown: whatever users upload, HTML included, cannot act as a page of\nthis API. Where the caller, or the server, has as many downloads under way\nas it may, one more waits for up to 5 seconds, then gets a 429 or a 503,\nwhose `Retry-After` says when to try again. A download that breaks off\nbrought fewer bytes than its `Content-Length` says.",
         "operationId": "download_file",
         "parameters": [
           {

@@ -60,6 +60,7 @@ pub fn openapi(modules: &Modules) -> OpenApi {
     let files = FileLimits {
         max_bytes: MAX_BODY_BYTES,
         max_uploads: NonZeroUsize::MIN,
+        max_downloads: NonZeroUsize::MIN,
     };
     finish(rest(modules, files, Duration::ZERO).into_openapi())
 }

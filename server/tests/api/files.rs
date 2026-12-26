@@ -11,7 +11,10 @@ use futures_util::{future::join_all, stream};
 use http_body_util::{BodyExt as _, Channel, Full};
 use serde_json::{Value, json};
 
-use crate::support::{MAX_UPLOAD_BYTES, MAX_UPLOADS, TestApp, TestResponse, TestUser, bearer};
+use crate::support::{
+    CLIENT_IP_HEADER, MAX_DOWNLOADS, MAX_UPLOAD_BYTES, MAX_UPLOADS, TestApp, TestResponse,
+    TestUser, bearer,
+};
 
 /// Uploads `content` as `user` and returns the new file's id. `name` goes
 /// in the query string, so it must be percent-encoded.
@@ -75,6 +78,7 @@ async fn users_upload_download_list_and_delete_their_own_files() {
     assert_eq!(content.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     assert_eq!(content.headers[header::CONTENT_SECURITY_POLICY], "sandbox");
     assert_eq!(content.headers[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(content.headers[header::CONTENT_LENGTH], "5");
 
     let listed = app.get_as(&ada, "/api/v1/files").await;
     assert_eq!(listed.status, StatusCode::OK);
@@ -406,6 +410,90 @@ async fn a_caller_with_too_many_uploads_at_once_is_told_to_try_again() {
     }
     let one_more = upload_body(&app, &ada, "hello".into()).await;
     assert_eq!(one_more.status, StatusCode::CREATED, "{one_more:?}");
+}
+
+/// The process carries [`MAX_DOWNLOADS`] at once, and one caller a quarter of
+/// them, which is one.
+#[tokio::test]
+async fn a_caller_with_too_many_downloads_at_once_is_told_to_try_again() {
+    assert_eq!(MAX_DOWNLOADS.get() / 4, 1);
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let bob = app.sign_up("bob@example.com").await;
+    let content = numbered(MAX_UPLOAD_BYTES);
+    let hers = upload(&app, &ada, "report.pdf", "application/pdf", &content).await;
+    let hers = format!("/api/v1/files/{hers}/content");
+    let his = upload(&app, &bob, "notes.txt", "text/plain", b"hello").await;
+    let his = format!("/api/v1/files/{his}/content");
+    let headers = [(header::AUTHORIZATION, bearer(&ada))];
+    let ask = |method| app.send_unread(method, &hers, Body::empty(), &headers);
+    // No wait below takes any time.
+    tokio::time::pause();
+
+    let mut under_way = ask(Method::GET).await;
+    assert_eq!(under_way.status(), StatusCode::OK);
+    let first = under_way.body_mut().frame().await.expect("a first piece");
+    let first = first.unwrap().into_data().expect("not trailers");
+    assert!(first.len() < content.len(), "it is there as a whole");
+
+    let one_more = app.download_as(&ada, &hers).await.json();
+    assert_eq!(one_more.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(one_more.body["code"], "files.too_many_transfers");
+    assert_eq!(one_more.headers[header::RETRY_AFTER], "5");
+    let bobs = app.download_as(&bob, &his).await;
+    assert_eq!(bobs.status, StatusCode::OK);
+    let uploaded = upload_body(&app, &ada, "hello".into()).await;
+    assert_eq!(uploaded.status, StatusCode::CREATED, "{uploaded:?}");
+
+    // Once she has it all, there is room again.
+    let rest = under_way.into_body().collect().await.unwrap().to_bytes();
+    assert!([first, rest].concat() == content, "it is another content");
+    let given_up = ask(Method::GET).await;
+    assert_eq!(given_up.status(), StatusCode::OK);
+    // And once she gave up on it.
+    drop(given_up);
+    // This one has no body, so it needs no room for long.
+    let head = ask(Method::HEAD).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    let size = MAX_UPLOAD_BYTES.to_string();
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], size.as_str());
+    let one_more = app.download_as(&ada, &hers).await;
+    assert_eq!(one_more.status, StatusCode::OK);
+}
+
+/// Whoever does not sign in counts by their address.
+#[tokio::test]
+async fn a_policy_may_let_everyone_download_a_file() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let admin = app.admin("admin@example.com").await;
+    let id = upload(&app, &ada, "notes.txt", "text/plain", b"hello").await;
+    let ask = async |ip: &str| {
+        let uri = format!("/api/v1/files/{id}/content");
+        let headers = [(HeaderName::from_static(CLIENT_IP_HEADER), ip.to_owned())];
+        app.send_unread(Method::GET, &uri, Body::empty(), &headers)
+            .await
+    };
+    let refused = ask("192.0.2.1").await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+    let attached = app
+        .put_as(
+            &admin,
+            "/api/v1/roles/anonymous/policies/FilesReadOnlyAccess",
+        )
+        .await;
+    assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
+    // No wait below takes any time.
+    tokio::time::pause();
+
+    let under_way = ask("192.0.2.1").await;
+    assert_eq!(under_way.status(), StatusCode::OK);
+    let same = ask("192.0.2.1").await;
+    assert_eq!(same.status(), StatusCode::TOO_MANY_REQUESTS);
+    let other = ask("192.0.2.2").await;
+    assert_eq!(other.status(), StatusCode::OK);
+    drop(under_way);
 }
 
 #[tokio::test]

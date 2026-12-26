@@ -9,6 +9,7 @@ use axum::{
     Router,
     body::Body,
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
+    response::Response,
 };
 use files_infrastructure::InMemoryBlobStore;
 use framework::{
@@ -47,6 +48,10 @@ pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
 /// How many uploads the test app carries at once, and one caller a quarter of
 /// them.
 pub const MAX_UPLOADS: NonZeroUsize = NonZeroUsize::new(8).expect("it is not 0");
+
+/// How many downloads, in the same way: another number, so that a test fails
+/// where one takes the other's place.
+pub const MAX_DOWNLOADS: NonZeroUsize = NonZeroUsize::new(4).expect("it is not 0");
 
 /// An app that [`TestApp::with_apps`] lets in: the address of its document,
 /// and where it has people sent back to.
@@ -521,6 +526,7 @@ impl TestApp {
             files: FileLimits {
                 max_bytes: MAX_UPLOAD_BYTES,
                 max_uploads: MAX_UPLOADS,
+                max_downloads: MAX_DOWNLOADS,
             },
             cors_allowed_origins: http.cors_allowed_origins,
             graphiql: http.graphiql,
@@ -988,17 +994,7 @@ impl TestApp {
         body: Body,
         headers: &[(HeaderName, String)],
     ) -> RawResponse {
-        let mut request = Request::builder().method(method).uri(uri);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        let response = self
-            .router
-            .clone()
-            .oneshot(request.body(body).expect("valid request"))
-            .await
-            .expect("the router never fails");
-
+        let response = self.send_unread(method, uri, body, headers).await;
         let status = response.status();
         let headers = response.headers().clone();
         let body = response
@@ -1013,6 +1009,25 @@ impl TestApp {
             headers,
             body,
         }
+    }
+
+    /// Sends a request, and returns the answer with its body still to come.
+    pub async fn send_unread(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Body,
+        headers: &[(HeaderName, String)],
+    ) -> Response {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        self.router
+            .clone()
+            .oneshot(request.body(body).expect("valid request"))
+            .await
+            .expect("the router never fails")
     }
 }
 

@@ -133,6 +133,7 @@ mod postgres {
                 files: FileLimits {
                     max_bytes: 1024 * 1024,
                     max_uploads: NonZeroUsize::MIN,
+                    max_downloads: NonZeroUsize::MIN,
                 },
                 cors_allowed_origins: Vec::new(),
                 graphiql: false,

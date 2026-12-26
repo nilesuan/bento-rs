@@ -2,7 +2,7 @@ use std::{fmt::Write, num::NonZeroUsize, time::Duration};
 
 use async_trait::async_trait;
 use axum::{
-    body,
+    body::{self, Body},
     extract::{DefaultBodyLimit, FromRef, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -10,6 +10,7 @@ use axum::{
 use files_application::{
     Content, FileContent, FilesUseCases, Pieces, UploadContent, UploadFileInput,
 };
+use futures_util::stream;
 use kernel::{AppError, PageRequest};
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -20,9 +21,13 @@ use utoipa_axum::{
 use uuid::Uuid;
 use web::{
     ApiError, ApiResult, Blocks, Bytes, CurrentActor, CurrentUser, Json, PageDto, Path, Query,
+    log_if_internal,
 };
 
-use crate::{dto::FileDto, places::Places};
+use crate::{
+    dto::FileDto,
+    places::{Place, Places},
+};
 
 /// What the routes take.
 #[derive(Debug, Clone, Copy)]
@@ -32,12 +37,17 @@ pub struct FileLimits {
     /// How many uploads one process carries at once (`FILES_MAX_UPLOADS`). A
     /// caller has a quarter of them at most, but one at least.
     pub max_uploads: NonZeroUsize,
+    /// How many downloads, in the same way (`FILES_MAX_DOWNLOADS`).
+    pub max_downloads: NonZeroUsize,
 }
 
 #[derive(Clone, FromRef)]
 struct Files {
     use_cases: FilesUseCases,
+    #[from_ref(skip)]
     uploads: Places,
+    #[from_ref(skip)]
+    downloads: Places,
 }
 
 /// The files REST routes, mounted by `framework`. Each needs the action in
@@ -48,18 +58,21 @@ struct Files {
 ///   for the signed-in user (`files:UploadFile`, 201). Its `Content-Type`
 ///   is the file's media type, `application/octet-stream` if absent. It goes
 ///   to the store as it arrives. A body over `max_bytes` gets a 413, and so
-///   does one over 10 MiB that does not say how large it is. Past
-///   `max_uploads` at once, or a quarter of them for one caller, a request
-///   waits for 5 seconds, or for half of `request_timeout`, which is how long
-///   it may take, if that is less. Then it gets a 503 or a 429.
+///   does one over 10 MiB that does not say how large it is
 /// - `GET    /api/v1/files?ownerId&limit&after&before` a page of an owner's
 ///   files, yours by default (`files:ListFiles`, then `files:ListFiles` and
 ///   `files:GetFile` for each file on the page: one refused refuses the page)
 /// - `GET    /api/v1/files/{id}` fetches a file's record (`files:GetFile`)
-/// - `GET    /api/v1/files/{id}/content` downloads its content (`files:GetFile`)
+/// - `GET    /api/v1/files/{id}/content` downloads its content
+///   (`files:GetFile`), as the store gives it
 /// - `DELETE /api/v1/files/{id}` deletes it (`files:DeleteFile`, 204)
 ///
 /// Uploads are REST only: GraphQL has no standard way to send a body.
+///
+/// Past `max_uploads` or `max_downloads` at once, or a quarter of them for one
+/// caller, one more waits for 5 seconds, or for half of `request_timeout`,
+/// which is how long a request may take, if that is less. Then it gets a 503
+/// or a 429.
 ///
 /// Each route is registered with its entry in the OpenAPI document
 /// (`routes!`), from its `#[utoipa::path]` (ADR 0078). The upload's body,
@@ -75,7 +88,8 @@ pub fn router(
         .routes(routes!(download_file))
         .with_state(Files {
             use_cases,
-            uploads: Places::new(limits.max_uploads, request_timeout),
+            uploads: Places::new("FILES_MAX_UPLOADS", limits.max_uploads, request_timeout),
+            downloads: Places::new("FILES_MAX_DOWNLOADS", limits.max_downloads, request_timeout),
         })
 }
 
@@ -108,8 +122,7 @@ struct UploadParams {
     responses((status = CREATED, description = "The file's record.", body = FileDto))
 )]
 async fn upload_file(
-    State(use_cases): State<FilesUseCases>,
-    State(uploads): State<Places>,
+    State(files): State<Files>,
     // Refuse a caller who is not a user here, before the body is read, so an
     // unauthenticated upload cannot tie up a worker reading its body
     // (GHSA-cwx3-gmf8-v3hc). The use case still authorizes the upload.
@@ -118,13 +131,13 @@ async fn upload_file(
     headers: HeaderMap,
     body: Blocks,
 ) -> axum::response::Result<(StatusCode, Json<FileDto>)> {
-    let caller = actor.require_user().map_err(ApiError)?;
-    let _place = uploads.take(caller).await?;
+    let _place = files.uploads.take(&actor).await?;
     // A value that is not text cannot be a media type: the use case says so.
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
-    let file = use_cases
+    let file = files
+        .use_cases
         .upload_file
         .execute(
             &actor,
@@ -220,7 +233,10 @@ async fn get_file(
 /// As an attachment, in its own media type (`files:GetFile`). Browsers
 /// save it rather than show it, and would not run anything in it even if
 /// shown: whatever users upload, HTML included, cannot act as a page of
-/// this API.
+/// this API. Where the caller, or the server, has as many downloads under way
+/// as it may, one more waits for up to 5 seconds, then gets a 429 or a 503,
+/// whose `Retry-After` says when to try again. A download that breaks off
+/// brought fewer bytes than its `Content-Length` says.
 #[utoipa::path(
     get,
     path = "/api/v1/files/{id}/content",
@@ -235,15 +251,22 @@ async fn get_file(
     ))
 )]
 async fn download_file(
-    State(use_cases): State<FilesUseCases>,
+    State(files): State<Files>,
     CurrentActor(actor): CurrentActor,
     Path(id): Path<Uuid>,
-) -> ApiResult<Response> {
-    let FileContent { file, content } = use_cases.download_file.execute(&actor, id).await?;
+) -> axum::response::Result<Response> {
+    let place = files.downloads.take(&actor).await?;
+    let FileContent { file, content } = files
+        .use_cases
+        .download_file
+        .execute(&actor, id)
+        .await
+        .map_err(ApiError)?;
     let content_type = HeaderValue::from_str(&file.content_type)
         .unwrap_or(HeaderValue::from_static("application/octet-stream"));
     let headers = [
         (header::CONTENT_TYPE, content_type),
+        (header::CONTENT_LENGTH, HeaderValue::from(content.size())),
         (header::CONTENT_DISPOSITION, attachment(&file.name)),
         (
             header::X_CONTENT_TYPE_OPTIONS,
@@ -258,7 +281,19 @@ async fn download_file(
             HeaderValue::from_static("private, no-store"),
         ),
     ];
-    Ok((headers, content).into_response())
+    Ok((headers, on_its_way(content, place)).into_response())
+}
+
+/// A file, as its client takes it. It has its place until all of it is taken,
+/// or the client is gone.
+fn on_its_way(content: Content, place: Place) -> Body {
+    let pieces = stream::try_unfold((content, place), async |(mut content, place)| {
+        // The status is on its way too, so whoever serves this can only break
+        // off, which the client sees.
+        let piece = content.next().await.inspect_err(log_if_internal)?;
+        Ok::<_, AppError>(piece.map(|piece| (piece, (content, place))))
+    });
+    Body::from_stream(pieces)
 }
 
 /// Deletes a file.
@@ -307,7 +342,45 @@ fn attachment(name: &str) -> HeaderValue {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::to_bytes;
+    use kernel::{Actor, testing::TracedErrors};
+
     use super::*;
+
+    /// Gives half of a file, and then an error.
+    struct BreaksOff {
+        given: bool,
+    }
+
+    #[async_trait]
+    impl Pieces for BreaksOff {
+        async fn next(&mut self) -> Result<Option<body::Bytes>, AppError> {
+            if self.given {
+                return Err(AppError::internal("the line went dead"));
+            }
+            self.given = true;
+            Ok(Some(body::Bytes::from_static(b"hello")))
+        }
+    }
+
+    /// By then, the client has been told that all is well.
+    #[tokio::test]
+    async fn a_download_that_breaks_off_is_an_error_which_is_logged() {
+        let errors = TracedErrors::start();
+        let places = Places::new("FILES_MAX_DOWNLOADS", NonZeroUsize::MIN, Duration::ZERO);
+        let place = async || places.take(&Actor::anonymous()).await.ok();
+        let content = Content::new(10, BreaksOff { given: false });
+
+        let body = on_its_way(content, place().await.expect("one is free"));
+        assert!(place().await.is_none(), "the download has it");
+        to_bytes(body, 10).await.unwrap_err();
+
+        let events = errors.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].message, "internal error");
+        assert_eq!(events[0].errors["error"], ["the line went dead"]);
+        assert!(place().await.is_some());
+    }
 
     #[test]
     fn attachments_carry_the_name_in_utf8_and_in_plain_ascii() {
