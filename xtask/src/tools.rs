@@ -111,10 +111,7 @@ fn misread(path: &str, raw: &[&str]) -> Vec<String> {
     raw.iter()
         .enumerate()
         .filter_map(|(at, line)| {
-            let character = line.chars().find(|&character| {
-                (character.is_whitespace() && !matches!(character, ' ' | '\t'))
-                    || character == '\u{feff}'
-            })?;
+            let character = crate::workflows::misread_character(line)?;
             Some(format!(
                 "{path}:{number}: the line holds U+{code:04X}, which YAML readers may read \
                  otherwise than this check: white space other than a space or a tab, or a byte \
