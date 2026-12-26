@@ -27,6 +27,7 @@ use std::{
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::VerifyingKey;
 use identity_domain::{ExternalClaims, ExternalIdentity, ExternalTokens};
 use jsonwebtoken::{
     Algorithm, DecodingKey, Validation,
@@ -226,8 +227,8 @@ struct KeyCache {
 /// A key set as fetched: how many keys the provider published that may
 /// check signatures ([`may_check_signatures`]), and which public key each
 /// holds under which id ([`identity`]), how many of those could be read,
-/// and those that can check signatures, which leave out the ones of the
-/// wrong length ([`flaw`]).
+/// and those that can check signatures, which leave out the ones that
+/// have a flaw, such as the wrong length ([`flaw`]).
 struct Fetched {
     published: usize,
     identities: HashSet<String>,
@@ -238,8 +239,10 @@ struct Fetched {
 #[derive(Clone)]
 struct Key {
     decoding: DecodingKey,
-    /// The algorithm the provider says the key is for, if it says.
-    algorithm: Option<Algorithm>,
+    /// The algorithms that the key checks: the one that the provider says
+    /// it is for, or, where it says none, those of its type and curve
+    /// ([`algorithms_for`]).
+    algorithms: &'static [Algorithm],
     /// Which public key it is, under which id, as published
     /// ([`identity`]).
     identity: Option<String>,
@@ -412,16 +415,15 @@ impl OidcTokens {
         ALGORITHMS.contains(&header.alg).then_some(header)
     }
 
+    /// What a token says, if the key checks the algorithm that it names,
+    /// and its signature, its issuer and its start are good.
     fn decode(
         &self,
         token: &str,
         header: &jsonwebtoken::Header,
         key: &Key,
     ) -> Option<ExternalClaims> {
-        if key
-            .algorithm
-            .is_some_and(|algorithm| algorithm != header.alg)
-        {
+        if !key.algorithms.contains(&header.alg) {
             return None;
         }
         let mut validation = Validation::new(header.alg);
@@ -647,10 +649,10 @@ struct KeySet {
 /// The provider's keys for checking signatures, by id. A key that is for
 /// encryption is neither counted nor read. Each other key is counted, with
 /// its identity if it has one. One that cannot be read here is left out:
-/// one that the JWT library cannot read, that has no id, or that checks no
-/// signature that this server takes, or not for the algorithm that it
-/// names ([`algorithms_for`]). So is one of the wrong length ([`flaw`]),
-/// though it counts as read.
+/// one that the JWT library cannot read, that has no id, whose type, curve
+/// or `alg` this server does not take, or whose `alg` its type and curve
+/// do not check ([`algorithms_for`]). So is one that has a flaw, such as
+/// the wrong length ([`flaw`]), though it counts as read.
 async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String> {
     let set: KeySet = get_json(http, url).await?;
     let for_signatures: Vec<Value> = set.keys.into_iter().filter(may_check_signatures).collect();
@@ -663,18 +665,19 @@ async fn fetch_keys(http: &reqwest::Client, url: &Url) -> Result<Fetched, String
             let identity = identity(&key);
             let jwk = serde_json::from_value::<Jwk>(key).ok()?;
             let usable = algorithms_for(&jwk.algorithm);
-            let algorithm = match jwk.common.key_algorithm {
-                Some(algorithm) => Some(
-                    Algorithm::try_from(algorithm)
-                        .ok()
-                        .filter(|a| usable.contains(a))?,
-                ),
-                None if usable.is_empty() => return None,
-                None => None,
+            let algorithms = match jwk.common.key_algorithm {
+                Some(named) => {
+                    let named = Algorithm::try_from(named).ok()?;
+                    std::slice::from_ref(usable.iter().find(|&&algorithm| algorithm == named)?)
+                }
+                None => usable,
             };
+            if algorithms.is_empty() {
+                return None;
+            }
             let key = Key {
                 decoding: DecodingKey::from_jwk(&jwk).ok()?,
-                algorithm,
+                algorithms,
                 identity,
             };
             let flaw = flaw(&jwk);
@@ -767,12 +770,19 @@ fn algorithms_for(key: &AlgorithmParameters) -> &'static [Algorithm] {
 }
 
 /// What makes a key that can be read here unfit to check a signature, if
-/// anything: an RSA key shorter than [`MIN_RSA_BITS`], or an Ed25519 key
-/// that is not [`ED25519_KEY_BYTES`] long. The JWT library takes both, and
-/// panics when it checks a signature with an Ed25519 key that is shorter
-/// (#433). An EC key's coordinates need no check here: where one has the
-/// wrong length, the library fails to check any signature with it, without
-/// a panic.
+/// anything: an RSA key shorter than [`MIN_RSA_BITS`]; or an Ed25519 key
+/// that is not [`ED25519_KEY_BYTES`] long, that is not a point on the
+/// curve, or that is one of small order, for which anyone can make a
+/// signature that it takes: the neutral point and zero for R and s hold
+/// for every message where the key is the neutral point, and for one
+/// message in four where it is of order 4 (#433). The JWT library takes
+/// each of these. It panics when it checks a signature with an Ed25519 key
+/// that is shorter, and checks one with ed25519-dalek's `verify`, which
+/// takes a key of small order, where `verify_strict` would not. An EC key
+/// needs no check here: where its coordinates have the wrong length, or
+/// are not a point on the curve, the library fails to check any signature
+/// with it, without a panic; and P-256 and P-384 have no point of small
+/// order that a key's `x` and `y` can name.
 fn flaw(jwk: &Jwk) -> Option<String> {
     match &jwk.algorithm {
         AlgorithmParameters::RSA(key) => {
@@ -782,10 +792,23 @@ fn flaw(jwk: &Jwk) -> Option<String> {
             (!long_enough).then(|| format!("an RSA key shorter than {MIN_RSA_BITS} bits"))
         }
         AlgorithmParameters::OctetKeyPair(key) if key.curve == EllipticCurve::Ed25519 => {
-            let exact = URL_SAFE_NO_PAD
+            let Some(x) = URL_SAFE_NO_PAD
                 .decode(&key.x)
-                .is_ok_and(|x| x.len() == ED25519_KEY_BYTES);
-            (!exact).then(|| format!("an Ed25519 key that is not {ED25519_KEY_BYTES} bytes long"))
+                .ok()
+                .and_then(|x| <[u8; ED25519_KEY_BYTES]>::try_from(x).ok())
+            else {
+                return Some(format!(
+                    "an Ed25519 key that is not {ED25519_KEY_BYTES} bytes long"
+                ));
+            };
+            match VerifyingKey::from_bytes(&x) {
+                Err(_) => Some("an Ed25519 key that is not a point on the curve".to_owned()),
+                Ok(point) if point.is_weak() => Some(
+                    "an Ed25519 key of small order, for which anyone can make a signature"
+                        .to_owned(),
+                ),
+                Ok(_) => None,
+            }
         }
         _ => None,
     }
@@ -1577,14 +1600,8 @@ mod tests {
         }
     }
 
-    /// An Ed25519 key is 32 bytes long (RFC 8032, section 5.1.5). The JWT
-    /// library reads one of any length: it panicked as it checked a
-    /// signature with a shorter one, and took the first 32 bytes of a
-    /// longer one. Such a key is not used, as an RSA key that is too short
-    /// is not, and each fetch of the keys says so once for each, naming no
-    /// part of it. A good one still checks signatures (#433).
-    #[tokio::test]
-    async fn uses_an_ed25519_key_only_if_it_is_32_bytes_long() {
+    /// What this thread logs while the guard lives.
+    fn logged() -> (Log, tracing::subscriber::DefaultGuard) {
         // The test binary's own subscriber first. While tracing knows of one
         // only, it asks that one alone whether to log an event that a thread
         // reaches first, and keeps the answer, which a test beside this one
@@ -1596,7 +1613,27 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || lines.clone())
             .finish();
-        let _logged = tracing::subscriber::set_default(subscriber);
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    /// How many of the lines logged are WARNs that the provider publishes
+    /// a key with `flaw` ([`flaw`]).
+    fn flaws_logged(lines: &[String], flaw: &str) -> usize {
+        let said =
+            format!("the identity provider publishes {flaw}; no token signed with it is accepted");
+        let warns = lines.iter().filter(|line| line.contains(" WARN "));
+        warns.filter(|line| line.contains(&said)).count()
+    }
+
+    /// An Ed25519 key is 32 bytes long (RFC 8032, section 5.1.5). The JWT
+    /// library reads one of any length: it panicked as it checked a
+    /// signature with a shorter one, and took the first 32 bytes of a
+    /// longer one. Such a key is not used, as an RSA key that is too short
+    /// is not, and each fetch of the keys says so once for each, naming no
+    /// part of it. A good one still checks signatures (#433).
+    #[tokio::test]
+    async fn uses_an_ed25519_key_only_if_it_is_32_bytes_long() {
+        let (log, _logging) = logged();
         let public = URL_SAFE_NO_PAD.decode(ED25519_PUBLIC).unwrap();
         let short = public[..16].to_vec();
         let long = [public.as_slice(), &[0]].concat();
@@ -1630,16 +1667,7 @@ mod tests {
         );
 
         let lines = log.lines();
-        let said = lines
-            .iter()
-            .filter(|line| {
-                line.contains(" WARN ")
-                    && line.contains(
-                        "the identity provider publishes an Ed25519 key that is not 32 bytes \
-                         long; no token signed with it is accepted",
-                    )
-            })
-            .count();
+        let said = flaws_logged(&lines, "an Ed25519 key that is not 32 bytes long");
         assert_eq!(said, 2 * provider.jwks_requests(), "{lines:#?}");
         let parts = sent.iter().flat_map(|token| token.split('.'));
         for part in [short, long, public]
@@ -1654,9 +1682,84 @@ mod tests {
         }
     }
 
-    /// A key that names no algorithm checks those of its type and curve:
-    /// `alg` is optional (RFC 7517, section 4.4), and some providers leave
-    /// it out.
+    /// A token for `claims`, under `kid`, with the Ed25519 signature that
+    /// anyone can make: the neutral point for R, and zero for s (RFC 8032,
+    /// section 5.1.6).
+    fn ed25519_token_anyone_can_sign(kid: &str, claims: &Value) -> String {
+        let header = json!({"alg": "EdDSA", "typ": "JWT", "kid": kid}).to_string();
+        let claims = claims.to_string();
+        let mut signature = [0; 64];
+        signature[0] = 1;
+        let parts = [header.as_bytes(), claims.as_bytes(), &signature];
+        parts.map(|part| URL_SAFE_NO_PAD.encode(part)).join(".")
+    }
+
+    /// The JWT library checks an Ed25519 signature with ed25519-dalek's
+    /// `verify`, which takes a key of small order: with the neutral point
+    /// for R and zero for s, a signature that anyone can make holds for
+    /// every message where the key is the neutral point, written either of
+    /// the ways that it can be, and for one message in four where the key
+    /// is of order 4. So whoever sent such a token signed in as anyone that
+    /// they named, where the provider published such a key. Neither is
+    /// used now, nor a key that is not a point on the curve, which checks
+    /// no signature; each fetch of the keys says so once for each (#433).
+    #[tokio::test]
+    async fn uses_no_ed25519_key_that_anyone_can_sign_for() {
+        let (log, _logging) = logged();
+        let mut neutral = [0; 32];
+        neutral[0] = 1;
+        // y = 1 again, written as p + 1, which ed25519-dalek reads too.
+        let mut neutral_again = [0xff; 32];
+        neutral_again[0] = 0xee;
+        neutral_again[31] = 0x7f;
+        let of_order_4 = [0; 32];
+        // y = 2, for which no x is on the curve.
+        let mut off_the_curve = [0; 32];
+        off_the_curve[0] = 2;
+        let provider = FakeProvider::start().await;
+        provider.publish(ed25519_key("neutral", &neutral));
+        provider.publish(ed25519_key("neutral-again", &neutral_again));
+        provider.publish(ed25519_key("of-order-4", &of_order_4));
+        provider.publish(ed25519_key("off-the-curve", &off_the_curve));
+        let public = URL_SAFE_NO_PAD.decode(ED25519_PUBLIC).unwrap();
+        provider.publish(ed25519_key("good", &public));
+        let tokens = tokens(&provider).await;
+        let claims = provider.claims("ada");
+
+        let good = verify(&tokens, &ed25519_token("good", &claims)).await;
+        assert_eq!(good.expect("a good key").identity.subject, "ada");
+        let mut taken = Vec::new();
+        for kid in ["neutral", "neutral-again", "of-order-4", "off-the-curve"] {
+            // Messages enough that one in four is all but sure to be among
+            // them: (3/4)^64 is less than one in 90 million.
+            for n in 0..64 {
+                let mut claims = claims.clone();
+                claims["jti"] = json!(n);
+                let token = ed25519_token_anyone_can_sign(kid, &claims);
+                if verify(&tokens, &token).await.is_some() {
+                    taken.push((kid, n));
+                }
+            }
+        }
+        assert_eq!(taken, []);
+
+        let lines = log.lines();
+        let fetches = provider.jwks_requests();
+        let of_small_order = "an Ed25519 key of small order, for which anyone can make a signature";
+        assert_eq!(
+            flaws_logged(&lines, of_small_order),
+            3 * fetches,
+            "{lines:#?}"
+        );
+        let off = "an Ed25519 key that is not a point on the curve";
+        assert_eq!(flaws_logged(&lines, off), fetches, "{lines:#?}");
+    }
+
+    /// A key that names no algorithm checks those of its type and curve,
+    /// and those alone: `alg` is optional (RFC 7517, section 4.4), and some
+    /// providers leave it out. The JWT library reads a key whatever its
+    /// curve says, so that a P-256 key that says that it is on P-384 would
+    /// check ES256.
     #[tokio::test]
     async fn a_key_that_names_no_algorithm_checks_those_of_its_kind() {
         fn without_algorithm(mut key: Value) -> Value {
@@ -1671,6 +1774,10 @@ mod tests {
         let public = URL_SAFE_NO_PAD.decode(ED25519_PUBLIC).unwrap();
         provider.publish(without_algorithm(ed25519_key("ed25519", &public)));
         provider.publish(without_algorithm(rsa_key(RS256_MODULUS)));
+        let mislabelled = TestKey::new("p-256-said-to-be-on-p-384");
+        let mut said_to_be_on_p384 = without_algorithm(mislabelled.jwk());
+        said_to_be_on_p384["crv"] = json!("P-384");
+        provider.publish(said_to_be_on_p384);
         let tokens = tokens(&provider).await;
         let claims = provider.claims("ada");
         // The RSA key's token is from another issuer.
@@ -1685,6 +1792,7 @@ mod tests {
         let signed = ed25519_token("ed25519", &claims);
         assert!(verify(&tokens, &signed).await.is_some());
         assert!(verify(&rsa_tokens, &RS256_TOKEN.concat()).await.is_some());
+        assert_eq!(verify(&tokens, &mislabelled.sign(&claims)).await, None);
     }
 
     /// The key that the provider signs with now, as it publishes it, but in
