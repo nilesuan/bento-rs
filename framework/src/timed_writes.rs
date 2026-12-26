@@ -28,15 +28,18 @@ pub struct TimedWrites<S> {
     stream: S,
     /// `None` lets a write wait for ever.
     limit: Option<Duration>,
+    /// What to do with the stream before the write fails.
+    on_timeout: fn(&S),
     /// Runs while a write waits.
     waiting: Option<Pin<Box<Sleep>>>,
 }
 
 impl<S> TimedWrites<S> {
-    pub fn new(stream: S, limit: Option<Duration>) -> Self {
+    pub fn new(stream: S, limit: Option<Duration>, on_timeout: fn(&S)) -> Self {
         Self {
             stream,
             limit,
+            on_timeout,
             waiting: None,
         }
     }
@@ -57,6 +60,7 @@ impl<S> TimedWrites<S> {
         let waiting = self.waiting.get_or_insert_with(|| Box::pin(sleep(limit)));
         ready!(waiting.as_mut().poll(cx));
         tracing::debug!("closing a connection whose client takes nothing of its answer");
+        (self.on_timeout)(&self.stream);
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
 }
@@ -120,7 +124,7 @@ mod tests {
     /// A connection that holds 16 bytes that its client has not taken.
     fn connection(limit: Option<Duration>) -> (TimedWrites<DuplexStream>, DuplexStream) {
         let (server, client) = duplex(16);
-        (TimedWrites::new(server, limit), client)
+        (TimedWrites::new(server, limit, |_| ()), client)
     }
 
     #[tokio::test(start_paused = true)]

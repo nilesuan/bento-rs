@@ -214,7 +214,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | INFO | `ping on idle connection returned error` (sqlx): a request took an idle connection that Postgres had ended, before the keeper found it; sqlx opens another in its place | `error` | sqlx defaults |
 | WARN | `error occurred while testing the connection on-release` (sqlx): a connection given back was broken, as when Postgres ended it while a request held it | `error` | sqlx defaults |
 | WARN | `accepting a connection failed; pausing briefly`, as when the process has run out of file descriptors | `error` | [serve.rs] |
-| INFO | `clients still take their answers; stopping without waiting for them`, when requests are still in flight `APP_REQUEST_TIMEOUT_SECS` after `bento serve` stopped accepting connections ([ADR 0147](../adr/0147-close-a-connection-whose-client-takes-nothing.md)) | none | [serve.rs] |
+| INFO | `stopping before clients have taken the whole of their answers`, when some still take theirs, or leave them, `APP_REQUEST_TIMEOUT_SECS` after `bento serve` stopped accepting connections ([ADR 0147](../adr/0147-close-a-connection-whose-client-takes-nothing.md)) | `connections` (a count) | [serve.rs] |
 | WARN | `could not send the last traces` (or `metrics`, `logs`) | `error` | [telemetry.rs] |
 
 Startup and shutdown events are in [commands.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`. The table does not hold every event: for the others, such as some of what the RabbitMQ and SQS adapters log, read the code.

@@ -144,8 +144,11 @@ pub struct HttpConfig {
     pub header_read_timeout: Option<Duration>,
     /// How long `serve` waits for a client that takes nothing of its answer
     /// before it closes the connection (`APP_WRITE_TIMEOUT_SECS`, 60 by
-    /// default; `0` turns it off). A client that takes some of it now and
-    /// then is served to the end, however long that takes.
+    /// default; `0` turns it off). A client that reads slowly is served to
+    /// the end, however long that takes, unless it crawls: 10 KB in each
+    /// second is enough for the default ([ADR 0147]).
+    ///
+    /// [ADR 0147]: ../../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
     pub write_timeout: Option<Duration>,
     /// The most connections `serve` serves at once
     /// (`APP_MAX_CONNECTIONS`, 1024 by default): once it holds this many, it

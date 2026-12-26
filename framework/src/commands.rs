@@ -3,8 +3,9 @@
 //! - `serve`, or no command, serves the API, and runs the background
 //!   workers (jobs, emails among them, and the sweep of old rows) unless
 //!   `APP_RUN_WORKERS` is `false`. Told to stop, it answers readiness with
-//!   503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves, then stops
-//!   accepting connections and finishes the requests in flight.
+//!   503 for `APP_SHUTDOWN_DELAY_SECS` while it still serves. Then it stops
+//!   accepting connections, answers the requests in flight, and gives
+//!   clients `APP_REQUEST_TIMEOUT_SECS` to take their answers.
 //! - `work` runs only the background workers, for deployments that scale
 //!   them apart from the API, and answers the health probes on
 //!   `APP_HEALTH_PORT` when that is set.
