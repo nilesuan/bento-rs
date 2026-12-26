@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-06
 - Amended by [0103](0103-send-email-through-jobs.md): jobs send the email, so the notification worker is gone, with its heartbeat and its stop, and liveness fails too when the sweeper's search for overdue emails has ended or has not gone round in 10 minutes
-- Amended by [0147](0147-close-a-connection-whose-client-takes-nothing.md): a stop starts no more requests, and waits for those in flight, and for their clients to take the answers, for `APP_REQUEST_TIMEOUT_SECS` and 5 seconds at most
+- Amended by [0147](0147-close-a-connection-whose-client-takes-nothing.md): a stop waits for the requests in flight, but gives their clients `APP_REQUEST_TIMEOUT_SECS` and 5 seconds at most to take the answers, and starts no request that comes meanwhile
 
 ## Context
 

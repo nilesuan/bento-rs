@@ -107,9 +107,10 @@ spec:
       # APP_REQUEST_TIMEOUT_SECS (30) and 5 seconds for the requests in
       # flight. The workers, which this pod runs too, stop meanwhile, a job
       # in hand within its kind's timeout (60 seconds by default). Then up to
-      # 17 seconds go to the last telemetry: 5 for each OpenTelemetry signal,
-      # then 2 for Sentry. With APP_RUN_WORKERS=false, 60 is enough.
-      terminationGracePeriodSeconds: 80
+      # 6 seconds go to the jobs still being queued, and up to 17 to the last
+      # telemetry: 5 for each OpenTelemetry signal, then 2 for Sentry. With
+      # APP_RUN_WORKERS=false, 65 is enough.
+      terminationGracePeriodSeconds: 85
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -153,7 +154,7 @@ spec:
             limits: { memory: 512Mi }
 ```
 
-- **Stopping.** On SIGTERM, the server answers `/health/ready` with 503 for `APP_SHUTDOWN_DELAY_SECS`, which the image sets to 5, while it still serves every request; then it stops accepting connections, starts no more requests, and waits for those in flight, and for their clients to take the answers, for `APP_REQUEST_TIMEOUT_SECS` and 5 seconds at most ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md), [ADR 0147](../adr/0147-close-a-connection-whose-client-takes-nothing.md)). A client that takes longer loses the rest as the process ends. Kubernetes takes the pod out of its Service as it sends SIGTERM, and the delay covers the seconds that kube-proxy and the ingress take to notice. A load balancer that checks the pods itself needs a delay of at least its check interval times its unhealthy threshold. The workers beside the server are told to stop at the signal, and stop while it drains: the job worker ends the jobs in hand, the ones that send emails included, each within its kind's timeout, 60 seconds by default. Keep `terminationGracePeriodSeconds` above the longest of these waits, plus 20 seconds for the last telemetry and for saving how each job ended, which takes milliseconds while the database answers: the delay plus `APP_REQUEST_TIMEOUT_SECS` and 5 seconds; and, while the pod runs the workers, the longest job's timeout. With the defaults that is 80, or 60 with `APP_RUN_WORKERS=false`; Kubernetes' default, 30, is too short. A claim in flight at the signal, and saving how a job ended, wait for the database or the queue to answer, and can outlast the grace period while it is slow; a claim gives up on a RabbitMQ that hangs within 25 seconds. The process also waits, for 6 seconds at most, until the queue has taken the jobs that its last requests queued. A pod killed sooner loses no queued work, but cuts off the requests it still serves. A job or an email cut short is tried again once its lease runs out, and an email cut short may then be sent twice.
+- **Stopping.** On SIGTERM, the server answers `/health/ready` with 503 for `APP_SHUTDOWN_DELAY_SECS`, which the image sets to 5, while it still serves every request; then it stops accepting connections, and waits for the requests in flight, and for `APP_REQUEST_TIMEOUT_SECS` and 5 seconds at most for their clients to take the answers ([ADR 0044](../adr/0044-drain-probe-workers-and-name-the-commit.md), [ADR 0147](../adr/0147-close-a-connection-whose-client-takes-nothing.md)). A client that takes longer loses the rest as the process ends. A request that still comes, on a connection that was open, gets a 503 with the code `server.stopping`: it was not started, so its client may send it again, whatever it was. Kubernetes takes the pod out of its Service as it sends SIGTERM, and the delay covers the seconds that kube-proxy and the ingress take to notice. A load balancer that checks the pods itself needs a delay of at least its check interval times its unhealthy threshold. The workers beside the server are told to stop at the signal, and stop while it drains: the job worker ends the jobs in hand, the ones that send emails included, each within its kind's timeout, 60 seconds by default. Set `terminationGracePeriodSeconds` to 25 seconds more than the longest of these waits, or higher: the delay, plus `APP_REQUEST_TIMEOUT_SECS`, or the longest request of a route that the project adds with `Bento::router`, which no timeout ends, plus 5 seconds; and, while the pod runs the workers, the longest job's timeout. The 25 seconds are for the jobs that the last requests queued, which the process gives the queue 6 seconds at most to take, for the last telemetry, 17 at most, and for saving how each job ended, which takes milliseconds while the database answers. With the defaults that is 85, or 65 with `APP_RUN_WORKERS=false`; Kubernetes' default, 30, is too short. A claim in flight at the signal, and saving how a job ended, wait for the database or the queue to answer, and can outlast the grace period while it is slow; a claim gives up on a RabbitMQ that hangs within 25 seconds. A pod killed sooner loses no queued work, but cuts off the requests it still serves. A job or an email cut short is tried again once its lease runs out, and an email cut short may then be sent twice.
 
 - **Caches.** Every cache server runs without cluster mode, `CACHE_URL`'s, each `<MODULE>_CACHE_URL`'s and their replicas: Redis or Valkey, or an ElastiCache node-based cluster with cluster mode disabled, not ElastiCache Serverless or MemoryDB. In a cluster of several shards, a cache never keeps a key whose hash slot another shard holds, though no request fails for it; on the identity module's server, requests fail, as below. So to leave cluster mode, move `CACHE_URL` too, not `IDENTITY_CACHE_URL` alone ([ADR 0104](../adr/0104-run-every-modules-cache-server-without-cluster-mode.md)). Where `IDENTITY_CACHE_URL` is unset, moving `CACHE_URL` moves the list of revoked tokens too: set the new server to `maxmemory-policy noeviction`, and follow "Moving the list" below.
 - **Files.** With more than one replica, keep files in S3. A volume belongs to one pod, so a file uploaded through one replica would be missing from the others.
@@ -171,9 +172,10 @@ spec:
   ```yaml
       spec:
         # The longest job may take its kind's timeout, 60 seconds by
-        # default; then up to 17 seconds go to the last telemetry. A try
-        # cut short runs again once its lease runs out.
-        terminationGracePeriodSeconds: 80
+        # default; then up to 6 seconds go to the jobs still being
+        # queued, and up to 17 to the last telemetry. A try cut short
+        # runs again once its lease runs out.
+        terminationGracePeriodSeconds: 85
         containers:
           - name: bento-work
             args: ["work"]
