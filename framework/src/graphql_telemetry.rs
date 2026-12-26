@@ -233,23 +233,29 @@ fn operation<'a>(
 /// of its error, as `web::graphql_error` puts it in `extensions.reason`, or
 /// `_OTHER`, OpenTelemetry's word for an error without a name, for one that
 /// async-graphql makes, such as for a query that does not parse or asks for
-/// a field that no type has. Of a mutation that ran, and whose answer is left
-/// out, it is the `cause`: the server may have had no room for it, or its
-/// caller may have asked for too much. Its fields may fail apart: what the
-/// server failed at counts before what the caller got wrong, or else the first
-/// error.
+/// a field that no type has. Its fields may fail apart: what the server failed
+/// at counts before what the caller got wrong, or else the first error.
 fn failure(errors: &[ServerError]) -> Option<&str> {
     let servers = errors.iter().find(|error| is_the_servers(error));
     let error = servers.or(errors.first())?;
-    let code = extension(error, "cause").or_else(|| extension(error, "reason"));
+    // The server may have had no room for it, or its caller asked for too much.
+    let cause = is_left_out(error).then(|| extension(error, "cause"));
+    let code = cause.flatten().or_else(|| extension(error, "reason"));
     Some(code.unwrap_or("_OTHER"))
 }
 
 /// Whether the server is what failed: over REST, a 5xx.
 fn is_the_servers(error: &ServerError) -> bool {
+    if is_left_out(error) {
+        return extension(error, "cause") == Some("request.at_capacity");
+    }
     let code = extension(error, "code");
     matches!(code, Some("INTERNAL_SERVER_ERROR" | "SERVICE_UNAVAILABLE"))
-        || extension(error, "cause") == Some("request.at_capacity")
+}
+
+/// Whether its mutation ran, and only the answer to that is left out.
+fn is_left_out(error: &ServerError) -> bool {
+    extension(error, "code") == Some("ANSWER_LEFT_OUT")
 }
 
 /// The text that `error`'s extensions give `key`.
@@ -447,6 +453,12 @@ mod tests {
             Err(error.extend_with(|_, more| more.set("cause", cause)))
         }
 
+        /// What a project's own error calls its cause may be any text.
+        async fn late(&self) -> async_graphql::Result<Option<bool>> {
+            let error = no_answer("CONFLICT", "shop.late");
+            Err(error.extend_with(|_, more| more.set("cause", "request.at_capacity")))
+        }
+
         /// Fails too, but async-graphql answers `null` for it, and hands its
         /// error to the operation alone.
         async fn broken_inside(&self) -> Option<async_graphql::Result<bool>> {
@@ -587,6 +599,7 @@ mod tests {
                 "graphql.answer_too_large",
                 false,
             ),
+            ("{ late }", "shop.late", false),
             // What the caller got wrong does not hide what the server did.
             ("{ missing broken }", "internal", true),
             // async-graphql's own errors have no code.
