@@ -169,9 +169,14 @@ fn copy_dependencies(root: &Path, checkout: &str) -> ExitCode {
                 copied.bytes as f64 / 1e9
             );
             if copied.gone > 0 {
+                let versions = if copied.gone == 1 {
+                    "version"
+                } else {
+                    "versions"
+                };
                 println!(
-                    "left out: {} whose source is gone, since Cargo deletes what nothing has used \
-                     for a month. If this checkout still uses them, run `cargo fetch` in it, \
+                    "left out: {} {versions} that `Cargo.lock` names, whose source is gone, since \
+                     Cargo deletes what nothing has used for a month. Run `cargo fetch` here, \
                      `cargo clean` in {checkout}, and then this again.",
                     copied.gone
                 );
