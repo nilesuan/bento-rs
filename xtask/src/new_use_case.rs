@@ -475,9 +475,9 @@ mod tests {
     use crate::{Fixture, generate::stand_in_left, new_module};
 
     /// A copy of this workspace with a module `menagerie`, which keeps arctic
-    /// foxes, as `cargo xtask new-module` leaves it. A project made from the
-    /// template runs these tests too, so the modules in them have names that
-    /// it gives none of its own.
+    /// foxes, as `cargo xtask new-module` leaves it. A project built on
+    /// Bento runs these tests too, so the modules in them have names that it
+    /// gives none of its own.
     fn with_a_menagerie() -> Fixture {
         let copy = Fixture::of_workspace();
         new_module::write(

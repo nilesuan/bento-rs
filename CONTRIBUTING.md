@@ -26,7 +26,7 @@ This repository is AI-first: coding agents write most of its changes. The same r
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
    ```
-4. Add an entry to the Unreleased section of [CHANGELOG.md](CHANGELOG.md) for a notable change. A fix says what a project made from the template must change to get it.
+4. Add an entry to the Unreleased section of [CHANGELOG.md](CHANGELOG.md) for a notable change. A fix says what a project built on Bento must change to get it.
 5. Open a pull request with the template and link the issue.
 6. CI must be green. On a pull request, it checks the packages your change can affect, and builds the image when the binary can change ([testing](docs/testing.md#what-ci-runs)). A push to `main` checks everything. On a pull request from a fork, most checks wait until the maintainer has read the change and runs them, so a check that waits is nothing you did wrong.
 7. Every pull request is reviewed before it merges, whoever wrote it. In this repository, coding agents have reviewed and merged since 2026-12-23, as the maintainer decided. The reviewer has not seen the reasoning behind the change, and reads it at its final commit. The change merges once every required check has passed.
@@ -40,7 +40,7 @@ git worktree add ../my-change -b feat/my-change origin/main
 cargo xtask copy-dependencies ../my-change
 ```
 
-Run it in the checkout that is built: it copies from the one that you are in to the one that you name. That one then compiles only the workspace's own crates: its first `cargo build` takes 50 seconds with the copy, instead of 173 on 4 cores. A second project made from the template can take them the same way, and a checkout that was filled can fill the next.
+Run it in the checkout that is built: it copies from the one that you are in to the one that you name. That one then compiles only the workspace's own crates: its first `cargo build` takes 50 seconds with the copy, instead of 173 on 4 cores. A new project, which starts as a copy of this repository, can take them the same way, and a checkout that was filled can fill the next.
 
 Copy before you build anything there, `cargo xtask` included, and from a checkout whose tests are built too, which need more dependencies. The command refuses a checkout where something is compiled, since the two builds may not fit together: run `cargo clean` in it first. If a dependency misses a file there, `cargo clean -p <crate>` has Cargo compile it again.
 

@@ -1,4 +1,4 @@
-//! What a project's program is made of, but for its own modules.
+//! Bento, the framework that a project plugs its modules into.
 //!
 //! A project names itself and lists its modules with [`Bento`], and gets a
 //! [`Program`]: the API, the background workers and the commands. Each

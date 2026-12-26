@@ -10,7 +10,8 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
   - An ID (FR, NFR, ASM, RISK, DEP, KI, DEBT) is never reused or renumbered. Read the whole table before you take the next one, and check the open pull requests: two in flight can take the same number.
   - Evidence names the commit, the CI run and the date. What did not run says NOT RUN, and a number nobody measured says Not measured. Never present a plan as a result.
   - Name roles, such as Maintainer, never people.
+- **Bento is a framework**, and what people make with it is a project built on Bento, which starts as a copy of this repository. Write Bento with a capital: `cargo xtask rename` puts a project's name wherever `bento` stands, and leaves the framework's. Decision records, and the changelog's released entries, keep the words of their day, and some call Bento a template.
 - **Dates are absolute, and in UTC** (2026-12-05, from `date -u +%F`), as everywhere ([the root's AGENTS.md](../AGENTS.md#definition-of-done)): never "last week" or the writer's local date. A time names its zone, as in 07:16Z.
 - **Links are relative, and must resolve**, anchors included: `cargo xtask architecture`, which `cargo test` runs, names each one that does not ([ADR 0089](adr/0089-check-that-markdown-links-resolve.md)).
 - **Pictures** are in `assets/`. Each has an `alt` text that says what it shows, or an empty one if it only decorates. One with a background comes twice, `-light` and `-dark`, in a `<picture>`. GitHub runs no script in an SVG and loads no font for it, so draw its text as outlines. No check looks for a picture that is missing: open the page after you move one.
-- **CHANGELOG.md** gets an entry under Unreleased for each notable change. A fix says what a project made from the template must change to get it.
+- **CHANGELOG.md** gets an entry under Unreleased for each notable change. A fix says what a project built on Bento must change to get it.
