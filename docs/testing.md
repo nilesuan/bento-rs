@@ -131,7 +131,7 @@ git worktree add --detach ../generated &&
 git worktree remove --force ../generated
 ```
 
-Outside the tiers, [Scorecard](../.github/workflows/scorecard.yml) scores how the repository guards its supply chain, on each push to `main` and weekly. It holds nothing: what falls short is an alert in code scanning ([ADR 0060](adr/0060-score-the-supply-chain-with-openssf-scorecard.md)).
+Outside the tiers, [Scorecard](../.github/workflows/scorecard.yml) scores how the repository guards its supply chain, on each push to `main` and weekly. It holds nothing: what falls short is an alert in code scanning ([ADR 0060](adr/0060-score-the-supply-chain-with-openssf-scorecard.md)). Its Vulnerabilities check skips each advisory that [`osv-scanner.toml`](../osv-scanner.toml) names, until its `effectiveUntil` ([ADR 0157](adr/0157-let-scorecard-skip-an-accepted-advisory-until-a-date.md)). To see what it counts, run osv-scanner 2.7.1, the version it takes, on a copy of the commit: `git archive HEAD | tar -x -C <empty folder>`, then `osv-scanner scan source -r <that folder>`.
 
 [Rescan](../.github/workflows/rescan.yml) learns what was published since the last push, every Monday and from Run workflow. Released image scans the newest release's image with Grype, as its release did, ignoring nothing, and Advisories checks `main`'s crates against RustSec's advisories with cargo-deny. It holds nothing: GitHub notifies a failed run to the user who created the workflow, or who last changed its schedule or enabled it, so once it is on `main` the maintainer disables and enables it; and each vulnerability with a fix in the image is an alert in code scanning ([ADR 0066](adr/0066-rescan-the-released-image-and-mains-crates-every-week.md)).
 
