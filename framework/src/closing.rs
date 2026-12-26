@@ -105,7 +105,7 @@ async fn read_and_throw_away(stream: &TcpStream) {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::ErrorKind, pin::pin, task::Poll};
+    use std::{pin::pin, task::Poll};
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -194,7 +194,7 @@ mod tests {
         let mut answer = Vec::new();
         let read = client.read_to_end(&mut answer).await;
         let err = read.expect_err("a reset");
-        assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
         assert!(answer.len() < ANSWER, "all of it came");
     }
 
