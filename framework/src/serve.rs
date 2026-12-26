@@ -48,7 +48,7 @@ use hyper_util::{
 };
 use platform::config::HttpConfig;
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{Semaphore, oneshot},
     time::sleep,
 };
@@ -59,14 +59,6 @@ use tokio_util::{
 use tower::Service as _;
 
 use crate::timed_writes::TimedWrites;
-
-/// The most bytes that the kernel holds of an answer, beside those on their
-/// way to the client. It holds up to 4 MiB on Linux otherwise, for each
-/// client that does not read, and takes more only once a third of that has
-/// gone: at 20 KB/s, a client that reads all the time would look for a
-/// minute as if it took nothing.
-#[cfg(target_os = "linux")]
-const MOST_UNSENT: u32 = 128 * 1024;
 
 /// How long a stop waits for a client to do its part: to send the rest of
 /// its request's headers, and at the end, to take the last answer.
@@ -85,8 +77,9 @@ pub struct ConnectionLimits {
     /// The most time that a write may wait for a client that takes nothing
     /// of its answer, before its connection is closed; `None` turns the
     /// limit off (`APP_WRITE_TIMEOUT_SECS`). An answer that is taken slowly
-    /// is served to its end, however long that takes, unless its client read
-    /// fast first, and then slows to a crawl ([ADR 0147]).
+    /// is served to its end, however long that takes, if its client takes
+    /// about 200 KB in that time, or about 2 MiB once it has read fast
+    /// ([ADR 0147]).
     ///
     /// [ADR 0147]: ../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
     pub write_timeout: Option<Duration>,
@@ -211,8 +204,7 @@ pub async fn serve(
                     first: Arc::new(Mutex::new(Some(signal))),
                     running: requests.clone(),
                 };
-                bound_what_the_kernel_holds(&stream, limits.write_timeout);
-                let stream = TimedWrites::new(stream, limits.write_timeout);
+                let stream = TimedWrites::accepted(stream, limits.write_timeout);
                 let connection = builder.serve_connection(
                     TokioIo::new(stream),
                     TowerToHyperService::new(tower_service),
@@ -253,28 +245,6 @@ pub async fn serve(
     }
     Ok(())
 }
-
-/// Has the kernel hold no more of an answer than [`MOST_UNSENT`] bytes ahead
-/// of what it sends, and none of it once the client has taken nothing for
-/// `write_timeout`. That is for the last answers of a connection: the server
-/// closes it once the kernel has them, and the kernel would go on offering
-/// them for minutes, beside the connections that count.
-#[cfg(target_os = "linux")]
-fn bound_what_the_kernel_holds(stream: &TcpStream, write_timeout: Option<Duration>) {
-    let socket = socket2::SockRef::from(stream);
-    for bounded in [
-        socket.set_tcp_notsent_lowat(MOST_UNSENT),
-        socket.set_tcp_user_timeout(write_timeout),
-    ] {
-        if let Err(error) = bounded {
-            tracing::debug!(%error, "limiting what the kernel holds for a connection failed");
-        }
-    }
-}
-
-/// Only Linux has both options.
-#[cfg(not(target_os = "linux"))]
-fn bound_what_the_kernel_holds(_: &TcpStream, _: Option<Duration>) {}
 
 /// Drives one connection, closing it if it sends no complete request within
 /// `head_timeout`, or before a stop finds it `too_late`. Both cover the phase
@@ -879,7 +849,7 @@ mod tests {
         use axum::body::{Body, Bytes};
         use http_body_util::Channel;
 
-        use super::MOST_UNSENT;
+        use crate::timed_writes::kernel::MOST_UNSENT;
 
         const PIECE: &[u8] = &[0; 64 * 1024];
         let taken = Arc::new(AtomicUsize::new(0));

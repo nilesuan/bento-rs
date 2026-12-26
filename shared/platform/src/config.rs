@@ -145,8 +145,8 @@ pub struct HttpConfig {
     /// How long `serve` waits for a client that takes nothing of its answer
     /// before it closes the connection (`APP_WRITE_TIMEOUT_SECS`, 60 by
     /// default; `0` turns it off). A client that reads slowly is served to
-    /// the end, however long that takes, unless it read fast first and then
-    /// slows to less than about 2 MiB in that time ([ADR 0147]).
+    /// the end, however long that takes, if it takes about 200 KB in that
+    /// time, or about 2 MiB once it has read fast ([ADR 0147]).
     ///
     /// [ADR 0147]: ../../../docs/adr/0147-close-a-connection-whose-client-takes-nothing.md
     pub write_timeout: Option<Duration>,

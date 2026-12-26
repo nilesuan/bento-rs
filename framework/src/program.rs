@@ -237,7 +237,9 @@ impl<Modules: List> Bento<Modules> {
     /// that a caller of the API uses belongs in a module.
     ///
     /// Told to stop, `serve` waits for a request of such a route for as long
-    /// as it runs, so a grace period covers the longest.
+    /// as it runs, so a grace period covers the longest. A route that reads a
+    /// body needs a time limit of its own: a client that never sends the rest
+    /// would keep its connection, and hold the stop, for ever.
     pub fn router(mut self, change: impl Fn(Router) -> Router + Send + Sync + 'static) -> Self {
         self.hooks.router = Some(match self.hooks.router.take() {
             Some(before) => Arc::new(move |router| change(before(router))),

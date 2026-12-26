@@ -9,6 +9,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
     time::{Sleep, sleep},
 };
 
@@ -30,14 +31,25 @@ pub struct TimedWrites<S> {
     limit: Option<Duration>,
     /// Runs while a write waits.
     waiting: Option<Pin<Box<Sleep>>>,
+    /// Called as the connection ends, for what the kernel still holds of it.
+    leave: fn(&S, Option<Duration>),
+}
+
+impl TimedWrites<TcpStream> {
+    /// A connection that the server has accepted.
+    pub fn accepted(stream: TcpStream, limit: Option<Duration>) -> Self {
+        kernel::hold_little(&stream);
+        Self::new(stream, limit, kernel::give_up_on_the_rest)
+    }
 }
 
 impl<S> TimedWrites<S> {
-    pub fn new(stream: S, limit: Option<Duration>) -> Self {
+    fn new(stream: S, limit: Option<Duration>, leave: fn(&S, Option<Duration>)) -> Self {
         Self {
             stream,
             limit,
             waiting: None,
+            leave,
         }
     }
 
@@ -58,6 +70,12 @@ impl<S> TimedWrites<S> {
         ready!(waiting.as_mut().poll(cx));
         tracing::debug!("closing a connection whose client takes nothing of its answer");
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+    }
+}
+
+impl<S> Drop for TimedWrites<S> {
+    fn drop(&mut self) {
+        (self.leave)(&self.stream, self.limit);
     }
 }
 
@@ -106,6 +124,54 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedWrites<S> {
     }
 }
 
+/// What the kernel holds of an answer for a client that does not take it.
+#[cfg(target_os = "linux")]
+pub mod kernel {
+    use std::{io, time::Duration};
+
+    use socket2::SockRef;
+    use tokio::net::TcpStream;
+
+    /// About the most bytes of an answer that the kernel takes ahead of what it
+    /// sends. Linux takes up to 4 MiB otherwise, for each client that does not
+    /// read, and has room again only once a third of that has gone: at 20 KB/s,
+    /// a client that reads all the time would look for a minute as if it took
+    /// nothing. With this, it has room again once half of it has gone, so a
+    /// client that takes 200 KB within the limit is seen to take something.
+    pub const MOST_UNSENT: u32 = 128 * 1024;
+
+    pub fn hold_little(stream: &TcpStream) {
+        log_failure(SockRef::from(stream).set_tcp_notsent_lowat(MOST_UNSENT));
+    }
+
+    /// The server closes a connection once the kernel has the last of its
+    /// answers, and the kernel would go on offering that for minutes, beside
+    /// the connections that count. Not for an open connection: this clock does
+    /// not start again each time that a client takes a little, so it would end
+    /// some that read slowly but all the time.
+    pub fn give_up_on_the_rest(stream: &TcpStream, limit: Option<Duration>) {
+        log_failure(SockRef::from(stream).set_tcp_user_timeout(limit));
+    }
+
+    fn log_failure(set: io::Result<()>) {
+        if let Err(error) = set {
+            tracing::debug!(%error, "limiting what the kernel holds for a connection failed");
+        }
+    }
+}
+
+/// Only Linux has the options.
+#[cfg(not(target_os = "linux"))]
+mod kernel {
+    use std::time::Duration;
+
+    use tokio::net::TcpStream;
+
+    pub fn hold_little(_: &TcpStream) {}
+
+    pub fn give_up_on_the_rest(_: &TcpStream, _: Option<Duration>) {}
+}
+
 #[cfg(test)]
 mod tests {
     use tokio::{
@@ -120,7 +186,7 @@ mod tests {
     /// A connection that holds 16 bytes that its client has not taken.
     fn connection(limit: Option<Duration>) -> (TimedWrites<DuplexStream>, DuplexStream) {
         let (server, client) = duplex(16);
-        (TimedWrites::new(server, limit), client)
+        (TimedWrites::new(server, limit, |_, _| {}), client)
     }
 
     #[tokio::test(start_paused = true)]
@@ -188,5 +254,30 @@ mod tests {
         let written = timeout(LIMIT * 1_000, server.write_all(&[7; 17])).await;
 
         assert!(written.is_err(), "the write did not wait");
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_kernel_has_a_limit_of_its_own_only_once_the_connection_ends() {
+        use socket2::SockRef;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
+        let addr = listener.local_addr().expect("the bound address");
+        let (_client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (stream, _) = accepted.expect("a connection");
+
+        let connection = TimedWrites::accepted(stream, Some(LIMIT));
+
+        let socket = SockRef::from(&connection.stream);
+        let handle = socket.try_clone().expect("a second handle");
+        assert_eq!(
+            socket.tcp_notsent_lowat().expect("the option"),
+            kernel::MOST_UNSENT
+        );
+        assert_eq!(handle.tcp_user_timeout().expect("the option"), None);
+
+        drop(connection);
+
+        assert_eq!(handle.tcp_user_timeout().expect("the option"), Some(LIMIT));
     }
 }
