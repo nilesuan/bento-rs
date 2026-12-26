@@ -31,7 +31,7 @@
   2. CI that passes;
   3. dependencies kept within the minimum Rust version;
   4. documentation that matches the code.
-- **Support coverage:** one maintainer, as time allows. There is no on-call and no response time.
+- **Support coverage:** one maintainer, as time allows. There is no on-call and no response time. Since 2026-12-26, someone else can take over if the maintainer can't go on ([GOVERNANCE.md](../../GOVERNANCE.md#if-the-maintainer-is-away)). Until then they have no part in the schedule below.
 
 ## Maintenance schedule
 
