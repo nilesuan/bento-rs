@@ -84,6 +84,12 @@ pub const RUN_SCRIPT: &str = r#"-c "import os; exec(os.environ['STOP_AT_THE_LAST
 /// It reads each file that [`crate::workflows::check`] reads, and leaves to
 /// that check what cannot be read.
 pub fn check(root: &Path) -> Vec<String> {
+    problems(&read(root))
+}
+
+/// Each workflow under `root` that is a file the check can read: its path,
+/// relative to the root, and its text, in the order of their paths.
+pub(crate) fn read(root: &Path) -> Vec<(String, String)> {
     let dir = root.join(WORKFLOWS);
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
@@ -100,7 +106,7 @@ pub fn check(root: &Path) -> Vec<String> {
         })
         .collect();
     files.sort();
-    problems(&files)
+    files
 }
 
 /// What is wrong with the workflows `files`, each a path, relative to the
@@ -434,13 +440,13 @@ fn names_all_of_github(text: &str) -> bool {
 /// A line that holds more than blanks and a comment: its number, from 1,
 /// its indentation, and its text, without either.
 #[derive(Debug, Clone, Copy)]
-struct Line<'a> {
-    number: usize,
-    indent: usize,
-    text: &'a str,
+pub(crate) struct Line<'a> {
+    pub(crate) number: usize,
+    pub(crate) indent: usize,
+    pub(crate) text: &'a str,
 }
 
-fn significant<'a>(raw: &[&'a str]) -> Vec<Line<'a>> {
+pub(crate) fn significant<'a>(raw: &[&'a str]) -> Vec<Line<'a>> {
     raw.iter()
         .enumerate()
         .filter_map(|(at, line)| {
@@ -457,7 +463,7 @@ fn significant<'a>(raw: &[&'a str]) -> Vec<Line<'a>> {
 
 /// `text` without the `- ` that starts an item of a list, and the blanks
 /// after it.
-fn item(text: &str) -> &str {
+pub(crate) fn item(text: &str) -> &str {
     text.strip_prefix('-')
         .filter(|rest| rest.starts_with(' '))
         .map_or(text, str::trim_start)
@@ -465,7 +471,7 @@ fn item(text: &str) -> &str {
 
 /// Where the keys of the mapping that starts on `line` are: after its `- `,
 /// if it starts an item.
-fn key_column(line: Line) -> usize {
+pub(crate) fn key_column(line: Line) -> usize {
     line.indent + (line.text.len() - item(line.text).len())
 }
 
@@ -476,7 +482,7 @@ fn starts_an_item(line: Line) -> bool {
 
 /// The key of `text`, a line of a block mapping, and what follows its
 /// colon, if the key is a plain name, in quotes or not.
-fn entry(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn entry(text: &str) -> Option<(&str, &str)> {
     let (key, value) = match text.split_once(": ") {
         Some((key, value)) => (key, value.trim()),
         None => (text.strip_suffix(':')?, ""),
@@ -491,7 +497,7 @@ fn entry(text: &str) -> Option<(&str, &str)> {
 
 /// `value` without the quotes around it, if it is in quotes with none
 /// inside.
-fn unquoted(value: &str) -> &str {
+pub(crate) fn unquoted(value: &str) -> &str {
     for quote in ['"', '\''] {
         if let Some(inner) = value
             .strip_prefix(quote)
@@ -506,7 +512,7 @@ fn unquoted(value: &str) -> &str {
 
 /// The keys at `column` of the mapping that goes on from line `from`, up to
 /// the first line less indented.
-fn keys_at(lines: &[Line], from: usize, column: usize) -> Vec<usize> {
+pub(crate) fn keys_at(lines: &[Line], from: usize, column: usize) -> Vec<usize> {
     lines
         .iter()
         .enumerate()
@@ -546,7 +552,7 @@ fn parent(lines: &[Line], at: usize) -> Option<usize> {
 /// The line that starts the item of a list, `- …`, that holds the key on
 /// line `at`: that line itself, or the first line above it that is less
 /// indented, if it starts an item whose keys are where this one is.
-fn step_start(lines: &[Line], at: usize) -> Option<usize> {
+pub(crate) fn step_start(lines: &[Line], at: usize) -> Option<usize> {
     if starts_an_item(lines[at]) {
         return Some(at);
     }
@@ -681,6 +687,22 @@ mod tests {
             "{found:?}"
         );
         assert!(found[0].ends_with("(ADR 0095)."), "{found:?}");
+    }
+
+    #[test]
+    fn the_workflows_under_the_root_are_checked() {
+        let root = tempfile::tempdir().expect("a temporary folder");
+        let workflows = root.path().join(WORKFLOWS);
+        fs::create_dir_all(&workflows).expect("the folders");
+        let text = workflow(&fuzz_step("build-fuzzers", RUN));
+        fs::write(workflows.join("fuzz.yml"), text).expect("a workflow");
+
+        let found = check(root.path());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].starts_with(".github/workflows/fuzz.yml:17: the step's `args` do not run "),
+            "{found:?}"
+        );
     }
 
     #[test]
