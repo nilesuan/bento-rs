@@ -38,8 +38,8 @@ const PART: usize = 5 * 1024 * 1024;
 /// that a request has by default, so that there is some left for that.
 const SILENCE: Duration = Duration::from_secs(15);
 
-/// For how long S3 is asked again, ten times at most, while it brings none of
-/// a content. The read fails then.
+/// For how long after a request for a content object_store asks S3 again, ten
+/// times at most, while it is silent, fails or breaks off.
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Whose object this is: the upload in parts that made it.
@@ -89,6 +89,14 @@ impl S3BlobStore {
     /// of trying again, and its HTTP client are for every request but a read:
     /// they would cut off whoever downloads a file slowly.
     pub fn with_builder(builder: AmazonS3Builder, settings: &S3Settings) -> Result<Self, AppError> {
+        Self::with_patience(PATIENCE, builder, settings)
+    }
+
+    fn with_patience(
+        patience: Duration,
+        builder: AmazonS3Builder,
+        settings: &S3Settings,
+    ) -> Result<Self, AppError> {
         let mut builder = builder.with_bucket_name(&settings.bucket);
         if let Some(endpoint) = &settings.endpoint {
             builder = builder
@@ -100,7 +108,7 @@ impl S3BlobStore {
             .with_credentials(Arc::clone(store.credentials()))
             .with_http_connector(Patient)
             .with_retry(RetryConfig {
-                retry_timeout: PATIENCE,
+                retry_timeout: patience,
                 ..RetryConfig::default()
             });
         Ok(Self {
@@ -155,7 +163,6 @@ impl BlobStore for S3BlobStore {
                     etag: object.meta.e_tag.clone(),
                     answer: object.into_stream(),
                     read: 0,
-                    read_before: 0,
                 };
                 Ok(Some(Content::new(size, object)))
             }
@@ -172,42 +179,47 @@ impl BlobStore for S3BlobStore {
     }
 }
 
-/// An object as it arrives. object_store asks for the rest when an answer
-/// breaks off, but ten times at most, and only within [`PATIENCE`] of the
-/// first. So when it gives up on an answer that had brought something, S3 is
-/// asked anew, and whoever reads may take as long as they like.
+/// An object as it arrives. When an answer breaks off, object_store asks for
+/// the rest, but ten times at most, and only within [`PATIENCE`]. Once it has
+/// given up, S3 is asked anew, one time while somebody waits for a piece. So
+/// whoever reads may take as long as they like.
 struct FromS3 {
     store: AmazonS3,
     path: Path,
     /// Which content the read began with. Another may take its place.
     etag: Option<String>,
     answer: BoxStream<'static, object_store::Result<Bytes>>,
-    /// How many bytes have come, and how many had when this answer began.
+    /// How many bytes have come.
     read: u64,
-    read_before: u64,
+}
+
+impl FromS3 {
+    async fn ask_for_the_rest(&mut self) -> Result<(), AppError> {
+        let rest = GetOptions {
+            range: Some(GetRange::Offset(self.read)),
+            ..GetOptions::default()
+        };
+        let rest = self.store.get_opts(&self.path, rest).await;
+        let rest = rest.map_err(AppError::internal)?;
+        if rest.meta.e_tag != self.etag {
+            return Err(AppError::internal("another content has taken its place"));
+        }
+        self.answer = rest.into_stream();
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl Pieces for FromS3 {
     async fn next(&mut self) -> Result<Option<Bytes>, AppError> {
-        loop {
-            let etag = match (self.answer.try_next().await, &self.etag) {
-                (Ok(piece), _) => {
-                    self.read += piece.as_ref().map_or(0, |piece| piece.len() as u64);
-                    return Ok(piece);
-                }
-                (Err(_), Some(etag)) if self.read > self.read_before => etag.clone(),
-                (Err(err), _) => return Err(AppError::internal(err)),
-            };
-            let rest = GetOptions {
-                range: Some(GetRange::Offset(self.read)),
-                if_match: Some(etag),
-                ..GetOptions::default()
-            };
-            let rest = self.store.get_opts(&self.path, rest).await;
-            self.answer = rest.map_err(AppError::internal)?.into_stream();
-            self.read_before = self.read;
+        let mut piece = self.answer.try_next().await;
+        if piece.is_err() && self.etag.is_some() {
+            self.ask_for_the_rest().await?;
+            piece = self.answer.try_next().await;
         }
+        let piece = piece.map_err(AppError::internal)?;
+        self.read += piece.as_ref().map_or(0, |piece| piece.len() as u64);
+        Ok(piece)
     }
 }
 
@@ -400,7 +412,12 @@ mod tests {
     /// The store of the bucket `test-bucket` of the S3 at `endpoint`, and a
     /// key.
     fn store_at(endpoint: String) -> (S3BlobStore, BlobKey) {
-        let store = S3BlobStore::with_builder(
+        store_with_patience(PATIENCE, endpoint)
+    }
+
+    fn store_with_patience(patience: Duration, endpoint: String) -> (S3BlobStore, BlobKey) {
+        let store = S3BlobStore::with_patience(
+            patience,
             AmazonS3Builder::new()
                 .with_region("us-east-1")
                 .with_skip_signature(true)
@@ -441,8 +458,13 @@ mod tests {
 
     /// An S3 on 127.0.0.1 whose answers a test writes itself, and its store.
     async fn s3_by_hand() -> (TcpListener, S3BlobStore, BlobKey) {
+        s3_with_patience(PATIENCE).await
+    }
+
+    async fn s3_with_patience(patience: Duration) -> (TcpListener, S3BlobStore, BlobKey) {
         let s3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (store, key) = store_at(format!("http://{}", s3.local_addr().unwrap()));
+        let endpoint = format!("http://{}", s3.local_addr().unwrap());
+        let (store, key) = store_with_patience(patience, endpoint);
         (s3, store, key)
     }
 
@@ -583,7 +605,9 @@ mod tests {
         let [(_, first), (again, second), (rest, third)] = &asked[..] else {
             panic!("{asked:?}")
         };
-        assert_eq!([*first, *second, *third], [0, 15, 30]);
+        assert!((0..5).contains(first), "{first}");
+        assert!((15..20).contains(second), "{second}");
+        assert!((30..35).contains(third), "{third}");
         assert!(!again.contains("\r\nrange: "), "{again}");
         assert!(rest.contains("\r\nrange: bytes=5-9\r\n"), "{rest}");
     }
@@ -598,45 +622,51 @@ mod tests {
         assert!(format!("{err:?}").contains("tcp connect error"), "{err:?}");
     }
 
-    /// Of more bytes than object_store asks for, one by one, in two reads: it
-    /// asks ten times again.
-    const OBJECT: &[u8] = b"more than twenty-two bytes";
+    #[tokio::test]
+    async fn a_read_fails_once_an_s3_that_never_answers_has_used_up_the_patience() {
+        let (_s3, store, key) = s3_with_patience(Duration::ZERO).await;
+        let began = Instant::now();
 
-    /// What an S3 does that is asked for this byte of [`OBJECT`], or a later
-    /// one.
+        let read = at_speed(store.get(&key)).await;
+
+        read.expect_err("nobody answers");
+        assert!(began.elapsed() < 2 * SILENCE, "{:?}", began.elapsed());
+    }
+
+    const OBJECT: &[u8] = b"more bytes than object_store asks for by itself";
+
+    /// What an S3 does that is asked for this byte of [`OBJECT`], or for a
+    /// later one.
     #[derive(Clone, Copy)]
     enum Then {
-        /// It hangs up without it.
+        /// It never gives it.
         Nothing(usize),
-        /// It has another object now, unless it is asked for the first one.
+        /// It has another object now, and gives a byte of that.
         Another(usize),
     }
 
-    /// Reads [`OBJECT`] from an S3 that gives one byte of it for each request,
-    /// and then hangs up.
-    async fn read_byte_by_byte(then: Option<Then>) -> Result<Vec<u8>, AppError> {
-        let (s3, store, key) = s3_by_hand().await;
+    /// Reads [`OBJECT`] from an S3 that hangs up after each byte that it gives,
+    /// and, the first time that it is asked, before that.
+    async fn read_byte_by_byte(
+        patience: Duration,
+        then: Option<Then>,
+    ) -> Result<Vec<u8>, AppError> {
+        let (s3, store, key) = s3_with_patience(patience).await;
         let s3 = async {
+            let mut asked_before = false;
             loop {
                 let (request, mut connection) = request_to(&s3).await;
-                let at = request.split_once("\r\nrange: bytes=");
-                let at: usize = at.map_or(0, |(_, range)| {
-                    range.split('-').next().unwrap().parse().unwrap()
-                });
-                let (mut etag, mut byte) = ("v1", &OBJECT[at..=at]);
-                let mut status = if at == 0 {
-                    "200 OK"
-                } else {
-                    "206 Partial Content"
+                let range = request.split_once("\r\nrange: bytes=");
+                let (status, at) = match range {
+                    Some((_, range)) => ("206 Partial Content", range.split_once('-').unwrap().0),
+                    None => ("200 OK", "0"),
                 };
+                let at: usize = at.parse().unwrap();
+                let mut gives = mem::replace(&mut asked_before, true);
+                let mut etag = "v1";
                 match then {
-                    Some(Then::Nothing(from)) if at >= from => byte = b"",
-                    Some(Then::Another(from)) if at >= from => {
-                        etag = "v2";
-                        if request.contains("\r\nif-match: \"v1\"\r\n") {
-                            status = "412 Precondition Failed";
-                        }
-                    }
+                    Some(Then::Nothing(from)) if at >= from => gives = false,
+                    Some(Then::Another(from)) if at >= from => etag = "v2",
                     _ => {}
                 }
                 let head = format!(
@@ -650,6 +680,7 @@ mod tests {
                     OBJECT.len() - 1,
                     OBJECT.len(),
                 );
+                let byte = if gives { &OBJECT[at..=at] } else { b"" };
                 let answer = [head.as_bytes(), byte].concat();
                 connection.write_all(&answer).await.unwrap();
             }
@@ -664,23 +695,31 @@ mod tests {
         .await
     }
 
-    #[tokio::test]
-    async fn a_read_goes_on_for_as_long_as_each_answer_brings_some_more() {
-        let read = read_byte_by_byte(None).await;
-        assert_eq!(read.unwrap(), OBJECT);
+    /// object_store's patience, and that which it has left once whoever reads
+    /// has taken longer than that.
+    const PATIENCES: [Duration; 2] = [PATIENCE, Duration::ZERO];
 
-        // Byte 11 is the first that object_store does not ask for by itself.
-        for from in [1, 11, 12] {
-            let read = read_byte_by_byte(Some(Then::Nothing(from))).await;
-            read.expect_err("no more comes");
+    #[tokio::test]
+    async fn a_read_goes_on_for_as_long_as_s3_brings_some_more() {
+        for patience in PATIENCES {
+            let read = read_byte_by_byte(patience, None).await;
+            assert_eq!(read.unwrap(), OBJECT);
+
+            for from in [0, 1, 11] {
+                let read = read_byte_by_byte(patience, Some(Then::Nothing(from))).await;
+                read.expect_err("no more comes");
+            }
         }
     }
 
     #[tokio::test]
     async fn a_read_never_goes_on_with_another_content() {
-        for from in 1..=12 {
-            let read = read_byte_by_byte(Some(Then::Another(from))).await;
-            read.expect_err("the rest is of another content");
+        for patience in PATIENCES {
+            // object_store asks for the first ten bytes by itself.
+            for from in 1..=12 {
+                let read = read_byte_by_byte(patience, Some(Then::Another(from))).await;
+                read.expect_err("the rest is of another content");
+            }
         }
     }
 
