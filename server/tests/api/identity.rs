@@ -538,10 +538,12 @@ async fn a_change_of_password_needs_a_user_the_current_one_and_a_strong_new_one(
     let new = Uuid::now_v7().to_string();
     let wrong = json!({ "currentPassword": "a wrong guess", "newPassword": new });
     let weak = json!({ "currentPassword": PASSWORD, "newPassword": "short" });
+    let same = json!({ "currentPassword": PASSWORD, "newPassword": PASSWORD });
 
     for (input, code) in [
         (&wrong, "identity.wrong_password"),
         (&weak, "identity.weak_password"),
+        (&same, "identity.same_password"),
     ] {
         let rest = app.post_as(&ada, uri, input.clone()).await;
         let input = json!({ "input": input });

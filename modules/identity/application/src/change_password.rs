@@ -53,7 +53,9 @@ impl fmt::Debug for ChangePasswordInput {
 /// `identity.too_many_attempts` before any password is checked: whoever has a
 /// token tries as few passwords here as at signing in. A wrong one gets
 /// `identity.wrong_password`, and only the log is told of any other reason,
-/// and never whose password it was.
+/// and never whose password it was. A new password that is the current one
+/// gets `identity.same_password`, and is no attempt: whoever knew it could
+/// still sign in.
 ///
 /// Every session of the user ends, the one that asked included, and their
 /// reset links go: whoever holds a copy of a token, or a link, is out. The
@@ -117,6 +119,9 @@ impl ChangePassword {
             .authorize(actor, &CHANGE_PASSWORD.on(own))
             .await?;
         let password = Password::parse(&input.new_password)?;
+        if input.new_password == input.current_password {
+            return Err(IdentityError::SamePassword.into());
+        }
         self.attempts
             .count(AttemptFlow::PasswordChange, actor, Target::User(user_id))
             .await?;
@@ -393,10 +398,16 @@ mod tests {
         let change = harness.accounts_limited(&limits).change_password;
         let ada = |ip| Actor::user(ada.user_id).with_source_ip(ip);
 
-        // Not an attempt: nothing costly comes of it.
-        let weak = input(PASSWORD, too_short());
-        let refused = change.execute(&ada(ADDRESS), weak).await.unwrap_err();
-        assert_eq!(refused.code(), "identity.weak_password");
+        // Neither is an attempt: nothing costly comes of it.
+        for (new, code) in [
+            (too_short(), "identity.weak_password"),
+            (PASSWORD, "identity.same_password"),
+        ] {
+            let useless = input(PASSWORD, new);
+            let refused = change.execute(&ada(ADDRESS), useless).await.unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::Validation);
+            assert_eq!(refused.code(), code);
+        }
         for ip in [ADDRESS, OTHER_ADDRESS] {
             let guess = input(&new_password(), &new_password());
             let wrong = change.execute(&ada(ip), guess).await.unwrap_err();

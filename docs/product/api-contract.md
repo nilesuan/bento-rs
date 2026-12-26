@@ -55,7 +55,7 @@ The third column is the action that the use case asks for ([what they may do](..
 | `POST /auth/resend-verification` | `resendEmailVerification` | Signed in | 204 | 429 `identity.too_many_attempts` |
 | `POST /auth/request-password-reset` | `requestPasswordReset` | Public | 202, account or not | 429 `identity.too_many_attempts`, account or not |
 | `POST /auth/reset-password` | `resetPassword` | Public | 204; ends the user's sessions | 422 `identity.invalid_link`, `identity.weak_password` |
-| `POST /auth/change-password` | `changePassword` | `identity:ChangePassword` on oneself (own, but not service accounts) | 200 session: a new one. Every other ends, the caller's included, and their access tokens stop at once | 422 `identity.wrong_password`, `identity.weak_password`; 429 `identity.too_many_attempts` |
+| `POST /auth/change-password` | `changePassword` | `identity:ChangePassword` on oneself (own, but not service accounts) | 200 session: a new one. Every other ends, the caller's included, and their access tokens stop at once | 422 `identity.wrong_password`, `identity.weak_password`, `identity.same_password`; 429 `identity.too_many_attempts` |
 
 ### Service accounts
 
@@ -314,7 +314,7 @@ No route reads an `Idempotency-Key` header.
 
 | Error or failure | Meaning | Client action | Retry conditions |
 |---|---|---|---|
-| 422 `request.invalid_*`; `identity.weak_password`; the other modules' `invalid_*`; `access.implicit_role`, `orders.unknown_customer`, `features.too_many_users` | Unreadable, or a module's validation failed; `detail` says why. `notifications` codes come only from operations that send email | Fix the request | Never unchanged |
+| 422 `request.invalid_*`; `identity.weak_password`, `identity.same_password`; the other modules' `invalid_*`; `access.implicit_role`, `orders.unknown_customer`, `features.too_many_users` | Unreadable, or a module's validation failed; `detail` says why. `notifications` codes come only from operations that send email | Fix the request | Never unchanged |
 | 422 `page.invalid_cursor`, `page.invalid_limit` | A bad cursor, both directions, or a size out of range | Start from the first page, or fix the size | Never unchanged |
 | 422 `identity.invalid_link` | The emailed token is unknown, expired or used; for a reset, since #291 the link is spent as soon as the reset claims it, before the hash, so a second request bringing the same link is refused; and a reset saves no password, and is refused too, where, while it hashes, its user's erasure deletes their links, or another reset of theirs, with another link, completes first (#293). One that only the account's deletion overlaps saves its password, which the erasure then deletes | Ask for a new link | Never with that token: a reset spends the link when it claims it, so a reset that fails after the claim, or a second request bringing the same link, needs a new one. A weak-password rejection comes before the claim and leaves the link usable ([KI-29](known-issues.md)) |
 | 422 `identity.wrong_password` | The password that a user gave as their current one, to change it, is not: a mistake, or a reset or another change came first ([ADR 0155](../adr/0155-let-users-change-their-own-password-by-a-default-policy.md)) | Ask the user again, or offer a reset | With another one: each try counts against its [limit](#limits) |

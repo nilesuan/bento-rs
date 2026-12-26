@@ -279,9 +279,10 @@ impl IdentityMutation {
     /// go on with. Needs `identity:ChangePassword` on
     /// `urn:bento::users:user/<id>`, which every user has on themselves
     /// unless an admin takes it away. Fails with `identity.wrong_password`
-    /// when the current password is wrong, and with `TOO_MANY_REQUESTS` when
-    /// the user, or the caller's address, has tried too often: `retryAfter`
-    /// says how many seconds to wait.
+    /// when the current password is wrong, with `identity.same_password`
+    /// when the new one is the same, and with `TOO_MANY_REQUESTS` when the
+    /// user, or the caller's address, has tried too often: `retryAfter` says
+    /// how many seconds to wait.
     #[graphql(guard = "Costly")]
     async fn change_password(
         &self,

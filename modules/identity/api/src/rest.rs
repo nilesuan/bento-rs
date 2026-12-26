@@ -331,7 +331,8 @@ async fn reset_password(
 
 /// Changes the caller's own password.
 ///
-/// Given the current one: a wrong one is 422 `identity.wrong_password`.
+/// Given the current one: a wrong one is 422 `identity.wrong_password`, and
+/// a new one that is the same is 422 `identity.same_password`.
 /// Every session of the user ends, the caller's included, and the answer is
 /// a new one to go on with. Needs `identity:ChangePassword` on
 /// `urn:bento::users:user/<id>`, which every user has on themselves unless
