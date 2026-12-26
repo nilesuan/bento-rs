@@ -6,9 +6,9 @@ use uuid::Uuid;
 
 use crate::{FileContent, FileView, get_file::readable_file};
 
-/// Fetches a file's record and its content. Needs `files:GetFile`, like
-/// [`GetFile`](crate::GetFile): a file the caller may not read is
-/// `files.not_found`.
+/// Fetches a file's record, and opens its content for the caller to read.
+/// Needs `files:GetFile`, like [`GetFile`](crate::GetFile): a file the caller
+/// may not read is `files.not_found`.
 #[derive(Clone)]
 pub struct DownloadFile {
     authorizer: Arc<dyn Authorizer>,
@@ -45,7 +45,7 @@ impl DownloadFile {
         };
         Ok(FileContent {
             file: FileView::from(&file),
-            content: content.collect().await?,
+            content,
         })
     }
 }
@@ -73,7 +73,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(download.file, FileView::from(&file));
-        assert_eq!(download.content, b"hello");
+        assert_eq!(download.content.collect().await.unwrap(), b"hello");
         assert_eq!(authorizer.asked(), [on_file(GET_FILE, &file)]);
     }
 

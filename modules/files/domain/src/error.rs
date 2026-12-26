@@ -16,9 +16,9 @@ pub enum FileError {
     NotFound,
 }
 
-/// Where the module's error codes are defined, but for the two of the limit
-/// on uploads at once, which only `files-api` knows (`places.rs`). Codes are
-/// part of the API: never change one that has shipped.
+/// Where the module's error codes are defined, but for the two of the limits
+/// on transfers at once, which only `files-api` knows (`places.rs`). Codes
+/// are part of the API: never change one that has shipped.
 impl From<FileError> for AppError {
     fn from(err: FileError) -> Self {
         let message = err.to_string();

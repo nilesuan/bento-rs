@@ -919,7 +919,7 @@ impl FromStr for TransportKind {
 pub const MAX_FILES_MAX_BYTES: usize = i32::MAX as usize;
 
 /// The files module: where uploads are kept, how large they may be, and how
-/// many run at once.
+/// many files the process carries at once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilesConfig {
     pub storage: FileStorage,
@@ -930,6 +930,10 @@ pub struct FilesConfig {
     /// by default), and one caller a quarter of them. Each takes up to 13 MiB
     /// of memory with S3, whatever its size, and less with a directory.
     pub max_uploads: NonZeroUsize,
+    /// How many downloads the process carries at once
+    /// (`FILES_MAX_DOWNLOADS`, 128 by default), and one caller a quarter of
+    /// them. Each takes up to 1 MiB of memory, whatever its size.
+    pub max_downloads: NonZeroUsize,
 }
 
 /// Where uploaded files are kept: `FILES_STORAGE`.
@@ -1228,6 +1232,7 @@ impl Config {
                 },
                 max_bytes: env.files_max_bytes()?,
                 max_uploads: env.at_once("FILES_MAX_UPLOADS", "24")?,
+                max_downloads: env.at_once("FILES_MAX_DOWNLOADS", "128")?,
             },
             jobs: JobsConfig {
                 queue: match env.parse_or("JOBS_QUEUE", "postgres")? {
@@ -2520,6 +2525,7 @@ mod tests {
                 },
                 max_bytes: 10 * 1024 * 1024,
                 max_uploads: NonZeroUsize::new(24).unwrap(),
+                max_downloads: NonZeroUsize::new(128).unwrap(),
             }
         );
         assert_eq!(config.jobs.queue, JobQueueConfig::Postgres);
@@ -3089,27 +3095,23 @@ mod tests {
     }
 
     #[test]
-    fn a_process_carries_one_upload_at_once_or_more() {
-        let uploads = |value: &str| {
-            config(&[DATABASE, SECRET, ("FILES_MAX_UPLOADS", value)])
-                .map(|config| config.files.max_uploads.get())
-        };
+    fn a_process_carries_one_upload_and_one_download_at_once_or_more() {
+        let config = |setting, value| config(&[DATABASE, SECRET, (setting, value)]);
 
-        assert_eq!(uploads("3").unwrap(), 3);
+        let uploads = config("FILES_MAX_UPLOADS", "3").unwrap().files;
+        assert_eq!(uploads.max_uploads.get(), 3);
+        let downloads = config("FILES_MAX_DOWNLOADS", "3").unwrap().files;
+        assert_eq!(downloads.max_downloads.get(), 3);
         // The last is more than a semaphore holds.
         let too_many = ((usize::MAX >> 3) + 1).to_string();
-        for value in ["0", "-1", "many", &too_many] {
-            let error = uploads(value).unwrap_err();
-            assert!(
-                matches!(
-                    error,
-                    ConfigError::Invalid {
-                        name: "FILES_MAX_UPLOADS",
-                        ..
-                    }
-                ),
-                "{value}: {error}"
-            );
+        for setting in ["FILES_MAX_UPLOADS", "FILES_MAX_DOWNLOADS"] {
+            for value in ["0", "-1", "many", &too_many] {
+                let error = config(setting, value).unwrap_err();
+                assert!(
+                    matches!(error, ConfigError::Invalid { name, .. } if name == setting),
+                    "{setting}={value}: {error}"
+                );
+            }
         }
     }
 

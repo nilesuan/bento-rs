@@ -1,4 +1,4 @@
-use files_domain::File;
+use files_domain::{Content, File};
 use kernel::Timestamp;
 use uuid::Uuid;
 
@@ -29,8 +29,9 @@ impl From<&File> for FileView {
 }
 
 /// A file's record and its content, for a download.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct FileContent {
     pub file: FileView,
-    pub content: Vec<u8>,
+    /// The store gives it as it is read, so reading it may fail halfway.
+    pub content: Content,
 }

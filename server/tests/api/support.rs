@@ -1,15 +1,20 @@
 use std::{
     num::{NonZeroU32, NonZeroUsize},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
     time::{Duration, Instant},
 };
 
 use access_application::Principal;
 use axum::{
     Router,
-    body::Body,
+    body::{Body, Bytes},
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
+    response::Response,
 };
+use files_domain::{BlobKey, BlobStore, Content, Pieces};
 use files_infrastructure::InMemoryBlobStore;
 use framework::{
     App, Authentication, ClientIp, Health, InMemory, Modules, RequestCounters, RequestLimits,
@@ -19,7 +24,7 @@ use http_body_util::BodyExt;
 use identity_application::{AppSettings, AppSignInSettings, AttemptLimits, ProviderSettings};
 use identity_domain::{AllowedApps, AppDocumentFields, AttemptKeys, Resources, RevokedTokens};
 use identity_infrastructure::{InMemoryAppDocuments, InMemoryRevokedTokens, testing::FakeProvider};
-use kernel::{Actor, Clock, NewJob, SystemClock, TimeDelta, Timestamp, UserEraser};
+use kernel::{Actor, AppError, Clock, NewJob, SystemClock, TimeDelta, Timestamp, UserEraser};
 use notifications_domain::{DeliveryError, Email, EmailSender, jobs::SEND_EMAIL};
 use notifications_infrastructure::InMemoryMailbox;
 use orders_application::EraseCustomerOrders;
@@ -47,6 +52,10 @@ pub const MAX_UPLOAD_BYTES: usize = 128 * 1024;
 /// How many uploads the test app carries at once, and one caller a quarter of
 /// them.
 pub const MAX_UPLOADS: NonZeroUsize = NonZeroUsize::new(8).expect("it is not 0");
+
+/// How many downloads, in the same way: another number, so that a test fails
+/// where one takes the other's place.
+pub const MAX_DOWNLOADS: NonZeroUsize = NonZeroUsize::new(4).expect("it is not 0");
 
 /// An app that [`TestApp::with_apps`] lets in: the address of its document,
 /// and where it has people sent back to.
@@ -135,7 +144,7 @@ pub struct TestApp {
     /// Every email delivered so far, oldest first.
     sent: Mutex<Vec<Email>>,
     clock: Arc<TestClock>,
-    blobs: InMemoryBlobStore,
+    blobs: CountedBlobs,
     app_documents: InMemoryAppDocuments,
 }
 
@@ -161,6 +170,46 @@ impl EmailSender for MailServer {
             Some(refusal) => Err(refusal(format!("no mail for {} now", email.to().as_str()))),
             None => self.mailbox.send(email, deadline).await,
         }
+    }
+}
+
+/// Where the app's files go: memory, and it counts what is read of them
+/// ([`TestApp::file_bytes_read`]).
+#[derive(Clone, Default)]
+struct CountedBlobs {
+    memory: InMemoryBlobStore,
+    read: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for CountedBlobs {
+    async fn put(&self, key: &BlobKey, content: Content) -> Result<(), AppError> {
+        self.memory.put(key, content).await
+    }
+
+    async fn get(&self, key: &BlobKey) -> Result<Option<Content>, AppError> {
+        let content = self.memory.get(key).await?;
+        let read = self.read.clone();
+        Ok(content.map(|content| Content::new(content.size(), Counted { content, read })))
+    }
+
+    async fn delete(&self, key: &BlobKey) -> Result<(), AppError> {
+        self.memory.delete(key).await
+    }
+}
+
+struct Counted {
+    content: Content,
+    read: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Pieces for Counted {
+    async fn next(&mut self) -> Result<Option<Bytes>, AppError> {
+        let piece = self.content.next().await?;
+        self.read
+            .fetch_add(piece.as_ref().map_or(0, Bytes::len), SeqCst);
+        Ok(piece)
     }
 }
 
@@ -495,7 +544,7 @@ impl TestApp {
     async fn build_with(settings: Settings, http: Http, revoked: Arc<dyn RevokedTokens>) -> Self {
         let mail_server = Arc::new(MailServer::default());
         let clock = Arc::new(TestClock::default());
-        let blobs = InMemoryBlobStore::default();
+        let blobs = CountedBlobs::default();
         let app_documents = InMemoryAppDocuments::default();
         let orders = Arc::new(InMemoryOrderRepository::default());
         let request_timeout = settings.request_timeout;
@@ -521,6 +570,7 @@ impl TestApp {
             files: FileLimits {
                 max_bytes: MAX_UPLOAD_BYTES,
                 max_uploads: MAX_UPLOADS,
+                max_downloads: MAX_DOWNLOADS,
             },
             cors_allowed_origins: http.cors_allowed_origins,
             graphiql: http.graphiql,
@@ -592,7 +642,12 @@ impl TestApp {
 
     /// How many files' contents are stored.
     pub fn file_contents(&self) -> usize {
-        self.blobs.len()
+        self.blobs.memory.len()
+    }
+
+    /// How many bytes of files' contents have been read, all in all.
+    pub fn file_bytes_read(&self) -> usize {
+        self.blobs.read.load(SeqCst)
     }
 
     /// Deletes what is kept past its retention period, as the server's
@@ -988,17 +1043,7 @@ impl TestApp {
         body: Body,
         headers: &[(HeaderName, String)],
     ) -> RawResponse {
-        let mut request = Request::builder().method(method).uri(uri);
-        for (name, value) in headers {
-            request = request.header(name, value);
-        }
-        let response = self
-            .router
-            .clone()
-            .oneshot(request.body(body).expect("valid request"))
-            .await
-            .expect("the router never fails");
-
+        let response = self.send_unread(method, uri, body, headers).await;
         let status = response.status();
         let headers = response.headers().clone();
         let body = response
@@ -1013,6 +1058,25 @@ impl TestApp {
             headers,
             body,
         }
+    }
+
+    /// Sends a request, and returns the answer with its body still to come.
+    pub async fn send_unread(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Body,
+        headers: &[(HeaderName, String)],
+    ) -> Response {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        self.router
+            .clone()
+            .oneshot(request.body(body).expect("valid request"))
+            .await
+            .expect("the router never fails")
     }
 }
 
