@@ -15,7 +15,7 @@ use sqlx::QueryBuilder;
 use uuid::Uuid;
 
 /// Where the module records its changes.
-const CHANGES: &str = "identity.changes";
+pub(crate) const CHANGES: &str = "identity.changes";
 
 /// A service account's place in the list: when it was created, then its id.
 fn sort_key(account: &ServiceAccount) -> TimeAndId {
@@ -52,6 +52,11 @@ impl State {
 impl InMemoryServiceAccountStore {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records a change that another store makes, before it does.
+    pub(crate) fn record(&self, change: &Change) -> Result<(), AppError> {
+        self.state().record(change)
     }
 }
 

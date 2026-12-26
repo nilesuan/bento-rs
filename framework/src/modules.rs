@@ -15,20 +15,23 @@ use files_application::FilesUseCases;
 use files_domain::{BlobStore, ChangeLog as FileChangeLog, FileRepository};
 use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository, PgFileRepository};
 use identity_application::{
-    AttemptLimits, EraseUserIdentity, IdentityPorts, IdentityStores, IdentityUseCases,
-    MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts, ProviderSettings,
-    SendPasswordReset, ServiceAccountDirectoryService, SessionSettings, TokenRevocationService,
+    AppSettings, AppSignInSettings, AttemptLimits, EraseUserIdentity, IdentityPorts,
+    IdentityStores, IdentityUseCases, MAX_ACCESS_TOKEN_TTL, MAX_REFRESH_TOKEN_TTL, ProviderPorts,
+    ProviderSettings, SendPasswordReset, ServiceAccountDirectoryService, SessionSettings,
+    TokenRevocationService,
 };
 use identity_domain::{
-    AttemptKeys, AttemptLimiter, ChangeLog as IdentityChangeLog, ClientSecretRepository,
-    CredentialRepository, ExternalIdentityRepository, IdentityMailer, OneTimeTokenRepository,
-    PasswordHasher, RefreshTokenRepository, RevokedTokens, ServiceAccountRepository,
+    AllowedApps, AppDocuments, AttemptKeys, AttemptLimiter, ChangeLog as IdentityChangeLog,
+    ClientSecretRepository, ConnectedAppRepository, CredentialRepository,
+    ExternalIdentityRepository, IdentityMailer, OneTimeTokenRepository, PasswordHasher,
+    RefreshTokenRepository, Resources as TokenResources, RevokedTokens, ServiceAccountRepository,
 };
 use identity_infrastructure::{
-    Argon2PasswordHasher, EmailIdentityMailer, InMemoryAttemptLimiter,
-    InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
-    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, InMemoryRevokedTokens,
-    InMemoryServiceAccountStore, JwtAccessTokens, OidcSettings, OidcTokens, PgCredentialRepository,
+    Argon2PasswordHasher, EmailIdentityMailer, HttpAppDocuments, InMemoryAppDocuments,
+    InMemoryAttemptLimiter, InMemoryConnectedAppRepository, InMemoryCredentialRepository,
+    InMemoryExternalIdentityRepository, InMemoryOneTimeTokenRepository,
+    InMemoryRefreshTokenRepository, InMemoryRevokedTokens, InMemoryServiceAccountStore,
+    JwtAccessTokens, OidcSettings, OidcTokens, PgConnectedAppRepository, PgCredentialRepository,
     PgExternalIdentityRepository, PgOneTimeTokenRepository, PgRefreshTokenRepository,
     PgServiceAccountStore, RedisRevokedTokens,
 };
@@ -177,6 +180,7 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
             .migrations(&access_infrastructure::MIGRATOR),
         Manifest::new("identity")
             .access(identity_domain::authorization::MODULE_ACCESS)
+            .features(identity_domain::features::FEATURES)
             .jobs(identity_domain::jobs::JOBS)
             .migrations(&identity_infrastructure::MIGRATOR),
         Manifest::new("jobs")
@@ -235,6 +239,9 @@ pub enum Authentication {
         /// least 32 bytes, and none of them `jwt_secret` (ADR 0085).
         jwt_previous_secrets: Vec<String>,
         jwt_issuer: String,
+        /// Which apps may ask people to let them into their accounts, and
+        /// the parts of the API that a token can be for alone (ADR 0165).
+        apps: AppSettings,
     },
     /// An identity provider, whose tokens are checked over OpenID Connect.
     Provider {
@@ -257,6 +264,31 @@ fn access_token_ttl(duration: std::time::Duration) -> anyhow::Result<TimeDelta> 
              for that long, and no longer",
             MAX_ACCESS_TOKEN_TTL.num_seconds()
         )
+    })
+}
+
+/// Which apps may ask people to let them in: those on `hosts`
+/// (`AUTH_CONNECTED_APPS`), which are told that this server is at
+/// `public_url` (`APP_PUBLIC_URL`). With no host named, none may.
+///
+/// No part of the API takes a token of its own yet, so an app has nothing
+/// to ask for: what adds one names it here, by its address.
+fn app_settings(hosts: &[String], public_url: Option<&str>) -> anyhow::Result<AppSettings> {
+    let resources = TokenResources::default();
+    if hosts.is_empty() {
+        return Ok(AppSettings {
+            resources,
+            sign_in: None,
+        });
+    }
+    let hosts: Vec<_> = hosts.iter().map(String::as_str).collect();
+    let allowed = AllowedApps::parse(&hosts).context("invalid AUTH_CONNECTED_APPS")?;
+    let issuer = public_url
+        .context("AUTH_CONNECTED_APPS needs APP_PUBLIC_URL, the address of this server")?
+        .to_owned();
+    Ok(AppSettings {
+        resources,
+        sign_in: Some(AppSignInSettings { issuer, allowed }),
     })
 }
 
@@ -313,6 +345,7 @@ impl Settings {
                     jwt_previous_secrets: auth.jwt_previous_secrets.clone(),
                     jwt_secret,
                     jwt_issuer: auth.jwt_issuer.clone(),
+                    apps: app_settings(&auth.connected_apps, config.http.public_url.as_deref())?,
                 }
             }
             AuthConfig::Oidc(oidc) => Authentication::Provider {
@@ -352,8 +385,8 @@ impl Settings {
 
     /// For tests and demos: this server keeps the accounts, and signs
     /// tokens with a secret that is public, with the default limits on
-    /// attempts. The project's modules find no setting of theirs set. Never
-    /// use it to serve real users.
+    /// attempts, and lets no app in. The project's modules find no setting
+    /// of theirs set. Never use it to serve real users.
     pub fn for_tests() -> Self {
         let jwt_secret = "a public secret, for tests and demos only";
         Self {
@@ -366,6 +399,7 @@ impl Settings {
                 jwt_secret: jwt_secret.to_owned(),
                 jwt_previous_secrets: Vec::new(),
                 jwt_issuer: "tests".to_owned(),
+                apps: AppSettings::default(),
             },
             web_url: "http://localhost:3000".to_owned(),
             request_timeout: Duration::from_secs(30),
@@ -396,6 +430,15 @@ impl Settings {
     pub fn with_attempt_limits(mut self, limits: impl FnOnce(&mut AttemptLimits)) -> Self {
         if let Authentication::Builtin { attempts, .. } = &mut self.authentication {
             limits(attempts);
+        }
+        self
+    }
+
+    /// The same settings, with the apps that `settings` lets in. Does
+    /// nothing when an identity provider keeps the accounts.
+    pub fn with_apps(mut self, settings: AppSettings) -> Self {
+        if let Authentication::Builtin { apps, .. } = &mut self.authentication {
+            *apps = settings;
         }
         self
     }
@@ -454,6 +497,8 @@ struct Adapters {
     external_identities: Arc<dyn ExternalIdentityRepository>,
     service_accounts: Arc<dyn ServiceAccountRepository>,
     client_secrets: Arc<dyn ClientSecretRepository>,
+    connected_apps: Arc<dyn ConnectedAppRepository>,
+    app_documents: Arc<dyn AppDocuments>,
     identity_changes: Arc<dyn IdentityChangeLog>,
     revoked_tokens: Arc<dyn RevokedTokens>,
     attempts: Arc<dyn AttemptLimiter>,
@@ -484,6 +529,8 @@ pub struct InMemory {
     pub clock: Arc<dyn Clock>,
     /// The list of revoked access tokens: an empty one, that began long ago.
     pub revoked_tokens: Arc<dyn RevokedTokens>,
+    /// What apps say of themselves: none says anything.
+    pub app_documents: Arc<dyn AppDocuments>,
 }
 
 impl Default for InMemory {
@@ -494,6 +541,7 @@ impl Default for InMemory {
             blobs: Arc::new(InMemoryBlobStore::default()),
             clock: Arc::new(SystemClock),
             revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
+            app_documents: Arc::new(InMemoryAppDocuments::default()),
         }
     }
 }
@@ -556,7 +604,12 @@ impl Program {
             refresh_tokens: Arc::new(PgRefreshTokenRepository::new(identity.clone())),
             one_time_tokens: Arc::new(PgOneTimeTokenRepository::new(identity.clone())),
             passwords: Arc::new(Argon2PasswordHasher::recommended()),
-            external_identities: Arc::new(PgExternalIdentityRepository::new(identity)),
+            external_identities: Arc::new(PgExternalIdentityRepository::new(identity.clone())),
+            connected_apps: Arc::new(PgConnectedAppRepository::new(identity)),
+            app_documents: match app_documents(settings)? {
+                Some(documents) => Arc::new(documents),
+                None => Arc::new(InMemoryAppDocuments::default()),
+            },
             service_accounts: Arc::new(service_accounts.clone()),
             identity_changes: Arc::new(service_accounts.clone()),
             client_secrets: Arc::new(service_accounts),
@@ -598,6 +651,7 @@ impl Program {
             blobs,
             clock,
             revoked_tokens,
+            app_documents,
         } = with;
         let features = InMemoryFeatureStore::default();
         // Its erasures end, and stop holding their ids, by the clock the
@@ -626,6 +680,11 @@ impl Program {
             access_changes: Arc::new(access.clone()),
             policy_source: Arc::new(access),
             credentials: Arc::new(credentials.clone()),
+            connected_apps: Arc::new(InMemoryConnectedAppRepository::new(
+                refresh.clone(),
+                service_accounts.clone(),
+            )),
+            app_documents,
             refresh_tokens: Arc::new(refresh.clone()),
             one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::new(credentials, refresh)),
             passwords: Arc::new(Argon2PasswordHasher::insecure_fast()),
@@ -782,6 +841,7 @@ impl Program {
                 refresh_tokens: adapters.refresh_tokens.clone(),
                 one_time_tokens: adapters.one_time_tokens.clone(),
                 external_identities: adapters.external_identities.clone(),
+                connected_apps: adapters.connected_apps.clone(),
                 revoked_tokens: adapters.revoked_tokens.clone(),
             },
             settings.request_timeout,
@@ -794,6 +854,7 @@ impl Program {
                 jwt_secret,
                 jwt_previous_secrets,
                 jwt_issuer,
+                apps,
             } => {
                 let mailer = self.identity_mailer(notifier.clone(), settings)?;
                 // Each error names its setting, and a previous secret by
@@ -822,8 +883,11 @@ impl Program {
                     accounts,
                     mailer,
                     authorizer: authorizer.clone(),
+                    features: features.flags.clone(),
                     service_accounts: adapters.service_accounts,
                     client_secrets: adapters.client_secrets,
+                    connected_apps: adapters.connected_apps,
+                    app_documents: adapters.app_documents,
                     changes: adapters.identity_changes,
                     grants,
                     revoked_tokens: adapters.revoked_tokens,
@@ -831,8 +895,13 @@ impl Program {
                     attempts: Arc::new(CountedAttempts::new(adapters.attempts)),
                     clock: clock.clone(),
                 };
-                let use_cases =
-                    IdentityUseCases::new(&ports, *sessions, attempts, settings.request_timeout);
+                let use_cases = IdentityUseCases::new(
+                    &ports,
+                    *sessions,
+                    attempts,
+                    apps,
+                    settings.request_timeout,
+                );
                 (use_cases, Some(SendPasswordReset::new(&ports)))
             }
             Authentication::Provider {
@@ -1066,6 +1135,19 @@ fn revoked_tokens(
         return Arc::new(InMemoryRevokedTokens::starting_at(clock.now()));
     };
     Arc::new(RedisRevokedTokens::new(server).with_begin_apart(apart))
+}
+
+/// What apps say of themselves, read where they are, over HTTPS, if the
+/// settings let any in (ADR 0165). `None` otherwise: nothing asks then, and
+/// the server needs no certificates of the system's to start.
+fn app_documents(settings: &Settings) -> anyhow::Result<Option<HttpAppDocuments>> {
+    match &settings.authentication {
+        Authentication::Builtin { apps, .. } if apps.sign_in.is_some() => {
+            let documents = HttpAppDocuments::new().context("the reader of apps' documents")?;
+            Ok(Some(documents))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Warns when the identity module's cache server may evict an entry of the
@@ -1449,6 +1531,8 @@ mod tests {
             .sign(&AccessClaims {
                 subject: Subject::User(uuid::Uuid::now_v7()),
                 session: None,
+                app: None,
+                resource: None,
                 issued_at: now,
                 expires_at: now + TimeDelta::minutes(15),
             })
@@ -1483,6 +1567,41 @@ mod tests {
             "invalid AUTH_JWT_PREVIOUS_SECRETS: previous JWT secret number 2 is the current \
              secret: list only the secrets that it replaced"
         );
+    }
+
+    /// ADR 0165, from the environment to the identity module's settings: the
+    /// apps on the hosts that `AUTH_CONNECTED_APPS` names may ask, and only
+    /// where it names one is any app's document read from the internet.
+    #[test]
+    fn auth_connected_apps_names_the_apps_that_may_ask() {
+        let secret = "secret".repeat(6);
+        let lets_in = |hosts| {
+            let settings = settings_of(&[
+                ("AUTH_JWT_SECRET", secret.as_str()),
+                ("APP_PUBLIC_URL", "https://api.example.com"),
+                ("AUTH_CONNECTED_APPS", hosts),
+            ])?;
+            let reads_documents = app_documents(&settings)?.is_some();
+            match settings.authentication {
+                Authentication::Builtin { apps, .. } => anyhow::Ok((apps.sign_in, reads_documents)),
+                Authentication::Provider { .. } => panic!("this server keeps the accounts"),
+            }
+        };
+        let app = |address| identity_domain::AppAddress::parse(address).unwrap();
+
+        let (nobody, reads_documents) = lets_in("").unwrap();
+        assert!(nobody.is_none() && !reads_documents, "{nobody:?}");
+
+        let (named, reads_documents) = lets_in("claude.ai").unwrap();
+        let named = named.expect("the apps of a host");
+        assert!(reads_documents);
+        assert_eq!(named.issuer, "https://api.example.com");
+        assert!(named.allowed.allow(&app("https://claude.ai/app")));
+        assert!(!named.allowed.allow(&app("https://evil.example/app")));
+
+        let refused = lets_in("https://claude.ai").map_err(|err| format!("{err:#}"));
+        let err = refused.expect_err("it is no host");
+        assert!(err.contains("invalid AUTH_CONNECTED_APPS"), "{err}");
     }
 
     #[test]

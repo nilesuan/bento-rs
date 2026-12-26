@@ -1,0 +1,60 @@
+# Fuzz targets for the identity module's parsers of what apps send when
+# they ask a person to let them in (ADR 0062, ADR 0165).
+#
+# A workspace of its own, outside the root one: cargo-fuzz builds it on
+# nightly, with a sanitizer, and .clusterfuzzlite/build.sh builds it with
+# the root's Cargo.lock. How to run a target: docs/testing.md#fuzzing.
+[package]
+name = "identity-domain-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# `arbitrary`, below, pins the version that libfuzzer-sys reads the
+# targets' input with. The targets do not name it, so cargo-machete is told
+# that it is used.
+[package.metadata.cargo-machete]
+ignored = ["arbitrary"]
+
+[dependencies]
+identity-domain = { path = ".." }
+# How browsers read an address. The root's Cargo.lock picks the version.
+url = "2.5.9"
+# Not in the root's Cargo.lock, so pinned here, and bumped by hand.
+libfuzzer-sys = "=0.4.13"
+arbitrary = "=1.5.0"
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "identity_app_address"
+path = "fuzz_targets/identity_app_address.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identity_app_name"
+path = "fuzz_targets/identity_app_name.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identity_resource"
+path = "fuzz_targets/identity_resource.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "identity_return_address"
+path = "fuzz_targets/identity_return_address.rs"
+test = false
+doc = false
+bench = false

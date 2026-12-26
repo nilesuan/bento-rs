@@ -41,7 +41,9 @@ pub(crate) fn rest(modules: &Modules, max_upload_bytes: usize) -> OpenApiRouter 
 
 /// The OpenAPI document of every REST route under `/api/v1`, as
 /// `GET /api/openapi.json` serves it and `server/openapi.json` holds it.
-/// `/graphql`, the probes and the document itself are not in it.
+/// `/graphql`, the probes, the page where a person lets an app in with what
+/// leads apps to it ([`identity_api::oauth_router`]), and the document
+/// itself are not in it.
 pub fn openapi(modules: &Modules) -> OpenApi {
     // The upload's body limit is no part of the document.
     finish(rest(modules, MAX_BODY_BYTES).into_openapi())

@@ -7,6 +7,7 @@
 - Amends [0080](0080-check-that-use-cases-authorize.md): so `PolicyAuthorizer` names its exception for `decide` and `first_denied`
 - Amended by [0137](0137-log-refused-attempts-once-every-5-seconds-for-each-flow.md): of the events that its last consequence leaves as they were, `too many attempts: refused` is now logged once every 5 seconds at most for each flow
 - Amended by [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): a change of password that is refused for the current one logs a `WARN` as a refused sign-in does, with the flow `password_change`
+- Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): a wrong password where a person lets an app in logs the `WARN` of a refused sign-in, with the flow `connect_app`; a refresh token of an app's that comes back logs a reused token's, with `app_refresh`, and its code one of its own, with `app_code`
 
 ## Context
 

@@ -9,6 +9,7 @@
 - Amended by [0099](0099-begin-the-list-of-revoked-tokens-again-when-its-server-restarts.md): where this server keeps the accounts, `serve` and `work` also read the list as they start, and stop where the server refuses that
 - Amended by [0144](0144-refuse-every-token-of-a-deleted-user-or-service-account.md): the job ends the user's sessions too, before it deletes the account, and a deleted service account stays on the list for as long as a deleted user
 - Amended by [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): changing one's password while signed in begins a session too, so it reads the time, then checks the account, before it issues the tokens
+- Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): an app's exchange of its code or of its refresh token reads the time, then checks the account, before it issues the tokens
 
 ## Context
 

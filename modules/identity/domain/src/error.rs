@@ -61,6 +61,27 @@ pub enum IdentityError {
     InvalidClient,
     #[error("this account has a password already; sign in, or reset the password")]
     AccountExists,
+    #[error("the app did not ask as this server needs it to: {0}")]
+    InvalidAppRequest(&'static str),
+    #[error("the document that describes the app, at the app's own address, is no use: {0}")]
+    UnreadableApp(&'static str),
+    #[error("this server connects no apps to its accounts")]
+    ConnectedAppsOff,
+    #[error(
+        "apps at this address may not ask people for their accounts here: whoever runs this \
+         server has not named their host"
+    )]
+    AppNotAllowed,
+    #[error("`resource` names nothing that this server gives tokens for")]
+    InvalidTarget,
+    /// Said the same whatever is wrong with it.
+    #[error(
+        "the code or the refresh token is invalid, has expired, was already used, or is not \
+         this app's; connect the app again"
+    )]
+    InvalidGrant,
+    #[error("there is no connected app with this id")]
+    UnknownConnectedApp,
     /// Said the same whichever limit was reached, and whether or not the
     /// account exists.
     #[error("too many attempts: wait, then try again")]
@@ -124,6 +145,27 @@ impl From<IdentityError> for AppError {
                 AppError::unauthorized("identity.invalid_client", message)
             }
             IdentityError::AccountExists => AppError::conflict("identity.account_exists", message),
+            IdentityError::InvalidAppRequest(_) => {
+                AppError::validation("identity.invalid_app_request", message)
+            }
+            IdentityError::UnreadableApp(_) => {
+                AppError::validation("identity.unreadable_app", message)
+            }
+            IdentityError::ConnectedAppsOff => {
+                AppError::not_found("identity.connected_apps_off", message)
+            }
+            IdentityError::AppNotAllowed => {
+                AppError::forbidden("identity.app_not_allowed", message)
+            }
+            IdentityError::InvalidTarget => {
+                AppError::validation("identity.invalid_target", message)
+            }
+            IdentityError::InvalidGrant => {
+                AppError::unauthorized("identity.invalid_grant", message)
+            }
+            IdentityError::UnknownConnectedApp => {
+                AppError::not_found("identity.unknown_connected_app", message)
+            }
             IdentityError::TooManyAttempts { retry_after } => AppError::too_many_requests(
                 "identity.too_many_attempts",
                 message,

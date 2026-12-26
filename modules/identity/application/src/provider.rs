@@ -318,15 +318,34 @@ mod tests {
     #[tokio::test]
     async fn the_account_flows_are_the_providers() {
         let harness = ProviderHarness::new();
+        let use_cases = &harness.use_cases;
 
-        let err = harness
+        for refused in [
+            use_cases.accounts().err(),
+            use_cases.connected_apps().err(),
+            use_cases.app_sign_in().err(),
+        ] {
+            let err = refused.expect("no account flows");
+            assert_eq!(err.code(), "identity.provider_managed");
+            assert_eq!(err.kind(), ErrorKind::NotFound);
+        }
+    }
+
+    /// Its tokens are for the audience that the settings name, which is the
+    /// whole of this API.
+    #[tokio::test]
+    async fn a_token_of_the_provider_opens_each_part_of_the_api() {
+        let harness = ProviderHarness::new();
+        let token = harness.tokens.issue(provider_claims("ada"));
+        let user = harness.authenticate(&token).await.unwrap().user_id();
+
+        let at_a_part = harness
             .use_cases
-            .accounts()
-            .err()
-            .expect("no account flows");
+            .authenticate
+            .for_resource(&token, "https://api.example.com/mcp")
+            .await;
 
-        assert_eq!(err.code(), "identity.provider_managed");
-        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(at_a_part.unwrap().user_id(), user);
     }
 
     #[tokio::test]

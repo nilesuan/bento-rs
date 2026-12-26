@@ -71,6 +71,13 @@ async fn a_method_that_a_route_does_not_take_is_a_problem_that_lists_those_it_ta
         (Method::POST, "/health/live", "GET,HEAD"),
         // Not a token request, so not an OAuth error either.
         (Method::GET, "/api/v1/auth/token", "POST"),
+        // Where a person lets an app in, whether any is let in or not.
+        (Method::POST, "/oauth/authorize", "GET,HEAD"),
+        (
+            Method::POST,
+            "/.well-known/oauth-authorization-server",
+            "GET,HEAD",
+        ),
     ] {
         let headers = [(
             header::AUTHORIZATION,

@@ -4,14 +4,17 @@
 //! `modules/users/infrastructure/tests/contract.rs`).
 
 use identity_domain::{
-    ChangeLog, ClientSecret, ClientSecretRepository, Credential, CredentialRepository,
+    AppAddress, AppName, ChangeLog, ClientSecret, ClientSecretRepository, CodeChallenge,
+    ConnectedApp, ConnectedAppRepository, Connection, Credential, CredentialRepository, Exchange,
     ExternalIdentity, ExternalIdentityRepository, OneTimeToken, OneTimeTokenRepository,
-    PasswordHash, RefreshToken, RefreshTokenRepository, RefreshTokenState, Revocation, SecretToken,
-    ServiceAccount, ServiceAccountRepository, SessionId, TokenPurpose,
+    PasswordHash, RefreshToken, RefreshTokenRepository, RefreshTokenState, ReturnAddress,
+    Revocation, SecretToken, ServiceAccount, ServiceAccountRepository, SessionId,
+    StoredConnectedApp, TokenPurpose,
 };
 use identity_infrastructure::{
-    InMemoryCredentialRepository, InMemoryExternalIdentityRepository,
-    InMemoryOneTimeTokenRepository, InMemoryRefreshTokenRepository, InMemoryServiceAccountStore,
+    InMemoryConnectedAppRepository, InMemoryCredentialRepository,
+    InMemoryExternalIdentityRepository, InMemoryOneTimeTokenRepository,
+    InMemoryRefreshTokenRepository, InMemoryServiceAccountStore, PgConnectedAppRepository,
     PgCredentialRepository, PgExternalIdentityRepository, PgOneTimeTokenRepository,
     PgRefreshTokenRepository, PgServiceAccountStore,
 };
@@ -1131,6 +1134,375 @@ async fn of_the_changes_made_at_once_one_writes(stores: &PasswordStores) {
     );
 }
 
+/// The stores that a connected app is kept in: the apps, whose store writes
+/// their tokens and the record of their changes in one transaction, and
+/// those two, to see what it wrote.
+struct AppStores {
+    apps: Box<dyn ConnectedAppRepository>,
+    tokens: Box<dyn RefreshTokenRepository>,
+    changes: Box<dyn ChangeLog>,
+}
+
+impl AppStores {
+    fn in_memory() -> Self {
+        let tokens = InMemoryRefreshTokenRepository::default();
+        let changes = InMemoryServiceAccountStore::default();
+        Self {
+            apps: Box::new(InMemoryConnectedAppRepository::new(
+                tokens.clone(),
+                changes.clone(),
+            )),
+            tokens: Box::new(tokens),
+            changes: Box::new(changes),
+        }
+    }
+
+    fn postgres(pool: PgPool) -> Self {
+        let db = with_read_only_reader(pool);
+        Self {
+            apps: Box::new(PgConnectedAppRepository::new(db.clone())),
+            tokens: Box::new(PgRefreshTokenRepository::new(db.clone())),
+            changes: Box::new(PgServiceAccountStore::new(db)),
+        }
+    }
+
+    /// Connects an app to the account of `user_id` at `now`, and returns it
+    /// with its code.
+    async fn connected(&self, user_id: Uuid, now: Timestamp) -> (ConnectedApp, RefreshToken) {
+        let (app, code) = connection(user_id, now);
+        self.apps
+            .insert(&app, &code, &change())
+            .await
+            .expect("insert");
+        (app, code)
+    }
+
+    async fn state(&self, token: &RefreshToken, now: Timestamp) -> RefreshTokenState {
+        state(&*self.tokens, token, now).await
+    }
+
+    async fn exchange(&self, used: &RefreshToken, next: &RefreshToken) -> Exchange {
+        let exchange = self.apps.exchange(used.hash(), next);
+        exchange.await.expect("exchange")
+    }
+
+    /// The ids of the user's apps that go on at `now`.
+    async fn listed(&self, user_id: Uuid, now: Timestamp) -> Vec<SessionId> {
+        let page = PageRequest::first(100).expect("a page");
+        let listed = self.apps.list(user_id, now, page).await.expect("list");
+        listed.items().iter().map(ConnectedApp::id).collect()
+    }
+
+    /// The ids of every change recorded, the newest first.
+    async fn recorded(&self) -> Vec<Uuid> {
+        let page = PageRequest::first(100).expect("a page");
+        let changes = self.changes.list(&ChangeFilter::default(), page).await;
+        let changes = changes.expect("the changes");
+        changes.items().iter().map(|change| change.id).collect()
+    }
+}
+
+/// An app connected to the account of `user_id` at `now`, and its code, yet
+/// to be stored.
+fn connection(user_id: Uuid, now: Timestamp) -> (ConnectedApp, RefreshToken) {
+    let asked = Connection {
+        address: AppAddress::parse("https://claude.ai/oauth/client").expect("an address"),
+        name: AppName::parse("Claude"),
+        resource: "https://api.example.com/mcp".to_owned(),
+        return_address: ReturnAddress::parse("https://claude.ai/callback").expect("an address"),
+        challenge: CodeChallenge::from_slice(&[7; 32]).expect("32 bytes"),
+    };
+    let (app, _, code) = ConnectedApp::connect(user_id, asked, now);
+    (app, code)
+}
+
+async fn an_app_its_code_and_the_record_are_saved_together(stores: &AppStores) {
+    let now = SystemClock.now();
+    let ada = Uuid::now_v7();
+    let (app, code) = connection(ada, now);
+    let connected = change();
+
+    let insert = stores.apps.insert(&app, &code, &connected);
+    insert.await.expect("insert");
+
+    assert_eq!(
+        stores.apps.find(app.id()).await.expect("find"),
+        Some(app.clone())
+    );
+    assert_eq!(
+        stores.apps.find(SessionId::new()).await.expect("find"),
+        None
+    );
+    assert_eq!(stores.state(&code, now).await, RefreshTokenState::Active);
+    assert_eq!(stores.listed(ada, now).await, [app.id()]);
+    assert_eq!(stores.recorded().await, [connected.id]);
+
+    // One without a name; and three that cannot be saved whole: a record,
+    // a code and an app that are there already.
+    let (mut other, mut others_code) = connection(ada, now + TimeDelta::seconds(1));
+    let unnamed = StoredConnectedApp {
+        id: other.id(),
+        user_id: ada,
+        address: "https://vscode.dev/oauth/client-metadata.json".to_owned(),
+        name: None,
+        resource: other.resource().to_owned(),
+        return_address: "http://127.0.0.1:33418/".to_owned(),
+        challenge: *other.challenge(),
+        connected_at: other.connected_at(),
+        last_used_at: Some(other.connected_at()),
+        expires_at: other.expires_at(),
+    };
+    other = ConnectedApp::restore(unnamed);
+    let refused = stores.apps.insert(&other, &others_code, &connected).await;
+    assert!(refused.is_err(), "its record is another's");
+    let refused = stores.apps.insert(&other, &code, &change()).await;
+    assert!(refused.is_err(), "its code is another's");
+    let refused = stores.apps.insert(&app, &others_code, &change()).await;
+    assert!(refused.is_err(), "it is connected already");
+    assert_eq!(stores.apps.find(other.id()).await.expect("find"), None);
+    let kept = stores.tokens.find(others_code.hash()).await.expect("find");
+    assert_eq!(kept, None);
+    assert_eq!(stores.recorded().await, [connected.id], "nothing is left");
+
+    let recorded = change();
+    let insert = stores.apps.insert(&other, &others_code, &recorded);
+    insert.await.expect("insert it alone");
+    assert_eq!(
+        stores.apps.find(other.id()).await.expect("find"),
+        Some(other.clone())
+    );
+    assert_eq!(stores.recorded().await.len(), 2);
+    others_code = refresh_token(ada, other.id(), now);
+    assert_eq!(
+        stores.exchange(&code, &others_code).await,
+        Exchange::Ended,
+        "one app's code starts no session of another's"
+    );
+    assert_eq!(stores.state(&code, now).await, RefreshTokenState::Active);
+}
+
+async fn an_apps_token_is_exchanged_once(stores: &AppStores) {
+    let now = SystemClock.now();
+    let ada = Uuid::now_v7();
+    let (mut app, code) = stores.connected(ada, now).await;
+    let first = refresh_token(ada, app.id(), now + TimeDelta::seconds(5));
+    let second = refresh_token(ada, app.id(), now + TimeDelta::minutes(14));
+
+    assert_eq!(stores.exchange(&code, &first).await, Exchange::Done);
+    assert_eq!(stores.state(&code, now).await, RefreshTokenState::Used);
+    assert_eq!(stores.state(&first, now).await, RefreshTokenState::Active);
+    app.renew(&first);
+    assert_eq!(
+        stores.apps.find(app.id()).await.expect("find"),
+        Some(app.clone()),
+        "it was used then, and goes on until its new token expires"
+    );
+    let after_the_codes_minute = now + TimeDelta::minutes(5);
+    assert_eq!(
+        stores.listed(ada, after_the_codes_minute).await,
+        [app.id()],
+        "its code has expired, and its session goes on"
+    );
+
+    for again in [&code, &code] {
+        assert_eq!(stores.exchange(again, &second).await, Exchange::UsedBefore);
+    }
+    assert_eq!(
+        stores.apps.find(app.id()).await.expect("find"),
+        Some(app.clone())
+    );
+    let stored = stores.tokens.find(second.hash()).await.expect("find");
+    assert_eq!(stored, None, "nothing changed");
+
+    let unknown = refresh_token(ada, app.id(), now);
+    assert_eq!(stores.exchange(&unknown, &second).await, Exchange::Ended);
+    assert_eq!(stores.exchange(&first, &second).await, Exchange::Done);
+    app.renew(&second);
+    assert_eq!(
+        stores.apps.find(app.id()).await.expect("find"),
+        Some(app.clone())
+    );
+}
+
+async fn of_the_calls_that_bring_one_token_at_once_one_gets_the_next(stores: &AppStores) {
+    let now = SystemClock.now();
+    for _ in 0..20 {
+        let ada = Uuid::now_v7();
+        let (app, code) = stores.connected(ada, now).await;
+        let next = [(); 3].map(|()| refresh_token(ada, app.id(), now));
+
+        let [a, b, c] = &next;
+        let (first, second, third) = tokio::join!(
+            stores.exchange(&code, a),
+            stores.exchange(&code, b),
+            stores.exchange(&code, c),
+        );
+
+        let answers = [first, second, third];
+        let of = |kind| answers.iter().filter(|answer| **answer == kind).count();
+        assert_eq!(of(Exchange::Done), 1, "{answers:?}");
+        assert_eq!(of(Exchange::UsedBefore), 2, "{answers:?}");
+        for (token, answer) in next.iter().zip(answers) {
+            let stored = stores.tokens.find(token.hash()).await.expect("find");
+            assert_eq!(stored.is_some(), answer == Exchange::Done);
+        }
+    }
+}
+
+async fn a_connection_that_ended_gets_no_token_and_is_not_listed(stores: &AppStores) {
+    let now = SystemClock.now();
+    let ada = Uuid::now_v7();
+    let (other, _) = stores.connected(ada, now - TimeDelta::seconds(1)).await;
+    let elsewhere = refresh_token(ada, SessionId::new(), now);
+    stores.tokens.insert(&elsewhere).await.expect("insert");
+    let connected = stores.recorded().await.len();
+
+    let (app, code) = stores.connected(ada, now).await;
+    let first = refresh_token(ada, app.id(), now);
+    assert_eq!(stores.exchange(&code, &first).await, Exchange::Done);
+    let disconnected = change_at(now + TimeDelta::seconds(1));
+    let end = async |change: &Change| stores.apps.end(app.id(), change).await.expect("end");
+    assert!(end(&disconnected).await, "this call ended it");
+    assert!(!end(&change()).await, "it had ended");
+    let unknown = stores.apps.end(SessionId::new(), &change()).await;
+    assert!(!unknown.expect("end one that is not known"));
+
+    let recorded = stores.recorded().await;
+    assert_eq!(recorded.len(), connected + 2, "each once: {recorded:?}");
+    assert!(recorded.contains(&disconnected.id));
+    for token in [&code, &first] {
+        assert_eq!(stores.state(token, now).await, RefreshTokenState::Revoked);
+        let next = refresh_token(ada, app.id(), now);
+        assert_eq!(stores.exchange(token, &next).await, Exchange::Ended);
+    }
+    assert_eq!(stores.listed(ada, now).await, [other.id()]);
+    assert!(
+        stores.apps.find(app.id()).await.expect("find").is_some(),
+        "it is kept until it is swept"
+    );
+    assert_eq!(
+        stores.state(&elsewhere, now).await,
+        RefreshTokenState::Active,
+        "it ends no other session"
+    );
+
+    // What fails to be recorded does not end.
+    let taken = stores.apps.end(other.id(), &disconnected).await;
+    assert!(taken.is_err(), "its record is another's");
+    assert_eq!(stores.listed(ada, now).await, [other.id()]);
+}
+
+/// Whatever ends a user's sessions, or deletes them, ends their apps, though
+/// it knows of no app.
+async fn whatever_ends_a_session_ends_the_connection(stores: &AppStores) {
+    let now = SystemClock.now();
+    for case in ["one session", "every other", "deleted", "expired"] {
+        let ada = Uuid::now_v7();
+        let here = refresh_token(ada, SessionId::new(), now);
+        stores.tokens.insert(&here).await.expect("insert");
+        let (app, code) = stores.connected(ada, now).await;
+        assert_eq!(stores.listed(ada, now).await, [app.id()]);
+
+        let mut then = now;
+        match case {
+            "one session" => {
+                let end = stores.tokens.revoke_session(app.id(), now);
+                assert!(end.await.expect("end it"));
+            }
+            "every other" => {
+                let keep = here.session_id();
+                let others = stores.tokens.revoke_others(ada, keep, now, now).await;
+                let others = others.expect("revoke the others").expect("it goes on");
+                assert_eq!(others.ended, [app.id()]);
+            }
+            "deleted" => stores.tokens.delete_all(ada).await.expect("delete"),
+            _ => then = app.expires_at(),
+        }
+
+        assert_eq!(stores.listed(ada, then).await, [], "{case}");
+        if case != "expired" {
+            let next = refresh_token(ada, app.id(), now);
+            assert_eq!(
+                stores.exchange(&code, &next).await,
+                Exchange::Ended,
+                "{case}"
+            );
+            let ended = stores.apps.end(app.id(), &change()).await;
+            assert!(!ended.expect("end it"), "{case}: it had ended");
+        }
+    }
+}
+
+async fn a_users_apps_are_listed_a_page_at_a_time_the_latest_first(stores: &AppStores) {
+    let now = SystemClock.now();
+    let ada = Uuid::now_v7();
+    let connected = async |seconds| {
+        let at = now + TimeDelta::seconds(seconds);
+        stores.connected(ada, at).await.0.id()
+    };
+    let (oldest, newest, middle) = (connected(0).await, connected(2).await, connected(1).await);
+    stores.connected(Uuid::now_v7(), now).await;
+
+    let first = PageRequest::first(2).expect("a page");
+    let first = stores.apps.list(ada, now, first).await.expect("list");
+    let of = |page: &kernel::Page<ConnectedApp>| -> Vec<SessionId> {
+        page.items().iter().map(ConnectedApp::id).collect()
+    };
+    assert_eq!(of(&first), [newest, middle]);
+    let next = PageRequest::after(first.next_cursor().expect("more").clone(), 2).expect("a page");
+    let next = stores.apps.list(ada, now, next).await.expect("list");
+    assert_eq!(of(&next), [oldest]);
+    assert!(next.next_cursor().is_none());
+    let back = PageRequest::before(next.previous_cursor().expect("less").clone(), 2);
+    let back = back.expect("a page");
+    let back = stores.apps.list(ada, now, back).await.expect("list");
+    assert_eq!(of(&back), [newest, middle]);
+}
+
+async fn deleting_a_users_apps_leaves_the_others(stores: &AppStores) {
+    let now = SystemClock.now();
+    let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
+    let (adas, code) = stores.connected(ada, now).await;
+    let (bobs, _) = stores.connected(bob, now).await;
+
+    for _ in 0..2 {
+        stores.apps.delete_all(ada).await.expect("delete");
+    }
+
+    assert_eq!(stores.apps.find(adas.id()).await.expect("find"), None);
+    assert_eq!(stores.listed(bob, now).await, [bobs.id()]);
+    // Its tokens are for another to delete, and buy nothing meanwhile.
+    let next = refresh_token(ada, adas.id(), now);
+    assert_eq!(stores.exchange(&code, &next).await, Exchange::Ended);
+    assert_eq!(stores.state(&code, now).await, RefreshTokenState::Active);
+    let stored = stores.tokens.find(next.hash()).await.expect("find");
+    assert_eq!(stored, None);
+}
+
+async fn expired_apps_are_deleted_a_batch_at_a_time(stores: &AppStores) {
+    let now = SystemClock.now();
+    let ada = Uuid::now_v7();
+    let connected = async |days_ago| {
+        let at = now - TimeDelta::days(days_ago);
+        stores.connected(ada, at).await.0.id()
+    };
+    let (lately, oldest) = (connected(31).await, connected(40).await);
+    let (live, older) = (connected(0).await, connected(35).await);
+    let before = now - TimeDelta::days(32);
+    let delete = async |limit| {
+        let deleted = stores.apps.delete_expired(before, limit).await;
+        deleted.expect("delete")
+    };
+    let is_kept = async |id| stores.apps.find(id).await.expect("find").is_some();
+
+    assert_eq!(delete(1).await, 1);
+    assert!(!is_kept(oldest).await, "the first to expire goes first");
+    assert!(is_kept(older).await);
+    assert_eq!(delete(10).await, 1);
+    assert_eq!(delete(10).await, 0);
+    assert!(is_kept(lately).await && is_kept(live).await);
+}
+
 async fn identities_are_linked_once(store: &dyn ExternalIdentityRepository) {
     let now = SystemClock.now();
     let identity = |issuer: &str, subject: &str| ExternalIdentity {
@@ -1805,6 +2177,30 @@ mod password_changes {
         #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         postgres(pool: PgPool) => PasswordStores::postgres(pool);
+    }
+}
+
+mod connected_apps {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            an_app_its_code_and_the_record_are_saved_together,
+            an_apps_token_is_exchanged_once,
+            of_the_calls_that_bring_one_token_at_once_one_gets_the_next,
+            a_connection_that_ended_gets_no_token_and_is_not_listed,
+            whatever_ends_a_session_ends_the_connection,
+            a_users_apps_are_listed_a_page_at_a_time_the_latest_first,
+            deleting_a_users_apps_leaves_the_others,
+            expired_apps_are_deleted_a_batch_at_a_time,
+        ];
+
+        #[tokio::test]
+        in_memory() => AppStores::in_memory();
+
+        #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => AppStores::postgres(pool);
     }
 }
 
@@ -2585,6 +2981,83 @@ mod postgres {
             None,
             "the password written while it waited is deleted"
         );
+    }
+
+    /// `exchange` reads an app and its token only once it holds the user's
+    /// lock, which whatever ends their sessions, or deletes their apps, takes:
+    /// an app that is deleted, or whose session is ended, while it waits gets
+    /// no token.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_app_gets_a_token_only_once_it_holds_the_users_lock(pool: PgPool) {
+        let stores = AppStores::postgres(pool.clone());
+        let now = SystemClock.now();
+        for meanwhile in [
+            "DELETE FROM identity.connected_apps WHERE user_id = $1",
+            "DELETE FROM identity.refresh_tokens WHERE user_id = $1",
+            "UPDATE identity.refresh_tokens SET revoked_at = issued_at WHERE user_id = $1",
+        ] {
+            let user = Uuid::now_v7();
+            let (app, code) = stores.connected(user, now).await;
+            let next = refresh_token(user, app.id(), now);
+            let mut holder = pool.begin().await.expect("begin");
+            lock_user(&mut holder, user).await;
+
+            let exchange = {
+                let apps = PgConnectedAppRepository::new(with_read_only_reader(pool.clone()));
+                let (code, next) = (*code.hash(), next.clone());
+                tokio::spawn(async move { apps.exchange(&code, &next).await })
+            };
+            a_session_waits_for_the_users_lock(&pool).await;
+            sqlx::query(meanwhile)
+                .bind(user)
+                .execute(&mut *holder)
+                .await
+                .expect(meanwhile);
+            holder.commit().await.expect("release the lock");
+
+            let exchange = exchange.await.expect("it ran").expect("exchange");
+            assert_eq!(exchange, Exchange::Ended, "{meanwhile}");
+            let stored = stores.tokens.find(next.hash()).await.expect("find");
+            assert_eq!(stored, None, "{meanwhile}");
+            let code = stores.tokens.find(code.hash()).await.expect("find");
+            assert!(
+                code.is_none_or(|code| code.used_at().is_none()),
+                "{meanwhile}"
+            );
+        }
+    }
+
+    /// `ConnectedAppRepository::delete_all` waits for the user's lock, which
+    /// `insert` holds until it commits, so that an app saved just before the
+    /// erasure of its user is deleted too.
+    #[sqlx::test(migrator = "identity_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn deleting_a_users_apps_waits_for_the_users_lock(pool: PgPool) {
+        let stores = AppStores::postgres(pool.clone());
+        let now = SystemClock.now();
+        let (user, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let (app, _) = stores.connected(other, now).await;
+        let mut holder = pool.begin().await.expect("begin");
+        lock_user(&mut holder, user).await;
+
+        let delete = {
+            let apps = PgConnectedAppRepository::new(with_read_only_reader(pool.clone()));
+            tokio::spawn(async move { apps.delete_all(user).await })
+        };
+        // While it waits for the lock, an app is saved, as `insert` saves one
+        // while it holds the lock.
+        a_session_waits_for_the_users_lock(&pool).await;
+        sqlx::query("UPDATE identity.connected_apps SET user_id = $2 WHERE id = $1")
+            .bind(app.id().as_uuid())
+            .bind(user)
+            .execute(&mut *holder)
+            .await
+            .expect("save an app");
+        holder.commit().await.expect("release the lock");
+
+        delete.await.expect("the delete ran").expect("delete");
+        assert_eq!(stores.apps.find(app.id()).await.expect("find"), None);
     }
 
     /// A sign-in hashes a password again while another transaction has

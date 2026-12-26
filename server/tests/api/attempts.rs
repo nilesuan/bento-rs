@@ -1,7 +1,8 @@
 //! The limits on attempts at the account flows (ADR 0038), end to end:
 //! past them, REST answers 429 with `Retry-After`, and GraphQL
 //! `TOO_MANY_REQUESTS` with `retryAfter`. The token endpoint's, in OAuth's
-//! form, are in `service_accounts.rs`.
+//! form, are in `service_accounts.rs`, and those of the page where a person
+//! lets an app in, in `connected_apps.rs`.
 
 use std::num::NonZeroU32;
 

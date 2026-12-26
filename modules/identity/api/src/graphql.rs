@@ -1,18 +1,20 @@
 use async_graphql::{Context, Object, Result, connection::Connection};
-use identity_application::{AccountUseCases, IdentityUseCases, ServiceAccountUseCases};
+use identity_application::{
+    AccountUseCases, ConnectedAppUseCases, IdentityUseCases, ServiceAccountUseCases,
+};
 use kernel::{ChangeFilter, ErrorKind};
 use uuid::Uuid;
 use web::{ChangeDto, Costly, connection, graphql_actor, graphql_error, graphql_page};
 
 use crate::dto::{
-    ChangePasswordRequest, ClientSecretDto, CreateClientSecretRequest, CreateServiceAccountRequest,
-    NewClientSecretDto, ResetPasswordRequest, ServiceAccountDto, SessionDto, SignInRequest,
-    SignUpRequest,
+    ChangePasswordRequest, ClientSecretDto, ConnectedAppDto, CreateClientSecretRequest,
+    CreateServiceAccountRequest, NewClientSecretDto, ResetPasswordRequest, ServiceAccountDto,
+    SessionDto, SignInRequest, SignUpRequest,
 };
 
-/// The identity fields of the GraphQL `Query` root: service accounts. When
-/// an identity provider keeps the accounts, each fails with
-/// `identity.provider_managed`.
+/// The identity fields of the GraphQL `Query` root: service accounts, and
+/// the apps that people let into their accounts. When an identity provider
+/// keeps the accounts, each fails with `identity.provider_managed`.
 pub struct IdentityQuery {
     use_cases: IdentityUseCases,
 }
@@ -24,6 +26,10 @@ impl IdentityQuery {
 
     fn service_account_use_cases(&self) -> Result<&ServiceAccountUseCases> {
         self.use_cases.service_accounts().map_err(graphql_error)
+    }
+
+    fn connected_app_use_cases(&self) -> Result<&ConnectedAppUseCases> {
+        self.use_cases.connected_apps().map_err(graphql_error)
     }
 }
 
@@ -91,10 +97,37 @@ impl IdentityQuery {
         Ok(secrets.into_iter().map(ClientSecretDto::from).collect())
     }
 
-    /// Who created and deleted service accounts, and created and revoked
-    /// their client secrets, and when: the newest first, a page at a time,
-    /// made by `actor`, concerning the service account `principal`, or on
-    /// or making `resource`, when given. Needs `identity:ListChanges`.
+    /// The apps, such as an AI assistant, that a user let into their
+    /// account, yours by default, the latest first, a page at a time: the
+    /// `first` ones (20, at most 100), connected before the one `after`
+    /// names, or the `last` ones, connected after the one `before` names.
+    /// Not those that were disconnected, or that ended with the user's other
+    /// sessions. Needs `identity:ListConnectedApps`, which everyone has on
+    /// their own, and again on each app on the page.
+    async fn connected_apps(
+        &self,
+        ctx: &Context<'_>,
+        user_id: Option<Uuid>,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+    ) -> Result<Connection<String, ConnectedAppDto>> {
+        let page = graphql_page(first, after, last, before)?;
+        let apps = self
+            .connected_app_use_cases()?
+            .list_connected_apps
+            .execute(graphql_actor(ctx), user_id, page)
+            .await
+            .map_err(graphql_error)?;
+        Ok(connection(apps))
+    }
+
+    /// Who created and deleted service accounts, created and revoked their
+    /// client secrets, and connected and disconnected apps, and when: the
+    /// newest first, a page at a time, made by `actor`, concerning the
+    /// service account or the user `principal`, or on or making `resource`,
+    /// when given. Needs `identity:ListChanges`.
     #[allow(clippy::too_many_arguments)] // A filter of three, and a page of four, as GraphQL takes them.
     async fn identity_changes(
         &self,
@@ -154,6 +187,10 @@ impl IdentityMutation {
     fn service_account_use_cases(&self) -> Result<&ServiceAccountUseCases> {
         self.use_cases.service_accounts().map_err(graphql_error)
     }
+
+    fn connected_app_use_cases(&self) -> Result<&ConnectedAppUseCases> {
+        self.use_cases.connected_apps().map_err(graphql_error)
+    }
 }
 
 #[Object]
@@ -209,9 +246,10 @@ impl IdentityMutation {
     }
 
     /// Ends every session of the user but the one the refresh token belongs
-    /// to, and stops their access tokens at once. The token is not spent. It
-    /// must be one that `refreshSession` would take: reused, it ends its own
-    /// session. Always true.
+    /// to, stops their access tokens at once, and disconnects every app that
+    /// the user connected. The token is not spent. It must be one that
+    /// `refreshSession` would take: reused, it ends its own session. Always
+    /// true.
     #[graphql(guard = "Costly")]
     async fn sign_out_other_sessions(&self, refresh_token: String) -> Result<bool> {
         self.accounts()?
@@ -262,8 +300,9 @@ impl IdentityMutation {
         Ok(true)
     }
 
-    /// Sets a new password with the token from the reset link and signs out
-    /// every session. Always true.
+    /// Sets a new password with the token from the reset link, signs out
+    /// every session, and disconnects every app that the user connected.
+    /// Always true.
     #[graphql(guard = "Costly")]
     async fn reset_password(&self, input: ResetPasswordRequest) -> Result<bool> {
         self.accounts()?
@@ -275,14 +314,14 @@ impl IdentityMutation {
     }
 
     /// Changes the signed-in user's own password, given the current one.
-    /// Signs out every session, the caller's too, and returns a new one to
-    /// go on with. Needs `identity:ChangePassword` on
-    /// `urn:bento::users:user/<id>`, which every user has on themselves
-    /// unless an admin takes it away. Fails with `identity.wrong_password`
-    /// when the current password is wrong, with `identity.same_password`
-    /// when the new one is the same, and with `TOO_MANY_REQUESTS` when the
-    /// user, or the caller's address, has tried too often: `retryAfter` says
-    /// how many seconds to wait.
+    /// Signs out every session, the caller's too, disconnects every app that
+    /// the user connected, and returns a new session to go on with. Needs
+    /// `identity:ChangePassword` on `urn:bento::users:user/<id>`, which every
+    /// user has on themselves unless an admin takes it away. Fails with
+    /// `identity.wrong_password` when the current password is wrong, with
+    /// `identity.same_password` when the new one is the same, and with
+    /// `TOO_MANY_REQUESTS` when the user, or the caller's address, has tried
+    /// too often: `retryAfter` says how many seconds to wait.
     #[graphql(guard = "Costly")]
     async fn change_password(
         &self,
@@ -349,6 +388,19 @@ impl IdentityMutation {
             .await
             .map_err(graphql_error)?;
         Ok(secret.into())
+    }
+
+    /// Disconnects an app from the account that it was let into: its next
+    /// call is refused, and it gets no new token. Needs
+    /// `identity:DisconnectApp` on `urn:bento::identity:connected-app/<id>`,
+    /// which everyone has on their own. Always true.
+    async fn disconnect_app(&self, ctx: &Context<'_>, id: Uuid) -> Result<bool> {
+        self.connected_app_use_cases()?
+            .disconnect_app
+            .execute(graphql_actor(ctx), id)
+            .await
+            .map_err(graphql_error)?;
+        Ok(true)
     }
 
     /// Revokes a client secret: it stops working at once. Needs

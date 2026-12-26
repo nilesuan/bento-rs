@@ -2,6 +2,8 @@
 //!
 //! - Passwords: [`Argon2PasswordHasher`]. Access tokens: [`JwtAccessTokens`].
 //! - An identity provider's tokens: [`OidcTokens`] (OpenID Connect).
+//! - What apps say of themselves: [`HttpAppDocuments`], over HTTPS, or
+//!   [`InMemoryAppDocuments`].
 //! - Stores: `Pg*Repository` (Postgres) and `InMemory*Repository`; service
 //!   accounts and their client secrets in one store,
 //!   [`PgServiceAccountStore`] or [`InMemoryServiceAccountStore`].
@@ -18,7 +20,9 @@
 //! `PrincipalGrants`) are implemented in `framework`, which bridges modules:
 //! this crate depends on no other module.
 
+mod app_documents;
 mod attempts;
+mod connected_apps;
 mod jwt;
 mod mailer;
 mod memory;
@@ -30,9 +34,11 @@ mod service_accounts;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+pub use app_documents::{HttpAppDocuments, InMemoryAppDocuments};
 pub use attempts::{
     AttemptThen, InMemoryAttemptLimiter, RedisAttemptLimiter, RememberingAttemptLimiter,
 };
+pub use connected_apps::{InMemoryConnectedAppRepository, PgConnectedAppRepository};
 pub use jwt::{AccessTokenSetupError, JwtAccessTokens};
 pub use mailer::EmailIdentityMailer;
 pub use memory::{

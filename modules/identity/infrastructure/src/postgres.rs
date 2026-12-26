@@ -36,13 +36,35 @@ fn token_hash(bytes: &[u8], table: &str) -> Result<TokenHash, AppError> {
 
 // Serialize changes to the same user's token family, including inserts that
 // would be invisible to an UPDATE already in flight. Hash collisions only serialize extra users.
-async fn lock_user(tx: &mut sqlx::PgTransaction<'_>, user_id: Uuid) -> Result<(), AppError> {
+pub(crate) async fn lock_user(
+    tx: &mut sqlx::PgTransaction<'_>,
+    user_id: Uuid,
+) -> Result<(), AppError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 0))")
         .bind(user_id)
         .execute(&mut **tx)
         .await
         .map_err(AppError::internal)?;
     Ok(())
+}
+
+/// Revokes every token of the session, in `tx`, which holds its user's
+/// lock. Returns whether that ended it: whether it had a token to revoke.
+pub(crate) async fn end_session_in(
+    tx: &mut sqlx::PgTransaction<'_>,
+    session_id: SessionId,
+    at: Timestamp,
+) -> Result<bool, AppError> {
+    let revoked = sqlx::query(
+        "UPDATE identity.refresh_tokens SET revoked_at = $2 \
+         WHERE session_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(session_id.as_uuid())
+    .bind(PgTimestamp::from(at))
+    .execute(&mut **tx)
+    .await
+    .map_err(AppError::internal)?;
+    Ok(revoked.rows_affected() > 0)
 }
 
 /// Revokes every token of every session of the user, in `tx`, which holds
@@ -80,7 +102,7 @@ async fn revoke_every_session(
 
 /// Stores a refresh token, in `tx`, which holds its user's lock. Refuses the
 /// token of a session that has ended.
-async fn insert_refresh_token(
+pub(crate) async fn insert_refresh_token(
     tx: &mut sqlx::PgTransaction<'_>,
     token: &RefreshToken,
 ) -> Result<(), AppError> {
@@ -328,17 +350,9 @@ impl RefreshTokenRepository for PgRefreshTokenRepository {
             return Ok(false);
         };
         lock_user(&mut tx, owner).await?;
-        let revoked = sqlx::query(
-            "UPDATE identity.refresh_tokens SET revoked_at = $2 \
-             WHERE session_id = $1 AND revoked_at IS NULL",
-        )
-        .bind(session_id.as_uuid())
-        .bind(PgTimestamp::from(at))
-        .execute(&mut *tx)
-        .await
-        .map_err(AppError::internal)?;
+        let ended = end_session_in(&mut tx, session_id, at).await?;
         tx.commit().await.map_err(AppError::internal)?;
-        Ok(revoked.rows_affected() > 0)
+        Ok(ended)
     }
 
     async fn revoke_others(
