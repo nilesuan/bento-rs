@@ -675,7 +675,7 @@ impl Size {
 impl AnswerSize {
     /// What the answer to `operation` takes before that runs, in `room`. If it
     /// has mutations, there is room from now on for small answers to all of
-    /// them, and for as much as in a request of its own.
+    /// them.
     fn of(operation: &mut async_graphql::Request, room: Arc<Mutex<Room>>) -> Result<Self, Refused> {
         let mut size = Size {
             bytes: 0,
@@ -691,8 +691,7 @@ impl AnswerSize {
             let set = &operation.selection_set.node;
             fields = Fields::of(set, document, &mut fragments);
             if operation.ty == OperationType::Mutation {
-                let small = AHEAD + fields.with_all_inside + fields.count * EACH;
-                size.look_ahead(small.max(SMALL))?;
+                size.look_ahead(AHEAD + fields.with_all_inside + fields.count * EACH)?;
             }
         }
         Ok(Self(Arc::new(Asked {
@@ -1636,6 +1635,7 @@ mod tests {
             } else {
                 everyones(&answers.under_way).into()
             };
+            let (log, _logged) = logged();
 
             let (small, ..) = ask_one(&answers, &text(50_000)).await;
             assert_eq!(small.errors, [], "it needs none");
@@ -1653,6 +1653,7 @@ mod tests {
                 let places = refused.errors[0].locations.len();
                 assert_eq!(places, usize::from(!path.is_empty()));
             }
+            assert_eq!(log.text().matches("was refused").count(), 1);
         }
     }
 
@@ -1730,32 +1731,27 @@ mod tests {
         }
     }
 
-    /// Else one would lose its answer only because others came with it. They
-    /// say so again if they are asked, and it may not.
+    /// The queries have what the mutations leave them, and no more.
     #[tokio::test]
-    async fn a_mutation_of_a_batch_has_as_much_room_as_in_a_request_of_its_own() {
-        let query = "{ thing { ready } }";
-        let write = format!("mutation {{ write(bytes: {}) }}", SMALL - STEP);
-        let batch = [query, &write, &write, query, &write];
-        for left in [2 * SMALL, 2 * SMALL - 1] {
-            let answers = LargeAnswers::default();
-            let _others = all_but(left, &answers.under_way);
+    async fn the_mutations_of_a_batch_keep_room_for_small_answers() {
+        let answers = LargeAnswers::default();
+        let _everyones = everyones(&answers.under_way);
+        let write = format!("mutation {{ write(bytes: {AHEAD}) }}");
+        let large = format!("{{ thing {{ text(bytes: {AHEAD}) }} }}");
+        let small = "{ thing { ready } }";
 
-            let asked = try_to_ask(&answers, batch).await;
+        let two = try_to_ask(&answers, [&*large, &*write, small, &*write]).await;
+        let three = try_to_ask(&answers, [small, &*write, &*write, &*write]).await;
 
-            if left < 2 * SMALL {
-                assert_eq!(asked.err(), Some(Refused::NoRoom(MOST_HELD + 1)));
-                continue;
-            }
-            let (answers, _, ran) = asked.expect("there is room for each");
-            assert_eq!(ran, 3);
-            for (answer, asked) in answers.iter().zip(batch) {
-                let errors = errors(answer);
-                let told = errors.iter().map(|(_, _, reason, wait)| (&**reason, *wait));
-                let expected = (asked == query).then_some(("request.at_capacity", Some(5)));
-                assert_eq!(told.collect::<Vec<_>>(), Vec::from_iter(expected));
-            }
+        let (answers, _, ran) = two.expect("there is room for both");
+        assert_eq!(ran, 3);
+        for (i, answer) in answers.iter().enumerate() {
+            let errors = errors(answer);
+            let reasons = errors.iter().map(|(_, _, reason, wait)| (&**reason, *wait));
+            let expected = (i == 0).then_some(("request.at_capacity", Some(5)));
+            assert_eq!(reasons.collect::<Vec<_>>(), Vec::from_iter(expected));
         }
+        assert!(matches!(three.err(), Some(Refused::NoRoom(_))));
     }
 
     #[tokio::test]
