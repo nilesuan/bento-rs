@@ -4,8 +4,8 @@
 
 use async_graphql::{InputObject, SimpleObject};
 use identity_application::{
-    ChangePasswordInput, ClientSecretView, NewClientSecret, ResetPasswordInput, ServiceAccountView,
-    Session, SignInInput, SignUpInput,
+    AppRequestView, ChangePasswordInput, ClientSecretView, ConnectedAppView, NewClientSecret,
+    ResetPasswordInput, ReturnToApp, ServiceAccountView, Session, SignInInput, SignUpInput,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -250,4 +250,113 @@ impl From<NewClientSecret> for NewClientSecretDto {
 pub struct CreateClientSecretRequest {
     /// How many days the secret works: 1 to 365, or 90 when left out.
     pub expires_in_days: Option<u32>,
+}
+
+/// Which app asks a person for their account, for what, and where it sends
+/// them back to: what they need to know before they say yes.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AppRequestDto {
+    /// Who asks: the host of the app's address, with its port if it has one,
+    /// such as `claude.ai`. The one thing here that is proved: the app's
+    /// document was read there.
+    pub host: String,
+    /// What the app calls itself. Nothing proves it, so show it as just
+    /// that, apart from words of your own: it may be a whole sentence.
+    pub name: Option<String>,
+    /// The part of the API that it asks for, by its address. There it could
+    /// do whatever the person may, as them.
+    pub resource: String,
+    /// The host that the browser goes back to, with its port if it has one.
+    pub returns_to: String,
+    /// Whether that is a program on the person's own computer. Any program
+    /// there can say that it is the app: ask the person whether they started
+    /// this themselves.
+    pub returns_to_this_computer: bool,
+    /// Where the browser goes if the person says no: back to the app, which
+    /// then knows it.
+    pub decline_url: String,
+}
+
+impl From<AppRequestView> for AppRequestDto {
+    fn from(request: AppRequestView) -> Self {
+        Self {
+            host: request.host,
+            name: request.name,
+            resource: request.resource,
+            returns_to: request.returns_to,
+            returns_to_this_computer: request.returns_to_this_computer,
+            decline_url: request.decline_url,
+        }
+    }
+}
+
+/// Body of `POST /api/v1/auth/authorize`: whose account the app is let into.
+/// It takes the password each time, from someone who is signed in too.
+#[derive(Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectAppRequest {
+    pub email: String,
+    pub password: String,
+}
+
+/// Where the browser of a person who let an app in goes next.
+// Not `Debug`: the address holds the app's code.
+#[derive(Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReturnToAppDto {
+    /// An address of the app's, with the code that it exchanges for its
+    /// tokens, once, within a minute. Send the browser there at once.
+    pub return_url: String,
+}
+
+impl From<ReturnToApp> for ReturnToAppDto {
+    fn from(back: ReturnToApp) -> Self {
+        Self {
+            return_url: back.url,
+        }
+    }
+}
+
+/// An app, such as an AI assistant, that a person let into their account:
+/// it calls one part of the API as them, until it is disconnected.
+#[derive(Debug, Clone, Serialize, SimpleObject, ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[graphql(name = "ConnectedApp")]
+pub struct ConnectedAppDto {
+    pub id: Uuid,
+    /// Whose account it is.
+    pub user_id: Uuid,
+    /// Whom the app is known as: the host of its address, with its port if
+    /// it has one, such as `claude.ai`.
+    pub host: String,
+    /// What it called itself as it was let in. Nothing proves it.
+    pub name: Option<String>,
+    /// The part of the API that it may call, by its address.
+    pub resource: String,
+    /// The host that the browser went back to with its code, with its port
+    /// if it has one: `localhost` or a loopback address was a program on the
+    /// person's own computer.
+    pub returns_to: String,
+    pub connected_at: DateTime,
+    /// When it last got a token: null if it never has.
+    pub last_used_at: Option<DateTime>,
+    /// When it ends, unless it gets another token before.
+    pub expires_at: DateTime,
+}
+
+impl From<ConnectedAppView> for ConnectedAppDto {
+    fn from(app: ConnectedAppView) -> Self {
+        Self {
+            id: app.id,
+            user_id: app.user_id,
+            host: app.host,
+            name: app.name,
+            resource: app.resource,
+            returns_to: app.returns_to,
+            connected_at: app.connected_at.into(),
+            last_used_at: app.last_used_at.map(DateTime::from),
+            expires_at: app.expires_at.into(),
+        }
+    }
 }

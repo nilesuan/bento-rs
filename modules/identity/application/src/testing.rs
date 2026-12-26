@@ -17,29 +17,34 @@ use std::{
 use async_trait::async_trait;
 use identity_contracts::TokenRevocation;
 use identity_domain::{
-    AccessClaims, Account, Attempt, AttemptFlow, AttemptKeys, AttemptLimit, AttemptLimiter,
-    Credential, ExternalClaims, ExternalIdentity, ExternalTokens, IdentityMailer, Limit,
-    OtherSessions, Password, PasswordHash, PasswordHasher, PrincipalGrants, RefreshToken,
-    RefreshTokenRepository, RevokedTokens, SecretToken, SessionId, TokenHash, UserAccounts,
+    AccessClaims, Account, AllowedApps, AppDocumentFields, Attempt, AttemptFlow, AttemptKeys,
+    AttemptLimit, AttemptLimiter, Credential, ExternalClaims, ExternalIdentity, ExternalTokens,
+    IdentityMailer, Limit, OtherSessions, Password, PasswordHash, PasswordHasher, PrincipalGrants,
+    RefreshToken, RefreshTokenRepository, Resources, RevokedTokens, SecretToken, SessionId,
+    TokenHash, UserAccounts,
+    features::CONNECTED_APPS,
     jobs::{LIST_REVOKED_TOKENS, RevocationToList, SEND_PASSWORD_RESET},
 };
 use identity_infrastructure::{
-    Argon2PasswordHasher, InMemoryAttemptLimiter, InMemoryCredentialRepository,
+    Argon2PasswordHasher, InMemoryAppDocuments, InMemoryAttemptLimiter,
+    InMemoryConnectedAppRepository, InMemoryCredentialRepository,
     InMemoryExternalIdentityRepository, InMemoryOneTimeTokenRepository,
     InMemoryRefreshTokenRepository, InMemoryRevokedTokens, InMemoryServiceAccountStore,
     JwtAccessTokens,
 };
 use kernel::{
-    Actor, AppError, Change, Clock, FixedClock, Job, JobHandler, JobKind, SystemClock, TimeDelta,
-    Timestamp,
-    testing::{FakeAuthorizer, FakeJobs},
+    Actor, AppError, Change, ChangeFilter, Clock, FixedClock, Job, JobHandler, JobKind,
+    PageRequest, SystemClock, TimeDelta, Timestamp,
+    testing::{FakeAuthorizer, FakeFeatures, FakeJobs},
 };
 use uuid::Uuid;
 
 use crate::{
-    AccountUseCases, AttemptLimits, IdentityPorts, IdentityUseCases, ListRevokedTokens,
-    NewClientSecret, ProviderPorts, ProviderSettings, SendPasswordReset, ServiceAccountUseCases,
-    Session, SessionSettings, SignInInput, SignUpInput, TokenRevocationService,
+    AccountUseCases, AppCodeInput, AppRefreshInput, AppRequest, AppSettings, AppSignInSettings,
+    AppSignInUseCases, AppTokens, AttemptLimits, ConnectAppInput, ConnectedAppView, IdentityPorts,
+    IdentityUseCases, ListRevokedTokens, NewClientSecret, ProviderPorts, ProviderSettings,
+    SendPasswordReset, ServiceAccountUseCases, Session, SessionSettings, SignInInput, SignUpInput,
+    TokenRevocationService,
 };
 
 /// The password every test user signs up with.
@@ -58,6 +63,97 @@ pub const OTHER_ADDRESS: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
 /// hasher works with, as one stored before a project changed its settings.
 pub const HASH_WITH_OTHER_SETTINGS: &str = "$argon2id$v=19$m=16,t=1,p=1$O9Gt4wVJOBUqSyYy+FBIKg\
      $z/3pUH5POOuzVClnxV5ocuGpl5ce5opDYaM9j7IT2/Q";
+
+/// An app that the harness lets in, by the address of its document.
+pub const APP: &str = "https://claude.ai/oauth/client";
+
+/// Another app, on another host that the harness lets in.
+pub const OTHER_APP: &str = "https://chatgpt.com/oauth/client.json";
+
+/// Where [`APP`] has people sent back to.
+pub const APP_RETURN: &str = "https://claude.ai/callback";
+
+/// The part of the API that apps ask for.
+pub const RESOURCE: &str = "https://api.example.com/mcp";
+
+/// Another part that a token can be made for.
+pub const OTHER_RESOURCE: &str = "https://api.example.com/other";
+
+/// The address of the harness's server, for apps.
+pub const ISSUER: &str = "https://api.example.com";
+
+/// The secret that [`APP`] keeps, and the challenge made from it: the
+/// example of RFC 7636, appendix B.
+pub const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+/// What [`APP`] asks with, as it should, with `state` "a state".
+pub fn app_request() -> AppRequest {
+    let given = |value: &str| Some(value.to_owned());
+    AppRequest {
+        response_type: given("code"),
+        client_id: given(APP),
+        redirect_uri: given(APP_RETURN),
+        code_challenge: given(CHALLENGE),
+        code_challenge_method: given("S256"),
+        resource: given(RESOURCE),
+        state: given("a state"),
+        scope: None,
+    }
+}
+
+/// What the app at `address` says of itself in its document: that it is
+/// "Claude", and sends people back to `returns`.
+pub fn document_of(address: &str, returns: &[&str]) -> AppDocumentFields {
+    AppDocumentFields {
+        client_id: address.to_owned(),
+        client_name: Some("Claude".to_owned()),
+        redirect_uris: returns.iter().map(|uri| (*uri).to_owned()).collect(),
+        ..AppDocumentFields::default()
+    }
+}
+
+/// The settings that let [`APP`] and [`OTHER_APP`] ask for [`RESOURCE`] and
+/// [`OTHER_RESOURCE`].
+pub fn app_settings() -> AppSettings {
+    AppSettings {
+        resources: Resources::new(vec![RESOURCE.to_owned(), OTHER_RESOURCE.to_owned()]),
+        sign_in: Some(AppSignInSettings {
+            issuer: ISSUER.to_owned(),
+            allowed: AllowedApps::parse(&["claude.ai", "chatgpt.com"]).unwrap(),
+        }),
+    }
+}
+
+/// What the app exchanges `code` with, as it should.
+pub fn code_input(code: &str) -> AppCodeInput {
+    AppCodeInput {
+        client_id: APP.to_owned(),
+        code: code.to_owned(),
+        code_verifier: VERIFIER.to_owned(),
+        redirect_uri: None,
+        resource: Some(RESOURCE.to_owned()),
+    }
+}
+
+/// What the app refreshes with, as it should.
+pub fn refresh_input(refresh_token: &str) -> AppRefreshInput {
+    AppRefreshInput {
+        client_id: APP.to_owned(),
+        refresh_token: refresh_token.to_owned(),
+        resource: Some(RESOURCE.to_owned()),
+    }
+}
+
+/// The value of the parameter `name` in the query of `url`. None of those
+/// that the tests read is percent-encoded.
+pub fn parameter<'a>(url: &'a str, name: &str) -> Option<&'a str> {
+    let (_, query) = url.split_once('?')?;
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find_map(|(key, value)| (key == name).then_some(value))
+}
 
 /// `max` attempts in 15 minutes.
 pub fn limit(max: u32) -> Option<Limit> {
@@ -843,7 +939,8 @@ impl UserAccounts for FoundThenDeleted {
 
 /// The use cases on in-memory adapters and a fixed clock, with this server
 /// keeping the accounts. The authorizer allows everything, and records what
-/// it was asked.
+/// it was asked. Apps may be connected: the feature is on for everyone,
+/// until [`Harness::with_features`] says something else.
 pub struct Harness {
     pub use_cases: IdentityUseCases,
     /// The account flows of `use_cases`.
@@ -856,6 +953,8 @@ pub struct Harness {
     /// The service accounts and their secrets.
     pub store: InMemoryServiceAccountStore,
     pub grants: Arc<Grants>,
+    /// What apps say of themselves: [`APP`] and [`OTHER_APP`] do.
+    pub documents: InMemoryAppDocuments,
     /// The jobs that the use cases queued.
     pub jobs: Arc<FakeJobs>,
     /// How many of the password resets' jobs have run.
@@ -881,10 +980,20 @@ impl Harness {
         let passwords = Arc::new(CountingPasswords::new());
         let credentials = InMemoryCredentialRepository::default();
         let refresh = InMemoryRefreshTokenRepository::default();
+        let documents = InMemoryAppDocuments::default();
+        for (address, returns) in [
+            (APP, APP_RETURN),
+            (OTHER_APP, "https://chatgpt.com/callback"),
+        ] {
+            documents.publish(address, document_of(address, &[returns]));
+        }
         let ports = IdentityPorts {
             credentials: Arc::new(credentials.clone()),
             refresh_tokens: Arc::new(refresh.clone()),
-            one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::new(credentials, refresh)),
+            one_time_tokens: Arc::new(InMemoryOneTimeTokenRepository::new(
+                credentials,
+                refresh.clone(),
+            )),
             passwords: passwords.clone(),
             access_tokens: Arc::new(
                 JwtAccessTokens::new(b"a test secret, at least 32 bytes long", "test").unwrap(),
@@ -892,10 +1001,16 @@ impl Harness {
             accounts: users.clone(),
             mailer: mailer.clone(),
             authorizer: authorizer.clone(),
+            features: Arc::new(FakeFeatures::on(&[CONNECTED_APPS])),
             service_accounts: Arc::new(store.clone()),
             client_secrets: Arc::new(store.clone()),
             changes: Arc::new(store.clone()),
             grants: grants.clone(),
+            connected_apps: Arc::new(InMemoryConnectedAppRepository::new(
+                refresh.clone(),
+                store.clone(),
+            )),
+            app_documents: Arc::new(documents.clone()),
             revoked_tokens: Arc::new(InMemoryRevokedTokens::default()),
             jobs: jobs.clone(),
             attempts: Arc::new(InMemoryAttemptLimiter::default()),
@@ -904,12 +1019,19 @@ impl Harness {
         let limits = AttemptLimits::unlimited(AttemptKeys::derived_from(b"a test secret"));
         let sessions = SessionSettings::default();
         Self {
-            use_cases: IdentityUseCases::new(&ports, sessions, &limits, REQUEST_TIMEOUT),
+            use_cases: IdentityUseCases::new(
+                &ports,
+                sessions,
+                &limits,
+                &app_settings(),
+                REQUEST_TIMEOUT,
+            ),
             accounts: AccountUseCases::new(&ports, sessions, &limits),
             service_accounts: ServiceAccountUseCases::new(
                 &ports,
                 sessions,
                 &limits,
+                &app_settings(),
                 REQUEST_TIMEOUT,
             ),
             users,
@@ -917,6 +1039,7 @@ impl Harness {
             authorizer,
             store,
             grants,
+            documents,
             jobs,
             resets_run: AtomicUsize::new(0),
             passwords,
@@ -924,6 +1047,132 @@ impl Harness {
             ports,
             now,
         }
+    }
+
+    /// The use cases on `ports`, held to `limits`, with the harness's other
+    /// settings.
+    fn use_cases_on(&self, ports: &IdentityPorts, limits: &AttemptLimits) -> IdentityUseCases {
+        IdentityUseCases::new(
+            ports,
+            SessionSettings::default(),
+            limits,
+            &app_settings(),
+            REQUEST_TIMEOUT,
+        )
+    }
+
+    fn service_accounts_on(
+        &self,
+        ports: &IdentityPorts,
+        limits: &AttemptLimits,
+    ) -> ServiceAccountUseCases {
+        ServiceAccountUseCases::new(
+            ports,
+            SessionSettings::default(),
+            limits,
+            &app_settings(),
+            REQUEST_TIMEOUT,
+        )
+    }
+
+    /// The same use cases and stores, asking `authorizer`.
+    pub fn asking(&self, authorizer: Arc<FakeAuthorizer>) -> IdentityUseCases {
+        let ports = IdentityPorts {
+            authorizer,
+            ..self.ports.clone()
+        };
+        self.use_cases_on(&ports, &self.limits)
+    }
+
+    /// The same use cases and stores, with only `features` on.
+    pub fn with_features(&self, features: FakeFeatures) -> IdentityUseCases {
+        let ports = IdentityPorts {
+            features: Arc::new(features),
+            ..self.ports.clone()
+        };
+        self.use_cases_on(&ports, &self.limits)
+    }
+
+    /// The same use cases and stores, on a server that lets in the apps of
+    /// `apps`.
+    pub fn letting_in(&self, apps: &AppSettings) -> IdentityUseCases {
+        IdentityUseCases::new(
+            &self.ports,
+            SessionSettings::default(),
+            &self.limits,
+            apps,
+            REQUEST_TIMEOUT,
+        )
+    }
+
+    /// The same use cases and stores, held to `limits`, and counted by the
+    /// harness's limiter.
+    pub fn limited(&self, limits: &AttemptLimits) -> IdentityUseCases {
+        self.use_cases_on(&self.ports, limits)
+    }
+
+    /// Signing in to an app.
+    pub fn app_sign_in(&self) -> &AppSignInUseCases {
+        self.use_cases.app_sign_in().unwrap()
+    }
+
+    /// Lets [`APP`] into the account with this email, whose password is
+    /// [`PASSWORD`], and returns its code.
+    pub async fn connect(&self, email: &str) -> String {
+        let input = ConnectAppInput {
+            request: app_request(),
+            email: email.to_owned(),
+            password: PASSWORD.to_owned(),
+        };
+        let connect = &self.app_sign_in().connect_app;
+        let back = connect.execute(&Actor::anonymous(), &input).await.unwrap();
+        parameter(&back.url, "code").expect("a code").to_owned()
+    }
+
+    /// As [`connect`](Self::connect), and has [`APP`] exchange its code.
+    pub async fn connected(&self, email: &str) -> AppTokens {
+        let code = self.connect(email).await;
+        let exchange = &self.app_sign_in().exchange_app_code;
+        exchange.execute(&code_input(&code)).await.unwrap()
+    }
+
+    /// Whether the access token opens [`RESOURCE`], as an app's must.
+    pub async fn opens(&self, access_token: &str) -> bool {
+        self.use_cases
+            .authenticate
+            .for_resource(access_token, RESOURCE)
+            .await
+            .is_ok()
+    }
+
+    /// The code of the refusal that [`APP`] gets for `refresh_token`.
+    pub async fn refusal_of(&self, refresh_token: &str) -> String {
+        let refresh = &self.app_sign_in().refresh_app_session;
+        let refused = refresh.execute(&refresh_input(refresh_token)).await;
+        refused.expect_err("no new token").code().to_owned()
+    }
+
+    /// The apps connected to the user's account that may still get tokens,
+    /// the latest first.
+    pub async fn apps_of(&self, user_id: Uuid) -> Vec<ConnectedAppView> {
+        let list = &self.use_cases.connected_apps().unwrap().list_connected_apps;
+        let page = list
+            .execute(
+                &Actor::user(user_id),
+                None,
+                PageRequest::first(100).unwrap(),
+            )
+            .await
+            .unwrap();
+        page.into_items()
+    }
+
+    /// The records of changes, the newest first.
+    pub async fn changes(&self) -> Vec<Change> {
+        let list = &self.service_accounts.list_changes;
+        let (all, page) = (ChangeFilter::default(), PageRequest::first(100).unwrap());
+        let changes = list.execute(&self.admin(), &all, page).await.unwrap();
+        changes.into_items()
     }
 
     /// The harness's limits, none at all, with its keys: set the ones a
@@ -940,12 +1189,7 @@ impl Harness {
 
     /// The same service-account use cases and stores, held to `limits`.
     pub fn service_accounts_limited(&self, limits: &AttemptLimits) -> ServiceAccountUseCases {
-        ServiceAccountUseCases::new(
-            &self.ports,
-            SessionSettings::default(),
-            limits,
-            REQUEST_TIMEOUT,
-        )
+        self.service_accounts_on(&self.ports, limits)
     }
 
     /// The same use cases and stores, with a limit of one attempt on each
@@ -967,9 +1211,10 @@ impl Harness {
             email_verification: one,
             password_change: one,
             client_credentials: one,
+            connect_app: one,
             ..self.limits()
         };
-        IdentityUseCases::new(&ports, SessionSettings::default(), &limits, REQUEST_TIMEOUT)
+        self.use_cases_on(&ports, &limits)
     }
 
     /// How many passwords the use cases have hashed or checked so far,
@@ -1010,23 +1255,13 @@ impl Harness {
             authorizer: Arc::new(FakeAuthorizer::deny_all()),
             ..self.ports.clone()
         };
-        ServiceAccountUseCases::new(
-            &ports,
-            SessionSettings::default(),
-            &self.limits,
-            REQUEST_TIMEOUT,
-        )
+        self.service_accounts_on(&ports, &self.limits)
     }
 
     /// The same service-account use cases and stores, `later` than the
     /// harness's clock.
     pub fn service_accounts_at(&self, later: TimeDelta) -> ServiceAccountUseCases {
-        ServiceAccountUseCases::new(
-            &self.ports_at(later),
-            SessionSettings::default(),
-            &self.limits,
-            REQUEST_TIMEOUT,
-        )
+        self.service_accounts_on(&self.ports_at(later), &self.limits)
     }
 
     /// Creates a service account, and returns its id.
@@ -1064,12 +1299,7 @@ impl Harness {
             revoked_tokens: revoked,
             ..self.ports.clone()
         };
-        IdentityUseCases::new(
-            &ports,
-            SessionSettings::default(),
-            &self.limits,
-            REQUEST_TIMEOUT,
-        )
+        self.use_cases_on(&ports, &self.limits)
     }
 
     /// The same use cases and stores, with a list of revoked tokens that
@@ -1168,12 +1398,7 @@ impl Harness {
             clock,
             ..self.ports.clone()
         };
-        IdentityUseCases::new(
-            &ports,
-            SessionSettings::default(),
-            &self.limits,
-            REQUEST_TIMEOUT,
-        )
+        self.use_cases_on(&ports, &self.limits)
     }
 
     /// An access token with these claims, signed as the use cases sign.
@@ -1197,12 +1422,7 @@ impl Harness {
 
     /// The same use cases and stores, `later` than the harness's clock.
     pub fn at(&self, later: TimeDelta) -> IdentityUseCases {
-        IdentityUseCases::new(
-            &self.ports_at(later),
-            SessionSettings::default(),
-            &self.limits,
-            REQUEST_TIMEOUT,
-        )
+        self.use_cases_on(&self.ports_at(later), &self.limits)
     }
 
     /// The same account flows and stores, `later` than the harness's clock.

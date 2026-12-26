@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use identity_domain::{ClientSecretRepository, OneTimeTokenRepository, RefreshTokenRepository};
+use identity_domain::{
+    ClientSecretRepository, ConnectedAppRepository, OneTimeTokenRepository, RefreshTokenRepository,
+};
 use kernel::{AppError, Clock, TimeDelta};
 
 use crate::{IdentityPorts, SessionSettings};
@@ -12,6 +14,8 @@ pub struct DeletedTokens {
     /// The tokens of email links.
     pub link_tokens: u64,
     pub client_secrets: u64,
+    /// What was known of apps whose tokens all stopped working.
+    pub connected_apps: u64,
 }
 
 impl DeletedTokens {
@@ -19,14 +23,18 @@ impl DeletedTokens {
     /// delete, and may hold more.
     pub fn is_full(&self) -> bool {
         let full = u64::from(DeleteExpiredTokens::BATCH_SIZE);
-        self.refresh_tokens >= full || self.link_tokens >= full || self.client_secrets >= full
+        self.refresh_tokens >= full
+            || self.link_tokens >= full
+            || self.client_secrets >= full
+            || self.connected_apps >= full
     }
 }
 
 /// Deletes the tokens that stopped working more than the retention period
 /// ago ([`SessionSettings::token_retention`]): refresh tokens and the
-/// tokens of email links once they expired, used or not, and client
-/// secrets once they expired or were revoked (ADR 0039).
+/// tokens of email links once they expired, used or not, client secrets once
+/// they expired or were revoked (ADR 0039), and connected apps once the last
+/// of their tokens expired (ADR 0165).
 ///
 /// Until then a token is kept: a used refresh token that comes back still
 /// ends its session as a reuse, and a revoked secret can be revoked again.
@@ -43,6 +51,7 @@ pub struct DeleteExpiredTokens {
     refresh_tokens: Arc<dyn RefreshTokenRepository>,
     one_time_tokens: Arc<dyn OneTimeTokenRepository>,
     client_secrets: Arc<dyn ClientSecretRepository>,
+    connected_apps: Arc<dyn ConnectedAppRepository>,
     clock: Arc<dyn Clock>,
     retention: TimeDelta,
 }
@@ -56,6 +65,7 @@ impl DeleteExpiredTokens {
             refresh_tokens: ports.refresh_tokens.clone(),
             one_time_tokens: ports.one_time_tokens.clone(),
             client_secrets: ports.client_secrets.clone(),
+            connected_apps: ports.connected_apps.clone(),
             clock: ports.clock.clone(),
             retention: settings.token_retention,
         }
@@ -80,6 +90,10 @@ impl DeleteExpiredTokens {
         deleted.client_secrets += self
             .client_secrets
             .delete_stopped(before, Self::BATCH_SIZE)
+            .await?;
+        deleted.connected_apps += self
+            .connected_apps
+            .delete_expired(before, Self::BATCH_SIZE)
             .await?;
         Ok(())
     }
@@ -126,6 +140,28 @@ mod tests {
         let mut deleted = DeletedTokens::default();
         sweep.execute(&mut deleted).await.unwrap();
         deleted
+    }
+
+    #[test]
+    fn a_whole_batch_of_one_store_is_enough_to_run_again() {
+        let batch = u64::from(DeleteExpiredTokens::BATCH_SIZE);
+        let of_each = |refresh_tokens, link_tokens, client_secrets, connected_apps| DeletedTokens {
+            refresh_tokens,
+            link_tokens,
+            client_secrets,
+            connected_apps,
+        };
+
+        for full in [
+            of_each(batch, 0, 0, 0),
+            of_each(0, batch, 0, 0),
+            of_each(0, 0, batch, 0),
+            of_each(0, 0, 0, batch),
+        ] {
+            assert!(full.is_full(), "{full:?}");
+        }
+        let less = batch - 1;
+        assert!(!of_each(less, less, less, less).is_full());
     }
 
     #[tokio::test]
@@ -263,6 +299,24 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(gone.code(), "identity.unknown_client_secret");
+    }
+
+    #[tokio::test]
+    async fn an_app_is_kept_until_the_retention_period_after_its_last_token_expires() {
+        let harness = Harness::new();
+        let ada = harness.sign_up("ada@example.com").await.user_id;
+        let app = harness.connected("ada@example.com").await;
+        let id = SessionId::from_uuid(harness.session_of(&app.access_token));
+        let apps = harness.ports().connected_apps;
+
+        let early = sweep(&harness, lifetime() + retention()).await;
+        assert_eq!(early.connected_apps, 0);
+        let kept = apps.find(id).await.unwrap().expect("kept that long");
+        assert_eq!(kept.user_id(), ada);
+
+        let deleted = sweep(&harness, lifetime() + retention() + TimeDelta::seconds(1)).await;
+        assert_eq!(deleted.connected_apps, 1);
+        assert_eq!(apps.find(id).await.unwrap(), None);
     }
 
     #[tokio::test]

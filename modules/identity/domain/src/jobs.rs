@@ -151,7 +151,8 @@ pub enum RevocationFlow {
     SignOut,
     /// A user signed out of every session but the one they asked from.
     SignOutOthers,
-    /// A refresh token came back after it was used: someone has a copy.
+    /// A refresh token, or the code that an app got, came back after it was
+    /// used: someone has a copy.
     RefreshTokenReuse,
     /// A user set a new password with a reset link, which signs them out
     /// everywhere.
@@ -161,6 +162,8 @@ pub enum RevocationFlow {
     PasswordChange,
     /// A client secret was revoked, and the tokens it bought with it.
     ClientSecretRevocation,
+    /// An app was disconnected from an account.
+    DisconnectApp,
 }
 
 impl RevocationFlow {
@@ -173,6 +176,7 @@ impl RevocationFlow {
             Self::PasswordReset => "password_reset",
             Self::PasswordChange => "password_change",
             Self::ClientSecretRevocation => "client_secret_revocation",
+            Self::DisconnectApp => "disconnect_app",
         }
     }
 }

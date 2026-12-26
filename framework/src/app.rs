@@ -85,6 +85,10 @@ impl App {
     /// The whole HTTP surface:
     ///
     /// - every module's REST routes under `/api/v1/...`
+    /// - `GET /oauth/authorize`, the page where a person lets an app into
+    ///   their account, and `GET /.well-known/oauth-authorization-server`,
+    ///   which leads apps to it ([`identity_api::oauth_router`]), only where
+    ///   the settings let apps in (`AUTH_CONNECTED_APPS`)
     /// - `GET /api/openapi.json`, their OpenAPI document ([`openapi`]), to
     ///   anyone, only with `openapi` on
     /// - `POST /graphql` (queries and mutations), and `GET /graphql`
@@ -143,6 +147,7 @@ impl App {
         }
 
         let router = rest
+            .merge(identity_api::oauth_router(self.modules.identity.clone()))
             .route(GRAPHQL_PATH, graphql_route.with_state(schema))
             // Inside the limits on requests, so that a request past one
             // asks no cache about its caller's window, and opens none.

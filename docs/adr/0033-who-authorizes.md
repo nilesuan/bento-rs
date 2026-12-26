@@ -7,6 +7,7 @@
 - Amended by [0080](0080-check-that-use-cases-authorize.md): `cargo xtask architecture` checks that each use case that takes the actor asks its authorizer, or names its exception in an `// authorization: <reason>` comment; the implementations of the kernel's `Authorizer` and `FeatureFlags` ports are exceptions too
 - Amended by [0131](0131-sign-out-of-every-other-session-with-the-refresh-token-of-the-one-to-keep.md): signing out of every other session takes no actor either: its refresh token proves whose sessions they are, and names the one to keep
 - Amended by [0155](0155-let-users-change-their-own-password-by-a-default-policy.md): changing one's password while signed in takes the actor and asks the authorizer, besides the current password
+- Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): letting an app into one's account takes an email address and a password, then asks the authorizer about the person they show; looking up which app asks takes the actor for its address alone, and the app's exchange of its code and of its refresh tokens takes none
 
 ## Context
 

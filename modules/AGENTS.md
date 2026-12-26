@@ -59,10 +59,10 @@ A list that grows with use takes a `kernel::PageRequest` and returns a `kernel::
 ## Put a feature behind a flag
 
 1. **Declare it** in the module's `domain/src/features.rs`, and add it to `FEATURES`: `pub const EXPORT_ORDERS: Feature = Feature::new("orders:ExportOrders", "What turning it on changes.");`. A module's first feature also needs `pub mod features;` in `domain/src/lib.rs`, and `.features(…)` in the `Manifest` of its file in `server/src/`.
-2. **Ask in the use case**, never in a handler, resolver or adapter. The use case takes `features: Arc<dyn FeatureFlags>`, which that file passes to the module's `<Module>UseCases::new`, as `host.features`, and starts with `self.features.require(actor, EXPORT_ORDERS).await?`. To change only part of what it does, branch on `self.features.is_on(actor, EXPORT_ORDERS).await`, and leave the code for off as it was.
+2. **Ask in the use case**, never in a handler, resolver or adapter. The use case takes `features: Arc<dyn FeatureFlags>`, which that file passes to the module's `<Module>UseCases::new`, as `host.features`, and starts with `self.features.require(actor, EXPORT_ORDERS).await?`, or, before anyone has signed in, `require_for_anyone`. To change only part of what it does, branch on `self.features.is_on(actor, EXPORT_ORDERS).await`, and leave the code for off as it was.
 3. **Test both sides** with `kernel::testing::FakeFeatures`, and end to end, where an admin turns the feature on first, as [testing](../docs/testing.md#writing-tests) says.
-4. **Release it** at run time: an admin sets who it is on for, such as a few users, then a share of them all, then everyone ([rollouts](../docs/architecture.md#rollouts)).
-5. **Remove it** once it is on for everyone and has proved itself: delete the feature and its checks, and keep the code for on. Its name stays retired.
+4. **Release it** at run time: an admin turns it on for a few users, then a share of them all, then everyone ([rollouts](../docs/architecture.md#rollouts)).
+5. **Remove it** once it is on for everyone and has proved itself: delete the feature and its checks, and keep the code for on.
 
 ## Run work in the background
 

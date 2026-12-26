@@ -210,8 +210,35 @@
     ]
   },
   "identity": {
-    "revision": 2,
+    "revision": 3,
     "policies": [
+      {
+        "name": "IdentityConnectedApps",
+        "description": "For users: connect apps to your own account, and list and disconnect them.",
+        "attachTo": [
+          "authenticated"
+        ],
+        "document": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "AppsOnYourOwnAccount",
+              "Effect": "Allow",
+              "Action": [
+                "identity:ConnectApp",
+                "identity:ListConnectedApps",
+                "identity:DisconnectApp"
+              ],
+              "Resource": "urn:bento::identity:connected-app/*",
+              "Condition": {
+                "StringEquals": {
+                  "identity:OwnerId": "${principal:Id}"
+                }
+              }
+            }
+          ]
+        }
+      },
       {
         "name": "IdentityReadOnlyAccess",
         "description": "See every service account, and when its client secrets expire.",

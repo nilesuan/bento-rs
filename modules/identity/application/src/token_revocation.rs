@@ -98,6 +98,8 @@ mod tests {
         let late = |user| AccessClaims {
             subject: Subject::User(user),
             session: Some(SessionId::new()),
+            resource: None,
+            app: None,
             issued_at,
             expires_at: expires,
         };

@@ -152,7 +152,7 @@ impl Command {
     /// module's cache server, as they start, whether it may evict the
     /// list's entries, and run the list's script once, and, where this
     /// server keeps the accounts, what reads the list, and, where a limit on
-    /// attempts is on too (`AttemptLimitsConfig::counts_attempts`), the
+    /// attempts is on too (`BuiltinAuthConfig::counts_attempts`), the
     /// script that counts attempts once, to stop where the server refuses
     /// one of them; the others send it no `CONFIG`, `EVAL` or `INFO` as they
     /// start. `seed`'s sign-ups ask it whether the list has begun, and go on
@@ -359,7 +359,7 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
                      and SET on identity:revoked:*, to the user that its URL signs in as \
                      (docs/guides/run-the-image.md)",
                 )?;
-            if auth.limits.counts_attempts() {
+            if auth.counts_attempts() {
                 check_attempt_script(identity.cache_server.as_ref())
                     .await
                     .context(

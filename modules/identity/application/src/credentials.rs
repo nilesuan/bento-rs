@@ -1,6 +1,16 @@
-use identity_domain::{Credential, CredentialRepository, PasswordHash, PasswordHasher};
-use kernel::AppError;
+use std::sync::Arc;
+
+use identity_domain::{
+    AttemptFlow, Credential, CredentialRepository, IdentityError, Password, PasswordHash,
+    PasswordHasher, UserAccounts,
+};
+use kernel::{AppError, Clock};
 use uuid::Uuid;
+
+use crate::{
+    IdentityPorts,
+    quiet::{LOG_EVERY, QuietPeriods},
+};
 
 /// The user's credential as it is stored now, if `password`, which matched
 /// `checked` before the caller issued a session, still opens it. `None`
@@ -25,4 +35,141 @@ pub(crate) async fn find_if_still_opened_by(
     let opens = stored.password_hash() == checked
         || passwords.verify(password, stored.password_hash()).await?;
     Ok(opens.then_some(stored))
+}
+
+/// The check of an email and a password, for the flows that a person proves
+/// with them whose account they act on: signing in
+/// ([`SignIn`](crate::SignIn)), and letting an app in
+/// ([`ConnectApp`](crate::ConnectApp)). Each counts the attempt first.
+#[derive(Clone)]
+pub(crate) struct PasswordSignIn {
+    accounts: Arc<dyn UserAccounts>,
+    credentials: Arc<dyn CredentialRepository>,
+    passwords: Arc<dyn PasswordHasher>,
+    clock: Arc<dyn Clock>,
+    refusals: QuietPeriods,
+    /// The flow that they are given to, for the log.
+    flow: AttemptFlow,
+}
+
+impl PasswordSignIn {
+    pub(crate) fn new(ports: &IdentityPorts, flow: AttemptFlow) -> Self {
+        Self {
+            accounts: ports.accounts.clone(),
+            credentials: ports.credentials.clone(),
+            passwords: ports.passwords.clone(),
+            clock: ports.clock.clone(),
+            refusals: QuietPeriods::new(ports.clock.clone()),
+            flow,
+        }
+    }
+
+    /// The credential that `password` opens, of the account with this
+    /// email. Every failure is the same `identity.invalid_credentials`, and
+    /// an unknown email takes as long to refuse as a wrong password.
+    pub(crate) async fn check(&self, email: &str, password: &str) -> Result<Credential, AppError> {
+        let credential = match self.accounts.find_by_email(email).await? {
+            Some(account) => self.credentials.find(account.id).await?,
+            None => None,
+        };
+        let Some(credential) = credential else {
+            self.passwords.verify_decoy(password).await?;
+            return Err(self.refusal("no account signs in with this email"));
+        };
+        if !self
+            .passwords
+            .verify(password, credential.password_hash())
+            .await?
+        {
+            return Err(self.refusal("wrong password"));
+        }
+        Ok(credential)
+    }
+
+    /// The credential as it is stored now, if `password`, which opened
+    /// `checked`, still opens it ([`find_if_still_opened_by`]). A flow asks
+    /// once it has stored the session that the password bought, which it
+    /// must end if this is `None`, and then answer
+    /// [`replaced`](Self::replaced).
+    pub(crate) async fn if_still_opens(
+        &self,
+        password: &str,
+        checked: &Credential,
+    ) -> Result<Option<Credential>, AppError> {
+        find_if_still_opened_by(
+            password,
+            checked.password_hash(),
+            checked.user_id(),
+            &*self.credentials,
+            &*self.passwords,
+        )
+        .await
+    }
+
+    /// The refusal of a password that opened the account as it was checked,
+    /// and no longer does.
+    pub(crate) fn replaced(&self) -> AppError {
+        self.refusal("the password was replaced, or its account erased, meanwhile")
+    }
+
+    /// The one error of every refusal. It logs the reason, once in
+    /// [`LOG_EVERY`] at most for each: whoever tries to sign in decides how
+    /// often they are refused, but not how much is logged (ADR 0133). The
+    /// flow and the reason only: never the email, the account or the
+    /// address.
+    fn refusal(&self, reason: &'static str) -> AppError {
+        if self.refusals.is_due(reason) {
+            tracing::warn!(
+                flow = self.flow.name(),
+                reason,
+                "a sign-in was refused; refusals for this reason in the next {}s are not logged",
+                LOG_EVERY.num_seconds()
+            );
+        }
+        IdentityError::InvalidCredentials.into()
+    }
+
+    /// Replaces the hash of `stored`, which `password` opens, if it was made
+    /// with other settings than the hasher's of now. The user has signed in
+    /// by then, whatever comes of it, so it must not cost them their
+    /// session: it waits for no turn to hash, for no other change of the
+    /// credential, and only about a second for the store. A hash that stays
+    /// goes on working, and a later sign-in tries again.
+    pub(crate) async fn rehash_if_needed(&self, password: &str, stored: &Credential) {
+        let (user_id, current) = (stored.user_id(), stored.password_hash());
+        if !self.passwords.needs_rehash(current) {
+            return;
+        }
+        // The hasher takes only what the policy of now accepts. A password
+        // set under an older one, such as a shorter one, keeps its hash.
+        let Ok(password) = Password::parse(password) else {
+            return;
+        };
+        let replaced = async {
+            let Some(new) = self.passwords.try_hash(&password).await? else {
+                return Ok(Some("as many hashes ran as may"));
+            };
+            let replaced = self
+                .credentials
+                .replace_password_hash(user_id, current, new, self.clock.now())
+                .await?;
+            // By a reset or a change of the password, another sign-in or the
+            // user's erasure.
+            Ok::<_, AppError>((!replaced).then_some("something else changed it, or was about to"))
+        };
+        match replaced.await {
+            Ok(None) => {}
+            Ok(Some(reason)) => tracing::debug!(
+                user.id = %user_id,
+                reason,
+                "did not replace a password hash made with other settings"
+            ),
+            Err(err) => tracing::warn!(
+                user.id = %user_id,
+                error = ?err,
+                "could not replace a password hash made with other settings; it still works, \
+                 and a later sign-in tries again"
+            ),
+        }
+    }
 }

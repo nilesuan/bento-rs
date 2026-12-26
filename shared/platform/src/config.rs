@@ -157,6 +157,14 @@ pub struct HttpConfig {
     /// The address of the web app. Links in emails point there, and the
     /// web app posts their tokens to the API.
     pub web_url: String,
+    /// The address at which clients reach this server, an origin
+    /// (`APP_PUBLIC_URL`): `https://api.example.com`. Behind a proxy, it is
+    /// the proxy's. Always `https`, but on this machine: people type their
+    /// passwords on the page at `/oauth/authorize`, and apps get tokens
+    /// there. Unset, the default, the server does not know its own address,
+    /// which only [`connected_apps`](BuiltinAuthConfig::connected_apps)
+    /// needs.
+    pub public_url: Option<String>,
     /// The header in which a trusted reverse proxy passes the client's
     /// address, such as `X-Forwarded-For`; the server reads the rightmost
     /// address, the one the proxy added. Unset, the client is the TCP peer,
@@ -568,8 +576,29 @@ pub struct BuiltinAuthConfig {
     /// is kept once it stopped working (`AUTH_TOKEN_RETENTION_DAYS`, 30
     /// days by default).
     pub token_retention: Duration,
+    /// The hosts whose apps, such as an AI app, may ask people to let them
+    /// into their accounts: `claude.ai`, or `*` for any host
+    /// (`AUTH_CONNECTED_APPS`, separated by commas). Empty, the default, no
+    /// app may, and neither the page that they ask on nor what leads to it
+    /// is there (ADR 0165). Set, it needs
+    /// [`public_url`](HttpConfig::public_url).
+    pub connected_apps: Vec<String>,
     /// How often the account flows and the token endpoint may be tried.
     pub limits: AttemptLimitsConfig,
+}
+
+impl BuiltinAuthConfig {
+    /// Whether any flow counts attempts on the identity module's cache
+    /// server. None does with every one of [`limits`](Self::limits) at `0`,
+    /// or with only the one on looking apps up left while no app may ask:
+    /// then nothing runs the script that counts them.
+    pub fn counts_attempts(&self) -> bool {
+        let mut limits = self.limits;
+        if self.connected_apps.is_empty() {
+            limits.connect_app_per_address = 0;
+        }
+        limits.any_is_on()
+    }
 }
 
 /// Written by hand so the secret never reaches the logs.
@@ -590,17 +619,18 @@ impl fmt::Debug for BuiltinAuthConfig {
             .field("access_token_ttl", &self.access_token_ttl)
             .field("refresh_token_ttl", &self.refresh_token_ttl)
             .field("token_retention", &self.token_retention)
+            .field("connected_apps", &self.connected_apps)
             .field("limits", &self.limits)
             .finish()
     }
 }
 
-/// How often each flow that checks or hashes a password, sends an email or
-/// looks up a client secret may be tried in a window, from one address
-/// (an IPv4 address, or an IPv6 /64) and at one account (ADR 0038). Past a
-/// limit, the caller gets 429 until the window that started with its first
-/// attempt ends. `0` turns a limit off, as behind a gateway that limits
-/// addresses already.
+/// How often each flow that checks or hashes a password, sends an email,
+/// looks up a client secret or reads what an app says of itself may be tried
+/// in a window, from one address (an IPv4 address, or an IPv6 /64) and at
+/// one account (ADR 0038). Past a limit, the caller gets 429 until the
+/// window that started with its first attempt ends. `0` turns a limit off,
+/// as behind a gateway that limits addresses already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttemptLimitsConfig {
     /// `AUTH_LIMIT_WINDOW_SECS`, 900 (15 minutes) by default.
@@ -633,6 +663,9 @@ pub struct AttemptLimitsConfig {
     /// Token requests at `POST /api/v1/auth/token` from one address:
     /// `AUTH_LIMIT_TOKEN_PER_ADDRESS`, 300.
     pub token_per_address: u32,
+    /// Apps looked up from one address, for the page that asks a person to
+    /// let one in: `AUTH_LIMIT_CONNECT_APP_PER_ADDRESS`, 50.
+    pub connect_app_per_address: u32,
 }
 
 impl Default for AttemptLimitsConfig {
@@ -650,15 +683,14 @@ impl Default for AttemptLimitsConfig {
             verification_per_address: 10,
             verification_per_user: 3,
             token_per_address: 300,
+            connect_app_per_address: 50,
         }
     }
 }
 
 impl AttemptLimitsConfig {
-    /// Whether any limit is on, so that some flow counts attempts on the
-    /// identity module's cache server. With every count at `0`, none does,
-    /// and nothing runs the script that counts them.
-    pub fn counts_attempts(&self) -> bool {
+    /// Whether any limit is on.
+    fn any_is_on(&self) -> bool {
         // Every field named, so that a new limit is counted here too.
         let Self {
             window: _,
@@ -672,6 +704,7 @@ impl AttemptLimitsConfig {
             verification_per_address,
             verification_per_user,
             token_per_address,
+            connect_app_per_address,
         } = *self;
         [
             sign_in_per_address,
@@ -684,6 +717,7 @@ impl AttemptLimitsConfig {
             verification_per_address,
             verification_per_user,
             token_per_address,
+            connect_app_per_address,
         ]
         .into_iter()
         .any(|count| count > 0)
@@ -985,6 +1019,18 @@ pub enum ConfigError {
         value: String,
         reason: String,
     },
+    #[error(
+        "AUTH_CONNECTED_APPS is set, but not APP_PUBLIC_URL: the apps that it names must be told \
+         where people let them in, at the address at which clients reach this server, such as \
+         https://api.example.com"
+    )]
+    ConnectedAppsWithoutPublicUrl,
+    #[error(
+        "AUTH_CONNECTED_APPS is set, but AUTH_PROVIDER is `oidc`: people let apps into the \
+         accounts that this server keeps, and an identity provider has pages of its own for \
+         that. Unset one of the two"
+    )]
+    ConnectedAppsBehindProvider,
     #[error("invalid value {value:?} for {name}: {reason}")]
     Invalid {
         name: &'static str,
@@ -1091,6 +1137,7 @@ impl Config {
                 },
                 shutdown_delay: Duration::from_secs(env.parse_or("APP_SHUTDOWN_DELAY_SECS", "0")?),
                 web_url: env.parse_or("APP_WEB_URL", "http://localhost:3000")?,
+                public_url: env.public_url()?,
                 client_ip_header: env.optional("APP_CLIENT_IP_HEADER"),
                 cors_allowed_origins: env.origins("APP_CORS_ALLOWED_ORIGINS")?,
                 graphiql: env.parse_or("APP_GRAPHIQL", "false")?,
@@ -1135,6 +1182,7 @@ impl Config {
                         env.parse_or("AUTH_REFRESH_TOKEN_TTL_SECS", "2592000")?,
                     ),
                     token_retention: env.days("AUTH_TOKEN_RETENTION_DAYS", "30")?,
+                    connected_apps: env.list("AUTH_CONNECTED_APPS"),
                     limits: env.attempt_limits()?,
                 }),
                 AuthProvider::Oidc => AuthConfig::Oidc(OidcConfig {
@@ -1211,6 +1259,7 @@ impl Config {
             },
         };
         config.check_pool_sizes()?;
+        env.check_connected_apps(&config)?;
         Ok(config)
     }
 
@@ -1428,41 +1477,61 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
             reason,
         };
         let mut origins = Vec::new();
-        for origin in value.split(',').map(str::trim).filter(|o| !o.is_empty()) {
-            if origin == "*" {
+        for named in value.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+            if named == "*" {
                 return Err(invalid(
                     "`*` would let every website call the API from its visitors' browsers: \
                      list each origin, such as https://app.example.com"
                         .to_owned(),
                 ));
             }
-            let url = reqwest::Url::parse(origin).ok().filter(|url| {
-                matches!(url.scheme(), "http" | "https")
-                    && url.has_host()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-                    && url.path() == "/"
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-            });
-            let serialized = url.map(|url| url.origin().ascii_serialization());
-            match serialized {
-                Some(serialized) if serialized == origin => origins.push(serialized),
-                Some(serialized) => {
-                    return Err(invalid(format!(
-                        "{origin:?} is not written as browsers send it: write {serialized:?}"
-                    )));
-                }
-                None => {
-                    return Err(invalid(format!(
-                        "{origin:?} is not an origin: a scheme, http or https, and a host, \
-                         with a port if it is not the scheme's, and nothing after them, such \
-                         as https://app.example.com"
-                    )));
-                }
-            }
+            origins.push(origin(named).map_err(invalid)?);
         }
         Ok(origins)
+    }
+
+    /// `APP_PUBLIC_URL`, an [`origin`], and `https` but on this machine.
+    /// Another scheme is refused, not warned of, as `APP_WEB_URL`'s is: what
+    /// goes there is this server's to protect.
+    fn public_url(&self) -> Result<Option<String>, ConfigError> {
+        let name = "APP_PUBLIC_URL";
+        let Some(value) = self.optional(name) else {
+            return Ok(None);
+        };
+        let checked = origin(value.trim()).and_then(|url| {
+            let in_clear = reqwest::Url::parse(&url).is_ok_and(|url| {
+                url.scheme() == "http" && !url.host_str().is_some_and(is_loopback)
+            });
+            if in_clear {
+                return Err(
+                    "it must begin with https://, unless it is on this machine: people type \
+                     their passwords on a page there, and apps get tokens from it"
+                        .to_owned(),
+                );
+            }
+            Ok(url)
+        });
+        checked.map(Some).map_err(|reason| ConfigError::Invalid {
+            name,
+            value,
+            reason,
+        })
+    }
+
+    /// Refuses `AUTH_CONNECTED_APPS` where it could not work: without the
+    /// address that apps are told, or while an identity provider keeps the
+    /// accounts, which people let apps into on its own pages.
+    fn check_connected_apps(&self, config: &Config) -> Result<(), ConfigError> {
+        if self.list("AUTH_CONNECTED_APPS").is_empty() {
+            return Ok(());
+        }
+        match &config.auth {
+            AuthConfig::Oidc(_) => Err(ConfigError::ConnectedAppsBehindProvider),
+            AuthConfig::Builtin(_) if config.http.public_url.is_none() => {
+                Err(ConfigError::ConnectedAppsWithoutPublicUrl)
+            }
+            AuthConfig::Builtin(_) => Ok(()),
+        }
     }
 
     /// What OpenTelemetry exports, if anything: see [`OtelConfig`].
@@ -1930,6 +1999,10 @@ impl<F: Fn(&str) -> Option<String>> Env<F> {
                 default.verification_per_user,
             )?,
             token_per_address: count("AUTH_LIMIT_TOKEN_PER_ADDRESS", default.token_per_address)?,
+            connect_app_per_address: count(
+                "AUTH_LIMIT_CONNECT_APP_PER_ADDRESS",
+                default.connect_app_per_address,
+            )?,
         })
     }
 
@@ -2037,6 +2110,31 @@ fn percent_decode(value: &str) -> Option<Vec<u8>> {
         }
     }
     Some(decoded)
+}
+
+/// `origin`, if it is one as browsers send it in `Origin`: `http` or
+/// `https` and a host, in lowercase, with a port if it is not the scheme's,
+/// and nothing after them, not even a slash. If not, says what is wrong.
+fn origin(origin: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(origin).ok().filter(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+    });
+    match url.map(|url| url.origin().ascii_serialization()) {
+        Some(serialized) if serialized == origin => Ok(serialized),
+        Some(serialized) => Err(format!(
+            "{origin:?} is not written as browsers send it: write {serialized:?}"
+        )),
+        None => Err(format!(
+            "{origin:?} is not an origin: a scheme, http or https, and a host, with a port if it \
+             is not the scheme's, and nothing after them, such as https://app.example.com"
+        )),
+    }
 }
 
 /// Whether `host`, as a URL writes it, names this machine.
@@ -2155,9 +2253,10 @@ mod tests {
             verification_per_address: 0,
             verification_per_user: 0,
             token_per_address: 0,
+            connect_app_per_address: 0,
             ..AttemptLimitsConfig::default()
         };
-        let one_on: [fn(&mut AttemptLimitsConfig); 10] = [
+        let one_on: [fn(&mut AttemptLimitsConfig); 11] = [
             |limits| limits.sign_in_per_address = 1,
             |limits| limits.sign_in_per_email = 1,
             |limits| limits.sign_up_per_address = 1,
@@ -2168,15 +2267,32 @@ mod tests {
             |limits| limits.verification_per_address = 1,
             |limits| limits.verification_per_user = 1,
             |limits| limits.token_per_address = 1,
+            |limits| limits.connect_app_per_address = 1,
         ];
 
-        assert!(AttemptLimitsConfig::default().counts_attempts());
-        assert!(!off.counts_attempts());
+        let counts = |limits: AttemptLimitsConfig, apps: &[&str]| {
+            let AuthConfig::Builtin(mut auth) = config(&[DATABASE, SECRET]).unwrap().auth else {
+                panic!("the server keeps the accounts by default");
+            };
+            auth.limits = limits;
+            auth.connected_apps = apps.iter().map(ToString::to_string).collect();
+            auth.counts_attempts()
+        };
+
+        assert!(counts(AttemptLimitsConfig::default(), &[]));
+        assert!(!counts(off, &["claude.ai"]));
         for (on, set) in one_on.iter().enumerate() {
             let mut limits = off;
             set(&mut limits);
-            assert!(limits.counts_attempts(), "limit {on}");
+            assert!(counts(limits, &["claude.ai"]), "limit {on}");
         }
+        // The only limit on, by default, in a server that turned every other
+        // off before this one existed: no app may ask, so nothing counts.
+        let apps_alone = AttemptLimitsConfig {
+            connect_app_per_address: 50,
+            ..off
+        };
+        assert!(!counts(apps_alone, &[]));
     }
 
     #[test]
@@ -2195,6 +2311,7 @@ mod tests {
             ("AUTH_LIMIT_VERIFICATION_PER_ADDRESS", "8"),
             ("AUTH_LIMIT_VERIFICATION_PER_USER", "2"),
             ("AUTH_LIMIT_TOKEN_PER_ADDRESS", "1000"),
+            ("AUTH_LIMIT_CONNECT_APP_PER_ADDRESS", "9"),
         ])
         .unwrap();
 
@@ -2215,6 +2332,7 @@ mod tests {
                 verification_per_address: 8,
                 verification_per_user: 2,
                 token_per_address: 1000,
+                connect_app_per_address: 9,
             }
         );
         assert!(matches!(
@@ -2338,6 +2456,7 @@ mod tests {
         assert_eq!(auth.jwt_issuer, "my-api", "the program's name");
         assert!(auth.jwt_previous_secrets.is_empty(), "no previous secret");
         assert_eq!(auth.attempts_key, None, "counted by the JWT secret");
+        assert!(auth.connected_apps.is_empty(), "no app may ask people");
         assert_eq!(auth.access_token_ttl, Duration::from_secs(15 * 60));
         assert_eq!(auth.refresh_token_ttl, Duration::from_secs(30 * 24 * 3600));
         assert_eq!(auth.token_retention, Duration::from_secs(30 * 24 * 3600));
@@ -2355,6 +2474,7 @@ mod tests {
                 verification_per_address: 10,
                 verification_per_user: 3,
                 token_per_address: 300,
+                connect_app_per_address: 50,
             }
         );
         assert_eq!(auth.limits, AttemptLimitsConfig::default());
@@ -4041,6 +4161,91 @@ mod tests {
                 "{value}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn the_servers_own_address_is_an_origin_and_https_off_this_machine() {
+        let public_url = |value: &str| {
+            config(&[DATABASE, SECRET, ("APP_PUBLIC_URL", value)])
+                .map(|config| config.http.public_url)
+        };
+
+        assert_eq!(config(&[DATABASE, SECRET]).unwrap().http.public_url, None);
+        assert_eq!(public_url(" ").unwrap(), None, "blank is unset");
+        for (value, read) in [
+            (" https://api.example.com ", "https://api.example.com"),
+            (
+                "https://api.example.com:8443",
+                "https://api.example.com:8443",
+            ),
+            ("http://localhost:8080", "http://localhost:8080"),
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("http://[::1]:8080", "http://[::1]:8080"),
+        ] {
+            assert_eq!(public_url(value).unwrap().as_deref(), Some(read));
+        }
+        for (value, says) in [
+            ("http://api.example.com", "must begin with https://"),
+            ("http://localhost.example.com", "must begin with https://"),
+            (
+                "https://api.example.com/",
+                r#"write "https://api.example.com""#,
+            ),
+            ("https://api.example.com/bento", "is not an origin"),
+            ("https://ada@api.example.com", "is not an origin"),
+            (
+                "https://api.example.com,https://example.com",
+                "is not an origin",
+            ),
+            ("api.example.com", "is not an origin"),
+            ("*", "is not an origin"),
+        ] {
+            let err = public_url(value).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Invalid { name: "APP_PUBLIC_URL", reason, .. } if reason.contains(says)),
+                "{value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn apps_are_named_only_with_the_servers_own_address_and_accounts() {
+        const APPS: (&str, &str) = ("AUTH_CONNECTED_APPS", " claude.ai, chatgpt.com ,");
+        const PUBLIC_URL: (&str, &str) = ("APP_PUBLIC_URL", "https://api.example.com");
+        const PROVIDER: [(&str, &str); 3] = [
+            ("AUTH_PROVIDER", "oidc"),
+            ("AUTH_OIDC_ISSUER", "https://id.example.com"),
+            ("AUTH_OIDC_AUDIENCE", "bento"),
+        ];
+        let named = |vars: &[(&str, &str)]| {
+            let config = config(&[&[DATABASE, SECRET], vars].concat())?;
+            let AuthConfig::Builtin(auth) = config.auth else {
+                panic!("this server keeps the accounts");
+            };
+            Ok::<_, ConfigError>(auth.connected_apps)
+        };
+
+        assert!(named(&[]).unwrap().is_empty(), "none unless they are set");
+        assert!(named(&[("AUTH_CONNECTED_APPS", " , ")]).unwrap().is_empty());
+        assert_eq!(
+            named(&[APPS, PUBLIC_URL]).unwrap(),
+            ["claude.ai", "chatgpt.com"]
+        );
+        let err = named(&[APPS]).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::ConnectedAppsWithoutPublicUrl),
+            "{err}"
+        );
+        // Whatever else is set: no app could be let in, so it says so.
+        let behind_provider = [&[DATABASE], &PROVIDER[..]].concat();
+        for more in [&[APPS][..], &[APPS, PUBLIC_URL]] {
+            let err = config_err(&[&behind_provider, more].concat());
+            assert!(
+                matches!(err, ConfigError::ConnectedAppsBehindProvider),
+                "{err}"
+            );
+        }
+        assert!(config(&[&behind_provider[..], &[PUBLIC_URL]].concat()).is_ok());
     }
 
     #[test]

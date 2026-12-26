@@ -1,0 +1,15 @@
+# The addresses that the target knows, for libFuzzer (ADR 0062), and what
+# others make of them.
+
+"https://"
+"HTTPS://"
+"http://"
+"api.example.com"
+"API.EXAMPLE.COM"
+"localhost:8080"
+":443"
+"/mcp"
+"/"
+"?"
+"#"
+"\xc3\xa9"

@@ -58,19 +58,35 @@ pub trait FeatureFlags: Send + Sync {
     /// Whether `feature` is on for `actor`.
     async fn is_on(&self, actor: &Actor, feature: Feature) -> bool;
 
+    /// Whether `feature` is on for anyone at all, for a step that comes
+    /// before its caller has signed in, such as a page that asks them to: a
+    /// rollout may include them, and nobody knows yet. The step that learns
+    /// who they are then asks for them, with [`require`](Self::require).
+    async fn is_on_for_anyone(&self, feature: Feature) -> bool;
+
     /// Succeeds if `feature` is on for `actor`. Otherwise fails with
     /// `feature.unavailable` (404): to callers it is off for, the feature
     /// does not exist. A use case that exists only behind a feature calls
     /// this before anything else.
     async fn require(&self, actor: &Actor, feature: Feature) -> Result<(), AppError> {
-        if self.is_on(actor, feature).await {
-            Ok(())
-        } else {
-            Err(AppError::not_found(
-                "feature.unavailable",
-                "this feature is not available",
-            ))
-        }
+        available(self.is_on(actor, feature).await)
+    }
+
+    /// As [`require`](Self::require), if `feature` is on [for anyone at
+    /// all](Self::is_on_for_anyone).
+    async fn require_for_anyone(&self, feature: Feature) -> Result<(), AppError> {
+        available(self.is_on_for_anyone(feature).await)
+    }
+}
+
+fn available(on: bool) -> Result<(), AppError> {
+    if on {
+        Ok(())
+    } else {
+        Err(AppError::not_found(
+            "feature.unavailable",
+            "this feature is not available",
+        ))
     }
 }
 
@@ -83,20 +99,24 @@ mod tests {
 
     const REORDER: Feature = Feature::new("orders:Reorder", "Place an order again.");
 
-    /// On for one user.
-    struct OnFor(Uuid);
+    /// On for one user, if any.
+    struct OnFor(Option<Uuid>);
 
     #[async_trait]
     impl FeatureFlags for OnFor {
         async fn is_on(&self, actor: &Actor, _: Feature) -> bool {
-            actor.is(self.0)
+            self.0.is_some_and(|user| actor.is(user))
+        }
+
+        async fn is_on_for_anyone(&self, _: Feature) -> bool {
+            self.0.is_some()
         }
     }
 
     #[tokio::test]
     async fn a_feature_that_is_off_does_not_exist_for_the_caller() {
         let ada = Uuid::now_v7();
-        let flags = OnFor(ada);
+        let flags = OnFor(Some(ada));
 
         assert!(flags.require(&Actor::user(ada), REORDER).await.is_ok());
         for caller in [
@@ -108,6 +128,17 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::NotFound);
             assert_eq!(err.code(), "feature.unavailable");
         }
+    }
+
+    #[tokio::test]
+    async fn before_anyone_has_signed_in_a_feature_exists_if_it_is_on_for_someone() {
+        let for_ada = OnFor(Some(Uuid::now_v7()));
+        assert!(for_ada.require_for_anyone(REORDER).await.is_ok());
+
+        let err = OnFor(None).require_for_anyone(REORDER).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert_eq!(err.code(), "feature.unavailable");
     }
 
     #[test]

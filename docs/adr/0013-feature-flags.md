@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-04
 - Amended by [0128](0128-set-a-rollout-from-the-command-line-never-from-configuration.md): `bento set-rollout` sets a rollout too, as the system
+- Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): the port also says whether a feature is on for anyone, and `identity:ConnectedApps` is meant to stay
 
 ## Context
 

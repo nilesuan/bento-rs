@@ -1,0 +1,28 @@
+# What the addresses that people are sent back to are made of, for libFuzzer
+# (ADR 0062), and what others make hosts, ports and paths look like. A line
+# ends each address. See src/return_address.rs and src/web_address.rs.
+
+"\x0a"
+"https://"
+"http://"
+"localhost"
+"127.0.0.1"
+"[::1]"
+"claude.ai"
+"xn--"
+"@"
+"\\"
+":"
+":80"
+":443"
+":3118"
+"/callback"
+"/.."
+"?"
+"#"
+"&"
+"="
+"%"
+"%2e"
+"%2F"
+"\xc3\xa9"
