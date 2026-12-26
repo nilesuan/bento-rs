@@ -1194,6 +1194,7 @@ pub(crate) mod tests {
         net::{Ipv4Addr, TcpListener, TcpStream},
         pin::pin,
         sync::{LazyLock, atomic::AtomicUsize},
+        task::Poll,
     };
 
     use sentry::integrations::tracing::{BreadcrumbLayer, ErrorLayer};
@@ -2156,32 +2157,56 @@ pub(crate) mod tests {
         (listener, format!("redis://{address}"))
     }
 
-    /// What `work` returns on a runtime of one thread that a flood keeps
-    /// busy: before each of its turns, everything else on it waits for as
-    /// long as an answer may take. A command needs a few turns there: one to
-    /// be sent, others for its answer to be read, and to reach who asked.
-    pub(crate) async fn on_a_busy_runtime<T>(work: impl Future<Output = T>) -> T {
-        let flood = async {
-            loop {
-                std::thread::sleep(RedisCache::TIMEOUT);
-                tokio::task::yield_now().await;
+    /// What `work` returns on `runtime`, of one thread, while a flood keeps
+    /// that thread busy. Each turn polls `work` once; the thread is then
+    /// away for `busy`, as a flood's requests would keep it; and only then
+    /// does the runtime run once: the tasks that are ready, such as those
+    /// that `work` spawned, up to its event interval, 61 by default; then
+    /// one look at the network and the timers. Tasks woken by that look run
+    /// at the next turn, after the next wait. A command needs a few turns
+    /// there: one to be sent, others for its answer to be read, and to
+    /// reach who asked.
+    ///
+    /// The thread waits between turns, outside the runtime. That holds up
+    /// everything on it as a flood would, and blocks no async code. A wake
+    /// that `work` leaves for the runtime's next pause, as `yield_now` does,
+    /// is lost: `work` is polled at each turn anyway, but a future in it that
+    /// is polled only once woken, such as one of a `FuturesUnordered`, would
+    /// wait for ever.
+    pub(crate) fn on_a_busy_runtime<T>(
+        runtime: &Runtime,
+        busy: Duration,
+        work: impl Future<Output = T>,
+    ) -> T {
+        let mut work = pin!(work);
+        loop {
+            // `block_on` polls its own future before anything else on the
+            // runtime, and returns once that is ready, as this one is at
+            // once.
+            let polled = runtime.block_on(std::future::poll_fn(|context| {
+                Poll::Ready(work.as_mut().poll(context))
+            }));
+            if let Poll::Ready(output) = polled {
+                return output;
             }
-        };
-        tokio::select! {
-            output = work => output,
-            never = flood => never,
+            std::thread::sleep(busy);
+            runtime.block_on(tokio::task::yield_now());
         }
     }
 
     /// What keeps the runtime that serves requests busy, such as refusing a
     /// flood, holds up no command on a connection apart.
-    #[tokio::test]
-    async fn a_busy_runtime_holds_up_no_command_on_a_connection_apart() {
+    #[test]
+    fn a_busy_runtime_holds_up_no_command_on_a_connection_apart() {
         let server = FakeServer::answering(as_a_primary);
         let cache = on(redis_connection_apart(&server.url));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
 
         let command = cache.command::<String>(::redis::cmd("GET"));
-        let answer = on_a_busy_runtime(command).await;
+        let answer = on_a_busy_runtime(&runtime, RedisCache::TIMEOUT, command);
 
         assert_eq!(answer.expect("the server's answer"), "value");
     }
@@ -2189,8 +2214,8 @@ pub(crate) mod tests {
     /// Nor one that waits there for its place: it is sent as soon as one is
     /// free, not at the busy runtime's next turn, which would leave places
     /// empty while a flood of commands waits for them.
-    #[tokio::test]
-    async fn a_busy_runtime_holds_up_no_command_that_waits_for_its_place() {
+    #[test]
+    fn a_busy_runtime_holds_up_no_command_that_waits_for_its_place() {
         let server = FakeServer::answering(as_a_primary);
         let cache = server.cache_apart();
         let taken = take_every_place(&cache);
@@ -2198,11 +2223,17 @@ pub(crate) mod tests {
         let then = move |answer: Result<String, AppError>| {
             answered.send(answer.ok()).expect("the test waits for it");
         };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
 
         let mut waits = pin!(cache.command_then(get(KEY), then));
-        let too_early = tokio::time::timeout(Duration::from_millis(20), &mut waits).await;
+        let too_early = runtime
+            .block_on(async { tokio::time::timeout(Duration::from_millis(20), &mut waits).await });
         drop(taken);
-        // The runtime has no turn meanwhile: this is its only thread.
+        // The runtime has no turn meanwhile: its only thread waits here,
+        // outside it.
         let answer = answers.recv_timeout(RedisCache::PATIENCE);
 
         assert!(too_early.is_err(), "it had no place");
