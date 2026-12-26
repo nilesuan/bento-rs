@@ -13,7 +13,8 @@
 //!
 //! The check reads the workflows line by line, as [`crate::fuzzing`] does,
 //! and skips the lines of each block scalar, such as a `run: |` script,
-//! which are text. It reads a key after its anchors, `&name`, plain or in
+//! which are text, whatever anchors and tags, `&name` and `!name`, come
+//! before its `|` or `>`. It reads a key after its anchors, plain or in
 //! quotes, and `uses:` and `with:` in any case. It looks at each step whose
 //! `uses:` names the action, [`ACTION`], in any case, and refuses what it
 //! does not read rather than guess:
@@ -274,11 +275,25 @@ fn read(text: &str) -> Option<(&str, &str)> {
 /// `text` without the anchors, `&name`, that start it, and the blanks after
 /// each. YAML reads the node that follows an anchor as it reads one without.
 fn without_anchors(text: &str) -> &str {
+    without_words(text, &['&'])
+}
+
+/// `text` without the anchors and tags, `&name` and `!name`, that start it,
+/// and the blanks after each. Only to find where a block scalar starts: a
+/// tag may change what a key or a value reads as, but a node that starts
+/// with `|` or `>` after it is a block scalar all the same.
+fn without_properties(text: &str) -> &str {
+    without_words(text, &['&', '!'])
+}
+
+/// `text` without the words, up to a blank, that start it and start with
+/// one of `marks`, and the blanks after each.
+fn without_words<'a>(text: &'a str, marks: &[char]) -> &'a str {
     let mut text = text;
-    while let Some(anchored) = text.strip_prefix('&') {
-        text = anchored
+    while text.starts_with(marks) {
+        text = text
             .find([' ', '\t'])
-            .map_or("", |end| anchored[end..].trim_start());
+            .map_or("", |end| text[end..].trim_start());
     }
     text
 }
@@ -299,13 +314,13 @@ fn outside_block_scalars(lines: &[Line]) -> Vec<usize> {
         }
         outside.push(at);
         // A block scalar is a key's value, or an item, that starts with `|`
-        // or `>`, after its anchors.
-        let item = fuzzing::item(line.text);
-        let (value, column) = match read(item) {
+        // or `>`, after its anchors and tags, whatever the key's own.
+        let item = without_properties(fuzzing::item(line.text));
+        let (value, column) = match fuzzing::entry(item) {
             Some((_, value)) => (value, fuzzing::key_column(*line)),
             None => (item, line.indent),
         };
-        if without_anchors(value).starts_with(['|', '>']) {
+        if without_properties(value).starts_with(['|', '>']) {
             scalar = Some(column);
         }
     }
@@ -720,6 +735,26 @@ mod tests {
                 vec![unknown(7)],
             ),
             (
+                format!("      - uses: \"\\x74aiki-e/install-action@{COMMIT}\"\n"),
+                vec![unknown(7)],
+            ),
+            (
+                format!("      - uses: >-\n          taiki-e/install-action@{COMMIT}\n"),
+                vec![unknown(7)],
+            ),
+            (
+                format!(
+                    "      - name: Install with Taiki-E/Install-Action@v2\n        uses: \
+                     actions/checkout@{COMMIT}\n"
+                ),
+                vec![elsewhere(7)],
+            ),
+            // A key after a tag is not read: a tag may change what it reads as.
+            (
+                format!("      - !!str uses: taiki-e/install-action@{COMMIT}\n"),
+                vec![elsewhere(7)],
+            ),
+            (
                 format!("      - uses: taiki-e/install-action/tools@{COMMIT}\n"),
                 vec![unknown(7)],
             ),
@@ -738,12 +773,15 @@ mod tests {
     }
 
     #[test]
-    fn block_scalars_are_text_after_an_anchor_and_as_items() {
+    fn block_scalars_are_text_after_anchors_and_tags_and_as_items() {
         let text = format!(
             "name: Commit\non:\n  push:\n    branches:\n      - >-\n        \
              taiki-e/install-action@{COMMIT}\njobs:\n  unused:\n    runs-on: ubuntu-latest\n    \
              steps:\n      - run: &script |\n          uses: taiki-e/install-action@{COMMIT}\n      \
-             - run: echo\n        env:\n          NOTE: >\n            taiki-e/install-action@{COMMIT}\n"
+             - run: echo\n        env:\n          NOTE: >\n            taiki-e/install-action@{COMMIT}\n      \
+             - run: !!str |\n          uses: taiki-e/install-action@{COMMIT}\n      \
+             - !!str run: &tagged !<tag:yaml.org,2002:str> >-\n          \
+             taiki-e/install-action@{COMMIT}\n      - !!str |\n        taiki-e/install-action@{COMMIT}\n"
         );
         assert_eq!(check_one(&text), Vec::<String>::new(), "{text}");
     }
