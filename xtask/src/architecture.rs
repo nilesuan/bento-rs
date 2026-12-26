@@ -300,6 +300,10 @@ pub const INNER_CRATES: &[(&str, &str)] = &[
         "writes bytes as text: page cursors and secret tokens",
     ),
     (
+        "bytes",
+        "pieces of a file's content, which are handed on without a copy (ADR 0148)",
+    ),
+    (
         "getrandom",
         "secret tokens' bytes, from the generator that uuid's `v7` reads anyway",
     ),
@@ -1190,12 +1194,12 @@ mod tests {
             );
         }
         for role in inner_roles() {
-            for name in ["tokio", "redis", "bytes", "proptest"] {
+            for name in ["tokio", "redis", "smallvec", "proptest"] {
                 assert_eq!(refusal(&role, name, Dev), None, "{name} in {role}'s tests");
             }
         }
         for role in outer_roles() {
-            for name in ["tokio", "redis", "bytes", "anyhow"] {
+            for name in ["tokio", "redis", "smallvec", "anyhow"] {
                 for kind in [Normal, Build, Dev] {
                     assert_eq!(refusal(&role, name, kind), None, "{name} in {role}");
                 }
@@ -1212,7 +1216,7 @@ mod tests {
                     assert_eq!(refusal(&role, name, kind), None, "{name} in {role}");
                 }
             }
-            for name in ["bytes", "anyhow", "argon2", "jsonwebtoken", "syn"] {
+            for name in ["smallvec", "anyhow", "argon2", "jsonwebtoken", "syn"] {
                 for kind in [Normal, Build] {
                     assert_eq!(
                         refusal(&role, name, kind),
@@ -1223,31 +1227,31 @@ mod tests {
             }
         }
         assert_eq!(
-            refusal(&module("users", Layer::Infrastructure), "bytes", Normal),
+            refusal(&module("users", Layer::Infrastructure), "smallvec", Normal),
             None
         );
 
         let domain = module("users", Layer::Domain);
         assert_eq!(
-            external_violation("users-domain", &domain, "bytes", Normal),
+            external_violation("users-domain", &domain, "smallvec", Normal),
             Some(
-                "users-domain (modules/users/domain) depends on bytes, which is not on \
+                "users-domain (modules/users/domain) depends on smallvec, which is not on \
                  INNER_CRATES: an inner layer uses only the crates listed there, each known to do \
-                 no I/O and to bring no framework (ADR 0082). If bytes does neither, itself or \
+                 no I/O and to bring no framework (ADR 0082). If smallvec does neither, itself or \
                  through the crates it brings, list it in the pull request that needs it, with \
                  what the inner layers use it for: under \
-                 [workspace.metadata.bento.inner-crates] in the root Cargo.toml, `bytes = \
+                 [workspace.metadata.bento.inner-crates] in the root Cargo.toml, `smallvec = \
                  \"<what for>\"`, or, for a module of Bento's own, on INNER_CRATES in \
                  xtask/src/architecture.rs. If it does, define a trait (a port) in the domain and \
                  implement it in the module's infrastructure or api crate instead."
                     .to_owned()
             )
         );
-        let built = external_violation("kernel", &Role::Kernel, "bytes", Build)
+        let built = external_violation("kernel", &Role::Kernel, "smallvec", Build)
             .expect("a build script is held to the list too");
         assert!(
             built.starts_with(
-                "kernel (shared/kernel) depends on bytes (in [build-dependencies]), which is not \
+                "kernel (shared/kernel) depends on smallvec (in [build-dependencies]), which is not \
                  on INNER_CRATES"
             ) && built.contains("(ADR 0082)"),
             "{built}"
@@ -1256,7 +1260,7 @@ mod tests {
             external_violation(
                 "users-infrastructure",
                 &module("users", Layer::Infrastructure),
-                "bytes",
+                "smallvec",
                 Normal
             ),
             None
@@ -1330,12 +1334,12 @@ mod tests {
                  tokio = \"1\"\n\
                  uuid = \"1\"\n\
                  # Renamed: the check reads the package's name.\n\
-                 buffers = { package = \"bytes\", version = \"1\" }\n\
+                 buffers = { package = \"smallvec\", version = \"1\" }\n\
                  # A crate of the workspace where none is expected: reported as such.\n\
                  thing = { path = \"../../../libs/thing\" }\n\
                  \n\
                  [build-dependencies]\n\
-                 bytes = \"1\"\n\
+                 smallvec = \"1\"\n\
                  \n\
                  [dev-dependencies]\n\
                  proptest = \"1\"\n\
@@ -1346,7 +1350,7 @@ mod tests {
             "modules/users/infrastructure/Cargo.toml",
             &manifest(
                 "users-infrastructure",
-                "[dependencies]\nbytes = \"1\"\nredis = \"1\"\n",
+                "[dependencies]\nsmallvec = \"1\"\nredis = \"1\"\n",
             ),
         );
         fixture.write("libs/thing/Cargo.toml", &manifest("thing", ""));
@@ -1370,8 +1374,8 @@ mod tests {
             refused("object_store", framework),
             refused("redis", framework),
             refused("tokio", framework),
-            refused("bytes", unlisted),
-            refused("bytes (in [build-dependencies])", unlisted),
+            refused("smallvec", unlisted),
+            refused("smallvec (in [build-dependencies])", unlisted),
         ];
         for start in &expected {
             assert_eq!(
@@ -1478,11 +1482,11 @@ mod tests {
 
         let listed = format!("{table}rust_decimal = \"money, which no float holds\"\n");
         assert_eq!(uses("rust_decimal")(&listed), [""; 0]);
-        let found = uses("bytes")(&listed);
+        let found = uses("smallvec")(&listed);
         assert_eq!(found.len(), 1, "it is not listed: {found:#?}");
         assert!(
             found[0].contains(
-                "under [workspace.metadata.bento.inner-crates] in the root Cargo.toml, `bytes = \
+                "under [workspace.metadata.bento.inner-crates] in the root Cargo.toml, `smallvec = \
                  \"<what for>\"`"
             ),
             "{found:#?}"
@@ -1505,23 +1509,23 @@ mod tests {
         }
         for (root, said) in [
             (
-                format!("{table}bytes = \"\"\n"),
-                "lists bytes without a reason",
+                format!("{table}smallvec = \"\"\n"),
+                "lists smallvec without a reason",
             ),
             (
-                format!("{table}bytes = {{ why = \"files\" }}\n"),
-                "lists bytes without a reason",
+                format!("{table}smallvec = {{ why = \"files\" }}\n"),
+                "lists smallvec without a reason",
             ),
             (
-                "[workspace.metadata.bento]\ninner-crates = [\"bytes\"]\n".to_owned(),
+                "[workspace.metadata.bento]\ninner-crates = [\"smallvec\"]\n".to_owned(),
                 "`inner-crates` in the root Cargo.toml is no table",
             ),
             (
-                "[workspace.metadata.bento.inner_crates]\nbytes = \"files\"\n".to_owned(),
+                "[workspace.metadata.bento.inner_crates]\nsmallvec = \"files\"\n".to_owned(),
                 "has `inner_crates`, which nothing reads",
             ),
         ] {
-            let found = uses("bytes")(&root);
+            let found = uses("smallvec")(&root);
             assert_eq!(found.len(), 2, "the list, and the crate: {found:#?}");
             assert!(found[0].contains(said), "{found:#?}");
         }

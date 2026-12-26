@@ -438,6 +438,12 @@ mod records {
 
 /// Where file contents are kept.
 mod contents {
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+    use files_domain::{Content, Pieces};
+
     use super::*;
 
     kernel::contract_tests! {
@@ -447,6 +453,12 @@ mod contents {
             putting_again_replaces_the_content,
             deleting_removes_the_content_and_a_missing_key_is_fine,
             keeps_any_bytes,
+            keeps_a_content_of_many_pieces,
+            a_content_that_breaks_off_is_not_stored,
+            a_content_of_another_size_than_it_said_is_not_stored,
+            a_put_that_is_given_up_on_stores_nothing,
+            a_small_put_that_fails_leaves_what_was_there,
+            a_content_that_is_being_read_is_never_mixed_with_the_next,
             keys_are_kept_apart,
         ];
 
@@ -484,41 +496,137 @@ mod contents {
         BlobKey::for_file(FileId::generate())
     }
 
+    async fn put(blobs: &dyn BlobStore, key: &BlobKey, content: &[u8]) {
+        let content = Bytes::copy_from_slice(content);
+        blobs.put(key, content.into()).await.expect("put");
+    }
+
+    /// All that is stored under `key`.
+    async fn stored(blobs: &dyn BlobStore, key: &BlobKey) -> Option<Vec<u8>> {
+        let content = blobs.get(key).await.expect("get")?;
+        let size = content.size();
+        let content = content.collect().await.expect("read");
+        assert_eq!(content.len() as u64, size, "the size it said");
+        Some(content)
+    }
+
+    const PIECE: usize = 64 * 1024;
+    /// How many pieces make a content that a store may keep in memory whole,
+    /// and one that none may, which S3 takes in parts.
+    const FEW: usize = 3;
+    const MANY: usize = 1_000;
+
+    /// What `n` pieces hold: bytes that repeat after a prime number of them,
+    /// so that no two pieces are the same, nor two parts of an upload.
+    struct Pattern {
+        bytes: Bytes,
+    }
+
+    impl Pattern {
+        const PERIOD: usize = 65_521;
+
+        fn new() -> Self {
+            let bytes = (0..Self::PERIOD + PIECE).map(|n| {
+                let n = n % Self::PERIOD;
+                (n ^ (n >> 8)) as u8
+            });
+            Self {
+                bytes: bytes.collect(),
+            }
+        }
+
+        /// The bytes from `at` on: at least [`PIECE`] of them.
+        fn from(&self, at: usize) -> Bytes {
+            self.bytes.slice(at % Self::PERIOD..)
+        }
+
+        /// Reads `content`, and says how many bytes of it follow the pattern
+        /// from its start. Panics at one that does not.
+        async fn count(&self, content: &mut Content) -> Result<usize, AppError> {
+            let mut read = 0;
+            while let Some(mut piece) = content.next().await? {
+                while !piece.is_empty() {
+                    let expected = self.from(read);
+                    let some = piece.split_to(piece.len().min(expected.len()));
+                    assert!(expected.starts_with(&some), "another byte after {read}");
+                    read += some.len();
+                }
+            }
+            Ok(read)
+        }
+    }
+
+    /// Pieces of the [`Pattern`], and then what `end` says.
+    struct Patterned {
+        pattern: Pattern,
+        given: usize,
+        pieces: usize,
+        end: End,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum End {
+        Whole,
+        Broken,
+        Never,
+    }
+
+    #[async_trait]
+    impl Pieces for Patterned {
+        async fn next(&mut self) -> Result<Option<Bytes>, AppError> {
+            if self.given == self.pieces {
+                return match self.end {
+                    End::Whole => Ok(None),
+                    End::Broken => Err(AppError::validation("test.broken", "it broke off")),
+                    End::Never => std::future::pending().await,
+                };
+            }
+            let piece = self.pattern.from(self.given * PIECE).slice(..PIECE);
+            self.given += 1;
+            Ok(Some(piece))
+        }
+    }
+
+    /// `pieces` pieces of the pattern, said to hold `size` bytes.
+    fn patterned(pieces: usize, size: usize, end: End) -> Content {
+        let pieces = Patterned {
+            pattern: Pattern::new(),
+            given: 0,
+            pieces,
+            end,
+        };
+        Content::new(size as u64, pieces)
+    }
+
     async fn stores_and_returns_content(blobs: &dyn BlobStore) {
         let key = key();
 
-        blobs.put(&key, b"hello".to_vec()).await.expect("put");
+        put(blobs, &key, b"hello").await;
 
-        assert_eq!(blobs.get(&key).await.expect("get"), Some(b"hello".to_vec()));
+        assert_eq!(stored(blobs, &key).await, Some(b"hello".to_vec()));
     }
 
     async fn a_missing_key_has_no_content(blobs: &dyn BlobStore) {
-        assert_eq!(blobs.get(&key()).await.expect("get"), None);
+        assert_eq!(stored(blobs, &key()).await, None);
     }
 
     async fn putting_again_replaces_the_content(blobs: &dyn BlobStore) {
         let key = key();
-        blobs
-            .put(&key, b"first, and longer".to_vec())
-            .await
-            .expect("put");
+        put(blobs, &key, b"first, and longer").await;
 
-        blobs.put(&key, b"second".to_vec()).await.expect("put");
+        put(blobs, &key, b"second").await;
 
-        assert_eq!(
-            blobs.get(&key).await.expect("get"),
-            Some(b"second".to_vec())
-        );
+        assert_eq!(stored(blobs, &key).await, Some(b"second".to_vec()));
     }
 
     async fn deleting_removes_the_content_and_a_missing_key_is_fine(blobs: &dyn BlobStore) {
         let key = key();
-        blobs.put(&key, b"hello".to_vec()).await.expect("put");
+        put(blobs, &key, b"hello").await;
 
         blobs.delete(&key).await.expect("delete");
         blobs.delete(&key).await.expect("delete");
 
-        assert_eq!(blobs.get(&key).await.expect("get"), None);
+        assert_eq!(stored(blobs, &key).await, None);
     }
 
     async fn keeps_any_bytes(blobs: &dyn BlobStore) {
@@ -526,13 +634,136 @@ mod contents {
         let every_byte: Vec<u8> = (0..=255).collect();
         let five_mib = vec![0xa5; 5 * 1024 * 1024];
 
-        blobs.put(&empty, Vec::new()).await.expect("put");
-        blobs.put(&binary, every_byte.clone()).await.expect("put");
-        blobs.put(&large, five_mib.clone()).await.expect("put");
+        put(blobs, &empty, &[]).await;
+        put(blobs, &binary, &every_byte).await;
+        put(blobs, &large, &five_mib).await;
 
-        assert_eq!(blobs.get(&empty).await.expect("get"), Some(Vec::new()));
-        assert_eq!(blobs.get(&binary).await.expect("get"), Some(every_byte));
-        assert_eq!(blobs.get(&large).await.expect("get"), Some(five_mib));
+        assert_eq!(stored(blobs, &empty).await, Some(Vec::new()));
+        assert_eq!(stored(blobs, &binary).await, Some(every_byte));
+        assert_eq!(stored(blobs, &large).await, Some(five_mib));
+    }
+
+    async fn keeps_a_content_of_many_pieces(blobs: &dyn BlobStore) {
+        let key = key();
+
+        let content = patterned(MANY, MANY * PIECE, End::Whole);
+        blobs.put(&key, content).await.expect("put");
+
+        let mut content = blobs.get(&key).await.expect("get").expect("a content");
+        assert_eq!(content.size(), (MANY * PIECE) as u64);
+        let read = Pattern::new().count(&mut content).await.expect("read");
+        assert_eq!(read, MANY * PIECE);
+    }
+
+    /// Why `content` could not be put, once nothing is stored of it.
+    async fn refused(blobs: &dyn BlobStore, content: Content) -> AppError {
+        let key = key();
+        let err = blobs.put(&key, content).await.expect_err("it fails");
+        assert_eq!(stored(blobs, &key).await, None);
+        err
+    }
+
+    /// Puts `content`, which never ends, for long enough to store the rest.
+    async fn give_up_on(blobs: &dyn BlobStore, key: &BlobKey, content: Content) {
+        tokio::time::timeout(Duration::from_millis(500), blobs.put(key, content))
+            .await
+            .expect_err("it waits for the last piece");
+    }
+
+    async fn a_content_that_breaks_off_is_not_stored(blobs: &dyn BlobStore) {
+        for (given, said) in [(0, FEW), (1, FEW), (0, MANY), (MANY - 1, MANY)] {
+            let err = refused(blobs, patterned(given, said * PIECE, End::Broken)).await;
+
+            assert_eq!(err.code(), "test.broken", "{given} of {said} pieces");
+        }
+    }
+
+    async fn a_content_of_another_size_than_it_said_is_not_stored(blobs: &dyn BlobStore) {
+        for pieces in [FEW, MANY] {
+            for said in [pieces * PIECE - 1, pieces * PIECE + 1] {
+                let err = refused(blobs, patterned(pieces, said, End::Whole)).await;
+
+                assert_eq!(err.code(), "internal", "{pieces} pieces, said {said}");
+            }
+        }
+    }
+
+    async fn a_put_that_is_given_up_on_stores_nothing(blobs: &dyn BlobStore) {
+        for pieces in [FEW, MANY] {
+            let key = key();
+
+            give_up_on(
+                blobs,
+                &key,
+                patterned(pieces - 1, pieces * PIECE, End::Never),
+            )
+            .await;
+
+            assert_eq!(stored(blobs, &key).await, None, "{pieces} pieces");
+        }
+    }
+
+    async fn a_small_put_that_fails_leaves_what_was_there(blobs: &dyn BlobStore) {
+        leaves_what_was_there(blobs, FEW).await;
+    }
+
+    async fn leaves_what_was_there(blobs: &dyn BlobStore, pieces: usize) {
+        let key = key();
+        put(blobs, &key, b"what was there").await;
+
+        let content = |said, end| patterned(pieces - 1, said * PIECE, end);
+        for failing in [
+            content(pieces, End::Broken),
+            content(pieces, End::Whole),
+            content(pieces - 2, End::Whole),
+        ] {
+            blobs.put(&key, failing).await.expect_err("it fails");
+        }
+        give_up_on(blobs, &key, content(pieces, End::Never)).await;
+
+        let kept = stored(blobs, &key).await;
+        assert_eq!(kept, Some(b"what was there".to_vec()));
+    }
+
+    /// Without S3, whose stand-in, S3Mock, forgets what is under a key once an
+    /// upload in parts to it is given up on. S3 does not.
+    mod large {
+        use super::*;
+
+        kernel::contract_tests! {
+            checks: [a_large_put_that_fails_leaves_what_was_there];
+
+            #[tokio::test]
+            in_memory() => InMemoryBlobStore::default();
+
+            #[tokio::test]
+            local() => LocalBlobStore::new(tempfile::tempdir().expect("a temporary directory").path());
+        }
+
+        async fn a_large_put_that_fails_leaves_what_was_there(blobs: &dyn BlobStore) {
+            leaves_what_was_there(blobs, MANY).await;
+        }
+    }
+
+    async fn a_content_that_is_being_read_is_never_mixed_with_the_next(blobs: &dyn BlobStore) {
+        let (replaced, deleted) = (key(), key());
+        let mut contents = Vec::new();
+        for key in [&replaced, &deleted] {
+            let content = patterned(MANY, MANY * PIECE, End::Whole);
+            blobs.put(key, content).await.expect("put");
+            contents.push(blobs.get(key).await.expect("get").expect("a content"));
+        }
+
+        let next = vec![0; MANY * PIECE];
+        blobs.put(&replaced, next.into()).await.expect("put");
+        blobs.delete(&deleted).await.expect("delete");
+
+        for mut content in contents {
+            // All of what it was, or an error.
+            if let Ok(read) = Pattern::new().count(&mut content).await {
+                assert_eq!(read, MANY * PIECE);
+            }
+        }
     }
 
     async fn keys_are_kept_apart(blobs: &dyn BlobStore) {
@@ -540,12 +771,12 @@ mod contents {
             BlobKey::parse("a.txt").expect("a valid key"),
             BlobKey::parse("a").expect("a valid key"),
         );
-        blobs.put(&a, b"a.txt".to_vec()).await.expect("put");
-        blobs.put(&b, b"a".to_vec()).await.expect("put");
+        put(blobs, &a, b"a.txt").await;
+        put(blobs, &b, b"a").await;
 
         blobs.delete(&b).await.expect("delete");
 
-        assert_eq!(blobs.get(&a).await.expect("get"), Some(b"a.txt".to_vec()));
-        assert_eq!(blobs.get(&b).await.expect("get"), None);
+        assert_eq!(stored(blobs, &a).await, Some(b"a.txt".to_vec()));
+        assert_eq!(stored(blobs, &b).await, None);
     }
 }

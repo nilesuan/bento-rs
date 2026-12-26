@@ -139,8 +139,15 @@ mod testing {
             5,
             clock().0,
         );
-        blobs.put(file.blob_key(), b"hello".to_vec()).await.unwrap();
+        let content = b"hello".to_vec();
+        blobs.put(file.blob_key(), content.into()).await.unwrap();
         files.insert(&file).await.unwrap();
         file
+    }
+
+    /// The content that is stored for `file`.
+    pub async fn stored_content(blobs: &InMemoryBlobStore, file: &File) -> Vec<u8> {
+        let content = blobs.get(file.blob_key()).await.unwrap();
+        content.expect("a content").collect().await.unwrap()
     }
 }

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 
-use crate::{BlobKey, File, FileId, OwnerId};
+use crate::{BlobKey, Content, File, FileId, OwnerId};
 
 /// Where file records are kept. Implemented in `files-infrastructure`.
 #[async_trait]
@@ -61,15 +61,22 @@ pub trait ChangeLog: Send + Sync {
 ///
 /// Every implementation passes the same contract
 /// (`files-infrastructure/tests/contract.rs`), so any of them can replace
-/// another.
+/// another. But for the one that keeps contents in memory, none holds more
+/// than 10 MiB of one at a time, however large it is.
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     /// Stores `content` under `key`, replacing what was there. Readers see
     /// the old content or the new, never part of either.
-    async fn put(&self, key: &BlobKey, content: Vec<u8>) -> Result<(), AppError>;
+    ///
+    /// Fails as `content` does, when that breaks off or has another size than
+    /// it said, and leaves what was there. If it fails in another way, or its
+    /// future is dropped before the end, it has stored nothing, or all of it.
+    async fn put(&self, key: &BlobKey, content: Content) -> Result<(), AppError>;
 
-    /// What is stored under `key`, if anything.
-    async fn get(&self, key: &BlobKey) -> Result<Option<Vec<u8>>, AppError>;
+    /// What is stored under `key`, if anything, to be read a piece at a time.
+    /// If the key gets another content meanwhile, or none, reading goes on
+    /// with this one, or fails.
+    async fn get(&self, key: &BlobKey) -> Result<Option<Content>, AppError>;
 
     /// Removes what is stored under `key`. Removing a missing key succeeds.
     async fn delete(&self, key: &BlobKey) -> Result<(), AppError>;

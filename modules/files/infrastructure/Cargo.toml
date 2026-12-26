@@ -13,16 +13,21 @@ kernel.workspace = true
 platform.workspace = true
 files-domain.workspace = true
 async-trait.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+http-body-util.workspace = true
 object_store.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["fs"] }
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 kernel = { workspace = true, features = ["testing"] }
 platform = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+# `test-util`: tests that stop the clock, so that a wait takes no time.
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 
 [lints]
 workspace = true

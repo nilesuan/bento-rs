@@ -1214,10 +1214,12 @@ mod tests {
         let key = BlobKey::parse("a-file").unwrap();
 
         let used = blob_store(&program, &config).await.unwrap();
-        used.put(&key, b"ada".to_vec()).await.expect("it is kept");
+        let content = b"ada".to_vec();
+        used.put(&key, content.into()).await.expect("it is kept");
 
         let kept = store.get(&key).await.expect("the store answers");
-        assert_eq!(kept.as_deref(), Some(&b"ada"[..]));
+        let kept = kept.expect("a content").collect().await.unwrap();
+        assert_eq!(kept, b"ada");
     }
 
     /// The directory that `serve` and `work` check is then never written.

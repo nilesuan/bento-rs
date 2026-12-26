@@ -143,6 +143,7 @@ axum = { version = "0.8.9", features = ["macros"] }
 base64 = "0.22.1"
 bytes = "1.12.2"
 dotenvy = "0.15.7"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 getrandom = "0.4.3"
 # Keys the hashes of what attempts are counted by (identity's limits), so
 # that the store cannot be matched against a list of emails or addresses.

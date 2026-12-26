@@ -170,6 +170,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `could not queue the removal of the content of a file whose record was not saved; …` | `key`, `error` | [upload_file.rs] |
 | WARN | `kept file content because saving the record had an unknown outcome` | `key` | [upload_file.rs] |
 | WARN | `could not queue the removal of a deleted file's content; …` | `key`, `error` | [delete_file.rs] |
+| WARN | `could not remove the parts of an upload that ended halfway; …`, of a file of more than 10 MiB on its way to S3 | `key`, `error` | [s3.rs] |
 | INFO | `user deleted; their data is being erased` | `user.id`, `by` | [delete_user.rs] |
 | WARN | `could not end the sessions of a user being erased before their account goes; …`: the pass goes on, and identity's step, which ends them again, fails the try where it cannot either | `user.id`, `error` | [erase_user_data.rs] |
 | WARN | `could not delete the account of a user being erased; …` | `user.id`, `error` | [erase_user_data.rs] |
@@ -406,6 +407,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [sqs.rs]: ../../modules/jobs/infrastructure/src/sqs.rs
 [rabbitmq.rs]: ../../modules/jobs/infrastructure/src/rabbitmq.rs
 [upload_file.rs]: ../../modules/files/application/src/upload_file.rs
+[s3.rs]: ../../modules/files/infrastructure/src/s3.rs
 [delete_file.rs]: ../../modules/files/application/src/delete_file.rs
 [features.rs]: ../../framework/src/features.rs
 [flags.rs]: ../../modules/features/application/src/flags.rs

@@ -45,7 +45,7 @@ impl DownloadFile {
         };
         Ok(FileContent {
             file: FileView::from(&file),
-            content,
+            content: content.collect().await?,
         })
     }
 }

@@ -4,8 +4,9 @@ use std::{
 };
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use files_domain::{
-    BlobKey, BlobStore, ChangeLog, File, FileError, FileId, FileRepository, OwnerId,
+    BlobKey, BlobStore, ChangeLog, Content, File, FileError, FileId, FileRepository, OwnerId,
 };
 use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
 
@@ -120,7 +121,7 @@ impl ChangeLog for InMemoryFileRepository {
 /// without storage. Contents are lost when the process exits.
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryBlobStore {
-    blobs: Arc<RwLock<HashMap<BlobKey, Vec<u8>>>>,
+    blobs: Arc<RwLock<HashMap<BlobKey, Bytes>>>,
 }
 
 impl InMemoryBlobStore {
@@ -140,15 +141,16 @@ impl InMemoryBlobStore {
 
 #[async_trait]
 impl BlobStore for InMemoryBlobStore {
-    async fn put(&self, key: &BlobKey, content: Vec<u8>) -> Result<(), AppError> {
+    async fn put(&self, key: &BlobKey, content: Content) -> Result<(), AppError> {
+        let content = content.collect().await?.into();
         let mut blobs = self.blobs.write().unwrap_or_else(PoisonError::into_inner);
         blobs.insert(key.clone(), content);
         Ok(())
     }
 
-    async fn get(&self, key: &BlobKey) -> Result<Option<Vec<u8>>, AppError> {
+    async fn get(&self, key: &BlobKey) -> Result<Option<Content>, AppError> {
         let blobs = self.blobs.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(blobs.get(key).cloned())
+        Ok(blobs.get(key).cloned().map(Content::from))
     }
 
     async fn delete(&self, key: &BlobKey) -> Result<(), AppError> {

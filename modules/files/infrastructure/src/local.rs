@@ -1,20 +1,27 @@
 use std::{
-    io::{self, Write},
+    fs::File,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
 use async_trait::async_trait;
-use files_domain::{BlobKey, BlobStore};
+use bytes::Bytes;
+use files_domain::{BlobKey, BlobStore, Content, Pieces};
 use kernel::AppError;
+use tokio::runtime::Handle;
 use uuid::Uuid;
+
+/// The most bytes read at a time.
+const PIECE: u64 = 64 * 1024;
 
 /// [`BlobStore`] in a directory of this machine: the content under each key
 /// is a file in it, named after the key.
 ///
-/// A write goes to a temporary file in the same directory, which is synced
-/// to disk and then renamed over the key, so readers never see part of it;
-/// on Unix the directory is synced too, so the rename survives a crash.
-/// Temporary names start with `.`, which no key does. With more than one
+/// A write goes to a temporary file in the same directory, piece by piece,
+/// which is synced to disk and then renamed over the key, so readers never
+/// see part of it; on Unix the directory is synced too, so the rename
+/// survives a crash. A write that fails, or is given up on, removes that
+/// file. Temporary names start with `.`, which no key does. With more than one
 /// instance of the server, the directory must be one they all share.
 ///
 /// On Unix, only root and the user that the server runs as can read the
@@ -65,32 +72,20 @@ impl LocalBlobStore {
 
 #[async_trait]
 impl BlobStore for LocalBlobStore {
-    async fn put(&self, key: &BlobKey, content: Vec<u8>) -> Result<(), AppError> {
-        let dir = self.dir.clone();
-        let path = self.path(key);
-        let temporary = self.dir.join(format!(".{key}.{}.tmp", Uuid::now_v7()));
-        // One blocking task for the whole write, instead of one per step.
-        tokio::task::spawn_blocking(move || {
-            let stored = write_synced(&temporary, &content)
-                .and_then(|()| std::fs::rename(&temporary, &path));
-            if stored.is_err() {
-                // Best effort: the error that matters is the write's.
-                let _ = std::fs::remove_file(&temporary);
-            }
-            stored?;
-            sync_dir(&dir)
-        })
-        .await
-        .map_err(AppError::internal)?
-        .map_err(AppError::internal)
+    async fn put(&self, key: &BlobKey, mut content: Content) -> Result<(), AppError> {
+        let path = self.dir.join(format!(".{key}.{}.tmp", Uuid::now_v7()));
+        let mut temporary = blocking(move || Temporary::create(path)).await?;
+        while let Some(piece) = content.next().await? {
+            temporary = blocking(move || temporary.with(&piece)).await?;
+        }
+        let (path, dir) = (self.path(key), self.dir.clone());
+        blocking(move || temporary.become_file(&path, &dir)).await
     }
 
-    async fn get(&self, key: &BlobKey) -> Result<Option<Vec<u8>>, AppError> {
-        match tokio::fs::read(self.path(key)).await {
-            Ok(content) => Ok(Some(content)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(AppError::internal(err)),
-        }
+    async fn get(&self, key: &BlobKey) -> Result<Option<Content>, AppError> {
+        let path = self.path(key);
+        let opened = blocking(move || open_file(&path)).await?;
+        Ok(opened.map(|(file, size)| Content::new(size, InFile(Some(file)))))
     }
 
     async fn delete(&self, key: &BlobKey) -> Result<(), AppError> {
@@ -99,6 +94,111 @@ impl BlobStore for LocalBlobStore {
             _ => Ok(()),
         }
     }
+}
+
+/// Does `work`, which waits for the disk, where that holds up nothing else.
+/// It goes on to its end if the caller stops waiting for it: what it makes
+/// is dropped then.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, AppError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(AppError::internal)?
+        .map_err(AppError::internal)
+}
+
+/// A file that is being written. Dropping it removes it, so that a write
+/// that fails, or whose caller has left, leaves nothing behind.
+struct Temporary(Option<Unfinished>);
+
+struct Unfinished {
+    file: File,
+    path: PathBuf,
+}
+
+impl Temporary {
+    fn create(path: PathBuf) -> io::Result<Self> {
+        let file = create_file(&path)?;
+        Ok(Self(Some(Unfinished { file, path })))
+    }
+
+    /// The same file, with `piece` at its end.
+    fn with(mut self, piece: &[u8]) -> io::Result<Self> {
+        let unfinished = self.0.as_mut().expect("it is still being written");
+        unfinished.file.write_all(piece)?;
+        Ok(self)
+    }
+
+    /// Waits until it is on disk, and puts it at `path`, in `dir`.
+    fn become_file(mut self, path: &Path, dir: &Path) -> io::Result<()> {
+        let finished = self.0.take().expect("it is still being written");
+        finished.file.sync_all()?;
+        std::fs::rename(&finished.path, path)?;
+        sync_dir(dir)
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        // To close and remove it may wait for the disk, and requests may run
+        // on this thread. A runtime that is ending runs nothing any more, but
+        // drops what it is given, which removes the file as well.
+        if let (Some(unfinished), Ok(runtime)) = (self.0.take(), Handle::try_current()) {
+            runtime.spawn_blocking(move || drop(unfinished));
+        }
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        // Best effort: what stopped the write is what matters, and once it
+        // is renamed there is none.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// What a file holds from here on. `None` once it is at its end, or while a
+/// piece is being read.
+struct InFile(Option<File>);
+
+#[async_trait]
+impl Pieces for InFile {
+    async fn next(&mut self) -> Result<Option<Bytes>, AppError> {
+        let Some(mut file) = self.0.take() else {
+            return Ok(None);
+        };
+        let (file, piece) = blocking(move || {
+            let piece = read_piece(&mut file)?;
+            Ok((file, piece))
+        })
+        .await?;
+        if piece.is_empty() {
+            return Ok(None);
+        }
+        self.0 = Some(file);
+        Ok(Some(piece.into()))
+    }
+}
+
+/// Opens the file at `path`, if there is one, and says how many bytes it
+/// holds.
+fn open_file(path: &Path) -> io::Result<Option<(File, u64)>> {
+    match File::open(path) {
+        Ok(file) => {
+            let size = file.metadata()?.len();
+            Ok(Some((file, size)))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// The next bytes of `file`, [`PIECE`] at most: none at its end.
+fn read_piece(file: &mut File) -> io::Result<Vec<u8>> {
+    let mut piece = Vec::with_capacity(PIECE as usize);
+    file.take(PIECE).read_to_end(&mut piece)?;
+    Ok(piece)
 }
 
 /// Creates `dir` if it is missing, with the parents that are missing too. On
@@ -113,24 +213,17 @@ fn create_dir(dir: &Path) -> io::Result<()> {
 /// Creates a file to write at `path`, where there must be none yet. On Unix,
 /// only the server's user can read it, from the start: with a mode set once
 /// it is there, another user could open it before.
-fn create_file(path: &Path) -> io::Result<std::fs::File> {
+fn create_file(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.write(true).create_new(true).open(path)
 }
 
-/// Writes `content` to a new file at `path`, and waits until it is on disk.
-fn write_synced(path: &Path, content: &[u8]) -> io::Result<()> {
-    let mut file = create_file(path)?;
-    file.write_all(content)?;
-    file.sync_all()
-}
-
 /// Makes a rename in `dir` survive a crash. Only Unix can sync a directory.
 fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
+    File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -138,7 +231,14 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
     use super::*;
+
+    /// Longer than what a test waits for takes.
+    const LONG: Duration = Duration::from_secs(10);
 
     #[test]
     fn a_new_store_touches_nothing_and_the_check_creates_its_directory() {
@@ -182,10 +282,96 @@ mod tests {
         let key = BlobKey::parse("payslip").expect("a valid key");
 
         store
-            .put(&key, b"private".to_vec())
+            .put(&key, b"private".to_vec().into())
             .await
             .expect("the content is stored");
         assert_eq!(mode(&dir.path().join("payslip")), "600");
+    }
+
+    /// Gives half of a content, and then an error, or nothing for ever.
+    struct Half {
+        given: bool,
+        breaks_off: bool,
+    }
+
+    #[async_trait]
+    impl Pieces for Half {
+        async fn next(&mut self) -> Result<Option<Bytes>, AppError> {
+            if self.given {
+                if self.breaks_off {
+                    return Err(AppError::internal("the line went dead"));
+                }
+                return std::future::pending().await;
+            }
+            self.given = true;
+            Ok(Some(Bytes::from_static(b"hello")))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_that_ends_early_leaves_no_file_behind() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let store = LocalBlobStore::new(dir.path());
+        let key = BlobKey::parse("report").expect("a valid key");
+        let half = |breaks_off| {
+            let given = false;
+            Content::new(10, Half { given, breaks_off })
+        };
+        let files = async |expected| {
+            let count = || {
+                std::fs::read_dir(dir.path())
+                    .expect("the directory")
+                    .count()
+            };
+            while count() != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+
+        store.put(&key, half(true)).await.expect_err("it broke off");
+        timeout(LONG, files(0)).await.expect("the file is removed");
+
+        let writing = tokio::spawn({
+            let store = store.clone();
+            async move { store.put(&key, half(false)).await }
+        });
+        timeout(LONG, files(1)).await.expect("a file is written");
+        writing.abort();
+        timeout(LONG, files(0)).await.expect("the file is removed");
+    }
+
+    #[test]
+    fn a_write_that_the_end_of_the_process_cuts_off_leaves_no_file_behind() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let store = LocalBlobStore::new(dir.path());
+        let files = || {
+            std::fs::read_dir(dir.path())
+                .expect("the directory")
+                .count()
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.spawn(async move {
+            let key = BlobKey::parse("report").expect("a valid key");
+            let (given, breaks_off) = (false, false);
+            store
+                .put(&key, Content::new(10, Half { given, breaks_off }))
+                .await
+        });
+        runtime.block_on(async {
+            let written = async {
+                while files() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            timeout(LONG, written).await.expect("a file is written");
+        });
+        drop(runtime);
+
+        assert_eq!(files(), 0);
     }
 
     #[cfg(unix)]

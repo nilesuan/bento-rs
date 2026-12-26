@@ -98,9 +98,9 @@ pub mod notifications {
 }
 
 /// What a project may use of the files module: the port that
-/// [`Bento::blob_store`] takes.
+/// [`Bento::blob_store`] takes, with the contents that it takes and gives.
 pub mod files {
-    pub use files_domain::{BlobKey, BlobStore};
+    pub use files_domain::{BlobKey, BlobStore, Content, Pieces};
 }
 
 /// What a project may use of the identity module: the port that

@@ -3,7 +3,9 @@
 //! A file is two things, kept by two ports: its record (who owns it, its
 //! name, type and size), in a [`FileRepository`], and its content, in a
 //! [`BlobStore`]. Content can live in a directory or in S3 without the rest
-//! of the module knowing which: `framework` picks the adapter.
+//! of the module knowing which: `framework` picks the adapter. It is handed
+//! on in pieces, as a [`Content`], so that a file never has to fit in memory
+//! (ADR 0148).
 //!
 //! Deleting a file removes its record at once and queues the removal of
 //! its content as a job ([`jobs::DELETE_CONTENT`]), which is tried again
@@ -12,11 +14,13 @@
 //! (ADR 0054).
 
 pub mod authorization;
+mod content;
 mod error;
 mod file;
 pub mod jobs;
 mod ports;
 
+pub use content::{Content, Pieces};
 pub use error::{FileError, FileInsertNotSaved};
 pub use file::{BlobKey, ContentType, File, FileId, FileName, OwnerId};
 pub use ports::{BlobStore, ChangeLog, FileRepository};
