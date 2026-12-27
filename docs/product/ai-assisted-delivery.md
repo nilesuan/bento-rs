@@ -8,7 +8,7 @@
 | Reviewers | Coding agents that did not write the change, in pull request review ([review policy](#review-policy)) |
 | Status | Draft |
 | Version | 0.1 |
-| Last reviewed | 2026-12-25 |
+| Last reviewed | 2026-12-27 |
 | Review trigger | When an agent's access, tools or instructions change; when a control below is added; after an agent-caused incident |
 | Related work | [GOVERNANCE.md](../../GOVERNANCE.md), [AGENTS.md](../../AGENTS.md), [CLAUDE.md](../../CLAUDE.md), [CONTRIBUTING.md](../../CONTRIBUTING.md), [delivery plan](delivery-plan.md#planned-agent-contribution), [test report](test-report.md#agent-involvement-and-evidence-origin) |
 
@@ -127,6 +127,7 @@ None.
   - An unrelated fix goes in a pull request of its own, as #7 and #9 did.
   - After a fix, the agent reruns the checks, and the change is reviewed again.
 - **Who reviews:** an agent that did not write the change, and is given the code and not the author's reasoning. A finding of Major or Critical severity that holds is fixed before the merge. The pull request is to record what was found, at which commit, and what was done. The same kind of agent writes and reviews, so this is no independent review.
+- **How many reviews:** since 2026-12-26, as the maintainer decided, at most two for a pull request, unless the last finds something serious, and as many as a change to security needs. A smaller finding becomes an issue of its own, unless it corrects the change's own code or words: then the pull request fixes it, and says so.
 - **Who decides:** the maintainer, on what the [action matrix](#action-matrix) keeps for them. For the rest, the checks and the review do. An agent's summary, score or statement that something is done is not evidence that a test passed.
 
 ## Adoption evidence
