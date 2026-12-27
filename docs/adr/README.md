@@ -31,7 +31,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026, 0038, 0039, 0085 and 0146 |
 | [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033, 0100, 0129 and 0140 |
 | [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039, 0102 and 0103 |
-| [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted; amended by 0097, 0148, 0150 and 0151 |
+| [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted; amended by 0097, 0148, 0150, 0151 and 0162 |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096, 0104, 0113, 0132 and 0135 |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted; amended by 0128 and 0165 |
 | [0014](0014-independent-modules.md) | Keep modules independent: only the server connects them | accepted; amended by 0134 |
@@ -165,7 +165,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0147](0147-close-a-connection-whose-client-takes-nothing.md) | Close a connection whose client takes nothing of its answer, and limit how long a stop waits for clients (amends 0044 and 0098) | accepted; amended by 0152 |
 | [0148](0148-take-and-give-a-files-content-in-pieces.md) | Take and give a file's content in pieces, through the port that stores it, and send a large one to S3 in parts (amends 0011) | accepted; amended by 0151 |
 | [0149](0149-hear-out-a-client-that-is-answered-early.md) | Hear out a client that is answered while it still sends, so that it gets the answer (amends 0097 and 0098) | accepted; amended by 0152 and 0153 |
-| [0150](0150-store-uploads-as-they-arrive-a-limited-number-at-once.md) | Store uploads as they arrive, a limited number at once, and a quarter of them for one caller (amends 0011 and 0097) | accepted |
+| [0150](0150-store-uploads-as-they-arrive-a-limited-number-at-once.md) | Store uploads as they arrive, a limited number at once, and a quarter of them for one caller (amends 0011 and 0097) | accepted; amended by 0162 |
 | [0151](0151-send-downloads-as-the-store-gives-them-a-limited-number-at-once.md) | Send downloads as the store gives them, a limited number at once, and ask S3 for a range at a time (amends 0011 and 0148) | accepted |
 | [0152](0152-count-a-connection-until-its-client-has-its-answers.md) | Count a connection until its client has taken its answers, and have the kernel hold 256 KiB of them at most, so that what it holds for clients that do not take them has a limit (amends 0098, 0147 and 0149) | accepted; amended by 0153 |
 | [0153](0153-hold-little-of-what-the-server-has-not-read.md) | Hold 256 KiB at most of what a client has sent and the server has not read, and some 64 KiB in each of hyper's buffers, so that what a connection takes has a limit both ways (amends 0098, 0149 and 0152) | accepted; amended by 0154 |
@@ -177,4 +177,5 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0159](0159-fail-on-an-advisory-that-calls-any-crate-unsound.md) | Fail on an advisory that calls any crate unsound, as on a vulnerability (amends 0056) | accepted |
 | [0160](0160-run-the-tests-that-a-listed-file-holds.md) | Run the tests that a listed file holds, in its own package (amends 0045) | accepted |
 | [0161](0161-count-only-the-versions-left-out-that-cargo-fetch-brings-back.md) | Count only the versions left out that `cargo fetch` brings back (amends 0114) | accepted |
+| [0162](0162-refuse-an-upload-that-does-not-begin-as-files-of-its-type-do.md) | Refuse an upload that does not begin as files of its type do, for the types whose files begin in a way of their own, such as PNG images and PDFs (amends 0011 and 0150) | accepted |
 | [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md) | Let people connect apps to their account on a page of this server, as sessions that open one part of the API (amends 0013, 0025, 0026, 0033, 0038, 0039, 0041, 0074, 0093, 0133 and 0137) | accepted |

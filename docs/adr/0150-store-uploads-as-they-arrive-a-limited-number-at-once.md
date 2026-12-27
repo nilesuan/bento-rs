@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-26
 - Amends [0011](0011-file-storage.md) and [0097](0097-refuse-an-upload-with-no-user-before-reading-its-body.md)
+- Amended by [0162](0162-refuse-an-upload-that-does-not-begin-as-files-of-its-type-do.md): where an upload's type is one whose files begin in a way of their own, the use case reads the body's first pieces, until it holds 14 bytes, before the store asks for any, and refuses it unless they are those of its type
 
 ## Context
 

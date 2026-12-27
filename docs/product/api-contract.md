@@ -203,11 +203,11 @@ A cancel of someone else's order, by an admin or anyone else a policy lets cance
 
 ### Files
 
-[rest.rs](../../modules/files/api/src/rest.rs) ([files](../architecture.md#files)). An upload's `Content-Type` defaults to `application/octet-stream`. It is the uploader's word: the server never checks the content against it.
+[rest.rs](../../modules/files/api/src/rest.rs) ([files](../architecture.md#files)). An upload's `Content-Type` defaults to `application/octet-stream`. Where it is a type whose files begin in a way of their own, the content must begin so, or the upload gets 422 `files.content_type_mismatch` and nothing is stored ([ADR 0162](../adr/0162-refuse-an-upload-that-does-not-begin-as-files-of-its-type-do.md)): `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/bmp`, `image/x-icon`, `image/vnd.microsoft.icon`, `application/pdf`, `application/zip`, `application/x-zip-compressed`, `application/gzip` and `application/x-gzip`. Any other type is the uploader's word: the server does not check the content against it.
 
 | Route | GraphQL | Who may call | Success | Notable errors |
 |---|---|---|---|---|
-| `POST /files?name` | None | Signed in; `files:UploadFile` (own) | 201 | 413 `request.too_large`, `files.size_required`; 422 `files.invalid_name`, `files.invalid_content_type`; past the [limits](#limits) on uploads at once, 429 `files.too_many_transfers` or 503 `files.at_capacity` |
+| `POST /files?name` | None | Signed in; `files:UploadFile` (own) | 201 | 413 `request.too_large`, `files.size_required`; 422 `files.invalid_name`, `files.invalid_content_type`, `files.content_type_mismatch`; past the [limits](#limits) on uploads at once, 429 `files.too_many_transfers` or 503 `files.at_capacity` |
 | `GET /files?ownerId` | `files` | `files:ListFiles`, then `files:ListFiles` and `files:GetFile` on each file of the page (own) | 200 page | 403 `authorization.denied` for a page that holds a file the caller may not read ([ADR 0071](../adr/0071-ask-about-each-item-a-list-returns.md)) |
 | `GET /files/{id}` | `file` | `files:GetFile` (own); hidden | 200 | 404 `files.not_found` |
 | `GET /files/{id}/content` | None | `files:GetFile` (own); hidden | 200 attachment, with its `Content-Length`: one that breaks off brings fewer bytes than that | 404 `files.not_found`; past the [limits](#limits) on downloads at once, 429 `files.too_many_transfers` or 503 `files.at_capacity` |

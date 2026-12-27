@@ -12,6 +12,14 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
   A project made from an earlier commit copies the `USER` line, with its comment, from the `Dockerfile`.
 
+### Security
+
+- **An upload must begin as files of its type do, where they begin in a way of their own** (#464, [ADR 0162](docs/adr/0162-refuse-an-upload-that-does-not-begin-as-files-of-its-type-do.md)): policies take an upload's type for a fact, `files:ContentType`, and the server took it from the request's `Content-Type` without looking at the content, so a policy that allowed only `image/png` let in a page sent as `image/png`. Now an upload of `image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/bmp`, `image/x-icon`, `image/vnd.microsoft.icon`, `application/pdf`, `application/zip`, `application/x-zip-compressed`, `application/gzip` or `application/x-gzip` whose first bytes are not those of its type gets 422 `files.content_type_mismatch` once the policies have allowed it, and nothing is stored. Any other type stays the uploader's word, and a file that begins as its type says may hold anything after that: this is no malware scan. Aikido's scan of the code found it, and rated it medium. No policy that Bento ships tests the type.
+
+  **Breaking** for a client that sends one of those types for a file that is not one, as a browser does for a file renamed to `.png`: it sends the type that the file is, or `application/octet-stream`. Files stored before are not checked.
+
+  A project takes `modules/files/domain/src/signature.rs`, with its two lines in `lib.rs`, and `vstd` and `[package.metadata.verus]` in that crate's `Cargo.toml`; `ContentTypeMismatch` in `error.rs`; `first_bytes` and the field `ahead` in `content.rs`, with what `next` and `collect` do with it; the check in `modules/files/application/src/upload_file.rs`; and ADR 0162. Its tests that upload one of those types with made-up content give it a real file's first bytes, as two of Bento's own now do.
+
 ## [0.4.0] - 2026-12-27
 
 The fixes for nineteen of the [known issues](docs/product/known-issues.md), KI-06 and KI-45 to KI-62, each under Security but KI-46, KI-52 and KI-57, and for two weaknesses in how an identity provider's keys were read (#398, #433), with every change merged since 0.3.0. Among those, people can let an app act for them, on a page of the server's, which a setting and a feature keep off, and change their own password, by a default policy that an admin can take away. The advisories of what it fixes are published with this release. The maintainer proposed on 2026-12-26 to release them before the next fixes.

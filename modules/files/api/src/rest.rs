@@ -56,9 +56,11 @@ struct Files {
 ///
 /// - `POST   /api/v1/files?name=<name>` uploads the request body as a file
 ///   for the signed-in user (`files:UploadFile`, 201). Its `Content-Type`
-///   is the file's media type, `application/octet-stream` if absent. It goes
-///   to the store as it arrives. A body over `max_bytes` gets a 413, and so
-///   does one over 10 MiB that does not say how large it is
+///   is the file's media type, `application/octet-stream` if absent. Where
+///   files of that type begin in a way of their own, as PNG images do, a
+///   body that does not begin so gets a 422. It goes to the store as it
+///   arrives. A body over `max_bytes` gets a 413, and so does one over
+///   10 MiB that does not say how large it is
 /// - `GET    /api/v1/files?ownerId&limit&after&before` a page of an owner's
 ///   files, yours by default (`files:ListFiles`, then `files:ListFiles` and
 ///   `files:GetFile` for each file on the page: one refused refuses the page)
@@ -103,7 +105,10 @@ struct UploadParams {
 ///
 /// The request body, whatever its media type, for the signed-in user
 /// (`files:UploadFile`). Its `Content-Type` is the file's media type,
-/// `application/octet-stream` if absent. A body over `FILES_MAX_BYTES`
+/// `application/octet-stream` if absent. Where it is a type whose files
+/// begin in a way of their own, a body that does not begin so gets a 422,
+/// `files.content_type_mismatch`, and nothing is stored: PNG, JPEG, GIF,
+/// WebP, BMP and ICO images, PDF, ZIP and gzip. A body over `FILES_MAX_BYTES`
 /// gets a 413, and so does one over 10 MiB that does not say how large it is
 /// (`Content-Length`). Where the caller, or the server, has as many uploads
 /// under way as it may, one more waits for up to 5 seconds, then gets a 429

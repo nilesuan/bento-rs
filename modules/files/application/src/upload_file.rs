@@ -2,7 +2,7 @@ use std::{fmt, sync::Arc};
 
 use files_domain::{
     BlobStore, Content, ContentType, File, FileError, FileInsertNotSaved, FileName, FileRepository,
-    OwnerId, Pieces,
+    LONGEST_SIGNATURE, OwnerId, Pieces,
     authorization::{UPLOAD_FILE, on_file},
     jobs::DELETE_CONTENT,
 };
@@ -53,9 +53,12 @@ impl fmt::Debug for UploadContent {
 ///
 /// Needs `files:UploadFile` on `urn:bento::files:file/<id>` of the new file, with its
 /// owner (`files:OwnerId`), media type (`files:ContentType`) and size
-/// (`files:Size`), so that a policy can, for example, accept only what is
-/// sent as an image, or cap the size for a role. The media type is the
-/// uploader's word: nothing checks the content against it.
+/// (`files:Size`), so that a policy can, for example, accept only PNG
+/// images, or cap the size for a role. Where the media type is one whose
+/// files begin in a way of their own, such as `image/png` or
+/// `application/pdf` ([`ContentType::signatures`]), the content must begin
+/// so too, or the upload is refused, `files.content_type_mismatch`, and
+/// nothing is stored (ADR 0162). Any other type is the uploader's word.
 ///
 /// Nothing is read of what the caller may not upload. Where they did not say
 /// how large it is, the authorizer is asked about a file of one byte before
@@ -112,7 +115,7 @@ impl UploadFile {
             let (name, content_type) = (name.clone(), content_type.clone());
             File::upload(owner_id, name, content_type, size, self.clock.now())
         };
-        let content = match input.content {
+        let mut content = match input.content {
             UploadContent::OfKnownSize(content) => content,
             UploadContent::OfUnknownSize(source) => {
                 // Of one byte, not none: a policy may well refuse empty files.
@@ -128,6 +131,14 @@ impl UploadFile {
         self.authorizer
             .authorize(actor, &on_file(UPLOAD_FILE, &file))
             .await?;
+        // Policies took the type for a fact: where its files begin in a way of
+        // their own, this one must begin so too.
+        if let Some(signatures) = content_type.signatures() {
+            let first = content.first_bytes(LONGEST_SIGNATURE).await?;
+            if !signatures.begin(&first) {
+                return Err(FileError::ContentTypeMismatch.into());
+            }
+        }
 
         self.blobs.put(file.blob_key(), content).await?;
         let file = file.stored(self.clock.now());
@@ -424,6 +435,124 @@ mod tests {
             .unwrap();
 
         assert_eq!(view.created_at, began + TimeDelta::minutes(1));
+    }
+
+    /// Gives its bytes one at a time.
+    struct ByteByByte(std::vec::IntoIter<u8>);
+
+    #[async_trait]
+    impl Pieces for ByteByByte {
+        async fn next(&mut self) -> Result<Option<Bytes>, AppError> {
+            Ok(self.0.next().map(|byte| Bytes::copy_from_slice(&[byte])))
+        }
+    }
+
+    /// The first bytes of a real PNG, git's gitweb/static/git-logo.png.
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x48";
+
+    fn typed(content_type: Option<&str>, content: UploadContent) -> UploadFileInput {
+        UploadFileInput {
+            name: "picture".to_owned(),
+            content_type: content_type.map(str::to_owned),
+            content,
+        }
+    }
+
+    async fn files_of(files: &InMemoryFileRepository, owner: Uuid) -> usize {
+        files
+            .list_by_owner(OwnerId::from_uuid(owner), PageRequest::first(10).unwrap())
+            .await
+            .unwrap()
+            .items()
+            .len()
+    }
+
+    #[tokio::test]
+    async fn content_that_does_not_begin_as_its_type_says_is_refused_and_nothing_is_stored() {
+        let files = Arc::new(InMemoryFileRepository::default());
+        let blobs = Arc::new(InMemoryBlobStore::default());
+        let authorizer = Arc::new(FakeAuthorizer::allow_all());
+        let uploader = upload(authorizer.clone(), files.clone(), &blobs);
+        let ada = Uuid::now_v7();
+        let html = b"<!DOCTYPE html><script>alert(1)</script>".to_vec();
+
+        let known = uploader
+            .execute(&user(ada), typed(Some("image/png"), html.clone().into()))
+            .await
+            .unwrap_err();
+        let unknown = uploader
+            .execute(
+                &user(ada),
+                typed(
+                    Some("image/png"),
+                    UploadContent::OfUnknownSize(Box::new(ByteByByte(html.into_iter()))),
+                ),
+            )
+            .await
+            .unwrap_err();
+        let empty = uploader
+            .execute(&user(ada), typed(Some("IMAGE/PNG; x=y"), Vec::new().into()))
+            .await
+            .unwrap_err();
+
+        for err in [known, unknown, empty] {
+            assert_eq!(err.kind(), ErrorKind::Validation);
+            assert_eq!(err.code(), "files.content_type_mismatch");
+        }
+        assert!(blobs.is_empty());
+        assert_eq!(files_of(&files, ada).await, 0);
+        // Each was refused only once the caller might upload it.
+        assert_eq!(authorizer.asked().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn content_that_begins_as_its_type_says_is_stored_whole_however_it_arrives() {
+        let files = Arc::new(InMemoryFileRepository::default());
+        let blobs = Arc::new(InMemoryBlobStore::default());
+        let uploader = upload(Arc::new(FakeAuthorizer::allow_all()), files.clone(), &blobs);
+        let ada = Uuid::now_v7();
+
+        for content in [
+            UploadContent::from(PNG.to_vec()),
+            UploadContent::OfKnownSize(Content::new(
+                PNG.len() as u64,
+                ByteByByte(PNG.to_vec().into_iter()),
+            )),
+            UploadContent::OfUnknownSize(Box::new(ByteByByte(PNG.to_vec().into_iter()))),
+        ] {
+            let view = uploader
+                .execute(&user(ada), typed(Some("image/png"), content))
+                .await
+                .unwrap();
+            let stored = files
+                .find_by_id(FileId::from_uuid(view.id))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored_content(&blobs, &stored).await, PNG);
+            assert_eq!(view.size_bytes, PNG.len() as u64);
+        }
+    }
+
+    #[tokio::test]
+    async fn content_of_any_other_type_is_taken_as_it_comes() {
+        let blobs = Arc::new(InMemoryBlobStore::default());
+        let uploader = upload(
+            Arc::new(FakeAuthorizer::allow_all()),
+            Arc::new(InMemoryFileRepository::default()),
+            &blobs,
+        );
+        let ada = user(Uuid::now_v7());
+
+        for content_type in [None, Some("text/csv"), Some("application/octet-stream")] {
+            for content in [b"<html></html>".to_vec(), Vec::new()] {
+                uploader
+                    .execute(&ada, typed(content_type, content.into()))
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(blobs.len(), 6);
     }
 
     #[tokio::test]

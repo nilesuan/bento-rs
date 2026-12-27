@@ -6,6 +6,7 @@
 - Amended by [0148](0148-take-and-give-a-files-content-in-pieces.md): the port takes and gives a content in pieces, where it took and returned a `Vec<u8>`
 - Amended by [0150](0150-store-uploads-as-they-arrive-a-limited-number-at-once.md): an upload goes to the store as it arrives, so it no longer takes its whole size in memory, and a process carries a limited number at once
 - Amended by [0151](0151-send-downloads-as-the-store-gives-them-a-limited-number-at-once.md): a download goes out as the store gives it, so it no longer takes its whole size in memory either, and a process carries a limited number at once
+- Amended by [0162](0162-refuse-an-upload-that-does-not-begin-as-files-of-its-type-do.md): an upload of a type whose files begin in a way of their own, such as `image/png`, is refused unless it begins so, so `files:ContentType` is no longer the uploader's word alone for those types
 
 ## Context
 

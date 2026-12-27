@@ -113,7 +113,7 @@ The [25 most dangerous software weaknesses](https://cwe.mitre.org/top25/archive/
 | SQL injection (CWE-89) | A05, above |
 | Missing or incorrect authorization, and ways around it (CWE-862, CWE-863, CWE-284, CWE-269, CWE-288, CWE-306) | Complete mediation, above. REST and GraphQL call the same use cases, so neither is a way around the other |
 | Improper authentication (CWE-287) | A07, above |
-| Path traversal and dangerous uploads (CWE-22, CWE-434) | The server names each stored file by an id that it made. A file's name may hold no separator, and is only ever sent back. Nothing that is uploaded is run. It is **not scanned for malware**, nor is its content checked against the type that its uploader gives |
+| Path traversal and dangerous uploads (CWE-22, CWE-434) | The server names each stored file by an id that it made. A file's name may hold no separator, and is only ever sent back. Nothing that is uploaded is run. It is **not scanned for malware**. Its content is checked against the type that its uploader gives only where files of that type begin in a way of their own, PNG, JPEG, GIF, WebP, BMP and ICO images, PDF, ZIP and gzip, and then only by its first bytes ([ADR 0162](../adr/0162-refuse-an-upload-that-does-not-begin-as-files-of-its-type-do.md)): any other type is the uploader's word |
 | Deserialization of untrusted data (CWE-502) | What comes in is read as JSON or form fields, into plain data types, which name no code to run. Its size and its nesting are limited |
 | Memory errors (CWE-416, CWE-787, CWE-125, CWE-122, CWE-121) | Safe Rust: `unsafe` is forbidden in every crate of the workspace. The crates it uses do hold some, and are updated and checked as A03 says |
 | Improper input validation (CWE-20) | Allowlists for what comes in, above. Text with a NUL is refused before it reaches the database (`a_nul_in_text_is_refused_before_it_reaches_the_database`) |
@@ -153,7 +153,7 @@ Run any test that this page names with `cargo test --workspace <its name>`. CI r
 - **An identity provider's tokens are the provider's to stop.** With `AUTH_PROVIDER=oidc`, the server cannot revoke one: it works until it expires, even once its user has signed out or been blocked there ([keep them short-lived](../guides/use-an-identity-provider.md#tokens-are-not-revoked)). A policy that denies everything stops its user from the next request.
 - **A deployment is not secure because Bento is.** TLS at the proxy, who can reach the database, backups, alerts, and a second factor, which takes an identity provider, are each project's. The threat model lists [what each project adds](threat-model.md#change-and-completion).
 - **The crates it uses are not read line by line.** The scans know only the vulnerabilities that someone has published.
-- **Proofs and fuzzing cover little.** Three functions are proved: the one that matches a policy's wildcards, the one that says how long a late job may still list a revoked token, and the one that says which addresses are public. The fuzzer reads only the parsers of the domain.
+- **Proofs and fuzzing cover little.** Four functions are proved: the one that matches a policy's wildcards, the one that says how long a late job may still list a revoked token, the one that says which addresses are public, and the one that says whether an upload begins as a pattern of its type says. The fuzzer reads only the parsers of the domain.
 
 ## Completion check
 

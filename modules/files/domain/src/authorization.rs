@@ -21,7 +21,11 @@ pub const DELETE_FILE: Action = Action::new("files:DeleteFile");
 /// `"${principal:Id}"` in a condition means the caller.
 pub const OWNER_ID: ConditionKey = ConditionKey::new("files:OwnerId");
 /// The file's media type without parameters, lowercased: `image/png`. It is
-/// the type that the uploader gives: nothing checks the content against it.
+/// the type that the uploader gives. Where files of that type begin in a way
+/// of their own ([`ContentType::signatures`]), an upload that does not
+/// begin so is refused: any other type is the uploader's word alone.
+///
+/// [`ContentType::signatures`]: crate::ContentType::signatures
 pub const CONTENT_TYPE: ConditionKey = ConditionKey::new("files:ContentType");
 /// The size of the file's content, in bytes, for the `Numeric…` operators.
 pub const SIZE: ConditionKey = ConditionKey::new("files:Size");
