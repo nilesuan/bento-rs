@@ -62,7 +62,7 @@ Keep 0.3.0, and any release before it, behind a proxy that takes each request's 
 | `--read-only` | Nothing in the container's root filesystem can change, so code that an attacker runs cannot alter the image's files or leave files beside them. A mounted volume stays writable, and keeps what is written to it: with `FILES_STORAGE=local`, such code can leave files in `FILES_LOCAL_DIR`, where the binary writes uploads. Files in S3 (`FILES_STORAGE=s3`) need no writable path at all. |
 | `--cap-drop ALL` | The binary needs no Linux capability: it listens on 8080, not below 1024, and changes no file's owner. |
 | `--security-opt no-new-privileges:true` | Nothing in the container can gain rights through a setuid binary or file capabilities. The image has neither, and this keeps it so. |
-| User 65532 | The image's `nonroot` user. `--user 65532:65532` says it again. Never run the image as root. |
+| User 65532 | The image's `nonroot` user, which the `Dockerfile` sets by number, so that the image stays non-root whatever its base. `--user 65532:65532` says it again. Never run the image as root. |
 | `--memory`, `--pids-limit` | Bound what one container can take. 768 MiB leaves room for the files that one process carries at once by default ([section 3](#3-run-it-in-kubernetes)). 256 is a starting point, Not measured. Set both from your own load. |
 | seccomp, AppArmor, SELinux | Keep the runtime's defaults: Docker's default seccomp profile, the `docker-default` AppArmor profile, and the `container_t` SELinux type. The binary needs nothing they deny. Never run it `unconfined`. |
 

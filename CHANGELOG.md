@@ -6,6 +6,12 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
 ## [Unreleased]
 
+### Changed
+
+- **The image says which user it runs as** (#489): the `Dockerfile` sets `USER 65532:65532` in its last stage, the user that its base, distroless's `nonroot`, already gave it. So the image stays non-root if its base changes, and a check that reads the `Dockerfile` alone, such as Semgrep's `missing-user-entrypoint`, sees it. A deployment changes nothing: the image runs as the same user.
+
+  A project made from an earlier commit copies the `USER` line, with its comment, from the `Dockerfile`.
+
 ## [0.4.0] - 2026-12-27
 
 The fixes for nineteen of the [known issues](docs/product/known-issues.md), KI-06 and KI-45 to KI-62, each under Security but KI-46, KI-52 and KI-57, and for two weaknesses in how an identity provider's keys were read (#398, #433), with every change merged since 0.3.0. Among those, people can let an app act for them, on a page of the server's, which a setting and a feature keep off, and change their own password, by a default policy that an admin can take away. The advisories of what it fixes are published with this release. The maintainer proposed on 2026-12-26 to release them before the next fixes.
