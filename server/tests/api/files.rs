@@ -421,7 +421,8 @@ async fn a_caller_with_too_many_downloads_at_once_is_told_to_try_again() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;
     let bob = app.sign_up("bob@example.com").await;
-    let content = numbered(MAX_UPLOAD_BYTES);
+    // It must begin as a PDF does (ADR 0162).
+    let content = [b"%PDF-".as_slice(), &numbered(MAX_UPLOAD_BYTES - 5)].concat();
     let hers = upload(&app, &ada, "report.pdf", "application/pdf", &content).await;
     let hers = format!("/api/v1/files/{hers}/content");
     let his = upload(&app, &bob, "notes.txt", "text/plain", b"hello").await;
@@ -557,13 +558,13 @@ async fn readers_of_other_peoples_files_are_told_they_may_not_delete_them() {
         .put_as(&admin, "/api/v1/roles/support/policies/FilesReadOnlyAccess")
         .await;
     assert_eq!(attached.status, StatusCode::NO_CONTENT, "{attached:?}");
-    let id = upload(&app, &ada, "report.pdf", "application/pdf", b"%PDF").await;
+    let id = upload(&app, &ada, "report.pdf", "application/pdf", b"%PDF-1.7").await;
 
     let content = app
         .download_as(&support, &format!("/api/v1/files/{id}/content"))
         .await;
     assert_eq!(content.status, StatusCode::OK);
-    assert_eq!(content.body, b"%PDF");
+    assert_eq!(content.body, b"%PDF-1.7");
     let listed = app
         .get_as(&support, &format!("/api/v1/files?ownerId={}", ada.id))
         .await;
@@ -704,6 +705,71 @@ async fn policies_can_limit_what_may_be_uploaded() {
     assert_eq!(text.status, StatusCode::CREATED);
     let listed = app.get_as(&ada, "/api/v1/files").await;
     assert_eq!(listed.body["items"].as_array().map(Vec::len), Some(1));
+}
+
+/// A whole PNG of one clear pixel, as Pillow 13 writes it.
+const PIXEL_PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0dIDATx\x9cc````\x00\x00\x00\x05\x00\x01\xa5\xf6E@\x00\x00\x00\x00IEND\xaeB`\x82";
+
+#[tokio::test]
+async fn an_upload_of_a_type_whose_files_begin_in_a_way_of_their_own_must_begin_so() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let admin = app.admin("admin@example.com").await;
+    app.grant(
+        &admin,
+        "authenticated",
+        "OnlyPngImages",
+        json!({ "Statement": [{
+            "Effect": "Deny",
+            "Action": "files:UploadFile",
+            "Resource": "*",
+            "Condition": { "StringNotEquals": { "files:ContentType": "image/png" } }
+        }] }),
+    )
+    .await;
+
+    // A web page that says it is a PNG image: the policy takes it at its
+    // word, its first bytes do not.
+    let page = b"<!DOCTYPE html><script>alert(document.cookie)</script>";
+    for body in [Body::from(page.to_vec()), of_unknown_size(page)] {
+        let refused = app
+            .send_raw(
+                Method::POST,
+                "/api/v1/files?name=cat.png",
+                body,
+                &upload_headers(&ada, "image/png"),
+            )
+            .await
+            .json();
+        assert_eq!(
+            refused.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{refused:?}"
+        );
+        assert_eq!(refused.body["code"], "files.content_type_mismatch");
+        assert_eq!(
+            refused.content_type.as_deref(),
+            Some("application/problem+json")
+        );
+    }
+    assert_eq!(app.file_contents(), 0);
+    let listed = app.get_as(&ada, "/api/v1/files").await;
+    assert_eq!(listed.body["items"], json!([]));
+
+    // Said to be what it is, the policy refuses it.
+    let as_itself = app
+        .upload_as(&ada, "/api/v1/files?name=cat.html", Some("text/html"), page)
+        .await;
+    assert_eq!(as_itself.status, StatusCode::FORBIDDEN, "{as_itself:?}");
+
+    // A PNG image goes in, and comes back as it was sent.
+    let id = upload(&app, &ada, "cat.png", "image/png", PIXEL_PNG).await;
+    let downloaded = app
+        .download_as(&ada, &format!("/api/v1/files/{id}/content"))
+        .await;
+    assert_eq!(downloaded.status, StatusCode::OK);
+    assert_eq!(downloaded.body, PIXEL_PNG);
+    assert_eq!(app.file_contents(), 1);
 }
 
 #[tokio::test]

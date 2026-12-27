@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{collections::VecDeque, fmt};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -24,6 +24,9 @@ pub struct Content {
     size: u64,
     /// How many bytes the pieces have brought so far.
     read: u64,
+    /// The pieces that [`Content::first_bytes`] read, which `next` gives
+    /// before it asks the source for more.
+    ahead: VecDeque<Bytes>,
     /// `None` once it has ended or failed.
     source: Option<Source>,
 }
@@ -53,6 +56,7 @@ impl Content {
         Self {
             size,
             read: 0,
+            ahead: VecDeque::new(),
             source: Some(Source::Pieces(Box::new(source))),
         }
     }
@@ -82,6 +86,47 @@ impl Content {
     /// asked. Whoever drops a call before it ends reads no further: the next
     /// one may fail.
     pub async fn next(&mut self) -> Result<Option<Bytes>, AppError> {
+        match self.ahead.pop_front() {
+            Some(piece) => Ok(Some(piece)),
+            None => self.next_from_source().await,
+        }
+    }
+
+    /// The first `n` bytes of what [`Content::next`] has yet to give, or all
+    /// of them where it has fewer, without taking them: `next` gives them
+    /// still, in the pieces that it would have. Where they are in memory
+    /// already, it looks at them there, so that [`Content::collect`] still
+    /// takes them without a copy. Otherwise it reads pieces until they hold
+    /// `n` bytes, and keeps those pieces in memory until `next` gives them.
+    ///
+    /// It fails as `next` does, and so where the pieces hold more bytes than
+    /// the content was said to, or fewer.
+    pub async fn first_bytes(&mut self, n: usize) -> Result<Vec<u8>, AppError> {
+        if self.ahead.is_empty()
+            && let Some(Source::InMemory(rest)) = &self.source
+        {
+            return Ok(rest.iter().take(n).copied().collect());
+        }
+        let mut held: usize = self.ahead.iter().map(Bytes::len).sum();
+        while held < n {
+            match self.next_from_source().await? {
+                Some(piece) => {
+                    held += piece.len();
+                    self.ahead.push_back(piece);
+                }
+                None => break,
+            }
+        }
+        let mut first = Vec::with_capacity(n.min(held));
+        for piece in &self.ahead {
+            first.extend(piece.iter().take(n - first.len()));
+        }
+        Ok(first)
+    }
+
+    /// The next piece from the source, or `None` after the last one, where
+    /// what it has brought is counted against the size.
+    async fn next_from_source(&mut self) -> Result<Option<Bytes>, AppError> {
         let next = match &mut self.source {
             Some(Source::Pieces(source)) => source.next().await,
             Some(Source::InMemory(rest)) => {
@@ -108,7 +153,9 @@ impl Content {
     /// All of it, in memory: for what is known to be small. What is there
     /// already is not copied, unless others hold it too.
     pub async fn collect(mut self) -> Result<Vec<u8>, AppError> {
-        if let Some(Source::InMemory(rest)) = self.source {
+        if self.ahead.is_empty()
+            && let Some(Source::InMemory(rest)) = self.source
+        {
             return Ok(rest.into());
         }
         let mut content = buffer(usize::try_from(self.size).map_err(AppError::internal)?)?;
@@ -124,6 +171,7 @@ impl From<Bytes> for Content {
         Self {
             size: content.len() as u64,
             read: 0,
+            ahead: VecDeque::new(),
             source: Some(Source::InMemory(content)),
         }
     }
@@ -263,6 +311,108 @@ mod tests {
             format!("{again:?}").contains("expected 5 bytes, got 2"),
             "{again:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn its_first_bytes_are_read_and_still_given_in_order() {
+        let mut content = content(
+            6,
+            vec![Some(b"a"), Some(b""), Some(b"bc"), Some(b"d"), Some(b"ef")],
+        );
+
+        assert_eq!(content.first_bytes(3).await.unwrap(), b"abc");
+        assert_eq!(
+            content.first_bytes(4).await.unwrap(),
+            b"abcd",
+            "again, and more"
+        );
+        assert_eq!(
+            content.first_bytes(2).await.unwrap(),
+            b"ab",
+            "again, and fewer"
+        );
+
+        let mut pieces = Vec::new();
+        while let Some(piece) = content.next().await.unwrap() {
+            pieces.push(piece);
+        }
+        assert_eq!(pieces, [&b"a"[..], b"", b"bc", b"d", b"ef"]);
+        assert_eq!(content.next().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn its_first_bytes_are_read_with_no_more_pieces_than_they_need() {
+        // Where it is asked for one piece more, it fails: a client that sends
+        // slowly would keep the upload waiting for it, or all of a large one
+        // would be read into memory.
+        let mut pieced = content(6, vec![Some(b"ab"), Some(b"cd"), None]);
+
+        assert_eq!(pieced.first_bytes(4).await.unwrap(), b"abcd");
+        assert_eq!(pieced.first_bytes(3).await.unwrap(), b"abc");
+        assert_eq!(pieced.next().await.unwrap().unwrap(), "ab");
+        assert_eq!(pieced.next().await.unwrap().unwrap(), "cd");
+        assert!(pieced.next().await.is_err());
+
+        let mut unread = content(1, vec![None]);
+        assert_eq!(unread.first_bytes(0).await.unwrap(), b"");
+        assert!(unread.next().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_first_bytes_of_a_shorter_content_are_all_of_it() {
+        let mut content = content(3, vec![Some(b"ab"), Some(b"c")]);
+
+        assert_eq!(content.first_bytes(14).await.unwrap(), b"abc");
+        assert_eq!(content.collect().await.unwrap(), b"abc");
+        let mut nothing = Content::from(Vec::new());
+        assert_eq!(nothing.first_bytes(14).await.unwrap(), b"");
+        assert_eq!(nothing.next().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn reading_its_first_bytes_counts_what_it_reads() {
+        let mut over = content(2, vec![Some(b"a"), Some(b"bc")]);
+        let err = over.first_bytes(3).await.unwrap_err();
+        assert!(
+            format!("{err:?}").contains("expected 2 bytes, got 3"),
+            "{err:?}"
+        );
+
+        let mut short = content(4, vec![Some(b"ab")]);
+        let err = short.first_bytes(3).await.unwrap_err();
+        assert!(
+            format!("{err:?}").contains("expected 4 bytes, got 2"),
+            "{err:?}"
+        );
+
+        // What it gave before it failed is given, and then the failure again.
+        let mut broken = content(5, vec![Some(b"ab"), None]);
+        assert!(broken.first_bytes(3).await.is_err());
+        assert_eq!(broken.next().await.unwrap().unwrap(), "ab");
+        assert!(broken.next().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn what_is_in_memory_is_looked_at_where_it_is_and_still_gathered_without_a_copy() {
+        let whole: Vec<u8> = (0..=255).cycle().take(PIECE + 1).collect();
+        let held = whole.clone();
+        let place = held.as_ptr();
+        let mut content = Content::from(held);
+
+        assert_eq!(content.first_bytes(4).await.unwrap(), [0, 1, 2, 3]);
+        assert_eq!(content.first_bytes(PIECE + 2).await.unwrap(), whole);
+        let gathered = content.collect().await.unwrap();
+        assert_eq!(gathered, whole);
+        assert_eq!(gathered.as_ptr(), place, "not copied");
+
+        let mut content = Content::from(whole.clone());
+        assert_eq!(content.first_bytes(4).await.unwrap(), [0, 1, 2, 3]);
+        assert_eq!(content.next().await.unwrap().unwrap().len(), PIECE);
+        // What is left: byte 65,536 of the cycle, a 0.
+        assert_eq!(content.first_bytes(4).await.unwrap(), [0]);
+        assert_eq!(content.next().await.unwrap().unwrap(), [0].as_slice());
+        assert_eq!(content.first_bytes(4).await.unwrap(), b"");
+        assert_eq!(content.next().await.unwrap(), None);
     }
 
     #[tokio::test]

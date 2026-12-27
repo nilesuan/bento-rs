@@ -454,6 +454,7 @@ mod contents {
             deleting_removes_the_content_and_a_missing_key_is_fine,
             keeps_any_bytes,
             keeps_a_content_of_many_pieces,
+            keeps_a_content_whose_first_bytes_were_read,
             a_content_that_breaks_off_is_not_stored,
             a_content_of_another_size_than_it_said_is_not_stored,
             a_put_that_is_given_up_on_stores_nothing,
@@ -653,6 +654,33 @@ mod contents {
         assert_eq!(content.size(), (MANY * PIECE) as u64);
         let read = Pattern::new().count(&mut content).await.expect("read");
         assert_eq!(read, MANY * PIECE);
+    }
+
+    /// As an upload of a type that is checked comes (ADR 0162): in memory,
+    /// held whole, and in parts.
+    async fn keeps_a_content_whose_first_bytes_were_read(blobs: &dyn BlobStore) {
+        for pieces in [FEW, MANY] {
+            let key = key();
+            let mut content = patterned(pieces, pieces * PIECE, End::Whole);
+            let first = content.first_bytes(14).await.expect("its first bytes");
+            assert_eq!(first, Pattern::new().from(0).slice(..14));
+
+            blobs.put(&key, content).await.expect("put");
+
+            let mut content = blobs.get(&key).await.expect("get").expect("a content");
+            let read = Pattern::new().count(&mut content).await.expect("read");
+            assert_eq!(read, pieces * PIECE);
+        }
+
+        let key = key();
+        let every_byte: Vec<u8> = (0..=255).collect();
+        let mut content = Content::from(every_byte.clone());
+        let first = content.first_bytes(14).await.expect("its first bytes");
+        assert_eq!(first, (0..14).collect::<Vec<u8>>());
+
+        blobs.put(&key, content).await.expect("put");
+
+        assert_eq!(stored(blobs, &key).await, Some(every_byte));
     }
 
     /// Why `content` could not be put, once nothing is stored of it.

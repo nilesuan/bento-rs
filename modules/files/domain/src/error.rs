@@ -12,6 +12,11 @@ pub enum FileError {
     InvalidContentType,
     #[error("a file over 10 MiB has to say how large it is before it is sent (Content-Length)")]
     SizeRequired,
+    #[error(
+        "the content does not begin as files of its content type do: send the type that it is, \
+         or application/octet-stream"
+    )]
+    ContentTypeMismatch,
     #[error("file not found")]
     NotFound,
 }
@@ -28,6 +33,9 @@ impl From<FileError> for AppError {
                 AppError::validation("files.invalid_content_type", message)
             }
             FileError::SizeRequired => AppError::too_large("files.size_required", message),
+            FileError::ContentTypeMismatch => {
+                AppError::validation("files.content_type_mismatch", message)
+            }
             FileError::NotFound => AppError::not_found("files.not_found", message),
         }
     }

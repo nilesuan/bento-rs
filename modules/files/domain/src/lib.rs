@@ -19,8 +19,10 @@ mod error;
 mod file;
 pub mod jobs;
 mod ports;
+mod signature;
 
 pub use content::{Content, Pieces, buffer};
 pub use error::{FileError, FileInsertNotSaved};
 pub use file::{BlobKey, ContentType, File, FileId, FileName, OwnerId};
 pub use ports::{BlobStore, ChangeLog, FileRepository};
+pub use signature::{LONGEST_SIGNATURE, Signatures};
