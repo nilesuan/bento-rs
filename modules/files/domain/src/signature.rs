@@ -29,74 +29,69 @@ macro_rules! pattern {
     };
 }
 
+/// \x89 P N G \r \n \x1A \n
+const PNG: &[Pattern] = &[pattern![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]];
+const JPEG: &[Pattern] = &[pattern![0xFF, 0xD8, 0xFF]];
+/// GIF87a, GIF89a
+const GIF: &[Pattern] = &[
+    pattern![0x47, 0x49, 0x46, 0x38, 0x37, 0x61],
+    pattern![0x47, 0x49, 0x46, 0x38, 0x39, 0x61],
+];
+/// RIFF, the size, then WEBPVP
+const WEBP: &[Pattern] = &[pattern![
+    0x52, 0x49, 0x46, 0x46, _, _, _, _, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50
+]];
+/// BM
+const BMP: &[Pattern] = &[pattern![0x42, 0x4D]];
+/// An icon, then a cursor: the standard calls both `image/x-icon`.
+const ICO: &[Pattern] = &[
+    pattern![0x00, 0x00, 0x01, 0x00],
+    pattern![0x00, 0x00, 0x02, 0x00],
+];
+/// %PDF-
+const PDF: &[Pattern] = &[pattern![0x25, 0x50, 0x44, 0x46, 0x2D]];
+/// PK, then a file's header, or the end of an archive that holds nothing.
+const ZIP: &[Pattern] = &[
+    pattern![0x50, 0x4B, 0x03, 0x04],
+    pattern![0x50, 0x4B, 0x05, 0x06],
+];
+const GZIP: &[Pattern] = &[pattern![0x1F, 0x8B, 0x08]];
+
 /// The types whose files begin in a way of their own, and how: the patterns
 /// of the MIME Sniffing Standard (<https://mimesniff.spec.whatwg.org/>), by
 /// which browsers tell a file's type from its first bytes. A file of one of
 /// these types begins as one of its patterns says, at least.
+///
+/// Each format is here by its name and by the other names that clients
+/// send for it, so that a policy that allows one of those lets in no other
+/// content: old browsers send `image/pjpeg` and `image/x-png`, browsers on
+/// Windows `application/x-zip-compressed`, and Debian's `/etc/mime.types`
+/// says `image/x-ms-bmp`. Any other name is the uploader's word, as any
+/// other type is.
 ///
 /// ZIP's second pattern, an archive that holds nothing, is not the
 /// standard's. Audio and video are left out: an MP3 file need not begin with
 /// what the standard looks for, and MP4 and WebM files take more than a
 /// pattern to tell.
 const CHECKED: &[(&str, &[Pattern])] = &[
-    // \x89 P N G \r \n \x1A \n
-    (
-        "image/png",
-        &[pattern![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]],
-    ),
-    ("image/jpeg", &[pattern![0xFF, 0xD8, 0xFF]]),
-    // GIF87a, GIF89a
-    (
-        "image/gif",
-        &[
-            pattern![0x47, 0x49, 0x46, 0x38, 0x37, 0x61],
-            pattern![0x47, 0x49, 0x46, 0x38, 0x39, 0x61],
-        ],
-    ),
-    // RIFF, the size, then WEBPVP
-    (
-        "image/webp",
-        &[pattern![
-            0x52, 0x49, 0x46, 0x46, _, _, _, _, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50
-        ]],
-    ),
-    // BM
-    ("image/bmp", &[pattern![0x42, 0x4D]]),
-    // An icon, then a cursor: the standard names both image/x-icon.
-    (
-        "image/x-icon",
-        &[
-            pattern![0x00, 0x00, 0x01, 0x00],
-            pattern![0x00, 0x00, 0x02, 0x00],
-        ],
-    ),
-    (
-        "image/vnd.microsoft.icon",
-        &[
-            pattern![0x00, 0x00, 0x01, 0x00],
-            pattern![0x00, 0x00, 0x02, 0x00],
-        ],
-    ),
-    // %PDF-
-    ("application/pdf", &[pattern![0x25, 0x50, 0x44, 0x46, 0x2D]]),
-    // PK, then a file's header, or the end of an archive that holds nothing.
-    (
-        "application/zip",
-        &[
-            pattern![0x50, 0x4B, 0x03, 0x04],
-            pattern![0x50, 0x4B, 0x05, 0x06],
-        ],
-    ),
-    // What Windows, and so the browsers there, call a ZIP archive.
-    (
-        "application/x-zip-compressed",
-        &[
-            pattern![0x50, 0x4B, 0x03, 0x04],
-            pattern![0x50, 0x4B, 0x05, 0x06],
-        ],
-    ),
-    ("application/gzip", &[pattern![0x1F, 0x8B, 0x08]]),
-    ("application/x-gzip", &[pattern![0x1F, 0x8B, 0x08]]),
+    ("image/png", PNG),
+    ("image/x-png", PNG),
+    ("image/jpeg", JPEG),
+    ("image/jpg", JPEG),
+    ("image/pjpeg", JPEG),
+    ("image/gif", GIF),
+    ("image/webp", WEBP),
+    ("image/bmp", BMP),
+    ("image/x-bmp", BMP),
+    ("image/x-ms-bmp", BMP),
+    ("image/x-icon", ICO),
+    ("image/vnd.microsoft.icon", ICO),
+    ("application/pdf", PDF),
+    ("application/x-pdf", PDF),
+    ("application/zip", ZIP),
+    ("application/x-zip-compressed", ZIP),
+    ("application/gzip", GZIP),
+    ("application/x-gzip", GZIP),
 ];
 
 /// The most bytes that a pattern of [`CHECKED`] names: WebP's. A test keeps
@@ -260,11 +255,6 @@ mod tests {
             "an archive that holds nothing, by Python's zipfile",
         ),
         (
-            "application/x-zip-compressed",
-            b"PK\x03\x04\x14\x00\x00\x00\x08\x00\x08\x74\xed\x50\x78\x26",
-            "Go 1.25.1's html/template/testdata/fs.zip",
-        ),
-        (
             "application/gzip",
             b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03\xec\x5c\xe9\x72\xdb\xc6",
             "Ubuntu's /usr/share/doc/adduser/changelog.gz",
@@ -283,29 +273,37 @@ mod tests {
             .unwrap_or_else(|| panic!("{content_type} is checked"))
     }
 
+    /// Every name of the format of a file of `content_type`.
+    fn names_of(content_type: &str) -> impl Iterator<Item = &'static str> {
+        let patterns = signatures(content_type).0;
+        CHECKED
+            .iter()
+            .filter(move |(_, these)| *these == patterns)
+            .map(|(name, _)| *name)
+    }
+
     #[test]
     fn each_checked_type_has_a_real_file_that_begins_as_it_says() {
-        for (content_type, _) in CHECKED {
+        for (content_type, patterns) in CHECKED {
             assert!(
-                REAL.iter().any(|(name, _, _)| name == content_type),
+                REAL.iter()
+                    .any(|(kind, _, _)| signatures(kind).0 == *patterns),
                 "{content_type} has no real file to try"
             );
         }
         for (content_type, first, source) in REAL {
-            assert!(
-                signatures(content_type).begin(first),
-                "{source} begins as a {content_type}"
-            );
+            for name in names_of(content_type) {
+                assert!(signatures(name).begin(first), "{source} begins as a {name}");
+            }
         }
     }
 
     #[test]
     fn a_file_of_another_type_is_refused() {
-        for (content_type, _) in CHECKED {
+        for (content_type, patterns) in CHECKED {
             for (other, first, source) in REAL {
-                // The names of an icon, of a ZIP archive and of gzip share
-                // their files.
-                if signatures(other).0 == signatures(content_type).0 {
+                // The names of one format share its files.
+                if signatures(other).0 == *patterns {
                     continue;
                 }
                 assert!(
@@ -366,6 +364,9 @@ mod tests {
             "text/html",
             "image/svg+xml",
             "image/avif",
+            // A name for JPEG images that some programs send, and that is
+            // not in the table.
+            "image/x-citrix-jpeg",
             "audio/mpeg",
             "video/mp4",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -414,13 +415,19 @@ mod tests {
             names,
             [
                 "image/png",
+                "image/x-png",
                 "image/jpeg",
+                "image/jpg",
+                "image/pjpeg",
                 "image/gif",
                 "image/webp",
                 "image/bmp",
+                "image/x-bmp",
+                "image/x-ms-bmp",
                 "image/x-icon",
                 "image/vnd.microsoft.icon",
                 "application/pdf",
+                "application/x-pdf",
                 "application/zip",
                 "application/x-zip-compressed",
                 "application/gzip",
