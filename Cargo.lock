@@ -1470,6 +1470,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "bento-testing"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "async-graphql",
+ "async-trait",
+ "axum",
+ "bento-access-application",
+ "bento-access-domain",
+ "bento-files-domain",
+ "bento-files-infrastructure",
+ "bento-framework",
+ "bento-identity-domain",
+ "bento-identity-infrastructure",
+ "bento-kernel",
+ "bento-notifications-domain",
+ "bento-notifications-infrastructure",
+ "bento-platform",
+ "bento-web",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "url",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+]
+
+[[package]]
 name = "bento-users-api"
 version = "0.4.0"
 dependencies = [
@@ -5073,7 +5105,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bento-access-application",
- "bento-access-domain",
  "bento-files-application",
  "bento-files-domain",
  "bento-files-infrastructure",
@@ -5089,10 +5120,9 @@ dependencies = [
  "bento-notifications-domain",
  "bento-notifications-infrastructure",
  "bento-platform",
+ "bento-testing",
  "bento-users-application",
- "bento-users-contracts",
  "bento-users-domain",
- "bento-users-infrastructure",
  "futures-util",
  "http-body-util",
  "opentelemetry",

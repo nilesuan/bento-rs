@@ -21,17 +21,23 @@ use time::UtcDateTime;
 
 /// What a project calls each of the packages that its crates name, the
 /// package, and its folder in this repository.
-const NAMED: [(&str, &str, &str); 5] = [
+const NAMED: [(&str, &str, &str); 6] = [
     ("framework", "bento-framework", "framework"),
     ("kernel", "bento-kernel", "shared/kernel"),
     ("platform", "bento-platform", "shared/platform"),
     ("web", "bento-web", "shared/web"),
+    ("testing", "bento-testing", "testing"),
     ("checks", "bento-checks", "xtask"),
 ];
 
-/// The example module, and a use case of its.
+/// The files that a new project has and this repository has not: its `xtask`,
+/// and its program's tests.
+const TEMPLATE: &str = "cargo-bento/template";
+
+/// The example module, a use case of its, and the program's tests of it.
 const EXAMPLE: &str = "modules/orders";
 const GET_ORDER: &str = "modules/orders/application/src/get_order.rs";
+const ITS_TESTS: &str = "server/tests/api/orders.rs";
 
 /// Whether this repository has the file `path`, of what a project is laid out
 /// from. A project that was made from a clone of it may have taken that out,
@@ -53,15 +59,17 @@ struct Project(TempDir);
 impl Project {
     /// A project with the example module, `orders`, where it is here.
     fn new() -> Option<Self> {
-        if !is_here(GET_ORDER) {
+        if !(is_here(GET_ORDER) && is_here(ITS_TESTS)) {
             return None;
         }
-        let project = Self::without_the_example()?;
+        let project = Self::laid_out(true)?;
         copy(
             &workspace_root().join(EXAMPLE),
             &project.path().join(EXAMPLE),
             &as_a_projects,
         );
+        let its_tests = fs::read_to_string(workspace_root().join(ITS_TESTS));
+        project.write(ITS_TESTS, &its_tests.expect("the example's tests"));
         let layers = ["domain", "application", "infrastructure", "api"];
         for (line, below) in [
             (
@@ -83,15 +91,23 @@ impl Project {
 
     /// A project whose one crate, but for its `xtask`, is the program.
     fn without_the_example() -> Option<Self> {
-        const XTASK: &str = "cargo-bento/template/xtask";
-        if !is_here(&format!("{XTASK}/Cargo.toml")) {
+        Self::laid_out(false)
+    }
+
+    /// The program and the `xtask` of a project, whose tests name the
+    /// `example` or not.
+    fn laid_out(example: bool) -> Option<Self> {
+        if !is_here(&format!("{TEMPLATE}/xtask/Cargo.toml")) {
             return None;
         }
         let project = Self(tempfile::tempdir().expect("a folder"));
-        let here = workspace_root();
-        for (from, to) in [("server", "server"), (XTASK, "xtask")] {
-            copy(&here.join(from), &project.path().join(to), &as_a_projects);
-        }
+        let (here, root) = (workspace_root(), project.path());
+        copy(&here.join("server"), &root.join("server"), &as_a_projects);
+        // This repository's program has tests of its own.
+        fs::remove_dir_all(root.join("server/tests")).expect("its tests");
+        copy(&here.join(TEMPLATE), root, &|path, text| {
+            as_a_projects(path, text).map(|text| marked(&text, example))
+        });
         project.write("Cargo.toml", &root_manifest());
         // The program's tests use what Bento gives them, and name none of
         // the crates that this repository's do.
@@ -181,6 +197,22 @@ fn as_a_projects(path: &Path, text: String) -> Option<String> {
     }
     let kept: Vec<&str> = text.lines().filter(|line| !is_ours(line)).collect();
     Some(kept.join("\n") + "\n")
+}
+
+/// A file of the template without the lines that mark what goes with the
+/// example, and without what they mark where the project has no `example`.
+fn marked(text: &str, example: bool) -> String {
+    let mut inside = false;
+    let mut kept = String::new();
+    for line in text.lines() {
+        match line.trim() {
+            "// example:start" => inside = true,
+            "// example:end" => inside = false,
+            _ if inside && !example => {}
+            _ => kept.extend([line, "\n"]),
+        }
+    }
+    kept
 }
 
 /// Whether a line of a manifest names a crate of a module.
@@ -501,11 +533,17 @@ fn the_generators_write_the_first_module_of_a_project() {
     let Some(project) = Project::without_the_example() else {
         return;
     };
-    // Its tests may count no route.
-    project.write("server/tests/api/openapi.rs", "//! The API's document.\n");
+    // Its tests count no route, as this repository's do.
+    let openapi = project.read("server/tests/api/openapi.rs");
+    assert!(!openapi.contains("const "), "{openapi}");
 
     generates(&project);
 
+    // Its table had no row yet, and has the module's in their places.
+    let refusals = project.read("server/tests/api/refusals.rs");
+    let (asks, world) = refusals.split_once("async fn world()").expect("both");
+    assert!(asks.contains("\"menagerie:GetArcticFox\","), "{refusals}");
+    assert!(world.contains("\"<arctic-fox>\","), "{refusals}");
     let manifest = project.read("Cargo.toml");
     let members = manifest.split_once("\n]\n").expect("the members").0;
     assert!(members.contains("\"modules/menagerie/api\","), "{manifest}");

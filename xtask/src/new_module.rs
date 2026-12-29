@@ -117,13 +117,13 @@ warehouse-infrastructure.workspace = true",
     ),
     (
         REFUSALS,
-        At::End(&["async fn new(ask: &Ask) -> Self {", "let ids = vec!["]),
-        r#"            (
-                "<row-id>",
-                id(app
-                    .post_as(&owner, "/api/v1/tiny-widgets", json!({ "name": "First" }))
-                    .await),
-            ),"#,
+        At::End(&["let ids = vec!["]),
+        r#"        (
+            "<row-id>",
+            id(app
+                .post_as(&owner, "/api/v1/tiny-widgets", json!({ "name": "First" }))
+                .await),
+        ),"#,
     ),
 ];
 
@@ -163,6 +163,7 @@ const NOT_MODULES: &[&str] = &[
     "platform",
     "public",
     "server",
+    "testing",
     "web",
     "xtask",
 ];
@@ -850,7 +851,7 @@ mod tests {
         );
         assert!(
             copy.read(REFUSALS)
-                .contains("                \"<graphql:sea-lion>\",\n")
+                .contains("\n            \"<graphql:sea-lion>\",\n")
         );
     }
 

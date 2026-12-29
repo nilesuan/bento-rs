@@ -594,7 +594,7 @@ Renaming is cheap. A field whose use case hashes or checks a password, or sends 
 
 ## 6. End-to-end tests
 
-Add a `patch_as` helper next to `post_as` in `server/tests/api/support.rs`:
+Requests like `post_as` come with `testing::TestApp`, which has none for `PATCH`. Add a `patch_as` helper to the `TestApp` of `server/tests/api/support.rs`, which imports `axum::http::Method` and `serde_json::Value` for it:
 
 ```rust
 pub async fn patch_as(&self, user: &TestUser, uri: &str, body: Value) -> TestResponse {

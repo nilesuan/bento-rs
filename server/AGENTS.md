@@ -9,7 +9,7 @@ src/orders.rs          plugs the orders module in (Module): what it declares, it
 schema.graphql         GraphQL schema snapshot (generated, committed)
 openapi.json           the REST API's OpenAPI document (generated, committed)
 built-ins.json         each module's built-in policies and their revision, and the built-in roles (generated, committed)
-tests/api/             end-to-end REST and GraphQL tests (in-memory adapters)
+tests/api/             end-to-end REST and GraphQL tests (in-memory adapters), with what those of every program share, in testing/ (ADR 0201)
 tests/telemetry.rs     the binary exports over OTLP, configured as a deployment would be, as serve and as work
 tests/telemetry_names.rs  the names that its requests and jobs export are those that docs/product/observability-plan.md promises, both ways (ADR 0110). Have it do what records a new one
 tests/commands.rs      serve and work stop at start where they cannot store files, reach a service they use, or make the email sender they send with; the other commands still run; a listed previous JWT secret is warned of; servers that start at once on a new database all start;
@@ -51,7 +51,7 @@ tests/support/         what the tests that run the binary share: a database of t
 - **A module that keeps users' data gives its `UserEraser`** (`Parts::user_eraser`, [ADR 0042](../docs/adr/0042-erase-a-user-in-every-module.md)). Only `tests/api/erasure.rs` would notice a module that gives none, and only for the data it creates: add yours to it.
 - **A module that records changes gives its `change_records()`** (`Parts::change_records`, [ADR 0047](../docs/adr/0047-one-list-of-every-modules-changes.md)), so that its records are in admins' one list. `tests/api/changes.rs` reads that list: add the module's records to it.
 - **The name in `Service` is written out**, and is more than a label: comments in `src/lib.rs` say what a new one leaves behind.
-- **End-to-end tests** run the whole application with in-memory adapters:
+- **End-to-end tests** run the whole application with in-memory adapters. `TestApp`, in `tests/api/support.rs`, is [`testing`](../testing/src/lib.rs)'s, with what only this repository's tests need besides:
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;
   - `advance(by)` moves the app's clock on, `now()` reads it, and `sweep()` deletes what is past its retention period, and queues the next day's sweep of unused file contents, as the `Sweeper` does;
@@ -60,6 +60,7 @@ tests/support/         what the tests that run the binary share: a database of t
   - requests are not limited, as in a deployment that sets no `APP_RATE_LIMIT_*`: `TestApp::with_request_limits(limits, routes)` sets them, and counts in memory.
 
   A new route or GraphQL field gets a test there, for REST and for GraphQL, and a row in `tests/api/refusals.rs` for each action that it asks for, which checks that a caller whom no policy allows it is refused ([testing](../docs/testing.md#writing-tests)).
+- **A new project gets its end-to-end tests from here**: the files of `cargo-bento/template/server/tests/api/`, and `tests/api/orders.rs` as it is. So `orders.rs` holds the tests that are about the example alone, and uses nothing of `support.rs` that the template's lacks. Nothing here compiles the template's files: change them with those that they stand for.
 - **A route's own limits on requests** are given to `Bento::route_limits` in `src/lib.rs`, by method and route as the router declares it: its requests then count apart, in place of the default, and `tests/api/rate_limits.rs` fails on a limit that names no route ([ADR 0084](../docs/adr/0084-limit-requests-to-every-route.md)).
 - **Every REST route is in the OpenAPI document** ([ADR 0078](../docs/adr/0078-describe-the-rest-api-with-a-generated-openapi-document.md)). A module's `router` returns an `OpenApiRouter`, and registers each route with `.routes(routes!(handler, …))`, from the handler's `#[utoipa::path]`, never with `.route(…)`, which serves a route the document lacks; its wire types derive `ToSchema`, its query structs `IntoParams`. The framework builds the document from the routers that it serves, with `web::ApiConventions`. `tests/api/openapi.rs` sends every operation, and counts the paths, operations and paged lists: change `PATHS`, `OPERATIONS` and `LISTS` with a route.
 - **A module's `revision`**, in its `MODULE_ACCESS`, goes up by one in any pull request that changes a policy that it ships, or, in access's, a built-in role: an older build leaves what a later revision wrote ([ADR 0040](../docs/adr/0040-leave-a-newer-releases-jobs-and-built-ins.md)). The test `built_ins` refuses built-ins that changed under the same revision, a revision that went down, and a policy that moved to a module whose revision is too low. Once they are right, it writes `built-ins.json`, with `UPDATE_SNAPSHOTS=1`. Never edit that file by hand.

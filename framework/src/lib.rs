@@ -107,7 +107,7 @@ pub mod notifications {
 /// and the limits that an [`App`] takes.
 pub mod files {
     pub use files_api::FileLimits;
-    pub use files_domain::{BlobKey, BlobStore, Content, Pieces};
+    pub use files_domain::{BlobKey, BlobStore, Content, Pieces, StoredBlob};
 }
 
 /// What a project may use of the identity module: the port that
