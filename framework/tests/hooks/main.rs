@@ -28,6 +28,7 @@ use framework::{
     notifications::{EmailMessage, Notifier},
 };
 use kernel::{Actor, AppError, ModuleAccess, NewJob, TimeDelta};
+use platform::crypto::EncryptedColumn;
 use serde_json::json;
 use utoipa_axum::router::OpenApiRouter;
 
@@ -374,6 +375,23 @@ impl Module for Named {
     }
 }
 
+/// A module that would encrypt a column of another schema's.
+struct Encrypting;
+
+impl Module for Encrypting {
+    type Query = NoFields;
+    type Mutation = NoFields;
+
+    fn manifest(&self) -> Manifest {
+        const BOOK: EncryptedColumn = EncryptedColumn::new("loans_archive.loans", "book");
+        Manifest::new("loans").encrypted(&[BOOK])
+    }
+
+    async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
+        Ok(Parts::new(OpenApiRouter::new(), NoFields(), NoFields()))
+    }
+}
+
 /// Each module nests the type of the program's list one deeper, and rustc
 /// gives up at 128. So nothing else may nest with it, such as the futures
 /// that look for a GraphQL field.
@@ -434,6 +452,7 @@ async fn a_name_that_cannot_be_used_stops_the_start() {
         .module(Named("loans", "loans"))
         .module(Named("loans", "loans"));
     let of_another = a_program().module(Named("loans", "lending"));
+    let anothers_table = a_program().module(Encrypting);
 
     for (program, reason) in [
         called(""),
@@ -448,6 +467,11 @@ async fn a_name_that_cannot_be_used_stops_the_start() {
         (
             of_another.build(),
             "the loans module declares the actions of lending: ".to_owned(),
+        ),
+        (
+            anothers_table.build(),
+            "the loans module encrypts loans_archive.loans.book, which is not in its own schema: "
+                .to_owned(),
         ),
     ] {
         let err = try_start(&program, &[]).await.err();

@@ -6,15 +6,48 @@ use notifications_domain::{
     Backlog, Claim, DeliveryHold, Email, EmailAddress, Message, Notification, NotificationError,
     NotificationId, NotificationRepository, NotificationStatus, Subject,
 };
-use platform::database::{Database, PgTimestamp};
+use platform::{
+    crypto::{EncryptedColumn, ModuleKeys, Opener, Tie, Unopened},
+    database::{Database, PgTimestamp},
+};
 use sqlx::{Postgres, postgres::PgArguments, query::Query};
 use uuid::Uuid;
+
+/// An email's body, while it waits to be sent: it may hold a link with a
+/// token in it. Tied to the address that it goes to, or whoever can write to
+/// the database would have it sent to one of their own; and to the subject,
+/// so that nobody puts another text over it.
+const BODY: EncryptedColumn = EncryptedColumn::new("notifications.notifications", "encrypted_body")
+    .in_place_of("body")
+    .tied_to(&["recipient", "subject"]);
+
+/// What [`BODY`] is tied to, as the row holds it.
+fn ties<'v>(recipient: &'v str, subject: Option<&'v str>) -> [Tie<'v>; 2] {
+    [
+        ("recipient", Some(recipient.as_bytes())),
+        ("subject", subject.map(str::as_bytes)),
+    ]
+}
+
+/// The channel of an email whose text is readable, as it is while
+/// `APP_ENCRYPTION` is `both` or `off`, and in a row of a release that knew
+/// of nothing else.
+const EMAIL: &str = "email";
+
+/// The channel of an email whose text is encrypted alone. A release from
+/// before ADR 0180 would find no text in it, and send it without one. It
+/// leaves an email on a channel that it does not know for one that does.
+const ENCRYPTED_EMAIL: &str = "encrypted_email";
+
+/// The columns that the module encrypts.
+pub const ENCRYPTED: &[EncryptedColumn] = &[BODY];
 
 /// [`NotificationRepository`] backed by the `notifications.notifications`
 /// table.
 #[derive(Debug, Clone)]
 pub struct PgNotificationRepository {
     db: Database,
+    keys: ModuleKeys,
 }
 
 impl PgNotificationRepository {
@@ -26,16 +59,25 @@ impl PgNotificationRepository {
     /// that a try has time for it.
     pub const ANSWERS_WITHIN: Duration = Duration::from_millis(8_500);
 
-    pub fn new(db: impl Into<Database>) -> Self {
-        Self { db: db.into() }
+    /// The outbox in `db`, whose emails `keys` encrypt: the module's own,
+    /// for the columns of [`ENCRYPTED`].
+    pub fn new(db: impl Into<Database>, keys: ModuleKeys) -> Self {
+        Self {
+            db: db.into(),
+            keys,
+        }
     }
 
     /// Runs `save`, one statement, and returns how many rows it changed.
     async fn save(&self, save: Query<'_, Postgres, PgArguments>) -> Result<u64, AppError> {
         answer(async {
-            let mut tx = self.db.writer().begin_with(BEGIN_SAVE).await?;
-            let saved = save.execute(&mut *tx).await?;
-            tx.commit().await?;
+            let writer = self.db.writer();
+            let mut tx = writer
+                .begin_with(BEGIN_SAVE)
+                .await
+                .map_err(AppError::internal)?;
+            let saved = save.execute(&mut *tx).await.map_err(AppError::internal)?;
+            tx.commit().await.map_err(AppError::internal)?;
             Ok(saved.rows_affected())
         })
         .await
@@ -74,16 +116,13 @@ const BEGIN_COUNT: &str = "BEGIN READ ONLY; \
 /// [`PgNotificationRepository::ANSWERS_WITHIN`], as when a failover leaves
 /// its connection silent. Waiting on would take the try's own time, and end
 /// it as a failed one.
-async fn answer<T>(asked: impl Future<Output = Result<T, sqlx::Error>>) -> Result<T, AppError> {
+async fn answer<T>(asked: impl Future<Output = Result<T, AppError>>) -> Result<T, AppError> {
     let limit = PgNotificationRepository::ANSWERS_WITHIN;
-    tokio::time::timeout(limit, asked)
-        .await
-        .map_err(|_| {
-            AppError::internal(format!(
-                "the outbox's database did not answer within {limit:?}"
-            ))
-        })?
-        .map_err(AppError::internal)
+    tokio::time::timeout(limit, asked).await.map_err(|_| {
+        AppError::internal(format!(
+            "the outbox's database did not answer within {limit:?}"
+        ))
+    })?
 }
 
 /// The table's columns, in [`NotificationRow`] order. A macro so queries
@@ -91,7 +130,7 @@ async fn answer<T>(asked: impl Future<Output = Result<T, sqlx::Error>>) -> Resul
 macro_rules! columns {
     () => {
         "id, channel, recipient, subject, body, status, attempts, last_error, \
-         created_at, next_attempt_at, sent_at, account_id"
+         created_at, next_attempt_at, sent_at, account_id, encrypted_body, key_version"
     };
 }
 
@@ -111,22 +150,55 @@ struct NotificationRow {
     next_attempt_at: Timestamp,
     sent_at: Option<PgTimestamp>,
     account_id: Option<Uuid>,
+    encrypted_body: Option<Vec<u8>>,
+    key_version: Option<i32>,
+}
+
+/// Why a row does not make a notification. It holds nothing from the row.
+enum Unreadable {
+    /// It never will: the row is corrupt, or was changed.
+    Corrupt(String),
+    /// Not as things are. It may with another `APP_ENCRYPTION`, or once a
+    /// lost key is back.
+    ForNow(AppError),
+}
+
+impl From<Unopened> for Unreadable {
+    fn from(unopened: Unopened) -> Self {
+        if unopened.is_for_good() {
+            Self::Corrupt(unopened.to_string())
+        } else {
+            Self::ForNow(unopened.into())
+        }
+    }
 }
 
 impl NotificationRow {
     /// Rows are validated on the way in, and a subject is read as any
     /// release may have stored it, so a row that does not parse is corrupt,
-    /// or was written by a later build. The error names the field,
-    /// and holds nothing from the row.
-    fn into_notification(self) -> Result<Notification, String> {
-        let corrupt = |field: &str| format!("invalid {field}");
+    /// or was written by a later build. So is one whose body `keys` do not
+    /// open. The error names the field, and holds nothing from the row.
+    fn into_notification(self, keys: &Opener) -> Result<Notification, Unreadable> {
+        let corrupt = |field: &str| Unreadable::Corrupt(format!("invalid {field}"));
         let message = match self.channel.as_str() {
-            "email" => Message::Email(Email::new(
-                EmailAddress::parse(&self.recipient).map_err(|_| corrupt("recipient"))?,
-                Subject::from_stored(self.subject.as_deref().unwrap_or_default())
-                    .map_err(|_| corrupt("subject"))?,
-                self.body,
-            )),
+            EMAIL | ENCRYPTED_EMAIL => {
+                let to = EmailAddress::parse(&self.recipient).map_err(|_| corrupt("recipient"))?;
+                let subject = Subject::from_stored(self.subject.as_deref().unwrap_or_default())
+                    .map_err(|_| corrupt("subject"))?;
+                let ties = ties(&self.recipient, self.subject.as_deref());
+                let row = keys.row(self.id, self.key_version).tied_to(&ties);
+                let body = row.open_in_place(&BODY, self.encrypted_body.as_deref(), &self.body)?;
+                let body = body.ok_or_else(|| match self.key_version {
+                    // An email without a text, from while such emails counted.
+                    None | Some(0) => Unreadable::ForNow(AppError::internal(format!(
+                        "the email {} has no text, and none that was encrypted, which does not \
+                         count while APP_ENCRYPTION is on",
+                        self.id
+                    ))),
+                    Some(_) => corrupt("body"),
+                })?;
+                Message::Email(Email::new(to, subject, body))
+            }
             _ => return Err(corrupt("channel")),
         };
         let status = match self.status.as_str() {
@@ -165,15 +237,25 @@ fn attempts(notification: &Notification) -> Result<i32, AppError> {
 impl NotificationRepository for PgNotificationRepository {
     async fn insert(&self, notification: &Notification) -> Result<(), AppError> {
         let Message::Email(email) = notification.message();
+        let ties = ties(email.to().as_str(), Some(email.subject().as_str()));
+        let key = self.keys.to_write().await?;
+        let row = key.row(notification.id().as_uuid()).tied_to(&ties);
+        let body = row.seal_in_place(&BODY, email.body())?;
+        let channel = if body.readable == email.body() {
+            EMAIL
+        } else {
+            ENCRYPTED_EMAIL
+        };
         sqlx::query(concat!(
             "INSERT INTO notifications.notifications (",
             columns!(),
-            ") VALUES ($1, 'email', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)"
+            ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"
         ))
         .bind(notification.id().as_uuid())
+        .bind(channel)
         .bind(email.to().as_str())
         .bind(email.subject().as_str())
-        .bind(email.body())
+        .bind(body.readable)
         .bind(status_name(notification.status()))
         .bind(attempts(notification)?)
         .bind(notification.last_error())
@@ -181,6 +263,8 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(PgTimestamp::from(notification.next_attempt_at()))
         .bind(notification.sent_at().map(PgTimestamp::from))
         .bind(notification.account_id())
+        .bind(body.sealed)
+        .bind(row.version())
         .execute(self.db.writer())
         .await
         .map_err(AppError::internal)?;
@@ -200,7 +284,7 @@ impl NotificationRepository for PgNotificationRepository {
             "WITH due AS ( \
                  SELECT id AS due_id FROM notifications.notifications \
                  WHERE id = $1 AND status = 'pending' AND next_attempt_at <= $2 \
-                   AND channel = 'email' \
+                   AND channel IN ('email', 'encrypted_email') \
                  FOR UPDATE SKIP LOCKED \
              ) \
              UPDATE notifications.notifications SET next_attempt_at = $3 \
@@ -214,28 +298,52 @@ impl NotificationRepository for PgNotificationRepository {
         // Why it is not due, if it is not.
         let look = sqlx::query_as::<_, (String, PgTimestamp)>(
             "SELECT status, next_attempt_at FROM notifications.notifications \
-             WHERE id = $1 AND channel = 'email'",
+             WHERE id = $1 AND channel IN ('email', 'encrypted_email')",
         )
         .bind(id.as_uuid());
-        let (row, found) = answer(async {
-            let mut tx = self.db.writer().begin_with(BEGIN_CLAIM).await?;
-            let row = claim.fetch_optional(&mut *tx).await?;
-            let found = match row {
-                Some(_) => None,
-                None => look.fetch_optional(&mut *tx).await?,
+        let (claimed, found) = answer(async {
+            let writer = self.db.writer();
+            let mut tx = writer
+                .begin_with(BEGIN_CLAIM)
+                .await
+                .map_err(AppError::internal)?;
+            let row = claim
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(AppError::internal)?;
+            let answered = match row {
+                // Before the claim is saved: without the key, or while the
+                // body does not count as things are, nobody holds the email.
+                // It waits for an instance that reads it.
+                Some(row) => {
+                    let keys = self.keys.to_read_on(&mut tx, [row.key_version]).await?;
+                    let read = match row.into_notification(&keys) {
+                        Err(Unreadable::ForNow(error)) => return Err(error),
+                        Err(Unreadable::Corrupt(reason)) => Err(reason),
+                        Ok(notification) => Ok(notification),
+                    };
+                    (Some(read), None)
+                }
+                None => {
+                    let found = look
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(AppError::internal)?;
+                    (None, found)
+                }
             };
-            tx.commit().await?;
-            Ok((row, found))
+            tx.commit().await.map_err(AppError::internal)?;
+            Ok(answered)
         })
         .await?;
-        let Some(row) = row else {
+        let Some(claimed) = claimed else {
             return Ok(match found {
                 Some((status, at)) if status == "pending" => Claim::NotBefore(at.into()),
                 Some((status, _)) if status == "failed" => Claim::GivenUp,
                 _ => Claim::Settled,
             });
         };
-        match row.into_notification() {
+        match claimed {
             Ok(notification) => Ok(Claim::Due(notification)),
             Err(err) => {
                 // Given up on, with the reason, so that it does not come
@@ -249,7 +357,8 @@ impl NotificationRepository for PgNotificationRepository {
                 );
                 let give_up = sqlx::query(
                     "UPDATE notifications.notifications \
-                     SET status = 'failed', last_error = $2, body = '' \
+                     SET status = 'failed', last_error = $2, body = '', \
+                         encrypted_body = NULL, key_version = NULL, channel = 'email' \
                      WHERE id = $1 AND status = 'pending' AND next_attempt_at = $3 \
                        AND next_attempt_at > clock_timestamp()",
                 )
@@ -275,7 +384,8 @@ impl NotificationRepository for PgNotificationRepository {
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "WITH overdue AS ( \
                  SELECT id AS overdue_id FROM notifications.notifications \
-                 WHERE status = 'pending' AND next_attempt_at <= $1 AND channel = 'email' \
+                 WHERE status = 'pending' AND next_attempt_at <= $1 \
+                   AND channel IN ('email', 'encrypted_email') \
                    AND $2 - next_attempt_at >= next_attempt_at - created_at \
                  ORDER BY next_attempt_at, id \
                  LIMIT $3 \
@@ -318,12 +428,19 @@ impl NotificationRepository for PgNotificationRepository {
         lease_until: Timestamp,
         now: Timestamp,
     ) -> Result<bool, AppError> {
-        // The body too: the domain drops it once nothing will send it again.
-        let Message::Email(email) = notification.message();
+        // The domain drops the body once nothing will send it again. Until
+        // then it does not change, and is not encrypted once more. Without
+        // one, the row needs no version of the key, and no channel that a
+        // release from before does not know: it erases what it finds of an
+        // address.
+        let settled = notification.status() != NotificationStatus::Pending;
         let save = sqlx::query(
             "UPDATE notifications.notifications \
              SET status = $2, attempts = $3, last_error = $4, next_attempt_at = $5, sent_at = $6, \
-                 body = $9 \
+                 body = CASE WHEN $9 THEN '' ELSE body END, \
+                 encrypted_body = CASE WHEN $9 THEN NULL ELSE encrypted_body END, \
+                 key_version = CASE WHEN $9 THEN NULL ELSE key_version END, \
+                 channel = CASE WHEN $9 THEN 'email' ELSE channel END \
              WHERE id = $1 AND status = 'pending' AND next_attempt_at = $7 \
                AND next_attempt_at > GREATEST($8, clock_timestamp())",
         )
@@ -335,7 +452,7 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(notification.sent_at().map(PgTimestamp::from))
         .bind(PgTimestamp::from(lease_until))
         .bind(PgTimestamp::from(now))
-        .bind(email.body());
+        .bind(settled);
         Ok(self.save(save).await? == 1)
     }
 
@@ -362,8 +479,15 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(PgTimestamp::from(now))
         .bind(PgTimestamp::from(lease_until - send));
         let held = answer(async {
-            let mut held = self.db.writer().begin_with(BEGIN_HOLD).await?;
-            let claimed = claimed.fetch_optional(&mut *held).await?;
+            let writer = self.db.writer();
+            let mut held = writer
+                .begin_with(BEGIN_HOLD)
+                .await
+                .map_err(AppError::internal)?;
+            let claimed = claimed
+                .fetch_optional(&mut *held)
+                .await
+                .map_err(AppError::internal)?;
             Ok(claimed.map(|_| held))
         })
         .await?;
@@ -380,7 +504,7 @@ impl NotificationRepository for PgNotificationRepository {
         // emails have an address.
         let result = sqlx::query(
             "DELETE FROM notifications.notifications \
-             WHERE channel = 'email' \
+             WHERE channel IN ('email', 'encrypted_email') \
                AND (account_id = $3 \
                     OR (account_id IS NULL AND lower(recipient) = lower($1) AND created_at <= $2))",
         )
@@ -429,7 +553,7 @@ impl NotificationRepository for PgNotificationRepository {
         let count = sqlx::query_as::<_, (i64, Option<PgTimestamp>)>(
             "SELECT count(*), min(created_at) FROM ( \
                  SELECT created_at FROM notifications.notifications \
-                 WHERE status = 'pending' AND channel = 'email' \
+                 WHERE status = 'pending' AND channel IN ('email', 'encrypted_email') \
                  ORDER BY next_attempt_at \
                  LIMIT 100000 \
              ) AS pending",

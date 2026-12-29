@@ -1,4 +1,4 @@
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc, time::Duration};
 
 use access_application::{AccessGrantsService, AccessPorts, AccessUseCases, PolicyAuthorizer};
 use access_domain::{
@@ -51,6 +51,7 @@ use notifications_infrastructure::{
 use platform::{
     cache::{Cache, MemoryCache, RedisCache, Unchecked},
     config::{AttemptLimitsConfig, AuthConfig, Config},
+    crypto::{Encryption, ModuleKeys},
     database::Database,
     environment::Environment,
     resources::Resources,
@@ -183,7 +184,8 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
         Manifest::new("notifications")
             .always_on()
             .jobs(notifications_domain::jobs::JOBS)
-            .migrations(&notifications_infrastructure::MIGRATOR),
+            .migrations(&notifications_infrastructure::MIGRATOR)
+            .encrypted(notifications_infrastructure::ENCRYPTED),
         Manifest::new("access")
             .always_on()
             .access(access_domain::authorization::MODULE_ACCESS)
@@ -209,7 +211,8 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
 pub(crate) const FILES: &str = "files";
 
 /// What the modules take from the configuration, and from the command
-/// that runs them. Not `Debug`: it may hold the JWT secret.
+/// that runs them. Not `Debug`: it may hold the JWT secret, and the root
+/// key.
 #[derive(Clone)]
 pub struct Settings {
     /// Who keeps the accounts.
@@ -234,6 +237,9 @@ pub struct Settings {
     /// How long a dead job waits for an admin before it is forgotten,
     /// unless its kind is never swept.
     pub dead_job_retention: TimeDelta,
+    /// Whether the modules encrypt the columns that they list, and the root
+    /// keys that lock their keys.
+    pub encryption: Encryption,
     /// Where the project's own modules, and what it answers in the
     /// framework's place, read their settings.
     pub environment: Environment,
@@ -399,6 +405,7 @@ impl Settings {
                 config.workers.job_concurrency,
             ),
             dead_job_retention: retention(config.jobs.dead_retention),
+            encryption: Encryption::new(&config.encryption)?,
             environment: Environment::process(),
             off: OffModules::default(),
         })
@@ -406,8 +413,9 @@ impl Settings {
 
     /// For tests and demos: this server keeps the accounts, and signs
     /// tokens with a secret that is public, with the default limits on
-    /// attempts, and lets no app in. Every module is on, and the project's
-    /// find no setting of theirs set. Never use it to serve real users.
+    /// attempts, and lets no app in. What it encrypts, only this process
+    /// can open. Every module is on, and the project's find no setting of
+    /// theirs set. Never use it to serve real users.
     pub fn for_tests() -> Self {
         let jwt_secret = "a public secret, for tests and demos only";
         Self {
@@ -430,6 +438,7 @@ impl Settings {
             // would wait for a clock that only the test moves.
             emails_at_once: NonZeroU32::new(16).expect("not zero"),
             dead_job_retention: TimeDelta::days(90),
+            encryption: Encryption::for_tests(),
             environment: Environment::default(),
             off: OffModules::default(),
         }
@@ -578,8 +587,13 @@ impl Default for InMemory {
     }
 }
 
-/// What one of the project's modules keeps its data in, and its cache.
-type Stores = (Option<Database>, Arc<dyn Cache>);
+/// What one of the project's modules keeps its data in, the key that
+/// encrypts some of it, and the module's cache.
+struct Stores {
+    database: Option<Database>,
+    keys: Option<ModuleKeys>,
+    cache: Arc<dyn Cache>,
+}
 
 impl Program {
     /// Production wiring: each module's Postgres stores on its database,
@@ -589,8 +603,10 @@ impl Program {
     /// with the recommended settings, `email` to send email, `blobs` to
     /// keep file contents, which it may lack only where the files module is
     /// off and never ran, and `job_queue` for jobs to wait in (dead jobs
-    /// stay in the jobs module's database). Installs the built-in roles and
-    /// policies once every module is built, so the migrations must have run.
+    /// stay in the jobs module's database). Each module that encrypts
+    /// something gets a key of its own, made if its database holds none.
+    /// Installs the built-in roles and policies once every module is built,
+    /// so the migrations must have run.
     pub async fn postgres(
         &self,
         resources: &Resources,
@@ -602,6 +618,21 @@ impl Program {
     ) -> anyhow::Result<Modules> {
         let database =
             |module: &str| -> anyhow::Result<Database> { Ok(resources.module(module)?.database) };
+        self.check()?;
+        let mut keys = BTreeMap::new();
+        for manifest in self.manifests() {
+            let (module, columns) = (manifest.name, manifest.encrypted);
+            // One that is off and never ran has no table to keep a key in.
+            if !columns.is_empty() && settings.off.is_built(module) {
+                let started =
+                    ModuleKeys::start(module, database(module)?, columns, &settings.encryption);
+                keys.insert(module, started.await?);
+            }
+        }
+        let own_keys = |module: &str| {
+            let listed = keys.get(module).cloned();
+            listed.with_context(|| format!("the {module} module lists no encrypted column"))
+        };
         let access = PgAccessStore::new(database("access")?);
         let features = PgFeatureStore::new(database("features")?);
         let users = PgUserRepository::new(database("users")?);
@@ -625,7 +656,10 @@ impl Program {
             blobs,
             features: Arc::new(features.clone()),
             feature_changes: Arc::new(features),
-            notifications: Arc::new(PgNotificationRepository::new(database("notifications")?)),
+            notifications: Arc::new(PgNotificationRepository::new(
+                database("notifications")?,
+                own_keys("notifications")?,
+            )),
             email,
             policies: Arc::new(access.clone()),
             roles: Arc::new(access.clone()),
@@ -655,8 +689,12 @@ impl Program {
             job_keys: Arc::new(PgUniqueKeys::new(database("jobs")?)),
         };
         let stores = |module: &str| -> anyhow::Result<Stores> {
-            let module = resources.module(module)?;
-            Ok((Some(module.database), module.cache))
+            let resources = resources.module(module)?;
+            Ok(Stores {
+                database: Some(resources.database),
+                keys: keys.get(module).cloned(),
+                cache: resources.cache,
+            })
         };
         self.wire(adapters, &stores, settings, clock).await
     }
@@ -732,8 +770,13 @@ impl Program {
             job_changes: Arc::new(dead_jobs),
             job_keys: Arc::new(InMemoryUniqueKeys::default()),
         };
-        let stores =
-            |_: &str| -> anyhow::Result<Stores> { Ok((None, Arc::new(MemoryCache::default()))) };
+        let stores = |_: &str| -> anyhow::Result<Stores> {
+            Ok(Stores {
+                database: None,
+                keys: None,
+                cache: Arc::new(MemoryCache::default()),
+            })
+        };
         self.wire(adapters, &stores, &settings, clock).await
     }
 
@@ -1015,10 +1058,15 @@ impl Program {
 
         // The project's modules, each with what the ones above offer.
         let hosts = |module: &'static str| -> anyhow::Result<Host> {
-            let (database, cache) = stores(module)?;
+            let Stores {
+                database,
+                keys,
+                cache,
+            } = stores(module)?;
             let on = off.is_on(module);
             Ok(Host {
                 database,
+                keys,
                 cache,
                 authorizer: authorizer.clone(),
                 features: features_of(module),
@@ -1049,7 +1097,7 @@ impl Program {
         erasers.extend(project.erasers);
         for (module, _) in self.migrations() {
             if !off.is_built(module)
-                && let (Some(database), _) = stores(module)?
+                && let Some(database) = stores(module)?.database
             {
                 erasers.push((module, not_built(module, database)));
             }
@@ -1533,6 +1581,53 @@ mod tests {
             assert!(err.contains(why), "{err}");
             assert!(!err.contains(key), "{err}");
         }
+    }
+
+    /// Without its root key, or with one that could not replace itself
+    /// later, a server would lose what it encrypts.
+    #[test]
+    fn a_root_key_that_will_not_do_stops_the_server_unshown() {
+        let (secret, short) = ("secret".repeat(6), "hunter2");
+        let with_comma = format!("{},{}", "hunter2".repeat(5), "token".repeat(7));
+        let with_blank = format!("{}\n", "hunter2".repeat(5));
+        let good = "hunter2".repeat(5);
+
+        for (key, previous, why) in [
+            (
+                "",
+                "",
+                "missing required environment variable APP_ENCRYPTION_KEY",
+            ),
+            (short, "", "APP_ENCRYPTION_KEY must be at least 32 bytes"),
+            (&with_comma, "", "APP_ENCRYPTION_KEY has a comma in it"),
+            (
+                &with_blank,
+                "",
+                "APP_ENCRYPTION_KEY has a comma in it, or a blank",
+            ),
+            (
+                &good,
+                &format!("{good},{short}"),
+                "number 2 of APP_ENCRYPTION_PREVIOUS_KEYS",
+            ),
+        ] {
+            let refused = settings_of(&[
+                ("AUTH_JWT_SECRET", &secret),
+                ("APP_ENCRYPTION_KEY", key),
+                ("APP_ENCRYPTION_PREVIOUS_KEYS", previous),
+            ]);
+            let said = refused.err().map(|err| format!("{err:#}"));
+
+            let said = said.unwrap_or_default();
+            assert!(said.contains(why), "{said}");
+            assert!(!said.contains("hunter2"), "{said}");
+        }
+        let off = settings_of(&[
+            ("AUTH_JWT_SECRET", &secret),
+            ("APP_ENCRYPTION", "off"),
+            ("APP_ENCRYPTION_KEY", ""),
+        ]);
+        off.expect("nothing to lock, as far as the settings tell");
     }
 
     /// The modules, in memory, of an environment that holds `vars`.
