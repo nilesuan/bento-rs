@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-22
 - Amends [0037](0037-what-the-api-promises-its-clients.md)
+- Amended by [0170](0170-turn-apis-and-modules-on-with-switches.md): `GET /api/openapi.json` leaves out the modules that are off, and `server/openapi.json` describes them all
 
 ## Context
 

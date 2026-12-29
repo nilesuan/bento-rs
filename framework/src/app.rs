@@ -51,12 +51,17 @@ pub struct App {
     pub request_timeout: Duration,
     /// Where callers' addresses come from.
     pub client_ip: ClientIp,
-    /// How large an upload may be, and how many run at once.
-    pub files: FileLimits,
+    /// How large an upload may be, and how many run at once. `None` where the
+    /// files module is off: its routes are then not there.
+    pub files: Option<FileLimits>,
     /// The origins whose web apps may call the API from a browser
     /// (`APP_CORS_ALLOWED_ORIGINS`), exactly as browsers send them. Empty,
     /// CORS is off.
     pub cors_allowed_origins: Vec<HeaderValue>,
+    /// Whether GraphQL is served at all (`APP_GRAPHQL`). Off, `/graphql`
+    /// answers 404 `request.unknown_route`, as a path no route has, and the
+    /// two below do nothing.
+    pub graphql: bool,
     /// Whether `GET /graphql` serves GraphiQL (`APP_GRAPHIQL`). Off, it
     /// answers 405, and `Allow` names `POST` alone.
     pub graphiql: bool,
@@ -84,15 +89,16 @@ pub struct App {
 impl App {
     /// The whole HTTP surface:
     ///
-    /// - every module's REST routes under `/api/v1/...`
+    /// - the REST routes under `/api/v1/...` of every module that is on
     /// - `GET /oauth/authorize`, the page where a person lets an app into
     ///   their account, and `GET /.well-known/oauth-authorization-server`,
     ///   which leads apps to it ([`identity_api::oauth_router`]), only where
     ///   the settings let apps in (`AUTH_CONNECTED_APPS`)
     /// - `GET /api/openapi.json`, their OpenAPI document ([`openapi`]), to
     ///   anyone, only with `openapi` on
-    /// - `POST /graphql` (queries and mutations), and `GET /graphql`
-    ///   (GraphiQL, [`graphiql::page`]) only with `graphiql` on
+    /// - `POST /graphql` (queries and mutations) only with `graphql` on, and
+    ///   `GET /graphql` (GraphiQL, [`graphiql::page`]) only with `graphiql`
+    ///   on too
     /// - `GET /health/live` and `GET /health/ready` (probes)
     ///
     /// Every request is traced and measured (`observability.rs`), then goes
@@ -125,15 +131,8 @@ impl App {
     /// so that the peer's address is known.
     pub fn router(self) -> Router {
         let outermost = self.modules.outermost.clone();
-        let schema = build_schema(&self.modules, self.introspection);
         let answers = LargeAnswers::default();
         let cors = cors(self.cors_allowed_origins);
-        // Off, the route takes only POST, so `GET /graphql` answers 405.
-        let graphql_route = if self.graphiql {
-            get(graphiql::page).post(graphql)
-        } else {
-            post(graphql)
-        };
 
         // The REST routes and their document, from the same routers.
         let (mut rest, document) =
@@ -146,13 +145,21 @@ impl App {
                 get(move || async move { openapi::serve(document) }),
             );
         }
+        // Off, the same: nothing builds the schema.
+        if self.graphql {
+            let schema = build_schema(&self.modules, self.introspection);
+            // Without GraphiQL, the route takes only POST, so `GET /graphql`
+            // answers 405.
+            let route = if self.graphiql {
+                get(graphiql::page).post(graphql)
+            } else {
+                post(graphql)
+            };
+            rest = rest.route(GRAPHQL_PATH, route.with_state((schema, answers.clone())));
+        }
 
         let router = rest
             .merge(identity_api::oauth_router(self.modules.identity.clone()))
-            .route(
-                GRAPHQL_PATH,
-                graphql_route.with_state((schema, answers.clone())),
-            )
             // Inside the limits on requests, so that a request past one
             // asks no cache about its caller's window, and opens none.
             .route_layer(middleware::from_fn(read_your_writes::follow_writes))

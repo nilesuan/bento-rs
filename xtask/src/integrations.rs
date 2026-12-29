@@ -145,6 +145,7 @@ pub const INTEGRATIONS: &[Integration] = &[
             "server/tests/support/",
             "shared/platform/src/config.rs",
             "shared/platform/src/resources.rs",
+            "shared/platform/src/switches.rs",
             "shared/platform/src/telemetry.rs",
         ],
         follows_code: false,
@@ -2671,7 +2672,9 @@ pub fn select(
         // package, such as a service's settings, all of them.
         let reached: BTreeSet<&str> = match owner {
             Owner::Code(name) => affected::reached_from(packages, BTreeSet::from([name])),
-            Owner::Instructions(name) | Owner::Tests(name) => BTreeSet::from([name]),
+            Owner::Instructions(name) | Owner::Switches(name) | Owner::Tests(name) => {
+                BTreeSet::from([name])
+            }
             Owner::Everything | Owner::Image | Owner::Fuzzing | Owner::Nothing => packages
                 .iter()
                 .map(|package| package.name.as_str())
@@ -3158,6 +3161,7 @@ mod tests {
             "server/src/main.rs",
             "server/tests/support/database.rs",
             "shared/platform/src/config.rs",
+            "shared/platform/src/switches.rs",
         ] {
             let selection = changing(&[path]);
             assert_eq!(names(&selection), ["binary"], "{path}");
@@ -3182,6 +3186,10 @@ mod tests {
             "a bridge translates between modules: its tests need no service"
         );
         assert!(changing(&["framework/src/bridges.rs"]).names.is_empty());
+        assert!(
+            changing(&["app.toml"]).names.is_empty(),
+            "the test that reads the project's switches needs no service"
+        );
         assert!(
             !changing(&["modules/users/domain/src/user.rs"])
                 .names

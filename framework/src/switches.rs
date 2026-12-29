@@ -1,0 +1,206 @@
+//! What the switches of [`platform::switches`] mean for a program's modules
+//! (ADR 0170).
+//!
+//! While a module is off, its API, its features and what it seeds are not
+//! there. Whether anything else of it is depends on whether it ever ran on
+//! its database ([`Off`]), which only that database knows: so a start asks it
+//! first, and then builds what is left.
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use anyhow::{Context as _, bail, ensure};
+use kernel::{Actor, AppError, ErasedUser, Feature, FeatureFlags, UserEraser};
+use platform::{
+    database::{self, Database},
+    resources::Resources,
+    switches::{Runs, SwitchError, Switches, module_variable},
+};
+
+use crate::{Program, invoked_as::invoked_as};
+
+/// What there is of a module that is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Off {
+    /// Nothing: it never ran on its database. It is not built, so it needs
+    /// none of its settings, and no schema is made for it. A module without
+    /// migrations keeps nothing there, so it counts as one that never ran.
+    NeverRan,
+    /// What it kept from when it ran, and what looks after that. Its tables
+    /// are still migrated, its jobs still run, what it keeps for a while
+    /// only is still deleted, and so is the data of a user who is deleted.
+    /// The records of its changes stay in the admins' list, and its policies
+    /// as they were.
+    RanBefore,
+}
+
+/// The modules that are off, each with what there is of it. The others are
+/// on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OffModules(BTreeMap<&'static str, Off>);
+
+impl OffModules {
+    /// The same, and `module` off too.
+    pub fn and(mut self, module: &'static str, off: Off) -> Self {
+        self.0.insert(module, off);
+        self
+    }
+
+    /// Whether `module` is on.
+    pub fn is_on(&self, module: &str) -> bool {
+        !self.0.contains_key(module)
+    }
+
+    /// Whether anything of `module` is built: it is on, or ran before.
+    pub(crate) fn is_built(&self, module: &str) -> bool {
+        self.0.get(module) != Some(&Off::NeverRan)
+    }
+
+    /// Those that are off and `off`, by name.
+    pub(crate) fn that(&self, off: Off) -> impl Iterator<Item = &'static str> {
+        let modules = self.0.iter().filter(move |(_, is)| **is == off);
+        modules.map(|(module, _)| *module)
+    }
+}
+
+impl Program {
+    /// Which of the program's APIs and modules are on, as the environment
+    /// and the file of switches say. Every command goes by them, `migrate`
+    /// and `routes` too.
+    pub(crate) fn switches(&self) -> Result<Switches, SwitchError> {
+        Switches::from_env(self.runs())
+    }
+
+    /// Each module, with when it runs, for [`Switches::from_lookup`].
+    pub fn runs(&self) -> Vec<(&'static str, Runs)> {
+        let manifests = self.manifests().into_iter();
+        manifests
+            .map(|manifest| (manifest.name, manifest.runs))
+            .collect()
+    }
+
+    /// The modules that `switches` turns off, each as its database says it
+    /// ran there or did not. Reaches the databases of those alone.
+    pub(crate) async fn off(
+        &self,
+        switches: &Switches,
+        resources: &Resources,
+    ) -> anyhow::Result<OffModules> {
+        let mut off = OffModules::default();
+        for manifest in self.manifests() {
+            let module = manifest.name;
+            if switches.module(module) {
+                continue;
+            }
+            let ran = manifest.migrations.is_some() && has_run(module, resources).await?;
+            off = off.and(module, if ran { Off::RanBefore } else { Off::NeverRan });
+        }
+        Ok(off)
+    }
+
+    /// Fails while a module that is on has no tables, as where `migrate` ran
+    /// with it off: its API would answer each request with an internal
+    /// error.
+    pub(crate) async fn check_migrated(
+        &self,
+        off: &OffModules,
+        resources: &Resources,
+    ) -> anyhow::Result<()> {
+        let mut missing = Vec::new();
+        for (module, _) in self.migrations() {
+            if off.is_on(module) && !has_run(module, resources).await? {
+                missing.push(module);
+            }
+        }
+        ensure!(
+            missing.is_empty(),
+            "the database has no tables of {}, and this command does not make them \
+             (DATABASE_RUN_MIGRATIONS=false): run `{} migrate` first, with the same switches",
+            missing.join(", "),
+            invoked_as()
+        );
+        Ok(())
+    }
+
+    /// Fails where `off` names a module that always runs, or that the
+    /// program does not have: no [`Switches`] do.
+    pub(crate) fn check_off(&self, off: &OffModules) -> anyhow::Result<()> {
+        let runs = self.runs();
+        for module in off.0.keys() {
+            match runs.iter().find(|(name, _)| name == module) {
+                None => bail!("the program has no module called {module} to turn off"),
+                Some((_, Runs::Always)) => bail!("the {module} module always runs"),
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn has_run(module: &str, resources: &Resources) -> anyhow::Result<bool> {
+    database::has_migrated(resources.module(module)?.database.writer(), module)
+        .await
+        .with_context(|| format!("asking the {module} module's database whether it ran there"))
+}
+
+/// What stands in for the eraser of `module`, which is off and never ran on
+/// `database`.
+pub(crate) fn not_built(module: &'static str, database: Database) -> Arc<dyn UserEraser> {
+    Arc::new(NotBuilt { module, database })
+}
+
+/// Several modules that are off, each with the variable that turns it on,
+/// for an error.
+pub(crate) fn turned_on_by(modules: &[&str]) -> String {
+    let named: Vec<String> = modules
+        .iter()
+        .map(|module| format!("{module} ({})", module_variable(module)))
+        .collect();
+    named.join(", ")
+}
+
+/// The features of a module that is off, for the jobs that it still runs:
+/// each is off, whatever its rollout says, which counts again once the module
+/// is on.
+pub(crate) struct FeaturesOff;
+
+#[async_trait::async_trait]
+impl FeatureFlags for FeaturesOff {
+    async fn is_on(&self, _: &Actor, _: Feature) -> bool {
+        false
+    }
+
+    async fn is_on_for_anyone(&self, _: Feature) -> bool {
+        false
+    }
+}
+
+/// Stands in for what would erase a deleted user's data in a module that is
+/// off and, as this process started, had never run on its database.
+///
+/// Another process may turn the module on while this one runs, as where a
+/// worker lacks the switch that the server has. This one would then erase the
+/// user everywhere but there, and nothing would say so. It fails instead, and
+/// the job that erases the user is tried again, then waits for an admin:
+/// started again, this process finds the module's tables, and erases them.
+struct NotBuilt {
+    module: &'static str,
+    database: Database,
+}
+
+#[async_trait::async_trait]
+impl UserEraser for NotBuilt {
+    async fn erase_user(&self, _: &ErasedUser) -> Result<(), AppError> {
+        let module = self.module;
+        if !database::has_migrated(self.database.writer(), module)
+            .await
+            .map_err(AppError::internal)?
+        {
+            return Ok(());
+        }
+        Err(AppError::internal(format!(
+            "the {module} module has run since this process started without it: start this \
+             process again, with {} as the other processes have it",
+            module_variable(module)
+        )))
+    }
+}

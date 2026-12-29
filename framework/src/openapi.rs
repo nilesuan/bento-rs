@@ -24,13 +24,18 @@ use crate::{Modules, app::MAX_BODY_BYTES};
 /// Where the document is served, to anyone, as GraphQL's schema is.
 pub const OPENAPI_PATH: &str = "/api/openapi.json";
 
-/// Every module's REST routes, each with its entry in the document. `files`
-/// limits uploads, and `request_timeout` is how long a request may take.
+/// The REST routes of every module that is on, each with its entry in the
+/// document. `files` limits uploads and downloads, and `request_timeout` is
+/// how long a request may take.
 pub(crate) fn rest(
     modules: &Modules,
-    files: FileLimits,
+    files: Option<FileLimits>,
     request_timeout: Duration,
 ) -> OpenApiRouter {
+    let files = match (modules.files.clone(), files) {
+        (Some(files), Some(limits)) => files_api::router(files, limits, request_timeout),
+        _ => OpenApiRouter::new(),
+    };
     let own = OpenApiRouter::with_openapi(root(&modules.service))
         .merge(identity_api::router(
             modules.identity.clone(),
@@ -39,19 +44,16 @@ pub(crate) fn rest(
         .merge(users_api::router(modules.users.clone()))
         .merge(access_api::router(modules.access.clone()))
         .merge(audit_api::router(modules.audit.clone()))
-        .merge(files_api::router(
-            modules.files.clone(),
-            files,
-            request_timeout,
-        ))
+        .merge(files)
         .merge(features_api::router(modules.features.clone()))
         .merge(jobs_api::router(modules.jobs.clone()));
     let project = modules.plugged.routes.iter().cloned();
     project.fold(own, OpenApiRouter::merge)
 }
 
-/// The OpenAPI document of every REST route under `/api/v1`, as
-/// `GET /api/openapi.json` serves it and `server/openapi.json` holds it.
+/// The OpenAPI document of every REST route under `/api/v1`, but for those
+/// of a module that is off, as `GET /api/openapi.json` serves it and
+/// `server/openapi.json` holds it, of every module.
 /// `/graphql`, the probes, the page where a person lets an app in with what
 /// leads apps to it ([`identity_api::oauth_router`]), and the document
 /// itself are not in it.
@@ -62,7 +64,7 @@ pub fn openapi(modules: &Modules) -> OpenApi {
         max_uploads: NonZeroUsize::MIN,
         max_downloads: NonZeroUsize::MIN,
     };
-    finish(rest(modules, files, Duration::ZERO).into_openapi())
+    finish(rest(modules, Some(files), Duration::ZERO).into_openapi())
 }
 
 /// The document of the modules' routes, with what every route shares.

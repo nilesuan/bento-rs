@@ -227,7 +227,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | INFO | `stopping with connections still open`, when some are, `APP_REQUEST_TIMEOUT_SECS` and 10 seconds after `bento serve` stopped accepting connections, or 5 seconds after its last request ended, if that is later: their clients still take their answers, or leave them ([ADR 0147](../adr/0147-close-a-connection-whose-client-takes-nothing.md)) | `connections` (a count) | [serve.rs] |
 | WARN | `could not send the last traces` (or `metrics`, `logs`) | `error` | [telemetry.rs] |
 
-Startup and shutdown events are in [commands.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`. The table does not hold every event: for the others, such as some of what the RabbitMQ and SQS adapters log, read the code.
+Startup and shutdown events are in [commands.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `the APIs and modules that are on, beside those that always are`, with `on`, which names each and what turned it on (`APP_GRAPHQL`, or the file, such as `/app.toml`); `this module is off, and ran before: …`, with `module` and, for files, the `storage` that a deleted user's files are deleted from, both since #439 ([switches](../architecture.md#switches)); `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`. The table does not hold every event: for the others, such as some of what the RabbitMQ and SQS adapters log, read the code.
 
 ### What is not measured
 

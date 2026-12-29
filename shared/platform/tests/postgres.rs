@@ -13,6 +13,8 @@
 //! `migration_status`: it says where each migration stands, by the module's
 //! history alone, which it neither changes nor makes, while another process
 //! migrates too; and `migrate` fails on just the states said to stop it.
+//! About `has_migrated`: it finds a module's history, whatever the login may
+//! do in the module's schema.
 //! Ignored by default, like the contracts' Postgres runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
@@ -27,8 +29,8 @@ use std::{
 
 use kernel::{CursorKey as _, PageRequest, TimeAndId, Timestamp};
 use platform::database::{
-    MIGRATION_LOCK, MigrationError, MigrationState, MigrationStatus, PgTimestamp, migrate,
-    migration_status, push_page,
+    MIGRATION_LOCK, MigrationError, MigrationState, MigrationStatus, PgTimestamp, has_migrated,
+    migrate, migration_status, push_page,
 };
 use sqlx::{
     PgConnection, PgPool, QueryBuilder, Row as _, SqlSafeStr as _,
@@ -918,6 +920,44 @@ mod postgres {
         let history = table(&mut connection, "billing._sqlx_migrations").await;
         assert_eq!(history, None, "it made the history");
         assert_eq!(table(&mut connection, "migrated").await, None);
+    }
+
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_module_has_migrated_once_its_own_schema_holds_its_history(pool: PgPool) {
+        // A login that may use nothing of the test's.
+        let options = (*pool.connect_options()).clone();
+        let outsider =
+            PgPoolOptions::new().connect_lazy_with(options.options([("role", "pg_monitor")]));
+        let billing = async || {
+            let [owner, outsider] = [&pool, &outsider].map(|pool| has_migrated(pool, "billing"));
+            (owner.await.unwrap(), outsider.await.unwrap())
+        };
+
+        // Another module's history, and the schema's name inside another's.
+        sqlx::raw_sql(
+            "CREATE SCHEMA orders; CREATE TABLE orders._sqlx_migrations ();
+             CREATE SCHEMA billing_old; CREATE TABLE billing_old._sqlx_migrations ()",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(billing().await, (false, false));
+        sqlx::raw_sql("CREATE SCHEMA billing; CREATE TABLE billing.invoices ()")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(billing().await, (false, false), "its history is not there");
+        sqlx::raw_sql("CREATE TABLE billing._sqlx_migrations ()")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(billing().await, (true, true));
+        let used = sqlx::raw_sql("SELECT FROM billing._sqlx_migrations")
+            .execute(&outsider)
+            .await;
+        assert!(used.is_err(), "the outsider may use the module's schema");
     }
 
     #[sqlx::test]

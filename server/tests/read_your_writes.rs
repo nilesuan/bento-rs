@@ -111,7 +111,7 @@ mod postgres {
                 .postgres(
                     &resources,
                     Arc::new(InMemoryMailbox::default()),
-                    Arc::new(InMemoryBlobStore::default()),
+                    Some(Arc::new(InMemoryBlobStore::default())),
                     Arc::new(InMemoryJobQueue::default()),
                     &Settings::for_tests(),
                     Arc::new(SystemClock),
@@ -130,12 +130,13 @@ mod postgres {
                 health: Health::default(),
                 request_timeout: Duration::from_secs(30),
                 client_ip: ClientIp::Peer,
-                files: FileLimits {
+                files: Some(FileLimits {
                     max_bytes: 1024 * 1024,
                     max_uploads: NonZeroUsize::MIN,
                     max_downloads: NonZeroUsize::MIN,
-                },
+                }),
                 cors_allowed_origins: Vec::new(),
+                graphql: true,
                 graphiql: false,
                 introspection: false,
                 openapi: false,

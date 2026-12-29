@@ -3,7 +3,7 @@ use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use access_application::{AccessGrantsService, AccessPorts, AccessUseCases, PolicyAuthorizer};
 use access_domain::{
     ChangeLog as AccessChangeLog, GrantRepository, GroupRepository, PolicyRepository, PolicySource,
-    RoleRepository,
+    RoleRepository, authorization,
 };
 use access_infrastructure::{InMemoryAccessStore, PgAccessStore};
 use anyhow::Context;
@@ -79,6 +79,7 @@ use crate::{
     jobs::{Handlers, TracedJobs},
     module::{Host, Manifest, Plugged},
     program::Outermost,
+    switches::{FeaturesOff, Off, OffModules, not_built},
 };
 
 /// A step of the erasure, stopped once it has run for `budget`: one that
@@ -133,7 +134,8 @@ fn bounded_erasure(
 #[derive(Clone)]
 pub struct Modules {
     pub users: UsersUseCases,
-    pub files: FilesUseCases,
+    /// `None` while the module is off, whether or not it ran before.
+    pub files: Option<FilesUseCases>,
     pub features: FeaturesUseCases,
     pub notifications: NotificationsUseCases,
     pub access: AccessUseCases,
@@ -159,36 +161,51 @@ pub struct Modules {
 /// their migrations run. A module's name is its schema, and what its own
 /// settings start with: `FILES_DATABASE_URL`, `FILES_CACHE_URL`. The audit
 /// module keeps nothing, so it has neither.
+///
+/// What not every project uses is off until it is turned on (ADR 0170).
 pub(crate) fn own_manifests() -> Vec<Manifest> {
     vec![
         Manifest::new("users")
+            .always_on()
             .access(users_domain::authorization::MODULE_ACCESS)
             .jobs(users_domain::jobs::JOBS)
             .migrations(&users_infrastructure::MIGRATOR),
-        Manifest::new("files")
+        Manifest::new(FILES)
+            .off_until_turned_on()
             .access(files_domain::authorization::MODULE_ACCESS)
             .jobs(files_domain::jobs::JOBS)
             .migrations(&files_infrastructure::MIGRATOR),
         Manifest::new("features")
+            .always_on()
             .access(features_domain::authorization::MODULE_ACCESS)
             .migrations(&features_infrastructure::MIGRATOR),
         Manifest::new("notifications")
+            .always_on()
             .jobs(notifications_domain::jobs::JOBS)
             .migrations(&notifications_infrastructure::MIGRATOR),
         Manifest::new("access")
+            .always_on()
             .access(access_domain::authorization::MODULE_ACCESS)
             .migrations(&access_infrastructure::MIGRATOR),
         Manifest::new("identity")
+            .always_on()
             .access(identity_domain::authorization::MODULE_ACCESS)
             .features(identity_domain::features::FEATURES)
             .jobs(identity_domain::jobs::JOBS)
             .migrations(&identity_infrastructure::MIGRATOR),
         Manifest::new("jobs")
+            .always_on()
             .access(jobs_domain::authorization::MODULE_ACCESS)
             .migrations(&jobs_infrastructure::MIGRATOR),
-        Manifest::new("audit").access(audit_domain::authorization::MODULE_ACCESS),
+        Manifest::new("audit")
+            .always_on()
+            .access(audit_domain::authorization::MODULE_ACCESS),
     ]
 }
+
+/// The name of the files module, the only one of the framework's own that
+/// has a switch.
+pub(crate) const FILES: &str = "files";
 
 /// What the modules take from the configuration, and from the command
 /// that runs them. Not `Debug`: it may hold the JWT secret.
@@ -219,6 +236,8 @@ pub struct Settings {
     /// Where the project's own modules, and what it answers in the
     /// framework's place, read their settings.
     pub environment: Environment,
+    /// The modules that are off (ADR 0170). None are, unless it says so.
+    pub off: OffModules,
 }
 
 /// Who keeps the accounts, and signs the tokens that callers send
@@ -380,13 +399,14 @@ impl Settings {
             ),
             dead_job_retention: retention(config.jobs.dead_retention),
             environment: Environment::process(),
+            off: OffModules::default(),
         })
     }
 
     /// For tests and demos: this server keeps the accounts, and signs
     /// tokens with a secret that is public, with the default limits on
-    /// attempts, and lets no app in. The project's modules find no setting
-    /// of theirs set. Never use it to serve real users.
+    /// attempts, and lets no app in. Every module is on, and the project's
+    /// find no setting of theirs set. Never use it to serve real users.
     pub fn for_tests() -> Self {
         let jwt_secret = "a public secret, for tests and demos only";
         Self {
@@ -410,6 +430,7 @@ impl Settings {
             emails_at_once: NonZeroU32::new(16).expect("not zero"),
             dead_job_retention: TimeDelta::days(90),
             environment: Environment::default(),
+            off: OffModules::default(),
         }
     }
 
@@ -461,6 +482,15 @@ impl Settings {
         }
     }
 
+    /// The same settings, with `module` off, which never ran on its database
+    /// or ran there before.
+    pub fn without(self, module: &'static str, off: Off) -> Self {
+        Self {
+            off: self.off.and(module, off),
+            ..self
+        }
+    }
+
     /// The same settings, for a process that answers no requests, and so
     /// checks no tokens: it starts while the identity provider cannot be
     /// reached.
@@ -479,7 +509,8 @@ struct Adapters {
     user_erasures: Arc<dyn UserErasures>,
     files: Arc<dyn FileRepository>,
     file_changes: Arc<dyn FileChangeLog>,
-    blobs: Arc<dyn BlobStore>,
+    /// `None` only where the files module is not built.
+    blobs: Option<Arc<dyn BlobStore>>,
     features: Arc<dyn FeatureStore>,
     feature_changes: Arc<dyn FeatureChangeLog>,
     notifications: Arc<dyn NotificationRepository>,
@@ -555,14 +586,15 @@ impl Program {
     /// counts of attempts, on the identity module's cache server, or in
     /// memory without one; Argon2
     /// with the recommended settings, `email` to send email, `blobs` to
-    /// keep file contents and `job_queue` for jobs to wait in (dead jobs
+    /// keep file contents, which it may lack only where the files module is
+    /// off and never ran, and `job_queue` for jobs to wait in (dead jobs
     /// stay in the jobs module's database). Installs the built-in roles and
     /// policies once every module is built, so the migrations must have run.
     pub async fn postgres(
         &self,
         resources: &Resources,
         email: Arc<dyn EmailSender>,
-        blobs: Arc<dyn BlobStore>,
+        blobs: Option<Arc<dyn BlobStore>>,
         job_queue: Arc<dyn JobQueue>,
         settings: &Settings,
         clock: Arc<dyn Clock>,
@@ -572,7 +604,7 @@ impl Program {
         let access = PgAccessStore::new(database("access")?);
         let features = PgFeatureStore::new(database("features")?);
         let users = PgUserRepository::new(database("users")?);
-        let files = PgFileRepository::new(database("files")?);
+        let files = PgFileRepository::new(database(FILES)?);
         let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
         let identity = database("identity")?;
         let identity_cache = resources.module("identity")?.cache_server;
@@ -668,7 +700,7 @@ impl Program {
             user_erasures: Arc::new(users),
             files: Arc::new(files.clone()),
             file_changes: Arc::new(files),
-            blobs,
+            blobs: Some(blobs),
             features: Arc::new(features.clone()),
             feature_changes: Arc::new(features),
             notifications: Arc::new(InMemoryNotificationRepository::default()),
@@ -705,7 +737,7 @@ impl Program {
     }
 
     /// Wires the framework's modules, then builds the project's. `stores`
-    /// says what each of those keeps its data in.
+    /// says what a module keeps its data in.
     async fn wire(
         &self,
         adapters: Adapters,
@@ -713,7 +745,10 @@ impl Program {
         settings: &Settings,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Modules> {
+        let off = &settings.off;
         self.check()?;
+        self.check_off(off)?;
+        graphql::check_fields(&self.project.fields())?;
 
         // Modules never depend on each other: where one needs another, a
         // bridge (crate::bridges) answers its port with the other's contract.
@@ -742,7 +777,7 @@ impl Program {
                 )),
                 clock: clock.clone(),
             },
-            self.catalog()?,
+            self.catalog_without(off)?,
         );
         let authorizer = access.authorizer.clone();
 
@@ -755,7 +790,7 @@ impl Program {
             adapters.dead_jobs,
             adapters.job_changes,
             adapters.job_keys,
-            self.job_catalog()?,
+            self.job_catalog_without(off)?,
             clock.clone(),
             settings.dead_job_retention,
         );
@@ -781,7 +816,7 @@ impl Program {
             authorizer.clone(),
             adapters.features,
             adapters.feature_changes,
-            self.feature_catalog()?,
+            self.feature_catalog_without(off)?,
             clock.clone(),
         );
         features.flags = Arc::new(CountedFlags::new(features.flags));
@@ -814,15 +849,22 @@ impl Program {
             Arc::new(UserRegistryService::new(users.register_user.clone()));
 
         // files: records and contents, each behind its own port; contents
-        // are removed by a job.
-        let files = FilesUseCases::new(
-            authorizer.clone(),
-            adapters.files,
-            adapters.file_changes,
-            adapters.blobs,
-            queue.clone(),
-            clock.clone(),
-        );
+        // are removed by a job, while the module is off too.
+        let files = if off.is_built(FILES) {
+            let blobs = adapters
+                .blobs
+                .context("the files module runs, and was given no store for its contents")?;
+            Some(FilesUseCases::new(
+                authorizer.clone(),
+                adapters.files,
+                adapters.file_changes,
+                blobs,
+                queue.clone(),
+                clock.clone(),
+            ))
+        } else {
+            None
+        };
 
         // identity: its accounts are the users module's users, its emails
         // go to the notifications module's outbox, and a deleted service
@@ -949,22 +991,28 @@ impl Program {
         // The project's modules, each with what the ones above offer.
         let hosts = |module: &'static str| -> anyhow::Result<Host> {
             let (database, cache) = stores(module)?;
+            let on = off.is_on(module);
             Ok(Host {
                 database,
                 cache,
                 authorizer: authorizer.clone(),
-                features: features.flags.clone(),
+                features: if on {
+                    features.flags.clone()
+                } else {
+                    Arc::new(FeaturesOff)
+                },
                 jobs: queue.clone(),
                 clock: clock.clone(),
                 users: user_directory.clone(),
                 notifier: notifier.clone(),
                 web_url: settings.web_url.clone(),
+                on,
                 environment: settings.environment.clone(),
                 contracts: Vec::new(),
+                off: Vec::new(),
             })
         };
-        let (plugged, project) = self.project.build(&hosts).await?;
-        graphql::check_fields(&project.fields)?;
+        let (plugged, project) = self.project.build(&hosts, off).await?;
 
         // A deleted user's data is erased by every module that holds some,
         // in this order: identity first, so that their tokens stop before
@@ -974,10 +1022,15 @@ impl Program {
             ("identity", identity_eraser),
             ("access", access_grants),
             ("features", features.user_eraser()),
-            ("files", files.user_eraser()),
-            ("notifications", notifications.user_eraser()),
         ];
+        erasers.extend(files.iter().map(|files| (FILES, files.user_eraser())));
+        erasers.push(("notifications", notifications.user_eraser()));
         erasers.extend(project.erasers);
+        for module in off.that(Off::NeverRan) {
+            if let (Some(database), _) = stores(module)? {
+                erasers.push((module, not_built(module, database)));
+            }
+        }
         // Each step, the users module's own included, gets a share of a try.
         let (own, erasers) = bounded_erasure(
             users.own_steps(),
@@ -985,7 +1038,9 @@ impl Program {
             users_domain::jobs::ERASE_USER_DATA.timeout(),
         )?;
         let mut job_handlers = Handlers::default();
-        job_handlers.add(files.job_handlers())?;
+        if let Some(files) = &files {
+            job_handlers.add(files.job_handlers())?;
+        }
         job_handlers.add(identity_jobs)?;
         job_handlers.add(users.job_handlers(own, erasers))?;
         job_handlers.add_at_most(settings.emails_at_once, notifications.job_handlers())?;
@@ -1005,8 +1060,8 @@ impl Program {
             ("features", features.change_records()),
             ("users", users.change_records()),
             ("jobs", jobs.change_records()),
-            ("files", files.change_records()),
         ];
+        changes.extend(files.iter().map(|files| (FILES, files.change_records())));
         changes.extend(
             identity
                 .change_records()
@@ -1017,11 +1072,11 @@ impl Program {
 
         // Last, once nothing above can stop the start any more: the release
         // that serves meanwhile goes by the same roles and policies.
-        install_built_ins(&access).await?;
+        install_built_ins(&access, &self.policies_not_built(off)).await?;
 
         Ok(Modules {
             users,
-            files,
+            files: files.filter(|_| off.is_on(FILES)),
             features,
             notifications,
             access,
@@ -1035,6 +1090,22 @@ impl Program {
             service: self.service(),
             outermost: self.hooks.router.clone(),
         })
+    }
+
+    /// The built-in policies, by URN, of the modules that are off and never
+    /// ran, their retired ones too. One may be stored all the same: a module
+    /// without migrations ran and nothing tells, or another process runs it.
+    fn policies_not_built(&self, off: &OffModules) -> Vec<String> {
+        let manifests = self.manifests().into_iter();
+        manifests
+            .filter(|manifest| !off.is_built(manifest.name))
+            .filter_map(|manifest| manifest.access)
+            .flat_map(|access| {
+                let shipped = access.policies.iter().map(|policy| policy.name);
+                shipped.chain(access.retired_policies.iter().copied())
+            })
+            .map(authorization::policy)
+            .collect()
     }
 
     /// What writes the emails that verify an address and reset a password:
@@ -1060,13 +1131,15 @@ impl Program {
 }
 
 /// Brings the stored built-in roles and policies in step with the code, and
-/// logs what that changed, and what it left as it is.
-async fn install_built_ins(access: &AccessUseCases) -> anyhow::Result<()> {
-    let installed = access
+/// logs what that changed, and what it left as it is, but for the policies in
+/// `not_built`, whose modules are off.
+async fn install_built_ins(access: &AccessUseCases, not_built: &[String]) -> anyhow::Result<()> {
+    let mut installed = access
         .install_built_ins
         .execute()
         .await
         .context("installing the built-in roles and policies")?;
+    installed.unknown.retain(|urn| !not_built.contains(urn));
     if !installed.is_empty() {
         tracing::info!(
             created = ?installed.created,
@@ -1098,7 +1171,8 @@ async fn install_built_ins(access: &AccessUseCases) -> anyhow::Result<()> {
         tracing::warn!(
             stale = ?installed.stale,
             "stored policies name actions, resources or keys that no module declares any \
-             more, so a statement in them may never apply: fix or delete them"
+             more, so a statement in them may never apply: fix or delete them, unless they \
+             are for a module that is off here"
         );
     }
     for (role, policy) in &installed.unattached {
@@ -1269,6 +1343,23 @@ mod tests {
         Module, NoFields, Parts,
         testing::{config, program},
     };
+
+    /// The start warns of a stored policy that no module ships any more.
+    /// Those of a module that is off are its own, wherever they come from.
+    #[test]
+    fn the_policies_of_a_module_that_is_not_built_are_not_unknown() {
+        let program = program().build();
+        let not_built = |off| program.policies_not_built(&OffModules::default().and(FILES, off));
+        let shipped = files_domain::authorization::MODULE_ACCESS.policies;
+        let shipped: Vec<String> = shipped
+            .iter()
+            .map(|policy| format!("urn:bento::access:policy/{}", policy.name))
+            .collect();
+
+        assert!(!shipped.is_empty());
+        assert_eq!(not_built(Off::NeverRan), shipped);
+        assert!(not_built(Off::RanBefore).is_empty(), "the build ships them");
+    }
 
     /// A step of the erasure that never returns.
     struct Stalled;

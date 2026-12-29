@@ -1197,6 +1197,22 @@ pub async fn migration_status(
     Ok(statuses)
 }
 
+/// Whether `module` has ever migrated this database: whether its history,
+/// `<module>._sqlx_migrations`, is there. It reads Postgres's catalogs, so
+/// it answers a login that may use nothing in the module's schema, too.
+pub async fn has_migrated(pool: &PgPool, module: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT FROM pg_catalog.pg_class AS history
+             JOIN pg_catalog.pg_namespace AS schema ON schema.oid = history.relnamespace
+             WHERE schema.nspname = $1 AND history.relname = '_sqlx_migrations'
+         )",
+    )
+    .bind(module)
+    .fetch_one(pool)
+    .await
+}
+
 /// A cheap round trip, used by the readiness probe.
 pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1").execute(pool).await.map(drop)

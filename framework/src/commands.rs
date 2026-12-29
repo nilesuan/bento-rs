@@ -13,9 +13,9 @@
 //! - `migrate` applies pending migrations and exits.
 //! - `migrations` lists each module's migrations, and which have run. It
 //!   only reads, and fails where `migrate` would refuse what it finds.
-//! - `routes` lists the REST routes and the GraphQL fields. It reads no
-//!   configuration but the settings of the project's own modules, and
-//!   reaches nothing.
+//! - `routes` lists the REST routes and the GraphQL fields of what is on.
+//!   It reads no configuration but the switches and the settings of the
+//!   project's own modules, and reaches nothing.
 //! - `grant-role <user-id> <role>` gives a user a role, such as the first
 //!   `admin`. The person reads their id with their own token, from
 //!   `GET /api/v1/users/me`.
@@ -29,6 +29,9 @@
 //! - `seed` fills an empty development database with an admin, some
 //!   customers and what the project's modules add ([`seed()`]).
 //!   `SEED_PASSWORD` is the password of each account.
+//!
+//! Each goes by the switches (`switches.rs`): `migrate` makes no table for a
+//! module that is off and never ran.
 //!
 //! The wiring lives in `modules.rs`, so that tests build the same app. This
 //! file reads configuration, builds the adapters that it chooses
@@ -59,20 +62,25 @@ use notifications_infrastructure::{
     SesEmailSender, SesSettings, SmtpEmailSender,
 };
 use platform::{
-    config::{AuthConfig, Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
+    config::{
+        AuthConfig, Config, ConfigError, FileStorage, FilesConfig, JobQueueConfig, MailProvider,
+        MailTransport,
+    },
     database,
     environment::Environment,
     resources::{Opening, Resources},
+    switches::Switches,
     telemetry::{self, LogOutput},
 };
 use tokio::{net::TcpListener, runtime::Runtime, sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
 use crate::{
-    App, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, InMemory, Modules, Program,
-    RequestCounters, RequestLimits, SetRollout, Settings, Sweeper, Worker, check_attempt_script,
-    check_eviction_policy, check_request_script, check_revocation_reads, check_revocation_script,
-    invoked_as::invoked_as, report_backlogs, report_pools, routes, seed,
+    App, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, InMemory, Modules, Off,
+    OffModules, Program, RequestCounters, RequestLimits, SetRollout, Settings, Sweeper, Worker,
+    check_attempt_script, check_eviction_policy, check_request_script, check_revocation_reads,
+    check_revocation_script, invoked_as::invoked_as, modules::FILES, report_backlogs, report_pools,
+    routes, seed,
 };
 
 enum Command {
@@ -148,6 +156,12 @@ impl Command {
             Self::Serve => config.workers.with_server,
             _ => false,
         }
+    }
+
+    /// Whether it writes files, or deletes them: `serve`, which takes uploads,
+    /// and `work`, whose jobs delete contents.
+    fn stores_files(&self) -> bool {
+        matches!(self, Self::Serve | Self::Work)
     }
 
     /// Whether it uses the list of revoked access tokens: `serve`, which
@@ -236,20 +250,51 @@ fn user_id(text: &str) -> anyhow::Result<Uuid> {
     )
 }
 
+/// What a start goes by, but the switches, which `routes` needs alone.
+struct Configured {
+    switches: Switches,
+    config: Config,
+    /// The files module's settings, where it is on.
+    files: Option<FilesConfig>,
+}
+
+impl Configured {
+    /// Reads the settings of what `switches` turn on, through `lookup`, as
+    /// [`Config::from_lookup`] does.
+    fn from_lookup(
+        program: &Program,
+        switches: Switches,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        let (name, modules) = (program.service().name, program.module_names());
+        let files = switches.module(FILES);
+        Ok(Self {
+            switches,
+            config: Config::from_lookup(name, &modules, &lookup)?,
+            files: files
+                .then(|| FilesConfig::from_lookup(&lookup))
+                .transpose()?,
+        })
+    }
+}
+
 /// Does what the command line asks of `program`.
 pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
     let command = Command::from_args()?;
     program.check()?;
     // A missing .env is fine: deployments set real environment variables.
     dotenvy::dotenv().ok();
-    // Before the configuration, which it does not need.
+    let reading = "reading configuration";
+    let switches = program.switches().context(reading)?;
+    // Before the rest of the configuration, which it does not need.
     if matches!(command, Command::Routes) {
-        return list_routes(program);
+        return list_routes(program, &switches);
     }
 
     let service = program.service();
-    let config =
-        Config::from_env(service.name, &program.module_names()).context("reading configuration")?;
+    let from_env = |name: &str| std::env::var(name).ok();
+    let configured = Configured::from_lookup(program, switches, from_env).context(reading)?;
+    let config = &configured.config;
 
     // It comes first because telemetry's exporters connect with rustls too.
     choose_crypto_provider();
@@ -269,8 +314,12 @@ pub(crate) fn run(program: &Program) -> anyhow::Result<()> {
         commit = service.commit.unwrap_or("unknown"),
         "starting"
     );
+    tracing::info!(
+        on = said_on(&configured.switches),
+        "the APIs and modules that are on, beside those that always are"
+    );
     let runtime = runtime()?;
-    let result = runtime.block_on(run_with(program, command, &config));
+    let result = runtime.block_on(run_with(program, command, &configured));
     drop(runtime);
     drop(telemetry);
     result
@@ -286,6 +335,18 @@ pub(crate) fn choose_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
+/// What has a switch and is on, each with what said so, for the log: where a
+/// variable that was misspelt shows, since nothing can tell one from another
+/// program's.
+fn said_on(switches: &Switches) -> String {
+    let on = switches.on();
+    let on: Vec<String> = on.map(|(name, by)| format!("{name} ({by})")).collect();
+    if on.is_empty() {
+        return "none".to_owned();
+    }
+    on.join(", ")
+}
+
 /// The runtime that every command does its work on.
 fn runtime() -> anyhow::Result<Runtime> {
     tokio::runtime::Builder::new_multi_thread()
@@ -294,14 +355,25 @@ fn runtime() -> anyhow::Result<Runtime> {
         .context("starting the async runtime")
 }
 
-async fn run_with(program: &Program, command: Command, config: &Config) -> anyhow::Result<()> {
+async fn run_with(
+    program: &Program,
+    command: Command,
+    configured: &Configured,
+) -> anyhow::Result<()> {
+    let Configured {
+        config,
+        switches,
+        files,
+    } = configured;
     // Only `serve` serves GraphQL: the other commands run whatever
     // APP_GRAPHIQL says.
     if matches!(command, Command::Serve) {
-        config.check_graphiql()?;
+        config.check_graphiql(switches.graphql())?;
     }
-    if matches!(command, Command::Serve | Command::Work) && program.hooks.blob_store.is_none() {
-        check_file_storage(config)?;
+    if command.stores_files()
+        && let Some(files) = files
+    {
+        check_file_storage(program, files)?;
     }
     // Before it migrates a database that it could not fill.
     if matches!(command, Command::Seed) {
@@ -316,16 +388,19 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
     let resources = Resources::connect(config, migrates, opening)
         .await
         .context("connecting to the databases")?;
+    let off = program.off(switches, &resources).await?;
 
     if migrates {
         // Each module's migrations run on its database: the central one,
         // unless the module has one of its own.
-        for (module, migrator) in program.migrations() {
+        for (module, migrator) in program.migrations_without(&off) {
             database::migrate(resources.module(module)?.database.writer(), &[migrator])
                 .await
                 .with_context(|| format!("running the {module} module's migrations"))?;
         }
         tracing::info!("migrations applied");
+    } else if matches!(command, Command::Serve | Command::Work) {
+        program.check_migrated(&off, &resources).await?;
     }
     // Before readiness can say yes, and before any request: a flood that
     // keeps the cores busy leaves no time to open them later (ADR 0136).
@@ -379,10 +454,10 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
     match &command {
         // Done by now: the one above, the other in `run`.
         Command::Migrate | Command::Routes => Ok(()),
-        Command::Migrations => list_migrations(program, &resources).await,
+        Command::Migrations => list_migrations(program, &off, &resources).await,
         Command::GrantRole { user, role } => {
             grant_role(
-                &modules(program, config, &resources, &command).await?,
+                &modules(program, configured, off, &resources, &command).await?,
                 *user,
                 role,
             )
@@ -390,7 +465,7 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
         }
         Command::AttachPolicy { role, policy } => {
             attach_policy(
-                &modules(program, config, &resources, &command).await?,
+                &modules(program, configured, off, &resources, &command).await?,
                 role,
                 policy,
             )
@@ -398,20 +473,20 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
         }
         Command::DetachPolicy { role, policy } => {
             detach_policy(
-                &modules(program, config, &resources, &command).await?,
+                &modules(program, configured, off, &resources, &command).await?,
                 role,
                 policy,
             )
             .await
         }
         Command::DeadJobs(call) => {
-            let modules = modules(program, config, &resources, &command).await?;
+            let modules = modules(program, configured, off, &resources, &command).await?;
             let answer = call.run(&modules.jobs, config.http.request_timeout).await;
             print!("{}", answer.map_err(Failure)?);
             Ok(())
         }
         Command::SetRollout(call) => {
-            let modules = modules(program, config, &resources, &command).await?;
+            let modules = modules(program, configured, off, &resources, &command).await?;
             let answer = call
                 .run(&modules.features, config.http.request_timeout)
                 .await;
@@ -419,7 +494,7 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
             Ok(())
         }
         Command::Seed => {
-            let modules = modules(program, config, &resources, &command).await?;
+            let modules = modules(program, configured, off, &resources, &command).await?;
             let seeded = seed(&modules, seed_password(config)?).await;
             // The jobs of the emails that its sign-ups queued.
             modules.queue.settled().await;
@@ -431,39 +506,61 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
             // range, or a cache server that refuses to count requests, stop
             // `serve` before its workers, or anything else, start.
             let request_limits = request_limits(program, config, &resources).await?;
-            let modules = modules(program, config, &resources, &command).await?;
-            let served = serve(modules, Arc::new(resources), config, request_limits).await;
+            let modules = modules(program, configured, off, &resources, &command).await?;
+            let served = serve(modules, Arc::new(resources), configured, request_limits).await;
             if let Some(keeping) = keeping {
                 keeping.abort();
             }
             served
         }
         Command::Work => {
-            let modules = modules(program, config, &resources, &command).await?;
+            let modules = modules(program, configured, off, &resources, &command).await?;
             work(&modules, Arc::new(resources), config).await
         }
     }
 }
 
-/// The modules, wired to their databases and caches, and to the configured
-/// mail transport, file storage and job queue. Installs the built-in roles
-/// and policies once they are built. Reaches the identity provider and the
-/// job queue, and makes the configured email sender, only for a `command`
-/// that uses them, so that `work` and the commands that repair access run
-/// while a service that they do not use is down, and those commands while
-/// the sender would refuse a mail setting.
+/// The modules that are on, and what there is of those that are `off`, wired
+/// to their databases and caches, and to the configured mail transport, file
+/// storage and job queue. Installs the built-in roles and policies once they
+/// are built. Reaches the identity provider and the job queue, and makes the
+/// configured email sender, only for a `command` that uses them, so that
+/// `work` and the commands that repair access run while a service that they
+/// do not use is down, and those commands while the sender would refuse a
+/// mail setting.
 async fn modules(
     program: &Program,
-    config: &Config,
+    configured: &Configured,
+    off: OffModules,
     resources: &Resources,
     command: &Command,
 ) -> anyhow::Result<Modules> {
+    let config = &configured.config;
     // Once, as the process starts: each names its variable, never its
     // value, which may hold a password.
     for setting in config.sent_in_clear() {
         tracing::warn!(variable = %setting.variable, "{setting}");
     }
-    let mut settings = Settings::from_config(config)?;
+    let left = match &configured.files {
+        Some(_) => None,
+        None => files_left(program, &off, command)?,
+    };
+    for module in off.that(Off::RanBefore) {
+        tracing::info!(
+            module,
+            storage = (module == FILES).then(|| storage(program, left.as_ref())),
+            "this module is off, and ran before: its data stays, its jobs still run, and a \
+             deleted user's data is still erased from it"
+        );
+    }
+    let blobs = match configured.files.as_ref().or(left.as_ref()) {
+        Some(files) => Some(blob_store(program, files).await?),
+        None => None,
+    };
+    let mut settings = Settings {
+        off,
+        ..Settings::from_config(config)?
+    };
     if !command.checks_tokens() {
         settings = settings.checking_no_tokens();
     }
@@ -472,7 +569,7 @@ async fn modules(
     let modules = program.postgres(
         resources,
         email_sender(program, config, command.sends_email(config)).await?,
-        blob_store(program, config).await?,
+        blobs,
         job_queue(program, config, resources, clock.clone(), uses_queue).await?,
         &settings,
         clock,
@@ -480,12 +577,49 @@ async fn modules(
     modules.await
 }
 
+/// The settings of the files module where it is off and ran before: it still
+/// erases the files of a user who is deleted, wherever it kept them. They are
+/// read only now that its database has said that it ran, since one that never
+/// did needs none.
+fn files_left(
+    program: &Program,
+    off: &OffModules,
+    command: &Command,
+) -> anyhow::Result<Option<FilesConfig>> {
+    if !off.that(Off::RanBefore).any(|module| module == FILES) {
+        return Ok(None);
+    }
+    let needs = "the files module is off, but it ran before, and still erases the files of a \
+                 user who is deleted, so it needs its settings";
+    let files = FilesConfig::from_env().context(needs)?;
+    if command.stores_files() {
+        check_file_storage(program, &files).context(needs)?;
+    }
+    Ok(Some(files))
+}
+
+/// Where files are kept, for the log.
+fn storage(program: &Program, files: Option<&FilesConfig>) -> String {
+    if program.hooks.blob_store.is_some() {
+        return "the project's own".to_owned();
+    }
+    match files.map(|files| &files.storage) {
+        Some(FileStorage::Local { dir }) => format!("the directory {}", dir.display()),
+        Some(FileStorage::S3(s3)) => format!("the S3 bucket {}", s3.bucket),
+        None => "none".to_owned(),
+    }
+}
+
 /// Stops `serve` and `work` before they start when they could not store
 /// files, rather than let each upload fail. The one-off commands store no
 /// files, and must also run where nothing can be written, such as a
-/// read-only container without a volume, so they do not check.
-fn check_file_storage(config: &Config) -> anyhow::Result<()> {
-    if let FileStorage::Local { dir } = &config.files.storage {
+/// read-only container without a volume, so they do not check. Nor does a
+/// project's own store need a directory.
+fn check_file_storage(program: &Program, files: &FilesConfig) -> anyhow::Result<()> {
+    if program.hooks.blob_store.is_some() {
+        return Ok(());
+    }
+    if let FileStorage::Local { dir } = &files.storage {
         LocalBlobStore::new(dir).check_writable().with_context(|| {
             format!(
                 "FILES_LOCAL_DIR {} cannot be written. Mount a writable volume there, or \
@@ -612,13 +746,13 @@ async fn email_sender(
 /// another changes nothing else; every store passes the same contract.
 ///
 /// [`Bento::blob_store`]: crate::Bento::blob_store
-async fn blob_store(program: &Program, config: &Config) -> anyhow::Result<Arc<dyn BlobStore>> {
+async fn blob_store(program: &Program, files: &FilesConfig) -> anyhow::Result<Arc<dyn BlobStore>> {
     if let Some(make) = &program.hooks.blob_store {
         return make(Environment::process())
             .await
             .context("setting up the project's own file storage");
     }
-    Ok(match &config.files.storage {
+    Ok(match &files.storage {
         FileStorage::Local { dir } => Arc::new(LocalBlobStore::new(dir)),
         FileStorage::S3(s3) => Arc::new(
             S3BlobStore::from_env(&S3Settings {
@@ -798,9 +932,14 @@ async fn request_limits(
 async fn serve(
     modules: Modules,
     resources: Arc<Resources>,
-    config: &Config,
+    configured: &Configured,
     request_limits: RequestLimits,
 ) -> anyhow::Result<()> {
+    let Configured {
+        config,
+        switches,
+        files,
+    } = configured;
     // A cache only saves work: without one, the server is slower, not
     // broken, so it serves anyway.
     if let Err(err) = resources.check_caches().await {
@@ -874,12 +1013,13 @@ async fn serve(
         health: health.clone(),
         request_timeout: config.http.request_timeout,
         client_ip,
-        files: FileLimits {
-            max_bytes: config.files.max_bytes,
-            max_uploads: config.files.max_uploads,
-            max_downloads: config.files.max_downloads,
-        },
+        files: files.as_ref().map(|files| FileLimits {
+            max_bytes: files.max_bytes,
+            max_uploads: files.max_uploads,
+            max_downloads: files.max_downloads,
+        }),
         cors_allowed_origins,
+        graphql: switches.graphql(),
         graphiql: config.http.graphiql,
         introspection: config.http.graphql_introspection,
         openapi: config.http.openapi,
@@ -914,31 +1054,45 @@ async fn serve(
 }
 
 /// Prints each REST route, and each field of GraphQL's `Query` and
-/// `Mutation` ([`routes()`]). The modules it lists them from are in memory,
-/// so it reaches nothing, and the only settings it reads are those that the
-/// project's modules are built with: one that is missing, or wrong, stops it
-/// too.
-fn list_routes(program: &Program) -> anyhow::Result<()> {
+/// `Mutation` ([`routes()`]), of what `switches` turn on. The modules it lists
+/// them from are in memory, so it reaches nothing, and the only settings it
+/// reads are those that the project's modules are built with: one that is
+/// missing, or wrong, stops it too. It builds none that is off, since it asks
+/// no database whether one ran, and lists nothing of it either way.
+fn list_routes(program: &Program, switches: &Switches) -> anyhow::Result<()> {
+    let modules = program.runs().into_iter().map(|(module, _)| module);
+    let off = modules
+        .filter(|module| !switches.module(module))
+        .fold(OffModules::default(), |off, module| {
+            off.and(module, Off::NeverRan)
+        });
     let modules = runtime()?.block_on(program.in_memory(InMemory {
         settings: Settings {
             environment: Environment::process(),
+            off,
             ..Settings::for_tests()
         },
         email: Arc::new(RefusingEmailSender),
         ..InMemory::default()
     }))?;
-    print!("{}", routes(&modules));
+    print!("{}", routes(&modules, switches.graphql()));
     Ok(())
 }
 
 /// Prints each module's migrations, oldest first, a line each: the module,
 /// the version, where it stands ([`database::MigrationState`]) and what it
-/// does, with a tab between them. Then fails if `migrate` would refuse any of
-/// them, so that a deployment can ask before it migrates.
-async fn list_migrations(program: &Program, resources: &Resources) -> anyhow::Result<()> {
+/// does, with a tab between them. Those of a module that is `off` and never
+/// ran are not among them, as `migrate` would not run them. Then fails if
+/// `migrate` would refuse any, so that a deployment can ask before it
+/// migrates.
+async fn list_migrations(
+    program: &Program,
+    off: &OffModules,
+    resources: &Resources,
+) -> anyhow::Result<()> {
     let mut lines = String::new();
     let mut refused = Vec::new();
-    for (module, migrator) in program.migrations() {
+    for (module, migrator) in program.migrations_without(off) {
         let found = database::migration_status(
             resources.module(module)?.database.writer(),
             migrator,
@@ -1126,7 +1280,7 @@ fn shutdown_signal() -> impl Future<Output = ()> {
 #[cfg(all(test, unix))]
 mod tests {
     use std::{
-        path::PathBuf,
+        path::{Path, PathBuf},
         time::{Duration, Instant},
     };
 
@@ -1153,6 +1307,44 @@ mod tests {
     /// A path under a file: nobody can make a directory there, not even
     /// root.
     const NOT_A_DIRECTORY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml/files");
+
+    /// The files module on, with a directory that cannot be written.
+    const UNWRITABLE: [(&str, &str); 3] = [
+        ("FILES_ENABLED", "true"),
+        ("FILES_STORAGE", "local"),
+        ("FILES_LOCAL_DIR", NOT_A_DIRECTORY),
+    ];
+
+    /// An environment that holds `variables`, and the URL of a database that
+    /// does not answer.
+    fn set(variables: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        const NOTHING: (&str, &str) = ("DATABASE_URL", "postgres://nobody@127.0.0.1:1/none");
+        move |name| {
+            let mut all = variables.iter().chain([&NOTHING]);
+            let set = all.find(|(variable, _)| *variable == name);
+            set.map(|(_, value)| (*value).to_owned())
+        }
+    }
+
+    /// What `variables` turn on in `program`, with no file of switches.
+    fn switches(program: &Program, variables: &[(&str, &str)]) -> Switches {
+        let without_a_file = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
+        Switches::from_lookup(program.runs(), set(variables), without_a_file)
+            .expect("they are switches")
+    }
+
+    /// What `program` goes by where `variables` are set.
+    fn configured(program: &Program, variables: &[(&str, &str)]) -> Configured {
+        Configured::from_lookup(program, switches(program, variables), set(variables))
+            .expect("they are settings")
+    }
+
+    /// What stops `work` where `variables` are set, and no database answers.
+    async fn work(program: &Program, variables: &[(&str, &str)]) -> String {
+        let configured = configured(program, variables);
+        let stopped = run_with(program, Command::Work, &configured).await;
+        format!("{:#}", stopped.expect_err("nothing answers"))
+    }
 
     /// It is made only for a command that sends email, with the process's
     /// environment to read its settings from.
@@ -1211,14 +1403,10 @@ mod tests {
                 async { Ok(own) }
             })
             .build();
-        let local = [
-            ("FILES_STORAGE", "local"),
-            ("FILES_LOCAL_DIR", NOT_A_DIRECTORY),
-        ];
-        let config = config(&local).unwrap();
+        let files = configured(&program, &UNWRITABLE).files.expect("it is on");
         let key = BlobKey::parse("a-file").unwrap();
 
-        let used = blob_store(&program, &config).await.unwrap();
+        let used = blob_store(&program, &files).await.unwrap();
         let content = b"ada".to_vec();
         used.put(&key, content.into()).await.expect("it is kept");
 
@@ -1230,22 +1418,47 @@ mod tests {
     /// The directory that `serve` and `work` check is then never written.
     #[tokio::test]
     async fn a_projects_own_file_store_needs_no_directory() {
-        let local = [
-            ("FILES_STORAGE", "local"),
-            ("FILES_LOCAL_DIR", NOT_A_DIRECTORY),
-        ];
-        let config = config(&local).unwrap();
         let own = program().blob_store(|_| async { bail!("not asked for yet") });
 
-        let work = async |program: Program| {
-            let stopped = run_with(&program, Command::Work, &config).await;
-            format!("{:#}", stopped.expect_err("nothing answers"))
-        };
-        let without = work(program().build()).await;
-        let with = work(own.build()).await;
+        let without = work(&program().build(), &UNWRITABLE).await;
+        let with = work(&own.build(), &UNWRITABLE).await;
 
         assert!(without.contains("cannot be written"), "{without}");
         assert!(with.starts_with("connecting to the databases"), "{with}");
+    }
+
+    #[test]
+    fn a_start_logs_what_is_on_and_what_said_so() {
+        let program = program().build();
+        let logged = |variables: &[(&str, &str)]| said_on(&switches(&program, variables));
+
+        assert_eq!(logged(&[]), "none");
+        let both = [("FILES_ENABLED", "true"), ("APP_GRAPHQL", "true")];
+        assert_eq!(
+            logged(&both),
+            "graphql (APP_GRAPHQL), files (FILES_ENABLED)"
+        );
+    }
+
+    /// Whether it ran before, and still needs them, is known only once its
+    /// database has answered.
+    #[tokio::test]
+    async fn a_start_asks_for_no_files_settings_while_files_is_off() {
+        let program = program().build();
+        let wrong = [("FILES_STORAGE", "floppy")];
+        let read = |on: &'static str| {
+            let variables = [&wrong[..], &[("FILES_ENABLED", on)]].concat();
+            Configured::from_lookup(&program, switches(&program, &variables), set(&variables))
+        };
+
+        let while_on = read("true").err().expect("there is no such storage");
+        let while_off = read("false").expect("nothing asks for it");
+        let off = [("FILES_ENABLED", "false"), UNWRITABLE[1], UNWRITABLE[2]];
+        let works = work(&program, &off).await;
+
+        assert!(while_on.to_string().contains("FILES_STORAGE"), "{while_on}");
+        assert!(while_off.files.is_none());
+        assert!(works.starts_with("connecting to the databases"), "{works}");
     }
 
     /// A module that is not built without its key.
@@ -1268,13 +1481,16 @@ mod tests {
     #[test]
     fn listing_the_routes_builds_the_projects_modules_from_their_settings() {
         let program = program().module(Keyed).build();
+        let off = switches(&program, &[("KEYED_ENABLED", "false")]);
 
-        let err = list_routes(&program).expect_err("its key is not set");
+        let err = list_routes(&program, &switches(&program, &[])).expect_err("its key is not set");
+        let without = list_routes(&program, &off);
 
         assert_eq!(
             format!("{err:#}"),
             "building the keyed module: missing required environment variable KEYED_API_KEY"
         );
+        assert!(without.is_ok(), "one that is off is not built: {without:?}");
     }
 
     /// A module that blocks its thread while it is built, as a client that
@@ -1300,7 +1516,7 @@ mod tests {
     fn listing_the_routes_builds_the_modules_on_the_runtime_that_serving_does() {
         let program = program().module(Blocks).build();
 
-        list_routes(&program).unwrap();
+        list_routes(&program, &switches(&program, &[])).unwrap();
     }
 
     /// `work`'s jobs are tried again when they fail, and the other commands

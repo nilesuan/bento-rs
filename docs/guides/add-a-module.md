@@ -109,6 +109,7 @@ These are for you to add, in `server/src/billing.rs`, if billing needs them:
 - **Background jobs**: `.jobs(billing_domain::jobs::JOBS)` in the manifest, `host.jobs` for `BillingUseCases::new`, and `.job_handlers(use_cases.job_handlers())` on the parts ([guide](run-work-in-the-background.md)).
 - **Records of changes** (step 7): its `ChangeLog`, from the same adapter as the repository, as in orders' file, for `BillingUseCases::new`, and `.change_records(use_cases.change_records())` on the parts.
 - **Deleting rows that pile up** with use and stop being needed: `.sweep("invoice drafts", use_cases.sweep_drafts())` on the parts, whose use case implements `kernel::Sweep` ([retention](../conventions.md#retention)).
+- **When it runs**: without a word, until someone turns it off, with `billing = false` under `[modules]` in `app.toml`, or with `BILLING_ENABLED=false` ([Switches](../architecture.md#switches)). `.off_until_turned_on()` in the manifest has it wait to be turned on instead, and `.always_on()` leaves it no switch. Off, it is still built if it ran before, for its jobs and the data of deleted users, and `host.on` tells it so.
 - **Settings of its own**: `host.settings("BILLING").or("PAGE_SIZE", 20)?` reads `BILLING_PAGE_SIZE`. One that is wrong, or that `required` does not find, stops the start with an error that names it. Tell of it in `.env.example`.
 - **Sample data**: what `bento seed` puts in a new development database, with `.seed(…)`, as orders does.
 

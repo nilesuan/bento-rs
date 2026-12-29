@@ -245,7 +245,9 @@ jobs:
       # The run stage holds only the libraries the binary is known to need
       # (ADR 0035). When one is missing, the loader stops the binary before
       # it runs, with exit code 127; when all are there, the binary answers
-      # an unknown command with its own error.
+      # an unknown command with its own error. Every other command reads the
+      # project's switches first, which the image holds (ADR 0170), and
+      # `routes` needs nothing else.
       - name: Start the binary
         run: |
           if out=$(docker run --rm bento:ci no-such-command 2>&1); then
@@ -253,6 +255,7 @@ jobs:
           fi
           echo "$out"
           grep -q 'unknown command' <<< "$out"
+          docker run --rm bento:ci routes
       # Fails on a known vulnerability, high or critical, that has a fix: in
       # Debian's packages, or in a crate compiled into the binary, which
       # cargo-auditable lists inside it. A vulnerability with no fix yet is

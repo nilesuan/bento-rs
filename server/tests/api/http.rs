@@ -57,6 +57,19 @@ async fn a_path_that_no_route_has_is_a_problem() {
 }
 
 #[tokio::test]
+async fn without_graphql_its_path_is_one_that_no_route_has() {
+    let app = TestApp::without_graphql().await;
+
+    let operation = json!({ "query": "{ __typename }" });
+    for response in [
+        app.post("/graphql", operation).await,
+        app.get("/graphql").await,
+    ] {
+        assert_problem(&response, StatusCode::NOT_FOUND, "request.unknown_route");
+    }
+}
+
+#[tokio::test]
 async fn a_method_that_a_route_does_not_take_is_a_problem_that_lists_those_it_takes() {
     let app = TestApp::in_memory().await;
     let ada = app.sign_up("ada@example.com").await;

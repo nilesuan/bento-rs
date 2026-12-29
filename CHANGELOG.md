@@ -8,6 +8,26 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
 ### Changed
 
+- **GraphQL and uploads are off until a project turns them on** (#439, [ADR 0170](docs/adr/0170-turn-apis-and-modules-on-with-switches.md), which amends ADRs 0076, 0078 and 0134): every program served both, whether its project used them or not, and leaving uploads out took edits to seven files of `framework`. Now each has a switch, in `app.toml`, a new file at the root of the repository, which the image carries:
+
+  ```toml
+  [apis]
+  graphql = true
+
+  [modules]
+  files = true
+  ```
+
+  A variable wins over the file, for one environment: `APP_GRAPHQL`, and `FILES_ENABLED`. A project's own modules run unless they are turned off, in the same way: `orders = false`, or `ORDERS_ENABLED=false`. REST and Bento's other modules always run. All of this is read as a process starts, so a change takes a restart.
+
+  What is off is not there: its paths answer 404 `request.unknown_route`, and its fields, its types, its features and its part of the OpenAPI document are gone. A module that never ran makes no table and needs none of its settings, so a deployment without uploads needs neither a volume nor a bucket. One that ran before it was turned off keeps what it holds, serves it again once it is on, and still needs its settings, since its jobs still run and a deleted user's data is still erased from it ([switches](docs/architecture.md#switches)). Each start logs what is on, and what said so. It stops, and says why, on a name that the program does not have, a switch for what always runs, a value other than `true` or `false`, GraphiQL or introspection without GraphQL, and a module that needs one that is off. No switch turns a feature on: an admin does.
+
+  **Breaking** for a deployment that serves GraphQL or uploads: before the upgrade, set `APP_GRAPHQL=true` and `FILES_ENABLED=true`, those of the two that it uses, for `migrate`, `serve` and `work` alike. The release before ignores them, so they can be set early. A project that builds its own image can turn them on in its `app.toml` instead. Without them `/graphql` and `/api/v1/files` answer 404 from the first new instance on, and nothing is lost: the files are there again once the module is on.
+
+  **Breaking** for a project's own code, its tests above all: `App` has a new field, `graphql`, and its `files` is an `Option`, as are `Modules.files` and the store that `Program::postgres` takes; `Settings` has a new field, `off`; `routes` takes whether GraphQL is on, and so does `Config::check_graphiql`; and `Config` has no `files` any more, since `FilesConfig::from_env` reads those settings, only where the module needs them. A module's setting whose name is the module's in capitals and `_ENABLED`, such as `BILLING_ENABLED`, is its switch now: give it another name.
+
+  A project takes `app.toml`, with what it uses turned on; `shared/platform/` (`src/switches.rs`, new, and the changes to `src/config.rs`, `src/database.rs`, `src/lib.rs`, `Cargo.toml` and `tests/postgres.rs`), with `toml` in the root `Cargo.toml`; `framework/` (`src/switches.rs` and `tests/hooks/switches.rs`, new, and the changes to `src/` and `tests/hooks/`); the `COPY` of `app.toml` and `APP_CONFIG_FILE` in the `Dockerfile`; the new lines of `.env.example`; and, in `xtask/src/`, the changes to `affected.rs`, `integrations.rs` and `main.rs`. For its tests, it takes `server/tests/switches.rs` and the changes to the others in `server/tests/`, which turn on what they call; for CI, `APP_GRAPHQL` and `FILES_ENABLED` in `dast.yml`, and the run of `routes` in `pull-request.yml`; and, in its docs, ADR 0170, with its row in the index and what the three others say of it, and what `docs/` and the `AGENTS.md` files say of switches. A project that took the files module out keeps its program as it is, or puts the module back and leaves it off.
+
 - **The image says which user it runs as** (#489): the `Dockerfile` sets `USER 65532:65532` in its last stage, the user that its base, distroless's `nonroot`, already gave it. So the image stays non-root if its base changes, and a check that reads the `Dockerfile` alone, such as Semgrep's `missing-user-entrypoint`, sees it. A deployment changes nothing: the image runs as the same user.
 
   A project made from an earlier commit copies the `USER` line, with its comment, from the `Dockerfile`.

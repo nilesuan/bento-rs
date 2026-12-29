@@ -9,6 +9,7 @@
 - Amends [0082](0082-list-the-external-crates-that-inner-layers-may-use.md): a project lists the crates that its own modules' inner layers need in its root `Cargo.toml`
 - Amends [0084](0084-limit-requests-to-every-route.md): a route's own limits are given to `Bento::route_limits`
 - Amends [0129](0129-let-seed-act-as-the-users-it-creates.md): each module adds its own data to the seed
+- Amended by [0170](0170-turn-apis-and-modules-on-with-switches.md): a switch leaves `files` off, and turns off a module of a project's, with no edit to `framework`; and a module's `Manifest` says when the module runs
 
 ## Context
 

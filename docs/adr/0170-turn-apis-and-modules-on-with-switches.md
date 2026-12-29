@@ -1,0 +1,89 @@
+# 0170. Turn APIs and modules on with switches, which the server reads as it starts
+
+- Status: accepted
+- Date: 2026-12-29
+- Amends [0134](0134-plug-modules-in-through-one-trait.md): a project that stores no files leaves the files module off, where it had to take it out of `framework`; and a module's `Manifest` says when the module runs
+- Amends [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md): `/graphql` is there only once GraphQL is turned on, and `serve` refuses GraphiQL and introspection without it
+- Amends [0078](0078-describe-the-rest-api-with-a-generated-openapi-document.md): `GET /api/openapi.json` describes what is on, where `server/openapi.json` describes every module
+
+## Context
+
+Every program built on Bento served GraphQL and took uploads, whether its project used them or not. What nobody uses still answers strangers, still needs somewhere to keep files, and still has to be watched. To leave `files` out, a project edited seven source files of `framework`, which it otherwise never touches, and seventeen test files. GraphQL could not be left out at all.
+
+On 2026-12-26 the maintainer asked that whatever is not core be off until someone turns it on, with a variable or a file; that turning on a module may take a restart; and that the features inside a module turn on and off while the server runs ([#439](https://github.com/nilesuan/bento-rs/issues/439)). [Feature flags](0013-feature-flags.md) do the last of these. For the first, the options were:
+
+1. **A feature flag for each API and module.** A flag may change at any moment, so a module that is off would still need its tables and its settings. A flag that cannot be read counts as off, so a slow database would take a whole API away.
+2. **A Cargo feature for each.** What is off is then not even in the program. But one image could not serve two environments that differ. It comes with Bento's packages ([ADR 0117](0117-ship-bento-as-packages.md)), and does not replace a switch.
+3. **Variables alone.** Each environment repeats what the project uses, and one that misses a variable serves less than it should.
+4. **A file alone.** An environment that differs needs an image of its own.
+5. **A file that says what the project uses, and variables that win over it.**
+
+## Decision
+
+Option 5. An API or a module has a **switch**, `true` or `false`, which the server reads once, as it starts.
+
+### What has one
+
+| What | Runs | In the file | Variable |
+| --- | --- | --- | --- |
+| REST | Always | | |
+| `identity`, `access`, `users`, `features`, `notifications`, `jobs` and `audit` | Always | | |
+| GraphQL | Once turned on | `graphql`, under `[apis]` | `APP_GRAPHQL` |
+| `files` | Once turned on | `files`, under `[modules]` | `FILES_ENABLED` |
+| A project's own module, such as `orders` | Unless turned off | `orders`, under `[modules]` | `ORDERS_ENABLED` |
+
+- **A module's variable is its name in capitals and `_ENABLED`.** That joins the endings, such as `DATABASE_URL`, that a module cannot use for a setting of its own.
+- **What always runs is what the rest needs.** Uploads and the token endpoint have no way in but REST. Each call needs to know who is calling and what they may do. Any module may ask for a flag, queue a job or send an email. Nothing needs `audit`, but a missing setting should not hide who changed what, and it keeps no data of its own.
+- **A project's own module runs unless it is turned off**, since the project's code lists it already, and a new module that answers 404 would puzzle whoever just wrote it. Its `Manifest` can say otherwise: `off_until_turned_on()`, or `always_on()` for one that has no switch.
+- `APP_MCP`, `APP_WEBSOCKETS` and `APP_GRPC` are kept for the APIs that #422, #228 and #424 add.
+
+### Where it is set
+
+- **The file is `app.toml`**, in the directory that the server starts in, or the one that `APP_CONFIG_FILE` names. A program without a file goes by the variables and the defaults. One that `APP_CONFIG_FILE` names has to be there. The Docker image carries the project's, at `/app.toml`, so that `serve`, `work` and `migrate` agree.
+- **A variable wins over the file, and the file over the default**, both ways: `APP_GRAPHQL=false` turns off what the file turns on.
+- **The file holds switches and nothing else.** Every other setting stays a variable, so that no secret ends up in a file that is committed. No feature is in it: [ADR 0128](0128-set-a-rollout-from-the-command-line-never-from-configuration.md) stands, and nothing in configuration turns a feature on.
+- **A mistake stops every command before it reaches anything, with an error that names it**: a name that the program does not have, a switch for what always runs, a value other than `true` or `false`, a blank one included, or a file that cannot be read. A line that is not TOML is named by its number and not quoted, since it may hold what does not belong there.
+- **Each start logs what is on**, and whether the file, a variable or the default said so. A misspelt variable shows there, since the server cannot tell it from another program's.
+- **The repository's `app.toml` lists what is off by default**, for a project to change, and not `orders`, so that removing or adding a module takes no step more. `.env.example` turns GraphQL and `files` on, so that development and the quick start have them.
+
+### What off does
+
+An API that is off is not there: its path answers 404 `request.unknown_route`, as one that no route has. Nor is anything that a caller could see of a module that is off: its routes, its GraphQL fields and the types that only they use, its features, which no admin sees or changes, and what it adds to the seed. `bento routes` and `GET /api/openapi.json` leave them out too.
+
+Behind that, it depends on whether the module ever ran on its database, which its history of migrations there tells:
+
+| | It never ran there | It ran there before |
+| --- | --- | --- |
+| Its tables | Not made | Kept, and still migrated, so that it can be turned on again |
+| Its settings, such as `FILES_LOCAL_DIR` | Not read | Still needed |
+| Its built-in policies | Not installed | Kept as they were. Nothing asks for what they allow |
+| Its background jobs | None | Still run, or they would die after a day ([ADR 0040](0040-leave-a-newer-releases-jobs-and-built-ins.md)) |
+| What it deletes after a while | None | Still deleted |
+| A deleted user's data | None | Still erased ([ADR 0042](0042-erase-a-user-in-every-module.md)) |
+| Its records of changes | None | Still in the admins' list |
+
+- **A module without migrations counts as one that never ran**, since nothing tells. It keeps nothing on its database either.
+- **A project's own module learns whether it is on**, from `Host::on`, for a job that has nothing to do meanwhile.
+- **A deleted user is never said to be erased where a module was turned on elsewhere.** A process that started before that has none of the module. Its step for the module fails once the module's tables are there, so that the job is tried again, and then waits for an admin, rather than end with the user's data left. The error says to start that process again with the switch.
+- **Each start logs a module that is off and ran before**, with where it still keeps files.
+
+### What needs what
+
+- `serve` refuses GraphiQL or introspection without GraphQL.
+- A module that asks for a contract of one that is off stops the start, with an error that names both. One that can do without it goes on with `host.contract::<…>().ok()`.
+- With `DATABASE_RUN_MIGRATIONS=false`, `serve` and `work` stop while a module that is on has no tables, rather than answer each of its calls with an internal error.
+
+### In the code
+
+`platform::switches` reads the switches, with the `toml` crate, in the version that sqlx brings into the program already. `framework` alone goes by them: the crates of a module know nothing of its switch. async-graphql reads the fields of `Query` and `Mutation` off their Rust types, not off what runs, so a wrapper around a module's fields leaves them out as the schema is built. Two modules may still not give one field, on or off, so that no switch can break the schema.
+
+## Consequences
+
+- **Breaking for every deployment that uses GraphQL or uploads**: both answer 404 after the upgrade. Set `APP_GRAPHQL=true` and `FILES_ENABLED=true` before it, which the release before ignores, or turn them on in `app.toml`. Breaking changes are allowed before 1.0.0.
+- **Turning a module on for the first time is like deploying a release that adds it**: `migrate` runs first, with the same switches. Every process of a deployment needs the same ones. A worker without a module passes over its jobs, as over those of a newer release.
+- **The settings of a module that is off have to stay until its data is gone.** A server that has lost those of its bucket goes by the defaults, a directory. It then deletes the records of a deleted user's files, and leaves the files in the bucket, since deleting a file that is not there counts as done. So the line in the log at each start names the storage in use.
+- **To be rid of a module's data for good**, a project follows the steps of [removing a module](../guides/change-the-database-schema.md#common-changes), which drop its schema.
+- Each command that connects asks the database of each module that is off whether it ran there: one query for each.
+- The code of what is off stays in the program, and in its image. Bento's packages will let a project leave it out.
+- `server/openapi.json`, `server/schema.graphql` and the end-to-end tests are of a program with everything on. `server/tests/switches.rs` runs the real one with nothing set, and turns `files` off and on again.
+- A change of a switch needs a restart. Settings that an admin changes while the server runs are for the features inside a module (#446).
