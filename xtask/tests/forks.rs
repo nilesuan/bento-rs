@@ -362,6 +362,9 @@ fn codeql_leaves_nothing_out_of_its_scans() {
 /// token that can change an alert, and what it leaves is checked.
 #[test]
 fn the_token_that_uploads_for_codeql_is_beside_no_crates_code() {
+    // CodeQL only reads the files of these. To read another language, it may
+    // run what the code brings, such as a crate's build script.
+    const ONLY_READ: [&str; 4] = ["actions", "javascript-typescript", "python", "ruby"];
     // Of the script that checks the results.
     const ONE_SCAN: &str = r#"has("automationDetails")]] == [["CodeQL", false]]"#;
     let Some(text) = workflows().remove(CODEQL) else {
@@ -376,11 +379,12 @@ fn the_token_that_uploads_for_codeql_is_beside_no_crates_code() {
     let mut uploads = 0;
     for job in jobs(&text) {
         let (name, steps) = (job.name(), &job.text);
-        if steps.contains("languages: rust") {
+        let mut languages = steps.lines().filter_map(entry);
+        if languages.any(|(_, key, value)| key == "languages" && !ONLY_READ.contains(&value)) {
             assert!(
                 !writes(steps) && steps.contains("upload: never"),
-                "{CODEQL}: `{name}` runs each crate's build script, so its token only reads, and \
-                 another job uploads (ADR 0211)."
+                "{CODEQL}: `{name}` runs what the code brings, such as each crate's build script, \
+                 so its token only reads, and another job uploads (ADR 0211)."
             );
         }
         if !writes(steps) {

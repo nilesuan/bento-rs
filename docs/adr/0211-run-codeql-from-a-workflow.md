@@ -58,12 +58,14 @@ A repository that default setup has scanned, as this one, takes an admin and the
    done
    ```
 
-6. Push to each open pull request once more. Until then, it lacks the workflow's results. Then run `unset GH_REPO`.
+6. Push to each open pull request once more. Until then, it lacks the workflow's results.
+
+When you are done, run `unset GH_REPO`, unless you came from the [guide](../guides/new-project.md#7-protect-the-repository), which still needs it.
 
 ## Consequences
 
 - **A pull request from a fork can merge once its checks have passed**, as one from a branch here can.
-- **A pull request brings its own scan.** GitHub runs the pull request's copy of `codeql.yml`, so one that changes it can leave a query out, or report what it likes, as [ADR 0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md#consequences) says of the other workflows. Default setup was out of its reach. So could a crate that it brings, since GitHub takes a pull request's results from the token beside its build script too. `main` is scanned again after the merge, and there GitHub takes results only from a token that may write them. A [reviewer](../../CONTRIBUTING.md#reviewing-a-pull-request) reads what a pull request changes under `.github/` first.
+- **A pull request brings its own scan.** GitHub runs the pull request's copy of `codeql.yml`, so one that changes it can leave a query out, or report what it likes, as [ADR 0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md#consequences) says of the other workflows. Default setup was out of its reach. A crate that it brings can do the same to what CodeQL finds in the Rust code, as it could before, since its build script runs where those results are made. The scan of `main` after the merge undoes neither: it runs the same file, and the same crates. What stops them is the [review](../../CONTRIBUTING.md#reviewing-a-pull-request), which reads what a pull request changes under `.github/` first.
 - **A pull request is scanned as its merge into `main`**, where default setup scanned its last commit as it was.
 - **The rule of the ruleset holds Dependabot's pull requests too.** [Its exception](https://docs.github.com/en/code-security/concepts/code-scanning/merge-protection#exceptions-and-limitations) is for those that default setup scans.
 - **A scan that failed can be run again**, and so can the upload of the Rust code's alone, for a day. GitHub refused to run default setup's again, so only another push brought a new one.
