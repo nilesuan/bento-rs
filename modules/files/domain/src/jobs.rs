@@ -12,7 +12,9 @@ pub const DELETE_CONTENT: JobKind = JobKind::new("files:DeleteContent");
 /// the erasure of their data has deleted the first ones (ADR 0042), and
 /// queues itself again while any are left: those created at or before the
 /// time its payload carries, `{"ownerId": …, "until": …}`, the time until
-/// which the pass of the erasure that queued it erases. A copy of it that
+/// which the pass of the erasure that queued it erases. While the module is
+/// off, it deletes the first ones too, and its payload also holds
+/// `"storeFound": true` (ADR 0170). A copy of it that
 /// runs late, once the same identity has made its account again under the
 /// same id, deletes none of the new account's files (ADR 0094), but where
 /// it is the rest of an [`ERASE_OWNER_FILES`] job that was itself queued

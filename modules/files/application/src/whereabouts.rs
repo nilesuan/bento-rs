@@ -1,18 +1,18 @@
 use std::sync::Arc;
 
-use files_domain::{BlobKey, BlobStore, FileRepository};
+use files_domain::{BlobKey, BlobStore, FileRepository, OwnerId};
 use kernel::AppError;
 
 /// How many contents of the store it looks at: a page of its list.
 const LOOKS_AT: u32 = 1000;
 
-/// Says, while the module is off, whether the blob store is the one that its
+/// Tells, while the module is off, whether the blob store is the one that its
 /// files are in (ADR 0170).
 ///
 /// Whoever turned the module off may have dropped its settings too. A server
 /// without them looks in another place, where every content seems to be gone
-/// already. So whatever removes a content asks here first, fails there, and in
-/// the end waits for an admin, rather than leave a deleted user's file behind
+/// already. So whatever removes a content asks here first, and fails where
+/// the store is another one, rather than leave a deleted user's file behind
 /// with nothing that names it.
 #[derive(Clone)]
 pub(crate) struct Whereabouts {
@@ -20,36 +20,64 @@ pub(crate) struct Whereabouts {
     blobs: Arc<dyn BlobStore>,
 }
 
+/// What the store is, to whoever looks for a content in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Store {
+    /// The one that the files are in. If it does not hold the content, that
+    /// is gone.
+    Right,
+    /// Another one, or one that has lost what it held: other files have
+    /// records, and it holds none of theirs.
+    Another,
+    /// Either: it holds nothing that is known, and no other file is left to
+    /// tell by. It may just have given its last content away.
+    Unknown,
+}
+
 impl Whereabouts {
     pub fn new(files: Arc<dyn FileRepository>, blobs: Arc<dyn BlobStore>) -> Self {
         Self { files, blobs }
     }
 
-    /// Succeeds where the store holds the content under `key`, or else that
-    /// of any file that still has a record, among the first 1,000 that it
-    /// lists: the content under `key` is then gone already.
-    pub async fn check(&self, key: &BlobKey) -> Result<(), AppError> {
-        if self.blobs.get(key).await?.is_some() {
-            return Ok(());
+    /// Looks for the content under `key`, and then for that of any file that
+    /// has a record, among the first 1,000 that the store lists. It counts as
+    /// other files those that are not `owner`'s, where one is given: a job
+    /// that deletes the last ones may have removed their contents already.
+    pub async fn look(&self, key: &BlobKey, owner: Option<OwnerId>) -> Result<Store, AppError> {
+        let read = self.blobs.get(key).await;
+        if matches!(read, Ok(Some(_))) {
+            return Ok(Store::Right);
         }
-        let first = self.blobs.list(None, LOOKS_AT).await?;
-        let keys: Vec<BlobKey> = first.into_iter().map(|blob| blob.key).collect();
-        if !self.files.existing_keys(&keys).await?.is_empty() {
-            return Ok(());
+        // One that cannot be read may still be listed, and removed.
+        let page = self.blobs.list(None, LOOKS_AT).await?;
+        let listed: Vec<BlobKey> = page.into_iter().map(|blob| blob.key).collect();
+        if listed.contains(key) || !self.files.existing_keys(&listed).await?.is_empty() {
+            return Ok(Store::Right);
         }
-        Err(AppError::internal(format!(
-            "nothing is stored under {key} where this server looks, nor any other file's \
-             content: the files module is off, and the settings of its storage may have changed \
-             since it was on. Set them as they were, and start this process again. If the \
-             contents are gone for good, turn the module on, and the job ends without them"
-        )))
+        read?;
+        Ok(if self.files.any_besides(owner).await? {
+            Store::Another
+        } else {
+            Store::Unknown
+        })
     }
+}
+
+/// Why nothing is removed: the content under `key` is not there, and the
+/// store may be another one than it is in.
+pub(crate) fn not_there(key: &BlobKey) -> AppError {
+    AppError::internal(format!(
+        "nothing is stored under {key} where this server looks, nor any other file's content: \
+         the files module is off, and the settings of its storage may have changed since it was \
+         on. Set them as they were, and start this process again. If the contents are gone for \
+         good, turn the module on, and the job ends without them"
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error as _;
-
+    use async_trait::async_trait;
+    use files_domain::{Content, File, StoredBlob};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use kernel::ErrorKind;
     use uuid::Uuid;
@@ -57,47 +85,105 @@ mod tests {
     use super::*;
     use crate::testing::stored_file;
 
-    /// Whether the store passes for the right one, to whoever looks for a
-    /// content that it does not hold.
-    async fn passes(files: &InMemoryFileRepository, blobs: &InMemoryBlobStore) -> bool {
-        let whereabouts = Whereabouts::new(Arc::new(files.clone()), Arc::new(blobs.clone()));
-        let gone = BlobKey::parse("0190c7a2-0000-7000-8000-000000000000").unwrap();
-        let Err(err) = whereabouts.check(&gone).await else {
-            return true;
-        };
-        assert_eq!(err.kind(), ErrorKind::Internal, "it is tried again");
-        let why = err.source().expect("a reason").to_string();
-        assert!(why.contains(&gone.to_string()), "{why}");
-        false
+    /// What the store is, to whoever looks there for `file`'s content.
+    async fn seen_from(
+        files: &InMemoryFileRepository,
+        blobs: impl BlobStore + 'static,
+        file: &File,
+        owner: Option<OwnerId>,
+    ) -> Result<Store, AppError> {
+        Whereabouts::new(Arc::new(files.clone()), Arc::new(blobs))
+            .look(file.blob_key(), owner)
+            .await
+    }
+
+    /// A file whose record is gone, as when the job that removes its content
+    /// runs.
+    async fn deleted_file(blobs: &InMemoryBlobStore) -> File {
+        stored_file(&InMemoryFileRepository::default(), blobs, Uuid::now_v7()).await
     }
 
     #[tokio::test]
-    async fn the_right_store_holds_the_content_of_a_file_that_has_a_record() {
+    async fn the_store_is_the_right_one_where_it_holds_a_content_that_is_known() {
+        let (files, no_files) = (
+            InMemoryFileRepository::default(),
+            InMemoryFileRepository::default(),
+        );
+        let blobs = InMemoryBlobStore::default();
+        stored_file(&files, &blobs, Uuid::now_v7()).await;
+        let deleted = deleted_file(&blobs).await;
+
+        let its_own = seen_from(&no_files, blobs.clone(), &deleted, None).await;
+        blobs.delete(deleted.blob_key()).await.unwrap();
+        let that_of_another = seen_from(&files, blobs, &deleted, None).await;
+
+        assert_eq!(its_own.unwrap(), Store::Right);
+        assert_eq!(that_of_another.unwrap(), Store::Right);
+    }
+
+    #[tokio::test]
+    async fn the_store_is_another_one_where_it_holds_no_content_of_the_files_that_are_left() {
         let files = InMemoryFileRepository::default();
         let (blobs, elsewhere) = (InMemoryBlobStore::default(), InMemoryBlobStore::default());
-        stored_file(&files, &blobs, Uuid::now_v7()).await;
-
-        assert!(passes(&files, &blobs).await);
-        assert!(!passes(&files, &elsewhere).await, "it is empty");
+        let ada = Uuid::now_v7();
+        let hers = stored_file(&files, &blobs, ada).await;
+        let her = Some(OwnerId::from_uuid(ada));
         // As where another deployment keeps its files.
-        stored_file(
-            &InMemoryFileRepository::default(),
-            &elsewhere,
-            Uuid::now_v7(),
-        )
-        .await;
-        assert!(!passes(&files, &elsewhere).await);
+        deleted_file(&elsewhere).await;
+
+        let counting_hers = seen_from(&files, elsewhere.clone(), &hers, None).await;
+        let but_hers = seen_from(&files, elsewhere.clone(), &hers, her).await;
+        stored_file(&files, &blobs, Uuid::now_v7()).await;
+        let with_his = seen_from(&files, elsewhere, &hers, her).await;
+
+        assert_eq!(counting_hers.unwrap(), Store::Another);
+        assert_eq!(but_hers.unwrap(), Store::Unknown, "nothing else to go by");
+        assert_eq!(with_his.unwrap(), Store::Another);
     }
 
-    /// The last file of all has no record any more once its content goes.
+    /// A store of which the server may list and remove the contents, but not
+    /// read them: such as files that root has put back from a backup.
+    struct Unreadable(InMemoryBlobStore);
+
+    #[async_trait]
+    impl BlobStore for Unreadable {
+        async fn put(&self, key: &BlobKey, content: Content) -> Result<(), AppError> {
+            self.0.put(key, content).await
+        }
+
+        async fn get(&self, _: &BlobKey) -> Result<Option<Content>, AppError> {
+            Err(AppError::internal("permission denied"))
+        }
+
+        async fn delete(&self, key: &BlobKey) -> Result<(), AppError> {
+            self.0.delete(key).await
+        }
+
+        async fn list(
+            &self,
+            after: Option<&BlobKey>,
+            limit: u32,
+        ) -> Result<Vec<StoredBlob>, AppError> {
+            self.0.list(after, limit).await
+        }
+    }
+
     #[tokio::test]
-    async fn a_store_that_holds_the_content_itself_is_the_right_one() {
+    async fn a_content_that_cannot_be_read_is_there_if_it_is_listed() {
+        let no_files = InMemoryFileRepository::default();
         let blobs = InMemoryBlobStore::default();
-        let last = stored_file(&InMemoryFileRepository::default(), &blobs, Uuid::now_v7()).await;
-        let no_records = Arc::new(InMemoryFileRepository::default());
+        let deleted = deleted_file(&blobs).await;
 
-        let whereabouts = Whereabouts::new(no_records, Arc::new(blobs));
+        let listed = seen_from(&no_files, Unreadable(blobs.clone()), &deleted, None).await;
+        blobs.delete(deleted.blob_key()).await.unwrap();
+        let not_listed = seen_from(&no_files, Unreadable(blobs), &deleted, None).await;
 
-        assert!(whereabouts.check(last.blob_key()).await.is_ok());
+        assert_eq!(listed.unwrap(), Store::Right);
+        let err = not_listed.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            ErrorKind::Internal,
+            "it may be there: ask again"
+        );
     }
 }

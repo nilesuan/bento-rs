@@ -192,6 +192,17 @@ impl FileRepository for PgFileRepository {
             })
             .collect()
     }
+
+    async fn any_besides(&self, owner: Option<OwnerId>) -> Result<bool, AppError> {
+        // It stops at the first one it finds.
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM files.files WHERE owner_id IS DISTINCT FROM $1)",
+        )
+        .bind(owner.map(|owner| owner.as_uuid()))
+        .fetch_one(self.db.writer())
+        .await
+        .map_err(AppError::internal)
+    }
 }
 
 #[async_trait]

@@ -43,6 +43,7 @@ mod records {
             records_who_deleted_each_file,
             a_duplicate_record_leaves_the_file_as_it_was,
             tells_which_keys_a_record_names,
+            tells_whether_anyone_else_has_a_file,
             the_key_of_a_deleted_file_is_named_no_more,
         ];
 
@@ -457,6 +458,27 @@ mod records {
         expected.sort();
         assert_eq!(named, expected);
         assert_eq!(files.existing_keys(&[]).await.expect("existing_keys"), []);
+    }
+
+    async fn tells_whether_anyone_else_has_a_file(files: &dyn FileRepository) {
+        let (ada, bob) = (owner(), owner());
+        let any = async |besides| files.any_besides(besides).await.expect("any_besides");
+        assert!(!any(None).await, "there is none yet");
+
+        let hers = file_at(ada, "a.txt", SystemClock.now());
+        files.insert(&hers).await.expect("insert");
+        assert!(any(None).await);
+        assert!(!any(Some(ada)).await, "they are all hers");
+        assert!(any(Some(bob)).await);
+
+        let his = file_at(bob, "b.txt", SystemClock.now());
+        files.insert(&his).await.expect("insert");
+        assert!(any(Some(ada)).await);
+
+        for file in [hers, his] {
+            files.delete(file.id(), None).await.expect("delete");
+        }
+        assert!(!any(None).await, "none is left");
     }
 
     async fn the_key_of_a_deleted_file_is_named_no_more(files: &dyn Store) {

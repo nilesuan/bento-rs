@@ -207,6 +207,10 @@ mod tests {
         async fn existing_keys(&self, keys: &[BlobKey]) -> Result<Vec<BlobKey>, AppError> {
             self.0.existing_keys(keys).await
         }
+
+        async fn any_besides(&self, owner: Option<OwnerId>) -> Result<bool, AppError> {
+            self.0.any_besides(owner).await
+        }
     }
 
     #[tokio::test]

@@ -81,8 +81,8 @@ impl FilesUseCases {
 
     /// The same, for a module that is off, of which only the jobs, the eraser
     /// and the records of changes are used. Its settings may no longer say
-    /// where the files are (ADR 0170): what removes a deleted user's files
-    /// then fails, unless it finds files there.
+    /// where the files are (ADR 0170): the erasure of a user then fails, and
+    /// leaves their files, until it finds files there.
     #[must_use]
     pub fn while_off(self) -> Self {
         let whereabouts = &self.whereabouts;

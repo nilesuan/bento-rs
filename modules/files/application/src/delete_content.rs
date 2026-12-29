@@ -5,7 +5,7 @@ use files_domain::{BlobKey, BlobStore, File, jobs::DELETE_CONTENT};
 use kernel::{AppError, Job, JobHandler, NewJob};
 use serde::{Deserialize, Serialize};
 
-use crate::whereabouts::Whereabouts;
+use crate::whereabouts::{Store, Whereabouts, not_there};
 
 /// What a `files:DeleteContent` job carries: the key of the content to
 /// remove.
@@ -30,7 +30,7 @@ pub(crate) fn removal_of(file: &File) -> Result<NewJob, AppError> {
 #[derive(Clone)]
 pub struct DeleteContent {
     blobs: Arc<dyn BlobStore>,
-    /// What it asks first, while the module is off.
+    /// What it asks of the store first, while the module is off.
     whereabouts: Option<Whereabouts>,
 }
 
@@ -42,9 +42,10 @@ impl DeleteContent {
         }
     }
 
-    /// The same, while the module is off: its record is gone, so the job is
-    /// all that names the content, and it fails rather than take it for gone
-    /// in a store that may be another one.
+    /// The same, while the module is off, when its store may be another one
+    /// than the content is in (ADR 0170): the job fails there, since it is
+    /// all that names the content. Where no file is left to tell by, it takes
+    /// the content for gone, as one that runs twice has to, and logs its key.
     pub(crate) fn while_off(self, whereabouts: Whereabouts) -> Self {
         Self {
             whereabouts: Some(whereabouts),
@@ -64,7 +65,16 @@ impl JobHandler for DeleteContent {
             )
         })?;
         if let Some(whereabouts) = &self.whereabouts {
-            whereabouts.check(&key).await?;
+            match whereabouts.look(&key, None).await? {
+                Store::Right => {}
+                Store::Another => return Err(not_there(&key)),
+                Store::Unknown => tracing::warn!(
+                    %key,
+                    "a deleted file's content is not where this server looks, and no other file \
+                     is left to tell whether it looks in the right place, while the files module \
+                     is off: taking it for removed already"
+                ),
+            }
         }
         self.blobs.delete(&key).await
     }
@@ -103,27 +113,51 @@ mod tests {
         assert!(blobs.get(file.blob_key()).await.unwrap().is_none());
     }
 
+    /// What runs the jobs while the module is off, with `files` as its
+    /// records and `blobs` as its store.
+    fn while_off(files: &InMemoryFileRepository, blobs: &InMemoryBlobStore) -> DeleteContent {
+        let blobs = Arc::new(blobs.clone());
+        let whereabouts = Whereabouts::new(Arc::new(files.clone()), blobs.clone());
+        DeleteContent::new(blobs).while_off(whereabouts)
+    }
+
     /// The settings may name another store than the one that it is in.
     #[tokio::test]
     async fn while_the_module_is_off_a_content_is_gone_only_from_the_right_store() {
-        let files = Arc::new(InMemoryFileRepository::default());
+        let files = InMemoryFileRepository::default();
         let (elsewhere, blobs) = (InMemoryBlobStore::default(), InMemoryBlobStore::default());
         stored_file(&files, &blobs, Uuid::now_v7()).await;
         // One whose record is gone already.
         let deleted = stored_file(&InMemoryFileRepository::default(), &blobs, Uuid::now_v7()).await;
         let run = job(&format!(r#"{{"key":"{}"}}"#, deleted.blob_key()));
-        let removes_from = |blobs: &InMemoryBlobStore| {
-            let blobs = Arc::new(blobs.clone());
-            let whereabouts = Whereabouts::new(files.clone(), blobs.clone());
-            DeleteContent::new(blobs).while_off(whereabouts)
-        };
 
-        let err = removes_from(&elsewhere).handle(&run).await.unwrap_err();
+        let err = while_off(&files, &elsewhere)
+            .handle(&run)
+            .await
+            .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Internal, "it is tried again");
+        let why = std::error::Error::source(&err)
+            .expect("a reason")
+            .to_string();
+        assert!(why.contains(deleted.blob_key().as_str()), "{why}");
 
         for _ in ["removed", "gone already"] {
-            removes_from(&blobs).handle(&run).await.unwrap();
+            while_off(&files, &blobs).handle(&run).await.unwrap();
             assert!(blobs.get(deleted.blob_key()).await.unwrap().is_none());
+        }
+    }
+
+    /// Nothing is left then to tell the right store by.
+    #[tokio::test]
+    async fn while_the_module_is_off_the_job_of_the_last_file_of_all_can_run_again() {
+        let no_files = InMemoryFileRepository::default();
+        let blobs = InMemoryBlobStore::default();
+        let last = stored_file(&InMemoryFileRepository::default(), &blobs, Uuid::now_v7()).await;
+        let run = job(&format!(r#"{{"key":"{}"}}"#, last.blob_key()));
+
+        for _ in ["removed", "gone already"] {
+            while_off(&no_files, &blobs).handle(&run).await.unwrap();
+            assert!(blobs.get(last.blob_key()).await.unwrap().is_none());
         }
     }
 

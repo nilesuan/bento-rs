@@ -110,6 +110,14 @@ impl FileRepository for InMemoryFileRepository {
             .cloned()
             .collect())
     }
+
+    async fn any_besides(&self, owner: Option<OwnerId>) -> Result<bool, AppError> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(state
+            .files
+            .iter()
+            .any(|file| Some(file.owner_id()) != owner))
+    }
 }
 
 #[async_trait]

@@ -491,7 +491,7 @@ An admin deletes a user with `DELETE /api/v1/users/{id}` or the `deleteUser` mut
   | `identity` | First, it refuses every access token issued to the user until then. Then it deletes their credential, sessions, connected apps, email-link tokens and links to a provider |
   | `access` | Their roles, group memberships and attached policies |
   | `features` | Their id, from every rollout that names it |
-  | `files` | The records of their files created until `until`, 100 at a time and the rest by `files:EraseOwnerFilesUntil` jobs, which carry that time; their contents, by a `files:DeleteContent` job each |
+  | `files` | The records of their files created until `until`, 100 at a time and the rest by `files:EraseOwnerFilesUntil` jobs, which carry that time; their contents, by a `files:DeleteContent` job each. While the module is [off](#switches), those jobs delete them all, once the erasure has found the store |
   | `notifications` | Every email about their account, pending or sent, and those to their address that are about no account, until `until`; not those of a new account with the same address |
   | `orders` | Their orders |
 

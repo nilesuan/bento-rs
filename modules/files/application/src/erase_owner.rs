@@ -11,7 +11,10 @@ use kernel::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{delete_content::removal_of, whereabouts::Whereabouts};
+use crate::{
+    delete_content::removal_of,
+    whereabouts::{Store, Whereabouts, not_there},
+};
 
 /// How many of the owner's files are deleted at a time.
 const BATCH: u32 = 100;
@@ -35,11 +38,14 @@ const BATCH: u32 = 100;
 /// record goes, so that a failure leaves the record for the next try to
 /// find, never content that nothing names. A try that stops partway leaves
 /// the files it deleted deleted.
+///
+/// While the module is off, the erasure makes sure of the store, and leaves
+/// every file to that job ([`Self::while_off`]).
 #[derive(Clone)]
 pub struct EraseOwnerFiles {
     files: Arc<dyn FileRepository>,
     jobs: Arc<dyn Jobs>,
-    /// What it asks before each batch, while the module is off.
+    /// What it asks of the store, while the module is off.
     whereabouts: Option<Whereabouts>,
 }
 
@@ -52,9 +58,13 @@ impl EraseOwnerFiles {
         }
     }
 
-    /// The same, while the module is off: where the store may be another one
-    /// than the files are in, it fails and leaves their records, which name
-    /// the contents for as long as it takes.
+    /// The same, while the module is off, when its store may be another one
+    /// than the files are in (ADR 0170). Unless it holds files that it knows,
+    /// the erasure fails and leaves the records, which name the contents for
+    /// as long as it takes. If it does, the erasure queues a job that deletes
+    /// them all and says that the store was found: once a try has removed the
+    /// last content that was there and then stopped, nothing shows it any
+    /// more.
     pub(crate) fn while_off(self, whereabouts: Whereabouts) -> Self {
         Self {
             whereabouts: Some(whereabouts),
@@ -67,7 +77,10 @@ impl EraseOwnerFiles {
 impl UserEraser for EraseOwnerFiles {
     async fn erase_user(&self, user: &ErasedUser) -> Result<(), AppError> {
         let owner = OwnerId::from_uuid(user.id);
-        self.batch(owner, user.until, Rest::First).await
+        match &self.whereabouts {
+            Some(whereabouts) => self.find_the_store(whereabouts, owner, user.until).await,
+            None => self.batch(owner, user.until, Rest::First).await,
+        }
     }
 }
 
@@ -78,6 +91,11 @@ impl UserEraser for EraseOwnerFiles {
 struct OwnerFiles {
     owner_id: Uuid,
     until: Timestamp,
+    /// Whether what queued it, while the module was off, found the store
+    /// that the files are in. One queued while the module is on, or by a
+    /// release before 0.5.0, does not say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    store_found: bool,
 }
 
 /// Runs `files:EraseOwnerFilesUntil` jobs, and the `files:EraseOwnerFiles`
@@ -95,12 +113,18 @@ impl JobHandler for EraseOwnerFiles {
             OwnerFiles {
                 owner_id: job.payload()?,
                 until: job.enqueued_at(),
+                store_found: false,
             }
         } else {
             job.payload()?
         };
-        self.batch(OwnerId::from_uuid(files.owner_id), files.until, Rest::Last)
-            .await
+        let owner = OwnerId::from_uuid(files.owner_id);
+        match &self.whereabouts {
+            Some(whereabouts) if !files.store_found => {
+                self.find_the_store(whereabouts, owner, files.until).await
+            }
+            _ => self.batch(owner, files.until, Rest::Last).await,
+        }
     }
 }
 
@@ -117,12 +141,32 @@ enum Rest {
 }
 
 impl EraseOwnerFiles {
+    /// While the module is off: queues the job that deletes the owner's
+    /// files, if there are any, once it has found them in the store.
+    async fn find_the_store(
+        &self,
+        whereabouts: &Whereabouts,
+        owner: OwnerId,
+        until: Timestamp,
+    ) -> Result<(), AppError> {
+        let Some(file) = self.files.some_of_owner(owner, until, 1).await?.pop() else {
+            return Ok(());
+        };
+        match whereabouts.look(file.blob_key(), Some(owner)).await? {
+            Store::Right => self.queue_the_rest(owner, until).await,
+            Store::Another | Store::Unknown => Err(not_there(file.blob_key())),
+        }
+    }
+
     /// Deletes the next of the owner's files that were created at or before
     /// `until`, and queues a job for the rest.
     async fn batch(&self, owner: OwnerId, until: Timestamp, rest: Rest) -> Result<(), AppError> {
         let files = self.files.some_of_owner(owner, until, BATCH + 1).await?;
-        if let (Some(whereabouts), Some(file)) = (&self.whereabouts, files.first()) {
-            whereabouts.check(file.blob_key()).await?;
+        // The store was found, and the settings may have changed since.
+        if let (Some(whereabouts), Some(file)) = (&self.whereabouts, files.first())
+            && whereabouts.look(file.blob_key(), Some(owner)).await? == Store::Another
+        {
+            return Err(not_there(file.blob_key()));
         }
         let more = files.len() > BATCH as usize;
         if more && rest == Rest::First {
@@ -145,11 +189,13 @@ impl EraseOwnerFiles {
         Ok(())
     }
 
-    /// Queues the job that deletes the rest, with the same time.
+    /// Queues the job that deletes the rest, with the same time. While the
+    /// module is off, only what has found the store comes here.
     async fn queue_the_rest(&self, owner: OwnerId, until: Timestamp) -> Result<(), AppError> {
         let rest = OwnerFiles {
             owner_id: owner.as_uuid(),
             until,
+            store_found: self.whereabouts.is_some(),
         };
         self.jobs
             .enqueue(NewJob::new(ERASE_OWNER_FILES_UNTIL, &rest)?)
@@ -322,6 +368,10 @@ mod tests {
         async fn existing_keys(&self, keys: &[BlobKey]) -> Result<Vec<BlobKey>, AppError> {
             self.inner.existing_keys(keys).await
         }
+
+        async fn any_besides(&self, owner: Option<OwnerId>) -> Result<bool, AppError> {
+            self.inner.any_besides(owner).await
+        }
     }
 
     #[tokio::test]
@@ -390,42 +440,114 @@ mod tests {
         assert_eq!(next(), 1, "the next job, once this one's 100 are gone");
     }
 
+    /// The eraser of a module that is off, with `files` as its records and
+    /// `blobs` as its store.
+    fn while_off(
+        files: Arc<dyn FileRepository>,
+        blobs: &InMemoryBlobStore,
+        jobs: &Arc<FakeJobs>,
+    ) -> EraseOwnerFiles {
+        let whereabouts = Whereabouts::new(files.clone(), Arc::new(blobs.clone()));
+        EraseOwnerFiles::new(files, jobs.clone()).while_off(whereabouts)
+    }
+
+    /// How many files `owner` has left.
+    async fn left(files: &InMemoryFileRepository, owner: Uuid) -> usize {
+        let owner = OwnerId::from_uuid(owner);
+        let left = files.some_of_owner(owner, Timestamp::MAX, 10 * BATCH).await;
+        left.unwrap().len()
+    }
+
+    /// The payload of the job that says that the store was found.
+    fn rest_in_the_right_store(owner: Uuid) -> String {
+        format!(r#"{{"ownerId":"{owner}","until":"{UNTIL}","storeFound":true}}"#)
+    }
+
     /// Its settings may name another store than the one that they are in. The
     /// records then stay, and name the contents.
     #[tokio::test]
-    async fn while_the_module_is_off_it_deletes_nothing_until_the_store_is_the_right_one() {
+    async fn while_the_module_is_off_it_deletes_nothing_until_it_has_found_the_store() {
         let files = Arc::new(InMemoryFileRepository::default());
         let (elsewhere, blobs) = (InMemoryBlobStore::default(), InMemoryBlobStore::default());
         let jobs = Arc::new(FakeJobs::new());
-        let ada = Uuid::now_v7();
+        let (ada, bob) = (Uuid::now_v7(), Uuid::now_v7());
         for _ in 0..(BATCH + 5) {
             stored_file(&files, &blobs, ada).await;
         }
-        let with = |blobs: &InMemoryBlobStore| {
-            let whereabouts = Whereabouts::new(files.clone(), Arc::new(blobs.clone()));
-            EraseOwnerFiles::new(files.clone(), jobs.clone()).while_off(whereabouts)
-        };
-        let left = async || {
-            let owner = OwnerId::from_uuid(ada);
-            let left = files.some_of_owner(owner, Timestamp::MAX, 2 * BATCH).await;
-            left.unwrap().len()
-        };
-        let rest = job(ERASE_OWNER_FILES_UNTIL, &rest_of(ada, UNTIL));
+        let bobs = stored_file(&files, &blobs, bob).await;
+        // Queued for the rest before the module was turned off.
+        let earlier = job(ERASE_OWNER_FILES_UNTIL, &rest_of(ada, UNTIL));
+        // Queued by what found the store, whose settings are lost since.
+        let found = job(ERASE_OWNER_FILES_UNTIL, &rest_in_the_right_store(ada));
 
-        let first = with(&elsewhere).erase_user(&erased(ada)).await;
-        let next = with(&elsewhere).handle(&rest).await;
-        for tried in [first, next] {
+        let lost = while_off(files.clone(), &elsewhere, &jobs);
+        for tried in [
+            lost.erase_user(&erased(ada)).await,
+            lost.handle(&earlier).await,
+            lost.handle(&found).await,
+        ] {
             assert_eq!(tried.unwrap_err().kind(), ErrorKind::Internal);
         }
-        assert_eq!(left().await, BATCH as usize + 5);
+        assert_eq!(left(&files, ada).await, BATCH as usize + 5);
         assert!(jobs.enqueued().is_empty(), "nor is a content removed");
 
-        with(&blobs).erase_user(&erased(ada)).await.unwrap();
-        assert_eq!(left().await, 5);
-        with(&blobs).handle(&rest).await.unwrap();
-        assert_eq!(left().await, 0);
+        let right = while_off(files.clone(), &blobs, &jobs);
+        right.erase_user(&erased(ada)).await.unwrap();
+        right.handle(&earlier).await.unwrap();
+        assert_eq!(left(&files, ada).await, BATCH as usize + 5, "by a job");
+        let queued = jobs.enqueued();
+        assert_eq!(queued.len(), 2);
+        for job in &queued {
+            assert_eq!(job.kind(), ERASE_OWNER_FILES_UNTIL);
+            assert_eq!(job.payload(), rest_in_the_right_store(ada));
+        }
+
+        right.handle(&found).await.unwrap();
+        assert_eq!(left(&files, ada).await, 5);
+        let next = jobs.enqueued().pop().expect("a job for the rest");
+        assert_eq!(next.payload(), rest_in_the_right_store(ada));
+        right
+            .handle(&job(next.kind(), next.payload()))
+            .await
+            .unwrap();
+        assert_eq!(left(&files, ada).await, 0);
+        assert_eq!(files.find_by_id(bobs.id()).await.unwrap(), Some(bobs));
         // An owner who has none asks nothing of the store.
-        with(&elsewhere).erase_user(&erased(ada)).await.unwrap();
+        lost.erase_user(&erased(ada)).await.unwrap();
+    }
+
+    /// The content of the last file of all may be gone before its record is,
+    /// where a try stops between the two. Nothing then shows the store.
+    #[tokio::test]
+    async fn while_the_module_is_off_a_job_that_was_cut_short_ends_with_the_last_file_of_all() {
+        let files = Arc::new(InMemoryFileRepository::default());
+        let blobs = InMemoryBlobStore::default();
+        let jobs = Arc::new(FakeJobs::new());
+        let ada = Uuid::now_v7();
+        let last = stored_file(&files, &blobs, ada).await;
+        let cut_short = Arc::new(FailsPartway {
+            inner: files.clone(),
+            deletes: std::sync::atomic::AtomicUsize::new(0),
+        });
+
+        let whole = while_off(files.clone(), &blobs, &jobs);
+        whole.erase_user(&erased(ada)).await.unwrap();
+        let [found] = jobs.enqueued().try_into().expect("one job");
+        let found = job(found.kind(), found.payload());
+        let err = while_off(cut_short, &blobs, &jobs)
+            .handle(&found)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal, "tried again");
+        assert_eq!(jobs.enqueued()[1].kind(), DELETE_CONTENT);
+        blobs.delete(last.blob_key()).await.unwrap();
+
+        let meanwhile = whole.erase_user(&erased(ada)).await;
+        assert!(meanwhile.is_err(), "it finds no store to be sure of");
+        whole.handle(&found).await.unwrap();
+
+        assert_eq!(left(&files, ada).await, 0);
+        whole.erase_user(&erased(ada)).await.unwrap();
     }
 
     /// A copy of a job for the rest of a deleted owner's files that runs

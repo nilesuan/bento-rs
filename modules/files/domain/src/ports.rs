@@ -46,6 +46,12 @@ pub trait FileRepository: Send + Sync {
     /// record that a replica has not seen yet (ADR 0164). For a page of
     /// [`BlobStore::list`], 1,000 keys at most.
     async fn existing_keys(&self, keys: &[BlobKey]) -> Result<Vec<BlobKey>, AppError>;
+
+    /// Whether any file has a record, not counting those of `owner` where
+    /// one is given, read from the writer: while the module is off, a store
+    /// that holds none of their contents is another one than they are in
+    /// (ADR 0170).
+    async fn any_besides(&self, owner: Option<OwnerId>) -> Result<bool, AppError>;
 }
 
 /// The records of the files that someone deleted from another user

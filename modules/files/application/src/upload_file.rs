@@ -630,6 +630,10 @@ mod tests {
         async fn existing_keys(&self, _: &[BlobKey]) -> Result<Vec<BlobKey>, AppError> {
             Ok(Vec::new())
         }
+
+        async fn any_besides(&self, _: Option<OwnerId>) -> Result<bool, AppError> {
+            Ok(false)
+        }
     }
 
     #[tokio::test]
