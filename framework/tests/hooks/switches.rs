@@ -162,32 +162,23 @@ async fn a_module_that_is_off_and_ran_before_still_needs_its_settings() {
     );
 }
 
-/// It may be where the settings said before, and then only its job knows of
-/// it.
+/// The content is gone already, and no other file is left. The job would be
+/// dead by the end, had it failed each time, or had nothing run it for a day.
 #[tokio::test]
-async fn while_files_is_off_a_content_that_is_not_found_waits_for_an_admin() {
-    let program = a_program().build();
+async fn while_files_is_off_its_jobs_still_run() {
+    let app = start_without(&a_program().build(), "files", Off::RanBefore).await;
     let content = json!({ "key": Uuid::now_v7() });
+    let removal = NewJob::new(DELETE_CONTENT, &content).unwrap();
 
-    for (off, dead) in [(off(&[]), 0), (off(&[("files", Off::RanBefore)]), 1)] {
-        let app = try_start_without(&program, off, &[]).await.unwrap();
-        let removal = NewJob::new(DELETE_CONTENT, &content).unwrap();
-        app.enqueue(removal).await;
-        for _ in 0..DELETE_CONTENT.max_attempts() {
-            app.run_jobs().await;
-            app.advance(TimeDelta::hours(1));
-        }
-
-        let admin = app.admin().await;
-        let listed = app.get("/api/v1/jobs/dead", Some(&admin)).await.body;
-        let jobs = listed["items"].as_array().expect("a list");
-        assert_eq!(jobs.len(), dead, "{listed}");
-        for job in jobs {
-            assert_eq!(job["payload"], content);
-            let error = job["error"].as_str().unwrap_or_default();
-            assert!(error.contains("nothing is stored under"), "{error}");
-        }
+    app.enqueue(removal).await;
+    for _ in 0..DELETE_CONTENT.max_attempts() {
+        app.run_jobs().await;
+        app.advance(TimeDelta::hours(3));
     }
+
+    let admin = app.admin().await;
+    let dead = app.get("/api/v1/jobs/dead", Some(&admin)).await.body;
+    assert_eq!(dead["items"], json!([]));
 }
 
 #[tokio::test]
