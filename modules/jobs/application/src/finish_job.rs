@@ -38,7 +38,8 @@ pub enum Outcome {
     /// not count as a try.
     PutOff { at: Timestamp },
     /// The job is kept as a dead job: the try failed for good, or it was
-    /// the last one the job's kind allows.
+    /// the last one the job's kind allows, or for a day no worker that can
+    /// run the job took it.
     Dead,
 }
 
@@ -124,42 +125,29 @@ impl FinishJob {
             tracing::warn!(error = %error, retry_at = %at, "the job failed; it will be tried again");
             return Ok(Outcome::Retried { at });
         }
-        let ended = bury(
-            &*self.queue,
-            &*self.dead,
-            &claim.job,
-            job.attempts(),
-            &error,
-            now,
-        )
-        .await?;
-        if ended {
-            release(&*self.keys, [job]).await;
-        }
-        tracing::error!(
-            error = err.source().unwrap_or(&err),
-            details = %error,
-            "the job died; an admin can retry it"
-        );
-        Ok(Outcome::Dead)
+        self.kill(claim, job.attempts(), &err, &error, now).await
     }
 
     /// Leaves `claim`'s job, which this process cannot run because of `why`,
     /// for a worker of one that can, untried, as
     /// [`ClaimJobs`](crate::ClaimJobs) leaves one whose kind it does not
-    /// know. Once workers have left it for [`UNKNOWN_KIND_PATIENCE`], drops
-    /// it instead: nothing is left to run it for.
+    /// know. Once workers have left it for [`UNKNOWN_KIND_PATIENCE`], keeps
+    /// it as a dead job instead.
     pub async fn leave(&self, claim: &Claim, why: &AppError) -> Result<Outcome, AppError> {
         let now = self.clock.now();
+        let job = claim.job.job();
         let reason = describe(why);
-        let first = claim.job.job().passed_over_at();
+        let first = job.passed_over_at();
         let since = first.unwrap_or(now);
         if now - since >= UNKNOWN_KIND_PATIENCE {
-            tracing::info!(
-                reason = %reason,
-                "no worker that can run the job took it within a day: it is dropped"
+            let error = format!(
+                "for {} hours, workers that cannot run the job left it for one that can: retry it \
+                 once one runs. The last one said {reason}",
+                UNKNOWN_KIND_PATIENCE.num_hours()
             );
-            return self.execute(claim, Ok(())).await;
+            // This claim ran nothing: the job was tried one time fewer.
+            let tries = job.attempts().saturating_sub(1);
+            return self.kill(claim, tries, why, &error, now).await;
         }
         // Its unique key, if it has one, outlasts the wait: the claim keeps
         // it for longer.
@@ -169,8 +157,8 @@ impl FinishJob {
             tracing::info!(
                 reason = %reason,
                 due_at = %at,
-                "this worker cannot run the job, and leaves it for one that can. It is dropped \
-                 if none takes it within a day"
+                "this worker cannot run the job, and leaves it for one that can. It dies if none \
+                 takes it within a day"
             );
         } else {
             tracing::debug!(
@@ -180,6 +168,28 @@ impl FinishJob {
             );
         }
         Ok(Outcome::PutOff { at })
+    }
+
+    /// Keeps `claim`'s job as a dead job after `tries` tries, because of
+    /// `err`. Admins read `details`.
+    async fn kill(
+        &self,
+        claim: &Claim,
+        tries: u32,
+        err: &AppError,
+        details: &str,
+        now: Timestamp,
+    ) -> Result<Outcome, AppError> {
+        let ended = bury(&*self.queue, &*self.dead, &claim.job, tries, details, now).await?;
+        if ended {
+            release(&*self.keys, [claim.job.job()]).await;
+        }
+        tracing::error!(
+            error = err.source().unwrap_or(err),
+            details = %details,
+            "the job died; an admin can retry it"
+        );
+        Ok(Outcome::Dead)
     }
 }
 
@@ -525,7 +535,7 @@ mod tests {
     /// The day starts when a worker first leaves it, however long ago the job
     /// was queued: this one waited three days for its time.
     #[tokio::test]
-    async fn a_job_that_every_worker_leaves_for_a_day_is_dropped() {
+    async fn a_job_that_every_worker_leaves_for_a_day_dies_untried() {
         const DAY: i64 = 24 * 60 * 60;
         let due = 3 * DAY;
         let jobs = Jobs::new();
@@ -539,15 +549,17 @@ mod tests {
         let last = due + DAY + 299;
         let left = leave(&jobs, due + DAY - 1).await;
         assert_eq!(left, Outcome::PutOff { at: at(last) });
-        assert_eq!(leave(&jobs, last).await, Outcome::Done);
+        assert_eq!(leave(&jobs, last).await, Outcome::Dead);
 
-        let later = jobs
-            .at(at(last + DAY))
-            .claim_jobs
-            .execute(10)
-            .await
-            .unwrap();
-        assert!(later.is_empty() && jobs.dead_jobs().await.is_empty());
+        let dead = jobs.dead_jobs().await;
+        assert_eq!((dead[0].attempts, dead[0].died_at), (0, at(last)));
+        assert_eq!(
+            dead[0].error,
+            "for 24 hours, workers that cannot run the job left it for one that can: retry it \
+             once one runs. The last one said feature.module_off: the module is off here"
+        );
+        let later = jobs.at(at(last + DAY)).claim_jobs.execute(10).await;
+        assert!(later.unwrap().is_empty());
     }
 
     /// Puts the one job that is due after `seconds` off for a second, with an
@@ -565,10 +577,10 @@ mod tests {
     /// Only a worker that can run the job, and puts it off, starts the day
     /// again: one that had no turn for it, with its module off, does not.
     #[tokio::test]
-    async fn a_job_that_found_no_turn_while_its_module_is_off_goes_after_the_same_day() {
+    async fn a_job_that_found_no_turn_while_its_module_is_off_dies_after_the_same_day() {
         const DAY: i64 = 24 * 60 * 60;
         for (code, after_the_day) in [
-            (NO_TURN_WHILE_OFF, Outcome::Done),
+            (NO_TURN_WHILE_OFF, Outcome::Dead),
             ("job.no_turn", Outcome::PutOff { at: at(DAY + 15) }),
             ("mail.busy", Outcome::PutOff { at: at(DAY + 15) }),
         ] {

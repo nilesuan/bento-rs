@@ -504,7 +504,6 @@ impl Worker {
     async fn end(self, claim: Claim, result: Result<(), AppError>, started: Instant) {
         // Another process may have the job's module on.
         let left = matches!(&result, Err(err) if err.code() == MODULE_OFF);
-        // A job put off did not fail: it has yet to be tried.
         let put_off = left || matches!(&result, Err(err) if err.retry_after().is_some());
         let failure = result.as_ref().err().map(AppError::code);
         let ended = match &result {
@@ -515,7 +514,9 @@ impl Worker {
             Ok(outcome) => {
                 let span = Span::current();
                 span.record("job.outcome", outcome.as_str());
-                if let Some(code) = failure.filter(|_| !put_off) {
+                // A job put off did not fail: it has yet to be tried.
+                let yet_to_run = matches!(outcome, Outcome::PutOff { .. });
+                if let Some(code) = failure.filter(|_| !yet_to_run) {
                     span.record("otel.status_code", "ERROR");
                     span.record("error.type", code);
                 }
@@ -705,6 +706,16 @@ mod tests {
         }
     }
 
+    /// Asks for each of its jobs to go to a process that has its module on.
+    struct ForAnother;
+
+    #[async_trait]
+    impl JobHandler for ForAnother {
+        async fn handle(&self, _: &Job) -> Result<(), AppError> {
+            Err(AppError::conflict(MODULE_OFF, "the module is off here"))
+        }
+    }
+
     /// Says that it runs, then waits to be let go.
     #[derive(Default)]
     struct WaitsToEnd {
@@ -757,6 +768,23 @@ mod tests {
         attributes
             .filter(|attribute| attribute.key.as_str() == "job.outcome")
             .map(|attribute| attribute.value.to_string())
+            .collect()
+    }
+
+    /// The status of each try's span, in the order they ended, then how the
+    /// try did, and the code of its error if it says one.
+    fn traces(spans: &InMemorySpanExporter) -> Vec<(Status, Vec<String>)> {
+        let spans = spans.get_finished_spans().unwrap();
+        let tries = spans.iter().filter(|span| span.name.starts_with("job "));
+        tries
+            .map(|span| {
+                let says = ["job.outcome", "error.type"].into_iter().filter_map(|key| {
+                    let mut attributes = span.attributes.iter();
+                    attributes.find(|attribute| attribute.key.as_str() == key)
+                });
+                let says = says.map(|attribute| attribute.value.to_string());
+                (span.status.clone(), says.collect())
+            })
             .collect()
     }
 
@@ -1689,20 +1717,41 @@ mod tests {
 
         assert_eq!(setup.worker(1).run_due().await, [WORKS]);
 
-        let spans = spans.get_finished_spans().unwrap();
-        let job = spans
-            .iter()
-            .find(|span| span.name == "job tests:Works")
-            .expect("the try's span");
-        assert_eq!(job.status, Status::Unset);
-        let recorded: Vec<_> = job
-            .attributes
-            .iter()
-            .filter(|attribute| ["job.outcome", "error.type"].contains(&attribute.key.as_str()))
-            .map(|attribute| attribute.value.to_string())
-            .collect();
-        assert_eq!(recorded, ["put_off"], "and no error's code");
+        let no_failure = (Status::Unset, vec!["put_off".to_owned()]);
+        assert_eq!(traces(&spans), [no_failure], "and no error's code");
         assert!(setup.dead().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_job_left_for_another_worker_fails_in_its_trace_only_once_it_dies() {
+        let (spans, _traced) = traced();
+        let queue = Arc::new(InMemoryJobQueue::default());
+        let mut setup = setup_with(queue.clone());
+        setup.handlers = Handlers::default();
+        setup
+            .handlers
+            .add([(WORKS, Arc::new(ForAnother) as Arc<dyn JobHandler>)])
+            .unwrap();
+        setup.enqueue(WORKS).await;
+        assert_eq!(setup.worker(1).run_due().await, [WORKS]);
+
+        // As if that had been a day ago.
+        let now = SystemClock.now();
+        let due = now + TimeDelta::minutes(1);
+        let left = queue.claim(due, due, 1).await.unwrap();
+        let since = Some(now - TimeDelta::days(1));
+        queue.pass_over(&left[0], now, since).await.unwrap();
+        assert_eq!(setup.worker(1).run_due().await, [WORKS]);
+
+        let says = |says: &[&str]| says.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            traces(&spans),
+            [
+                (Status::Unset, says(&["put_off"])),
+                (Status::error(""), says(&["dead", MODULE_OFF])),
+            ]
+        );
+        assert_eq!(setup.dead().await.len(), 1);
     }
 
     /// A caller may send anything in `baggage`, and nothing would read it

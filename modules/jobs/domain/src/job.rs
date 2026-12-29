@@ -427,7 +427,7 @@ pub fn retry_delay(id: JobId, attempts: u32) -> TimeDelta {
 /// it off: one that never ends, as when its worker stops, does not.
 ///
 /// A worker leaves for as long a job that waits for a feature of a module
-/// that is off in its process, and may be on in another. It then drops it.
+/// that is off in its process, and may be on in another.
 pub const UNKNOWN_KIND_PATIENCE: TimeDelta = TimeDelta::hours(24);
 
 /// How long a job waits after a worker that does not know its kind passes

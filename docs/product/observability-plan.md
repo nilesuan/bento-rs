@@ -153,7 +153,6 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `the job failed; it will be tried again` | `error`, `retry_at` | [finish_job.rs] |
 | DEBUG | `the job cannot run yet; it is put off` | `reason`, `retry_at` | [finish_job.rs] |
 | INFO | `this worker cannot run the job, and leaves it for one that can. …`, the first time that a worker leaves a job which waits for a feature of a module that is off in its process, and may be on in another | `reason`, `due_at` | [finish_job.rs] |
-| INFO | `no worker that can run the job took it within a day: it is dropped`, of such a job | `reason` | [finish_job.rs] |
 | ERROR | `the job died; an admin can retry it` | after a try, `error` (an internal error's cause, else the error) and `details` (the text admins read, with its code and causes); at claim time, `error` (the reason), `job.id` and `job.kind` | [finish_job.rs], [claim_jobs.rs] |
 | WARN | `the job's lease ran out before it died; another worker holds it` | none | [finish_job.rs] |
 | ERROR | `could not keep a dead job; …` | `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message), `job.id` | [claim_jobs.rs] |

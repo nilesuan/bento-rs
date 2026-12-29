@@ -203,32 +203,26 @@ async fn a_worker_that_has_the_module_off_leaves_its_work_to_one_that_has_it_on(
 }
 
 /// Its jobs take turns, and of those that come up together one alone finds
-/// one: the others wait no longer than their day for that. Any that was still
-/// there would ring the bell once the module is on again.
+/// one: the others wait no longer than their day for that.
 #[tokio::test]
-async fn work_that_waits_for_a_module_that_stays_off_is_dropped_after_a_day() {
+async fn work_that_waits_for_a_module_that_stays_off_dies_after_a_day() {
     let door = Door::default();
     let rung = door.rung.clone();
     let program = a_program().module(door).build();
-    let off = start_without(&program, "door", Off::RanBefore).await;
+    let app = start_without(&program, "door", Off::RanBefore).await;
     for _ in 0..3 {
-        off.enqueue(NewJob::new(RING, &()).unwrap()).await;
+        app.enqueue(NewJob::new(RING, &()).unwrap()).await;
     }
+    let dead_after = async |hours: u32| {
+        for _ in 0..12 * hours {
+            app.run_jobs().await;
+            app.advance(TimeDelta::minutes(5));
+        }
+        let dead = app.modules.jobs.count_dead_jobs.execute().await;
+        dead.expect("they are in memory")
+    };
 
-    for _ in 0..25 * 12 {
-        off.run_jobs().await;
-        off.advance(TimeDelta::minutes(5));
-    }
-
-    let on = start(&program).await;
-    let admin = on.admin().await;
-    turn(&on, &admin, true).await;
-    let handlers = on.modules.job_handlers.clone();
-    let worker = Worker::new(&off.modules.jobs, handlers, NonZeroU32::new(16).unwrap());
-    off.advance(TimeDelta::days(1));
-    assert!(worker.run_due().await.is_empty());
+    assert_eq!(dead_after(23).await, 0);
+    assert_eq!(dead_after(2).await, 3);
     assert_eq!(rung.load(Ordering::SeqCst), 0);
-    let admin = off.admin().await;
-    let dead = off.get("/api/v1/jobs/dead", Some(&admin)).await.body;
-    assert_eq!(dead["items"], json!([]));
 }

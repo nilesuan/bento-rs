@@ -118,6 +118,8 @@ AUTH=$(mktemp) && printf 'authorization: Bearer %s\n' "$TOKEN" > "$AUTH" && unse
 
 A job that died because "for 24 hours, workers that do not know the job kind … passed it over" waited a day for a release that knows its kind, as after a rollback, or after its kind was removed: delete it if no release will process it. A job that died because "no module declares the job kind … any more" was claimed by a worker from before #36. For either reason, retry only when at least one worker and the release where `$API` answers declare the kind, and every worker that can claim the retried job either declares it or passes unknown kinds over. Stop or isolate any incompatible pre-#36 worker first. The API can still return step 4's 409 if its release does not declare the kind.
 
+A job that died because "for 24 hours, workers that cannot run the job left it for one that can" waited a day for a worker that has the module of its feature on ([ADR 0171](../adr/0171-keep-the-flag-of-an-optional-part.md)): retry it once one runs, or delete it if the module stays off.
+
 **Verify:** first confirm that the next try for this job ID, in the span `job <kind>`, ended with `job.outcome` `done`. If a dead record for the same job ID is still listed, fetch it again as in step 2 just before deleting it. Delete it using step 5 only if both `diedAt` and `error` match what you noted in step 2. If either differs or you cannot verify a match, keep the record and investigate the failure. The comparison reduces the risk, but the API deletes by job ID and does not support conditional deletion: a newer record could replace the one you checked before the delete reaches the API. After deleting, list the dead jobs again and confirm the record is gone.
 
 ### RB-06 Email that is not delivered
