@@ -7,16 +7,27 @@ use notifications_domain::{
     NotificationId, NotificationRepository, NotificationStatus, Subject,
 };
 use platform::{
-    crypto::{EncryptedColumn, ModuleKeys, Opener},
+    crypto::{EncryptedColumn, ModuleKeys, Opener, Tie, Unopened},
     database::{Database, PgTimestamp},
 };
 use sqlx::{Postgres, postgres::PgArguments, query::Query};
 use uuid::Uuid;
 
 /// An email's body, while it waits to be sent: it may hold a link with a
-/// token in it.
-const BODY: EncryptedColumn =
-    EncryptedColumn::new("notifications.notifications", "encrypted_body").in_place_of("body");
+/// token in it. Tied to the address that it goes to, or whoever can write to
+/// the database would have it sent to one of their own; and to the subject,
+/// so that nobody puts another text over it.
+const BODY: EncryptedColumn = EncryptedColumn::new("notifications.notifications", "encrypted_body")
+    .in_place_of("body")
+    .tied_to(&["recipient", "subject"]);
+
+/// What [`BODY`] is tied to, as the row holds it.
+fn ties<'v>(recipient: &'v str, subject: Option<&'v str>) -> [Tie<'v>; 2] {
+    [
+        ("recipient", Some(recipient.as_bytes())),
+        ("subject", subject.map(str::as_bytes)),
+    ]
+}
 
 /// The columns that the module encrypts.
 pub const ENCRYPTED: &[EncryptedColumn] = &[BODY];
@@ -133,23 +144,46 @@ struct NotificationRow {
     key_version: Option<i32>,
 }
 
+/// Why a row does not make a notification. It holds nothing from the row.
+enum Unreadable {
+    /// It never will: the row is corrupt, or was changed.
+    Corrupt(String),
+    /// Not as things are. It may with another `APP_ENCRYPTION`, or once a
+    /// lost key is back.
+    ForNow(Unopened),
+}
+
+impl From<Unopened> for Unreadable {
+    fn from(unopened: Unopened) -> Self {
+        if unopened.is_for_good() {
+            Self::Corrupt(unopened.to_string())
+        } else {
+            Self::ForNow(unopened)
+        }
+    }
+}
+
 impl NotificationRow {
     /// Rows are validated on the way in, and a subject is read as any
     /// release may have stored it, so a row that does not parse is corrupt,
     /// or was written by a later build. So is one whose body `keys` do not
     /// open. The error names the field, and holds nothing from the row.
-    fn into_notification(self, keys: &Opener) -> Result<Notification, String> {
-        let corrupt = |field: &str| format!("invalid {field}");
+    fn into_notification(self, keys: &Opener) -> Result<Notification, Unreadable> {
+        let corrupt = |field: &str| Unreadable::Corrupt(format!("invalid {field}"));
         let message = match self.channel.as_str() {
-            "email" => Message::Email(Email::new(
-                EmailAddress::parse(&self.recipient).map_err(|_| corrupt("recipient"))?,
-                Subject::from_stored(self.subject.as_deref().unwrap_or_default())
-                    .map_err(|_| corrupt("subject"))?,
-                keys.row(self.id, self.key_version)
-                    .open_text_or(&BODY, self.encrypted_body.as_deref(), &self.body)
-                    .map_err(|unopened| unopened.to_string())?
-                    .ok_or_else(|| corrupt("body"))?,
-            )),
+            "email" => {
+                let to = EmailAddress::parse(&self.recipient).map_err(|_| corrupt("recipient"))?;
+                let subject = Subject::from_stored(self.subject.as_deref().unwrap_or_default())
+                    .map_err(|_| corrupt("subject"))?;
+                let ties = ties(&self.recipient, self.subject.as_deref());
+                let row = keys.row(self.id, self.key_version).tied_to(&ties);
+                let body = row.open_in_place(&BODY, self.encrypted_body.as_deref(), &self.body)?;
+                Message::Email(Email::new(
+                    to,
+                    subject,
+                    body.ok_or_else(|| corrupt("body"))?,
+                ))
+            }
             _ => return Err(corrupt("channel")),
         };
         let status = match self.status.as_str() {
@@ -188,8 +222,10 @@ fn attempts(notification: &Notification) -> Result<i32, AppError> {
 impl NotificationRepository for PgNotificationRepository {
     async fn insert(&self, notification: &Notification) -> Result<(), AppError> {
         let Message::Email(email) = notification.message();
+        let ties = ties(email.to().as_str(), Some(email.subject().as_str()));
         let key = self.keys.to_write().await?;
-        let row = key.row(notification.id().as_uuid());
+        let row = key.row(notification.id().as_uuid()).tied_to(&ties);
+        let body = row.seal_in_place(&BODY, email.body())?;
         sqlx::query(concat!(
             "INSERT INTO notifications.notifications (",
             columns!(),
@@ -198,7 +234,7 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(notification.id().as_uuid())
         .bind(email.to().as_str())
         .bind(email.subject().as_str())
-        .bind(row.readable(email.body()))
+        .bind(body.readable)
         .bind(status_name(notification.status()))
         .bind(attempts(notification)?)
         .bind(notification.last_error())
@@ -206,7 +242,7 @@ impl NotificationRepository for PgNotificationRepository {
         .bind(PgTimestamp::from(notification.next_attempt_at()))
         .bind(notification.sent_at().map(PgTimestamp::from))
         .bind(notification.account_id())
-        .bind(row.seal(&BODY, email.body().as_bytes())?)
+        .bind(body.sealed)
         .bind(row.version())
         .execute(self.db.writer())
         .await
@@ -255,11 +291,17 @@ impl NotificationRepository for PgNotificationRepository {
                 .await
                 .map_err(AppError::internal)?;
             let answered = match row {
-                // Before the claim is saved: without the key, nobody holds
-                // the email.
+                // Before the claim is saved: without the key, or while the
+                // body does not count as things are, nobody holds the email.
+                // It waits for an instance that reads it.
                 Some(row) => {
                     let keys = self.keys.to_read_on(&mut tx, [row.key_version]).await?;
-                    (Some(row.into_notification(&keys)), None)
+                    let read = match row.into_notification(&keys) {
+                        Err(Unreadable::ForNow(unopened)) => return Err(unopened.into()),
+                        Err(Unreadable::Corrupt(reason)) => Err(reason),
+                        Ok(notification) => Ok(notification),
+                    };
+                    (Some(read), None)
                 }
                 None => {
                     let found = look
@@ -294,7 +336,8 @@ impl NotificationRepository for PgNotificationRepository {
                 );
                 let give_up = sqlx::query(
                     "UPDATE notifications.notifications \
-                     SET status = 'failed', last_error = $2, body = '', encrypted_body = NULL \
+                     SET status = 'failed', last_error = $2, body = '', \
+                         encrypted_body = NULL, key_version = NULL \
                      WHERE id = $1 AND status = 'pending' AND next_attempt_at = $3 \
                        AND next_attempt_at > clock_timestamp()",
                 )
@@ -364,13 +407,15 @@ impl NotificationRepository for PgNotificationRepository {
         now: Timestamp,
     ) -> Result<bool, AppError> {
         // The domain drops the body once nothing will send it again. Until
-        // then it does not change, and is not encrypted once more.
+        // then it does not change, and is not encrypted once more. Without
+        // one, the row needs no version of the key.
         let settled = notification.status() != NotificationStatus::Pending;
         let save = sqlx::query(
             "UPDATE notifications.notifications \
              SET status = $2, attempts = $3, last_error = $4, next_attempt_at = $5, sent_at = $6, \
                  body = CASE WHEN $9 THEN '' ELSE body END, \
-                 encrypted_body = CASE WHEN $9 THEN NULL ELSE encrypted_body END \
+                 encrypted_body = CASE WHEN $9 THEN NULL ELSE encrypted_body END, \
+                 key_version = CASE WHEN $9 THEN NULL ELSE key_version END \
              WHERE id = $1 AND status = 'pending' AND next_attempt_at = $7 \
                AND next_attempt_at > GREATEST($8, clock_timestamp())",
         )

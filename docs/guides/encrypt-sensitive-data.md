@@ -7,12 +7,12 @@ Each module encrypts with a key of its own, which it makes by itself and keeps i
 | Who has | Can read what is encrypted | Can change it |
 | --- | --- | --- |
 | A copy of the database | No. They see which rows have a value, and about how long it is | |
-| The database itself, to write in | No | They can delete a value, or put back an older one of the same row. One that they made up, or took from another row, does not count |
+| The database itself, to write in | No | They can delete a value, or put back an older one of the same row. One that they made up, or took from another row, does not count, nor does an email whose address or subject they changed |
 | The settings too, or the running server | Yes | Yes |
 
 ## 1. Set the root key
 
-`openssl rand -base64 48` makes one. Set it as `APP_ENCRYPTION_KEY`: at least 32 bytes, the same for every instance and every command, and another one in each environment. All but `migrate`, `migrations` and `routes` need it, and stop without it. The [quick start](../../README.md#quick-start) puts one in `.env`.
+`openssl rand -base64 48` makes one. Set it as `APP_ENCRYPTION_KEY`: at least 32 bytes, the same for every instance and every command, and another one in each environment. All but `migrate`, `migrations` and `routes` need it, and stop without it before they change anything. The [quick start](../../README.md#quick-start) puts one in `.env`.
 
 - **Keep it in your secret store, and keep a copy of it, apart from the backups of the database.** Whoever has both reads everything. Whoever has lost it has lost what is encrypted, for good.
 - **A database belongs to its root key.** With another one, no command starts, and the error names `APP_ENCRYPTION_KEY`. So a backup of production, restored for a test, needs production's root key, or has to do without what is encrypted, as in the next point.
@@ -33,11 +33,15 @@ Each module encrypts with a key of its own, which it makes by itself and keeps i
 A new database needs nothing of this. One that has run a release before 0.5.0, or with `APP_ENCRYPTION=off`, comes to encryption in two steps, and loses no email:
 
 1. Set `APP_ENCRYPTION_KEY`, and `APP_ENCRYPTION=both`, then deploy. What is written from now on is encrypted, and is also stored readable as before. So instances of the release before, which still run during the rollout, send it too, and you can go back to that release. Each start warns that it is so.
-2. Once every instance runs the new release, and you will not go back, unset `APP_ENCRYPTION`, and restart every instance. From now on, only encrypted values count.
+2. Once no process of the release before runs any more, `bento work` included, and you will not go back, unset `APP_ENCRYPTION`, and restart every instance. From now on, only encrypted values count.
 
-Step 2 can be done too early, but then it does no harm: as long as a row is left that is not encrypted, a start stops, names the table, and changes nothing. Emails go by themselves, `MAIL_RETENTION_DAYS` after they were sent. To see how many are left: `SELECT count(*) FROM notifications.notifications WHERE key_version IS NULL OR key_version = 0;`
+**Make sure of the first half of step 2.** A release before 0.5.0 looks for an email's text only where it is readable. A process of it that still runs, such as a worker with a deployment of its own, finds none in an email that was written with `on`, and sends it without its text. No start can see that process.
 
-**To go back** to `off`, or to a release before 0.5.0, set `APP_ENCRYPTION=both` first, and restart every instance: one that still has `on` gives up on each email that another stores readable. A release before 0.5.0 looks for an email's text only where it is readable, and sends one without its text where it finds none. So wait until this says 0 before you deploy it: `SELECT count(*) FROM notifications.notifications WHERE status = 'pending' AND body = '' AND key_version > 0;`
+The rest can be done too early without harm: while an email waits whose text is not encrypted, a start stops, names the column, and changes nothing. Such emails go by themselves, most within minutes, as they are sent. To see how many are left: `SELECT count(*) FROM notifications.notifications WHERE body <> '' AND (key_version IS NULL OR key_version = 0);` If a start stops for this on a database that has had `on` all along, something other than the server put the email there. Do not set `both`, which would send it: look at the row, and delete it.
+
+A worker of the release before empties only the readable text of what it sends. What it left encrypted goes with the email, `MAIL_RETENTION_DAYS` later, or, once step 2 is done, with `UPDATE notifications.notifications SET encrypted_body = NULL, key_version = NULL WHERE status <> 'pending' AND key_version > 0;`
+
+**To go back** to `off`, or to a release before 0.5.0, set `APP_ENCRYPTION=both` first, and restart every instance: one that still has `on` does not send an email that another stored readable, and leaves it for one with `both`. Then wait until this says 0 before you deploy a release before 0.5.0, for the reason above: `SELECT count(*) FROM notifications.notifications WHERE status = 'pending' AND body = '' AND key_version > 0;`
 
 ## 3. Encrypt a column of your module
 
@@ -163,16 +167,17 @@ async fn an_invoices_name_is_not_readable_in_the_database(pool: PgPool) {
 }
 ```
 
-`module_keys`, `encrypted_columns_are_there` and `is_readable_in` come from `platform::testing`. The second checks what the migration made.
+`module_keys`, `encrypted_columns_are_there` and `is_readable_in` come from `platform::testing`, and `EncryptionMode` from `platform::config`. The second checks what the migration made.
 
 What to watch for:
 
 - **A row has one version for all its columns.** An `UPDATE` that writes one encrypted column writes them all, and `key_version`.
 - **A value is tied to its row's `id`, and to its table and column.** Renaming one, giving a row another id, or copying it in SQL leaves a value that does not open.
+- **The row's other columns can still be changed** by whoever can write to the database. Where a value must not count beside another one's, as a link must not beside another address than its own, tie it to them: `EncryptedColumn::new(…).tied_to(&["recipient"])`, and `key.row(id).tied_to(&[("recipient", Some(address.as_bytes()))])` where a row is written and read. Code that changes one of them writes the encrypted value again.
 - **Within a transaction**, read with `to_read_on(&mut tx, versions)`, which takes no second connection from the pool, and ask for `to_write()` before the transaction begins.
-- **A value that does not open is an error.** The caller gets an internal error, and the log says which column of which row it was, and why, and nothing of the value.
+- **A value that does not open is an error.** The caller gets an internal error, and the log says which column of which row it was, and why, and nothing of the value. Do not delete such a row before you have asked `Unopened::is_for_good`: a readable value counts again with `APP_ENCRYPTION=both`, and one whose key is missing once `data_keys` is restored.
 - **Only the table is encrypted.** Keep the value out of what else a module writes: logs, records of changes, the payloads of jobs, and [caches](cache-what-a-module-reads.md).
 
 **In a table that a release has made already**, add the two columns, `BYTEA` and `INTEGER` without `NOT NULL`, in a migration of their own, and make the index in another, with `CREATE INDEX CONCURRENTLY` ([guide](change-the-database-schema.md)). `key_version` is then an `Option<i32>` in the row, and rows from before have none.
 
-**In the place of a readable column** that holds values already, `EncryptedColumn::new("billing.invoices", "encrypted_name").in_place_of("name")` keeps both while `APP_ENCRYPTION` is `both`: `row.readable(invoice.name())` is what goes into the old one, and `open_text_or` reads whichever counts. The notifications module does it for an email's body ([`postgres.rs`](../../modules/notifications/infrastructure/src/postgres.rs)). As step 2 says of emails, `on` starts only once every row was written again, or is gone.
+**A column that holds readable values already** cannot be encrypted in place yet: nothing goes over a table's rows to encrypt what they hold. That comes with [#461](https://github.com/nilesuan/bento-rs/issues/461), which needs it for Bento's own modules. Until then, encrypt new columns, or have your own job read each row and write it to a new one. (`EncryptedColumn::in_place_of`, which the notifications module uses for an email's body, is for a value that goes by itself within a short time.)

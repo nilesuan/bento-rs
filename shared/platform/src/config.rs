@@ -1132,6 +1132,17 @@ pub enum ConfigError {
     GraphiqlWithoutIntrospection,
 }
 
+impl ConfigError {
+    /// The same, without an invalid value: for a variable that may hold a
+    /// secret by mistake.
+    fn unshown(self) -> Self {
+        match self {
+            Self::Invalid { name, reason, .. } => Self::InvalidSecret { name, reason },
+            other => other,
+        }
+    }
+}
+
 /// A setting that the server accepts, though it would put a secret on the
 /// network in clear, to a host off this machine, or let someone there read
 /// one: see [`Config::sent_in_clear`]. It shows its variable, never its
@@ -1236,7 +1247,11 @@ impl Config {
                 },
             },
             encryption: EncryptionConfig {
-                mode: env.parse_or("APP_ENCRYPTION", "on")?,
+                // Its name is the root key's without the end, so the key may
+                // have been put here.
+                mode: env
+                    .parse_or("APP_ENCRYPTION", "on")
+                    .map_err(ConfigError::unshown)?,
                 key: env.optional("APP_ENCRYPTION_KEY"),
                 previous_keys: env.list("APP_ENCRYPTION_PREVIOUS_KEYS"),
             },
@@ -4509,6 +4524,19 @@ mod tests {
                 config(&[("DATABASE_URL", "postgres://x"), SECRET, (name, value)]).unwrap_err();
             assert!(err.to_string().contains(name), "{err}");
         }
+    }
+
+    #[test]
+    fn a_root_key_put_into_the_setting_beside_its_own_is_not_shown() {
+        let key = "hunter2-hunter2-hunter2-hunter2-hunter2";
+
+        let refused = config(&[("DATABASE_URL", "postgres://x"), ("APP_ENCRYPTION", key)]);
+
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "invalid value for APP_ENCRYPTION (not shown, as it may hold a secret): expected \
+             `on`, `both` or `off`"
+        );
     }
 
     #[test]

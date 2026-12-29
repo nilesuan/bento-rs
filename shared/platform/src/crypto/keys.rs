@@ -9,7 +9,7 @@ use std::{
 };
 
 use kernel::AppError;
-use sqlx::{AssertSqlSafe, PgConnection};
+use sqlx::{PgConnection, Postgres, QueryBuilder};
 use tokio::{sync::Mutex, time::Instant};
 use uuid::Uuid;
 
@@ -60,8 +60,8 @@ struct Inner {
     encryption: Encryption,
     at_hand: RwLock<Arc<Versions>>,
     /// Held while a task reads the versions through the pool, so that one
-    /// does it for all.
-    reading: Mutex<()>,
+    /// does it for all. Holds how the last read failed, and when.
+    reading: Mutex<Option<(Instant, KeysError)>>,
 }
 
 /// Shows no key.
@@ -105,7 +105,7 @@ impl Versions {
 }
 
 /// Why a module's keys cannot be used. It shows no value.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum KeysError {
     #[error(
         "the {module} module has no table {module}.data_keys, which holds the keys that encrypt \
@@ -125,11 +125,13 @@ pub enum KeysError {
     )]
     NoRootKey { module: &'static str, version: i32 },
     #[error(
-        "{table} has rows that are not encrypted, which would not count while APP_ENCRYPTION is \
-         on. Set APP_ENCRYPTION=both until none is left: it encrypts each row that is written, \
-         and still reads the others"
+        "{column} has values that are not encrypted, which do not count while APP_ENCRYPTION is \
+         on. If an earlier release or another APP_ENCRYPTION wrote them, set it to `both` until \
+         none is left: it encrypts what is written, and still reads the others. If neither did, \
+         something else put them into the database, and `both` would count them: look at them \
+         first"
     )]
-    ReadableRows { table: &'static str },
+    ReadableValues { column: EncryptedColumn },
     #[error(
         "{table} has rows that were encrypted with a key which {module}.data_keys does not hold. \
          Restore that table, from the same backup as the rows"
@@ -148,10 +150,19 @@ pub enum KeysError {
         module: &'static str,
         column: EncryptedColumn,
     },
+    #[error("{column} takes the place of a readable column: write both, with `seal_in_place`")]
+    InPlace { column: EncryptedColumn },
+    #[error("{column} takes no other column's place: write it with `seal`")]
+    NotInPlace { column: EncryptedColumn },
+    #[error("{column} is tied to {tie}, which the code that writes it does not give")]
+    NotTied {
+        column: EncryptedColumn,
+        tie: &'static str,
+    },
     #[error("the {module} module's keys could not be read or saved")]
     Database {
         module: &'static str,
-        source: sqlx::Error,
+        source: Arc<sqlx::Error>,
     },
     #[error(
         "the {module} module's database did not say within {READ_WITHIN:?} which versions its \
@@ -183,11 +194,19 @@ impl ModuleKeys {
         let keys = Self::unread(module, database, columns, encryption);
         let mut versions = keys.read_since(Instant::now(), None).await?;
         keys.check(&versions)?;
+        if keys.lost(&versions).await?.is_some() {
+            // Another instance may have made a version since, and written a
+            // row with it.
+            versions = keys.read_since(Instant::now(), None).await?;
+            keys.check(&versions)?;
+            if let Some(table) = keys.lost(&versions).await? {
+                return Err(KeysError::LostKey { module, table });
+            }
+        }
         if encryption.mode() == EncryptionMode::On {
-            keys.check_readable_rows().await?;
+            keys.check_readable_values().await?;
         }
         if versions.newest().is_none() && encryption.mode() != EncryptionMode::Off {
-            keys.check_lost_versions(&versions).await?;
             let next = versions.found.keys().next_back().map_or(1, |last| last + 1);
             keys.make(next).await?;
             versions = keys.read_since(Instant::now(), None).await?;
@@ -213,7 +232,7 @@ impl ModuleKeys {
                 read_at: Instant::now(),
                 found: BTreeMap::new(),
             })),
-            reading: Mutex::new(()),
+            reading: Mutex::new(None),
         }))
     }
 
@@ -234,60 +253,73 @@ impl ModuleKeys {
         }
     }
 
-    /// The tables of the columns on the list.
-    fn tables(&self) -> BTreeSet<&'static str> {
-        self.0.columns.iter().map(|column| column.table).collect()
+    /// Whether `condition` is true of a row of `table`: both are from code.
+    async fn finds(
+        &self,
+        table: &str,
+        condition: &str,
+        numbers: &[i32],
+    ) -> Result<bool, KeysError> {
+        // ast-grep-ignore: no-formatted-sql (names and conditions from code)
+        let mut query = QueryBuilder::<Postgres>::new(format!(
+            "SELECT EXISTS (SELECT 1 FROM {table} WHERE {condition})"
+        ));
+        let mut query = query.build_query_scalar();
+        for number in numbers {
+            query = query.bind(number);
+        }
+        query
+            .fetch_one(self.0.database.writer())
+            .await
+            .map_err(|error| self.failed(error))
     }
 
-    /// Looks for rows that are not encrypted, which do not count while
+    /// Looks for values that are not encrypted, which do not count while
     /// `APP_ENCRYPTION` is `on`: those that were written while it was `off`,
-    /// and, where an encrypted column took the place of a readable one,
-    /// those of a release that knew of no other. Each table has an index on
-    /// `key_version`, so this takes no longer in a large one.
-    async fn check_readable_rows(&self) -> Result<(), KeysError> {
-        for table in self.tables() {
-            let replaces = |column: &EncryptedColumn| column.replaces.is_some();
-            let mut columns = self.0.columns.iter().filter(|column| column.table == table);
-            // ast-grep-ignore: no-formatted-sql (`table` is a name from code)
-            let query = AssertSqlSafe(format!(
-                "SELECT EXISTS (SELECT 1 FROM {table} WHERE key_version = 0) \
-                     OR ($1 AND EXISTS (SELECT 1 FROM {table} WHERE key_version IS NULL))"
-            ));
-            let found: bool = sqlx::query_scalar(query)
-                .bind(columns.any(replaces))
-                .fetch_one(self.0.database.writer())
-                .await
-                .map_err(|error| self.failed(error))?;
-            if found {
-                return Err(KeysError::ReadableRows { table });
+    /// or, where an encrypted column took the place of a readable one, by a
+    /// release that knew of no other. An index finds them, so this takes no
+    /// longer in a large table.
+    async fn check_readable_values(&self) -> Result<(), KeysError> {
+        for column in self.0.columns {
+            let EncryptedColumn { table, name, .. } = column;
+            let condition = match column.replaces {
+                Some(readable) => format!(
+                    "{readable} <> '' \
+                     AND ({name} IS NULL OR key_version IS NULL OR key_version = 0)"
+                ),
+                None => format!("key_version = 0 AND {name} IS NOT NULL"),
+            };
+            if self.finds(table, &condition, &[]).await? {
+                return Err(KeysError::ReadableValues { column: *column });
             }
         }
         Ok(())
     }
 
-    /// Looks, before the module gets its first version, for rows that need
-    /// one that is gone.
-    async fn check_lost_versions(&self, versions: &Versions) -> Result<(), KeysError> {
-        let known: Vec<i32> = versions.found.keys().copied().collect();
-        for table in self.tables() {
-            // ast-grep-ignore: no-formatted-sql (`table` is a name from code)
-            let query = AssertSqlSafe(format!(
-                "SELECT EXISTS (SELECT 1 FROM {table} \
-                                WHERE key_version > 0 AND key_version <> ALL ($1))"
-            ));
-            let lost: bool = sqlx::query_scalar(query)
-                .bind(&known)
-                .fetch_one(self.0.database.writer())
-                .await
-                .map_err(|error| self.failed(error))?;
+    /// A table with rows that need a version which is not in `versions`: its
+    /// `data_keys` was lost, or restored from another backup than the rows.
+    async fn lost(&self, versions: &Versions) -> Result<Option<&'static str>, KeysError> {
+        // The numbers that no version has: between two, and after the last.
+        let mut gaps = Vec::new();
+        let mut after = 0;
+        for version in versions.found.keys() {
+            if *version > after + 1 {
+                gaps.push((after, *version));
+            }
+            after = *version;
+        }
+        let tables: BTreeSet<_> = self.0.columns.iter().map(|column| column.table).collect();
+        for table in tables {
+            let mut lost = self.finds(table, "key_version > $1", &[after]).await?;
+            for (low, high) in &gaps {
+                let between = "key_version > $1 AND key_version < $2";
+                lost = lost || self.finds(table, between, &[*low, *high]).await?;
+            }
             if lost {
-                return Err(KeysError::LostKey {
-                    module: self.0.module,
-                    table,
-                });
+                return Ok(Some(table));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Makes a version with this number, unless there is one.
@@ -298,12 +330,13 @@ impl ModuleKeys {
         };
         let locked = root.lock(module, version, Standing::Live, &DataSecret::random());
         // ast-grep-ignore: no-formatted-sql (`module` is a name from code)
-        let query = AssertSqlSafe(format!(
+        let mut insert = QueryBuilder::<Postgres>::new(format!(
             "INSERT INTO {module}.data_keys (id, version, locked_key, created_at) \
              VALUES ($1, $2, $3, now()) \
              ON CONFLICT (version) DO NOTHING"
         ));
-        let made = sqlx::query(query)
+        let made = insert
+            .build()
             .bind(Uuid::now_v7())
             .bind(version)
             .bind(locked)
@@ -440,15 +473,26 @@ impl ModuleKeys {
             // connection that this one holds.
             Some(conn) => self.read(conn).await?,
             None => {
-                let _reading = self.0.reading.lock().await;
+                let asked = Instant::now();
+                let mut reading = self.0.reading.lock().await;
                 let at_hand = self.at_hand();
                 if at_hand.read_at > moment {
                     return Ok(at_hand);
                 }
+                // The database has just failed the task that this one waited
+                // for. Else each of those in line would wait for it in turn.
+                if let Some((_, error)) = reading.as_ref().filter(|(at, _)| *at > asked) {
+                    return Err(error.clone());
+                }
                 let module = self.0.module;
-                tokio::time::timeout(READ_WITHIN, self.read_through_the_pool())
+                let read = tokio::time::timeout(READ_WITHIN, self.read_through_the_pool())
                     .await
-                    .map_err(|_| KeysError::NoAnswer { module })??
+                    .unwrap_or(Err(KeysError::NoAnswer { module }));
+                *reading = read
+                    .as_ref()
+                    .err()
+                    .map(|error| (Instant::now(), error.clone()));
+                read?
             }
         };
         let read = Arc::new(read);
@@ -479,10 +523,11 @@ impl ModuleKeys {
         let module = self.0.module;
         let read_at = Instant::now();
         // ast-grep-ignore: no-formatted-sql (`module` is a name from code)
-        let query = AssertSqlSafe(format!(
+        let mut query = QueryBuilder::<Postgres>::new(format!(
             "SELECT version, locked_key, retired_at IS NOT NULL FROM {module}.data_keys"
         ));
-        let rows: Vec<(i32, Vec<u8>, bool)> = sqlx::query_as(query)
+        let rows: Vec<(i32, Vec<u8>, bool)> = query
+            .build_query_as()
             .fetch_all(conn)
             .await
             .map_err(|error| self.failed(error))?;
@@ -508,6 +553,7 @@ impl ModuleKeys {
         if matches!(code.as_deref(), Some("42P01" | "3F000")) {
             KeysError::NoTable { module }
         } else {
+            let source = Arc::new(source);
             KeysError::Database { module, source }
         }
     }
@@ -525,14 +571,28 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     chain
 }
 
-/// What a value of `column` in the row `row` is tied to.
-fn place(column: &EncryptedColumn, row: Uuid) -> Place {
-    Place::new(&[
-        b"value",
+/// What another column of a value's row holds, by its name: `None` for a
+/// null. The bytes are those that Postgres sends for it: a text's, or the 16
+/// of a UUID.
+pub type Tie<'v> = (&'static str, Option<&'v [u8]>);
+
+/// The place of a value of `column` in the row `row`, whose `ties` hold what
+/// the column is tied to. Fails with the name of one that is not among them.
+fn place(column: &EncryptedColumn, row: Uuid, ties: &[Tie<'_>]) -> Result<Place, &'static str> {
+    let mut parts = vec![
+        b"value".as_slice(),
         column.table.as_bytes(),
         column.name.as_bytes(),
         row.as_bytes(),
-    ])
+    ];
+    for tie in column.ties {
+        let (_, value) = ties.iter().find(|(name, _)| name == tie).ok_or(*tie)?;
+        parts.push(tie.as_bytes());
+        // So that a null is no empty text.
+        parts.push(if value.is_some() { b"value" } else { b"null" });
+        parts.push(value.unwrap_or_default());
+    }
+    Ok(Place::new(&parts))
 }
 
 /// Encrypts the values of the rows that are about to be written, with the
@@ -547,7 +607,11 @@ pub struct Sealer {
 impl Sealer {
     /// For the values of the row with this id.
     pub fn row(&self, id: Uuid) -> RowSealer<'_> {
-        RowSealer { sealer: self, id }
+        RowSealer {
+            sealer: self,
+            id,
+            ties: &[],
+        }
     }
 }
 
@@ -557,9 +621,33 @@ impl Sealer {
 pub struct RowSealer<'s> {
     sealer: &'s Sealer,
     id: Uuid,
+    ties: &'s [Tie<'s>],
 }
 
-impl RowSealer<'_> {
+/// What a readable column and the encrypted one that takes its place
+/// ([`EncryptedColumn::in_place_of`]) hold for one value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InPlace<'v> {
+    /// Nothing while `APP_ENCRYPTION` is `on`, and the value otherwise.
+    pub readable: &'v str,
+    /// The value encrypted. `None` while `APP_ENCRYPTION` is `off`.
+    pub sealed: Option<Vec<u8>>,
+}
+
+/// Shows no value.
+impl fmt::Debug for InPlace<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InPlace").finish_non_exhaustive()
+    }
+}
+
+impl<'s> RowSealer<'s> {
+    /// With what the row's other columns hold that a value is tied to
+    /// ([`EncryptedColumn::tied_to`]).
+    pub fn tied_to(self, ties: &'s [Tie<'s>]) -> Self {
+        Self { ties, ..self }
+    }
+
     /// What the row's `key_version` takes: 0 says that its values are
     /// readable.
     pub fn version(&self) -> i32 {
@@ -569,29 +657,49 @@ impl RowSealer<'_> {
     /// What `column` takes for `value`: the value encrypted, or, while
     /// `APP_ENCRYPTION` is `off`, as it is.
     pub fn seal(&self, column: &EncryptedColumn, value: &[u8]) -> Result<Vec<u8>, AppError> {
-        let keys = &self.sealer.keys.0;
-        if !keys.columns.contains(column) {
-            // What changes the key goes over the list, and would miss it.
-            return Err(KeysError::NotListed {
-                module: keys.module,
-                column: *column,
-            }
-            .into());
+        if column.replaces.is_some() {
+            return Err(KeysError::InPlace { column: *column }.into());
         }
-        Ok(match &self.sealer.key {
-            Some((_, key)) => key.values.seal(&place(column, self.id), value),
-            None => value.to_vec(),
-        })
+        let sealed = self.encrypt(column, value)?;
+        Ok(sealed.unwrap_or_else(|| value.to_vec()))
     }
 
-    /// What the readable column takes that an encrypted one replaces
-    /// ([`EncryptedColumn::in_place_of`]): nothing while `APP_ENCRYPTION` is
-    /// `on`, and `value` otherwise.
-    pub fn readable<'v>(&self, value: &'v str) -> &'v str {
-        match self.sealer.keys.0.encryption.mode() {
+    /// What `column` and the readable one that it takes the place of
+    /// ([`EncryptedColumn::in_place_of`]) hold for `value`.
+    pub fn seal_in_place<'v>(
+        &self,
+        column: &EncryptedColumn,
+        value: &'v str,
+    ) -> Result<InPlace<'v>, AppError> {
+        if column.replaces.is_none() {
+            return Err(KeysError::NotInPlace { column: *column }.into());
+        }
+        let sealed = self.encrypt(column, value.as_bytes())?;
+        let readable = match self.sealer.keys.0.encryption.mode() {
             EncryptionMode::On => "",
             EncryptionMode::Both | EncryptionMode::Off => value,
+        };
+        Ok(InPlace { readable, sealed })
+    }
+
+    /// `value` encrypted. `None` while `APP_ENCRYPTION` is `off`.
+    fn encrypt(
+        &self,
+        column: &EncryptedColumn,
+        value: &[u8],
+    ) -> Result<Option<Vec<u8>>, KeysError> {
+        let Inner {
+            module, columns, ..
+        } = &*self.sealer.keys.0;
+        let column = *column;
+        if !columns.contains(&column) {
+            // What changes the key goes over the list, and would miss it.
+            return Err(KeysError::NotListed { module, column });
         }
+        let place =
+            place(&column, self.id, self.ties).map_err(|tie| KeysError::NotTied { column, tie })?;
+        let key = self.sealer.key.as_ref();
+        Ok(key.map(|(_, key)| key.values.seal(&place, value)))
     }
 }
 
@@ -609,7 +717,8 @@ impl Opener {
         RowOpener {
             opener: self,
             id,
-            version: version.into(),
+            version: version.into().filter(|version| *version > 0),
+            ties: &[],
         }
     }
 }
@@ -619,13 +728,22 @@ impl Opener {
 pub struct RowOpener<'o> {
     opener: &'o Opener,
     id: Uuid,
+    /// Which version encrypted the row's values. `None` where they are
+    /// readable.
     version: Option<i32>,
+    ties: &'o [Tie<'o>],
 }
 
-impl RowOpener<'_> {
+impl<'o> RowOpener<'o> {
+    /// With what the row's other columns hold that a value is tied to
+    /// ([`EncryptedColumn::tied_to`]).
+    pub fn tied_to(self, ties: &'o [Tie<'o>]) -> Self {
+        Self { ties, ..self }
+    }
+
     /// The value of `column`, which holds `sealed`.
     pub fn open(&self, column: &EncryptedColumn, sealed: &[u8]) -> Result<Vec<u8>, Unopened> {
-        let Some(version) = self.version.filter(|version| *version > 0) else {
+        let Some(version) = self.version else {
             return if self.only_encrypted_values_count() {
                 Err(self.unopened(column, Why::Readable))
             } else {
@@ -641,8 +759,10 @@ impl RowOpener<'_> {
                 return Err(self.unopened(column, Why::NoSuchVersion(version)));
             }
         };
+        let place = place(column, self.id, self.ties)
+            .map_err(|tie| self.unopened(column, Why::NotTied(tie)))?;
         key.values
-            .open(&place(column, self.id), sealed)
+            .open(&place, sealed)
             .ok_or_else(|| self.unopened(column, Why::Changed(version)))
     }
 
@@ -657,26 +777,23 @@ impl RowOpener<'_> {
     /// where neither holds any. While `APP_ENCRYPTION` is `both` or `off`,
     /// what the readable one holds comes first: an instance that knows of
     /// no other may have changed it.
-    pub fn open_text_or(
+    pub fn open_in_place(
         &self,
         column: &EncryptedColumn,
         sealed: Option<&[u8]>,
         readable: &str,
     ) -> Result<Option<String>, Unopened> {
-        // Empty, it is what this release leaves there while encryption is
-        // on, but in a row from before.
-        let holds_it = self.version.is_none() || !readable.is_empty();
-        if !self.only_encrypted_values_count() && holds_it {
-            return Ok(Some(readable.to_owned()));
+        if !self.only_encrypted_values_count() {
+            // Empty, it is what is left there while encryption is on. In a
+            // row that nothing encrypted, it is the text.
+            if self.version.is_none() || !readable.is_empty() {
+                return Ok(Some(readable.to_owned()));
+            }
         }
-        if let Some(sealed) = sealed {
-            return self.open_text(column, sealed).map(Some);
-        }
-        let encrypted = self.version.is_some_and(|version| version > 0);
-        if encrypted || readable.is_empty() {
-            Ok(None)
-        } else {
-            Err(self.unopened(column, Why::Readable))
+        match sealed {
+            Some(sealed) => self.open_text(column, sealed).map(Some),
+            None if readable.is_empty() => Ok(None),
+            None => Err(self.unopened(column, Why::Readable)),
         }
     }
 
@@ -701,7 +818,9 @@ mod tests {
     const NAME: EncryptedColumn = EncryptedColumn::new("things.things", "name");
     const NOTE: EncryptedColumn =
         EncryptedColumn::new("things.things", "encrypted_note").in_place_of("note");
-    const LISTED: &[EncryptedColumn] = &[NAME, NOTE];
+    const LINK: EncryptedColumn =
+        EncryptedColumn::new("things.things", "link").tied_to(&["address", "owner_id"]);
+    const LISTED: &[EncryptedColumn] = &[NAME, NOTE, LINK];
 
     const MODES: [EncryptionMode; 3] = [
         EncryptionMode::On,
@@ -730,7 +849,8 @@ mod tests {
         let Version::Open(_, key) = version else {
             panic!("it is open");
         };
-        key.values.seal(&place(column, row), value.as_bytes())
+        let place = place(column, row, &[]).expect("tied to nothing");
+        key.values.seal(&place, value.as_bytes())
     }
 
     fn why<T>(opened: Result<T, Unopened>) -> Option<Why> {
@@ -750,7 +870,7 @@ mod tests {
         let keys = opener(EncryptionMode::On, [(1, retired), (2, live)]);
         let open = |version: Option<i32>, sealed: Option<&[u8]>, readable| {
             let row = keys.row(row, version);
-            let found = row.open_text_or(&NOTE, sealed, readable);
+            let found = row.open_in_place(&NOTE, sealed, readable);
             if let Some(sealed) = sealed {
                 let alone = row.open_text(&NOTE, sealed).map(Some);
                 assert_eq!(found, alone, "whatever the readable column holds");
@@ -763,7 +883,6 @@ mod tests {
             open(Some(2), Some(&new), "mine"),
             Ok(Some("new".to_owned()))
         );
-        assert_eq!(open(Some(2), None, "mine"), Ok(None));
         for version in [None, Some(0), Some(1), Some(2)] {
             assert_eq!(open(version, None, ""), Ok(None), "there is no value");
         }
@@ -771,6 +890,8 @@ mod tests {
             (None, None, Why::Readable),
             (None, Some(new.as_slice()), Why::Readable),
             (Some(0), None, Why::Readable),
+            // As where another column of the row was encrypted first.
+            (Some(2), None, Why::Readable),
             (Some(0), Some(b"mine".as_slice()), Why::Readable),
             (Some(-1), Some(&new), Why::Readable),
             (Some(1), Some(&old), Why::RetiredVersion(1)),
@@ -799,7 +920,7 @@ mod tests {
         let keys = opener(EncryptionMode::Both, [(1, retired)]);
         let open = |version: Option<i32>, sealed: Option<&[u8]>, readable| {
             keys.row(row, version)
-                .open_text_or(&NOTE, sealed, readable)
+                .open_in_place(&NOTE, sealed, readable)
                 .expect("it counts")
         };
 
@@ -813,9 +934,9 @@ mod tests {
             open(None, None, "from before").as_deref(),
             Some("from before")
         );
-        assert_eq!(open(Some(0), Some(b"plain"), "").as_deref(), Some("plain"));
-        assert_eq!(open(None, None, "").as_deref(), Some(""), "a text too");
-        assert_eq!(open(Some(0), None, ""), None);
+        for version in [None, Some(0)] {
+            assert_eq!(open(version, None, "").as_deref(), Some(""), "a text too");
+        }
         assert_eq!(open(Some(1), None, ""), None);
         for version in [None, Some(0)] {
             let alone = keys.row(row, version).open_text(&NOTE, b"plain");
@@ -846,13 +967,72 @@ mod tests {
     }
 
     #[test]
+    fn a_tied_value_opens_only_beside_what_its_row_held() {
+        let root = RootKeys::random();
+        let (row, owner, other) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let live = version(&root, 1, Standing::Live);
+        let Version::Open(_, key) = &live else {
+            panic!("it is open");
+        };
+        let key = Arc::clone(key);
+        let keys = opener(EncryptionMode::On, [(1, live)]);
+        let opened = |written: &[Tie<'_>], read: &[Tie<'_>]| {
+            let place = place(&LINK, row, written).expect("both ties");
+            let sealed = key.values.seal(&place, b"a link");
+            why(keys.row(row, 1).tied_to(read).open(&LINK, &sealed))
+        };
+        let address = ("address", Some(b"ada@example.com".as_slice()));
+        let hers = ("owner_id", Some(owner.as_bytes().as_slice()));
+        let nobodys = ("owner_id", None);
+
+        assert_eq!(opened(&[address, hers], &[address, hers]), None);
+        assert_eq!(opened(&[address, nobodys], &[address, nobodys]), None);
+        let in_another_order = [hers, ("name", None), address];
+        assert_eq!(opened(&[address, hers], &in_another_order), None);
+        for (written, read) in [
+            (
+                hers,
+                [("address", Some(b"eve@example.com".as_slice())), hers],
+            ),
+            (hers, [address, ("owner_id", Some(other.as_bytes()))]),
+            (hers, [address, nobodys]),
+            (nobodys, [address, ("owner_id", Some(b""))]),
+        ] {
+            let found = opened(&[address, written], &read);
+            assert_eq!(found, Some(Why::Changed(1)), "{written:?} {read:?}");
+        }
+        let forgotten = opened(&[address, hers], &[address]);
+        assert_eq!(forgotten, Some(Why::NotTied("owner_id")));
+    }
+
+    #[test]
+    fn a_value_that_may_count_again_is_not_gone_for_good() {
+        let unopened = |why| Unopened {
+            column: NOTE,
+            row: Uuid::now_v7(),
+            why,
+        };
+
+        for why in [Why::Changed(1), Why::RetiredVersion(1), Why::NoText] {
+            assert!(unopened(why.clone()).is_for_good(), "{why:?}");
+        }
+        for why in [
+            Why::Readable,
+            Why::NoSuchVersion(1),
+            Why::NotTied("owner_id"),
+        ] {
+            assert!(!unopened(why.clone()).is_for_good(), "{why:?}");
+        }
+    }
+
+    #[test]
     fn what_does_not_open_says_where_it_is_and_nothing_of_what_it_holds() {
         let row = Uuid::now_v7();
         let keys = opener(EncryptionMode::On, []);
 
         let unopened = keys
             .row(row, None)
-            .open_text_or(&NOTE, Some(b"a phone number"), "a phone number")
+            .open_in_place(&NOTE, Some(b"a phone number"), "a phone number")
             .expect_err("it is readable");
 
         let text = format!("{unopened} {unopened:?}");
@@ -902,8 +1082,10 @@ mod tests {
                      locked_key BYTEA NOT NULL, created_at TIMESTAMPTZ NOT NULL, \
                      unused_since TIMESTAMPTZ, retired_at TIMESTAMPTZ)",
                 "CREATE TABLE things.things (id UUID PRIMARY KEY, name BYTEA, \
-                     note TEXT NOT NULL DEFAULT '', encrypted_note BYTEA, key_version INTEGER)",
+                     note TEXT NOT NULL DEFAULT '', encrypted_note BYTEA, link BYTEA, \
+                     address TEXT, owner_id UUID, key_version INTEGER)",
                 "CREATE INDEX things_key_version_idx ON things.things (key_version)",
+                "CREATE INDEX things_note_idx ON things.things (id) WHERE note <> ''",
             ] {
                 run(pool, statement).await;
             }
@@ -943,13 +1125,14 @@ mod tests {
             let id = Uuid::now_v7();
             let key = keys.to_write().await.expect("a key to write with");
             let row = key.row(id);
+            let note = row.seal_in_place(&NOTE, note).expect("sealed");
             sqlx::query(
                 "INSERT INTO things.things (id, note, encrypted_note, key_version) \
                  VALUES ($1, $2, $3, $4)",
             )
             .bind(id)
-            .bind(row.readable(note))
-            .bind(row.seal(&NOTE, note.as_bytes()).expect("sealed"))
+            .bind(note.readable)
+            .bind(note.sealed)
             .bind(row.version())
             .execute(pool)
             .await
@@ -972,7 +1155,7 @@ mod tests {
             .expect("the row");
             let opener = keys.to_read([version]).await.expect("the keys");
             let row = opener.row(id, version);
-            row.open_text_or(&NOTE, sealed.as_deref(), &note)
+            row.open_in_place(&NOTE, sealed.as_deref(), &note)
         }
 
         /// Lets `time` pass for the keys at hand, and for nothing else.
@@ -1045,13 +1228,12 @@ mod tests {
                 note(&pool, &keys, id).await,
                 Ok(Some("readable".to_owned()))
             );
-            let (note, sealed): (String, Vec<u8>) =
+            let stored: (String, Option<Vec<u8>>) =
                 sqlx::query_as("SELECT note, encrypted_note FROM things.things")
                     .fetch_one(&pool)
                     .await
                     .expect("the row");
-            assert_eq!(note, "readable");
-            assert_eq!(sealed, b"readable");
+            assert_eq!(stored, ("readable".to_owned(), None), "it is there once");
         }
 
         /// What each mode writes, read in each: `off`'s rows stop counting
@@ -1091,7 +1273,7 @@ mod tests {
 
         #[sqlx::test]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        async fn on_does_not_begin_while_rows_would_stop_counting(pool: PgPool) {
+        async fn on_does_not_begin_while_values_would_stop_counting(pool: PgPool) {
             migrate(&pool).await;
             run(
                 &pool,
@@ -1100,12 +1282,11 @@ mod tests {
             .await;
             let on = Encryption::for_tests();
             let refused = async || {
-                let error = start(&pool, &on).await.expect_err("a readable row");
-                let table = "things.things";
-                assert!(
-                    matches!(error, KeysError::ReadableRows { table: found } if found == table)
-                );
-                assert!(error.to_string().contains("APP_ENCRYPTION=both"));
+                let error = start(&pool, &on).await.expect_err("a readable value");
+                assert!(matches!(error, KeysError::ReadableValues { column } if column == NOTE));
+                let error = error.to_string();
+                assert!(error.contains("things.things.encrypted_note"));
+                assert!(error.contains("set it to `both`"));
             };
 
             refused().await;
@@ -1115,14 +1296,23 @@ mod tests {
             let keys = start(&pool, &both).await.expect("both starts");
             save(&pool, &keys, "encrypted").await;
             refused().await;
+            for change in [
+                "UPDATE things.things SET key_version = 0 WHERE key_version IS NULL",
+                // Another column of the row was encrypted, and not this one.
+                "UPDATE things.things SET key_version = 1 WHERE key_version = 0",
+            ] {
+                run(&pool, change).await;
+                refused().await;
+            }
             run(
                 &pool,
-                "UPDATE things.things SET key_version = 0 WHERE key_version IS NULL",
+                "UPDATE things.things SET note = '', key_version = NULL \
+                 WHERE encrypted_note IS NULL",
             )
             .await;
-            refused().await;
-            run(&pool, "DELETE FROM things.things WHERE key_version = 0").await;
-            start(&pool, &on).await.expect("none is left");
+            start(&pool, &on)
+                .await
+                .expect("a row that holds no text loses none");
         }
 
         /// A column that replaces none was empty in the rows from before,
@@ -1141,14 +1331,12 @@ mod tests {
                 async || ModuleKeys::start("things", pool.clone().into(), &[NAME], &on).await;
 
             start().await.expect("it starts");
-            run(
-                &pool,
-                "UPDATE things.things SET name = 'readable', key_version = 0",
-            )
-            .await;
+            run(&pool, "UPDATE things.things SET key_version = 0").await;
+            start().await.expect("the row has no name");
+            run(&pool, "UPDATE things.things SET name = 'readable'").await;
 
-            let error = start().await.expect_err("a row written while it was off");
-            assert!(matches!(error, KeysError::ReadableRows { .. }));
+            let error = start().await.expect_err("a name written while it was off");
+            assert!(matches!(error, KeysError::ReadableValues { column } if column == NAME));
         }
 
         #[sqlx::test]
@@ -1160,7 +1348,7 @@ mod tests {
             save(&pool, &keys, "kept").await;
             run(&pool, "DELETE FROM things.data_keys").await;
 
-            for mode in [EncryptionMode::On, EncryptionMode::Both] {
+            for mode in MODES {
                 let error = start(&pool, &on.clone().with_mode(mode)).await;
                 assert!(matches!(
                     error.expect_err("the key is gone"),
@@ -1176,6 +1364,82 @@ mod tests {
             pass(RECENT).await;
             assert!(keys.to_write().await.is_err());
             assert!(versions(&pool).await.is_empty());
+        }
+
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_start_notices_that_any_version_which_rows_need_is_gone(pool: PgPool) {
+            migrate(&pool).await;
+            let on = Encryption::for_tests();
+            let keys = start(&pool, &on).await.expect("it starts");
+            for version in [2, 3, 6] {
+                keys.make(version).await.expect("a version");
+            }
+            run(&pool, "DELETE FROM things.data_keys WHERE version = 2").await;
+            let id = save(&pool, &keys, "kept").await;
+
+            for (version, is_there) in [
+                (1, true),
+                (2, false),
+                (3, true),
+                (4, false),
+                (5, false),
+                (6, true),
+                (7, false),
+                (i32::MAX, false),
+            ] {
+                sqlx::query("UPDATE things.things SET key_version = $1 WHERE id = $2")
+                    .bind(version)
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .expect("update");
+                let started = start(&pool, &on).await;
+                assert_eq!(started.is_ok(), is_there, "version {version}");
+                let lost = matches!(started, Err(KeysError::LostKey { .. }));
+                assert_eq!(lost, !is_there, "version {version}");
+            }
+        }
+
+        /// Else it would say that a key is lost which has just been made.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn a_start_reads_again_when_a_row_has_a_newer_version(pool: PgPool) {
+            migrate(&pool).await;
+            let on = Encryption::for_tests();
+            let mut writing = pool.begin().await.expect("begin");
+            sqlx::query("LOCK TABLE things.things")
+                .execute(&mut *writing)
+                .await
+                .expect("lock");
+
+            // It has read that there is no version, and waits for the rows.
+            let starts = {
+                let (pool, on) = (pool.clone(), on.clone());
+                tokio::spawn(async move { start(&pool, &on).await })
+            };
+            let waits = "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                         WHERE relation = 'things.things'::regclass AND NOT granted)";
+            while !sqlx::query_scalar::<_, bool>(waits)
+                .fetch_one(&pool)
+                .await
+                .expect("the locks")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let another = ModuleKeys::unread("things", pool.clone().into(), LISTED, &on);
+            another.make(1).await.expect("another instance's version");
+            sqlx::query(
+                "INSERT INTO things.things (id, encrypted_note, key_version) \
+                 VALUES (gen_random_uuid(), 'encrypted', 1)",
+            )
+            .execute(&mut *writing)
+            .await
+            .expect("a row that it wrote");
+            writing.commit().await.expect("commit");
+
+            starts.await.expect("no panic").expect("it starts");
+            assert_eq!(versions(&pool).await, [1]);
         }
 
         #[sqlx::test]
@@ -1351,6 +1615,38 @@ mod tests {
             keys.to_write().await.expect("once they can be read again");
         }
 
+        /// Else each would wait for the database in its turn, the last for
+        /// the time of all of them.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn those_that_wait_for_a_read_fail_when_it_does(pool: PgPool) {
+            migrate(&pool).await;
+            let keys = start(&pool, &Encryption::for_tests()).await.expect("start");
+            let mut locking = pool.begin().await.expect("begin");
+            sqlx::query("LOCK TABLE things.data_keys")
+                .execute(&mut *locking)
+                .await
+                .expect("lock");
+            pass(USABLE).await;
+
+            let asked = std::time::Instant::now();
+            let writers = [(); 8].map(|()| {
+                let keys = keys.clone();
+                tokio::spawn(async move { keys.to_write().await.is_err() })
+            });
+            for writer in writers {
+                assert!(
+                    writer.await.expect("no panic"),
+                    "there is no version to use"
+                );
+            }
+
+            let waited = asked.elapsed();
+            assert!(waited < Duration::from_secs(4), "for one read: {waited:?}");
+            locking.rollback().await.expect("rollback");
+            keys.to_write().await.expect("once they can be read again");
+        }
+
         /// A pool of one connection to `pool`'s database, which goes silent
         /// when it begins to read the versions while `silent` is true, as
         /// after a failover that leaves nobody at its end. `asked` is told
@@ -1436,7 +1732,15 @@ mod tests {
             for (change, lacks) in [
                 (
                     "DROP INDEX things.things_key_version_idx",
-                    "things.things has an index on key_version",
+                    "things.things has an index on key_version of every row",
+                ),
+                (
+                    "DROP INDEX things.things_note_idx",
+                    "things.things has an index on id of (note <> ''::text)",
+                ),
+                (
+                    "ALTER TABLE things.things DROP COLUMN address",
+                    "things.things has no column address",
                 ),
                 (
                     "ALTER TABLE things.things ALTER COLUMN key_version TYPE BIGINT",
@@ -1517,6 +1821,7 @@ mod tests {
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
         async fn encrypts_no_column_that_is_not_on_the_list(pool: PgPool) {
             const OTHER: EncryptedColumn = EncryptedColumn::new("things.things", "other");
+            const IN_PLACE: EncryptedColumn = OTHER.in_place_of("note");
             migrate(&pool).await;
 
             for mode in MODES {
@@ -1525,7 +1830,38 @@ mod tests {
                 let key = keys.to_write().await.expect("a key");
                 let row = key.row(Uuid::now_v7());
                 assert!(row.seal(&OTHER, b"value").is_err());
+                assert!(row.seal_in_place(&IN_PLACE, "value").is_err());
                 assert!(row.seal(&NAME, b"value").is_ok());
+                assert!(row.seal_in_place(&NOTE, "value").is_ok());
+            }
+        }
+
+        /// So that no code writes one of two columns, or forgets a tie, and
+        /// finds out when the value is read.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn writes_a_value_only_as_its_column_says(pool: PgPool) {
+            migrate(&pool).await;
+
+            for mode in MODES {
+                let encryption = Encryption::for_tests().with_mode(mode);
+                let keys = start(&pool, &encryption).await.expect("start");
+                let key = keys.to_write().await.expect("a key");
+                let row = key.row(Uuid::now_v7());
+                let refused = |column: &EncryptedColumn, why: &str| {
+                    let error = row.seal(column, b"value").expect_err(why);
+                    let source = std::error::Error::source(&error).expect("its reason");
+                    assert!(source.to_string().contains(why), "{source}");
+                };
+
+                refused(&NOTE, "write both, with `seal_in_place`");
+                refused(&LINK, "is tied to address");
+                assert!(row.seal_in_place(&NAME, "value").is_err());
+                let ties = [("address", None), ("owner_id", None)];
+                let sealed = row.tied_to(&ties).seal(&LINK, b"value").expect("sealed");
+                let opener = keys.to_read([row.version()]).await.expect("the key");
+                let opened = opener.row(row.id, row.version()).tied_to(&ties);
+                assert_eq!(opened.open(&LINK, &sealed), Ok(b"value".to_vec()));
             }
         }
     }

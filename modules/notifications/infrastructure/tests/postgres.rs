@@ -286,11 +286,17 @@ mod postgres {
     /// What the row of `notification` holds of its text: readable, and in
     /// the encrypted column.
     async fn stored(pool: &PgPool, notification: &Notification) -> (String, Option<Vec<u8>>) {
-        sqlx::query_as("SELECT body, encrypted_body FROM notifications.notifications WHERE id = $1")
-            .bind(notification.id().as_uuid())
-            .fetch_one(pool)
-            .await
-            .expect("read the body")
+        let (body, sealed, version): (_, Option<_>, Option<i32>) = sqlx::query_as(
+            "SELECT body, encrypted_body, key_version FROM notifications.notifications \
+             WHERE id = $1",
+        )
+        .bind(notification.id().as_uuid())
+        .fetch_one(pool)
+        .await
+        .expect("read the body");
+        let needs_a_key = version.is_some_and(|version| version > 0);
+        assert_eq!(needs_a_key, sealed.is_some(), "version {version:?}");
+        (body, sealed)
     }
 
     fn text(notification: &Notification) -> &str {
@@ -394,10 +400,13 @@ mod postgres {
     }
 
     /// Else whoever can change the database could have Bento send people a
-    /// text of their own, from its own address.
+    /// text of their own, from its own address, or have the link that signs
+    /// somebody else in sent to themselves.
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    async fn a_text_that_was_put_into_the_database_is_not_sent(pool: PgPool) {
+    async fn an_email_that_was_changed_in_the_database_is_not_sent(pool: PgPool) {
+        const DOES_NOT_OPEN: &str = "notifications.notifications.encrypted_body of the row {id} \
+                                     does not open with version 1";
         let outbox = outbox(&pool, EncryptionMode::On).await;
         let another = email("bob@example.com", "Hi Bob");
         outbox.insert(&another).await.expect("insert");
@@ -405,29 +414,28 @@ mod postgres {
         for (edit, why) in [
             (
                 "UPDATE notifications.notifications \
-                 SET key_version = NULL, encrypted_body = NULL, body = 'click here' WHERE id = $1",
-                "is stored readable",
-            ),
-            (
-                "UPDATE notifications.notifications \
-                 SET key_version = 0, encrypted_body = 'click here' WHERE id = $1",
-                "is stored readable",
-            ),
-            (
-                "UPDATE notifications.notifications \
                  SET encrypted_body = 'click here' WHERE id = $1",
-                "does not open with version 1",
+                DOES_NOT_OPEN,
             ),
             (
                 "UPDATE notifications.notifications SET encrypted_body = \
                      (SELECT encrypted_body FROM notifications.notifications \
                       WHERE recipient = 'bob@example.com') \
                  WHERE id = $1",
-                "does not open with version 1",
+                DOES_NOT_OPEN,
             ),
             (
-                "UPDATE notifications.notifications SET key_version = 7 WHERE id = $1",
-                "needs version 7",
+                "UPDATE notifications.notifications SET recipient = 'eve@example.com' \
+                 WHERE id = $1",
+                DOES_NOT_OPEN,
+            ),
+            (
+                "UPDATE notifications.notifications SET subject = 'You won' WHERE id = $1",
+                DOES_NOT_OPEN,
+            ),
+            (
+                "UPDATE notifications.notifications SET encrypted_body = NULL WHERE id = $1",
+                "invalid body",
             ),
         ] {
             let queued = email("ada@example.com", "Hi Ada");
@@ -451,16 +459,18 @@ mod postgres {
             .await
             .expect("the row");
             assert_eq!(status, "failed");
-            let place = format!(
-                "unreadable: notifications.notifications.encrypted_body of the row {} {why}",
-                queued.id()
+            let why = why.replace("{id}", &queued.id().to_string());
+            assert!(
+                last_error.starts_with(&format!("unreadable: {why}")),
+                "{edit}: {last_error}"
             );
-            assert!(last_error.starts_with(&place), "{last_error}");
-            assert!(!last_error.contains("click here"), "{last_error}");
+            for text in ["click here", "Hi Ada", "eve@", "You won"] {
+                assert!(!last_error.contains(text), "{last_error}");
+            }
             assert_eq!(stored(&pool, &queued).await, (String::new(), None));
         }
 
-        // Beside the one that Bento wrote, it changes nothing.
+        // Beside the text that Bento wrote, one put there changes nothing.
         sqlx::query("UPDATE notifications.notifications SET body = 'click here'")
             .execute(&pool)
             .await
@@ -493,7 +503,7 @@ mod postgres {
             let on = Encryption::for_tests();
             let started = ModuleKeys::start("notifications", pool.clone().into(), ENCRYPTED, &on);
             let refused = started.await.expect_err("their emails would not count");
-            assert!(refused.to_string().contains("APP_ENCRYPTION=both"));
+            assert!(refused.to_string().contains("set it to `both`"));
 
             let outbox = outbox(&pool, mode).await;
             let claimed = claim(&outbox, theirs.id(), now, lease).await;
@@ -502,6 +512,63 @@ mod postgres {
             outbox.insert(&ours).await.expect("insert");
             let (readable, _) = stored(&pool, &ours).await;
             assert_eq!(readable, "Hi Bob", "where 0.4.0 looks for it, {mode:?}");
+        }
+    }
+
+    /// What an earlier release writes while this one runs with `on`, or this
+    /// one with `off`, and what was encrypted with a version that is missing
+    /// for now: each counts with another `APP_ENCRYPTION`, or once the key is
+    /// back. Given up on, the email would be lost.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_email_that_does_not_count_for_now_waits_as_it_is(pool: PgPool) {
+        let on = outbox(&pool, EncryptionMode::On).await;
+        let both = outbox(&pool, EncryptionMode::Both).await;
+
+        for (edit, why, put_right) in [
+            (
+                "UPDATE notifications.notifications \
+                 SET key_version = NULL, encrypted_body = NULL, body = 'Hi Ada' WHERE id = $1",
+                "is stored readable",
+                None,
+            ),
+            (
+                "UPDATE notifications.notifications \
+                 SET key_version = 0, encrypted_body = NULL, body = 'Hi Ada' WHERE id = $1",
+                "is stored readable",
+                None,
+            ),
+            (
+                "UPDATE notifications.notifications SET key_version = 7 WHERE id = $1",
+                "needs version 7",
+                Some("UPDATE notifications.notifications SET key_version = 1 WHERE id = $1"),
+            ),
+        ] {
+            let queued = email("ada@example.com", "Hi Ada");
+            on.insert(&queued).await.expect("insert");
+            let id = queued.id().as_uuid();
+            let edited = sqlx::query(edit).bind(id).execute(&pool).await;
+            edited.expect(edit);
+            let before = stored(&pool, &queued).await;
+            let now = SystemClock.now();
+            let lease = now + TimeDelta::minutes(5);
+
+            let waits = on.claim(queued.id(), now, lease).await;
+
+            let waits = waits.expect_err("it does not count for now");
+            assert_eq!(waits.kind(), ErrorKind::Internal, "{edit}");
+            let place = format!("notifications.notifications.encrypted_body of the row {id} {why}");
+            let logged = std::error::Error::source(&waits).expect("why").to_string();
+            assert!(logged.starts_with(&place), "{logged}");
+            assert!(!logged.contains("Hi Ada"), "{logged}");
+            assert_eq!(stored(&pool, &queued).await, before, "nothing is lost");
+            if let Some(put_right) = put_right {
+                let right = sqlx::query(put_right).bind(id).execute(&pool).await;
+                right.expect(put_right);
+            }
+            // At the same moment: nobody held it.
+            let claimed = claim(&both, queued.id(), now, lease).await;
+            assert_eq!(text(&claimed), "Hi Ada", "{edit}");
         }
     }
 

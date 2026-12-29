@@ -76,18 +76,20 @@ mod binary {
         String::from_utf8_lossy(&output.stderr).into_owned()
     }
 
-    /// Runs `statement`, or fails.
-    fn execute(database: &Database, statement: &'static str) {
+    /// Runs `statement`, or fails, and says how many rows it changed or
+    /// found.
+    fn execute(database: &Database, statement: &'static str) -> u64 {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("a runtime")
             .block_on(async {
                 let mut connection = PgConnection::connect(&database.url).await?;
-                sqlx::query(statement).execute(&mut connection).await?;
-                connection.close().await
+                let done = sqlx::query(statement).execute(&mut connection).await?;
+                connection.close().await?;
+                Ok::<_, sqlx::Error>(done.rows_affected())
             })
-            .unwrap_or_else(|err| panic!("{statement}: {err}"));
+            .unwrap_or_else(|err| panic!("{statement}: {err}"))
     }
 
     #[test]
@@ -129,6 +131,37 @@ mod binary {
         assert!(said.contains(NO_USER), "{said}");
     }
 
+    /// The release before may still serve from it, and would for longer than
+    /// it was meant to beside a changed database.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn a_command_without_a_root_key_that_will_do_migrates_nothing() {
+        let admin = std::env::var("DATABASE_URL").expect("DATABASE_URL is set");
+        let database = Database::create("migrates_nothing", &admin);
+        let dir = tempfile::tempdir().expect("a directory");
+
+        for (key, why) in [
+            (
+                "",
+                "missing required environment variable APP_ENCRYPTION_KEY",
+            ),
+            ("short", "APP_ENCRYPTION_KEY must be at least 32 bytes long"),
+        ] {
+            let refused = run(
+                &GRANT_ROLE,
+                &database,
+                dir.path(),
+                &[("APP_ENCRYPTION_KEY", key)],
+            );
+
+            let said = stderr(&refused);
+            assert_eq!(refused.status.code(), Some(1), "{said}");
+            assert!(said.contains(why), "{said}");
+            let schemas = "SELECT 1 FROM pg_namespace WHERE nspname = 'notifications'";
+            assert_eq!(execute(&database, schemas), 0, "{key:?}");
+        }
+    }
+
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
     fn a_database_from_before_comes_to_encryption_through_both_and_goes_back() {
@@ -162,7 +195,7 @@ mod binary {
             }
         };
         let both = [root_key, ("APP_ENCRYPTION", "both")];
-        let refused = "APP_ENCRYPTION=both";
+        let refused = "set it to `both`";
 
         started(&[root_key], refused, None);
         started(&both, NO_USER, Some("both"));

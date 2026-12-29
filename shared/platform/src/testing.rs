@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::{
     config::EncryptionMode,
-    crypto::{EncryptedColumn, Encryption, ModuleKeys},
+    crypto::{EncryptedColumn, Encryption, ModuleKeys, Tie},
     database::{Database, list_changes, record_change},
 };
 
@@ -64,9 +64,10 @@ pub fn unread_module_keys(
 
 /// Checks that `module`'s migrations made what its list of encrypted
 /// columns needs (ADR 0180): the table of its keys, `<module>.data_keys`,
-/// and in each table on the list an `id`, a `key_version` with an index, and
-/// the columns themselves. Each module that encrypts a column runs it in its
-/// Postgres tests.
+/// and in each table on the list an `id`, a `key_version` with an index, the
+/// columns themselves, and what they are tied to. Where one takes the place
+/// of a readable column, an index finds the rows in which that one holds a
+/// text. Each module that encrypts a column runs it in its Postgres tests.
 pub async fn encrypted_columns_are_there(
     pool: &PgPool,
     module: &'static str,
@@ -76,26 +77,39 @@ pub async fn encrypted_columns_are_there(
         table,
         name,
         replaces,
+        ties,
     } in columns
     {
         assert_type(pool, table, "id", &["uuid not null"]).await;
         assert_type(pool, table, "key_version", &["integer", "integer not null"]).await;
-        assert_index(pool, table, "key_version").await;
+        assert_index(pool, table, "key_version", None).await;
         assert_type(pool, table, name, &["bytea", "bytea not null"]).await;
         if let Some(readable) = replaces {
             assert_type(pool, table, readable, &["text not null"]).await;
+            let holds_a_text = format!("({readable} <> ''::text)");
+            assert_index(pool, table, "id", Some(&holds_a_text)).await;
+        }
+        for tie in *ties {
+            type_of(pool, table, tie).await;
         }
     }
 
     // One instance makes the key, and another reads it.
     let keys = module_keys(pool, module, columns, EncryptionMode::On).await;
-    module_keys(pool, module, columns, EncryptionMode::On).await;
+    let other = module_keys(pool, module, columns, EncryptionMode::On).await;
     let column = columns.first().expect("a list of columns");
+    let ties: Vec<Tie<'_>> = column.ties.iter().map(|tie| (*tie, None)).collect();
     let id = Uuid::now_v7();
     let key = keys.to_write().await.expect("the key");
-    let sealed = key.row(id).seal(column, b"a value").expect("sealed");
-    let opener = keys.to_read([1]).await.expect("version 1");
-    let opened = opener.row(id, 1).open(column, &sealed);
+    let row = key.row(id).tied_to(&ties);
+    let sealed = if column.replaces.is_some() {
+        let both = row.seal_in_place(column, "a value").expect("sealed");
+        both.sealed.expect("it is encrypted")
+    } else {
+        row.seal(column, b"a value").expect("sealed")
+    };
+    let opener = other.to_read([1]).await.expect("version 1");
+    let opened = opener.row(id, 1).tied_to(&ties).open(column, &sealed);
     assert_eq!(opened, Ok(b"a value".to_vec()));
 
     for (refused, why) in [
@@ -137,9 +151,8 @@ pub async fn is_readable_in(pool: &PgPool, table: &'static str, text: &str) -> b
         .expect("the table's rows")
 }
 
-/// Checks that `column` in `table` has one of the types `expected`, as
-/// `integer not null`.
-async fn assert_type(pool: &PgPool, table: &str, column: &str, expected: &[&str]) {
+/// The type of `column` in `table`, as `integer not null`.
+async fn type_of(pool: &PgPool, table: &str, column: &str) -> String {
     let found: Option<String> = sqlx::query_scalar(
         "SELECT format_type(atttypid, atttypmod) \
                 || CASE WHEN attnotnull THEN ' not null' ELSE '' END \
@@ -150,7 +163,12 @@ async fn assert_type(pool: &PgPool, table: &str, column: &str, expected: &[&str]
     .fetch_optional(pool)
     .await
     .expect("the table's columns");
-    let found = found.unwrap_or_else(|| panic!("{table} has no column {column}"));
+    found.unwrap_or_else(|| panic!("{table} has no column {column}"))
+}
+
+/// Checks that `column` in `table` has one of the types `expected`.
+async fn assert_type(pool: &PgPool, table: &str, column: &str, expected: &[&str]) {
+    let found = type_of(pool, table, column).await;
     assert!(
         expected.contains(&found.as_str()),
         "{table}.{column} is {found}, not {}",
@@ -158,20 +176,23 @@ async fn assert_type(pool: &PgPool, table: &str, column: &str, expected: &[&str]
     );
 }
 
-/// Checks that an index over every row of `table` begins with `column`.
-async fn assert_index(pool: &PgPool, table: &str, column: &str) {
+/// Checks that an index over the rows of `table` where `condition` holds, or
+/// over every row, begins with `column`.
+async fn assert_index(pool: &PgPool, table: &str, column: &str, condition: Option<&str>) {
     let found: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_index \
                         JOIN pg_attribute ON attrelid = indrelid AND attnum = indkey[0] \
-                        WHERE indrelid = $1::regclass AND attname = $2 \
-                          AND indisvalid AND indpred IS NULL)",
+                        WHERE indrelid = $1::regclass AND attname = $2 AND indisvalid \
+                          AND pg_get_expr(indpred, indrelid) IS NOT DISTINCT FROM $3)",
     )
     .bind(table)
     .bind(column)
+    .bind(condition)
     .fetch_one(pool)
     .await
     .expect("the table's indexes");
-    assert!(found, "{table} has an index on {column}");
+    let of = condition.unwrap_or("every row");
+    assert!(found, "{table} has an index on {column} of {of}");
 }
 
 /// Checks that `table`, a module's table of changes such as

@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
-    cmac, hkdf, rand,
+    cmac, hkdf,
+    rand::{self, SystemRandom},
 };
 
 /// The bytes of every key here.
@@ -14,11 +15,11 @@ const KEY_BYTES: usize = 32;
 /// Half of the random bytes in front of an encrypted value.
 const HALF_NONCE_BYTES: usize = 12;
 
-/// Fills an array with random bytes, for a key or a nonce.
-fn random<const N: usize>() -> [u8; N] {
-    let mut bytes = [0; N];
-    rand::fill(&mut bytes).expect("aws-lc ends the process rather than give no random bytes");
-    bytes
+/// Random bytes, for a key or a nonce.
+fn random() -> [u8; KEY_BYTES] {
+    rand::generate(&SystemRandom::new())
+        .expect("aws-lc ends the process rather than give no random bytes")
+        .expose()
 }
 
 /// A key for one use, which `label` names, made from `secret` with
@@ -82,20 +83,16 @@ impl Cipher {
     /// `value`, encrypted for `place`: 24 random bytes, then as many as the
     /// value has, then 16 that prove both the value and its place.
     pub fn seal(&self, place: &Place, value: &[u8]) -> Vec<u8> {
-        self.seal_with(&random(), random(), place, value)
-    }
-
-    fn seal_with(
-        &self,
-        salt: &[u8; HALF_NONCE_BYTES],
-        nonce: [u8; HALF_NONCE_BYTES],
-        place: &Place,
-        value: &[u8],
-    ) -> Vec<u8> {
+        let random = random();
+        let halves = random.split_first_chunk().and_then(|(salt, rest)| {
+            let (nonce, _) = rest.split_first_chunk()?;
+            Some((salt, nonce))
+        });
+        let (salt, nonce) = halves.expect("32 bytes have two halves of 12 in them");
         let mut sealed = value.to_vec();
         self.key(salt)
             .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
+                Nonce::assume_unique_for_key(*nonce),
                 Aad::from(&place.0),
                 &mut sealed,
             )
@@ -243,34 +240,38 @@ mod tests {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// Its own examples, at <https://c2sp.org/XAES-256-GCM>.
+    /// Its own examples, at <https://c2sp.org/XAES-256-GCM>: what they
+    /// encrypt is `XAES-256-GCM`, behind the random bytes
+    /// `ABCDEFGHIJKLMNOPQRSTUVWX`.
     #[test]
-    fn encrypts_as_the_specification_says() {
-        for (key, place, expected) in [
+    fn opens_what_the_specification_encrypts() {
+        for (key, place, sealed) in [
             (
                 [1; KEY_BYTES],
                 "",
-                "ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271",
+                "4142434445464748494a4b4c4d4e4f505152535455565758\
+                 ce546ef63c9cc60765923609b33a9a1974e96e52daf2fcf7075e2271",
             ),
             (
                 [3; KEY_BYTES],
                 "c2sp.org/XAES-256-GCM",
-                "986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d",
+                "4142434445464748494a4b4c4d4e4f505152535455565758\
+                 986ec1832593df5443a179437fd083bf3fdb41abd740a21f71eb769d",
             ),
         ] {
-            let cipher = Cipher::new(&key);
             let place = Place(place.as_bytes().to_vec());
+            let sealed: Vec<u8> = sealed
+                .as_bytes()
+                .chunks(2)
+                .map(|byte| {
+                    let digits = str::from_utf8(byte).expect("ASCII");
+                    u8::from_str_radix(digits, 16).expect("hex")
+                })
+                .collect();
 
-            let sealed =
-                cipher.seal_with(b"ABCDEFGHIJKL", *b"MNOPQRSTUVWX", &place, b"XAES-256-GCM");
+            let opened = Cipher::new(&key).open(&place, &sealed);
 
-            let (nonce, value) = sealed.split_at(2 * HALF_NONCE_BYTES);
-            assert_eq!(nonce, b"ABCDEFGHIJKLMNOPQRSTUVWX");
-            assert_eq!(hex(value), expected);
-            assert_eq!(
-                cipher.open(&place, &sealed).as_deref(),
-                Some(b"XAES-256-GCM".as_slice())
-            );
+            assert_eq!(opened.as_deref(), Some(b"XAES-256-GCM".as_slice()));
         }
     }
 
@@ -333,7 +334,7 @@ mod tests {
 
     #[test]
     fn a_version_opens_with_the_root_key_that_locked_it_until_that_is_taken_away() {
-        let secrets: [String; 3] = [(); 3].map(|()| hex(&random::<32>()));
+        let secrets: [String; 3] = [(); 3].map(|()| hex(&random()));
         let [old, new, other] = secrets.each_ref().map(String::as_str);
         let locked =
             RootKeys::new(old, []).lock("orders", 1, Standing::Live, &DataSecret::random());
@@ -371,7 +372,7 @@ mod tests {
     /// Else what one use gives away would weaken the other.
     #[test]
     fn each_use_of_a_secret_has_a_key_of_its_own() {
-        let secret = random::<KEY_BYTES>();
+        let secret = random();
 
         assert_ne!(derived(&secret, "one use"), derived(&secret, "another"));
         assert_ne!(derived(&secret, "one use"), secret);

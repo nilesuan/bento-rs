@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::config::{EncryptionConfig, EncryptionMode};
 use cipher::RootKeys;
 
-pub use keys::{KeysError, ModuleKeys, Opener, RowOpener, RowSealer, Sealer};
+pub use keys::{InPlace, KeysError, ModuleKeys, Opener, RowOpener, RowSealer, Sealer, Tie};
 
 /// A column whose values are encrypted, which a module's Postgres code
 /// names in its list:
@@ -45,6 +45,7 @@ pub struct EncryptedColumn {
     pub(crate) table: &'static str,
     pub(crate) name: &'static str,
     pub(crate) replaces: Option<&'static str>,
+    pub(crate) ties: &'static [&'static str],
 }
 
 impl EncryptedColumn {
@@ -55,6 +56,7 @@ impl EncryptedColumn {
             table,
             name,
             replaces: None,
+            ties: &[],
         }
     }
 
@@ -62,8 +64,21 @@ impl EncryptedColumn {
     /// the value before it was encrypted. That one stays empty while
     /// `APP_ENCRYPTION` is `on`, and does not count. While it is `both` or
     /// `off`, it is filled as before, and what it holds counts.
+    ///
+    /// Nothing goes over the rows yet that a table has when this is set. So
+    /// it is for a value that goes by itself, as an email's body does once
+    /// the email is sent. A start with `on` waits until those rows hold none.
     pub const fn in_place_of(mut self, readable: &'static str) -> Self {
         self.replaces = Some(readable);
+        self
+    }
+
+    /// The value counts only beside what `columns` of its row held when it
+    /// was written: a link, say, only beside the address that it goes to.
+    /// They stay readable, but whoever changes one with SQL takes the value
+    /// away with it. Code that changes one writes the value again.
+    pub const fn tied_to(mut self, columns: &'static [&'static str]) -> Self {
+        self.ties = columns;
         self
     }
 
@@ -191,6 +206,19 @@ pub struct Unopened {
     why: Why,
 }
 
+impl Unopened {
+    /// Whether the value is gone for good: it was changed or moved, or put
+    /// back after its key was retired. Otherwise it may count again, once
+    /// `APP_ENCRYPTION` is `both`, or its key is back in `data_keys`: keep
+    /// it.
+    pub fn is_for_good(&self) -> bool {
+        match self.why {
+            Why::Readable | Why::NoSuchVersion(_) | Why::NotTied(_) => false,
+            Why::RetiredVersion(_) | Why::Changed(_) | Why::NoText => true,
+        }
+    }
+}
+
 /// The row is broken, which is no caller's mistake.
 impl From<Unopened> for AppError {
     fn from(unopened: Unopened) -> Self {
@@ -211,6 +239,8 @@ enum Why {
          another place"
     )]
     Changed(i32),
+    #[error("is tied to {0}, which the code that reads it does not give")]
+    NotTied(&'static str),
     #[error("is no text")]
     NoText,
 }

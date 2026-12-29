@@ -63,6 +63,7 @@ use platform::{
         AuthConfig, Config, EncryptionMode, FileStorage, JobQueueConfig, MailProvider,
         MailTransport,
     },
+    crypto::Encryption,
     database,
     environment::Environment,
     resources::{Opening, Resources},
@@ -112,6 +113,12 @@ impl Command {
             Self::Migrations | Self::DeadJobs(_) | Self::SetRollout(_) => false,
             _ => config.database.run_migrations,
         }
+    }
+
+    /// Whether it wires the modules, whose keys the root key locks: all but
+    /// those that only migrate or list.
+    fn wires_modules(&self) -> bool {
+        !matches!(self, Self::Migrate | Self::Migrations | Self::Routes)
     }
 
     /// Whether its pools keep connections open, as `*_MIN_CONNECTIONS` say:
@@ -309,6 +316,11 @@ async fn run_with(program: &Program, command: Command, config: &Config) -> anyho
     // Before it migrates a database that it could not fill.
     if matches!(command, Command::Seed) {
         seed_password(config)?;
+    }
+    // Before it migrates too: a release that then does not start would leave
+    // its tables to the one that serves. The modules read the settings again.
+    if command.wires_modules() {
+        Encryption::new(&config.encryption)?;
     }
     let migrates = command.migrates(config);
     let opening = if command.keeps_connections_open() {

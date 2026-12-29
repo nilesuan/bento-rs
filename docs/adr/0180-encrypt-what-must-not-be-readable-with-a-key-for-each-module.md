@@ -26,7 +26,7 @@ Not taken:
 
 **How a value is stored.** As 24 random bytes, the encrypted value, and 16 bytes that prove it: [XAES-256-GCM](https://c2sp.org/XAES-256-GCM), which is AES-256-GCM with a key for each value, made from the module's and half of the random bytes. One key is good for 2^80 values. A secret is locked in the same way with the root key. Each key is used for one thing only: HKDF-SHA256 makes one for each use from the secret, and from the root key. The arithmetic is that of `aws-lc-rs`, which Bento's TLS uses already.
 
-**Each value is tied to its place**: its table, column and row. Put anywhere else, it does not open. A module's secret is tied to its module, its version, and whether that version is still in use, so changing the table does not change any of them.
+**Each value is tied to its place**: its table, column and row. Put anywhere else, it does not open. A list can tie a column to others of its row too. An email's body is tied to its recipient and its subject, so whoever changes the address in the database does not get somebody else's link. A module's secret is tied to its module, its version, and whether that version is still in use, so changing the table does not change any of them.
 
 **`APP_ENCRYPTION` says how values are stored, and which ones count:**
 
@@ -36,25 +36,27 @@ Not taken:
 | `both` | Encrypted, and readable as well in the column of the release before | Either, and the readable one first: an instance of the release before may have changed it |
 | `off` | Readable, under version 0 | Either, as with `both` |
 
-`both` is for the time between the other two, and between a release without encryption and this one. Each start with `both` or `off` logs a warning.
+`both` is for the time between the other two, and between a release without encryption and this one. Each start with `both` or `off` logs a warning. Nothing goes over the rows that a table has already, so until something does (#461), a column can take the place of a readable one only for values that go by themselves, as an email's body does.
 
 **A start stops where it would lose something**, with an error that names the setting and no value. That goes for each command that wires the modules, so for all but `migrate`, `migrations` and `routes`:
 
 - without a root key, or with one of less than 32 bytes, or that has a comma in it, since it could not be listed in `APP_ENCRYPTION_PREVIOUS_KEYS` later;
 - with a root key that does not open a version that is in use;
-- with `on`, while a table on a list has a row that is not encrypted. So nobody has to know when it is safe to go from `both` to `on`: a start that comes too early says so, and loses nothing;
-- while `data_keys` holds no version in use, and rows need one that is gone. A new key would hide that the old one is lost.
+- with `on`, while a column on a list holds a value that is not encrypted. So a start that goes from `both` to `on` too early says so, and loses nothing. It cannot see a process of a release without encryption that still runs, which would send what `on` writes without its text: the guide has the operator make sure that none does;
+- while rows need a version that `data_keys` does not hold. Going on would hide that a key is lost, and a new version could take its number.
 
-**Instances agree on the keys through the table.** Those that start at once each try to save version 1. One of them does, and all read it back. Each reads the versions again every minute, and at once when it meets one that it does not know. While it cannot read them, it goes on for ten minutes with those it has.
+The settings alone show most of this, so a command that lacks the root key stops before it migrates. The release before may still serve from that database.
 
-**A value that does not open is an error, never an empty value.** An email whose body does not open is given up on, and its body is deleted. The log and `last_error` say where the value was, and hold nothing of it. An instance that lacks the root key of the version, as after a mistake in a change of the root key, cannot tell. So it leaves the email for one that can.
+**Instances agree on the keys through the table.** Those that start at once each try to save version 1. One of them does, and all read it back. Each reads the versions again every minute, and at once when it meets one that it does not know. While it cannot read them, it goes on with those it has, until they are ten minutes old. A read within a transaction cannot: the failed statement has ended it.
+
+**A value that does not open is an error, never an empty value.** The log says where the value was, and holds nothing of it. An email whose body, address or subject was changed is given up on, and its body is deleted. One that only does not count as things are is left as it is, and tried again: a readable one, which counts with `both`; and one whose version is missing, or locked with a root key that this instance lacks, as after a mistake in a change of the settings.
 
 ## Consequences
 
 - Someone who gets the database, or a backup of it, reads no waiting email's body. They still read its recipient and its subject. Whoever has the settings too, or the running server, reads it all.
-- Someone who can change the database cannot have Bento send a text of theirs, nor one email's text to another address by moving the body. They can still delete emails, change an address, or make themselves an admin (#462).
+- Someone who can change the database cannot have Bento send a text of theirs, nor one email's text to another address. They can still delete emails, or make themselves an admin (#462).
 - **Breaking: every deployment needs a root key**, or `APP_ENCRYPTION=off`. One that upgrades goes through `both`: the [guide](../guides/encrypt-sensitive-data.md) has the steps. To go back to 0.4.0, `both` has to be set first, for as long as emails may wait: 0.4.0 finds no body in one that was written with `on`, and sends it empty.
 - **Whoever loses the root key loses what is encrypted**, for good. Today that is the emails that wait. A copy of it belongs apart from the backups of the database.
 - Each value takes 40 bytes more. Nothing can search or sort by it.
-- An encrypted column needs a table with an `id UUID PRIMARY KEY` and a `key_version`, which has an index, so that a start finds the rows that are not encrypted without reading the table. Its module needs a `data_keys`. `platform::testing::encrypted_columns_are_there` checks all this in the module's Postgres tests.
+- An encrypted column needs a table with an `id UUID PRIMARY KEY` and a `key_version`, which has an index, so that a start finds what it looks for without reading the table. One that takes a readable column's place needs an index of the rows whose readable column holds something, too. Its module needs a `data_keys`. `platform::testing::encrypted_columns_are_there` checks all this in the module's Postgres tests.
 - Changing a module's key, and the root key, while Bento runs is the next step of #211. The table and the rows are ready for it: a new version works beside the old one.
