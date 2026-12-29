@@ -83,7 +83,7 @@ impl World {
             ("files/both.txt", &lines("one two three")),
             ("files/ours.txt", &lines("one two three")),
             ("files/theirs.txt", &lines("one two three")),
-            ("files/gone.txt", &lines("one two three")),
+            ("files/gone/Cargo.toml", "[package]\nname = \"gone\"\n"),
             ("files/old.txt", &lines("one two three")),
             ("cargo-bento/template/recipe.toml", RECIPE),
             ("cargo-bento/template/Cargo.toml.tmpl", PROJECT),
@@ -187,7 +187,7 @@ impl World {
         ] {
             self.write(&origin, path, &text);
         }
-        for path in ["files/gone.txt", "files/old.txt"] {
+        for path in ["files/gone/Cargo.toml", "files/old.txt"] {
             fs::remove_file(origin.join(path)).expect("remove the file");
         }
         self.release("1.1.0", "1.0.0", AN_EDIT, &greet("1.1.0"));
@@ -401,6 +401,7 @@ fn a_patch_that_asks_for_nothing() {
             "git stash push --include-untracked -- .",
         ],
     );
+    assert!(!done.contains("is out too"), "{done}");
     world.on("1.0.1");
     assert_eq!(world.read("Dockerfile"), lines(words));
     assert_eq!(world.read("README.md"), own.replace("1.0.0", "1.0.1"));
@@ -446,7 +447,7 @@ fn a_release_that_changes_what_the_project_changed() {
             "shop is on Bento v1.1.0 now, and was on Bento v1.0.0.",
             "merged with your own changes: Dockerfile\n",
             "new: files/new.txt\n",
-            "gone: files/gone.txt\n",
+            "gone: files/gone/Cargo.toml\n",
             "kept, since you changed what Bento has no more: files/old.txt\n",
             "still deleted, though Bento changed them: files/theirs.txt\n",
             "in conflict, in so many places: files/both.txt (1)\n",
@@ -478,7 +479,7 @@ fn a_release_that_changes_what_the_project_changed() {
     ] {
         assert_eq!(world.read(path), text, "{path}");
     }
-    for gone in ["files/gone.txt", "files/theirs.txt"] {
+    for gone in ["files/gone/Cargo.toml", "files/theirs.txt"] {
         assert!(!project.join(gone).exists(), "{gone}");
     }
 
@@ -486,7 +487,7 @@ fn a_release_that_changes_what_the_project_changed() {
     let undo = ["stash", "push", "--include-untracked", "--", "."];
     world.git(&project, &undo);
     world.on("1.0.0");
-    assert!(project.join("files/gone.txt").exists());
+    assert!(project.join("files/gone/Cargo.toml").exists());
     assert!(!project.join("files/new.txt").exists());
     world.git(&project, &["stash", "pop"]);
     world.on("1.1.0");
@@ -518,10 +519,11 @@ fn an_upgrade_that_something_else_began() {
         &[
             "shop is on Bento v1.1.0 now, and was on Bento v1.0.0.",
             "new: files/new.txt\n",
-            "gone: files/gone.txt, files/old.txt\n",
+            "gone: files/gone/Cargo.toml, files/old.txt\n",
             "### Call `greet`",
         ],
     );
+    assert!(!done.contains("asked for"), "{done}");
     world.on("1.1.0");
     assert_eq!(world.read("server/src/lib.rs"), program("greet"));
     assert_eq!(world.read("server/schema.graphql"), "Hello 1.1.0");
@@ -576,6 +578,15 @@ fn no_further_than_one_deploy() {
         &["shop is on Bento v1.1.0.", waits],
     );
     assert_eq!(world.uncommitted(), Vec::<String>::new());
+    // Nor may it go back from a commit that is as far.
+    let commit = world.git(&world.origin(), &["rev-parse", "v1.1.0"]);
+    said(&world.update(&["--rev", commit.trim()]));
+    world.commit("The same by its commit");
+    in_order(
+        &said(&world.update(&[])),
+        &["shop is on Bento at commit ", waits],
+    );
+    world.git(&project, &["reset", "--quiet", "--hard", "HEAD~1"]);
     let manifest = world.read("Cargo.toml").replace("v1.1.0", "v1.2.0");
     world.write(&project, "Cargo.toml", &manifest);
     world.commit("The newest again");
