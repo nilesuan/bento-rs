@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-29
 - Amends [0011](0011-file-storage.md), [0039](0039-delete-rows-past-their-retention-period.md) and [0042](0042-erase-a-user-in-every-module.md): the blob store lists what it holds, and a daily sweep removes, once an admin turns it on, the contents that no file record names, a day after they were stored
+- Amended by [0190](0190-start-a-sweeps-pass-over-once-it-finds-a-record.md): a pass that finds its first record after pages of unused contents starts over from the first key, rather than stopping at 1,000 unused contents and no record, and the feature stays once it is on for everyone
 
 ## Context
 

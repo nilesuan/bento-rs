@@ -1,7 +1,7 @@
 //! Files over REST and GraphQL: uploads and downloads, who may see and
 //! delete which files, and policies on what may be uploaded.
 
-use std::{convert::Infallible, io, task::Poll};
+use std::{convert::Infallible, io, task::Poll, time::Duration};
 
 use axum::{
     body::{Body, Bytes},
@@ -9,12 +9,13 @@ use axum::{
 };
 use futures_util::{future::join_all, stream};
 use http_body_util::{BodyExt as _, Channel, Full};
+use kernel::TimeDelta;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::support::{
-    CLIENT_IP_HEADER, MAX_DOWNLOADS, MAX_UPLOAD_BYTES, MAX_UPLOADS, TestApp, TestResponse,
-    TestUser, bearer,
+    CLIENT_IP_HEADER, MAX_DOWNLOADS, MAX_UPLOAD_BYTES, MAX_UPLOADS, PASSWORD, TestApp,
+    TestResponse, TestUser, bearer,
 };
 
 /// Uploads `content` as `user` and returns the new file's id. `name` goes
@@ -97,6 +98,82 @@ async fn users_upload_download_list_and_delete_their_own_files() {
         .get_as(&ada, &format!("/api/v1/files/{id}/content"))
         .await;
     assert_eq!(content_gone.status, StatusCode::NOT_FOUND);
+}
+
+/// A content that no file record names, as a failed upload leaves it
+/// behind, goes with the daily sweep once a day has passed since it was
+/// stored and an admin has turned the sweep's removals on; until then, the
+/// sweep only counts it. A file's content stays (ADR 0164).
+#[tokio::test]
+async fn the_daily_sweep_removes_what_no_file_names_once_an_admin_turns_it_on() {
+    let app = TestApp::in_memory().await;
+    let ada = app.sign_up("ada@example.com").await;
+    let id = upload(&app, &ada, "notes.txt", "text/plain", b"hello").await;
+    app.store_content(&Uuid::now_v7().to_string(), b"left behind")
+        .await;
+
+    // The sweeper queues the next day's pass, which counts what it finds.
+    app.sweep().await;
+    app.advance(TimeDelta::days(2));
+    app.run_jobs().await;
+    assert_eq!(app.file_contents(), 2, "the feature is off");
+
+    let admin = app.admin("admin@example.com").await;
+    let on = app
+        .put_json_as(
+            &admin,
+            "/api/v1/features/files:SweepUnusedContent",
+            json!({ "everyone": true }),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{on:?}");
+    app.sweep().await;
+    app.advance(TimeDelta::days(1));
+    app.run_jobs().await;
+
+    assert_eq!(app.file_contents(), 1, "the file's content alone is left");
+    let signed_in = app.sign_in("ada@example.com", PASSWORD).await;
+    assert_eq!(signed_in.status, StatusCode::OK, "{signed_in:?}");
+    let token = signed_in.body["accessToken"].as_str().expect("a token");
+    let ada = TestUser::with_token("ada@example.com", token.to_owned());
+    let content = app
+        .download_as(&ada, &format!("/api/v1/files/{id}/content"))
+        .await;
+    assert_eq!(content.status, StatusCode::OK);
+    assert_eq!(content.body, b"hello");
+}
+
+/// The daily sweep leaves a content that no file record names for a day
+/// and `APP_REQUEST_TIMEOUT_SECS` after the store took it, the longest that
+/// an upload may take to save its record and a day more (ADR 0164).
+#[tokio::test]
+async fn the_daily_sweep_leaves_a_content_for_a_day_and_the_longest_a_request_takes() {
+    let app = TestApp::with_request_timeout_and_cors(Duration::from_secs(3_600), &[]).await;
+    let ada = app.sign_up("ada@example.com").await;
+    upload(&app, &ada, "notes.txt", "text/plain", b"hello").await;
+    let admin = app.admin("admin@example.com").await;
+    let on = app
+        .put_json_as(
+            &admin,
+            "/api/v1/features/files:SweepUnusedContent",
+            json!({ "everyone": true }),
+        )
+        .await;
+    assert_eq!(on.status, StatusCode::OK, "{on:?}");
+    app.store_content(&Uuid::now_v7().to_string(), b"left behind")
+        .await;
+
+    // The next 00:00 comes within a day, and its pass runs a day and half
+    // an hour after the content was stored.
+    app.sweep().await;
+    app.advance(TimeDelta::days(1) + TimeDelta::minutes(30));
+    app.run_jobs().await;
+    assert_eq!(app.file_contents(), 2, "a request may take an hour");
+
+    app.sweep().await;
+    app.advance(TimeDelta::days(1));
+    app.run_jobs().await;
+    assert_eq!(app.file_contents(), 1, "the file's content alone is left");
 }
 
 #[tokio::test]

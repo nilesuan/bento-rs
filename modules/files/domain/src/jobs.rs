@@ -32,5 +32,21 @@ pub const ERASE_OWNER_FILES_UNTIL: JobKind =
 /// it could not read. Never swept either.
 pub const ERASE_OWNER_FILES: JobKind = JobKind::new("files:EraseOwnerFiles").never_swept();
 
+/// A page of the daily sweep of the contents that no file record names
+/// (ADR 0164): it lists the next 1,000 contents in the store, removes those
+/// that are unused, once [`SWEEP_UNUSED_CONTENT`] is on, 100 at most, and
+/// queues itself again for the rest. Its payload carries the day of its
+/// pass, the last key that the pass looked at, and what the pass has counted
+/// so far. The sweeper queues the first page of each day's pass, for 00:00
+/// UTC. One that dies ends that day's pass: the next day's starts over.
+///
+/// [`SWEEP_UNUSED_CONTENT`]: crate::features::SWEEP_UNUSED_CONTENT
+pub const SWEEP_UNUSED_CONTENT: JobKind = JobKind::new("files:SweepUnusedContent");
+
 /// Every kind of job the module runs, for `framework` to collect.
-pub const JOBS: &[JobKind] = &[DELETE_CONTENT, ERASE_OWNER_FILES_UNTIL, ERASE_OWNER_FILES];
+pub const JOBS: &[JobKind] = &[
+    DELETE_CONTENT,
+    ERASE_OWNER_FILES_UNTIL,
+    ERASE_OWNER_FILES,
+    SWEEP_UNUSED_CONTENT,
+];
