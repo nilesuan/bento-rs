@@ -13,7 +13,7 @@ use crate::TinyWidgetView;
 
 /// Lists an owner's tiny widgets, a page at a time, newest first: the
 /// signed-in user's own when no owner is given. Needs
-/// `warehouse:ListTinyWidgets` on `urn:<app>::warehouse:tiny-widget/*`,
+/// `warehouse:ListTinyWidgets` on `urn:bento::warehouse:tiny-widget/*`,
 /// with the owner as `warehouse:OwnerId`. Then, since the page shows each
 /// tiny widget whole, as reading it does, it asks
 /// `warehouse:ListTinyWidgets` and `warehouse:GetTinyWidget` on the same

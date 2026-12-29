@@ -30,7 +30,7 @@ What you can run from the root of the repository. The server's commands read the
 | Command | What it does |
 | --- | --- |
 | `cargo test --workspace` | Every test that needs no service, as CI runs them on each push |
-| `cargo test -p 'users-*'` | One module's tests: every crate whose name starts with `users-` |
+| `cargo test -p 'orders-*'` | One module's tests: every package whose name starts with `orders-`. The packages of Bento's own modules start with `bento-`, such as `'bento-users-*'` |
 | `cargo xtask affected` | The packages your change can affect, which CI checks on each push, unless you change what xtask is built from, for which it checks everything ([ADR 0141](adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md)): `if packages=$(cargo xtask affected); then [ -z "$packages" ] \|\| cargo test $packages; fi`, which tests nothing when nothing is affected. On stderr, the integration tests a pull request runs for it, and the commands that run them |
 | `cargo test --workspace -- --include-ignored` | Every test, as CI runs them on `main`, with `DATABASE_URL` set to a running Postgres, and S3Mock, ElasticMQ, RabbitMQ and Valkey running |
 | `cargo fmt --all` | Format the code, as CI checks |
@@ -50,4 +50,4 @@ What you can run from the root of the repository. The server's commands read the
 | `cargo xtask new-migration <module> <description>` | Start a new migration of a module, named by the current time in UTC, for you to fill in ([guide](guides/change-the-database-schema.md)) |
 | `UPDATE_SNAPSHOTS=1 cargo test -p server --test api -- schema openapi` | Update `server/schema.graphql` and `server/openapi.json`, once a route, a field or a wire type changed |
 | `cargo xtask copy-dependencies <checkout>` | Copy the compiled dependencies to another checkout, such as a new git worktree, which then compiles only its own crates ([contributing](../CONTRIBUTING.md#work-in-more-than-one-checkout)) |
-| `cargo xtask rename <name>` | Give a new project its name, wherever `bento` stands: the binary, the database, the docs and the links ([guide](guides/new-project.md#2-rename)) |
+| `cargo xtask rename <name>` | Give a new project its name, in place of `bento`: the binary, the database, the docs and the links ([guide](guides/new-project.md#2-rename)) |

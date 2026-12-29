@@ -8,7 +8,7 @@
 //! test's path: `credentials::postgres::stores_a_credential` in a port's
 //! contract, `rabbitmq::…` in a file of its own. A pull request runs the
 //! tests of the integrations its change calls for, and starts their services
-//! alone: `cargo test -p jobs-infrastructure -- --ignored rabbitmq::`. A push
+//! alone: `cargo test -p bento-jobs-infrastructure -- --ignored rabbitmq::`. A push
 //! to `main` runs every one.
 //!
 //! A change calls for an integration's tests when it changes one of the

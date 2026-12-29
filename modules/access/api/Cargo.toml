@@ -1,5 +1,5 @@
 [package]
-name = "access-api"
+name = "bento-access-api"
 description = "Access transport adapters: REST routes and GraphQL resolvers for policies, roles and who holds them."
 version.workspace = true
 edition.workspace = true
@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+# What code calls it.
+[lib]
+name = "access_api"
 
 [dependencies]
 kernel.workspace = true
