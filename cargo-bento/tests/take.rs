@@ -49,6 +49,12 @@ dependencies = ["bento-kernel"]
 [[package]]
 name = "bento-kernel"
 version = "9.8.7"
+dependencies = ["helper"]
+
+[[package]]
+name = "helper"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
 "#,
     ),
     (".gitignore", "/target\n"),
@@ -95,6 +101,9 @@ name = "kernel"
 
 [features]
 testing = []
+
+[dev-dependencies]
+helper = "1"
 
 [lints]
 workspace = true
@@ -240,6 +249,14 @@ impl World {
             "[package]\nname = \"cargo-bento\"\nversion = \"9.8.7\"\nedition = \"2024\"\n",
         );
         write(&registry.join("command/src/lib.rs"), "");
+        // What the tests of a package use, which is newer there by now.
+        for version in ["1.0.0", "1.1.0"] {
+            let helper = registry.join(format!("helper-{version}"));
+            let manifest = format!("[package]\nname = \"helper\"\nversion = \"{version}\"\n");
+            write(&helper.join("Cargo.toml"), &manifest);
+            write(&helper.join("src/lib.rs"), "");
+            write(&helper.join(".cargo-checksum.json"), "{\"files\":{}}");
+        }
         // Each package has a folder of its own right below it.
         fs::rename(registry.join("shared/kernel"), registry.join("kernel")).expect("move it");
         fs::remove_dir(registry.join("shared")).expect("remove the folder");
@@ -398,6 +415,9 @@ name = "kernel"
 [features]
 testing = []
 
+[dev-dependencies]
+helper = "1"
+
 [lints]
 workspace = true
 "#
@@ -420,6 +440,13 @@ workspace = true
                 &format!("[patch.{patched}]"),
                 "bento-kernel = { path = \"shared/kernel\" }"
             ]
+        );
+
+        // What its tests alone need comes as the release was tested with it.
+        let lockfile = world.read("Cargo.lock");
+        assert!(
+            lockfile.contains("name = \"helper\"\nversion = \"1.0.0\"\n"),
+            "{lockfile}"
         );
 
         // Cargo knows of the copy alone, and the other package uses it.

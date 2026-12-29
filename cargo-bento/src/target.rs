@@ -342,6 +342,22 @@ mod tests {
         is("0.6.0", "origin/main");
     }
 
+    /// A project may keep its lockfile to itself, but its manifest it cannot.
+    #[test]
+    fn without_a_lockfile_the_record_says_what_is_deployed() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let run = |words: &[&str]| {
+            let who = ["-c", "user.name=A", "-c", "user.email=a@example.com"];
+            git(folder.path(), &[&who[..], words].concat()).expect("git does it")
+        };
+        let manifest = "[workspace.metadata.bento]\nrelease = \"0.6.0\"\n";
+        fs::write(folder.path().join("Cargo.toml"), manifest).expect("write the manifest");
+        run(&["init", "--quiet", "--initial-branch=main"]);
+        run(&["add", "--all"]);
+        run(&["commit", "--quiet", "--message", "A project"]);
+        assert_eq!(deployed(folder.path()), Ok(on("0.6.0")));
+    }
+
     /// Of one that has only the last commit of each branch, the tip of `main`
     /// may be further than what the branch at hand left.
     #[test]

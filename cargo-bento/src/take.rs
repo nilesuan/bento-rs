@@ -132,17 +132,20 @@ fn on_its_release(root: &Path, record: &Record) -> Result<(), String> {
 /// What a project had before a package of Bento's came in.
 struct Before {
     /// The first folder on the way to the copy that was not there.
-    new: PathBuf,
+    new: Option<PathBuf>,
     /// The files that this changes, and what each held, if it was there.
     files: [(PathBuf, Option<Vec<u8>>); 2],
 }
 
 impl Before {
     fn of(root: &Path, folder: &str) -> Self {
-        let mut new = root.join(folder);
-        while let Some(parent) = new.parent().filter(|parent| !parent.exists()) {
-            new = parent.to_path_buf();
-        }
+        // From the root down: `back` removes this one with all that is in it,
+        // so it must never be the project itself, nor lie outside of it.
+        let mut way = root.to_path_buf();
+        let new = Path::new(folder).iter().find_map(|part| {
+            way.push(part);
+            (!way.exists()).then(|| way.clone())
+        });
         let files = [MANIFEST, LOCKFILE].map(|file| {
             let path = root.join(file);
             let held = fs::read(&path).ok();
@@ -153,8 +156,8 @@ impl Before {
 
     /// Makes the project what it was.
     fn back(&self) -> io::Result<()> {
-        if self.new.exists() {
-            fs::remove_dir_all(&self.new)?;
+        if let Some(new) = self.new.as_ref().filter(|new| new.exists()) {
+            fs::remove_dir_all(new)?;
         }
         for (path, held) in &self.files {
             match held {
@@ -352,6 +355,10 @@ mod tests {
                 "members = [\n  \"a\",\n  \"new/one\",\n]",
             ),
             (
+                "members = [\n  \"a\", \"b\"\n]",
+                "members = [\n  \"a\", \"b\", \"new/one\"\n]",
+            ),
+            (
                 "members = [\n  \"a\"]",
                 "members = [\n  \"a\", \"new/one\"]",
             ),
@@ -398,6 +405,31 @@ mod tests {
             ),
             "{two}"
         );
+    }
+
+    #[test]
+    fn a_failure_leaves_the_project_as_it_was() {
+        let folder = tempfile::tempdir().expect("a temporary folder");
+        let root = folder.path();
+        let files = |list: &[&str]| {
+            let texts = list.iter().map(|path| (path.to_string(), path.to_string()));
+            texts.collect::<Files>()
+        };
+        write(root, &files(&["shared/own/lib.rs"])).expect("a project");
+        fs::write(root.join(MANIFEST), "Mine.").expect("write the manifest");
+
+        let before = Before::of(root, "shared/new/one");
+        write(root, &files(&["shared/new/one/lib.rs", MANIFEST, LOCKFILE])).expect("a copy");
+        // Again, in case it did not get to the end.
+        for _ in 0..2 {
+            before.back().expect("the project as it was");
+            let text = fs::read_to_string(root.join(MANIFEST)).expect("the manifest");
+            assert_eq!(text, "Mine.");
+            assert!(root.join("shared/own/lib.rs").exists());
+            for gone in ["shared/new", LOCKFILE] {
+                assert!(!root.join(gone).exists(), "{gone}");
+            }
+        }
     }
 
     #[test]
