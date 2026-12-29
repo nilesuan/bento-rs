@@ -548,7 +548,9 @@ impl Callers {
     }
 
     /// Sends `request` as `user`. Returns [`DONE`], or how it was refused,
-    /// and the body.
+    /// and what the refusal said: an answer to a request that was let
+    /// through may hold a secret, such as a new password's session, which no
+    /// failure prints.
     async fn send(&self, user: &TestUser, request: Request) -> (String, Value) {
         match request {
             Request::Rest(request, body) => self.rest(user, request, body).await,
@@ -569,13 +571,11 @@ impl Callers {
         let body = Body::from(self.fill(&body));
         let response = self.app().send_raw(method, path, body, &headers).await;
         let TestResponse { status, body, .. } = response.json_or_null();
-        let answer = if status.is_success() {
-            DONE.to_owned()
-        } else {
-            let code = body["code"].as_str().unwrap_or_default();
-            format!("{} {code}", status.as_u16())
-        };
-        (answer, body)
+        if status.is_success() {
+            return (DONE.to_owned(), Value::Null);
+        }
+        let code = body["code"].as_str().unwrap_or_default();
+        (format!("{} {code}", status.as_u16()), body)
     }
 
     /// Refusals read `FORBIDDEN authorization.denied`, or `null`.
@@ -593,7 +593,7 @@ impl Callers {
         } else {
             DONE.to_owned()
         };
-        (answer, body)
+        (answer, body["errors"].clone())
     }
 
     /// `text`, with each id and password in place of what stands for it.

@@ -6,14 +6,14 @@ use std::{collections::BTreeSet, path::Path};
 
 use axum::{
     body::Body,
-    http::{Method, StatusCode},
+    http::{HeaderName, Method, StatusCode, header},
 };
 use framework::{Program, openapi, openapi_json};
 use serde_json::{Value, json};
 use url::form_urlencoded;
 use uuid::Uuid;
 
-use crate::{TestApp, app::modules, snapshots};
+use crate::{TestApp, app::modules, bearer, snapshots};
 
 /// The path of OAuth's token endpoint, whose errors are OAuth's own.
 const TOKEN_ENDPOINT: &str = "/api/v1/auth/token";
@@ -176,9 +176,11 @@ pub async fn check_routes(app: &TestApp, document: &Value) {
     assert!(!operations.is_empty());
 
     for (path, method, operation) in operations {
-        let uri = uri(document, &path, &operation, &[]);
+        let Asked { uri, headers } = ask(document, &path, &operation, &[]);
         let method = Method::from_bytes(method.to_uppercase().as_bytes()).expect("a method");
-        let answer = app.send_raw(method.clone(), &uri, Body::empty(), &[]).await;
+        let answer = app
+            .send_raw(method.clone(), &uri, Body::empty(), &headers)
+            .await;
 
         let response = answer.json_or_null();
         let code = response.body["code"].as_str().unwrap_or_default();
@@ -196,9 +198,15 @@ pub async fn check_routes(app: &TestApp, document: &Value) {
     }
 }
 
-/// Where a request to `operation` goes: its `path`, with a value for each
-/// parameter, and in the query those that it requires, and `query`.
-fn uri(document: &Value, path: &str, operation: &Value, query: &[(&str, &str)]) -> String {
+/// What a request to an operation holds, but for its body.
+struct Asked {
+    uri: String,
+    headers: Vec<(HeaderName, String)>,
+}
+
+/// A request to `operation`, at `path`, with a value for each parameter that
+/// it requires, wherever that goes, and `query`.
+fn ask(document: &Value, path: &str, operation: &Value, query: &[(&str, &str)]) -> Asked {
     let parameters: Vec<&Value> = operation["parameters"]
         .as_array()
         .into_iter()
@@ -220,15 +228,19 @@ fn uri(document: &Value, path: &str, operation: &Value, query: &[(&str, &str)]) 
     }
     uri.push_str(rest);
 
-    let required = parameters
-        .iter()
-        .filter(|parameter| parameter["in"] == "query" && parameter["required"] == true)
-        .map(|parameter| {
-            let name = parameter["name"].as_str().expect("a parameter's name");
-            (name, value_for(document, parameter))
-        });
+    let required = |place: &str| -> Vec<(&str, String)> {
+        parameters
+            .iter()
+            .filter(|parameter| parameter["in"] == place && parameter["required"] == true)
+            .map(|parameter| {
+                let name = parameter["name"].as_str().expect("a parameter's name");
+                (name, value_for(document, parameter))
+            })
+            .collect()
+    };
     let given = query.iter().map(|&(name, value)| (name, value.to_owned()));
-    let query: Vec<String> = required
+    let query: Vec<String> = required("query")
+        .into_iter()
         .chain(given)
         .map(|(name, value)| format!("{}={}", encoded(name), encoded(&value)))
         .collect();
@@ -236,7 +248,19 @@ fn uri(document: &Value, path: &str, operation: &Value, query: &[(&str, &str)]) 
         uri.push('?');
         uri.push_str(&query.join("&"));
     }
-    uri
+
+    let mut headers: Vec<(HeaderName, String)> = required("header")
+        .into_iter()
+        .map(|(name, value)| (name.parse().expect("a header's name"), value))
+        .collect();
+    let cookies: Vec<String> = required("cookie")
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    if !cookies.is_empty() {
+        headers.push((header::COOKIE, cookies.join("; ")));
+    }
+    Asked { uri, headers }
 }
 
 /// A value that `parameter` takes: its example, if the document gives one, or
@@ -310,8 +334,12 @@ pub async fn check_limits(app: &TestApp, document: &Value) -> Vec<String> {
             assert_eq!(schema["maximum"], 100, "{method} {path}");
             assert_eq!(schema["default"], 20, "{method} {path}");
 
-            let uri = uri(document, &path, &operation, &[("limit", "0")]);
-            let response = app.download_as(&ada, &uri).await.json_or_null();
+            let Asked { uri, mut headers } = ask(document, &path, &operation, &[("limit", "0")]);
+            headers.push((header::AUTHORIZATION, bearer(&ada)));
+            let answer = app
+                .send_raw(Method::GET, &uri, Body::empty(), &headers)
+                .await;
+            let response = answer.json_or_null();
             assert!(
                 response.status == StatusCode::UNPROCESSABLE_ENTITY
                     && response.body["code"] == "page.invalid_limit",
