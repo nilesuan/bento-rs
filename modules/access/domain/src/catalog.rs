@@ -99,9 +99,9 @@ impl Catalog {
 
     /// The same catalog, for a process that runs without `modules`:
     /// `InstallBuiltIns` installs none of the policies that ship with them.
-    /// What they declare stays, since another process may run them: their
-    /// names are names that a policy may use, and those of their policies
-    /// that are stored are known.
+    /// What they declare stays, since another process may run them, now or
+    /// later: their names are names that a policy may use, and their policies
+    /// are known, stored or not ([`Catalog::ships`]).
     pub fn without_installing(mut self, modules: impl IntoIterator<Item = &'static str>) -> Self {
         self.not_installed = modules.into_iter().collect();
         self
@@ -112,14 +112,18 @@ impl Catalog {
         !self.not_installed.contains(&module)
     }
 
+    /// Whether a module ships a built-in policy named `name`, installed or
+    /// not. Nobody else's may take the name: with one that does, the module's
+    /// own could not be installed.
+    pub fn ships(&self, name: &str) -> bool {
+        self.modules
+            .iter()
+            .flat_map(|module| module.policies)
+            .any(|policy| policy.name == name)
+    }
+
     fn check_not_shipped(&self, retired: &[&'static str]) -> Result<(), String> {
-        let shipped = |name: &str| {
-            self.modules
-                .iter()
-                .flat_map(|module| module.policies)
-                .any(|policy| policy.name == name)
-        };
-        match retired.iter().find(|name| shipped(name)) {
+        match retired.iter().find(|name| self.ships(name)) {
             Some(name) => Err(format!(
                 "the built-in policy {name:?} is both shipped and retired"
             )),

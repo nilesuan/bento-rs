@@ -1197,36 +1197,21 @@ pub async fn migration_status(
     Ok(statuses)
 }
 
-/// Whether [`migrate`] has ever run for `module` on this database: whether
-/// the module's schema holds its history, `_sqlx_migrations`. This reads
-/// Postgres's catalogs, so it answers a login that may use nothing in the
-/// module's schema, too, as [`has_tables`] does.
+/// Whether a migration of `module` has ever run to its end on this database:
+/// whether anything was ever written in the module's history,
+/// `<module>._sqlx_migrations`. [`migrate`] makes the history before it runs
+/// the first migration, and writes in it once that one has run, so the
+/// history of a module whose first migration failed is there, and takes no
+/// room. Postgres says how much it takes to a login that may use nothing in
+/// the module's schema, too, which could not read it.
 pub async fn has_migrated(pool: &PgPool, module: &str) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (
              SELECT FROM pg_catalog.pg_class AS history
              JOIN pg_catalog.pg_namespace AS schema ON schema.oid = history.relnamespace
              WHERE schema.nspname = $1 AND history.relname = '_sqlx_migrations'
+                 AND pg_catalog.pg_relation_size(history.oid) > 0
          )",
-    )
-    .bind(module)
-    .fetch_one(pool)
-    .await
-}
-
-/// Whether a migration of `module` has left anything in this database that
-/// may hold data: whether the module's schema holds its history, and a table,
-/// a view or a sequence besides. [`migrate`] makes the history before it runs
-/// the first migration, so once that one has failed, it is there alone, and
-/// [`has_migrated`].
-pub async fn has_tables(pool: &PgPool, module: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        // An index is no sign: the history has one.
-        "SELECT count(*) FILTER (WHERE relation.relname = '_sqlx_migrations') > 0
-             AND count(*) FILTER (WHERE relation.relname <> '_sqlx_migrations') > 0
-         FROM pg_catalog.pg_class AS relation
-         JOIN pg_catalog.pg_namespace AS schema ON schema.oid = relation.relnamespace
-         WHERE schema.nspname = $1 AND relation.relkind <> 'i'",
     )
     .bind(module)
     .fetch_one(pool)

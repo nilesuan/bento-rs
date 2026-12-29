@@ -50,7 +50,7 @@ Option 5. An API or a module has a **switch**, `true` or `false`, which the serv
 
 An API that is off is not there: its path answers 404 `request.unknown_route`, as one that no route has. Nor is anything that a caller could see of a module that is off: its routes, its GraphQL fields and the types that only they use, its features, which no admin sees or changes, and what it adds to the seed. `bento routes` and `GET /api/openapi.json` leave them out too.
 
-Behind that, it depends on whether the module ever ran on its database, which tells by what the module's migrations left there, such as a table:
+Behind that, it depends on whether the module ever ran on its database, which its history of migrations there tells, by whether one has succeeded:
 
 | | It never ran there | It ran there before |
 | --- | --- | --- |
@@ -63,7 +63,7 @@ Behind that, it depends on whether the module ever ran on its database, which te
 | Its records of changes | None | Still in the admins' list |
 
 - **A module without migrations counts as one that never ran**, since nothing tells, and the jobs that it left waiting die after a day, unless its `Manifest` says `built_while_off()`: then it counts as one that ran. One that gives an eraser, a sweep or records of changes keeps data all the same, somewhere else, such as with another service. It has to say that, or `always_on()`: otherwise the program does not start while the module is on, rather than leave a deleted user's data behind once it is off.
-- **What a process does for everyone goes by every module, on or off**, since another process may run what is off here. A policy that ships, or that an admin writes, may name what such a module has. A new built-in role gets the policies of such a module that are stored, since no start attaches them later. A dead job that only such a module can finish is never swept. The last pass over a deleted user's data waits for the longest job of any module.
+- **What a process does for everyone goes by every module, on or off**, since another process may run what is off here. A policy that ships, or that an admin writes, may name what such a module has, but none that an admin writes takes the name of a policy that ships with it, or no server would start with the module on. A new built-in role gets the policies of such a module that are stored, since no start attaches them later. A dead job that only such a module can finish is never swept. The last pass over a deleted user's data waits for the longest job of any module.
 - **A project's own module learns whether it is on**, from `Host::on`, for a job that has nothing to do meanwhile.
 - **A deleted user is never said to be erased where a module was turned on elsewhere.** A process that started before that has none of the module. Its step for the module fails once the module's tables are there, so that the job is tried again, and then waits for an admin, rather than end with the user's data left. The error says to start that process again with the switch.
 - **Each start logs each module that is off**: with where it still keeps files, if it ran before, and otherwise with the variable of the database that has no tables of it.
@@ -72,7 +72,7 @@ Behind that, it depends on whether the module ever ran on its database, which te
 
 - `serve` refuses GraphiQL or introspection without GraphQL.
 - A module that asks for a contract of one that is off stops the start, with an error that names both. One that can do without it goes on with `host.contract::<…>().ok()`. A module that is off, and is built for what it kept, gets the contract of another that is off as long as that one is built too.
-- With `DATABASE_RUN_MIGRATIONS=false`, `serve` and `work` stop while a module that is on has no tables, rather than answer each of its calls with an internal error.
+- With `DATABASE_RUN_MIGRATIONS=false`, `serve` and `work` stop while `migrate` has not run for a module that they build, rather than answer each of its calls with an internal error.
 
 ### In the code
 

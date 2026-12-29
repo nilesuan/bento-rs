@@ -13,9 +13,9 @@
 //! `migration_status`: it says where each migration stands, by the module's
 //! history alone, which it neither changes nor makes, while another process
 //! migrates too; and `migrate` fails on just the states said to stop it.
-//! About `has_migrated` and `has_tables`: they tell a module that has
-//! migrated from one that has not, and from one whose first migration failed,
-//! whatever the login may do in the module's schema.
+//! About `has_migrated`: it tells a module that has migrated from one that
+//! has not, or whose first migration failed, whatever the login may do in
+//! the module's schema.
 //! Ignored by default, like the contracts' Postgres runs.
 
 // These are tests: a panic in one, or in a helper of one, fails that
@@ -31,7 +31,7 @@ use std::{
 use kernel::{CursorKey as _, PageRequest, TimeAndId, Timestamp};
 use platform::database::{
     MIGRATION_LOCK, MigrationError, MigrationState, MigrationStatus, PgTimestamp, has_migrated,
-    has_tables, migrate, migration_status, push_page,
+    migrate, migration_status, push_page,
 };
 use sqlx::{
     PgConnection, PgPool, QueryBuilder, Row as _, SqlSafeStr as _,
@@ -925,24 +925,15 @@ mod postgres {
 
     #[sqlx::test]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    async fn a_module_has_migrated_before_a_migration_has_left_it_a_table(pool: PgPool) {
+    async fn a_module_has_migrated_once_a_migration_of_it_has_succeeded(pool: PgPool) {
         listen_to_migrate();
         // A login that may use nothing of the test's.
         let options = (*pool.connect_options()).clone();
-        let outsider =
-            PgPoolOptions::new().connect_lazy_with(options.options([("role", "pg_monitor")]));
-        // Whether it has migrated, and whether it has tables.
+        let nobody = options.options([("role", "pg_signal_backend")]);
+        let nobody = PgPoolOptions::new().connect_lazy_with(nobody);
         let billing = async || {
-            let mut answers = Vec::new();
-            for pool in [&pool, &outsider] {
-                let migrated = has_migrated(pool, "billing").await.unwrap();
-                answers.push((migrated, has_tables(pool, "billing").await.unwrap()));
-            }
-            assert_eq!(
-                answers[0], answers[1],
-                "one login is told what another is not"
-            );
-            answers[0]
+            let [owner, nobody] = [&pool, &nobody].map(|pool| has_migrated(pool, "billing"));
+            (owner.await.unwrap(), nobody.await.unwrap())
         };
         // As a module's: in its own schema, its history too.
         let module = |name: &'static str, sql: &'static str| {
@@ -972,16 +963,17 @@ mod postgres {
         let history = "SELECT count(*) FROM billing._sqlx_migrations";
         let applied: i64 = sqlx::query_scalar(history).fetch_one(&pool).await.unwrap();
         assert_eq!(applied, 0, "the history is there, and holds nothing");
-        assert_eq!(billing().await, (true, false), "the history is there alone");
+        assert_eq!(billing().await, (false, false), "nothing has succeeded");
 
-        let mended = module("billing", "CREATE TABLE billing.invoices ()");
+        // It leaves no table: a module may keep its data elsewhere.
+        let mended = module("billing", "SELECT 1");
         migrate(&pool, &[&mended]).await.unwrap();
 
         assert_eq!(billing().await, (true, true));
-        let used = sqlx::raw_sql("SELECT FROM billing._sqlx_migrations")
-            .execute(&outsider)
+        let read = sqlx::raw_sql("SELECT FROM billing._sqlx_migrations")
+            .execute(&nobody)
             .await;
-        assert!(used.is_err(), "the outsider may use the module's schema");
+        assert!(read.is_err(), "the login may read the module's schema");
     }
 
     #[sqlx::test]

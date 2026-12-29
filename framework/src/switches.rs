@@ -99,25 +99,18 @@ impl Program {
         Ok(off)
     }
 
-    /// Fails while a module that is on has no tables, as where `migrate` ran
-    /// with it off: its API would answer each request with an internal
-    /// error.
+    /// Fails while a module that is built has no tables, as where `migrate`
+    /// ran with it off: its API would answer each request with an internal
+    /// error, or its jobs would fail. It asks of those that `migrate` would
+    /// migrate, with the same switches.
     pub(crate) async fn check_migrated(
         &self,
         off: &OffModules,
         resources: &Resources,
     ) -> anyhow::Result<()> {
         let mut missing = Vec::new();
-        for (module, _) in self.migrations() {
-            if !off.is_on(module) {
-                continue;
-            }
-            // Not its tables, which a module's migrations need not leave.
-            let database = resources.module(module)?.database;
-            let migrated = database::has_migrated(database.writer(), module)
-                .await
-                .with_context(|| asking(module))?;
-            if !migrated {
+        for (module, _) in self.migrations_without(off) {
+            if !has_run(module, resources).await? {
                 missing.push(module);
             }
         }
@@ -147,13 +140,9 @@ impl Program {
 }
 
 async fn has_run(module: &str, resources: &Resources) -> anyhow::Result<bool> {
-    database::has_tables(resources.module(module)?.database.writer(), module)
+    database::has_migrated(resources.module(module)?.database.writer(), module)
         .await
-        .with_context(|| asking(module))
-}
-
-fn asking(module: &str) -> String {
-    format!("asking the {module} module's database whether it ran there")
+        .with_context(|| format!("asking the {module} module's database whether it ran there"))
 }
 
 /// What stands in for the eraser of `module`, which is off and never ran on
@@ -205,7 +194,7 @@ struct NotBuilt {
 impl UserEraser for NotBuilt {
     async fn erase_user(&self, _: &ErasedUser) -> Result<(), AppError> {
         let module = self.module;
-        if !database::has_tables(self.database.writer(), module)
+        if !database::has_migrated(self.database.writer(), module)
             .await
             .map_err(AppError::internal)?
         {
@@ -223,7 +212,9 @@ impl UserEraser for NotBuilt {
 mod tests {
     use std::path::Path;
 
+    use files_infrastructure::MIGRATOR;
     use platform::resources::Opening;
+    use sqlx::migrate::Migrator;
     use utoipa_axum::router::OpenApiRouter;
 
     use super::*;
@@ -232,7 +223,10 @@ mod tests {
         testing::{config, program},
     };
 
-    /// A module that is only what it declares, and has no migrations.
+    /// As a generated module's, once its first migration is deleted.
+    static NO_MIGRATIONS: Migrator = Migrator::DEFAULT;
+
+    /// A module that is only what it declares.
     struct Declared(fn() -> Manifest);
 
     impl Module for Declared {
@@ -248,16 +242,26 @@ mod tests {
         }
     }
 
-    /// Nothing answers at the database, so neither asks it.
+    /// Nothing answers at the database, so none of them asks it.
     #[tokio::test]
-    async fn a_module_without_migrations_counts_as_one_that_ran_only_if_it_says_so() {
+    async fn a_module_that_no_history_tells_of_counts_as_one_that_ran_only_if_it_says_so() {
         let program = program()
             .module(Declared(|| Manifest::new("maps")))
+            .module(Declared(|| {
+                Manifest::new("pins").migrations(&NO_MIGRATIONS)
+            }))
             .module(Declared(|| Manifest::new("crm").built_while_off()))
+            .module(Declared(|| {
+                Manifest::new("ledger")
+                    .built_while_off()
+                    .migrations(&MIGRATOR)
+            }))
             .build();
         let variables = [
             ("MAPS_ENABLED", "false"),
+            ("PINS_ENABLED", "false"),
             ("CRM_ENABLED", "false"),
+            ("LEDGER_ENABLED", "false"),
             ("FILES_ENABLED", "true"),
         ];
         let lookup = |name: &str| {
@@ -274,7 +278,13 @@ mod tests {
 
         let expected = OffModules::default()
             .and("maps", Off::NeverRan)
-            .and("crm", Off::RanBefore);
+            .and("pins", Off::NeverRan)
+            .and("crm", Off::RanBefore)
+            .and("ledger", Off::RanBefore);
         assert_eq!(off, expected);
+        // So `migrate` makes the ledger's tables, and `serve` does not start
+        // without them.
+        let migrated = program.migrations_without(&off);
+        assert_eq!(migrated.last().map(|(module, _)| *module), Some("ledger"));
     }
 }

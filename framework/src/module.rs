@@ -150,14 +150,15 @@ impl Manifest {
 
     /// The module's migrations, in its own schema: its `MIGRATOR`. They run
     /// after the framework's, and after those of the modules listed before.
+    /// A `MIGRATOR` that holds none is as good as none.
     ///
-    /// What they leave there, such as a table, tells that the module ran,
-    /// once it is turned off: its jobs then still run, and a deleted user's
-    /// data is still erased. Nothing tells that of a module without any:
-    /// turned off, it is not built, unless it says
-    /// [`built_while_off`](Self::built_while_off).
+    /// Once the module is turned off, their history tells that it ran: its
+    /// jobs then still run, and a deleted user's data is still erased.
+    /// Nothing tells that of a module without any: turned off, it is not
+    /// built, unless it says [`built_while_off`](Self::built_while_off).
     pub fn migrations(mut self, migrations: &'static Migrator) -> Self {
-        self.migrations = Some(migrations);
+        let any = migrations.iter().next().is_some();
+        self.migrations = any.then_some(migrations);
         self
     }
 

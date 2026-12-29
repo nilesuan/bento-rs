@@ -420,6 +420,27 @@ async fn a_policy_that_ships_may_name_an_action_of_a_module_that_is_off() {
     assert_eq!(status(of_files).await, StatusCode::NOT_FOUND, "it is off");
 }
 
+/// No server would start with the module on, if the name were taken.
+#[tokio::test]
+async fn no_policy_takes_the_name_of_one_of_a_module_that_is_off() {
+    let program = a_program().build();
+    let app = start_without(&program, "files", Off::NeverRan).await;
+    let admin = app.admin().await;
+    let anything = json!({ "Effect": "Allow", "Action": "*", "Resource": "*" });
+    let policy = json!({ "description": "Mine.", "document": { "Statement": anything } });
+    let put = async |name: &str| {
+        let path = format!("/api/v1/policies/{name}");
+        app.send(Method::PUT, &path, Some(&admin), Some(policy.clone()))
+            .await
+    };
+
+    let taken = put("FilesSelfService").await;
+
+    assert_eq!(taken.status, StatusCode::CONFLICT, "{}", taken.body);
+    assert_eq!(taken.body["code"], "access.built_in_policy");
+    assert_eq!(put("Mine").await.status, StatusCode::OK);
+}
+
 /// Two that offer the same trait may be in one program, with one of them on.
 #[tokio::test]
 async fn a_module_that_is_off_offers_nothing_to_those_that_are_on() {
