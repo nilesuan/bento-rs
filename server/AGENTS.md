@@ -16,6 +16,8 @@ tests/commands.rs      serve and work stop at start where they cannot store file
                        serve and work warn once that MAIL_TRANSPORT=log sends no email, and when the identity module's cache server may evict keys or does not say, and stop when it refuses the revocation script, or, unless an identity provider keeps the accounts or every AUTH_LIMIT_* count is 0, the attempts' script; the others neither ask it nor run either script; serve alone, with a limit on requests on, stops when it refuses that script on the requests' keys, unless a provider keeps the accounts;
                        it stops at once with APP_GRAPHIQL=true but not APP_GRAPHQL_INTROSPECTION, and before its workers start with APP_RATE_LIMIT_WINDOW_SECS out of range;
                        processes that migrate at once take turns; grant-role takes an id, and refuses an address; migrations lists what has run; it, dead-jobs and set-rollout never migrate, and only dead-jobs retry needs RabbitMQ; seed fills a new database once, and prints no password; no command starts on a database at another isolation level
+tests/switches.rs      with no switch set, serve has neither GraphQL nor uploads; app.toml turns them on, and a variable wins over it; a wrong switch stops every command, and is named;
+                       a module that was on and is off answers nothing, and still erases deleted users; the project's app.toml names only what the program has
 tests/mail_transport.rs  a start that sends no email does not warn of MAIL_TRANSPORT=log; each but migrate warns, once, of an http APP_WEB_URL off this machine
 tests/probes.rs        serve drains before it stops; work answers its probes, and is unready until a claim reaches its queue; serve limits requests once APP_RATE_LIMIT_* sets a limit, but never the probes; serve holds its pool's connections open from the start, and again after Postgres ends them
 tests/read_your_writes.rs  on Postgres, with a replica that lags: a caller lists their own write at once, others read the replica
@@ -28,7 +30,7 @@ tests/support/         what the tests that run the binary share: a database of t
 | --- | --- |
 | Run only the background workers (jobs, email, the sweep of old rows) | `cargo run -p server -- work` |
 | List each module's migrations, and which have run | `cargo run -p server -- migrations` |
-| List the REST routes and the GraphQL fields | `cargo run -p server -- routes` |
+| List the REST routes, and the GraphQL fields, of what is on | `cargo run -p server -- routes` |
 | Give a user a role (the first admin), by the id they read at `GET /api/v1/users/me` | `cargo run -p server -- grant-role <user-id> admin` |
 | Repair access after a lockout | `cargo run -p server -- attach-policy admin AdministratorAccess`, or `detach-policy <role> <policy>` |
 | List the jobs that died, or show, retry or delete one | `cargo run -p server -- dead-jobs list`, or `dead-jobs show <id>`, `retry <id>` or `delete <id>` |
@@ -42,7 +44,7 @@ tests/support/         what the tests that run the binary share: a database of t
 
 - **No business rule lives here.** `server` names, chooses, wires and translates.
 - **Each of the project's modules has a file in `src/`**, which implements `framework::Module` for it, and a `mod` and a `.module(…)` line in `src/lib.rs`: `cargo xtask new-module` writes them. The file has:
-  - `manifest()`: what the module declares, its `MODULE_ACCESS`, `FEATURES`, `JOBS` and `MIGRATOR`. Nothing knows of one that is left out: policies may not name its actions, or its tables are never made;
+  - `manifest()`: what the module declares, its `MODULE_ACCESS`, `FEATURES`, `JOBS` and `MIGRATOR`. Nothing knows of one that is left out: policies may not name its actions, or its tables are never made. The module runs unless it is turned off, or as its manifest says ([Switches](../docs/architecture.md#switches));
   - `build(host)`: its adapters, on Postgres where `host.database` is `Some`, and in memory where it is `None`, as in tests and for `routes`; its use cases; and its `Parts`: the API, and the hooks that it uses. It reaches no service, since every command that uses the modules builds them;
   - its bridges: a port of its own answered with a contract, `host.users`, `host.notifier` or that of another module of the project's (`host.contract`). A bridge translates and delegates, nothing more, and is tested there, against the module it calls.
 - **`src/` names no crate of Bento's own modules**, only what `framework` passes on of them: `cargo xtask architecture` refuses one. The tests may name any.
@@ -53,6 +55,7 @@ tests/support/         what the tests that run the binary share: a database of t
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;
   - `advance(by)` moves the app's clock on, `now()` reads it, and `sweep()` deletes what is past its retention period, and queues the next day's sweep of unused file contents, as the `Sweeper` does;
+  - every module and GraphQL are on, whatever `app.toml` says: `TestApp::without_graphql()` has no GraphQL;
   - GraphiQL and introspection are off, as in a deployment that sets neither: `TestApp::with_graphql(graphiql, introspection)` turns them on;
   - requests are not limited, as in a deployment that sets no `APP_RATE_LIMIT_*`: `TestApp::with_request_limits(limits, routes)` sets them, and counts in memory.
 

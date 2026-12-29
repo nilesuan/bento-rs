@@ -43,6 +43,7 @@ mod records {
             records_who_deleted_each_file,
             a_duplicate_record_leaves_the_file_as_it_was,
             tells_which_keys_a_record_names,
+            gives_the_keys_of_the_newest_files,
             the_key_of_a_deleted_file_is_named_no_more,
         ];
 
@@ -457,6 +458,28 @@ mod records {
         expected.sort();
         assert_eq!(named, expected);
         assert_eq!(files.existing_keys(&[]).await.expect("existing_keys"), []);
+    }
+
+    async fn gives_the_keys_of_the_newest_files(files: &dyn FileRepository) {
+        let newest = async |limit| files.newest_keys(limit).await.expect("newest_keys");
+        assert_eq!(newest(10).await, [], "there is none yet");
+
+        // Their ids are made in this order, but they are saved in another.
+        let [a, b, c] =
+            ["a.txt", "b.txt", "c.txt"].map(|name| file_at(owner(), name, SystemClock.now()));
+        for file in [&b, &c, &a] {
+            files.insert(file).await.expect("insert");
+        }
+        let [a_key, b_key, c_key] = [&a, &b, &c].map(|file| file.blob_key().clone());
+
+        assert_eq!(
+            newest(10).await,
+            [c_key.clone(), b_key.clone(), a_key.clone()]
+        );
+        assert_eq!(newest(2).await, [c_key, b_key.clone()]);
+
+        files.delete(c.id(), None).await.expect("delete");
+        assert_eq!(newest(10).await, [b_key, a_key]);
     }
 
     async fn the_key_of_a_deleted_file_is_named_no_more(files: &dyn Store) {

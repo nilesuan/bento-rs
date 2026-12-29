@@ -278,6 +278,9 @@ thiserror = "2.0.21"
 time = { version = "0.3.55", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
+# The file of switches, `app.toml` (ADR 0170). The release that sqlx reads
+# `sqlx.toml` with, so that a program holds one: move it with sqlx.
+toml = { version = "0.8.23", default-features = false, features = ["parse"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "request-id", "trace"] }
 tracing = "0.1.44"

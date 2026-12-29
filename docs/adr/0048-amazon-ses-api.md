@@ -6,6 +6,7 @@
 - Amended by [0050](0050-hold-the-aws-sdk-at-debug.md): the server holds the AWS SDK's crates at `DEBUG`, whatever `RUST_LOG` says, so no setting logs its requests whole
 - Amended by [0101](0101-make-the-email-sender-only-where-email-is-sent.md): a process that sends no email makes no SES sender, lazy or not, so `SesEmailSender::lazy` is gone
 - Amended by [0102](0102-keep-emails-while-the-provider-refuses-the-sender.md): a 403, as when the role may not send, refuses the sender and not the email, which waits for up to a day
+- Amended by [0103](0103-send-email-through-jobs.md): a job sends each email, in up to 8 tries, whose waits take 16 to 32 minutes in all, where the outbox's retries took about 15 minutes. An email over the daily quota still fails unless the quota is raised
 
 ## Context
 

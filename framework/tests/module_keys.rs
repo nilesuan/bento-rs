@@ -6,7 +6,9 @@
 use std::sync::Arc;
 
 use files_infrastructure::InMemoryBlobStore;
-use framework::{Bento, Host, Manifest, Module, Modules, NoFields, Parts, Service, Settings};
+use framework::{
+    Bento, Host, Manifest, Module, Modules, NoFields, Off, OffModules, Parts, Service, Settings,
+};
 use jobs_infrastructure::InMemoryJobQueue;
 use kernel::SystemClock;
 use notifications_infrastructure::InMemoryMailbox;
@@ -62,6 +64,11 @@ impl Module for Customers {
 
 /// Starts a program that has the module, on `pool`'s database.
 async fn start(pool: &PgPool, listed: bool) -> anyhow::Result<Modules> {
+    start_without(pool, listed, OffModules::default()).await
+}
+
+/// The same, where `off` are off.
+async fn start_without(pool: &PgPool, listed: bool, off: OffModules) -> anyhow::Result<Modules> {
     let service = Service {
         name: "my-shop",
         version: "1.2.3",
@@ -80,9 +87,12 @@ async fn start(pool: &PgPool, listed: bool) -> anyhow::Result<Modules> {
         .postgres(
             &resources,
             Arc::new(InMemoryMailbox::default()),
-            Arc::new(InMemoryBlobStore::default()),
+            Some(Arc::new(InMemoryBlobStore::default())),
             Arc::new(InMemoryJobQueue::default()),
-            &Settings::for_tests(),
+            &Settings {
+                off,
+                ..Settings::for_tests()
+            },
             Arc::new(SystemClock),
         )
         .await
@@ -156,5 +166,21 @@ mod postgres {
         );
         let said = refused(false).await;
         assert!(said.contains("Manifest::encrypted"), "{said}");
+    }
+
+    /// Nothing is made for it, a table for its key neither (ADR 0170).
+    #[sqlx::test]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_module_that_is_off_needs_a_key_only_if_it_ran_before(pool: PgPool) {
+        let without = |off| start_without(&pool, true, OffModules::default().and("customers", off));
+
+        without(Off::NeverRan).await.expect("it starts");
+
+        let started = without(Off::RanBefore).await;
+        let said = format!("{:#}", started.err().expect("it does not start"));
+        assert!(
+            said.starts_with("the customers module has no table customers.data_keys"),
+            "{said}"
+        );
     }
 }

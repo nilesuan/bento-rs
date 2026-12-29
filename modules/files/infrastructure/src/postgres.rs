@@ -183,15 +183,29 @@ impl FileRepository for PgFileRepository {
                 .fetch_all(self.db.writer())
                 .await
                 .map_err(AppError::internal)?;
-        named
-            .iter()
-            .map(|key| {
-                BlobKey::parse(key).ok_or_else(|| {
-                    AppError::internal(format!("files.files has an invalid blob_key {key:?}"))
-                })
-            })
-            .collect()
+        parse_keys(&named)
     }
+
+    async fn newest_keys(&self, limit: u32) -> Result<Vec<BlobKey>, AppError> {
+        // By the primary key, whose UUIDs are in the order of their time.
+        let newest: Vec<String> =
+            sqlx::query_scalar("SELECT blob_key FROM files.files ORDER BY id DESC LIMIT $1")
+                .bind(i64::from(limit))
+                .fetch_all(self.db.writer())
+                .await
+                .map_err(AppError::internal)?;
+        parse_keys(&newest)
+    }
+}
+
+fn parse_keys(keys: &[String]) -> Result<Vec<BlobKey>, AppError> {
+    keys.iter()
+        .map(|key| {
+            BlobKey::parse(key).ok_or_else(|| {
+                AppError::internal(format!("files.files has an invalid blob_key {key:?}"))
+            })
+        })
+        .collect()
 }
 
 #[async_trait]

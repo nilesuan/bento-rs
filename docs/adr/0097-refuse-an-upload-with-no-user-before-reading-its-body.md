@@ -5,6 +5,7 @@
 - Amends [0011](0011-file-storage.md)
 - Amended by [0149](0149-hear-out-a-client-that-is-answered-early.md): once its caller has the 401 or 403, the server reads the body for 5 seconds at most, and throws it away, so that a caller that is still sending can take that answer
 - Amended by [0150](0150-store-uploads-as-they-arrive-a-limited-number-at-once.md): an upload that a policy refuses is refused before its body is read too, and none is held in memory whole, unless it does not say how large it is
+- Amended by [0153](0153-hold-little-of-what-the-server-has-not-read.md): the server reads the body for 10 seconds at most, where 0149 had 5
 
 ## Context
 

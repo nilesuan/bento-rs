@@ -32,7 +32,6 @@ pub struct Config {
     pub encryption: EncryptionConfig,
     pub auth: AuthConfig,
     pub mail: MailConfig,
-    pub files: FilesConfig,
     pub jobs: JobsConfig,
     pub workers: WorkersConfig,
     pub seed: SeedConfig,
@@ -987,7 +986,8 @@ impl FromStr for TransportKind {
 pub const MAX_FILES_MAX_BYTES: usize = i32::MAX as usize;
 
 /// The files module: where uploads are kept, how large they may be, and how
-/// many files the process carries at once.
+/// many files the process carries at once. It is no part of [`Config`],
+/// since a process that does not run the module needs none of it (ADR 0170).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilesConfig {
     pub storage: FileStorage,
@@ -1002,6 +1002,33 @@ pub struct FilesConfig {
     /// (`FILES_MAX_DOWNLOADS`, 128 by default), and one caller a quarter of
     /// them. Each takes up to 1 MiB of memory, whatever its size.
     pub max_downloads: NonZeroUsize,
+}
+
+impl FilesConfig {
+    /// Reads them from the process environment.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Reads them through `lookup`, as [`Config::from_lookup`] does.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let env = Env(lookup);
+        Ok(Self {
+            storage: match env.parse_or("FILES_STORAGE", "local")? {
+                StorageKind::Local => FileStorage::Local {
+                    dir: env.parse_or("FILES_LOCAL_DIR", "data/files")?,
+                },
+                StorageKind::S3 => FileStorage::S3(S3Config {
+                    bucket: env.required("FILES_S3_BUCKET")?,
+                    prefix: env.optional("FILES_S3_PREFIX").unwrap_or_default(),
+                    endpoint: env.optional("FILES_S3_ENDPOINT"),
+                }),
+            },
+            max_bytes: env.files_max_bytes()?,
+            max_uploads: env.at_once("FILES_MAX_UPLOADS", "24")?,
+            max_downloads: env.at_once("FILES_MAX_DOWNLOADS", "128")?,
+        })
+    }
 }
 
 /// Where uploaded files are kept: `FILES_STORAGE`.
@@ -1130,6 +1157,12 @@ pub enum ConfigError {
          by introspection. Set APP_GRAPHQL_INTROSPECTION=true too, or APP_GRAPHIQL=false"
     )]
     GraphiqlWithoutIntrospection,
+    /// Holds the variable that is `true`.
+    #[error(
+        "{0} is true, but GraphQL is off: turn it on with APP_GRAPHQL=true, or `graphql = true` \
+         under [apis] in app.toml, or set {0}=false"
+    )]
+    WithoutGraphql(&'static str),
 }
 
 impl ConfigError {
@@ -1306,21 +1339,6 @@ impl Config {
                 },
                 from: env.parse_or("MAIL_FROM", "no-reply@example.com")?,
                 retention: env.days("MAIL_RETENTION_DAYS", "30")?,
-            },
-            files: FilesConfig {
-                storage: match env.parse_or("FILES_STORAGE", "local")? {
-                    StorageKind::Local => FileStorage::Local {
-                        dir: env.parse_or("FILES_LOCAL_DIR", "data/files")?,
-                    },
-                    StorageKind::S3 => FileStorage::S3(S3Config {
-                        bucket: env.required("FILES_S3_BUCKET")?,
-                        prefix: env.optional("FILES_S3_PREFIX").unwrap_or_default(),
-                        endpoint: env.optional("FILES_S3_ENDPOINT"),
-                    }),
-                },
-                max_bytes: env.files_max_bytes()?,
-                max_uploads: env.at_once("FILES_MAX_UPLOADS", "24")?,
-                max_downloads: env.at_once("FILES_MAX_DOWNLOADS", "128")?,
             },
             jobs: JobsConfig {
                 queue: match env.parse_or("JOBS_QUEUE", "postgres")? {
@@ -1504,16 +1522,20 @@ impl Config {
             .collect()
     }
 
-    /// Refuses GraphiQL without introspection, with an error that names
-    /// both settings: GraphiQL reads the schema by introspection, so its
-    /// page would load and then find no schema. Only `serve` calls this, as
-    /// only it serves GraphQL: `migrate`, `work` and the commands that
-    /// repair access run whatever these settings say.
-    pub fn check_graphiql(&self) -> Result<(), ConfigError> {
-        if self.http.graphiql && !self.http.graphql_introspection {
-            return Err(ConfigError::GraphiqlWithoutIntrospection);
+    /// Refuses GraphiQL without introspection, and either while `graphql`,
+    /// the API that they are part of, is off, with an error that names both
+    /// settings: GraphiQL reads the schema by introspection, so its page
+    /// would load and then find no schema. Only `serve` calls this, as only
+    /// it serves GraphQL: `migrate`, `work` and the commands that repair
+    /// access run whatever these settings say.
+    pub fn check_graphiql(&self, graphql: bool) -> Result<(), ConfigError> {
+        let (graphiql, introspection) = (self.http.graphiql, self.http.graphql_introspection);
+        match (graphql, graphiql, introspection) {
+            (false, true, _) => Err(ConfigError::WithoutGraphql("APP_GRAPHIQL")),
+            (false, false, true) => Err(ConfigError::WithoutGraphql("APP_GRAPHQL_INTROSPECTION")),
+            (true, true, false) => Err(ConfigError::GraphiqlWithoutIntrospection),
+            (true, true, true) | (_, false, false) | (true, false, true) => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -2333,6 +2355,13 @@ mod tests {
         })
     }
 
+    fn files(vars: &[(&str, &str)]) -> Result<FilesConfig, ConfigError> {
+        FilesConfig::from_lookup(|name| {
+            let set = vars.iter().find(|(variable, _)| *variable == name);
+            set.map(|(_, value)| (*value).to_owned())
+        })
+    }
+
     const SECRET: (&str, &str) = ("AUTH_JWT_SECRET", "a-secret-of-at-least-thirty-two-bytes");
     const DATABASE: (&str, &str) = ("DATABASE_URL", "postgres://central/app");
 
@@ -2630,7 +2659,7 @@ mod tests {
         assert_eq!(config.mail.from, "no-reply@example.com");
         assert_eq!(config.mail.retention, Duration::from_secs(30 * 24 * 3600));
         assert_eq!(
-            config.files,
+            files(&[]).unwrap(),
             FilesConfig {
                 storage: FileStorage::Local {
                     dir: PathBuf::from("data/files")
@@ -3208,17 +3237,15 @@ mod tests {
 
     #[test]
     fn a_process_carries_one_upload_and_one_download_at_once_or_more() {
-        let config = |setting, value| config(&[DATABASE, SECRET, (setting, value)]);
-
-        let uploads = config("FILES_MAX_UPLOADS", "3").unwrap().files;
+        let uploads = files(&[("FILES_MAX_UPLOADS", "3")]).unwrap();
         assert_eq!(uploads.max_uploads.get(), 3);
-        let downloads = config("FILES_MAX_DOWNLOADS", "3").unwrap().files;
+        let downloads = files(&[("FILES_MAX_DOWNLOADS", "3")]).unwrap();
         assert_eq!(downloads.max_downloads.get(), 3);
         // The last is more than a semaphore holds.
         let too_many = ((usize::MAX >> 3) + 1).to_string();
         for setting in ["FILES_MAX_UPLOADS", "FILES_MAX_DOWNLOADS"] {
             for value in ["0", "-1", "many", &too_many] {
-                let error = config(setting, value).unwrap_err();
+                let error = files(&[(setting, value)]).unwrap_err();
                 assert!(
                     matches!(error, ConfigError::Invalid { name, .. } if name == setting),
                     "{setting}={value}: {error}"
@@ -3438,26 +3465,20 @@ mod tests {
 
     #[test]
     fn s3_storage_needs_a_bucket() {
-        let s3 = [
-            ("DATABASE_URL", "postgres://x"),
-            SECRET,
-            ("FILES_STORAGE", "s3"),
-        ];
+        const S3: (&str, &str) = ("FILES_STORAGE", "s3");
         assert!(matches!(
-            config(&s3),
+            files(&[S3]),
             Err(ConfigError::Missing("FILES_S3_BUCKET"))
         ));
 
-        let config = config(&[
-            s3[0],
-            s3[1],
-            s3[2],
+        let files = files(&[
+            S3,
             ("FILES_S3_BUCKET", "uploads"),
             ("FILES_S3_ENDPOINT", "http://localhost:9090"),
         ])
         .unwrap();
         assert_eq!(
-            config.files.storage,
+            files.storage,
             FileStorage::S3(S3Config {
                 bucket: "uploads".to_owned(),
                 prefix: String::new(),
@@ -4282,10 +4303,8 @@ mod tests {
 
     #[test]
     fn uploads_are_at_most_what_graphql_can_count() {
-        let max_bytes = |value: &str| {
-            config(&[DATABASE, SECRET, ("FILES_MAX_BYTES", value)])
-                .map(|config| config.files.max_bytes)
-        };
+        let max_bytes =
+            |value: &str| files(&[("FILES_MAX_BYTES", value)]).map(|files| files.max_bytes);
 
         assert_eq!(max_bytes("2147483647").unwrap(), 2_147_483_647);
         for too_large in ["2147483648", "18446744073709551615"] {
@@ -4432,7 +4451,7 @@ mod tests {
             vars.extend(graphiql.map(|value| ("APP_GRAPHIQL", value)));
             vars.extend(introspection.map(|value| ("APP_GRAPHQL_INTROSPECTION", value)));
             let config = config(&vars).expect("both are read");
-            let checked = config.check_graphiql().map_err(|err| err.to_string());
+            let checked = config.check_graphiql(true).map_err(|err| err.to_string());
             (
                 config.http.graphiql,
                 config.http.graphql_introspection,
@@ -4456,6 +4475,34 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+
+    #[test]
+    fn graphiql_and_introspection_need_graphql() {
+        let check = |set: &[(&str, &str)]| {
+            let config = config(&[&[DATABASE, SECRET], set].concat()).expect("both are read");
+            let checked = config.check_graphiql(false);
+            checked.map_err(|err| err.to_string())
+        };
+        let refusal = |variable: &str| {
+            Err(format!(
+                "{variable} is true, but GraphQL is off: turn it on with APP_GRAPHQL=true, or \
+                 `graphql = true` under [apis] in app.toml, or set {variable}=false"
+            ))
+        };
+
+        assert_eq!(check(&[]), Ok(()));
+        for introspection in ["true", "false"] {
+            let set = [
+                ("APP_GRAPHIQL", "true"),
+                ("APP_GRAPHQL_INTROSPECTION", introspection),
+            ];
+            assert_eq!(check(&set), refusal("APP_GRAPHIQL"));
+        }
+        assert_eq!(
+            check(&[("APP_GRAPHQL_INTROSPECTION", "true")]),
+            refusal("APP_GRAPHQL_INTROSPECTION")
+        );
     }
 
     #[test]
@@ -4515,14 +4562,30 @@ mod tests {
             ("APP_PORT", "eighty"),
             ("AUTH_PROVIDER", "ldap"),
             ("MAIL_TRANSPORT", "pigeon"),
-            ("FILES_STORAGE", "floppy"),
-            ("FILES_MAX_BYTES", "-1"),
             ("JOBS_QUEUE", "carrier-pigeon"),
             ("APP_ENCRYPTION", "true"),
         ] {
             let err =
                 config(&[("DATABASE_URL", "postgres://x"), SECRET, (name, value)]).unwrap_err();
             assert!(err.to_string().contains(name), "{err}");
+        }
+        for (name, value) in [("FILES_STORAGE", "floppy"), ("FILES_MAX_BYTES", "-1")] {
+            let err = files(&[(name, value)]).unwrap_err();
+            assert!(err.to_string().contains(name), "{err}");
+        }
+    }
+
+    /// A process that does not run the files module asks for none of them.
+    #[test]
+    fn the_configuration_does_not_read_the_files_settings() {
+        for wrong in [
+            ("FILES_STORAGE", "s3"),
+            ("FILES_STORAGE", "floppy"),
+            ("FILES_MAX_BYTES", "-1"),
+            ("FILES_MAX_UPLOADS", "0"),
+        ] {
+            assert!(files(&[wrong]).is_err());
+            assert!(config(&[DATABASE, SECRET, wrong]).is_ok(), "{wrong:?}");
         }
     }
 

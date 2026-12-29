@@ -41,7 +41,7 @@ use jobs_infrastructure::{
     InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys, PgDeadJobRepository,
     PgUniqueKeys,
 };
-use kernel::{Clock, Jobs, SystemClock, TimeDelta};
+use kernel::{Clock, FeatureFlags, Jobs, SystemClock, TimeDelta};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
@@ -80,6 +80,7 @@ use crate::{
     jobs::{Handlers, TracedJobs},
     module::{Host, Manifest, Plugged},
     program::Outermost,
+    switches::{FeaturesOff, Off, OffModules, not_built},
 };
 
 /// A step of the erasure, stopped once it has run for `budget`: one that
@@ -134,7 +135,8 @@ fn bounded_erasure(
 #[derive(Clone)]
 pub struct Modules {
     pub users: UsersUseCases,
-    pub files: FilesUseCases,
+    /// `None` while the module is off, whether or not it ran before.
+    pub files: Option<FilesUseCases>,
     pub features: FeaturesUseCases,
     pub notifications: NotificationsUseCases,
     pub access: AccessUseCases,
@@ -160,38 +162,53 @@ pub struct Modules {
 /// their migrations run. A module's name is its schema, and what its own
 /// settings start with: `FILES_DATABASE_URL`, `FILES_CACHE_URL`. The audit
 /// module keeps nothing, so it has neither.
+///
+/// What not every project uses is off until it is turned on (ADR 0170).
 pub(crate) fn own_manifests() -> Vec<Manifest> {
     vec![
         Manifest::new("users")
+            .always_on()
             .access(users_domain::authorization::MODULE_ACCESS)
             .jobs(users_domain::jobs::JOBS)
             .migrations(&users_infrastructure::MIGRATOR),
-        Manifest::new("files")
+        Manifest::new(FILES)
+            .off_until_turned_on()
             .access(files_domain::authorization::MODULE_ACCESS)
             .features(files_domain::features::FEATURES)
             .jobs(files_domain::jobs::JOBS)
             .migrations(&files_infrastructure::MIGRATOR),
         Manifest::new("features")
+            .always_on()
             .access(features_domain::authorization::MODULE_ACCESS)
             .migrations(&features_infrastructure::MIGRATOR),
         Manifest::new("notifications")
+            .always_on()
             .jobs(notifications_domain::jobs::JOBS)
             .migrations(&notifications_infrastructure::MIGRATOR)
             .encrypted(notifications_infrastructure::ENCRYPTED),
         Manifest::new("access")
+            .always_on()
             .access(access_domain::authorization::MODULE_ACCESS)
             .migrations(&access_infrastructure::MIGRATOR),
         Manifest::new("identity")
+            .always_on()
             .access(identity_domain::authorization::MODULE_ACCESS)
             .features(identity_domain::features::FEATURES)
             .jobs(identity_domain::jobs::JOBS)
             .migrations(&identity_infrastructure::MIGRATOR),
         Manifest::new("jobs")
+            .always_on()
             .access(jobs_domain::authorization::MODULE_ACCESS)
             .migrations(&jobs_infrastructure::MIGRATOR),
-        Manifest::new("audit").access(audit_domain::authorization::MODULE_ACCESS),
+        Manifest::new("audit")
+            .always_on()
+            .access(audit_domain::authorization::MODULE_ACCESS),
     ]
 }
+
+/// The name of the files module, the only one of the framework's own that
+/// has a switch.
+pub(crate) const FILES: &str = "files";
 
 /// What the modules take from the configuration, and from the command
 /// that runs them. Not `Debug`: it may hold the JWT secret, and the root
@@ -226,6 +243,8 @@ pub struct Settings {
     /// Where the project's own modules, and what it answers in the
     /// framework's place, read their settings.
     pub environment: Environment,
+    /// The modules that are off (ADR 0170). None are, unless it says so.
+    pub off: OffModules,
 }
 
 /// Who keeps the accounts, and signs the tokens that callers send
@@ -388,14 +407,15 @@ impl Settings {
             dead_job_retention: retention(config.jobs.dead_retention),
             encryption: Encryption::new(&config.encryption)?,
             environment: Environment::process(),
+            off: OffModules::default(),
         })
     }
 
     /// For tests and demos: this server keeps the accounts, and signs
     /// tokens with a secret that is public, with the default limits on
     /// attempts, and lets no app in. What it encrypts, only this process
-    /// can open. The project's modules find no setting of theirs set. Never
-    /// use it to serve real users.
+    /// can open. Every module is on, and the project's find no setting of
+    /// theirs set. Never use it to serve real users.
     pub fn for_tests() -> Self {
         let jwt_secret = "a public secret, for tests and demos only";
         Self {
@@ -420,6 +440,7 @@ impl Settings {
             dead_job_retention: TimeDelta::days(90),
             encryption: Encryption::for_tests(),
             environment: Environment::default(),
+            off: OffModules::default(),
         }
     }
 
@@ -471,6 +492,15 @@ impl Settings {
         }
     }
 
+    /// The same settings, with `module` off, which never ran on its database
+    /// or ran there before.
+    pub fn without(self, module: &'static str, off: Off) -> Self {
+        Self {
+            off: self.off.and(module, off),
+            ..self
+        }
+    }
+
     /// The same settings, for a process that answers no requests, and so
     /// checks no tokens: it starts while the identity provider cannot be
     /// reached.
@@ -489,7 +519,8 @@ struct Adapters {
     user_erasures: Arc<dyn UserErasures>,
     files: Arc<dyn FileRepository>,
     file_changes: Arc<dyn FileChangeLog>,
-    blobs: Arc<dyn BlobStore>,
+    /// `None` only where the files module is not built.
+    blobs: Option<Arc<dyn BlobStore>>,
     features: Arc<dyn FeatureStore>,
     feature_changes: Arc<dyn FeatureChangeLog>,
     notifications: Arc<dyn NotificationRepository>,
@@ -570,7 +601,8 @@ impl Program {
     /// counts of attempts, on the identity module's cache server, or in
     /// memory without one; Argon2
     /// with the recommended settings, `email` to send email, `blobs` to
-    /// keep file contents and `job_queue` for jobs to wait in (dead jobs
+    /// keep file contents, which it may lack only where the files module is
+    /// off and never ran, and `job_queue` for jobs to wait in (dead jobs
     /// stay in the jobs module's database). Each module that encrypts
     /// something gets a key of its own, made if its database holds none.
     /// Installs the built-in roles and policies once every module is built,
@@ -579,7 +611,7 @@ impl Program {
         &self,
         resources: &Resources,
         email: Arc<dyn EmailSender>,
-        blobs: Arc<dyn BlobStore>,
+        blobs: Option<Arc<dyn BlobStore>>,
         job_queue: Arc<dyn JobQueue>,
         settings: &Settings,
         clock: Arc<dyn Clock>,
@@ -590,7 +622,8 @@ impl Program {
         let mut keys = BTreeMap::new();
         for manifest in self.manifests() {
             let (module, columns) = (manifest.name, manifest.encrypted);
-            if !columns.is_empty() {
+            // One that is off and never ran has no table to keep a key in.
+            if !columns.is_empty() && settings.off.is_built(module) {
                 let started =
                     ModuleKeys::start(module, database(module)?, columns, &settings.encryption);
                 keys.insert(module, started.await?);
@@ -603,7 +636,7 @@ impl Program {
         let access = PgAccessStore::new(database("access")?);
         let features = PgFeatureStore::new(database("features")?);
         let users = PgUserRepository::new(database("users")?);
-        let files = PgFileRepository::new(database("files")?);
+        let files = PgFileRepository::new(database(FILES)?);
         let dead_jobs = PgDeadJobRepository::new(database("jobs")?);
         let identity = database("identity")?;
         let identity_cache = resources.module("identity")?.cache_server;
@@ -706,7 +739,7 @@ impl Program {
             user_erasures: Arc::new(users),
             files: Arc::new(files.clone()),
             file_changes: Arc::new(files),
-            blobs,
+            blobs: Some(blobs),
             features: Arc::new(features.clone()),
             feature_changes: Arc::new(features),
             notifications: Arc::new(InMemoryNotificationRepository::default()),
@@ -748,7 +781,7 @@ impl Program {
     }
 
     /// Wires the framework's modules, then builds the project's. `stores`
-    /// says what each of those keeps its data in.
+    /// says what a module keeps its data in.
     async fn wire(
         &self,
         adapters: Adapters,
@@ -756,7 +789,10 @@ impl Program {
         settings: &Settings,
         clock: Arc<dyn Clock>,
     ) -> anyhow::Result<Modules> {
+        let off = &settings.off;
         self.check()?;
+        self.check_off(off)?;
+        graphql::check_fields(&self.project.fields())?;
 
         // Modules never depend on each other: where one needs another, a
         // bridge (crate::bridges) answers its port with the other's contract.
@@ -785,7 +821,7 @@ impl Program {
                 )),
                 clock: clock.clone(),
             },
-            self.catalog()?,
+            self.catalog_without(off)?,
         );
         let authorizer = access.authorizer.clone();
 
@@ -798,7 +834,7 @@ impl Program {
             adapters.dead_jobs,
             adapters.job_changes,
             adapters.job_keys,
-            self.job_catalog()?,
+            self.job_catalog_without(off)?,
             clock.clone(),
             settings.dead_job_retention,
         );
@@ -824,10 +860,19 @@ impl Program {
             authorizer.clone(),
             adapters.features,
             adapters.feature_changes,
-            self.feature_catalog()?,
+            self.feature_catalog_without(off)?,
             clock.clone(),
         );
         features.flags = Arc::new(CountedFlags::new(features.flags));
+        // Those of a module that is off are off for the jobs that it still
+        // runs.
+        let features_of = |module: &str| -> Arc<dyn FeatureFlags> {
+            if off.is_on(module) {
+                features.flags.clone()
+            } else {
+                Arc::new(FeaturesOff)
+            }
+        };
 
         // users: deleting one queues a job that erases their data in every
         // module, through the erasers collected below, and ends their
@@ -839,10 +884,12 @@ impl Program {
             settings.request_timeout,
         ));
         // The erasure runs again once whatever was running when the account
-        // went has ended: the longest request, or the longest try of a job;
-        // and its user's id stays refused for as long after it has ended,
-        // while a copy of its last pass may still be erasing (ADR 0094).
-        let longest_run = settings.request_timeout.max(jobs.catalog.longest_timeout());
+        // went has ended: the longest request, or the longest try of a job,
+        // of a module that another process runs too; and its user's id stays
+        // refused for as long after it has ended, while a copy of its last
+        // pass may still be erasing (ADR 0094).
+        let longest_try = self.job_catalog()?.longest_timeout();
+        let longest_run = settings.request_timeout.max(longest_try);
         let users = UsersUseCases::new(
             authorizer.clone(),
             adapters.users,
@@ -857,23 +904,35 @@ impl Program {
             Arc::new(UserRegistryService::new(users.register_user.clone()));
 
         // files: records and contents, each behind its own port; contents
-        // are removed by a job, and those that no record names by a daily
-        // sweep, once a day has passed since the store took them, and the
-        // longest that an upload may take (ADR 0164).
+        // are removed by a job, while the module is off too, and those that no
+        // record names by a daily sweep, once a day has passed since the store
+        // took them, and the longest that an upload may take (ADR 0164).
         let sweep_grace = TimeDelta::from_std(settings.request_timeout)
             .ok()
             .and_then(|timeout| timeout.checked_add(TimeDelta::days(1)))
             .context("APP_REQUEST_TIMEOUT_SECS is too long")?;
-        let files = FilesUseCases::new(
-            authorizer.clone(),
-            adapters.files,
-            adapters.file_changes,
-            adapters.blobs,
-            queue.clone(),
-            features.flags.clone(),
-            clock.clone(),
-            sweep_grace,
-        );
+        let files = if off.is_built(FILES) {
+            let blobs = adapters
+                .blobs
+                .context("the files module runs, and was given no store for its contents")?;
+            let files = FilesUseCases::new(
+                authorizer.clone(),
+                adapters.files,
+                adapters.file_changes,
+                blobs,
+                queue.clone(),
+                features_of(FILES),
+                clock.clone(),
+                sweep_grace,
+            );
+            Some(if off.is_on(FILES) {
+                files
+            } else {
+                files.while_off()
+            })
+        } else {
+            None
+        };
 
         // identity: its accounts are the users module's users, its emails
         // go to the notifications module's outbox, and a deleted service
@@ -1004,23 +1063,25 @@ impl Program {
                 keys,
                 cache,
             } = stores(module)?;
+            let on = off.is_on(module);
             Ok(Host {
                 database,
                 keys,
                 cache,
                 authorizer: authorizer.clone(),
-                features: features.flags.clone(),
+                features: features_of(module),
                 jobs: queue.clone(),
                 clock: clock.clone(),
                 users: user_directory.clone(),
                 notifier: notifier.clone(),
                 web_url: settings.web_url.clone(),
+                on,
                 environment: settings.environment.clone(),
                 contracts: Vec::new(),
+                off: Vec::new(),
             })
         };
-        let (plugged, project) = self.project.build(&hosts).await?;
-        graphql::check_fields(&project.fields)?;
+        let (plugged, project) = self.project.build(&hosts, off).await?;
 
         // A deleted user's data is erased by every module that holds some,
         // in this order: identity first, so that their tokens stop before
@@ -1030,10 +1091,17 @@ impl Program {
             ("identity", identity_eraser),
             ("access", access_grants),
             ("features", features.user_eraser()),
-            ("files", files.user_eraser()),
-            ("notifications", notifications.user_eraser()),
         ];
+        erasers.extend(files.iter().map(|files| (FILES, files.user_eraser())));
+        erasers.push(("notifications", notifications.user_eraser()));
         erasers.extend(project.erasers);
+        for (module, _) in self.migrations() {
+            if !off.is_built(module)
+                && let Some(database) = stores(module)?.database
+            {
+                erasers.push((module, not_built(module, database)));
+            }
+        }
         // Each step, the users module's own included, gets a share of a try.
         let (own, erasers) = bounded_erasure(
             users.own_steps(),
@@ -1041,7 +1109,9 @@ impl Program {
             users_domain::jobs::ERASE_USER_DATA.timeout(),
         )?;
         let mut job_handlers = Handlers::default();
-        job_handlers.add(files.job_handlers())?;
+        if let Some(files) = &files {
+            job_handlers.add(files.job_handlers())?;
+        }
         job_handlers.add(identity_jobs)?;
         job_handlers.add(users.job_handlers(own, erasers))?;
         job_handlers.add_at_most(settings.emails_at_once, notifications.job_handlers())?;
@@ -1061,8 +1131,8 @@ impl Program {
             ("features", features.change_records()),
             ("users", users.change_records()),
             ("jobs", jobs.change_records()),
-            ("files", files.change_records()),
         ];
+        changes.extend(files.iter().map(|files| (FILES, files.change_records())));
         changes.extend(
             identity
                 .change_records()
@@ -1077,7 +1147,7 @@ impl Program {
 
         Ok(Modules {
             users,
-            files,
+            files: files.filter(|_| off.is_on(FILES)),
             features,
             notifications,
             access,

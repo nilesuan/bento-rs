@@ -32,6 +32,8 @@ sqlx.workspace = true
 thiserror.workspace = true
 time = { workspace = true, features = ["macros", "parsing"] }
 tokio.workspace = true
+# The file of switches, `app.toml`.
+toml.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
@@ -43,6 +45,7 @@ kernel = { workspace = true, features = ["testing"] }
 # In-memory exporters, and a Sentry client that keeps its events.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 sentry = { workspace = true, features = ["test"] }
+tempfile.workspace = true
 # `io-util`: tests that answer as Postgres does. `test-util`: tests that stop
 # the clock, so that a wait takes no time.
 tokio = { workspace = true, features = ["io-util", "test-util"] }

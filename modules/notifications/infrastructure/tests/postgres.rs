@@ -756,9 +756,29 @@ mod postgres {
         }
     }
 
-    /// An erasure, whichever release runs it, deletes each email to an
-    /// address, and an earlier release looks on the one channel that it
-    /// knows.
+    /// Its try is saved before each send, and once more when that failed.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_earlier_release_leaves_it_after_a_try_that_failed_too(pool: PgPool) {
+        let outbox = outbox(&pool, EncryptionMode::On).await;
+        let queued = email("ada@example.com", "Hi Ada");
+        outbox.insert(&queued).await.expect("insert");
+        let now = SystemClock.now();
+        let lease = now + TimeDelta::minutes(5);
+        let mut claimed = claim(&outbox, queued.id(), now, lease).await;
+        assert!(claimed.start_try());
+        assert!(outbox.update(&claimed, lease, now).await.expect("start"));
+        claimed.record_failure(&DeliveryError::temporary("busy"), now);
+        assert!(outbox.update(&claimed, lease, now).await.expect("fail"));
+
+        let later = now + TimeDelta::hours(1);
+        let taken = claim_as_0_2_0(&pool, later, later + TimeDelta::minutes(5)).await;
+
+        assert_eq!(taken, [], "it would send the email without its text");
+    }
+
+    /// An erasure deletes each email to an address. A release before looks
+    /// on the one channel that it knows, so it finds one that was settled.
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn an_email_that_was_sent_or_given_up_on_is_one_that_any_release_knows(pool: PgPool) {

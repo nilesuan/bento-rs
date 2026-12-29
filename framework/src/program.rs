@@ -23,6 +23,7 @@ use crate::{
     graphql::schema_of,
     module::{AnyModule, List, Manifest, Module, Project},
     modules,
+    switches::OffModules,
 };
 
 /// Puts a project's program together: its name first, then a line for each
@@ -200,7 +201,8 @@ impl<Modules: List> Bento<Modules> {
     /// Keeps file contents in the project's own [`BlobStore`], whatever
     /// `FILES_STORAGE` says. `make` gets the environment, for its settings,
     /// and runs as each command that uses the modules starts, which its
-    /// error stops, so have it reach nothing.
+    /// error stops, so have it reach nothing. While the files module is off,
+    /// it runs only where files are left from when it was on.
     pub fn blob_store<Made>(
         mut self,
         make: impl Fn(Environment) -> Made + Send + Sync + 'static,
@@ -320,35 +322,76 @@ impl Program {
             .collect()
     }
 
+    /// [`Self::migrations`], but for the modules that are `off` and never
+    /// ran. Those of one that ran are applied still, so that what it keeps
+    /// goes on fitting this build, which erases a deleted user's data there.
+    pub(crate) fn migrations_without(
+        &self,
+        off: &OffModules,
+    ) -> Vec<(&'static str, &'static Migrator)> {
+        let mut migrations = self.migrations();
+        migrations.retain(|(module, _)| off.is_built(module));
+        migrations
+    }
+
     /// What the modules declare about authorization: the actions, resource
     /// types and condition keys that policies may name, and the policies
     /// that ship with them.
     pub fn catalog(&self) -> anyhow::Result<Catalog> {
-        let declared = self
-            .manifests()
-            .into_iter()
-            .filter_map(|manifest| manifest.access);
-        Catalog::new(declared)
+        let declared = self.manifests().into_iter();
+        Catalog::new(declared.filter_map(|manifest| manifest.access))
             .and_then(|catalog| catalog.retiring(&self.hooks.retired_policies))
             .map_err(anyhow::Error::msg)
             .context("the modules' authorization declarations are inconsistent")
     }
 
+    /// [`Self::catalog`], which installs no policy of a module that is `off`
+    /// and never ran. Those of one that ran are brought in step with the code
+    /// still.
+    pub(crate) fn catalog_without(&self, off: &OffModules) -> anyhow::Result<Catalog> {
+        let not_built = self.not_built(off).map(|manifest| manifest.name);
+        Ok(self.catalog()?.without_installing(not_built))
+    }
+
     /// Every feature that the modules are releasing, each off until an
     /// admin turns it on.
     pub fn feature_catalog(&self) -> anyhow::Result<FeatureCatalog> {
-        let declared = self.manifests();
-        FeatureCatalog::new(declared.into_iter().flat_map(|module| module.features))
+        self.feature_catalog_without(&OffModules::default())
+    }
+
+    /// [`Self::feature_catalog`], but for the modules that are `off`: no
+    /// admin sees or changes their features.
+    pub(crate) fn feature_catalog_without(
+        &self,
+        off: &OffModules,
+    ) -> anyhow::Result<FeatureCatalog> {
+        let declared = self.manifests().into_iter();
+        let on = declared.filter(|manifest| off.is_on(manifest.name));
+        FeatureCatalog::new(on.flat_map(|manifest| manifest.features))
             .map_err(anyhow::Error::msg)
             .context("the modules' feature declarations are inconsistent")
     }
 
     /// Every kind of job that the modules run in the background.
     pub fn job_catalog(&self) -> anyhow::Result<JobCatalog> {
-        let declared = self.manifests();
-        JobCatalog::new(declared.into_iter().flat_map(|module| module.jobs))
+        let declared = self.manifests().into_iter();
+        JobCatalog::new(declared.flat_map(|manifest| manifest.jobs))
             .map_err(anyhow::Error::msg)
             .context("the modules' job declarations are inconsistent")
+    }
+
+    /// [`Self::job_catalog`], without those of the modules that are `off` and
+    /// never ran. The jobs of one that ran still run.
+    pub(crate) fn job_catalog_without(&self, off: &OffModules) -> anyhow::Result<JobCatalog> {
+        let not_built = self.not_built(off).flat_map(|manifest| manifest.jobs);
+        Ok(self.job_catalog()?.without(not_built))
+    }
+
+    /// What each module that is `off` and never ran declares. Another process
+    /// may run it.
+    fn not_built(&self, off: &OffModules) -> impl Iterator<Item = Manifest> {
+        let manifests = self.manifests().into_iter();
+        manifests.filter(|manifest| !off.is_built(manifest.name))
     }
 
     /// Fails where the project's name, or one of its modules', could not be
@@ -411,7 +454,30 @@ pub const fn commit(value: Option<&'static str>) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use files_domain::{authorization::GET_FILE, jobs::ERASE_OWNER_FILES_UNTIL};
+
     use super::*;
+    use crate::{Off, modules::FILES, testing::program};
+
+    /// Another process may run it: this one keeps its hands off the dead
+    /// jobs that only that one can finish, and takes a policy that names what
+    /// it has.
+    #[test]
+    fn a_program_without_a_module_still_knows_what_the_module_declares() {
+        let program = program().build();
+        let erases = ERASE_OWNER_FILES_UNTIL.name();
+
+        for (is, built) in [(Off::NeverRan, false), (Off::RanBefore, true)] {
+            let off = OffModules::default().and(FILES, is);
+            let jobs = program.job_catalog_without(&off).expect("the jobs");
+            let access = program.catalog_without(&off).expect("the names");
+
+            assert_eq!(jobs.find(erases).is_some(), built, "{is:?}");
+            assert_eq!(access.installs(FILES), built, "{is:?}");
+            assert!(jobs.never_swept().any(|kind| kind == erases), "{is:?}");
+            assert!(access.actions().any(|action| action == GET_FILE), "{is:?}");
+        }
+    }
 
     #[test]
     fn a_build_that_was_given_a_blank_commit_names_none() {

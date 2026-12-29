@@ -35,10 +35,11 @@ A new database needs nothing of this. One that has run a release before 0.5.0, o
 1. Set `APP_ENCRYPTION_KEY`, and `APP_ENCRYPTION=both`, then deploy. What is written from now on is encrypted, and is also stored readable as before. So instances of the release before, which still run during the rollout, send it too, and you can go back to that release. Each start warns that it is so.
 2. Once no process of the release before runs any more, `bento work` included, and you will not go back, unset `APP_ENCRYPTION`, and restart every instance. From now on, only encrypted values count.
 
-**Make sure of the first half of step 2.** No start can see a process of a release before 0.5.0 that still runs, such as a worker with a deployment of its own. Beside instances with `on`, emails come late, or wait until you set `both` again:
+**Make sure of the first half of step 2.** No start can see a process of a release before 0.5.0 that still runs, such as a worker with a deployment of its own. Beside instances with `on`, emails come late, or wait:
 
-- That release leaves alone an email that was written with `on`, in whose row it would find no text: the row is on the channel `encrypted_email`, which it does not know. Where it took the job of that email, this release queues another after some 10 minutes.
-- The emails that it writes itself do not count while `on` is set, so only its own workers send them.
+- That release leaves alone an email that was written with `on`, in whose row it would find no text: the row is on the channel `encrypted_email`, which it does not know. Where it took the job of that email, this release queues another after some 10 minutes, and only a worker of this release sends it, whatever `APP_ENCRYPTION` is by then.
+- The emails that it writes itself do not count while `on` is set, so only its own workers send them, or this release's once you set `both` again.
+- When one of its workers erases a deleted person, it does not find an email to them that still waits on that channel, and this release sends it later. So delete nobody meanwhile. Where somebody was, stop such an email with `DELETE FROM notifications.notifications WHERE account_id = '<their id>'`.
 
 The rest can be done too early without harm: while an email waits whose text is not encrypted, a start stops, names the column, and changes nothing. Such emails go by themselves, most within minutes, as they are sent. To see how many are left: `SELECT count(*) FROM notifications.notifications WHERE body <> '' AND (key_version IS NULL OR key_version = 0);` If a start stops for this on a database that has had `on` all along, something other than the server put the email there. Do not set `both`, which would send it: look at the row, and delete it.
 
@@ -46,7 +47,7 @@ What [a module of your own](#3-encrypt-a-column-of-your-module) stored while `of
 
 A worker of the release before empties only the readable text of what it sends. What it left encrypted goes with the email, `MAIL_RETENTION_DAYS` later, or, once step 2 is done, with `UPDATE notifications.notifications SET encrypted_body = NULL, key_version = NULL WHERE status <> 'pending' AND key_version > 0;`
 
-**To go back** to `off`, or to a release before 0.5.0, set `APP_ENCRYPTION=both` first, and restart every instance: one that still has `on` does not send an email that another stored readable, and leaves it for one with `both`. Then wait until this says 0 before you deploy a release before 0.5.0, which leaves such emails alone until this release is back: `SELECT count(*) FROM notifications.notifications WHERE status = 'pending' AND body = '' AND key_version > 0;`
+**To go back** to `off`, or to a release before 0.5.0, set `APP_ENCRYPTION=both` first, and restart every instance: one that still has `on` does not send an email that another stored readable, and leaves it for one with `both`. Then wait until this says 0 before you deploy a release before 0.5.0, which leaves such emails alone until this release is back, also when it erases the person whom one is for: `SELECT count(*) FROM notifications.notifications WHERE status = 'pending' AND body = '' AND key_version > 0;`
 
 ## 3. Encrypt a column of your module
 
@@ -187,7 +188,7 @@ What to watch for:
 - **A value is tied to its row's `id`, and to its table and column.** Renaming one, giving a row another id, or copying it in SQL leaves a value that does not open.
 - **The row's other columns can still be changed** by whoever can write to the database. Tie a value to each one beside which it must not count when that has changed: who may read it, as above, or where it goes, as an email's body is tied to its address. Where such a column is null, its tie is `None`. Code that changes one of them writes the encrypted value again.
 - **Within a transaction**, read with `to_read_on(&mut tx, versions)`, which takes no second connection from the pool, and ask for `to_write()` before the transaction begins.
-- **A value that does not open is an error.** The caller gets an internal error, and the log says which column of which row it was, and why, and nothing of the value. Do not delete such a row before you have asked `Unopened::is_for_good`: a readable value counts again with `APP_ENCRYPTION=both`, and one whose key is missing once `data_keys` is restored.
+- **A value that does not open is an error.** The caller gets an internal error, and the log says which column of which row it was, and why, and nothing of the value. Do not delete such a row before you have asked `Unopened::is_for_good`: a readable value counts again with `APP_ENCRYPTION=both`, one whose key is missing once `data_keys` is restored, and one whose key is locked with a root key that this process lacks once it has that.
 - **Only the table is encrypted.** Keep the value out of what else a module writes: logs, records of changes, the payloads of jobs, and [caches](cache-what-a-module-reads.md).
 
 **In a table that a release has made already**, add the two columns, `BYTEA` and `INTEGER` without `NOT NULL`, in a migration of their own, and make the index in another, with `CREATE INDEX CONCURRENTLY` ([guide](change-the-database-schema.md)). `key_version` is then an `Option<i32>` in the row, and rows from before have none.
