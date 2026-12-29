@@ -25,7 +25,7 @@ The step had two reasons. The first was that a pull request waits for the result
 ## Decision
 
 - **What default setup uploaded stays.** The move ends once each open pull request has the workflow's results.
-- **Where a scan's analyses do have to go, an admin saves the dismissed alerts first**: the number, rule and place of each, who dismissed it, when, and the reason and comment. That is so where a pull request waits for a scan that no longer runs, as after the workflow's file, a job of it that uploads or a category is renamed.
+- **Where a scan's analyses do have to go, an admin saves the dismissed alerts first**: the number, rule and place of each, who dismissed it, when, and the reason and comment. That is so where a pull request waits for a scan that no longer runs, as after the workflow's file, a job of it that uploads or a category is renamed. Whoever renames the file or the job changes the category with it: GitHub deletes a category's analyses from the newest back, whichever scan they are from, so under the same one the new scan's would have to go first.
 - **The steps are in the [guide](../guides/new-project.md#move-codeql-from-default-setup) from now on.** A decision record that was accepted is not rewritten, and these steps can turn out to be wrong once more.
 
 ## Consequences
