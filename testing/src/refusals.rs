@@ -391,12 +391,15 @@ fn field(operation: &'static str) -> &'static str {
 }
 
 /// The `id` of what a request made, for [`World::new`].
+///
+/// # Panics
+///
+/// Where the answer has none. The failure prints nothing of the answer, since
+/// it may hold a secret, such as a new service account's.
+#[track_caller]
 pub fn id(made: TestResponse) -> String {
-    // The body may hold a secret, such as a new service account's, so a
-    // failure does not print it.
     let id = made.body["id"].as_str();
-    id.unwrap_or_else(|| panic!("no id in a {} answer", made.status))
-        .to_owned()
+    id.expect("an id in the answer").to_owned()
 }
 
 /// What the requests of a [`Table`] find: an app where someone has one of

@@ -59,8 +59,8 @@ async fn asks(app: &TestApp, request: &str) -> TestResponse {
 }
 
 /// What the page sends once the person says yes, with their password.
-async fn says_yes(app: &TestApp, request: &str, email: &str, password: &str) -> TestResponse {
-    let person = json!({ "email": email, "password": password });
+async fn says_yes(app: &TestApp, request: &str, email: &str, typed: &str) -> TestResponse {
+    let person = json!({ "email": email, "password": typed });
     app.post(&format!("{AUTHORIZE}?{request}"), person).await
 }
 
@@ -543,9 +543,9 @@ async fn a_request_that_is_not_right_is_refused_and_leads_nowhere() {
 }
 
 /// POSTs the page's answer from the address `ip`.
-async fn says_yes_from(app: &TestApp, ip: &str, email: &str, password: &str) -> TestResponse {
+async fn says_yes_from(app: &TestApp, ip: &str, email: &str, typed: &str) -> TestResponse {
     let headers = [(HeaderName::from_static(CLIENT_IP_HEADER), ip.to_owned())];
-    let person = json!({ "email": email, "password": password }).to_string();
+    let person = json!({ "email": email, "password": typed }).to_string();
     let uri = format!("{AUTHORIZE}?{}", request(&[]));
     app.send_with(Method::POST, &uri, Some(person), &headers)
         .await

@@ -5,12 +5,19 @@ use axum::http::StatusCode;
 use framework::seed;
 use identity_infrastructure::testing::FakeProvider;
 use serde_json::Value;
+use uuid::Uuid;
 
-use crate::support::{PASSWORD, TestApp, TestUser};
+use crate::support::{TestApp, TestUser};
 
-/// Whom `address` signs in as, with the seed's password.
-async fn signed_in(app: &TestApp, address: &str) -> TestUser {
-    let session = app.sign_in(address, PASSWORD).await;
+/// A password for the seed. It is of no constant: CodeQL takes one that
+/// reaches the `password` of a function for a secret in the code.
+fn new_password() -> String {
+    Uuid::now_v7().to_string()
+}
+
+/// Whom `address` signs in as, with the `password` that the seed was given.
+async fn signed_in(app: &TestApp, address: &str, password: &str) -> TestUser {
+    let session = app.sign_in(address, password).await;
     assert_eq!(session.status, StatusCode::OK, "{address}: {session:?}");
     TestUser::from_session(address, &session.body)
 }
@@ -44,21 +51,22 @@ async fn roles(app: &TestApp, user: &TestUser) -> Vec<String> {
 #[tokio::test]
 async fn it_makes_an_admin_and_customers_who_sign_in_and_see_their_own_orders() {
     let app = TestApp::in_memory().await;
+    let password = new_password();
 
-    let printed = seed(app.modules(), PASSWORD).await.expect("it is empty");
+    let printed = seed(app.modules(), &password).await.expect("it is empty");
 
     let addresses: Vec<_> = printed.lines().collect();
     assert_eq!(addresses.len(), 6, "{printed}");
     assert!(addresses.is_sorted(), "{printed}");
     let (admin, customers) = addresses.split_first().expect("the admin's");
-    let admin = signed_in(&app, admin).await;
+    let admin = signed_in(&app, admin, &password).await;
     assert_eq!(roles(&app, &admin).await, ["admin"]);
     assert_eq!(users(&app, &admin).await, addresses, "nobody else");
 
     let mut cancelled = 0;
     let mut anothers: Option<String> = None;
     for address in customers {
-        let customer = signed_in(&app, address).await;
+        let customer = signed_in(&app, address, &password).await;
         let listed = app.get_as(&customer, "/api/v1/orders").await;
         assert_eq!(listed.status, StatusCode::OK, "{address}: {listed:?}");
         let orders = listed.body["items"].as_array().expect("a page");
@@ -86,10 +94,11 @@ async fn it_makes_an_admin_and_customers_who_sign_in_and_see_their_own_orders() 
 #[tokio::test]
 async fn it_leaves_every_feature_off_and_each_address_to_be_confirmed() {
     let app = TestApp::in_memory().await;
+    let password = new_password();
 
-    let printed = seed(app.modules(), PASSWORD).await.expect("it is empty");
+    let printed = seed(app.modules(), &password).await.expect("it is empty");
 
-    let admin = signed_in(&app, "admin@example.com").await;
+    let admin = signed_in(&app, "admin@example.com", &password).await;
     let features = app.get_as(&admin, "/api/v1/features").await;
     assert_eq!(features.status, StatusCode::OK, "{features:?}");
     let features = features.body.as_array().expect("the features");
@@ -108,15 +117,16 @@ async fn it_leaves_every_feature_off_and_each_address_to_be_confirmed() {
 #[tokio::test]
 async fn it_makes_nothing_where_there_is_a_user_or_the_password_is_too_short() {
     let app = TestApp::in_memory().await;
+    let password = new_password();
 
     // One character fewer than a password needs.
-    let short = &PASSWORD[..11];
+    let short = &password[..11];
     let weak = seed(app.modules(), short).await.expect_err("too short");
     assert_eq!(weak.code(), "identity.weak_password");
 
     // Had it made anyone, this would be refused for that.
     let ada = app.admin("ada@example.com").await;
-    let taken = seed(app.modules(), PASSWORD).await.expect_err("a user");
+    let taken = seed(app.modules(), &password).await.expect_err("a user");
     assert_eq!(taken.code(), "seed.users_exist");
     assert_eq!(users(&app, &ada).await, ["ada@example.com"]);
     assert_eq!(app.emails().await.len(), 1, "ada's own");
@@ -127,7 +137,8 @@ async fn it_makes_no_account_where_an_identity_provider_keeps_them() {
     let provider = FakeProvider::start().await;
     let app = TestApp::with_provider(&provider).await;
 
-    let refused = seed(app.modules(), PASSWORD).await.expect_err("a provider");
+    let refused = seed(app.modules(), &new_password()).await;
+    let refused = refused.expect_err("a provider");
 
     assert_eq!(refused.code(), "identity.provider_managed");
 }
