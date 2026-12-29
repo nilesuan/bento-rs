@@ -20,7 +20,8 @@ name: CodeQL
 # GitHub looks on each pull request for every scan that main had, by this
 # file's name, the job that uploaded it and its category. Rename one of them,
 # and no pull request can merge until an admin has deleted main's analyses
-# under the old name, as ADR 0211 does with default setup's.
+# under the old name. That also deletes alerts that someone dismissed, so
+# save them first, as docs/guides/new-project.md says (ADR 0212).
 on:
   push:
     branches: [main]

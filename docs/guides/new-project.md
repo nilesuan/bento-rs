@@ -172,7 +172,7 @@ Once `GH_REPO` is set, `gh pr`, `gh secret` and `gh workflow` act on the reposit
   ```
 
   The branch push starts the eleven Commit checks and Secrets, and the pull request starts the six Pull request checks. Wait until each check succeeds or is skipped because it does not apply; fix or rerun checks that fail or are cancelled. This makes the eighteen check names available to select in the ruleset. Then add the default branch ruleset. It requires a linear history, refuses force pushes and deletion, and requires these checks, by name and from GitHub Actions: What changed, Format and lint, Tests without services, Proofs, Migrations, Unused dependencies, Dependencies, Workflow lint, Workflow security, Code patterns and Doc warnings, from `commit.yml`, Secrets, from `secrets.yml`, and What the pull request changes, Integration tests, Minimum Rust version, Docker image, Fuzzing and REST compatibility, from `pull-request.yml` (see [what CI runs](../testing.md#what-ci-runs)). Both What changed jobs are needed: when one fails, the jobs that wait on it are skipped, and a skipped job counts as passed. A pull request from a fork gets the checks of `commit.yml` and `secrets.yml` from `fork.yml`, under the same names ([ADR 0210](../adr/0210-report-the-checks-of-a-push-on-a-forks-pull-request.md)). On one from a branch of yours, that workflow shows three skipped checks, `Commit checks`, `Secret checks` and `matrix.check`: never require those. Let admins pass it only through a pull request. Add a second ruleset that lets only admins create, move or delete tags, for `refs/tags/v*` and `refs/tags/v*/**/*`, since a version tag publishes the image. Name both: a ruleset's `*` does not match `/`, so `v*` alone would leave a tag such as `v1/x` to anyone who can push.
-- Under "Security", turn on Dependabot alerts and security updates. Leave code scanning's default setup off: it would disable `codeql.yml`, which runs CodeQL here, on pull requests from forks too ([ADR 0211](../adr/0211-run-codeql-from-a-workflow.md)). An organization can have it on for new repositories, so check that `gh api "repos/$GH_REPO/code-scanning/default-setup" --jq .state` prints `not-configured`. If it prints `configured`, take steps 4 to 6 of [the move away from it](../adr/0211-run-codeql-from-a-workflow.md#moving-from-default-setup): they turn it off and `codeql.yml` on, and delete what it left, or the rule below would wait for its results on every pull request. In a private repository, `codeql.yml` does nothing until GitHub Code Security, which takes a plan that includes it, is enabled for the repository, and you take the `if:` out of both of its scans and give each of its three jobs `actions: read`. It scans the workflows and Rust alone. For code in another language, such as a web app's, add a job like the one for the workflows, or, where CodeQL has to build the code, like the two for Rust. Use secret scanning with push protection on public repositories and on private repositories with an eligible plan. Scanning for non-provider patterns requires GitHub Secret Protection. Once CodeQL has run on the default branch, you can add the rule "Require code scanning results" to its ruleset, with CodeQL, as this repository does: "High or higher" for security alerts, and "Errors" for alerts. A pull request then cannot merge while CodeQL reports such an alert on it, is still running on it, or is not set up. [Code scanning merge protection](https://docs.github.com/en/code-security/concepts/code-scanning/merge-protection#exceptions-and-limitations) does not apply to merge queue groups.
+- Under "Security", turn on Dependabot alerts and security updates. Leave code scanning's default setup off: it would disable `codeql.yml`, which runs CodeQL here, on pull requests from forks too ([ADR 0211](../adr/0211-run-codeql-from-a-workflow.md)). An organization can have it on for new repositories, so check that `gh api "repos/$GH_REPO/code-scanning/default-setup" --jq .state` prints `not-configured`. If it prints `configured`, take steps 3 and 4 of [the move away from it](#move-codeql-from-default-setup), which turn it off and `codeql.yml` on. In a private repository, `codeql.yml` does nothing until GitHub Code Security, which takes a plan that includes it, is enabled for the repository, and you take the `if:` out of both of its scans and give each of its three jobs `actions: read`. It scans the workflows and Rust alone. For code in another language, such as a web app's, add a job like the one for the workflows, or, where CodeQL has to build the code, like the two for Rust. Use secret scanning with push protection on public repositories and on private repositories with an eligible plan. Scanning for non-provider patterns requires GitHub Secret Protection. Once CodeQL has run on the default branch, you can add the rule "Require code scanning results" to its ruleset, with CodeQL, as this repository does: "High or higher" for security alerts, and "Errors" for alerts. A pull request then cannot merge while CodeQL reports such an alert on it, is still running on it, or is not set up. [Code scanning merge protection](https://docs.github.com/en/code-security/concepts/code-scanning/merge-protection#exceptions-and-limitations) does not apply to merge queue groups.
 - Under "Environments", create `release` before the release workflow first runs: a run that names an environment that does not exist creates it, with no rules. Its one deployment rule lets only tags `v*` use it, so that only a version tag's run can publish and sign ([ADR 0057](../adr/0057-keep-the-signing-key-to-version-tags.md)):
 
   ```sh
@@ -192,3 +192,43 @@ Once `GH_REPO` is set, `gh pr`, `gh secret` and `gh workflow` act on the reposit
 - Under "Actions", keep the workflows' token read-only, and require approval to run workflows for all outside contributors.
 
 When you are done, run `unset GH_REPO`: left set, it would have `gh` change this repository from another project's checkout.
+
+### Move CodeQL from default setup
+
+A repository that code scanning's default setup has scanned, as one that had it before it took `codeql.yml`, moves to the workflow with an admin and these steps, in this order. Set `GH_REPO` as [above](#7-protect-the-repository) first, and unset it at the end.
+
+1. See what default setup scans: `gh api "repos/$GH_REPO/code-scanning/default-setup" --jq '.languages, .query_suite'`. The workflow scans `actions` and `rust`, with the suite `extended`. Give it a job for each other language, such as one for a web app in TypeScript, or nothing scans that code any more.
+2. Merge the workflow while default setup is still on, whose results its pull request merges on. The workflow's own are refused until the next step: there, both of its uploads fail, and CodeQL's check says "Error when processing the SARIF file". Neither holds the pull request.
+3. Turn default setup off at once: `gh api -X PATCH "repos/$GH_REPO/code-scanning/default-setup" -f state=not-configured`. An upload of `main`'s first scan that came before this has failed, so run that job again. The workflow is on if `gh api "repos/$GH_REPO/actions/workflows/codeql.yml" --jq .state` prints `active`. Where default setup had disabled it, `gh workflow enable codeql.yml` turns it on, since GitHub does not, and its first scan of `main` comes with the next push.
+4. Once that scan is in, push once more to each open pull request that was last pushed to before the third step. Until then, it lacks the workflow's results.
+
+Leave what default setup uploaded. GitHub keeps an alert only while it keeps an analysis that found it, so deleting those analyses also deletes each alert that you dismissed and that CodeQL no longer finds, with who dismissed it, when and why ([ADR 0212](../adr/0212-keep-the-dismissed-alerts-when-another-scan-takes-over.md)).
+
+The analyses of a scan that no longer runs have to go in two cases:
+
+- CodeQL's check on a pull request goes on saying "configuration not found" for that scan, once the pull request's own are in. That is so after you rename the workflow's file, a job of it that uploads, or a category.
+- Alerts that it found last [stay open](https://docs.github.com/en/code-security/reference/code-scanning/troubleshoot-analysis-errors/results-different-than-expected) once their code is fixed, and they are too many to dismiss by hand.
+
+Deleting them cannot be undone, so save the dismissed alerts first, and keep the file out of the repository:
+
+```sh
+gh api --paginate "repos/$GH_REPO/code-scanning/alerts?tool_name=CodeQL&state=dismissed&per_page=100" --jq '
+  .[] | [.number, .rule.id, .most_recent_instance.location.path, .most_recent_instance.location.start_line,
+    .dismissed_by.login, .dismissed_at, .dismissed_reason, .dismissed_comment] | @tsv' > ~/dismissed-alerts.tsv
+wc -l ~/dismissed-alerts.tsv
+```
+
+Then list the scans that `main` has had, each with its count of analyses, and delete those of the one that no longer runs, from the newest back:
+
+```sh
+analyses="repos/$GH_REPO/code-scanning/analyses"
+main="$analyses?tool_name=CodeQL&ref=refs/heads/main&per_page=100"
+gh api --paginate "$main" --jq '.[] | "\(.analysis_key) \(.category)"' | sort | uniq -c
+```
+
+```sh
+export OLD_SCAN='<its line above, without the count>'
+for id in $(gh api --paginate "$main" --jq '.[] | select("\(.analysis_key) \(.category)" == env.OLD_SCAN) | .id'); do
+  gh api -X DELETE "$analyses/$id?confirm_delete=true" >/dev/null || break
+done
+```

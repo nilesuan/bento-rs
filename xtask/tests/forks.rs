@@ -338,7 +338,7 @@ fn codeql_scans_the_workflows_and_the_rust_code_with_its_extended_queries() {
         categories,
         "{CODEQL}: each scan has a category of its own. GitHub looks for each that `main` had on \
          every pull request, so a new name holds them all until an admin has deleted the old \
-         one's analyses (ADR 0211)."
+         one's analyses, once the dismissed alerts are saved (ADR 0212)."
     );
 }
 
