@@ -22,6 +22,8 @@ impl Project {
     fn new(name: &str) -> Self {
         let folder = format!("{name}-{}", std::process::id());
         let project = Self(Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder));
+        // Else Cargo would take it for a part of what it is in, if anything.
+        project.write("Cargo.toml", "[workspace]\n");
         for migration in [ORDERS, NOTES, USERS] {
             project.write(migration, "SELECT 1;\n");
         }
