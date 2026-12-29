@@ -116,7 +116,7 @@ jobs:
   # The second layer of the pyramid: the tests that need a service, which
   # `cargo test` ignores, for the integrations the change calls for, in the
   # packages that hold them, with those services alone. A change to the
-  # RabbitMQ adapter runs `cargo test -p jobs-infrastructure -- --ignored
+  # RabbitMQ adapter runs `cargo test -p bento-jobs-infrastructure -- --ignored
   # rabbitmq::` against RabbitMQ. Called from ci.yml, every ignored test,
   # with every service.
   integration:

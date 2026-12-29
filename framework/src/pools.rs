@@ -15,7 +15,7 @@ use platform::resources::{PoolUse, Resources};
 /// pools, which would count as used, and where a pool is full, they wait for
 /// one.
 pub fn report_pools(resources: &Arc<Resources>) {
-    report_to(&global::meter(env!("CARGO_PKG_NAME")), resources);
+    report_to(&global::meter(env!("CARGO_CRATE_NAME")), resources);
 }
 
 /// The names, instruments and units are those of OpenTelemetry's semantic

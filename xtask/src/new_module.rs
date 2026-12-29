@@ -184,7 +184,7 @@ pub fn write(
     } else {
         short
     };
-    let names = Names::of(root, &name, &entity)?
+    let names = Names::of(&name, &entity)
         .with_text("<tests>", &tests)
         .with_text("<row-id>", &row_id)
         .with_text(

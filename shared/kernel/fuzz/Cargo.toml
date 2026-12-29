@@ -20,7 +20,7 @@ cargo-fuzz = true
 ignored = ["arbitrary"]
 
 [dependencies]
-kernel = { path = ".." }
+kernel = { package = "bento-kernel", path = ".." }
 # Not in the root's Cargo.lock, so pinned here, and bumped by hand.
 libfuzzer-sys = "=0.4.13"
 arbitrary = "=1.5.0"

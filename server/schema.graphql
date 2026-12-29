@@ -33,7 +33,7 @@ type Change {
 
 """
 Who made a change: `USER`, `SERVICE_ACCOUNT`, `SYSTEM` (startup, a
-command such as `bento grant-role`, or a job such as a deleted user's
+command such as `grant-role`, or a job such as a deleted user's
 erasure) or `ANONYMOUS`, the same in JSON and GraphQL.
 """
 enum ChangeActorKind {

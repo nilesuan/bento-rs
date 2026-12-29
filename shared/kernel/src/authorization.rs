@@ -64,14 +64,14 @@ impl fmt::Display for ConditionKey {
     }
 }
 
-/// The application's name, the second part of every resource's name: the
-/// project's name, which `cargo xtask rename` sets.
-pub const APP: &str = "bento";
+/// What every resource's name starts with, whatever the project is called,
+/// as those of Amazon's start with `arn:aws:`. The built-in policies are part
+/// of Bento, which no project rewrites (ADR 0117).
+pub const URN_PREFIX: &str = "urn:bento:";
 
-/// The name of a resource, a URN: `urn:<app>:<tenant>:<module>:<type>/<id>`,
+/// The name of a resource, a URN: `urn:bento:<tenant>:<module>:<type>/<id>`,
 /// such as `urn:bento::orders:order/0193…` (ADR 0029).
 ///
-/// - `<app>` is [`APP`], so that names from two applications never meet.
 /// - `<tenant>` is empty: no resource belongs to a tenant yet. The slot is
 ///   kept so that one can, without renaming every resource.
 /// - `<module>` and `<type>` are a module's prefix and one of the resource
@@ -82,7 +82,7 @@ pub const APP: &str = "bento";
 /// Policies match these names with `*` and `?` wildcards anywhere:
 /// `urn:bento::orders:order/*`, `urn:bento::orders:*`.
 pub fn urn(module: &str, kind: &str, id: impl fmt::Display) -> String {
-    format!("urn:{APP}::{module}:{kind}/{id}")
+    format!("{URN_PREFIX}:{module}:{kind}/{id}")
 }
 
 /// [`urn()`] as a `&'static str`, for a name known when the code is
@@ -370,7 +370,7 @@ mod tests {
     const CUSTOMER_ID: ConditionKey = ConditionKey::new("orders:CustomerId");
 
     #[test]
-    fn resources_are_named_by_urns_in_the_app_without_a_tenant() {
+    fn resources_are_named_by_urns_without_a_tenant() {
         let id = Uuid::nil();
 
         assert_eq!(
@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(
             crate::urn!("orders", "order", "*"),
             urn("orders", "order", "*"),
-            "the macro spells the app as APP does: a rename changes both"
+            "the macro starts a name as the function does"
         );
     }
 

@@ -3469,7 +3469,7 @@
     "schemas": {
       "ActorKindDto": {
         "type": "string",
-        "description": "Who made a change: `USER`, `SERVICE_ACCOUNT`, `SYSTEM` (startup, a\ncommand such as `bento grant-role`, or a job such as a deleted user's\nerasure) or `ANONYMOUS`, the same in JSON and GraphQL.",
+        "description": "Who made a change: `USER`, `SERVICE_ACCOUNT`, `SYSTEM` (startup, a\ncommand such as `grant-role`, or a job such as a deleted user's\nerasure) or `ANONYMOUS`, the same in JSON and GraphQL.",
         "enum": [
           "ANONYMOUS",
           "USER",

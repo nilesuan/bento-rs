@@ -20,8 +20,8 @@ mod timestamp;
 pub use actor::Actor;
 pub use audit::{Author, Change, ChangeFilter, ChangeRecords};
 pub use authorization::{
-    APP, AccessRequest, Action, Authorizer, BuiltInPolicy, ConditionKey, Decision, ModuleAccess,
-    urn,
+    AccessRequest, Action, Authorizer, BuiltInPolicy, ConditionKey, Decision, ModuleAccess,
+    URN_PREFIX, urn,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use erasure::{ErasedUser, UserEraser};

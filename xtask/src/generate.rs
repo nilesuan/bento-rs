@@ -5,9 +5,9 @@
 //! A template is code as this repository writes it, for a module called
 //! `warehouse` that keeps tiny widgets. That is two words, so that each way
 //! of writing them (`tiny_widget`, `TinyWidget`, `tiny-widget`) differs, and
-//! a name written the same way can take its place. `<app>` is the project's
-//! name. A file's own path is written with them too, and ends in `.tmpl`, so
-//! that nothing else reads a template as code.
+//! a name written the same way can take its place. A file's own path is
+//! written with them too, and ends in `.tmpl`, so that nothing else reads a
+//! template as code.
 //!
 //! An addition goes where a text of the file says, inside the brackets that
 //! the text opens. The text is looked for in the file's tokens, so one in a
@@ -25,10 +25,7 @@ use std::{
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::UseTree;
 
-use crate::{
-    architecture::{self, entries},
-    rename::binary_name,
-};
+use crate::architecture::{self, entries};
 
 /// Where the templates are.
 pub(crate) const TEMPLATES: &str = "xtask/templates";
@@ -179,18 +176,11 @@ impl Names {
         Self::default().with(&warehouse, module)
     }
 
-    /// The names that every template has a stand-in for: the module's, the
-    /// entity's, of which the module keeps many, and the project's.
-    pub fn of(root: &Path, module: &Name, entity: &Name) -> Result<Self, String> {
-        let manifest = "server/Cargo.toml";
-        let text = fs::read_to_string(root.join(manifest))
-            .map_err(|err| format!("could not read {manifest}: {err}"))?;
-        let app = binary_name(&text)
-            .ok_or_else(|| format!("could not find the [[bin]] name in {manifest}"))?;
+    /// The names that every template has a stand-in for: the module's, and
+    /// the entity's, of which the module keeps many.
+    pub fn of(module: &Name, entity: &Name) -> Self {
         let tiny_widget = Name::snake("tiny_widget").expect("lower-case words");
-        Ok(Self::of_module(module)
-            .with_text("<app>", &app)
-            .with_noun(&tiny_widget, entity))
+        Self::of_module(module).with_noun(&tiny_widget, entity)
     }
 
     /// Puts `name` in place of `stand_in`, in every way of writing it.
@@ -851,18 +841,17 @@ fn run_cargo(root: &Path, arguments: &[&str]) -> Result<(), String> {
 /// The first stand-in of a template that a command left in what it wrote into
 /// `copy`, a copy of this workspace, and the line that holds it.
 ///
-/// A project may be called `tiny-shop`, and have a `warehouse`: only the lines
-/// that its own files do not have count, without its name.
+/// A project may have a `warehouse`: only the lines that its own files do not
+/// have count.
 #[cfg(test)]
 pub(crate) fn stand_in_left(copy: &crate::Fixture, written: &Written) -> Option<String> {
-    let stand_ins = ["warehouse", "tiny", "buff", "<app>", "<tests>", "<row-id>"];
-    let app = binary_name(&copy.read("server/Cargo.toml")).expect("the project has a name");
+    let stand_ins = ["warehouse", "tiny", "buff", "<tests>", "<row-id>"];
     written.new.iter().chain(&written.changed).find_map(|path| {
         let known = fs::read_to_string(crate::workspace_root().join(path)).unwrap_or_default();
         let known: BTreeSet<&str> = known.lines().collect();
         let text = copy.read(path);
         let line = text.lines().find(|line| {
-            let written = line.replace(&app, "").to_lowercase();
+            let written = line.to_lowercase();
             !known.contains(line) && stand_ins.iter().any(|left| written.contains(left))
         })?;
         Some(format!("{}: {line}", path.display()))
@@ -879,11 +868,9 @@ mod tests {
     }
 
     /// What the templates of a module `module` that keeps `entity` are
-    /// filled with, in a project called `my-api`.
+    /// filled with.
     fn names(module: &str, entity: &str) -> Names {
-        let project = Fixture::new();
-        project.write("server/Cargo.toml", "[[bin]]\nname = \"my-api\"\n");
-        Names::of(&project.0, &name(module), &name(entity)).expect("the project has a name")
+        Names::of(&name(module), &name(entity))
     }
 
     #[test]
@@ -932,7 +919,7 @@ mod tests {
             ("Tiny widget TinyWidget", "Line item LineItem"),
             ("tinyWidget TinyWidgetId", "lineItem LineItemId"),
             ("tiny_widgets TinyWidgets", "line_items LineItems"),
-            ("urn:<app>::warehouse:é", "urn:my-api::billing:é"),
+            ("urn:bento::warehouse:é", "urn:bento::billing:é"),
         ] {
             assert_eq!(names.fill(template), filled);
         }
@@ -1222,12 +1209,11 @@ mod tests {
     #[test]
     fn what_has_no_place_is_left_to_add_by_hand() {
         let project = Fixture::new();
-        project.write("server/Cargo.toml", "[[bin]]\nname = \"my-api\"\n");
         project.write(
             "known.rs",
             "const ROUTES: usize = 9;\nconst SIZE: usize = N;\n",
         );
-        let names = Names::of(&project.0, &name("billing"), &name("invoice")).expect("names");
+        let names = names("billing", "invoice");
         let mut plan = Plan::new(&project.0, names);
 
         plan.add("gone.rs", At::EndOfFile, "fn warehouse() {\n    1\n}")
@@ -1363,9 +1349,8 @@ mod tests {
     #[test]
     fn a_name_that_has_no_place_is_left_to_import_by_hand() {
         let project = Fixture::new();
-        project.write("server/Cargo.toml", "[[bin]]\nname = \"my-api\"\n");
         project.write("modules/warehouses/rest.rs", "fn a() {}\n");
-        let names = Names::of(&project.0, &name("warehouses"), &name("crate")).expect("names");
+        let names = names("warehouses", "crate");
         let mut plan = Plan::new(&project.0, names);
         plan.import("modules/warehouse/rest.rs", "web", "Path")
             .expect("Rust code");

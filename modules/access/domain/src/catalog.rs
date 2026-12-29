@@ -1,4 +1,4 @@
-use kernel::{APP, Action, ModuleAccess};
+use kernel::{Action, ModuleAccess, URN_PREFIX};
 
 use crate::{
     AccessError, PolicyDocument,
@@ -200,8 +200,8 @@ impl Catalog {
     }
 
     /// A resource is `*`, or a pattern that matches the names of resources
-    /// of a type that a module declares: `urn:<app>::<module>:<type>/<id>`
-    /// ([`kernel::urn()`]). The app, tenant, module and type are checked in
+    /// of a type that a module declares: `urn:bento::<module>:<type>/<id>`
+    /// ([`kernel::urn()`]). The start, tenant, module and type are checked in
     /// turn, wildcards and all. A `*` may stand for any run of characters,
     /// `:` and `/` included, so what comes after one is not checked.
     fn check_resource(&self, pattern: &Pattern) -> Result<(), String> {
@@ -209,14 +209,13 @@ impl Catalog {
         if source == "*" {
             return Ok(());
         }
-        let app = format!("urn:{APP}:");
-        if !pattern.could_match_from(&app) {
+        if !pattern.could_match_from(URN_PREFIX) {
             return Err(format!(
                 "the resource {source:?} is not one of this application's, whose names start \
-                 with `{app}`"
+                 with `{URN_PREFIX}`"
             ));
         }
-        let tenant = format!("{app}:");
+        let tenant = format!("{URN_PREFIX}:");
         if !pattern.could_match_from(&tenant) {
             return Err(format!(
                 "the resource {source:?} names a tenant, and no resource belongs to one yet: \
