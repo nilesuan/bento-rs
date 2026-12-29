@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-22
 - Amends [0037](0037-what-the-api-promises-its-clients.md)
+- Amended by [0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md): `pull-request.yml`, and so this job, starts only on a pull request into `main`. One into another branch, such as a stacked one, gets the job once it is pointed at `main` and pushed again
 
 ## Context
 
