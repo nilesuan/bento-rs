@@ -32,7 +32,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 |
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026, 0038, 0039, 0085 and 0146 |
 | [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033, 0100, 0129 and 0140 |
-| [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039, 0102 and 0103 |
+| [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039, 0102, 0103 and 0180 |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted; amended by 0097, 0148, 0150, 0151, 0162 and 0164 |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096, 0104, 0113, 0132 and 0135 |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted; amended by 0128, 0165 and 0171 |
@@ -185,6 +185,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md) | Let people connect apps to their account on a page of this server, as sessions that open one part of the API (amends 0013, 0025, 0026, 0033, 0038, 0039, 0041, 0074, 0093, 0133 and 0137) | accepted |
 | [0170](0170-turn-apis-and-modules-on-with-switches.md) | Turn APIs and modules on with switches, which the server reads as it starts from `app.toml` or a variable: GraphQL and `files` are off until then (amends 0019, 0042, 0076, 0078, 0134 and 0164) | accepted; amended by 0171 |
 | [0171](0171-keep-the-flag-of-an-optional-part.md) | Keep the flag of an optional part, which its declaration says; take no rollout to some users for what the server does by itself; and have work that waits in a queue ask for its feature again at its turn (amends 0013, 0164, 0170 and 0190) | accepted |
+| [0180](0180-encrypt-what-must-not-be-readable-with-a-key-for-each-module.md) | Encrypt what must not be readable, with a key for each module, which a root key in the settings opens (amends 0010) | accepted |
 | [0190](0190-count-the-whole-store-before-the-sweep-removes-anything.md) | Count the whole store before the daily sweep removes anything, and remove only where the files database names at least as many of its contents as it does not, no more than the count found; keep the sweep's feature once it is on for everyone (amends 0164) | accepted; amended by 0171 |
 | [0200](0200-give-a-project-the-checks-as-a-package.md) | Give a project the checks as a package that its own `xtask` calls, and know the role of each of Bento's packages by its name there (amends 0022, 0106, 0117 and 0134) | accepted |
 | [0210](0210-report-the-checks-of-a-push-on-a-forks-pull-request.md) | Run the checks of a push on a pull request from a fork, with a token that can only read and no secret, and report them under the names that `main` requires (amends 0045, 0059, 0061 and 0068) | accepted; amended by 0211 |

@@ -149,7 +149,8 @@ jobs:
           mkdir -p dast/schemathesis dast/zap dast/nuclei
           chmod -R a+w dast
           AUTH_JWT_SECRET=$(openssl rand -base64 48)
-          export AUTH_JWT_SECRET
+          APP_ENCRYPTION_KEY=$(openssl rand -base64 48)
+          export AUTH_JWT_SECRET APP_ENCRYPTION_KEY
           nohup target/debug/bento > dast/server.log 2>&1 &
           for _ in $(seq 1 90); do
             if curl -fsS "$SERVER/health/ready" > /dev/null 2>&1; then

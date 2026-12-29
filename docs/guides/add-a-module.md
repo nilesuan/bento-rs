@@ -58,6 +58,8 @@ Keep its `build.rs`. `sqlx::migrate!` embeds the migrations, and the settings in
 
 The first migration is `migrations/<UTC timestamp>_create_invoices.sql`. Every table goes in the module's schema, and its primary key is made of UUIDs (`CREATE TABLE billing.invoices (id UUID PRIMARY KEY, ...)`; [ADR 0028](../adr/0028-uuid-primary-keys.md)). `cargo xtask migrations` checks both. Once it is on `main`, it never changes: the next change to the schema is another migration, which `cargo xtask new-migration billing <description>` starts ([guide](change-the-database-schema.md)).
 
+What nobody should read in the database, or in a backup of it, such as a customer's tax number, goes in an encrypted column. [Encrypt sensitive data](encrypt-sensitive-data.md#3-encrypt-a-column-of-your-module) does it with this module.
+
 ## 4. Plug it into the program
 
 The program, `server`, holds one file for each of the project's modules, which implements `framework::Module` for it ([Composition root](../architecture.md#composition-root)). The command wrote billing's, `server/src/billing.rs`:

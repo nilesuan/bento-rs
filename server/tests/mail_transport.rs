@@ -42,6 +42,7 @@ mod binary {
             .envs([
                 ("DATABASE_URL", database),
                 ("AUTH_JWT_SECRET", "mail-test-only-0123456789abcdefghij"),
+                ("APP_ENCRYPTION_KEY", "mail-root-key-0123456789abcdefghij"),
                 ("APP_GRAPHQL", "true"),
                 ("FILES_ENABLED", "true"),
                 ("FILES_STORAGE", "local"),

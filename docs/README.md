@@ -23,6 +23,7 @@
 | [guides/call-the-api-from-another-service.md](guides/call-the-api-from-another-service.md) | let a program call the API as a service account, and rotate its secrets |
 | [guides/let-people-connect-apps.md](guides/let-people-connect-apps.md) | let people connect an app that acts for them, such as an AI assistant, and see what they connected, and end it |
 | [guides/send-email.md](guides/send-email.md) | send email over SMTP or through a provider's API |
+| [guides/encrypt-sensitive-data.md](guides/encrypt-sensitive-data.md) | keep the root key that opens what the database holds encrypted, bring an older database to encryption, and encrypt a column of your own module |
 | [guides/observability.md](guides/observability.md) | send traces, metrics, logs and errors to a backend |
 | [adr/](adr/) | learn why things are the way they are, and record new decisions |
 | [product/status.md](product/status.md) | see where the release stands, what blocks it and what comes next |

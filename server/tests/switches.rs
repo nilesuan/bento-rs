@@ -58,6 +58,7 @@ mod binary {
             .current_dir(dir)
             .envs([
                 ("AUTH_JWT_SECRET", "switches-test-only-0123456789abcdef"),
+                ("APP_ENCRYPTION_KEY", "switches-root-key-0123456789abcdef"),
                 ("LOG_FORMAT", "json"),
             ])
             .envs(env.iter().copied())

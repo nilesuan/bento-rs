@@ -25,16 +25,21 @@ pub fn program() -> Bento {
     })
 }
 
-/// What [`program`] reads of an environment that holds `variables`, and a
-/// database URL, where nothing answers, unless they give one.
+/// What [`program`] reads of an environment that holds `variables`, and,
+/// unless they give one, a database URL, where nothing answers, and a root
+/// key.
 pub fn config(variables: &[(&str, &str)]) -> Result<Config, ConfigError> {
     let program = program().build();
     let (name, modules) = (program.service().name, program.module_names());
+    let root_key = "root".repeat(8);
+    let unless_given = [
+        ("DATABASE_URL", "postgres://nobody@127.0.0.1:1/none"),
+        ("APP_ENCRYPTION_KEY", root_key.as_str()),
+    ];
     Config::from_lookup(name, &modules, |name| {
-        let set = variables.iter().find(|(variable, _)| *variable == name);
-        set.map(|(_, value)| (*value).to_owned()).or_else(|| {
-            (name == "DATABASE_URL").then(|| "postgres://nobody@127.0.0.1:1/none".to_owned())
-        })
+        let mut set = variables.iter().chain(&unless_given);
+        set.find(|(variable, _)| *variable == name)
+            .map(|(_, value)| (*value).to_owned())
     })
 }
 
