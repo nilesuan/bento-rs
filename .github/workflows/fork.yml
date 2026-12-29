@@ -51,9 +51,9 @@ jobs:
   # the ruleset takes a push's, and fails for any other end, and for none.
   #
   # It runs however the two calls ended, so that what went wrong shows under
-  # the name that main waits for. It has no Harden-Runner: it runs nothing
-  # but the script below, and what it says decides whether a pull request may
-  # merge (ADR 0068).
+  # the name that main waits for, with the name of the job that has the log.
+  # It has no Harden-Runner: it runs nothing but the script below, and what
+  # it says decides whether a pull request may merge (ADR 0068).
   reports:
     name: ${{ matrix.check }}
     needs: [commit, secrets]
