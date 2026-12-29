@@ -24,7 +24,7 @@ use kernel::{
 use notifications_contracts::Notifier;
 use platform::{
     cache::Cache,
-    crypto::{EncryptedColumn, ModuleKeys},
+    crypto::{EncryptedColumn, ModuleKeys, Protected, SignedTable},
     database::Database,
     environment::{Environment, ProjectSettings},
     switches::Runs,
@@ -64,8 +64,8 @@ pub trait Module: Send + Sync + 'static {
 
 /// What a module declares: its name, and what its `domain` and
 /// `infrastructure` crates list of it. Features and kinds of job add up over
-/// several calls. Of `access`, of `migrations` and of `encrypted` a module
-/// has one: the last that it is given.
+/// several calls. Of `access`, of `migrations`, of `encrypted` and of
+/// `signed` a module has one: the last that it is given.
 #[derive(Debug, Clone)]
 #[must_use]
 pub struct Manifest {
@@ -76,7 +76,7 @@ pub struct Manifest {
     pub(crate) features: Vec<Feature>,
     pub(crate) jobs: Vec<JobKind>,
     pub(crate) migrations: Option<&'static Migrator>,
-    pub(crate) encrypted: &'static [EncryptedColumn],
+    pub(crate) protected: Protected,
 }
 
 impl Manifest {
@@ -94,7 +94,7 @@ impl Manifest {
             features: Vec::new(),
             jobs: Vec::new(),
             migrations: None,
-            encrypted: &[],
+            protected: Protected::default(),
         }
     }
 
@@ -170,8 +170,25 @@ impl Manifest {
     /// module, in its table `data_keys`, which one of its migrations makes,
     /// and hands it over with the database ([`Host::keys`]).
     pub fn encrypted(mut self, columns: &'static [EncryptedColumn]) -> Self {
-        self.encrypted = columns;
+        self.protected.encrypted = columns;
         self
+    }
+
+    /// The tables whose rows the module signs (ADR 0182), so that they count
+    /// only as it wrote them: the `SIGNED` of its `infrastructure` crate. The
+    /// key for it is the one of [`encrypted`](Self::encrypted).
+    pub fn signed(mut self, tables: &'static [SignedTable]) -> Self {
+        self.protected.signed = tables;
+        self
+    }
+
+    /// `keys`, the module's, told which migrations this program has: so they
+    /// leave its rows alone once a newer release has changed their tables.
+    pub(crate) fn told_of_migrations(&self, keys: ModuleKeys) -> ModuleKeys {
+        match self.migrations {
+            Some(migrations) => keys.with_migrations(migrations),
+            None => keys,
+        }
     }
 
     /// Whether what looks after the module's data runs for as long as there
@@ -214,7 +231,8 @@ pub struct Host {
     /// meanwhile, such as one that sends reminders, asks this.
     pub on: bool,
     pub(crate) environment: Environment,
-    /// The module's key, if it lists encrypted columns and has a database.
+    /// The module's key, if it encrypts or signs something and has a
+    /// database.
     pub(crate) keys: Option<ModuleKeys>,
     /// What those of the project's modules that are listed before this one
     /// offer it.
@@ -224,8 +242,8 @@ pub struct Host {
 }
 
 impl Host {
-    /// The module's key, for its Postgres code, which encrypts the columns
-    /// of the module's list with it, and opens them:
+    /// The module's key, for its Postgres code, which encrypts and signs with
+    /// it what is on the module's lists:
     ///
     /// ```ignore
     /// let customers: Arc<dyn CustomerRepository> = match &host.database {
@@ -235,12 +253,13 @@ impl Host {
     /// ```
     ///
     /// Fails, and stops the program's start, unless the module's manifest
-    /// has a list ([`Manifest::encrypted`]). Without a database there is no
-    /// key either.
+    /// has a list ([`Manifest::encrypted`] or [`Manifest::signed`]). Without a
+    /// database there is no key either.
     pub fn keys(&self) -> anyhow::Result<ModuleKeys> {
         self.keys.clone().context(
             "the module has no key: either it has no database, or its manifest does not list \
-             the columns that it encrypts, with `Manifest::encrypted`",
+             the columns that it encrypts, with `Manifest::encrypted`, or the tables that it \
+             signs, with `Manifest::signed`",
         )
     }
 

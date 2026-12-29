@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
-    cmac, hkdf,
+    cmac, hkdf, hmac,
     rand::{self, SystemRandom},
 };
 
@@ -35,21 +35,27 @@ fn derived(secret: &[u8], label: &'static str) -> [u8; KEY_BYTES] {
     key
 }
 
+/// `parts` in their order, each behind its length, so that no two lists of
+/// parts are the same bytes.
+fn joined(parts: &[&[u8]]) -> Vec<u8> {
+    let mut joined = Vec::new();
+    for part in parts {
+        let length = u64::try_from(part.len()).expect("a length has at most 64 bits");
+        joined.extend_from_slice(&length.to_be_bytes());
+        joined.extend_from_slice(part);
+    }
+    joined
+}
+
 /// Where a value belongs. It is encrypted together with its place, and
 /// opens nowhere else.
 pub(super) struct Place(Vec<u8>);
 
 impl Place {
-    /// The place that `parts` name, in their order. Each part is written
-    /// after its length, so that no two lists of parts make one place.
+    /// The place that `parts` name, in their order: no two lists of parts
+    /// make one place.
     pub fn new(parts: &[&[u8]]) -> Self {
-        let mut place = Vec::new();
-        for part in parts {
-            let length = u64::try_from(part.len()).expect("a length has at most 64 bits");
-            place.extend_from_slice(&length.to_be_bytes());
-            place.extend_from_slice(part);
-        }
-        Self(place)
+        Self(joined(parts))
     }
 }
 
@@ -121,6 +127,27 @@ impl Cipher {
     }
 }
 
+/// Signs with HMAC-SHA256 (RFC 2104): only who has the key can make the code
+/// of a message, or check one.
+pub(super) struct Signer(hmac::Key);
+
+impl Signer {
+    fn new(key: &[u8; KEY_BYTES]) -> Self {
+        Self(hmac::Key::new(hmac::HMAC_SHA256, key))
+    }
+
+    /// The code of `parts`, in their order: 32 bytes, always the same.
+    pub fn sign(&self, parts: &[&[u8]]) -> Vec<u8> {
+        hmac::sign(&self.0, &joined(parts)).as_ref().to_vec()
+    }
+
+    /// Whether `code` is what [`sign`](Self::sign) makes of `parts`. How
+    /// long it takes does not say where a wrong one differs.
+    pub fn checks(&self, parts: &[&[u8]], code: &[u8]) -> bool {
+        hmac::verify(&self.0, &joined(parts), code).is_ok()
+    }
+}
+
 /// The secret of one version of a module's key, as it is locked and kept.
 pub(super) struct DataSecret([u8; KEY_BYTES]);
 
@@ -135,12 +162,15 @@ impl DataSecret {
 pub(super) struct DataKey {
     /// Encrypts the module's values.
     pub values: Cipher,
+    /// Signs the module's rows.
+    pub rows: Signer,
 }
 
 impl DataKey {
     fn new(secret: &DataSecret) -> Self {
         Self {
             values: Cipher::new(&derived(&secret.0, "values")),
+            rows: Signer::new(&derived(&secret.0, "signatures")),
         }
     }
 }
@@ -218,26 +248,77 @@ impl RootKeys {
         version: i32,
         locked: &[u8],
     ) -> Option<(Standing, Arc<DataKey>)> {
+        let unlocked = self.open(module, version, locked)?;
+        Some((unlocked.standing, Arc::new(DataKey::new(&unlocked.secret))))
+    }
+
+    /// As [`unlock`](Self::unlock), for who changes the root key, or how the
+    /// version stands: with the secret, to lock it anew.
+    pub fn open(&self, module: &str, version: i32, locked: &[u8]) -> Option<Unlocked> {
         [Standing::Live, Standing::Retired]
             .into_iter()
             .find_map(|standing| {
                 let place = Self::place(module, version, standing);
-                let secret = [&self.current]
+                let (previous, secret) = [&self.current]
                     .into_iter()
                     .chain(&self.previous)
-                    .find_map(|root| root.open(&place, locked))?;
-                let secret = DataSecret(secret.try_into().ok()?);
-                Some((standing, Arc::new(DataKey::new(&secret))))
+                    .enumerate()
+                    .find_map(|(number, root)| Some((number, root.open(&place, locked)?)))?;
+                Some(Unlocked {
+                    standing,
+                    secret: DataSecret(secret.try_into().ok()?),
+                    previous,
+                })
             })
+    }
+
+    /// Locks what [`open`](Self::open) opened, as `standing` from now on,
+    /// with the root key that locked it before: which one that is changes
+    /// only when an operator says so.
+    pub fn restand(
+        &self,
+        module: &str,
+        version: i32,
+        standing: Standing,
+        unlocked: &Unlocked,
+    ) -> Vec<u8> {
+        let root = match unlocked.previous.checked_sub(1) {
+            None => &self.current,
+            Some(index) => self.previous.get(index).unwrap_or(&self.current),
+        };
+        root.seal(&Self::place(module, version, standing), &unlocked.secret.0)
+    }
+
+    /// How many root keys the current one replaced, of those in the settings.
+    pub fn previous(&self) -> usize {
+        self.previous.len()
     }
 }
 
+/// What a root key opened.
+pub(super) struct Unlocked {
+    pub standing: Standing,
+    pub secret: DataSecret,
+    /// Which root key opened it: 0 for the current one, or the number of the
+    /// previous one, as the settings list them.
+    pub previous: usize,
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// The bytes that `text` writes down in hex.
+    pub fn unhex(text: &str) -> Vec<u8> {
+        let byte = |digits| {
+            let digits = str::from_utf8(digits).expect("ASCII");
+            u8::from_str_radix(digits, 16).expect("hex")
+        };
+        text.as_bytes().chunks(2).map(byte).collect()
     }
 
     /// Its own examples, at <https://c2sp.org/XAES-256-GCM>: what they
@@ -260,16 +341,8 @@ mod tests {
             ),
         ] {
             let place = Place(place.as_bytes().to_vec());
-            let sealed: Vec<u8> = sealed
-                .as_bytes()
-                .chunks(2)
-                .map(|byte| {
-                    let digits = str::from_utf8(byte).expect("ASCII");
-                    u8::from_str_radix(digits, 16).expect("hex")
-                })
-                .collect();
 
-            let opened = Cipher::new(&key).open(&place, &sealed);
+            let opened = Cipher::new(&key).open(&place, &unhex(sealed));
 
             assert_eq!(opened.as_deref(), Some(b"XAES-256-GCM".as_slice()));
         }
@@ -315,8 +388,8 @@ mod tests {
     }
 
     #[test]
-    fn no_two_lists_of_parts_make_one_place() {
-        let places: [&[&[u8]]; 6] = [
+    fn no_two_lists_of_parts_are_the_same() {
+        let lists: [&[&[u8]]; 6] = [
             &[],
             &[b""],
             &[b"", b""],
@@ -325,10 +398,53 @@ mod tests {
             &[b"abc"],
         ];
 
-        for (index, one) in places.iter().enumerate() {
-            for other in &places[index + 1..] {
+        let signer = Signer::new(&random());
+        for (index, one) in lists.iter().enumerate() {
+            let code = signer.sign(one);
+            for other in &lists[index + 1..] {
                 assert_ne!(Place::new(one).0, Place::new(other).0, "{one:?} {other:?}");
+                assert!(!signer.checks(other, &code), "{one:?} {other:?}");
             }
+        }
+    }
+
+    /// The first example of RFC 4231, whose key is 20 bytes: here it is
+    /// filled up with the zeros that HMAC adds by itself.
+    #[test]
+    fn signs_as_the_specification_does() {
+        let mut key = [0; KEY_BYTES];
+        key[..20].fill(0x0b);
+        let signer = Signer::new(&key);
+
+        let code = hmac::sign(&signer.0, b"Hi There");
+
+        assert_eq!(
+            hex(code.as_ref()),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    #[test]
+    fn a_code_is_for_what_was_signed_alone_and_whole() {
+        let signer = Signer::new(&random());
+        let code = signer.sign(&[b"a row", b"admin"]);
+
+        assert_eq!(code.len(), 32);
+        assert!(signer.checks(&[b"a row", b"admin"], &code));
+        assert!(!signer.checks(&[b"a row", b"user"], &code));
+        assert!(!Signer::new(&random()).checks(&[b"a row", b"admin"], &code));
+        for changed in 0..code.len() {
+            let mut other = code.clone();
+            other[changed] ^= 1;
+            assert!(
+                !signer.checks(&[b"a row", b"admin"], &other),
+                "byte {changed}"
+            );
+            let cut = &code[..changed];
+            assert!(
+                !signer.checks(&[b"a row", b"admin"], cut),
+                "{changed} bytes"
+            );
         }
     }
 

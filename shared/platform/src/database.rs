@@ -1425,6 +1425,17 @@ pub async fn record_change(
     table: &'static str,
     change: &Change,
 ) -> Result<(), AppError> {
+    record_change_in(conn, table, change)
+        .await
+        .map_err(AppError::internal)
+}
+
+/// As [`record_change`], where `table` was put together from names in code.
+pub(crate) async fn record_change_in(
+    conn: &mut PgConnection,
+    table: &str,
+    change: &Change,
+) -> Result<(), sqlx::Error> {
     let mut query =
         // ast-grep-ignore: no-formatted-sql (`table` is a name from code)
         QueryBuilder::<Postgres>::new(format!("INSERT INTO {table} ({CHANGE_COLUMNS}) VALUES ("));
@@ -1439,11 +1450,7 @@ pub async fn record_change(
         .push_bind(change.related.as_deref())
         .push_bind(change.principal);
     query.push(")");
-    query
-        .build()
-        .execute(conn)
-        .await
-        .map_err(AppError::internal)?;
+    query.build().execute(conn).await?;
     Ok(())
 }
 
@@ -1489,6 +1496,18 @@ pub async fn list_changes(
     filter: &ChangeFilter,
     page: &PageRequest,
 ) -> Result<Page<Change>, AppError> {
+    list_changes_in(pool, table, None, filter, page).await
+}
+
+/// As [`list_changes`], where `table` was put together from names in code,
+/// and of one `action` alone, if it is given.
+pub(crate) async fn list_changes_in(
+    pool: &PgPool,
+    table: &str,
+    action: Option<&str>,
+    filter: &ChangeFilter,
+    page: &PageRequest,
+) -> Result<Page<Change>, AppError> {
     // ast-grep-ignore: no-formatted-sql (`table` is a name from code)
     let mut query = QueryBuilder::<Postgres>::new(format!("SELECT {CHANGE_COLUMNS} FROM {table}"));
     let mut filtered = false;
@@ -1496,6 +1515,10 @@ pub async fn list_changes(
         query.push(if filtered { " AND " } else { " WHERE " });
         filtered = true;
     };
+    if let Some(action) = action {
+        and(&mut query);
+        query.push("action = ").push_bind(action.to_owned());
+    }
     if let Some(actor) = filter.actor {
         and(&mut query);
         query.push("actor_id = ").push_bind(actor);

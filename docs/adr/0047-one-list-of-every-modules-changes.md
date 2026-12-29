@@ -4,6 +4,7 @@
 - Date: 2026-12-07
 - Amends [0041](0041-record-changes-to-who-may-do-what.md)
 - Amended by [0049](0049-record-every-admin-action.md): the one list also holds the records of every other module that records admin actions
+- Amended by [0181](0181-change-the-keys-while-the-server-runs.md): it also has the new versions of the modules' keys, which the framework lists for a module that offers no records itself
 
 ## Context
 

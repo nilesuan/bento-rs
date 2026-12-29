@@ -2,9 +2,12 @@
 //! (ADR 0180). Each command that wires the modules needs the root key, and
 //! stops where it is missing, or is not the one that locked the modules'
 //! keys, naming the setting and no value; `migrate` and `migrations` need
-//! none. A database that an earlier release used comes to encryption, and
-//! goes back, through `APP_ENCRYPTION=both`, and each start with `both` or
-//! `off` says so once.
+//! none. A database that an earlier release used comes to encryption through
+//! `APP_ENCRYPTION=both` and `keys rotate --all`, and goes back through `off`
+//! and the same command, and each start with `both` or `off` says so once.
+//! `keys relock` puts another root key in the place of the old one, which each
+//! start says is needed for as long as it is, and `keys rotate` leaves a key
+//! alone once a newer release has changed the module's tables (ADR 0181).
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -20,7 +23,7 @@ use std::{
 };
 
 use database::Database;
-use sqlx::{Connection as _, PgConnection};
+use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
 
 // The tests are in a module named after the integration whose service
 // they need, which CI selects them by (xtask/src/integrations.rs).
@@ -78,13 +81,14 @@ mod binary {
 
     /// Runs `statement`, or fails, and says how many rows it changed or
     /// found.
-    fn execute(database: &Database, statement: &'static str) -> u64 {
+    fn execute(database: &Database, statement: &str) -> u64 {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("a runtime")
             .block_on(async {
                 let mut connection = PgConnection::connect(&database.url).await?;
+                let statement = AssertSqlSafe(statement);
                 let done = sqlx::query(statement).execute(&mut connection).await?;
                 connection.close().await?;
                 Ok::<_, sqlx::Error>(done.rows_affected())
@@ -197,19 +201,131 @@ mod binary {
         let both = [root_key, ("APP_ENCRYPTION", "both")];
         let refused = "set it to `both`";
 
+        // What `keys rotate --all` prints with `env`.
+        let rotated = |env: &[(&str, &str)]| {
+            let output = run(&["keys", "rotate", "--all"], &database, dir.path(), env);
+            assert!(output.status.success(), "{}", stderr(&output));
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        let waits_as = |body: &'static str| {
+            let sql = format!("SELECT 1 FROM notifications.notifications WHERE {body}");
+            assert_eq!(execute(&database, &sql), 1, "{body}");
+        };
+
         started(&[root_key], refused, None);
         started(&both, NO_USER, Some("both"));
         // As long as one is left that was written before.
         started(&[root_key], refused, None);
-        execute(&database, "DELETE FROM notifications.notifications");
+        let said = rotated(&both);
+        assert!(
+            said.contains("notifications: rows encrypted or signed anew: 1\n"),
+            "{said}"
+        );
+        waits_as("body = 'Hi' AND key_version = 2 AND encrypted_body IS NOT NULL");
         started(&[root_key], NO_USER, None);
+        let said = rotated(&[root_key]);
+        assert!(
+            said.contains("notifications: rows encrypted or signed anew: 1\n"),
+            "{said}"
+        );
+        waits_as("body = '' AND key_version = 3 AND encrypted_body IS NOT NULL");
 
         started(&both, NO_USER, Some("both"));
-        started(&[root_key, ("APP_ENCRYPTION", "off")], NO_USER, Some("off"));
-        started(
-            &[("APP_ENCRYPTION", "off")],
-            "APP_ENCRYPTION_KEY is not set, and version 1 of the notifications module's key",
-            Some("off"),
+        let off = [("APP_ENCRYPTION", "off")];
+        let off_with_the_key = [root_key, off[0]];
+        started(&off_with_the_key, NO_USER, Some("off"));
+        let needs_it = "APP_ENCRYPTION_KEY is not set, and version 3 of the notifications \
+                        module's key";
+        started(&off, needs_it, Some("off"));
+        let said = rotated(&off_with_the_key);
+        assert!(
+            said.contains("notifications: rows made readable, or without a signature now: 1\n"),
+            "{said}"
         );
+        waits_as("body = 'Hi' AND key_version = 0 AND encrypted_body IS NULL");
+        started(&off, NO_USER, Some("off"));
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn another_root_key_takes_the_place_of_the_old_one() {
+        let (database, dir) = migrated("another_root_key");
+        let old = [("APP_ENCRYPTION_KEY", ROOT_KEY)];
+        let both = [
+            ("APP_ENCRYPTION_KEY", ANOTHER),
+            ("APP_ENCRYPTION_PREVIOUS_KEYS", ROOT_KEY),
+        ];
+        let new = [("APP_ENCRYPTION_KEY", ANOTHER)];
+        // What a start says of the previous root key, by its level.
+        let of_the_previous = |env: &[(&str, &str)], level: &str| {
+            let said = stderr(&run(&GRANT_ROLE, &database, dir.path(), env));
+            assert!(said.contains(NO_USER), "{said}");
+            assert!(
+                !said.contains(ROOT_KEY) && !said.contains(ANOTHER),
+                "{said}"
+            );
+            let level = format!(r#""level":"{level}""#);
+            let lines = said.lines().filter(|line| {
+                line.contains("this root key of APP_ENCRYPTION_PREVIOUS_KEYS")
+                    && line.contains(&level)
+            });
+            lines.count()
+        };
+        let relock = |env: &[(&str, &str)]| {
+            let output = run(&["keys", "relock"], &database, dir.path(), env);
+            let said = stderr(&output);
+            assert!(
+                !said.contains(ROOT_KEY) && !said.contains(ANOTHER),
+                "{said}"
+            );
+            (output.status.success(), said)
+        };
+        let rows = "SELECT 1 FROM notifications.data_keys";
+
+        assert_eq!(of_the_previous(&old, "WARN"), 0);
+        assert_eq!(execute(&database, rows), 1);
+        assert_eq!(of_the_previous(&both, "WARN"), 1);
+        let (done, said) = relock(&new);
+        assert!(
+            !done && said.contains("Error: keys.versions_unopened"),
+            "{said}"
+        );
+        let (done, said) = relock(&both);
+        assert!(done, "{said}");
+        assert_eq!(of_the_previous(&both, "WARN"), 0);
+        assert_eq!(of_the_previous(&both, "INFO"), 1);
+        assert_eq!(of_the_previous(&new, "INFO"), 0);
+        assert_eq!(execute(&database, rows), 1, "it is the same version");
+    }
+    /// It may encrypt or sign what this one knows nothing of, in rows that it
+    /// would write anew.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn a_key_is_left_to_the_newer_release_that_changed_the_modules_tables() {
+        let (database, dir) = migrated("newer_release");
+        let env = [("APP_ENCRYPTION_KEY", ROOT_KEY)];
+        let started = run(&GRANT_ROLE, &database, dir.path(), &env);
+        assert!(stderr(&started).contains(NO_USER), "{}", stderr(&started));
+        execute(
+            &database,
+            "INSERT INTO notifications._sqlx_migrations \
+             (version, description, success, checksum, execution_time) \
+             VALUES (99991231235959, 'encrypt more', true, '', 0)",
+        );
+
+        let rotated = run(
+            &["keys", "rotate", "notifications"],
+            &database,
+            dir.path(),
+            &env,
+        );
+
+        let said = stderr(&rotated);
+        assert_eq!(rotated.status.code(), Some(1), "{said}");
+        let why = "notifications._sqlx_migrations holds a migration that this build of the \
+                   program does not have";
+        assert!(said.contains(why), "{said}");
+        let versions = "SELECT 1 FROM notifications.data_keys";
+        assert_eq!(execute(&database, versions), 1);
     }
 }

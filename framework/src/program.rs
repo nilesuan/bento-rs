@@ -13,7 +13,9 @@ use jobs_domain::JobCatalog;
 use notifications_contracts::Notifier;
 use notifications_domain::EmailSender;
 use platform::{
+    crypto::{Encryption, ModuleKeys, SignedList},
     environment::{Environment, ProjectSettings},
+    resources::Resources,
     telemetry::Service,
 };
 use sqlx::migrate::Migrator;
@@ -322,6 +324,28 @@ impl Program {
             .collect()
     }
 
+    /// The key of each module that encrypts or signs something, as it is in
+    /// the module's database, whatever state that is in: `start` would not
+    /// go on without the right root key, or beside rows that do not count.
+    /// One that is `off` and never ran has none.
+    pub(crate) fn unread_keys(
+        &self,
+        off: &OffModules,
+        resources: &Resources,
+        encryption: &Encryption,
+    ) -> anyhow::Result<Vec<ModuleKeys>> {
+        let manifests = self.manifests().into_iter();
+        manifests
+            .filter(|manifest| !manifest.protected.is_empty() && off.is_built(manifest.name))
+            .map(|manifest| {
+                let (name, protected) = (manifest.name, manifest.protected);
+                let database = resources.module(name)?.database;
+                let keys = ModuleKeys::unread(name, database, protected, encryption);
+                Ok(manifest.told_of_migrations(keys))
+            })
+            .collect()
+    }
+
     /// [`Self::migrations`], but for the modules that are `off` and never
     /// ran. Those of one that ran are applied still, so that what it keeps
     /// goes on fitting this build, which erases a deleted user's data there.
@@ -425,17 +449,62 @@ impl Program {
                     access.module
                 );
             }
-            for column in manifest.encrypted {
-                // Its key is made for the module, and is in its database.
+            // Its key is made for the module, and is in its database.
+            let is_its_own = |table: &str| {
+                table
+                    .strip_prefix(name)
+                    .is_some_and(|table| table.starts_with('.'))
+            };
+            // It has one `key_version` in each row, for its values or for its
+            // signature.
+            for column in manifest.protected.encrypted {
+                let mut signed = manifest.protected.signed.iter();
                 ensure!(
-                    column
-                        .table()
-                        .strip_prefix(name)
-                        .is_some_and(|table| table.starts_with('.')),
+                    !signed.any(|table| table.name() == column.table()),
+                    "the {name} module encrypts {column} and signs its table: one or the other"
+                );
+            }
+            for column in manifest.protected.encrypted {
+                ensure!(
+                    is_its_own(column.table()),
                     "the {name} module encrypts {column}, which is not in its own schema: write \
                      the table as `{name}.<table>`"
                 );
             }
+            let mut signed = BTreeSet::new();
+            for table in manifest.protected.signed {
+                let owner = table.name();
+                let lists = table.lists().iter().map(SignedList::table);
+                for table in lists.clone().chain([owner]) {
+                    ensure!(
+                        is_its_own(table),
+                        "the {name} module signs {table}, which is not in its own schema: write \
+                         the table as `{name}.<table>`"
+                    );
+                }
+                // A row has one signature, for one set of columns.
+                ensure!(
+                    signed.insert(owner),
+                    "the {name} module signs {owner} twice: name all that a signature covers in \
+                     one SignedTable"
+                );
+                // The signature names each list by its table, so what is on
+                // one would count as on the other.
+                let mut link_tables = BTreeSet::new();
+                for list in lists {
+                    ensure!(
+                        link_tables.insert(list),
+                        "the {name} module signs two lists of {list} for a row of {owner}: give \
+                         each a link table of its own"
+                    );
+                }
+            }
+            // By them its key tells that a newer release encrypts more.
+            ensure!(
+                manifest.protected.is_empty() || manifest.migrations.is_some(),
+                "the {name} module encrypts or signs something, and has no migrations: name \
+                 those that make its tables, with Manifest::migrations"
+            );
         }
         Ok(())
     }

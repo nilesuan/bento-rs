@@ -33,6 +33,7 @@ mod graphql_telemetry;
 mod health;
 mod invoked_as;
 mod jobs;
+mod keys;
 mod large_answers;
 mod module;
 mod modules;
@@ -63,6 +64,7 @@ pub use features::CountedFlags;
 pub use graphql::{AppSchema, build_schema};
 pub use health::{Health, Heartbeat, Running};
 pub use jobs::{Handlers, JOB_POLL_INTERVAL, JOB_STALL, TracedJobs, Worker};
+pub use keys::{Keys, Which};
 pub use module::{Host, Manifest, Module, NoFields, Parts, Seed};
 pub use modules::{
     Authentication, InMemory, Modules, Settings, check_eviction_policy, check_revocation_reads,
@@ -79,7 +81,7 @@ pub use rate_limits::{
     DEFAULT_BUCKET, RequestCounters, RequestLimits, RouteLimit, TOO_MANY_REQUESTS,
     check_request_script,
 };
-pub use retention::{REQUEUE_INTERVAL, SWEEP_INTERVAL, Sweeper, Swept};
+pub use retention::{KEYS_INTERVAL, REQUEUE_INTERVAL, SWEEP_INTERVAL, Sweeper, Swept};
 pub use routes::routes;
 pub use seed::seed;
 pub use serve::{ConnectionLimits, listen, serve};
