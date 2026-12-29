@@ -1,65 +1,69 @@
-name: Trial of reports
+name: Trial 408
 
-# A trial for #408, which goes before the pull request merges: a job for each
-# name, which says how the job of that name ended in a workflow that this one
-# calls. No name here is one that the main ruleset requires.
+# A trial for #408, deleted before anything merges: what a call of a
+# workflow says once one of its jobs ran out of time, and once a newer run
+# took its place.
 on:
   push:
     branches: [claude/project-thread-ge5hmp]
-  pull_request:
-    branches: [main]
 
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
-  called:
-    name: Trial of ${{ github.event_name == 'pull_request' && 'a pull request' || 'a push' }}
-    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
-    uses: ./.github/workflows/trial-408-called.yml
+  timed:
+    name: Timed call
+    uses: ./.github/workflows/trial-408-called.yml # zizmor: ignore[self-repository] a trial
+    with:
+      seconds: 180
+      limit: 1
+
+  superseded:
+    name: Superseded call
+    concurrency:
+      group: trial-408-${{ github.run_id }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/trial-408-called.yml # zizmor: ignore[self-repository] a trial
+    with:
+      seconds: 400
+      limit: 10
+
+  wait:
+    name: Wait
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 60
+
+  superseding:
+    name: Takes its place
+    needs: wait
+    concurrency:
+      group: trial-408-${{ github.run_id }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "The call above is stopped now."
 
   reports:
     name: ${{ matrix.check }}
-    needs: called
-    if: >-
-      !cancelled() &&
-      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository)
+    needs: [timed, superseded]
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { check: Report of changes, job: changes }
-          - { check: Report of passes, job: passes }
-          - { check: Report of skipped, job: skipped }
-          - { check: Report of fails once, job: fails-once }
-          - { check: Report of after the failure, job: after-the-failure }
-          - { check: Report of may fail, job: may-fail }
-          - { check: Report of slow, job: slow }
-          - { check: Report of a job that is not there, job: none }
+          - { check: Trial timed quick, call: timed, job: quick }
+          - { check: Trial timed slow, call: timed, job: slow }
+          - { check: Trial timed after, call: timed, job: after }
+          - { check: Trial superseded quick, call: superseded, job: quick }
+          - { check: Trial superseded slow, call: superseded, job: slow }
+          - { check: Trial superseded after, call: superseded, job: after }
     runs-on: ubuntu-latest
     steps:
       - env:
-          JOBS: ${{ needs.called.outputs.jobs }}
-          RESULT: ${{ fromJSON(needs.called.outputs.jobs || '{}')[matrix.job].result }}
-          CALL: ${{ needs.called.result }}
+          CALL: ${{ needs[matrix.call].result }}
+          RESULT: ${{ fromJSON(needs[matrix.call].outputs.jobs || '{}')[matrix.job].result }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "attempt $GITHUB_RUN_ATTEMPT, the call: $CALL, the job: '$RESULT'"
-          echo "$JOBS"
-          case "$RESULT" in
-            success | skipped) ;;
-            *) echo "::error::it ended with '$RESULT'"; exit 1 ;;
-          esac
-
-  # What the event says of where the commits come from.
-  event:
-    name: Trial of the event on ${{ github.event_name == 'pull_request' && 'a pull request' || 'a push' }}
-    runs-on: ubuntu-latest
-    steps:
-      - env:
-          HEAD: ${{ github.event.pull_request.head.repo.full_name }}
-          FORK: ${{ github.event.pull_request.head.repo.fork }}
-          THIS: ${{ github.repository }}
-          NOTHING_IS_ANOTHER: ${{ github.event.none.full_name != github.repository }}
-          NOTHING_IS_FORK: ${{ github.event.none.fork }}
-        run: |
-          echo "head: '$HEAD', fork: '$FORK', this: '$THIS'"
-          echo "no repository at all is another one: $NOTHING_IS_ANOTHER, is a fork: '$NOTHING_IS_FORK'"
+          echo "the call: '$CALL', the job: '$RESULT'"
+          echo "$NEEDS"
