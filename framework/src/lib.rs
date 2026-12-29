@@ -47,6 +47,7 @@ mod routes;
 mod seed;
 mod serve;
 mod set_rollout;
+mod switches;
 #[cfg(test)]
 mod testing;
 mod time_limit;
@@ -83,6 +84,7 @@ pub use routes::routes;
 pub use seed::seed;
 pub use serve::{ConnectionLimits, listen, serve};
 pub use set_rollout::SetRollout;
+pub use switches::{Off, OffModules};
 
 /// What a project may use of the users module: its contract, which
 /// [`Host::users`] answers.

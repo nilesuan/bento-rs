@@ -92,7 +92,8 @@ pub struct Sweeper {
     dead_jobs: DeleteOldDeadJobs,
     erasures: DeleteEndedErasures,
     project: Vec<ModuleSweep>,
-    unused_contents: SweepUnusedContent,
+    /// `None` while the files module is off: nobody could stop it.
+    unused_contents: Option<SweepUnusedContent>,
     overdue_emails: RequeueOverdueEmails,
     /// Of the search for overdue emails.
     heartbeat: Heartbeat,
@@ -106,7 +107,10 @@ impl Sweeper {
             dead_jobs: modules.jobs.delete_old_dead_jobs.clone(),
             erasures: modules.users.delete_ended_erasures.clone(),
             project: modules.plugged.sweeps.clone(),
-            unused_contents: modules.files.sweep_unused_content.clone(),
+            unused_contents: modules
+                .files
+                .as_ref()
+                .map(|files| files.sweep_unused_content.clone()),
             overdue_emails: modules.notifications.requeue_overdue.clone(),
             heartbeat: Heartbeat::new("the search for overdue emails", REQUEUE_STALL),
         }
@@ -250,8 +254,9 @@ impl Sweeper {
             );
         }
         self.sweep_the_projects(shutdown, &mut swept.project).await;
-        if !*shutdown.borrow()
-            && let Err(err) = self.unused_contents.schedule().await
+        if let Some(unused_contents) = &self.unused_contents
+            && !*shutdown.borrow()
+            && let Err(err) = unused_contents.schedule().await
         {
             tracing::error!(
                 error = err.source().unwrap_or(&err),
@@ -429,7 +434,10 @@ mod tests {
         PROJECT_BATCH_TIMEOUT, REQUEUE_INTERVAL, REQUEUE_STALL, SWEEP_INTERVAL, Sweeper, Swept,
         drain,
     };
-    use crate::{Heartbeat, jobs::ENQUEUE_TIMEOUT, module::ModuleSweep};
+    use crate::{
+        Heartbeat, InMemory, Off, OffModules, Settings, jobs::ENQUEUE_TIMEOUT, module::ModuleSweep,
+        testing::program,
+    };
 
     #[tokio::test]
     async fn drains_while_batches_are_full() {
@@ -1013,7 +1021,7 @@ mod tests {
                 std::time::Duration::from_secs(60),
             ),
             project: Vec::new(),
-            unused_contents: unused_contents(Arc::new(FakeJobs::new())),
+            unused_contents: Some(unused_contents(Arc::new(FakeJobs::new()))),
             overdue_emails: RequeueOverdueEmails::new(
                 outbox.clone(),
                 Arc::new(FakeJobs::new()),
@@ -1042,7 +1050,7 @@ mod tests {
         let none = FullBatches::empty();
         let jobs = Arc::new(FakeJobs::new());
         let sweeper = Sweeper {
-            unused_contents: unused_contents(jobs.clone()),
+            unused_contents: Some(unused_contents(jobs.clone())),
             ..sweeper(&none, &none)
         };
 
@@ -1063,6 +1071,30 @@ mod tests {
         );
     }
 
+    /// Its feature is gone with the module, so nobody could stop it.
+    #[tokio::test]
+    async fn no_sweep_of_unused_contents_is_queued_while_the_files_module_is_off() {
+        let queued = async |off| {
+            let settings = Settings {
+                off,
+                ..Settings::for_tests()
+            };
+            let with = InMemory {
+                settings,
+                ..InMemory::default()
+            };
+            let modules = program().build().in_memory(with).await;
+            let sweeper = Sweeper::new(&modules.expect("the modules start"));
+            sweeper.unused_contents.is_some()
+        };
+        let none = OffModules::default();
+
+        assert!(queued(none.clone()).await);
+        for is in [Off::NeverRan, Off::RanBefore] {
+            assert!(!queued(none.clone().and("files", is)).await, "{is:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_sweep_asked_to_stop_queues_no_sweep_of_unused_contents() {
         let (stop, stopped) = watch::channel(false);
@@ -1070,7 +1102,7 @@ mod tests {
         let none = FullBatches::empty();
         let jobs = Arc::new(FakeJobs::new());
         let sweeper = Sweeper {
-            unused_contents: unused_contents(jobs.clone()),
+            unused_contents: Some(unused_contents(jobs.clone())),
             ..sweeper(&none, &none)
         };
 
@@ -1085,7 +1117,7 @@ mod tests {
         let (_stop, stopped) = watch::channel(false);
         let none = FullBatches::empty();
         let sweeper = Sweeper {
-            unused_contents: unused_contents(Arc::new(FakeJobs::down())),
+            unused_contents: Some(unused_contents(Arc::new(FakeJobs::down()))),
             ..sweeper(&none, &none)
         };
 

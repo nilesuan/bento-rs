@@ -35,15 +35,9 @@ impl DeleteOldDeadJobs {
         clock: Arc<dyn Clock>,
         retention: TimeDelta,
     ) -> Self {
-        let kept = catalog
-            .kinds()
-            .iter()
-            .filter(|kind| kind.is_never_swept())
-            .map(|kind| kind.name())
-            .collect();
         Self {
             dead,
-            kept,
+            kept: catalog.never_swept().collect(),
             clock,
             retention,
         }

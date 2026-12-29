@@ -46,6 +46,7 @@ impl JobHandler for DeleteContent {
         let key = BlobKey::parse(&content.key).ok_or_else(|| {
             AppError::validation("job.invalid_payload", format!("{:?} is not the key of a file's content", content.key))
         })?;
+        // While the module is off, it first makes sure of the store (ADR 0170).
         self.blobs.delete(&key).await
     }
 }

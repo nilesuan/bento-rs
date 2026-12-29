@@ -14,6 +14,9 @@ pub const LONGEST_TIMEOUT: Duration = Duration::from_secs(11 * 60 * 60);
 pub struct JobCatalog {
     /// By name.
     kinds: Vec<JobKind>,
+    /// Those that this process neither queues nor runs
+    /// ([`without`](Self::without)).
+    elsewhere: Vec<JobKind>,
 }
 
 impl JobCatalog {
@@ -44,15 +47,47 @@ impl JobCatalog {
                 LONGEST_TIMEOUT
             ));
         }
-        Ok(Self { kinds })
+        Ok(Self {
+            kinds,
+            elsewhere: Vec::new(),
+        })
     }
 
-    /// Every kind, by name.
+    /// The same catalog, for a process that runs without the modules of
+    /// `kinds`: another process may run them, so what this one does to
+    /// everyone's dead jobs still goes by them
+    /// ([`declares`](Self::declares), [`never_swept`](Self::never_swept)).
+    pub fn without(mut self, kinds: impl IntoIterator<Item = JobKind>) -> Self {
+        let elsewhere: Vec<JobKind> = kinds.into_iter().collect();
+        self.kinds.retain(|kind| !elsewhere.contains(kind));
+        self.elsewhere = elsewhere;
+        self
+    }
+
+    /// Whether a module declares the kind named exactly `name`, whether or
+    /// not this process runs it.
+    pub fn declares(&self, name: &str) -> bool {
+        self.every_kind().any(|kind| kind.name() == name)
+    }
+
+    /// The names of the kinds whose dead jobs wait for an admin however long
+    /// that takes, whether or not this process runs them.
+    pub fn never_swept(&self) -> impl Iterator<Item = &'static str> {
+        self.every_kind()
+            .filter(|kind| kind.is_never_swept())
+            .map(|kind| kind.name())
+    }
+
+    fn every_kind(&self) -> impl Iterator<Item = &JobKind> {
+        self.kinds.iter().chain(&self.elsewhere)
+    }
+
+    /// Every kind that this process runs, by name.
     pub fn kinds(&self) -> &[JobKind] {
         &self.kinds
     }
 
-    /// The kind named exactly `name`.
+    /// The kind named exactly `name`, if this process runs it.
     pub fn find(&self, name: &str) -> Option<JobKind> {
         self.kinds
             .binary_search_by(|kind| kind.name().cmp(name))
@@ -60,7 +95,7 @@ impl JobCatalog {
             .and_then(|index| self.kinds.get(index).copied())
     }
 
-    /// The longest that a try of any kind may take.
+    /// The longest that a try of any kind that this process runs may take.
     pub fn longest_timeout(&self) -> Duration {
         self.kinds
             .iter()
@@ -105,6 +140,32 @@ mod tests {
             JobCatalog::default().longest_timeout(),
             JobKind::DEFAULT_TIMEOUT
         );
+    }
+
+    /// Another process may run them, and their dead jobs are everyone's to
+    /// sweep.
+    #[test]
+    fn a_process_that_runs_without_some_kinds_still_knows_those_that_are_never_swept() {
+        const ERASE_FILES: JobKind = JobKind::new("files:EraseOwnerFiles")
+            .with_timeout(Duration::from_secs(600))
+            .never_swept();
+        const ERASE_USER: JobKind = JobKind::new("users:EraseUserData").never_swept();
+        let every_kind = [DELETE_CONTENT, ERASE_FILES, SEND_RECEIPT, ERASE_USER];
+        let catalog = JobCatalog::new(every_kind).unwrap();
+        let never_swept = |catalog: &JobCatalog| {
+            let mut names: Vec<&str> = catalog.never_swept().collect();
+            names.sort_unstable();
+            names
+        };
+
+        let without = catalog.clone().without([DELETE_CONTENT, ERASE_FILES]);
+
+        assert_eq!(without.kinds(), [SEND_RECEIPT, ERASE_USER]);
+        assert_eq!(without.find("files:EraseOwnerFiles"), None);
+        assert_eq!(without.longest_timeout(), SEND_RECEIPT.timeout());
+        let kept = ["files:EraseOwnerFiles", "users:EraseUserData"];
+        assert_eq!(never_swept(&without), kept);
+        assert_eq!(never_swept(&catalog), kept);
     }
 
     #[test]

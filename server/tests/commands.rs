@@ -150,6 +150,8 @@ mod binary {
             .current_dir(dir)
             .envs([
                 ("DATABASE_URL", database),
+                ("APP_GRAPHQL", "true"),
+                ("FILES_ENABLED", "true"),
                 ("MAIL_TRANSPORT", "log"),
                 ("FILES_STORAGE", "local"),
                 ("FILES_LOCAL_DIR", files.to_str().expect("a UTF-8 path")),
@@ -354,12 +356,13 @@ mod binary {
     }
 
     #[test]
-    fn routes_runs_with_no_configuration() {
+    fn routes_runs_with_no_configuration_but_the_switches() {
         let dir = tempfile::tempdir().expect("a new directory");
 
         let output = Command::new(env!("CARGO_BIN_EXE_bento"))
             .env_clear()
             .current_dir(dir.path())
+            .env("APP_GRAPHQL", "true")
             .arg("routes")
             .output()
             .expect("the binary runs");

@@ -42,6 +42,8 @@ mod binary {
             .envs([
                 ("DATABASE_URL", database),
                 ("AUTH_JWT_SECRET", "mail-test-only-0123456789abcdefghij"),
+                ("APP_GRAPHQL", "true"),
+                ("FILES_ENABLED", "true"),
                 ("FILES_STORAGE", "local"),
                 ("FILES_LOCAL_DIR", files.to_str().expect("a UTF-8 path")),
                 ("JOBS_QUEUE", "postgres"),

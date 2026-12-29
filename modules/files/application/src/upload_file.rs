@@ -630,6 +630,10 @@ mod tests {
         async fn existing_keys(&self, _: &[BlobKey]) -> Result<Vec<BlobKey>, AppError> {
             Ok(Vec::new())
         }
+
+        async fn newest_keys(&self, _: u32) -> Result<Vec<BlobKey>, AppError> {
+            Ok(Vec::new())
+        }
     }
 
     #[tokio::test]

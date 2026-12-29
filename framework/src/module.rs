@@ -26,12 +26,16 @@ use platform::{
     cache::Cache,
     database::Database,
     environment::{Environment, ProjectSettings},
+    switches::Runs,
 };
 use sqlx::migrate::Migrator;
 use users_contracts::UserDirectory;
 use utoipa_axum::router::OpenApiRouter;
 
-use crate::graphql::{BuildSchema, FieldNames, Fields};
+use crate::{
+    graphql::{BuildSchema, FieldNames, Fields},
+    switches::{OffModules, turned_on_by},
+};
 
 /// One module of a project's, which its program lists with
 /// [`Bento::module`](crate::Bento::module).
@@ -65,6 +69,8 @@ pub trait Module: Send + Sync + 'static {
 #[must_use]
 pub struct Manifest {
     pub(crate) name: &'static str,
+    pub(crate) runs: Runs,
+    pub(crate) built_while_off: bool,
     pub(crate) access: Option<ModuleAccess>,
     pub(crate) features: Vec<Feature>,
     pub(crate) jobs: Vec<JobKind>,
@@ -80,11 +86,44 @@ impl Manifest {
     pub fn new(name: &'static str) -> Self {
         Self {
             name,
+            runs: Runs::UnlessTurnedOff,
+            built_while_off: false,
             access: None,
             features: Vec::new(),
             jobs: Vec::new(),
             migrations: None,
         }
+    }
+
+    /// The module runs in every environment, and no switch turns it off:
+    /// what the rest of the project cannot do without. A project's module
+    /// runs otherwise unless its switch turns it off, `orders` under
+    /// `[modules]` in `app.toml`, or `ORDERS_ENABLED` (ADR 0170).
+    pub fn always_on(mut self) -> Self {
+        self.runs = Runs::Always;
+        self
+    }
+
+    /// The module runs only where its switch turns it on: what not every
+    /// environment has, or not yet.
+    pub fn off_until_turned_on(mut self) -> Self {
+        self.runs = Runs::OnceTurnedOn;
+        self
+    }
+
+    /// The module is built while it is off too, as one that ran before is,
+    /// whatever its database says of it ([`Off::RanBefore`](crate::Off)): its
+    /// jobs still run, and what it keeps is still erased and swept. So it
+    /// needs its settings while it is off.
+    ///
+    /// For a module without [`migrations`](Self::migrations), which nothing
+    /// tells of that it ran: one that keeps data all the same, such as with
+    /// another service, has to say this, or [`always_on`](Self::always_on),
+    /// or the program does not start. So does one whose
+    /// [`contract`](Parts::contract) another module needs while both are off.
+    pub fn built_while_off(mut self) -> Self {
+        self.built_while_off = true;
+        self
     }
 
     /// The actions, resource types and condition keys that policies may
@@ -111,9 +150,22 @@ impl Manifest {
 
     /// The module's migrations, in its own schema: its `MIGRATOR`. They run
     /// after the framework's, and after those of the modules listed before.
+    /// A `MIGRATOR` that holds none is as good as none.
+    ///
+    /// Once the module is turned off, their history tells that it ran: its
+    /// jobs then still run, and a deleted user's data is still erased.
+    /// Nothing tells that of a module without any: turned off, it is not
+    /// built, unless it says [`built_while_off`](Self::built_while_off).
     pub fn migrations(mut self, migrations: &'static Migrator) -> Self {
-        self.migrations = Some(migrations);
+        let any = migrations.iter().next().is_some();
+        self.migrations = any.then_some(migrations);
         self
+    }
+
+    /// Whether what looks after the module's data runs for as long as there
+    /// may be any.
+    fn tells_that_it_ran(&self) -> bool {
+        self.migrations.is_some() || self.built_while_off || self.runs == Runs::Always
     }
 }
 
@@ -132,7 +184,8 @@ pub struct Host {
     pub cache: Arc<dyn Cache>,
     /// Decides what a caller may do, by the policies.
     pub authorizer: Arc<dyn Authorizer>,
-    /// Says which features are on for a caller.
+    /// Says which features are on for a caller. While the module is off,
+    /// none of its own is.
     pub features: Arc<dyn FeatureFlags>,
     /// Queues work for the background.
     pub jobs: Arc<dyn Jobs>,
@@ -143,9 +196,17 @@ pub struct Host {
     pub notifier: Arc<dyn Notifier>,
     /// The web app that a link in an email points to (`APP_WEB_URL`).
     pub web_url: String,
+    /// Whether the module is on. One that is off is built too where it ran
+    /// before, so that its jobs still run and a deleted user's data is still
+    /// erased, but nothing calls its API. A job that has nothing to do
+    /// meanwhile, such as one that sends reminders, asks this.
+    pub on: bool,
     pub(crate) environment: Environment,
-    /// Those of the project's modules that are listed before this one.
+    /// What those of the project's modules that are listed before this one
+    /// offer it.
     pub(crate) contracts: Vec<Offer>,
+    /// Which of those would, if they were not off.
+    pub(crate) off: Vec<&'static str>,
 }
 
 impl Host {
@@ -153,7 +214,9 @@ impl Host {
     /// ([`Parts::contract`]), such as
     /// `host.contract::<dyn InvoiceTotals>()?`: a trait of its `contracts`
     /// crate. Fails, and stops the program's start, unless a module that is
-    /// listed before this one offers it.
+    /// listed before this one offers it, and is on. While this one is off
+    /// too, that one has to be built, no more. A module that can do without
+    /// goes on with `.ok()`.
     pub fn contract<Contract>(&self) -> anyhow::Result<Arc<Contract>>
     where
         Contract: ?Sized + Send + Sync + 'static,
@@ -163,9 +226,21 @@ impl Host {
             .find_map(|offer| offer.contract.downcast_ref::<Arc<Contract>>())
             .cloned()
             .with_context(|| {
+                let turn_on = match (self.off.as_slice(), self.on) {
+                    ([], _) => String::new(),
+                    (off, true) => format!(
+                        ", or turn it on, if it is one of those that are off: {}",
+                        turned_on_by(off)
+                    ),
+                    (off, false) => format!(
+                        ", or turn it on, or have its manifest say built_while_off(), if it is \
+                         one of those that are off and never ran: {}",
+                        turned_on_by(off)
+                    ),
+                };
                 format!(
                     "no module that is listed before this one offers {}: list the one that does \
-                     first",
+                     first{turn_on}",
                     type_name::<Contract>()
                 )
             })
@@ -178,10 +253,11 @@ impl Host {
     /// gives is set ([`Settings::environment`](crate::Settings)).
     ///
     /// With the module's name in capitals, these suffixes are taken, by the
-    /// module's own database and cache: `DATABASE_URL`,
-    /// `DATABASE_MAX_CONNECTIONS`, `DATABASE_MIN_CONNECTIONS`,
-    /// `DATABASE_READ_URL`, `DATABASE_READ_MAX_CONNECTIONS`,
-    /// `DATABASE_READ_MIN_CONNECTIONS`, `CACHE_URL` and `CACHE_READ_URL`.
+    /// module's switch, and its own database and cache: `ENABLED`,
+    /// `DATABASE_URL`, `DATABASE_MAX_CONNECTIONS`,
+    /// `DATABASE_MIN_CONNECTIONS`, `DATABASE_READ_URL`,
+    /// `DATABASE_READ_MAX_CONNECTIONS`, `DATABASE_READ_MIN_CONNECTIONS`,
+    /// `CACHE_URL` and `CACHE_READ_URL`.
     pub fn settings(&self, prefix: &str) -> ProjectSettings {
         self.environment.settings(prefix)
     }
@@ -207,6 +283,13 @@ struct Plugs {
     sweeps: Vec<(&'static str, Arc<dyn Sweep>)>,
     seeds: Vec<Arc<dyn Seed>>,
     contracts: Vec<Offer>,
+}
+
+impl Plugs {
+    /// Whether the module keeps data: it gives what looks after some.
+    fn keeps_data(&self) -> bool {
+        !(self.user_erasers.is_empty() && self.change_records.is_empty() && self.sweeps.is_empty())
+    }
 }
 
 /// What a module offers the project's others.
@@ -306,7 +389,7 @@ impl<Query, Mutation> Parts<Query, Mutation> {
     /// Offers the modules listed after this one a trait of the module's
     /// `contracts` crate, which they ask for by it ([`Host::contract`]):
     /// `parts.contract::<dyn InvoiceTotals>(totals)`. The program does not
-    /// start while a trait is offered twice.
+    /// start while two modules that are on offer one trait.
     pub fn contract<Contract>(mut self, contract: Arc<Contract>) -> Self
     where
         Contract: ?Sized + Send + Sync + 'static,
@@ -333,7 +416,8 @@ pub trait Seed: Send + Sync {
 #[derive(Debug, Clone, Copy, Default, MergedObject)]
 pub struct NoFields();
 
-/// What a project's modules gave.
+/// What a project's modules gave. Of one that is off, only its sweeps are
+/// here.
 #[derive(Clone)]
 pub(crate) struct Plugged {
     /// Each module's routes.
@@ -344,6 +428,9 @@ pub(crate) struct Plugged {
     pub mutations: Vec<Arc<dyn Fields>>,
     /// Makes the GraphQL schema that has them.
     pub schema: BuildSchema,
+    /// The places, in the project's list, of the modules whose fields that
+    /// schema leaves out.
+    pub off: Vec<usize>,
     pub sweeps: Vec<ModuleSweep>,
     pub seeds: Vec<Arc<dyn Seed>>,
 }
@@ -363,7 +450,6 @@ pub(crate) struct Collected {
     pub job_handlers: Vec<(&'static str, ModuleHandlers)>,
     pub erasers: Vec<(&'static str, Arc<dyn UserEraser>)>,
     pub changes: Vec<(&'static str, Arc<dyn ChangeRecords>)>,
-    pub fields: Vec<(&'static str, FieldNames)>,
 }
 
 /// What makes the [`Host`] of the module that it is given the name of.
@@ -381,46 +467,100 @@ impl Project {
         self.modules.iter().map(|module| module.manifest())
     }
 
-    /// Builds the modules, one after the other.
-    pub async fn build(&self, hosts: &Hosts<'_>) -> anyhow::Result<(Plugged, Collected)> {
+    /// The names of the GraphQL fields of each module, on or off.
+    pub fn fields(&self) -> Vec<(&'static str, FieldNames)> {
+        let modules = self.modules.iter();
+        modules
+            .map(|module| (module.manifest().name, module.fields()))
+            .collect()
+    }
+
+    /// Builds the modules, one after the other, but for those that are `off`
+    /// and never ran. Of one that ran before, it takes what looks after what
+    /// the module kept, and leaves its API and its seeds.
+    pub async fn build(
+        &self,
+        hosts: &Hosts<'_>,
+        off: &OffModules,
+    ) -> anyhow::Result<(Plugged, Collected)> {
         let mut plugged = Plugged {
             routes: Vec::new(),
             queries: Vec::new(),
             mutations: Vec::new(),
             schema: self.schema,
+            off: Vec::new(),
             sweeps: Vec::new(),
             seeds: Vec::new(),
         };
         let mut collected = Collected::default();
+        // What the modules built so far offer: those that are on, then those
+        // that are off, which offer it to one another alone.
         let mut offered: Vec<Offer> = Vec::new();
-        for module in &self.modules {
-            let name = module.manifest().name;
+        let mut offered_off: Vec<Offer> = Vec::new();
+        let mut names_off: Vec<&str> = Vec::new();
+        for (place, module) in self.modules.iter().enumerate() {
+            let manifest = module.manifest();
+            let name = manifest.name;
+            let on = off.is_on(name);
+            let mut turned_off = names_off.clone();
+            if !on {
+                turned_off.retain(|before| !off.is_built(before));
+                plugged.off.push(place);
+                names_off.push(name);
+            }
+            if !off.is_built(name) {
+                continue;
+            }
+            let mut contracts = offered.clone();
+            if !on {
+                contracts.extend(offered_off.iter().cloned());
+            }
             let host = Host {
-                contracts: offered.clone(),
+                on,
+                contracts,
+                off: turned_off,
                 ..hosts(name)?
             };
             let Built {
                 routes,
                 query,
                 mutation,
-                fields,
                 plugs,
-            } = module
-                .build(host)
-                .await
-                .with_context(|| format!("building the {name} module"))?;
-            for offer in plugs.contracts {
-                ensure!(
-                    !offered.iter().any(|before| before.is_as(&offer)),
-                    "the {name} module offers {}, which it, or a module that is listed before \
-                     it, offers already",
-                    offer.name
-                );
-                offered.push(offer);
+            } = module.build(host).await.with_context(|| {
+                let why = if on {
+                    ""
+                } else {
+                    ", which is off, but ran before, and still erases a deleted user's data, so \
+                     that it needs its settings"
+                };
+                format!("building the {name} module{why}")
+            })?;
+            // Said while the module is on, to whoever writes it: once it is
+            // off, it is not built, and nothing could tell.
+            ensure!(
+                !plugs.keeps_data() || manifest.tells_that_it_ran(),
+                "the {name} module gives an eraser, a sweep or records of changes, so it keeps \
+                 data, but it has no migrations, which would tell that it ran: nothing would look \
+                 after that data once the module is turned off. Have its manifest say \
+                 built_while_off(), or always_on()"
+            );
+            if on {
+                for offer in plugs.contracts {
+                    ensure!(
+                        !offered.iter().any(|before| before.is_as(&offer)),
+                        "the {name} module offers {}, which it, or a module that is listed \
+                         before it, offers already",
+                        offer.name
+                    );
+                    offered.push(offer);
+                }
+                plugged.routes.push(routes);
+                plugged.queries.push(query);
+                plugged.mutations.push(mutation);
+                plugged.seeds.extend(plugs.seeds);
+            } else {
+                offered_off.extend(plugs.contracts);
             }
-            plugged.routes.push(routes);
-            plugged.queries.push(query);
-            plugged.mutations.push(mutation);
             plugged
                 .sweeps
                 .extend(plugs.sweeps.into_iter().map(|(rows, sweep)| ModuleSweep {
@@ -428,8 +568,6 @@ impl Project {
                     rows,
                     sweep,
                 }));
-            plugged.seeds.extend(plugs.seeds);
-            collected.fields.push((name, fields));
             let handlers = plugs.job_handlers.into_iter();
             collected
                 .job_handlers
@@ -451,6 +589,7 @@ impl Project {
 #[async_trait::async_trait]
 pub(crate) trait AnyModule: Send + Sync {
     fn manifest(&self) -> Manifest;
+    fn fields(&self) -> FieldNames;
     async fn build(&self, host: Host) -> anyhow::Result<Built>;
 }
 
@@ -459,7 +598,6 @@ pub(crate) struct Built {
     routes: OpenApiRouter,
     query: Arc<dyn Fields>,
     mutation: Arc<dyn Fields>,
-    fields: FieldNames,
     plugs: Plugs,
 }
 
@@ -469,13 +607,16 @@ impl<M: Module> AnyModule for M {
         Module::manifest(self)
     }
 
+    fn fields(&self) -> FieldNames {
+        FieldNames::of::<M::Query, M::Mutation>()
+    }
+
     async fn build(&self, host: Host) -> anyhow::Result<Built> {
         let parts = Module::build(self, host).await?;
         Ok(Built {
             routes: parts.routes,
             query: Arc::new(parts.query),
             mutation: Arc::new(parts.mutation),
-            fields: FieldNames::of::<M::Query, M::Mutation>(),
             plugs: parts.plugs,
         })
     }
