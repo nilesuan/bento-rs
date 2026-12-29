@@ -184,7 +184,7 @@ cargo xtask new-module billing --entity invoice    # a module, from its table to
 cargo xtask new-use-case billing GetInvoice        # and one more thing that it can do
 ```
 
-What these write compiles, passes its tests and follows the rules, for you to make yours. Your code goes in `modules/` and `server/`. Leave `framework/` and `shared/` as they are, and a later release is easier to take. [Start a new project](docs/guides/new-project.md) has every step, from removing `orders` to protecting your `main` branch.
+What these write compiles, passes its tests and follows the rules, for you to make yours. Your code goes in `modules/` and `server/`. Leave `framework/`, `shared/` and `testing/` as they are, and a later release is easier to take. [Start a new project](docs/guides/new-project.md) has every step, from removing `orders` to protecting your `main` branch.
 
 ## How it fits together
 

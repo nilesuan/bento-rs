@@ -6,6 +6,7 @@
 - Amended by [0121](0121-let-no-package-upgrade-lose-anything-in-silence.md): the trial's upgrade brought 7 fixes, not 11, and was numbered as a patch where these rules make it a minor release; no upgrade may drop something of a project's, or ask something of it, in silence; and publishing comes after `cargo bento update`, once a full upgrade is tried
 - Amended by [0134](0134-plug-modules-in-through-one-trait.md): the first step is built, with what the trial had not tried, and a project's modules may offer each other contracts
 - Amended by [0200](0200-give-a-project-the-checks-as-a-package.md): `bento-checks` is built, a project names a sixth package, `bento-testing`, in the tests of its program, and the check refuses it any other
+- Amended by [0201](0201-share-the-tests-helpers-as-a-package.md): the helpers of the end-to-end tests are a package of their own, `bento-testing`, tried in a project outside this repository
 
 Nothing here was built when this was accepted. The results below come from a trial in a scratch folder on 2026-12-23, whose code is not kept.
 

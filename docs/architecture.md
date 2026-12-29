@@ -65,6 +65,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | `modules/<m>/application` | Use cases. They orchestrate the domain through ports. |
 | `modules/<m>/infrastructure` | **Adapters** that implement the ports: Postgres, in-memory, S3, caches. Owns the migrations. |
 | `modules/<m>/api` | Transport adapters: REST routes and GraphQL resolvers. |
+| `testing` | What the end-to-end tests of every program share: the program in memory, its users and requests, and the checks that its whole API follows the rules, such as that each route refuses a caller whom no policy allows it ([ADR 0201](adr/0201-share-the-tests-helpers-as-a-package.md)). |
 | `xtask` | Repository tooling: the checks, `rename`, and the commands that write a module, a use case or a migration. It is a package, `bento-checks`, that a project's own `xtask` calls ([ADR 0200](adr/0200-give-a-project-the-checks-as-a-package.md)). |
 
 ## The dependency rule
@@ -96,11 +97,12 @@ What each crate may depend on (normal dependencies; a test may use any crate of 
 | `<m>/application` | `kernel`, its own `domain` and `contracts` |
 | `<m>/infrastructure` | `kernel`, `platform`, its own `domain` |
 | `<m>/api` | `kernel`, `web`, its own `application` |
-| `framework` | anything but `server` |
-| `server` | anything, but a crate of a module that `framework` wires |
+| `framework` | anything but `server`, `testing` and `xtask` |
+| `server` | anything, but `testing`, `xtask` and a crate of a module that `framework` wires |
+| `testing` | anything but `server` and `xtask` |
 | `xtask` | none |
 
-No crate of a module depends on a crate of another module, not even as a dev-dependency: a module builds and tests on its own. Only `framework` and `server` see more than one, and connect them ([Talking to another module](#talking-to-another-module)).
+No crate of a module depends on a crate of another module, not even as a dev-dependency: a module builds and tests on its own. Only `framework` and `server` connect them ([Talking to another module](#talking-to-another-module)). `testing` sees more than one too, and only `server`'s tests may use it.
 
 Each module is wired in one place: Bento's own in `framework`, and the project's in `server`, which uses of Bento's what `framework` passes on, such as `framework::users::UserDirectory`. So a project's code counts on the contracts and ports that it is given, never on how a module of Bento's is built ([ADR 0134](adr/0134-plug-modules-in-through-one-trait.md)). `server`'s tests may use any crate.
 

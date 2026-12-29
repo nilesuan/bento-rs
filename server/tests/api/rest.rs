@@ -1,4 +1,4 @@
-//! Users, orders, errors and probes over REST.
+//! Users, errors and probes over REST.
 
 use axum::http::StatusCode;
 use serde_json::json;
