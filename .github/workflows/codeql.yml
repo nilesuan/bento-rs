@@ -31,6 +31,11 @@ on:
 permissions:
   contents: read
 
+# No cache to restore or save: one that a crate's code left, in any job, would
+# come back beside a token that can change any alert. actionlint 1.7.12 does
+# not know the key yet (.github/actionlint.yaml).
+cache-mode: none
+
 # A push to a pull request stops the scan of the one before it. Each push to
 # main is scanned to the end.
 concurrency:

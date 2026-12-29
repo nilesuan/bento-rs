@@ -338,6 +338,25 @@ fn codeql_scans_the_workflows_and_the_rust_code_with_its_extended_queries() {
     );
 }
 
+/// The scan of the Rust code runs what each crate brings, as other jobs do,
+/// and that can save a cache under any key.
+#[test]
+fn no_job_that_uploads_for_codeql_restores_a_cache() {
+    let Some(text) = workflows().remove(CODEQL) else {
+        return;
+    };
+    let modes = text.lines().filter_map(entry);
+    let modes: Vec<&str> = modes
+        .filter(|(_, key, _)| *key == "cache-mode")
+        .map(|(_, _, value)| value)
+        .collect();
+    assert!(
+        text.lines().any(|line| line == "cache-mode: none") && modes == ["none"],
+        "{CODEQL}: a job whose token can change any alert must restore no cache, which a crate's \
+         code could have left (ADR 0211), not {modes:?}."
+    );
+}
+
 /// What it says decides whether a pull request may merge.
 #[test]
 fn the_job_that_reports_runs_nothing_but_its_script() {
