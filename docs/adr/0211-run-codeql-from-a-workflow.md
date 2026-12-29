@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-29
 - Amends [0064](0064-run-codeqls-extended-query-suite.md), [0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md) and [0210](0210-report-the-checks-of-a-push-on-a-forks-pull-request.md)
-- Amended by [0212](0212-keep-the-dismissed-alerts-when-another-scan-takes-over.md): the move leaves what default setup uploaded, since the fifth step below also deletes dismissed alerts. Take the [guide's steps](../guides/new-project.md#move-codeql-from-default-setup), not these
+- Amended by [0212](0212-keep-the-dismissed-alerts-when-another-scan-takes-over.md): the move leaves what default setup uploaded, since the fifth step below also deletes dismissed alerts. Take the [guide's steps](../guides/new-project.md#move-codeql-from-default-setup), not these. For the same reason, the scans keep their names
 
 ## Context
 

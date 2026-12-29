@@ -18,12 +18,10 @@ name: CodeQL
 # request's results all the same.
 #
 # GitHub looks on each pull request for every scan that main had, by this
-# file's name, the job that uploaded it and its category. Rename one of them,
-# and no pull request can merge until an admin has deleted main's analyses
-# under the old name. That also deletes alerts that someone dismissed, so
-# save them first, as docs/guides/new-project.md says (ADR 0212). With the
-# file or a job, rename the category too: GitHub deletes a category's
-# analyses from the newest back, so the new name's would have to go first.
+# file's name, the job that uploaded it and its category. So keep all three:
+# under a new name, no pull request could merge until an admin had deleted
+# main's analyses under the old one, and every alert that someone dismissed
+# with them (ADR 0212).
 on:
   push:
     branches: [main]

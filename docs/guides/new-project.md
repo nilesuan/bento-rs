@@ -211,21 +211,21 @@ When you are done, run `unset GH_REPO`: left set, it would have `gh` change this
 
 ### Move CodeQL from default setup
 
-A repository that code scanning's default setup has scanned, as one that had it before it took `codeql.yml`, moves to the workflow with an admin and these steps, in this order. Set `GH_REPO` as [above](#7-protect-the-repository) first, and unset it at the end.
+A repository that code scanning's default setup has scanned, as one that had it before it took `codeql.yml`, moves to the workflow with an admin and these steps, in this order. Set `GH_REPO` as [above](#7-protect-the-repository) first, and unset it at the end, unless you came from there, which still needs it.
 
 1. See what default setup scans: `gh api "repos/$GH_REPO/code-scanning/default-setup" --jq '.languages, .query_suite'`. The workflow scans `actions` and `rust`, with the suite `extended`. Give it a job for each other language, such as one for a web app in TypeScript, or nothing scans that code any more.
 2. Merge the workflow while default setup is still on, whose results its pull request merges on. The workflow's own are refused until the next step: there, both of its uploads fail, and CodeQL's check says "Error when processing the SARIF file". Neither holds the pull request.
 3. Turn default setup off at once: `gh api -X PATCH "repos/$GH_REPO/code-scanning/default-setup" -f state=not-configured`. An upload of `main`'s first scan that came before this has failed, so run that job again. The workflow is on if `gh api "repos/$GH_REPO/actions/workflows/codeql.yml" --jq .state` prints `active`. Where default setup had disabled it, `gh workflow enable codeql.yml` turns it on, since GitHub does not, and its first scan of `main` comes with the next push.
 4. Once that scan is in, merge `main` into each open pull request that was last pushed to before the third step, and push. Until then, it lacks the workflow's results.
 
-Leave what default setup uploaded, unless a pull request waits for it, as below. GitHub keeps an alert only while it keeps an analysis that found it, so deleting those analyses also deletes each alert that you dismissed and that CodeQL no longer finds, with who dismissed it, when and why ([ADR 0212](../adr/0212-keep-the-dismissed-alerts-when-another-scan-takes-over.md)).
+Leave what default setup uploaded. GitHub keeps an alert only while it keeps an analysis that found it, so deleting those analyses also deletes each alert that you dismissed and that CodeQL no longer finds, with who dismissed it, when and why ([ADR 0212](../adr/0212-keep-the-dismissed-alerts-when-another-scan-takes-over.md)).
 
-The analyses of a scan that no longer runs have to go in two cases:
+Delete them only once each of the workflow's scans of `main` is in, and only for one of these:
 
-- CodeQL's check on a pull request goes on saying "configuration not found" for that scan, once the pull request's own are in. That is so after you rename the workflow's file, a job of it that uploads, or a category. When you rename the file or a job, give what it uploads another category in the same pull request: GitHub deletes a category's analyses [from the newest back](https://docs.github.com/en/rest/code-scanning/code-scanning#delete-a-code-scanning-analysis-from-a-repository), whichever scan they are from, so under the same one the new scan's would have to go first. It may be so after this move too. Here, no pull request seemed to wait for default setup's scans once it was off, but GitHub does not promise that.
-- Alerts that it found last [stay open](https://docs.github.com/en/code-security/reference/code-scanning/troubleshoot-analysis-errors/results-different-than-expected) once their code is fixed, and they are too many to dismiss by hand.
+- CodeQL's check on a pull request goes on saying "configuration not found" for default setup, once the pull request's own scans are in. Here, none seemed to wait for it once it was off, but GitHub does not promise that.
+- Alerts that default setup found [stay open](https://docs.github.com/en/code-security/reference/code-scanning/troubleshoot-analysis-errors/results-different-than-expected) once their code is fixed, and they are too many to dismiss by hand.
 
-Deleting them cannot be undone, so save the dismissed alerts first, and keep the file out of the repository:
+It cannot be undone, so save the dismissed alerts first, and keep the file out of the repository:
 
 ```sh
 saved=~/dismissed-alerts-$(basename "$GH_REPO")-$(date -u +%Y%m%dT%H%M%SZ).tsv
@@ -235,19 +235,12 @@ gh api --paginate "repos/$GH_REPO/code-scanning/alerts?tool_name=CodeQL&state=di
 wc -l "$saved"
 ```
 
-Then list the scans that `main` has had, each with its count of analyses:
+Then delete what default setup left of `main`, from the newest back:
 
 ```sh
 analyses="repos/$GH_REPO/code-scanning/analyses"
-main="$analyses?tool_name=CodeQL&ref=refs/heads/main&per_page=100"
-gh api --paginate "$main" --jq '.[] | "\(.analysis_key) \(.category)"' | sort | uniq -c
-```
-
-Delete those of each scan that no longer runs, one scan at a time, from the newest back:
-
-```sh
-export OLD_SCAN='<its line above, without the count>'
-for id in $(gh api --paginate "$main" --jq '.[] | select("\(.analysis_key) \(.category)" == env.OLD_SCAN) | .id'); do
+for id in $(gh api --paginate "$analyses?tool_name=CodeQL&ref=refs/heads/main&per_page=100" \
+  --jq '.[] | select(.analysis_key | startswith("dynamic/github-code-scanning/")) | .id'); do
   gh api -X DELETE "$analyses/$id?confirm_delete=true" >/dev/null || break
 done
 ```

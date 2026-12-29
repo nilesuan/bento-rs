@@ -2,7 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-29
-- Amends [0211](0211-run-codeql-from-a-workflow.md): the move from default setup leaves what default setup uploaded, where 0211's fifth step deleted it. Its steps are in the [guide](../guides/new-project.md#move-codeql-from-default-setup) from now on
+- Amends [0211](0211-run-codeql-from-a-workflow.md): the move from default setup leaves what default setup uploaded, where 0211's fifth step deleted it, and its steps are in the [guide](../guides/new-project.md#move-codeql-from-default-setup) from now on. The workflow's scans keep their names
 
 ## Context
 
@@ -24,8 +24,9 @@ The step had two reasons. The first was that a pull request waits for the result
 
 ## Decision
 
-- **What default setup uploaded stays**, unless a pull request waits for it. The move ends once each open pull request has the workflow's results.
-- **Where a scan's analyses do have to go, an admin saves the dismissed alerts first**: the number, rule and place of each, who dismissed it, when, and the reason and comment. That is so where a pull request waits for a scan that no longer runs, as after the workflow's file, a job of it that uploads or a category is renamed, and maybe after the move. Whoever renames the file or the job changes the category with it: GitHub deletes a category's analyses from the newest back, whichever scan they are from, so under the same one the new scan's would have to go first.
+- **What default setup uploaded stays.** The move ends once each open pull request has the workflow's results.
+- **If it has to go after all**, because a pull request waits for it or too many alerts stay open, an admin deletes it only once each of the workflow's scans of `main` is in, which keeps the alerts that CodeQL still finds, and saves the dismissed ones first: the number, rule and place of each, who dismissed it, when, and the reason and comment.
+- **The workflow's scans keep the names that GitHub knows them by**: the file's, those of the jobs that upload, and the categories. Under a new name, no pull request could merge, starting with the one that renames it, until an admin had deleted the analyses under the old one. No other scan would have found those alerts on `main` yet, so each that was dismissed would go.
 - **The steps are in the [guide](../guides/new-project.md#move-codeql-from-default-setup) from now on.** A decision record that was accepted is not rewritten, and these steps can turn out to be wrong once more.
 
 ## Consequences
