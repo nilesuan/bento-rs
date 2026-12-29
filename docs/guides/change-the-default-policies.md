@@ -85,7 +85,7 @@ curl -X PUT "$API/groups/shared_accounts/members/$USER_ID" -H "Authorization: Be
 
 ## Put your own in its place
 
-Nobody edits a built-in policy: it follows the code, and a `PUT` answers 409 `access.built_in_policy`. Read its document with `GET /policies/{name}`, change a copy, and save that under a name of yours. This one allows the change only from the office's addresses:
+Nobody edits a built-in policy: it follows the code, and a `PUT` answers 409 `access.built_in_policy`, also for one of a module that is off. Read its document with `GET /policies/{name}`, change a copy, and save that under a name of yours. This one allows the change only from the office's addresses:
 
 ```sh
 curl -X PUT "$API/policies/ChangePasswordAtTheOffice" -H "Authorization: Bearer $ADMIN_TOKEN" \

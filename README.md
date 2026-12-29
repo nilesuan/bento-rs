@@ -86,7 +86,7 @@ Who may do what, in [policies](docs/architecture.md#what-they-may-do) like those
 
 [![files](docs/assets/modules/files.svg)](modules/files/)<br>
 **[files](modules/files/)**<br>
-[Uploads and downloads](docs/architecture.md#files), kept in a folder or in S3.
+[Uploads and downloads](docs/architecture.md#files), kept in a folder or in S3. Off until you [turn it on](docs/architecture.md#switches).
 
 </td>
 <td width="33%" valign="top">
@@ -125,6 +125,7 @@ The example, with each pattern for you to copy. Then replace it with your main d
 Around them, you also get:
 
 - **REST and GraphQL over the same use cases**, so both follow the same rules, with an OpenAPI document and GraphiQL for development.
+- **Only what you use.** GraphQL and `files` are off until you [turn them on](docs/architecture.md#switches), with a line in [`app.toml`](app.toml) or a variable, as the quick start does.
 - **Adapters you can swap.** S3 or a folder, RabbitMQ or Postgres: a setting decides, and each adapter passes the same tests.
 - **Traces, metrics and logs** over OpenTelemetry, to [Grafana, Honeycomb, Datadog and others](docs/guides/observability.md), and errors to Sentry.
 - **Tests in seconds**, with no database. When a change breaks one of the design's rules, a test fails and says how to fix it.

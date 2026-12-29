@@ -191,6 +191,18 @@ impl TestApp {
         .await
     }
 
+    /// The app, with GraphQL off (`APP_GRAPHQL`), and GraphiQL and
+    /// introspection on, which `serve` refuses to start with.
+    pub async fn without_graphql() -> Self {
+        Self::start(Options {
+            graphql: false,
+            graphiql: true,
+            introspection: true,
+            ..Options::default()
+        })
+        .await
+    }
+
     /// The app, with the limits on requests that `limits` sets
     /// (`APP_RATE_LIMIT_*`), counted in memory, besides the routes' own
     /// that the program sets, and `routes`.

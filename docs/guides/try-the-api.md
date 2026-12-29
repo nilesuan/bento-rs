@@ -2,7 +2,7 @@
 
 A tour of what the server does as it comes. You sign up, place an order, upload a file and get refused. Then you become an admin, who writes a policy, releases a feature and reads who changed what. It is all over REST, until the last step asks over GraphQL.
 
-Start the server first, as the [quick start](../../README.md#quick-start) says. The tour needs none of its sample data. It uses `curl`, in one terminal, so that each step finds what the last one kept.
+Start the server first, as the [quick start](../../README.md#quick-start) says, with the `.env` that it has you make: that turns on uploads and GraphQL, which are off by default ([Switches](../architecture.md#switches)). The tour needs none of its sample data. It uses `curl`, in one terminal, so that each step finds what the last one kept.
 
 ## 1. Sign up
 
@@ -132,6 +132,6 @@ mutation {
 
 ## Where to go next
 
-- `cargo run -p server -- routes` lists every REST route and GraphQL field, and `http://localhost:8080/api/openapi.json` describes the REST API.
+- `cargo run -p server -- routes` lists every REST route and GraphQL field that is on, and `http://localhost:8080/api/openapi.json` describes the REST API.
 - [Add a module](add-a-module.md) of your own, with one command.
 - [Commands](../commands.md) lists the rest of what you can run.

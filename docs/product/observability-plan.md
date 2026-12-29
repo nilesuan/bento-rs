@@ -175,6 +175,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `could not queue the removal of the content of a file whose record was not saved; …` | `key`, `error` | [upload_file.rs] |
 | WARN | `kept file content because saving the record had an unknown outcome` | `key` | [upload_file.rs] |
 | WARN | `could not queue the removal of a deleted file's content; …` | `key`, `error` | [delete_file.rs] |
+| WARN | `a deleted file's content is not where this server looks, and no other file is left to tell whether it looks in the right place, while the files module is off: …`, when a `files:DeleteContent` job takes it for removed already ([RB-05](runbook.md#rb-05-handle-dead-jobs)) | `key` | [delete_content.rs] |
 | WARN | `could not remove the parts of an upload that ended halfway; …`, of a file of more than 10 MiB on its way to S3 | `key`, `error` | [s3.rs] |
 | INFO | `user deleted; their data is being erased` | `user.id`, `by` | [delete_user.rs] |
 | WARN | `could not end the sessions of a user being erased before their account goes; …`: the pass goes on, and identity's step, which ends them again, fails the try where it cannot either | `user.id`, `error` | [erase_user_data.rs] |
@@ -231,7 +232,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | INFO | `stopping with connections still open`, when some are, `APP_REQUEST_TIMEOUT_SECS` and 10 seconds after `bento serve` stopped accepting connections, or 5 seconds after its last request ended, if that is later: their clients still take their answers, or leave them ([ADR 0147](../adr/0147-close-a-connection-whose-client-takes-nothing.md)) | `connections` (a count) | [serve.rs] |
 | WARN | `could not send the last traces` (or `metrics`, `logs`) | `error` | [telemetry.rs] |
 
-Startup and shutdown events are in [commands.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`. The table does not hold every event: for the others, such as some of what the RabbitMQ and SQS adapters log, read the code.
+Startup and shutdown events are in [commands.rs], [health.rs] and [modules.rs]: among them `starting`, with `version` and `commit`; `the APIs and modules that are on, beside those that always are`, with `on`, which names each and what turned it on (`APP_GRAPHQL`, or the file, such as `/app.toml`); `this module is off, and ran before: …`, with `module` and, for files, the `storage` that a deleted user's files are deleted from; `this module is off, and has no tables on the database that this variable names: …`, with `module` and `variable`, such as `DATABASE_URL`: if its tables are on another, a setting was lost, and nothing erases a deleted user from them; all since #439 ([switches](../architecture.md#switches)); `readiness answers 503; serving until the delay ends`, with `delay_secs`; and `answering the health probes`, with `addr`. The table does not hold every event: for the others, such as some of what the RabbitMQ and SQS adapters log, read the code.
 
 ### What is not measured
 
@@ -421,6 +422,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [upload_file.rs]: ../../modules/files/application/src/upload_file.rs
 [s3.rs]: ../../modules/files/infrastructure/src/s3.rs
 [delete_file.rs]: ../../modules/files/application/src/delete_file.rs
+[delete_content.rs]: ../../modules/files/application/src/delete_content.rs
 [sweep_unused_content.rs]: ../../modules/files/application/src/sweep_unused_content.rs
 [features.rs]: ../../framework/src/features.rs
 [flags.rs]: ../../modules/features/application/src/flags.rs

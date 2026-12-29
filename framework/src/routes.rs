@@ -7,14 +7,15 @@ use async_graphql::parser::{
 
 use crate::{Modules, build_schema, openapi};
 
-/// Each operation of [`openapi()`]'s document, then each field of GraphQL's
-/// `Query` and `Mutation`, a line each: the method, or `query` or
-/// `mutation`, then a tab, then the path, or the field's name.
+/// Each operation of [`openapi()`]'s document, then, with `graphql` on, each
+/// field of its `Query` and `Mutation`, a line each: the method, or `query`
+/// or `mutation`, then a tab, then the path, or the field's name. Those of a
+/// module that is off are not among them.
 ///
 /// What the document leaves out, this does too: `/graphql`, the probes, the
 /// page where a person lets an app in with what leads apps to it, and the
 /// document itself.
-pub fn routes(modules: &Modules) -> String {
+pub fn routes(modules: &Modules, graphql: bool) -> String {
     let mut lines = String::new();
     let mut add = |kind: &str, name: &str| {
         lines.push_str(kind);
@@ -41,6 +42,9 @@ pub fn routes(modules: &Modules) -> String {
         }
     }
 
+    if !graphql {
+        return lines;
+    }
     // async-graphql lists a schema's fields only in its text.
     let schema = parse_schema(build_schema(modules, false).sdl())
         .expect("async-graphql reads the schema that it writes");

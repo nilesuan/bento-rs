@@ -650,6 +650,7 @@ fn explain(packages: &[crate::affected::Package], changed: &[std::path::PathBuf]
         let owner = match crate::affected::owner(packages, path) {
             Owner::Everything => "every package: each one's build or checks use it".to_owned(),
             Owner::Image => "the Docker image".to_owned(),
+            Owner::Switches(name) => format!("{name}, its tests only, and the Docker image"),
             Owner::Fuzzing => "the fuzz targets".to_owned(),
             Owner::Code(name) => name.to_owned(),
             Owner::Instructions(name) => format!("{name}, its checks of the Markdown files only"),

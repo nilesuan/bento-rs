@@ -49,15 +49,18 @@ pub const MAX_UPLOADS: NonZeroUsize = NonZeroUsize::new(8).expect("it is not 0")
 /// where one takes the other's place.
 pub const MAX_DOWNLOADS: NonZeroUsize = NonZeroUsize::new(4).expect("it is not 0");
 
-/// What a [`TestApp`] is started with. By default, as a deployment that sets
-/// none of it: no CORS, no GraphiQL, no introspection, no OpenAPI document
-/// and no limit on requests; and as one without a replica, which keeps no
-/// window of read-your-writes.
+/// What a [`TestApp`] is started with. By default, as a deployment that turns
+/// GraphQL and every module on, and sets none of the rest: no CORS, no
+/// GraphiQL, no introspection, no OpenAPI document and no limit on requests;
+/// and as one without a replica, which keeps no window of read-your-writes.
 pub struct Options {
-    /// [`Settings::for_tests`].
+    /// [`Settings::for_tests`]. For a program that leaves a module off, such
+    /// as `files`, take the module out with [`Settings::without`].
     pub settings: Settings,
     /// `APP_CORS_ALLOWED_ORIGINS`.
     pub cors_allowed_origins: Vec<HeaderValue>,
+    /// `APP_GRAPHQL`.
+    pub graphql: bool,
     /// `APP_GRAPHIQL`.
     pub graphiql: bool,
     /// `APP_GRAPHQL_INTROSPECTION`.
@@ -81,6 +84,7 @@ impl Default for Options {
         Self {
             settings: Settings::for_tests(),
             cors_allowed_origins: Vec::new(),
+            graphql: true,
             graphiql: false,
             introspection: false,
             openapi: false,
@@ -227,12 +231,13 @@ impl TestApp {
             health: health.clone(),
             request_timeout,
             client_ip: ClientIp::Header(HeaderName::from_static(CLIENT_IP_HEADER)),
-            files: FileLimits {
+            files: modules.files.is_some().then_some(FileLimits {
                 max_bytes: MAX_UPLOAD_BYTES,
                 max_uploads: MAX_UPLOADS,
                 max_downloads: MAX_DOWNLOADS,
-            },
+            }),
             cors_allowed_origins: options.cors_allowed_origins,
+            graphql: options.graphql,
             graphiql: options.graphiql,
             introspection: options.introspection,
             openapi: options.openapi,
@@ -404,5 +409,50 @@ impl TestApp {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| panic!("no {page} link was emailed to {to}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{Method, StatusCode};
+    use framework::{Bento, Off, Service};
+
+    use super::*;
+
+    /// Whether an app started with `options` serves GraphQL, and files.
+    async fn served(options: Options) -> [bool; 2] {
+        let service = Service {
+            name: "library",
+            version: "1.2.3",
+            commit: None,
+        };
+        let app = TestApp::with(&Bento::new(service).build(), options).await;
+        let mut served = [true; 2];
+        for (path, served) in ["/graphql", "/api/v1/files"].iter().zip(&mut served) {
+            let answer = app.send(Method::POST, path, None, None).await;
+            let unknown = answer.body["code"] == "request.unknown_route";
+            assert_eq!(unknown, answer.status == StatusCode::NOT_FOUND);
+            *served = !unknown;
+        }
+        served
+    }
+
+    #[tokio::test]
+    async fn an_app_has_every_api_and_module_until_a_test_turns_one_off() {
+        assert_eq!(served(Options::default()).await, [true, true]);
+
+        let without_graphql = Options {
+            graphql: false,
+            ..Options::default()
+        };
+        assert_eq!(served(without_graphql).await, [false, true]);
+
+        for off in [Off::NeverRan, Off::RanBefore] {
+            let without_files = Options {
+                settings: Settings::for_tests().without("files", off),
+                ..Options::default()
+            };
+            assert_eq!(served(without_files).await, [true, false], "{off:?}");
+        }
     }
 }

@@ -1019,8 +1019,8 @@ async fn what_lands_after_the_first_pass_the_last_one_erases() {
     let as_her = Actor::user(ada.uuid());
     let modules = app.modules();
     let order = app.seed_order(&ada, 100).await;
-    let file = modules
-        .files
+    let files = modules.files.as_ref().expect("the module is on");
+    let file = files
         .upload_file
         .execute(
             &as_her,
@@ -1148,16 +1148,15 @@ impl UserEraser for WaitsOnceTheAccountIsGone {
 /// identity's, which `identity` takes.
 fn worker_with(app: &TestApp, own: OwnSteps, identity: Arc<dyn UserEraser>) -> Worker {
     let modules = app.modules();
+    let files = modules.files.as_ref().expect("the module is on");
     let erasers: UserErasers = vec![
         ("identity", identity),
         ("orders", app.orders_eraser()),
-        ("files", modules.files.user_eraser()),
+        ("files", files.user_eraser()),
         ("notifications", modules.notifications.user_eraser()),
     ];
     let mut handlers = Handlers::default();
-    handlers
-        .add(modules.files.job_handlers())
-        .expect("files' handlers");
+    handlers.add(files.job_handlers()).expect("files' handlers");
     handlers
         .add(modules.users.job_handlers(own, erasers))
         .expect("the erasure's handler");

@@ -18,6 +18,9 @@ pub struct Catalog {
     modules: Vec<ModuleAccess>,
     /// Those of modules that are gone ([`Catalog::retiring`]).
     retired_policies: Vec<&'static str>,
+    /// Modules whose policies are not installed
+    /// ([`Catalog::without_installing`]).
+    not_installed: Vec<&'static str>,
 }
 
 /// Later than any revision that a module ever has.
@@ -79,6 +82,7 @@ impl Catalog {
         let catalog = Self {
             modules,
             retired_policies: Vec::new(),
+            not_installed: Vec::new(),
         };
         catalog.check_not_shipped(&retired)?;
         Ok(catalog)
@@ -93,14 +97,33 @@ impl Catalog {
         Ok(self)
     }
 
+    /// The same catalog, for a process that runs without `modules`:
+    /// `InstallBuiltIns` installs none of the policies that ship with them.
+    /// What they declare stays, since another process may run them, now or
+    /// later: their names are names that a policy may use, and their policies
+    /// are known, stored or not ([`Catalog::ships`]).
+    pub fn without_installing(mut self, modules: impl IntoIterator<Item = &'static str>) -> Self {
+        self.not_installed = modules.into_iter().collect();
+        self
+    }
+
+    /// Whether the policies that ship with `module` are installed.
+    pub fn installs(&self, module: &str) -> bool {
+        !self.not_installed.contains(&module)
+    }
+
+    /// Whether a module ships a built-in policy named `name`, installed or
+    /// not. Nobody else's may take the name: with one that does, the module's
+    /// own could not be installed.
+    pub fn ships(&self, name: &str) -> bool {
+        self.modules
+            .iter()
+            .flat_map(|module| module.policies)
+            .any(|policy| policy.name == name)
+    }
+
     fn check_not_shipped(&self, retired: &[&'static str]) -> Result<(), String> {
-        let shipped = |name: &str| {
-            self.modules
-                .iter()
-                .flat_map(|module| module.policies)
-                .any(|policy| policy.name == name)
-        };
-        match retired.iter().find(|name| shipped(name)) {
+        match retired.iter().find(|name| self.ships(name)) {
             Some(name) => Err(format!(
                 "the built-in policy {name:?} is both shipped and retired"
             )),
@@ -539,6 +562,35 @@ mod tests {
             let both = both.unwrap_err();
             assert!(both.contains("both shipped and retired"), "{both}");
         }
+    }
+
+    /// Another process may run the module.
+    #[test]
+    fn a_policy_may_name_what_is_of_a_module_whose_policies_are_not_installed() {
+        let users = ModuleAccess {
+            module: "users",
+            actions: &[],
+            resource_types: &[],
+            condition_keys: &[],
+            policies: &[],
+            revision: 1,
+            retired_policies: &[],
+        };
+        let statement = json!({
+            "Effect": "Allow",
+            "Action": "orders:GetOrder",
+            "Resource": "urn:bento::orders:order/*",
+            "Condition": { "StringEquals": { "orders:CustomerId": "${principal:Id}" } }
+        });
+        let document = PolicyDocument::from_value(&json!({ "Statement": statement })).unwrap();
+
+        let catalog = Catalog::new([users, ORDERS])
+            .unwrap()
+            .without_installing(["orders"]);
+
+        assert!(!catalog.installs("orders"));
+        assert!(catalog.installs("users"));
+        assert_eq!(catalog.validate(&document), Ok(()));
     }
 
     /// A module's own at its revision, so that one it ships again later

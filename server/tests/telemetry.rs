@@ -157,6 +157,8 @@ mod binary {
                     ("DATABASE_URL", database.url.as_str()),
                     ("APP_HOST", "127.0.0.1"),
                     ("APP_PORT", &port.to_string()),
+                    ("APP_GRAPHQL", "true"),
+                    ("FILES_ENABLED", "true"),
                     ("AUTH_JWT_SECRET", "telemetry-test-only-0123456789abcdef"),
                     ("MAIL_TRANSPORT", "log"),
                     ("FILES_LOCAL_DIR", files.to_str().expect("a path in UTF-8")),

@@ -1,6 +1,7 @@
 use std::{
     any::type_name,
     borrow::Cow,
+    cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     marker::PhantomData,
     sync::Arc,
@@ -40,14 +41,15 @@ use crate::{
 };
 
 // The schema prints the comments of both roots, and their fields in this
-// order. `P` holds those of the project's modules.
+// order, but for those of a module that is off. `P` holds those of the
+// project's modules.
 
 /// The GraphQL `Query` root: each module contributes its own fields.
 #[derive(MergedObject)]
 struct Query<P: ObjectType>(
     UsersQuery,
     P,
-    FilesQuery,
+    Switched<FilesQuery>,
     FeaturesQuery,
     AccessQuery,
     IdentityQuery,
@@ -61,7 +63,7 @@ struct Mutation<P: ObjectType>(
     IdentityMutation,
     UsersMutation,
     P,
-    FilesMutation,
+    Switched<FilesMutation>,
     FeaturesMutation,
     AccessMutation,
     JobsMutation,
@@ -817,6 +819,101 @@ impl<T: ObjectType> Fields for T {
     }
 }
 
+/// What a schema leaves out: the fields of the modules that are off, and the
+/// types that only those need (ADR 0170).
+#[derive(Clone, Default)]
+struct LeftOut {
+    /// Whether the files module is off.
+    files: bool,
+    /// The places, in the project's list, of those of its modules that are.
+    project: Vec<usize>,
+}
+
+thread_local! {
+    /// What the schema that this thread is building leaves out. async-graphql
+    /// asks the roots' types for their fields, not their values, and a type
+    /// cannot tell what is off.
+    static LEFT_OUT: RefCell<LeftOut> = RefCell::default();
+}
+
+impl LeftOut {
+    /// Runs `build`, which makes a schema without these. async-graphql asks
+    /// for the fields within `Schema::build`, on the thread that calls it.
+    fn of<T>(self, build: impl FnOnce() -> T) -> T {
+        LEFT_OUT.set(self);
+        let built = build();
+        LEFT_OUT.take();
+        built
+    }
+}
+
+/// What the files module, the only one of the framework's own that has a
+/// switch, gives one of the roots: nothing, while it is off.
+struct Switched<T>(Option<T>);
+
+impl<T: ObjectType> ContainerType for Switched<T> {
+    async fn resolve_field(&self, ctx: &Context<'_>) -> ServerResult<Option<ConstValue>> {
+        match &self.0 {
+            Some(module) => module.resolve_field(ctx).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn find_entity(
+        &self,
+        ctx: &Context<'_>,
+        params: &ConstValue,
+    ) -> ServerResult<Option<ConstValue>> {
+        match &self.0 {
+            Some(module) => module.find_entity(ctx, params).await,
+            None => Ok(None),
+        }
+    }
+}
+
+impl<T: ObjectType> OutputType for Switched<T> {
+    /// The schema does not show it, since its fields are the roots' own. No
+    /// type of a module's can be called this.
+    fn type_name() -> Cow<'static, str> {
+        Cow::Owned(format!("the switched {}", T::type_name()))
+    }
+
+    fn create_type_info(registry: &mut Registry) -> String {
+        registry.create_output_type::<Self, _>(MetaTypeId::Object, |registry| {
+            let mut module = if LEFT_OUT.with_borrow(|left_out| left_out.files) {
+                registry.create_fake_output_type::<NoFields>()
+            } else {
+                registry.create_fake_output_type::<T>()
+            };
+            rename::<Self>(&mut module);
+            module
+        })
+    }
+
+    async fn resolve(
+        &self,
+        ctx: &ContextSelectionSet<'_>,
+        _: &Positioned<Field>,
+    ) -> ServerResult<ConstValue> {
+        resolve_container(ctx, self).await
+    }
+}
+
+impl<T: ObjectType> ObjectType for Switched<T> {}
+
+/// Has `object`, the type of another, be `T`'s.
+fn rename<T: OutputType>(object: &mut MetaType) {
+    if let MetaType::Object {
+        name,
+        rust_typename,
+        ..
+    } = object
+    {
+        *name = T::type_name().into_owned();
+        *rust_typename = Some(type_name::<T>());
+    }
+}
+
 /// What the modules in a project's list `L` give one of the roots:
 /// `Mutation`, or else `Query`.
 ///
@@ -824,6 +921,7 @@ impl<T: ObjectType> Fields for T {
 /// module inside the next, and its futures and calls with it: rustc gives up
 /// on ten modules so nested, and 25 would take a thread's whole stack.
 struct ProjectFields<L, const MUTATION: bool> {
+    /// Those that are on.
     modules: Vec<Arc<dyn Fields>>,
     list: PhantomData<fn() -> L>,
 }
@@ -877,17 +975,12 @@ impl<L: List, const MUTATION: bool> OutputType for ProjectFields<L, MUTATION> {
     /// answer of `/graphql` is `no-store`.
     fn create_type_info(registry: &mut Registry) -> String {
         registry.create_output_type::<Self, _>(MetaTypeId::Object, |registry| {
+            let off = LEFT_OUT.with_borrow(|left_out| left_out.project.clone());
             let mut project = registry.create_fake_output_type::<NoFields>();
-            if let MetaType::Object {
-                name,
-                fields,
-                rust_typename,
-                ..
-            } = &mut project
-            {
-                *name = Self::type_name().into_owned();
-                *rust_typename = Some(type_name::<Self>());
-                for types in L::types() {
+            rename::<Self>(&mut project);
+            if let MetaType::Object { fields, .. } = &mut project {
+                let modules = L::types().into_iter().enumerate();
+                for (_, types) in modules.filter(|(place, _)| !off.contains(place)) {
                     let describe = if MUTATION {
                         types.mutation
                     } else {
@@ -922,35 +1015,38 @@ pub(crate) fn schema_of<L: List>(
     introspection: bool,
     meter: &Meter,
 ) -> AppSchema {
-    let schema = Schema::build(
-        Query(
-            UsersQuery::new(modules.users.clone()),
-            ProjectFields::<L, false>::new(&modules.plugged.queries),
-            FilesQuery::new(modules.files.clone()),
-            FeaturesQuery::new(modules.features.clone()),
-            AccessQuery::new(modules.access.clone()),
-            IdentityQuery::new(modules.identity.clone()),
-            JobsQuery::new(modules.jobs.clone()),
-            AuditQuery::new(modules.audit.clone()),
-        ),
-        Mutation(
-            IdentityMutation::new(modules.identity.clone()),
-            UsersMutation::new(modules.users.clone()),
-            ProjectFields::<L, true>::new(&modules.plugged.mutations),
-            FilesMutation::new(modules.files.clone()),
-            FeaturesMutation::new(modules.features.clone()),
-            AccessMutation::new(modules.access.clone()),
-            JobsMutation::new(modules.jobs.clone()),
-        ),
-        EmptySubscription,
-    )
-    // Cheap protection against abusive queries. Raise them, or MAX_BATCH,
-    // when a real client needs more.
-    .limit_depth(10)
-    .limit_complexity(1_000)
-    .extension(ObservedOperations::new(meter))
-    .extension(MeasuredAnswers)
-    .extension(web::NullableIntPropagation);
+    let query = Query(
+        UsersQuery::new(modules.users.clone()),
+        ProjectFields::<L, false>::new(&modules.plugged.queries),
+        Switched(modules.files.clone().map(FilesQuery::new)),
+        FeaturesQuery::new(modules.features.clone()),
+        AccessQuery::new(modules.access.clone()),
+        IdentityQuery::new(modules.identity.clone()),
+        JobsQuery::new(modules.jobs.clone()),
+        AuditQuery::new(modules.audit.clone()),
+    );
+    let mutation = Mutation(
+        IdentityMutation::new(modules.identity.clone()),
+        UsersMutation::new(modules.users.clone()),
+        ProjectFields::<L, true>::new(&modules.plugged.mutations),
+        Switched(modules.files.clone().map(FilesMutation::new)),
+        FeaturesMutation::new(modules.features.clone()),
+        AccessMutation::new(modules.access.clone()),
+        JobsMutation::new(modules.jobs.clone()),
+    );
+    let left_out = LeftOut {
+        files: modules.files.is_none(),
+        project: modules.plugged.off.clone(),
+    };
+    let schema = left_out
+        .of(|| Schema::build(query, mutation, EmptySubscription))
+        // Cheap protection against abusive queries. Raise them, or MAX_BATCH,
+        // when a real client needs more.
+        .limit_depth(10)
+        .limit_complexity(1_000)
+        .extension(ObservedOperations::new(meter))
+        .extension(MeasuredAnswers)
+        .extension(web::NullableIntPropagation);
     AppSchema(Arc::new(if introspection {
         schema.finish()
     } else {

@@ -10,6 +10,7 @@
 
 mod app;
 mod library;
+mod switches;
 
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 

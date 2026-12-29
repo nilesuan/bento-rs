@@ -16,7 +16,10 @@
 //! checks every package's dependencies against. Files outside every package
 //! affect none, but a Markdown file, such as a doc, whose links the
 //! architecture test in `xtask/` checks: it affects that test alone
-//! ([ADR 0089](../../docs/adr/0089-check-that-markdown-links-resolve.md)).
+//! ([ADR 0089](../../docs/adr/0089-check-that-markdown-links-resolve.md)),
+//! and `app.toml`, the project's switches, which affects `server`'s tests,
+//! since they check it, and the image, which carries it
+//! ([ADR 0170](../../docs/adr/0170-turn-apis-and-modules-on-with-switches.md)).
 //! Whenever a package is affected, so is
 //! the package in `xtask/`, whose architecture test reads every package's
 //! manifest and migrations, and the code of each module's application crate.
@@ -85,6 +88,13 @@ const MANIFEST: &str = "Cargo.toml";
 /// Files that the image's build, or its scan, reads, besides the packages.
 const IMAGE_FILES: &[&str] = &["Dockerfile", ".dockerignore", ".github/grype.yaml"];
 
+/// The project's switches: a test of [`PROGRAM`]'s checks that they are its
+/// own, and the image carries them.
+const SWITCHES: &str = "app.toml";
+
+/// The package of the program that a project ships.
+const PROGRAM: &str = "server";
+
 /// Files that the fuzz targets' build reads, besides the packages and
 /// their `fuzz/` directories: ClusterFuzzLite's image, build script and
 /// settings.
@@ -143,6 +153,9 @@ pub enum Owner<'a> {
     Everything,
     /// A file that only the image's build reads.
     Image,
+    /// The project's switches, which the image carries, and the program's
+    /// tests check.
+    Switches(&'a str),
     /// A file that only the fuzz targets' build reads.
     Fuzzing,
     /// Agents' instructions, or a Markdown file outside every package, which
@@ -272,6 +285,12 @@ pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
     if matches_any(path, IMAGE_FILES) {
         return Owner::Image;
     }
+    if path == Path::new(SWITCHES) {
+        return match packages.iter().find(|package| package.name == PROGRAM) {
+            Some(program) => Owner::Switches(&program.name),
+            None => Owner::Image,
+        };
+    }
     if matches_any(path, FUZZ_FILES) {
         return Owner::Fuzzing;
     }
@@ -322,6 +341,10 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
         match owner(packages, path) {
             Owner::Everything => return Affected::all(packages),
             Owner::Image => image = true,
+            Owner::Switches(name) => {
+                tests.insert(name);
+                image = true;
+            }
             Owner::Fuzzing => fuzz = true,
             Owner::Instructions(name) => {
                 tests.insert(name);
@@ -889,6 +912,20 @@ mod tests {
         assert!(ignores.packages.is_empty());
         assert!(ignores.image);
         assert!(!ignores.msrv);
+    }
+
+    /// A name that the program does not have stops it, in the image too.
+    #[test]
+    fn the_projects_switches_affect_the_programs_tests_and_the_image() {
+        let affected = changing(&["app.toml"]);
+        assert_eq!(names(&affected), ["server", "xtask"]);
+        assert!(affected.image);
+        assert!(!affected.everything && !affected.msrv);
+        assert!(!affected.fuzz && !affected.generators);
+
+        // Only the root's: the program reads no other.
+        let docs = changing(&["docs/app.toml"]);
+        assert!(docs.packages.is_empty() && !docs.image);
     }
 
     #[test]

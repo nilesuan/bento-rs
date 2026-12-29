@@ -67,7 +67,9 @@ impl Module for Loans {
     type Mutation = LoansMutation;
 
     fn manifest(&self) -> Manifest {
+        // It has no migrations, since its database is this process's memory.
         Manifest::new("loans")
+            .built_while_off()
             .access(ACCESS)
             .features(&[SEVERAL])
             .jobs(&[REMIND, TAKE_STOCK])
@@ -336,7 +338,7 @@ impl Module for Giveaways {
     type Mutation = NoFields;
 
     fn manifest(&self) -> Manifest {
-        Manifest::new("giveaways")
+        Manifest::new("giveaways").built_while_off()
     }
 
     async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
