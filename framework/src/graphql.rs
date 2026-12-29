@@ -730,7 +730,7 @@ pub fn build_schema(modules: &Modules, introspection: bool) -> AppSchema {
     build_schema_with(
         modules,
         introspection,
-        &global::meter(env!("CARGO_PKG_NAME")),
+        &global::meter(env!("CARGO_CRATE_NAME")),
     )
 }
 

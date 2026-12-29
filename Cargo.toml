@@ -62,48 +62,48 @@ publish = false
 
 [workspace.dependencies]
 # Internal crates.
-framework = { path = "framework" }
-kernel = { path = "shared/kernel" }
-platform = { path = "shared/platform" }
-web = { path = "shared/web" }
-users-contracts = { path = "modules/users/contracts" }
-users-domain = { path = "modules/users/domain" }
-users-application = { path = "modules/users/application" }
-users-infrastructure = { path = "modules/users/infrastructure" }
-users-api = { path = "modules/users/api" }
+framework = { package = "bento-framework", path = "framework" }
+kernel = { package = "bento-kernel", path = "shared/kernel" }
+platform = { package = "bento-platform", path = "shared/platform" }
+web = { package = "bento-web", path = "shared/web" }
+users-contracts = { package = "bento-users-contracts", path = "modules/users/contracts" }
+users-domain = { package = "bento-users-domain", path = "modules/users/domain" }
+users-application = { package = "bento-users-application", path = "modules/users/application" }
+users-infrastructure = { package = "bento-users-infrastructure", path = "modules/users/infrastructure" }
+users-api = { package = "bento-users-api", path = "modules/users/api" }
 orders-domain = { path = "modules/orders/domain" }
 orders-application = { path = "modules/orders/application" }
 orders-infrastructure = { path = "modules/orders/infrastructure" }
 orders-api = { path = "modules/orders/api" }
-access-contracts = { path = "modules/access/contracts" }
-access-domain = { path = "modules/access/domain" }
-access-application = { path = "modules/access/application" }
-access-infrastructure = { path = "modules/access/infrastructure" }
-access-api = { path = "modules/access/api" }
-identity-contracts = { path = "modules/identity/contracts" }
-identity-domain = { path = "modules/identity/domain" }
-identity-application = { path = "modules/identity/application" }
-identity-infrastructure = { path = "modules/identity/infrastructure" }
-identity-api = { path = "modules/identity/api" }
-notifications-contracts = { path = "modules/notifications/contracts" }
-notifications-domain = { path = "modules/notifications/domain" }
-notifications-application = { path = "modules/notifications/application" }
-notifications-infrastructure = { path = "modules/notifications/infrastructure" }
-files-domain = { path = "modules/files/domain" }
-files-application = { path = "modules/files/application" }
-files-infrastructure = { path = "modules/files/infrastructure" }
-files-api = { path = "modules/files/api" }
-features-domain = { path = "modules/features/domain" }
-features-application = { path = "modules/features/application" }
-features-infrastructure = { path = "modules/features/infrastructure" }
-features-api = { path = "modules/features/api" }
-jobs-domain = { path = "modules/jobs/domain" }
-jobs-application = { path = "modules/jobs/application" }
-jobs-infrastructure = { path = "modules/jobs/infrastructure" }
-jobs-api = { path = "modules/jobs/api" }
-audit-domain = { path = "modules/audit/domain" }
-audit-application = { path = "modules/audit/application" }
-audit-api = { path = "modules/audit/api" }
+access-contracts = { package = "bento-access-contracts", path = "modules/access/contracts" }
+access-domain = { package = "bento-access-domain", path = "modules/access/domain" }
+access-application = { package = "bento-access-application", path = "modules/access/application" }
+access-infrastructure = { package = "bento-access-infrastructure", path = "modules/access/infrastructure" }
+access-api = { package = "bento-access-api", path = "modules/access/api" }
+identity-contracts = { package = "bento-identity-contracts", path = "modules/identity/contracts" }
+identity-domain = { package = "bento-identity-domain", path = "modules/identity/domain" }
+identity-application = { package = "bento-identity-application", path = "modules/identity/application" }
+identity-infrastructure = { package = "bento-identity-infrastructure", path = "modules/identity/infrastructure" }
+identity-api = { package = "bento-identity-api", path = "modules/identity/api" }
+notifications-contracts = { package = "bento-notifications-contracts", path = "modules/notifications/contracts" }
+notifications-domain = { package = "bento-notifications-domain", path = "modules/notifications/domain" }
+notifications-application = { package = "bento-notifications-application", path = "modules/notifications/application" }
+notifications-infrastructure = { package = "bento-notifications-infrastructure", path = "modules/notifications/infrastructure" }
+files-domain = { package = "bento-files-domain", path = "modules/files/domain" }
+files-application = { package = "bento-files-application", path = "modules/files/application" }
+files-infrastructure = { package = "bento-files-infrastructure", path = "modules/files/infrastructure" }
+files-api = { package = "bento-files-api", path = "modules/files/api" }
+features-domain = { package = "bento-features-domain", path = "modules/features/domain" }
+features-application = { package = "bento-features-application", path = "modules/features/application" }
+features-infrastructure = { package = "bento-features-infrastructure", path = "modules/features/infrastructure" }
+features-api = { package = "bento-features-api", path = "modules/features/api" }
+jobs-domain = { package = "bento-jobs-domain", path = "modules/jobs/domain" }
+jobs-application = { package = "bento-jobs-application", path = "modules/jobs/application" }
+jobs-infrastructure = { package = "bento-jobs-infrastructure", path = "modules/jobs/infrastructure" }
+jobs-api = { package = "bento-jobs-api", path = "modules/jobs/api" }
+audit-domain = { package = "bento-audit-domain", path = "modules/audit/domain" }
+audit-application = { package = "bento-audit-application", path = "modules/audit/application" }
+audit-api = { package = "bento-audit-api", path = "modules/audit/api" }
 
 # External crates. Add new ones here and use `{ workspace = true }` in members.
 anyhow = "1.0.105"

@@ -22,7 +22,7 @@ pub const OWNER_ID: ConditionKey = ConditionKey::new("warehouse:OwnerId");
 /// Every tiny widget: what creating and listing them act on.
 pub const ALL_TINY_WIDGETS: &str = kernel::urn!("warehouse", "tiny-widget", "*");
 
-/// `urn:<app>::warehouse:tiny-widget/<id>`.
+/// `urn:bento::warehouse:tiny-widget/<id>`.
 pub fn tiny_widget(id: TinyWidgetId) -> String {
     kernel::urn("warehouse", "tiny-widget", id)
 }
@@ -78,7 +78,7 @@ mod tests {
 
         assert_eq!(
             request.resource(),
-            format!("urn:<app>::warehouse:tiny-widget/{}", tiny_widget.id())
+            format!("urn:bento::warehouse:tiny-widget/{}", tiny_widget.id())
         );
         assert_eq!(request.values(OWNER_ID), Some(&[owner.to_string()][..]));
 

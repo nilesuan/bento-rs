@@ -23,7 +23,7 @@ pub struct CountedAuthorizer {
 
 impl CountedAuthorizer {
     pub fn new(inner: Arc<dyn Authorizer>) -> Self {
-        Self::with_meter(inner, &global::meter(env!("CARGO_PKG_NAME")))
+        Self::with_meter(inner, &global::meter(env!("CARGO_CRATE_NAME")))
     }
 
     fn with_meter(inner: Arc<dyn Authorizer>, meter: &Meter) -> Self {

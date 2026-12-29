@@ -1,5 +1,5 @@
 [package]
-name = "users-domain"
+name = "bento-users-domain"
 description = "Users domain: entities, value objects, rules and the ports they need. No I/O, no frameworks."
 version.workspace = true
 edition.workspace = true
@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+
+# What code calls it.
+[lib]
+name = "users_domain"
 
 [dependencies]
 kernel.workspace = true

@@ -9,7 +9,7 @@ Rust code follows the [Rust Style Guide](https://doc.rust-lang.org/style-guide/)
 | Thing | Convention | Example |
 | --- | --- | --- |
 | Module | what it manages, a noun | `users`, `orders`, `identity`, `notifications` |
-| Crate | `<module>-<layer>` | `orders-application` |
+| Crate | `<module>-<layer>`; code calls each of Bento's own that too, and its package `bento-<module>-<layer>` ([ADR 0117](adr/0117-ship-bento-as-packages.md)) | `orders-application`; `bento-users-application` |
 | Use case | verb-noun struct with `new` and `execute`, in `verb_noun.rs` | `PlaceOrder` in `place_order.rs` |
 | Use-case input / output | `<UseCase>Input` / `<Entity>View` | `PlaceOrderInput`, `OrderView` |
 | Bundle of a module's use cases | `<Module>UseCases` | `UsersUseCases` |
@@ -21,7 +21,7 @@ Rust code follows the [Rust Style Guide](https://doc.rust-lang.org/style-guide/)
 | GraphQL type name | set explicitly, without the `Dto` suffix | `#[graphql(name = "User")]` |
 | Error code | `<module>.<snake_case>` | `orders.already_cancelled` |
 | Action | `<module>:<VerbNoun>`, a constant in the module's `domain/src/authorization.rs` | `orders:CancelOrder` (`CANCEL_ORDER`) |
-| Resource | a URN, `urn:<app>:<tenant>:<module>:<type>/<id>` with the tenant empty, built with `kernel::urn` by a function in `authorization.rs` | `urn:bento::orders:order/<id>` (`order(id)`) |
+| Resource | a URN, `urn:bento:<tenant>:<module>:<type>/<id>` with the tenant empty, built with `kernel::urn` by a function in `authorization.rs` | `urn:bento::orders:order/<id>` (`order(id)`) |
 | Condition key | `<module>:<PascalCase>`, a constant in `authorization.rs` | `orders:CustomerId` (`CUSTOMER_ID`) |
 | Feature | `<module>:<PascalCase>`, a constant in the module's `domain/src/features.rs`; never reused | `orders:Reorder` (`REORDER`) |
 | Built-in policy | `<Module><Purpose>`, PascalCase, unique across modules, a JSON file in `domain/policies/` | `OrdersSelfService`, `OrdersReadOnlyAccess` |

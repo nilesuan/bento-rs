@@ -197,7 +197,7 @@ impl App {
                     .layer(observability::trace())
                     // Outside the timeout, so that its 503s are measured too.
                     .layer(middleware::from_fn_with_state(
-                        HttpMetrics::new(&global::meter(env!("CARGO_PKG_NAME"))),
+                        HttpMetrics::new(&global::meter(env!("CARGO_CRATE_NAME"))),
                         observability::observe,
                     ))
                     // Outside the timeout and the caller's resolution: a
