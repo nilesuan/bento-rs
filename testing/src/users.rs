@@ -1,6 +1,8 @@
 //! The users of a [`TestApp`]: they sign up over REST, as anyone does, and
 //! get their roles and policies as an admin gives them.
 
+use std::fmt;
+
 use access_application::Principal;
 use axum::http::StatusCode;
 use kernel::Actor;
@@ -26,12 +28,23 @@ pub struct ListCallers {
 }
 
 /// A signed-in user and their tokens.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TestUser {
     pub id: String,
     pub email: String,
     pub access_token: String,
     pub refresh_token: String,
+}
+
+impl fmt::Debug for TestUser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestUser")
+            .field("id", &self.id)
+            .field("email", &self.email)
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .finish()
+    }
 }
 
 impl TestUser {
