@@ -54,7 +54,7 @@ tests/support/         what the tests that run the binary share: a database of t
 - **End-to-end tests** run the whole application with in-memory adapters:
   - start with `TestApp::in_memory()`;
   - then use `sign_up`, `admin`, `grant`, `get_as`, `post_as`, `graphql_as`, `run_jobs` and `emails`;
-  - `advance(by)` moves the app's clock on, `now()` reads it, and `sweep()` deletes what is past its retention period, as the `Sweeper` does;
+  - `advance(by)` moves the app's clock on, `now()` reads it, and `sweep()` deletes what is past its retention period, and queues the next day's sweep of unused file contents, as the `Sweeper` does;
   - every module and GraphQL are on, whatever `app.toml` says: `TestApp::without_graphql()` has no GraphQL;
   - GraphiQL and introspection are off, as in a deployment that sets neither: `TestApp::with_graphql(graphiql, introspection)` turns them on;
   - requests are not limited, as in a deployment that sets no `APP_RATE_LIMIT_*`: `TestApp::with_request_limits(limits, routes)` sets them, and counts in memory.

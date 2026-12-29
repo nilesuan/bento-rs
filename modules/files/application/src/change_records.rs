@@ -24,8 +24,8 @@ impl ChangeRecords for Records {
 mod tests {
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use kernel::{
-        Actor, Author, SystemClock,
-        testing::{FakeAuthorizer, FakeJobs},
+        Actor, Author, SystemClock, TimeDelta,
+        testing::{FakeAuthorizer, FakeFeatures, FakeJobs},
     };
     use uuid::Uuid;
 
@@ -42,7 +42,9 @@ mod tests {
             files.clone(),
             blobs.clone(),
             Arc::new(FakeJobs::new()),
+            Arc::new(FakeFeatures::off()),
             Arc::new(SystemClock),
+            TimeDelta::days(1),
         );
         let ada = Uuid::now_v7();
         let theirs = stored_file(&files, &blobs, ada).await;

@@ -41,7 +41,7 @@ use jobs_infrastructure::{
     InMemoryDeadJobRepository, InMemoryJobQueue, InMemoryUniqueKeys, PgDeadJobRepository,
     PgUniqueKeys,
 };
-use kernel::{Clock, Jobs, SystemClock, TimeDelta};
+use kernel::{Clock, FeatureFlags, Jobs, SystemClock, TimeDelta};
 use notifications_application::{NotificationsUseCases, NotifierService};
 use notifications_contracts::Notifier;
 use notifications_domain::{EmailSender, NotificationRepository};
@@ -173,6 +173,7 @@ pub(crate) fn own_manifests() -> Vec<Manifest> {
         Manifest::new(FILES)
             .off_until_turned_on()
             .access(files_domain::authorization::MODULE_ACCESS)
+            .features(files_domain::features::FEATURES)
             .jobs(files_domain::jobs::JOBS)
             .migrations(&files_infrastructure::MIGRATOR),
         Manifest::new("features")
@@ -820,6 +821,15 @@ impl Program {
             clock.clone(),
         );
         features.flags = Arc::new(CountedFlags::new(features.flags));
+        // Those of a module that is off are off for the jobs that it still
+        // runs.
+        let features_of = |module: &str| -> Arc<dyn FeatureFlags> {
+            if off.is_on(module) {
+                features.flags.clone()
+            } else {
+                Arc::new(FeaturesOff)
+            }
+        };
 
         // users: deleting one queues a job that erases their data in every
         // module, through the erasers collected below, and ends their
@@ -851,7 +861,13 @@ impl Program {
             Arc::new(UserRegistryService::new(users.register_user.clone()));
 
         // files: records and contents, each behind its own port; contents
-        // are removed by a job, while the module is off too.
+        // are removed by a job, while the module is off too, and those that no
+        // record names by a daily sweep, once a day has passed since the store
+        // took them, and the longest that an upload may take (ADR 0164).
+        let sweep_grace = TimeDelta::from_std(settings.request_timeout)
+            .ok()
+            .and_then(|timeout| timeout.checked_add(TimeDelta::days(1)))
+            .context("APP_REQUEST_TIMEOUT_SECS is too long")?;
         let files = if off.is_built(FILES) {
             let blobs = adapters
                 .blobs
@@ -862,7 +878,9 @@ impl Program {
                 adapters.file_changes,
                 blobs,
                 queue.clone(),
+                features_of(FILES),
                 clock.clone(),
+                sweep_grace,
             );
             Some(if off.is_on(FILES) {
                 files
@@ -1003,11 +1021,7 @@ impl Program {
                 database,
                 cache,
                 authorizer: authorizer.clone(),
-                features: if on {
-                    features.flags.clone()
-                } else {
-                    Arc::new(FeaturesOff)
-                },
+                features: features_of(module),
                 jobs: queue.clone(),
                 clock: clock.clone(),
                 users: user_directory.clone(),

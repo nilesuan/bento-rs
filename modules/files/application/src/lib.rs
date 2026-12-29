@@ -1,7 +1,8 @@
 //! Files use cases, one file each, the handlers of the module's jobs,
-//! [`EraseOwnerFiles`], which erases a deleted user's files, and the
-//! records of the files someone deleted from another user, for the audit
-//! module.
+//! [`EraseOwnerFiles`], which erases a deleted user's files,
+//! [`SweepUnusedContent`], the daily sweep of the contents that no record
+//! names, and the records of the files someone deleted from another user,
+//! for the audit module.
 
 mod change_records;
 mod delete_content;
@@ -10,14 +11,21 @@ mod download_file;
 mod erase_owner;
 mod get_file;
 mod list_files;
+mod sweep_unused_content;
 mod upload_file;
 mod view;
 mod whereabouts;
 
 use std::sync::Arc;
 
-use files_domain::{BlobStore, ChangeLog, FileRepository, jobs::DELETE_CONTENT};
-use kernel::{Authorizer, ChangeRecords, Clock, JobHandler, JobKind, Jobs, UserEraser};
+use files_domain::{
+    BlobStore, ChangeLog, FileRepository,
+    jobs::{DELETE_CONTENT, SWEEP_UNUSED_CONTENT},
+};
+use kernel::{
+    Authorizer, ChangeRecords, Clock, FeatureFlags, JobHandler, JobKind, Jobs, TimeDelta,
+    UserEraser,
+};
 
 use crate::{change_records::Records, whereabouts::Whereabouts};
 
@@ -28,6 +36,7 @@ pub use erase_owner::EraseOwnerFiles;
 pub use files_domain::{Content, Pieces};
 pub use get_file::GetFile;
 pub use list_files::ListFiles;
+pub use sweep_unused_content::{PAGE, REMOVALS, SweepUnusedContent};
 pub use upload_file::{MOST_OF_UNKNOWN_SIZE, UploadContent, UploadFile, UploadFileInput};
 pub use view::{FileContent, FileView};
 
@@ -41,6 +50,9 @@ pub struct FilesUseCases {
     pub list_files: ListFiles,
     pub delete_file: DeleteFile,
     pub delete_content: DeleteContent,
+    /// The daily sweep of the contents that no record names: the
+    /// retention sweeper queues each day's pass with it.
+    pub sweep_unused_content: SweepUnusedContent,
     erase_owner_files: EraseOwnerFiles,
     changes: Arc<dyn ChangeLog>,
     whereabouts: Whereabouts,
@@ -51,14 +63,23 @@ impl FilesUseCases {
     /// in the server. `changes` reads the records that `files` saves with
     /// each deletion of someone else's file. `blobs` keeps the contents,
     /// wherever `framework` decided. `jobs` queues the module's jobs: the jobs
-    /// module's, in the server.
+    /// module's, in the server. `features` says whether the module's
+    /// features are on: the features module's, in the server. A content that
+    /// no record names is young for `sweep_grace` after the store took it,
+    /// and the daily sweep leaves it until then: longer than an upload can
+    /// take (ADR 0164).
+    // One argument for each port, and the grace period, which `framework`
+    // names.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         authorizer: Arc<dyn Authorizer>,
         files: Arc<dyn FileRepository>,
         changes: Arc<dyn ChangeLog>,
         blobs: Arc<dyn BlobStore>,
         jobs: Arc<dyn Jobs>,
+        features: Arc<dyn FeatureFlags>,
         clock: Arc<dyn Clock>,
+        sweep_grace: TimeDelta,
     ) -> Self {
         Self {
             upload_file: UploadFile::new(
@@ -71,8 +92,16 @@ impl FilesUseCases {
             get_file: GetFile::new(authorizer.clone(), files.clone()),
             download_file: DownloadFile::new(authorizer.clone(), files.clone(), blobs.clone()),
             list_files: ListFiles::new(authorizer.clone(), files.clone()),
-            delete_file: DeleteFile::new(authorizer, files.clone(), jobs.clone(), clock),
+            delete_file: DeleteFile::new(authorizer, files.clone(), jobs.clone(), clock.clone()),
             delete_content: DeleteContent::new(blobs.clone()),
+            sweep_unused_content: SweepUnusedContent::new(
+                files.clone(),
+                blobs.clone(),
+                jobs.clone(),
+                features,
+                clock,
+                sweep_grace,
+            ),
             erase_owner_files: EraseOwnerFiles::new(files.clone(), jobs),
             changes,
             whereabouts: Whereabouts::new(files, blobs),
@@ -113,6 +142,10 @@ impl FilesUseCases {
             (
                 files_domain::jobs::ERASE_OWNER_FILES,
                 Arc::new(self.erase_owner_files.clone()),
+            ),
+            (
+                SWEEP_UNUSED_CONTENT,
+                Arc::new(self.sweep_unused_content.clone()),
             ),
         ]
     }
@@ -167,5 +200,66 @@ mod testing {
     pub async fn stored_content(blobs: &InMemoryBlobStore, file: &File) -> Vec<u8> {
         let content = blobs.get(file.blob_key()).await.unwrap();
         content.expect("a content").collect().await.unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
+    use kernel::{
+        Author, ErasedUser, Job,
+        testing::{FakeAuthorizer, FakeFeatures, FakeJobs},
+    };
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::testing::{clock, stored_file};
+
+    /// The module's own, as `framework` builds it with a store that holds
+    /// nothing, and another one where the files are.
+    #[tokio::test]
+    async fn once_off_what_removes_a_deleted_users_files_fails_in_another_store() {
+        let (files, blobs) = (
+            Arc::new(InMemoryFileRepository::default()),
+            InMemoryBlobStore::default(),
+        );
+        let ada = Uuid::now_v7();
+        let hers = stored_file(&files, &blobs, ada).await;
+        stored_file(&files, &blobs, Uuid::now_v7()).await;
+        let erased = ErasedUser {
+            id: ada,
+            email: "ada@example.com".to_owned(),
+            until: clock().0 + TimeDelta::days(1),
+            deleted_by: Author::System,
+        };
+        let removal = delete_content::removal_of(&hers).unwrap();
+        let (kind, payload) = (removal.kind(), removal.payload());
+        let removal = Job::new(Uuid::now_v7(), kind, payload, 1, clock().0);
+        let module = FilesUseCases::new(
+            Arc::new(FakeAuthorizer::allow_all()),
+            files.clone(),
+            files.clone(),
+            Arc::new(InMemoryBlobStore::default()),
+            Arc::new(FakeJobs::new()),
+            Arc::new(FakeFeatures::off()),
+            Arc::new(clock()),
+            TimeDelta::days(1),
+        );
+        let remove = async |module: &FilesUseCases| {
+            let handlers = module.job_handlers();
+            let handler = handlers.iter().find(|(handles, _)| *handles == kind);
+            handler.expect("one for it").1.handle(&removal).await
+        };
+
+        let off = module.clone().while_off();
+        assert!(off.user_eraser().erase_user(&erased).await.is_err());
+        assert!(remove(&off).await.is_err());
+        let left = files.find_by_id(hers.id()).await.unwrap();
+        assert!(left.is_some(), "its record names the content");
+
+        // On, its settings say where the files are.
+        module.user_eraser().erase_user(&erased).await.unwrap();
+        remove(&module).await.unwrap();
+        assert_eq!(files.find_by_id(hers.id()).await.unwrap(), None);
     }
 }

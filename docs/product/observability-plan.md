@@ -175,6 +175,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `could not queue the removal of the content of a file whose record was not saved; …` | `key`, `error` | [upload_file.rs] |
 | WARN | `kept file content because saving the record had an unknown outcome` | `key` | [upload_file.rs] |
 | WARN | `could not queue the removal of a deleted file's content; …` | `key`, `error` | [delete_file.rs] |
+| WARN | `a deleted file's content is not where this server looks, and no other file is left to tell whether it looks in the right place, while the files module is off: …`, when a `files:DeleteContent` job takes it for removed already ([RB-05](runbook.md#rb-05-handle-dead-jobs)) | `key` | [delete_content.rs] |
 | WARN | `could not remove the parts of an upload that ended halfway; …`, of a file of more than 10 MiB on its way to S3 | `key`, `error` | [s3.rs] |
 | INFO | `user deleted; their data is being erased` | `user.id`, `by` | [delete_user.rs] |
 | WARN | `could not end the sessions of a user being erased before their account goes; …`: the pass goes on, and identity's step, which ends them again, fails the try where it cannot either | `user.id`, `error` | [erase_user_data.rs] |
@@ -197,6 +198,10 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `could not queue the last pass of a deleted user's erasure; …`, on a try of the first pass that queues one though a step failed, when queuing it failed too | `user.id`, `error` | [erase_user_data.rs] |
 | INFO | `deleted rows kept past their retention period`, when a sweep deleted any | how many, for each table: `identity.refresh_tokens`, `identity.one_time_tokens`, `identity.client_secrets`, `identity.connected_apps`, `notifications.notifications`, `jobs.dead_jobs`, `users.erasures`; for a project's module, an event for each kind of row, with `module`, `rows` and `deleted` | [retention.rs] |
 | ERROR | `deleting rows past their retention period failed` | `module`, for a project's also `rows`, `error` (an internal error's cause, else the error), `details` (the error's `Debug`: its kind, code and message, and each cause's message) | [retention.rs] |
+| ERROR | `queuing the next day's sweep of the contents that no file record names failed`, at an hourly sweep: the next one tries again | `error` (an internal error's cause, else the error), `details` (the error's `Debug`) | [retention.rs] |
+| INFO | `the sweep of the contents that no file record names counted the store`, once a day's count has listed the whole store, a page of 1,000 contents for each `files:SweepUnusedContent` job ([ADR 0164](../adr/0164-sweep-the-contents-that-no-file-record-names.md), [ADR 0190](../adr/0190-count-the-whole-store-before-the-sweep-removes-anything.md)). Counts only, never a key | `day`; of the contents that it listed, how many: `listed`, `not_files` (whose key is not a file's id, which it leaves alone), `used` (that a record names), `young` (that no record names, stored less than a day and `APP_REQUEST_TIMEOUT_SECS` ago), `unused` (the others) and `removed`; `removing` (whether `files:SweepUnusedContent` is on, so that a second pass removes the unused ones) | [sweep_unused_content.rs] |
+| INFO | `the sweep of the contents that no file record names went through the store again, and removed those that it may`, once the second pass has, where the count found unused contents and the feature was on | the same, of this pass; `removing` as at its last page | [sweep_unused_content.rs] |
+| WARN | `the sweep of the contents that no file record names removes nothing: …`, in place of the count's line, when it found more unused contents than used ones: the files database may not be the store's ([RB-11](runbook.md#rb-11-sweep-the-contents-that-no-file-names)) | the same as the count's | [sweep_unused_content.rs] |
 | WARN | `the cache failed; …`, when a command gets no answer, until INFO `the cache answers again` | `cache` (its variable), `error` | [cache.rs] |
 | WARN | `the cache refused a command; …`, when the server answers a command with an error, such as an ACL's `NOPERM`, or `OOM` or `MISCONF` for a write, once every 5 s at most for each module's cache, for the identity module's cache server, and for the callers' windows of read-your-writes; the cache is not skipped | `cache` (its variable), `error` (what the server answered) | [cache.rs] |
 | WARN | `a command waited … behind others for the cache, and was not sent; …`, when 256 were under way on its connection for all of 50 ms, for a cached value, or 2 s, for any other command: the server is slow, or is asked for more than it keeps up with; once every 5 s at most for each cache; the cache is not skipped | `cache` (its variable) | [cache.rs] |
@@ -417,6 +422,8 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [upload_file.rs]: ../../modules/files/application/src/upload_file.rs
 [s3.rs]: ../../modules/files/infrastructure/src/s3.rs
 [delete_file.rs]: ../../modules/files/application/src/delete_file.rs
+[delete_content.rs]: ../../modules/files/application/src/delete_content.rs
+[sweep_unused_content.rs]: ../../modules/files/application/src/sweep_unused_content.rs
 [features.rs]: ../../framework/src/features.rs
 [flags.rs]: ../../modules/features/application/src/flags.rs
 [update_feature.rs]: ../../modules/features/application/src/update_feature.rs

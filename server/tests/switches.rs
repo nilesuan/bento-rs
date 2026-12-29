@@ -28,7 +28,7 @@ use std::{
     process::{Child, Command, Output, Stdio},
     sync::{Arc, Mutex, PoisonError},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use database::Database;
@@ -588,6 +588,56 @@ mod binary {
         // Nothing but a build of the modules needs them.
         let (migrated, stderr) = run(&["migrate"], dir.path(), &s3);
         assert!(migrated.status.success(), "{stderr}");
+    }
+
+    /// Nobody could stop its removals: their feature is gone with the module.
+    /// A pass that was queued while both were on only counts.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn the_daily_sweep_of_unused_contents_rests_while_the_files_module_is_off() {
+        let database = new_database("sweep_rests");
+        let dir = tempfile::tempdir().expect("a new directory");
+        let serving = Serving::start(&database, dir.path(), &[("FILES_ENABLED", "true")]);
+        let [ada, admin] = ["ada", "admin"].map(|name| serving.sign_up(name));
+        make_admin(&database, dir.path(), &admin);
+        serving.upload(&ada, r#""of ada's""#);
+        let turn_on = "PUT /api/v1/features/files:SweepUnusedContent";
+        let (status, body) = serving.json(turn_on, Some(&admin), &json!({ "everyone": true }));
+        assert_eq!(status, 200, "{body}");
+        let queued = "SELECT kind FROM jobs.jobs WHERE kind = 'files:SweepUnusedContent'";
+        wait_until("a pass is queued", || first(&database, queued).is_some());
+        serving.stop();
+        // A content that no record names, stored before the last two days.
+        let unused = dir.path().join("data/files").join(NOBODY);
+        let file = fs::File::create(&unused).expect("the file is made");
+        let long_ago = SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60);
+        file.set_modified(long_ago).expect("its time is set");
+
+        // The pass is due at the next midnight.
+        first(
+            &database,
+            "UPDATE jobs.jobs SET run_at = now() RETURNING kind",
+        );
+        let serving = Serving::start(&database, dir.path(), &[]);
+        wait_until("the pass ends, and no other is queued", || {
+            first(&database, queued).is_none()
+        });
+        let lines = serving.stop();
+        let counted = logged(
+            &lines,
+            "the sweep of the contents that no file record names counted the store",
+        );
+        let fields = ["used", "unused", "removing"].map(|name| &counted["fields"][name]);
+        assert_eq!(fields, [&json!(1), &json!(1), &json!(false)]);
+        assert!(unused.exists());
+        // Nothing takes the feature for one that was left out by mistake.
+        let undeclared =
+            "a feature that no module declares is off; list it in its module's FEATURES";
+        assert!(
+            lines
+                .iter()
+                .all(|line| line["fields"]["message"] != undeclared)
+        );
     }
 
     /// Whoever turned the module off may have dropped its settings too.

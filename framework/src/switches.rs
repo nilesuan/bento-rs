@@ -163,7 +163,8 @@ pub(crate) fn turned_on_by(modules: &[&str]) -> String {
 
 /// The features of a module that is off, for the jobs that it still runs:
 /// each is off, whatever its rollout says, which counts again once the module
-/// is on.
+/// is on. The features module knows none of them meanwhile, and would warn of
+/// a mistake each time that one is asked for.
 pub(crate) struct FeaturesOff;
 
 #[async_trait::async_trait]

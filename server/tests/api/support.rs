@@ -14,7 +14,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
     response::Response,
 };
-use files_domain::{BlobKey, BlobStore, Content, Pieces, StoredBlob};
+use files_domain::{BlobKey, BlobStore, Content, Pieces, StoredBlob, jobs::SWEEP_UNUSED_CONTENT};
 use files_infrastructure::InMemoryBlobStore;
 use framework::{
     App, Authentication, ClientIp, Health, InMemory, Modules, RequestCounters, RequestLimits,
@@ -175,9 +175,9 @@ impl EmailSender for MailServer {
     }
 }
 
-/// Where the app's files go: memory, and it counts what is read of them
-/// ([`TestApp::file_bytes_read`]).
-#[derive(Clone, Default)]
+/// Where the app's files go: memory, which takes each content at the app's
+/// time, and it counts what is read of them ([`TestApp::file_bytes_read`]).
+#[derive(Clone)]
 struct CountedBlobs {
     memory: InMemoryBlobStore,
     read: Arc<AtomicUsize>,
@@ -562,7 +562,10 @@ impl TestApp {
     async fn build_with(settings: Settings, http: Http, revoked: Arc<dyn RevokedTokens>) -> Self {
         let mail_server = Arc::new(MailServer::default());
         let clock = Arc::new(TestClock::default());
-        let blobs = CountedBlobs::default();
+        let blobs = CountedBlobs {
+            memory: InMemoryBlobStore::with_clock(clock.clone()),
+            read: Arc::default(),
+        };
         let app_documents = InMemoryAppDocuments::default();
         let orders = Arc::new(InMemoryOrderRepository::default());
         let request_timeout = settings.request_timeout;
@@ -662,6 +665,14 @@ impl TestApp {
     /// How many files' contents are stored.
     pub fn file_contents(&self) -> usize {
         self.blobs.memory.len()
+    }
+
+    /// Stores `content` under `key`, with no file record that names it, as
+    /// an upload that failed may leave it.
+    pub async fn store_content(&self, key: &str, content: &[u8]) {
+        let key = BlobKey::parse(key).expect("a key");
+        let content = Content::from(content.to_vec());
+        self.blobs.memory.put(&key, content).await.expect("stored");
     }
 
     /// How many bytes of files' contents have been read, all in all.
@@ -951,8 +962,10 @@ impl TestApp {
     }
 
     /// Runs the jobs that are due, and any that they queue, as the server's
-    /// worker does. Returns how many tries ran, leaving out those of emails:
-    /// every user who signs up is sent one.
+    /// worker does. Returns how many tries ran, leaving out those of emails,
+    /// since every user who signs up is sent one, and those of the daily
+    /// sweep of unused contents, whose pass each [`sweep`](Self::sweep)
+    /// queues for the next 00:00 UTC.
     pub async fn run_jobs(&self) -> usize {
         let worker = Worker::new(
             &self.modules.jobs,
@@ -967,7 +980,10 @@ impl TestApp {
             if tries.is_empty() {
                 return ran;
             }
-            ran += tries.iter().filter(|kind| **kind != SEND_EMAIL).count();
+            ran += tries
+                .iter()
+                .filter(|kind| ![SEND_EMAIL, SWEEP_UNUSED_CONTENT].contains(kind))
+                .count();
         }
     }
 
