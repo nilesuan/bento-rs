@@ -6,6 +6,12 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
 ## [Unreleased]
 
+### Added
+
+- **A pull request from a fork gets the checks of a push** (#408, [ADR 0210](docs/adr/0210-report-the-checks-of-a-push-on-a-forks-pull-request.md)): `main` requires twelve checks that start on a push, and a push to a fork starts nothing here. So such a pull request waited until the maintainer had pushed its commits to a branch of this repository, where its own workflows run with this repository's secrets. Now `fork.yml` runs the twelve on the pull request itself, with a token that can only read and no secret, and reports each under the name that the ruleset requires. It still cannot merge, since the ruleset also requires CodeQL's result, which code scanning's default setup does not give for a fork ([KI-85](docs/product/known-issues.md#known-issues)).
+
+  A project made from an earlier commit copies `.github/workflows/fork.yml`, the output `jobs` under `workflow_call:` in `commit.yml` and `secrets.yml`, and `forks.rs`, `selector.rs` and `workflows/mod.rs` from `xtask/tests/`. It lists each job that it has added to `commit.yml` in `fork.yml` too, and its ruleset stays as it is.
+
 ### Changed
 
 - **The image says which user it runs as** (#489): the `Dockerfile` sets `USER 65532:65532` in its last stage, the user that its base, distroless's `nonroot`, already gave it. So the image stays non-root if its base changes, and a check that reads the `Dockerfile` alone, such as Semgrep's `missing-user-entrypoint`, sees it. A deployment changes nothing: the image runs as the same user.

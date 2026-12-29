@@ -28,7 +28,7 @@ This repository is AI-first: coding agents write most of its changes. The same r
    ```
 4. Add an entry to the Unreleased section of [CHANGELOG.md](CHANGELOG.md) for a notable change. A fix says what a project built on Bento must change to get it.
 5. Open a pull request with the template and link the issue.
-6. CI must be green. On a pull request, it checks the packages your change can affect, and builds the image when the binary can change ([testing](docs/testing.md#what-ci-runs)). A push to `main` checks everything. On a pull request from a fork, most checks wait until the maintainer has read the change and runs them, so a check that waits is nothing you did wrong.
+6. CI must be green. On a pull request, it checks the packages your change can affect, and builds the image when the binary can change ([testing](docs/testing.md#what-ci-runs)). A push to `main` checks everything. A pull request from a fork gets the same checks. GitHub may hold them until the maintainer lets them run, and CodeQL's does not come there yet ([KI-85](docs/product/known-issues.md#known-issues)), so a check that waits is nothing you did wrong. Twelve of them show twice: `Format and lint`, for one, says how it ended, and `Commit checks / Format and lint` has its log.
 7. Every pull request is reviewed before it merges, whoever wrote it. In this repository, coding agents have reviewed and merged since 2026-12-23, as the maintainer decided. The reviewer has not seen the reasoning behind the change, and reads it at its final commit. The change merges once every required check has passed.
 
 ## Work in more than one checkout
