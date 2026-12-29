@@ -18,7 +18,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 
-use crate::{Actor, AppError};
+use crate::{Actor, AppError, Job};
 
 /// A feature that can be turned on and off while the server runs, named
 /// `<module>:<Feature>` like an action: `orders:Reorder`. Its module
@@ -147,15 +147,15 @@ pub trait FeatureFlags: Send + Sync {
         }
     }
 
-    /// Whether the job of such work is to do it. If the feature was turned
-    /// off since, the work is dropped, which this logs: the job ends, and
-    /// does nothing. Turned on again, the feature does not bring it back.
+    /// Whether `job`, which does such work, is to do it. If the feature was
+    /// turned off since, the work is dropped, which this logs: the job ends,
+    /// and does nothing. Turned on again, the feature does not bring it back.
     ///
     /// ```
-    /// # use kernel::{Actor, AppError, Feature, FeatureFlags};
+    /// # use kernel::{Actor, AppError, Feature, FeatureFlags, Job};
     /// # const SLACK: Feature = Feature::new("notifications:Slack", "Send alerts to Slack.");
-    /// # async fn handle(features: &dyn FeatureFlags) -> Result<(), AppError> {
-    /// if !features.still_on(&Actor::system(), SLACK).await? {
+    /// # async fn handle(features: &dyn FeatureFlags, job: &Job) -> Result<(), AppError> {
+    /// if !features.still_on(&Actor::system(), SLACK, job).await? {
     ///     return Ok(());
     /// }
     /// # Ok(())
@@ -163,12 +163,15 @@ pub trait FeatureFlags: Send + Sync {
     /// ```
     ///
     /// When it cannot tell, the job fails, as for any other fault, and is
-    /// tried again.
-    async fn still_on(&self, actor: &Actor, feature: Feature) -> Result<bool, AppError> {
+    /// tried again. Where the feature's whole module is off in this process,
+    /// another may have it on, so the job is put off, for up to a day after
+    /// it was queued.
+    async fn still_on(&self, actor: &Actor, feature: Feature, job: &Job) -> Result<bool, AppError> {
         let on = self.check(actor, feature).await?;
         if !on {
             tracing::info!(
                 feature = feature.name(),
+                queued_at = %job.enqueued_at(),
                 "the feature is off by the turn of this work, which is dropped"
             );
         }
@@ -206,7 +209,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::ErrorKind;
+    use crate::{Clock as _, ErrorKind, JobKind, SystemClock};
 
     const REORDER: Feature = Feature::new("orders:Reorder", "Place an order again.");
 
@@ -256,7 +259,9 @@ mod tests {
         assert!(!flags.may_be_on(&Actor::system(), REORDER).await);
         assert!(flags.may_be_on(&nobody_can_tell, REORDER).await);
 
-        let still_on = async |actor| flags.still_on(&actor, REORDER).await;
+        let announce = JobKind::new("orders:Announce");
+        let job = Job::new(Uuid::now_v7(), announce, "{}", 1, SystemClock.now());
+        let still_on = async |actor| flags.still_on(&actor, REORDER, &job).await;
         assert!(still_on(Actor::user(ada)).await.unwrap());
         assert!(!still_on(Actor::system()).await.unwrap(), "dropped");
         let err = still_on(nobody_can_tell).await.unwrap_err();

@@ -451,6 +451,8 @@ A [job](#background-jobs) may run long after the request that queued it, and an 
 
 Both are built on `check`, which answers as `is_on` does, but fails when it cannot tell. The [guide](guides/run-work-in-the-background.md#work-behind-a-feature) has the code.
 
+A process that has the feature's whole module [off](#switches) queues no such work, but may be given some: servers that restart one after another, to turn a module on again, take jobs from one queue. It puts such a job off, for a server that has the module on, until a day after the job was queued. Then it drops it.
+
 ## Notifications
 
 The notifications module offers `notifications_contracts::Notifier`, which other modules reach through a bridge (identity's `EmailOutbox`, or a project's own port, with `host.notifier`). Sending does not talk to a mail server: it adds a row to the module's outbox (`notifications.notifications`), and queues a [job](#background-jobs), `notifications:SendEmail`, that names the row and holds nothing else. A free worker runs it within about a second ([ADR 0103](adr/0103-send-email-through-jobs.md)):

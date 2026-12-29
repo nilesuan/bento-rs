@@ -9,7 +9,8 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context as _, bail, ensure};
-use kernel::{Actor, AppError, ErasedUser, Feature, FeatureFlags, UserEraser};
+use jobs_domain::{UNKNOWN_KIND_PATIENCE, pass_over_delay};
+use kernel::{Actor, AppError, Clock, ErasedUser, Feature, FeatureFlags, Job, UserEraser};
 use platform::{
     database::{self, Database},
     resources::Resources,
@@ -165,7 +166,15 @@ pub(crate) fn turned_on_by(modules: &[&str]) -> String {
 /// each is off, whatever its rollout says, which counts again once the module
 /// is on. The features module knows none of them meanwhile, and would warn of
 /// a mistake each time that one is asked for.
-pub(crate) struct FeaturesOff;
+pub(crate) struct FeaturesOff {
+    clock: Arc<dyn Clock>,
+}
+
+impl FeaturesOff {
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self { clock }
+    }
+}
 
 #[async_trait::async_trait]
 impl FeatureFlags for FeaturesOff {
@@ -178,6 +187,30 @@ impl FeatureFlags for FeaturesOff {
     }
 
     async fn check(&self, _: &Actor, _: Feature) -> Result<bool, AppError> {
+        Ok(false)
+    }
+
+    /// Only a process that has the module on queues work for its features.
+    /// So work that was queued a moment ago shows that one had it on then,
+    /// and may still, as while servers restart one after another to turn it
+    /// on again. This one has no say in what that one began: it leaves the
+    /// job to it for a day, as it does those of a module that it does not
+    /// have at all.
+    async fn still_on(&self, _: &Actor, feature: Feature, job: &Job) -> Result<bool, AppError> {
+        let waited = self.clock.now() - job.enqueued_at();
+        if waited < UNKNOWN_KIND_PATIENCE {
+            return Err(AppError::too_many_requests(
+                "feature.module_off",
+                format!("the module of {feature} is off here, and may be on in another process"),
+                pass_over_delay(waited).to_std().unwrap_or_default(),
+            ));
+        }
+        tracing::info!(
+            feature = feature.name(),
+            queued_at = %job.enqueued_at(),
+            "the feature's module is off, and no process that has it on took this work in a day: \
+             it is dropped"
+        );
         Ok(false)
     }
 }
@@ -215,12 +248,15 @@ impl UserEraser for NotBuilt {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{path::Path, time::Duration};
 
+    use files_domain::features::SWEEP_UNUSED_CONTENT;
     use files_infrastructure::MIGRATOR;
+    use kernel::{JobKind, SystemClock, TimeDelta};
     use platform::resources::Opening;
     use sqlx::migrate::Migrator;
     use utoipa_axum::router::OpenApiRouter;
+    use uuid::Uuid;
 
     use super::*;
     use crate::{
@@ -250,12 +286,33 @@ mod tests {
     /// The jobs that it left still run, and ask for them.
     #[tokio::test]
     async fn the_features_of_a_module_that_is_off_are_off() {
-        let sweep = files_domain::features::SWEEP_UNUSED_CONTENT;
+        let flags = FeaturesOff::new(Arc::new(SystemClock));
         let system = Actor::system();
 
-        assert!(!FeaturesOff.is_on(&system, sweep).await);
-        assert!(!FeaturesOff.is_on_for_anyone(sweep).await);
-        assert!(!FeaturesOff.check(&system, sweep).await.unwrap());
+        assert!(!flags.is_on(&system, SWEEP_UNUSED_CONTENT).await);
+        assert!(!flags.is_on_for_anyone(SWEEP_UNUSED_CONTENT).await);
+        assert!(!flags.check(&system, SWEEP_UNUSED_CONTENT).await.unwrap());
+        assert!(!flags.may_be_on(&system, SWEEP_UNUSED_CONTENT).await);
+    }
+
+    /// A process that has the module on queued it, and may still run.
+    #[tokio::test]
+    async fn work_for_a_feature_of_a_module_that_is_off_is_left_to_others_for_a_day() {
+        let flags = FeaturesOff::new(Arc::new(SystemClock));
+        let still_on = async |waited| {
+            let queued_at = SystemClock.now() - waited;
+            let kind = JobKind::new("files:RemoveUnused");
+            let job = Job::new(Uuid::now_v7(), kind, "{}", 1, queued_at);
+            let system = Actor::system();
+            flags.still_on(&system, SWEEP_UNUSED_CONTENT, &job).await
+        };
+
+        for (waited, seconds) in [(TimeDelta::zero(), 15), (TimeDelta::hours(23), 300)] {
+            let err = still_on(waited).await.unwrap_err();
+            assert_eq!(err.code(), "feature.module_off");
+            assert_eq!(err.retry_after(), Some(Duration::from_secs(seconds)));
+        }
+        assert!(!still_on(TimeDelta::hours(24)).await.unwrap(), "dropped");
     }
 
     /// Nothing answers at the database, so none of them asks it.

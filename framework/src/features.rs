@@ -73,7 +73,7 @@ impl FeatureFlags for CountedFlags {
 
 #[cfg(test)]
 mod tests {
-    use kernel::{ErrorKind, testing::FakeFeatures};
+    use kernel::{Clock as _, ErrorKind, Job, JobKind, SystemClock, testing::FakeFeatures};
     use opentelemetry::metrics::MeterProvider as _;
     use opentelemetry_sdk::metrics::{
         InMemoryMetricExporter, SdkMeterProvider,
@@ -106,7 +106,10 @@ mod tests {
         assert!(!flags.is_on_for_anyone(REFUNDS).await);
         // By work that is queued, and then by its job.
         assert!(!flags.may_be_on(&other, REFUNDS).await);
-        assert!(flags.still_on(&Actor::user(ada), REORDER).await.unwrap());
+        let announce = JobKind::new("orders:Announce");
+        let job = Job::new(Uuid::now_v7(), announce, "{}", 1, SystemClock.now());
+        let still_on = flags.still_on(&Actor::user(ada), REORDER, &job).await;
+        assert!(still_on.unwrap());
         // One that nobody can answer.
         let unreadable = CountedFlags::with_meter(
             Arc::new(FakeFeatures::unreadable()),

@@ -4,6 +4,7 @@
 - Date: 2026-12-29
 - Amends [0013](0013-feature-flags.md): a feature's declaration can say that its flag stays, and that it is on for everyone or for no one; and the port gets a question that fails when it cannot tell, for work that waits in a queue
 - Amends [0164](0164-sweep-the-contents-that-no-file-record-names.md) and [0190](0190-count-the-whole-store-before-the-sweep-removes-anything.md): the declaration of `files:SweepUnusedContent` says both, so a rollout of it to some users is refused; and a page of the sweep that cannot tell whether it is on fails and is tried again, where it went on as if the feature were off
+- Amends [0170](0170-turn-apis-and-modules-on-with-switches.md): a process that has a module off still runs its jobs, but leaves one that waits for a feature of the module, for a day, to a process that has the module on
 
 ## Context
 
@@ -59,6 +60,7 @@ It asks for its feature twice, when it is queued and when its turn comes:
 - **Both ask for the same actor**: the system, for a feature that is all or nothing, or else the person whom the work is for, whose id the job carries. A rollout to some users never includes the system.
 - **The port gets `check`**, which answers as `is_on` does and fails when it cannot tell. `may_be_on` and `still_on` are built on it, and come with the port. A request goes on asking `is_on` or `require`, for which a flag that cannot be read is off.
 - **Each page of the sweep asks `check`**: one that cannot tell is tried again, from where it began.
+- **A process that has the whole module off starts nothing for its features, and drops nothing that another has just begun.** It still runs the jobs of a module that ran before ([ADR 0170](0170-turn-apis-and-modules-on-with-switches.md)), and each feature of the module is off there, whatever its rollout says. But another process may have the module on: servers that restart one after another, to turn it on again, take jobs from one queue. So there `still_on`, which is given the job for this, puts it off until a day after it was queued. That is as long as a worker leaves a job whose kind it does not know ([ADR 0040](0040-leave-a-newer-releases-jobs-and-built-ins.md)). Then the job is dropped, with a line in the log.
 
 ## Consequences
 

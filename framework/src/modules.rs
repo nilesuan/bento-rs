@@ -827,7 +827,7 @@ impl Program {
             if off.is_on(module) {
                 features.flags.clone()
             } else {
-                Arc::new(FeaturesOff)
+                Arc::new(FeaturesOff::new(clock.clone()))
             }
         };
 

@@ -7,6 +7,7 @@
 - Amends [0134](0134-plug-modules-in-through-one-trait.md): a project that stores no files leaves the files module off, where it had to take it out of `framework`; and a module's `Manifest` says when the module runs
 - Amends [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md): `/graphql` is there only once GraphQL is turned on, and `serve` refuses GraphiQL and introspection without it
 - Amends [0078](0078-describe-the-rest-api-with-a-generated-openapi-document.md): `GET /api/openapi.json` describes what is on, where `server/openapi.json` describes every module
+- Amended by [0171](0171-keep-the-flag-of-an-optional-part.md): a process that has a module off leaves a job that waits for one of its features, for a day, to a process that has the module on
 
 ## Context
 

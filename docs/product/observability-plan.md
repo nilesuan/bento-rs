@@ -219,7 +219,8 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that counts requests was not checked: …`, once as `serve` starts, once a limit on requests is on, unless an identity provider keeps the accounts | `cache` (its variable), `error` | [rate_limits.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
 | WARN | `nothing can tell whether the feature is on, so work for it is queued, …`, as a use case queues work for a feature whose rollout cannot be read | `feature`, `error` | [kernel's features.rs] |
-| INFO | `the feature is off by the turn of this work, which is dropped`, as a job finds that the feature it was queued for is off | `feature` | [kernel's features.rs] |
+| INFO | `the feature is off by the turn of this work, which is dropped`, as a job finds that the feature it was queued for is off | `feature`, `queued_at` | [kernel's features.rs] |
+| INFO | `the feature's module is off, and no process that has it on took this work in a day: it is dropped`, of a job that was queued for a feature of a module that is now off | `feature`, `queued_at` | [switches.rs] |
 | WARN | `a feature that no module declares is off; …`, each time a use case or a job asks for it | `feature` | [flags.rs] |
 | INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
 | WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |
@@ -427,6 +428,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [delete_content.rs]: ../../modules/files/application/src/delete_content.rs
 [sweep_unused_content.rs]: ../../modules/files/application/src/sweep_unused_content.rs
 [features.rs]: ../../framework/src/features.rs
+[switches.rs]: ../../framework/src/switches.rs
 [flags.rs]: ../../modules/features/application/src/flags.rs
 [kernel's features.rs]: ../../shared/kernel/src/features.rs
 [update_feature.rs]: ../../modules/features/application/src/update_feature.rs

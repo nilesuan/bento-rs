@@ -3,6 +3,7 @@
 
 use std::{
     io,
+    num::NonZeroU32,
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU32, Ordering},
@@ -14,7 +15,7 @@ use axum::{
     extract::State,
     http::{Method, StatusCode},
 };
-use framework::{Host, Manifest, Module, NoFields, Parts};
+use framework::{Host, Manifest, Module, NoFields, Off, Parts, Worker};
 use kernel::{
     Actor, AppError, Feature, FeatureFlags, Job, JobHandler, JobKind, Jobs, NewJob, TimeDelta,
     testing::TracedErrors,
@@ -23,7 +24,7 @@ use serde_json::json;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use web::ApiResult;
 
-use crate::app::{a_program, start};
+use crate::app::{Running, User, a_program, start, start_without};
 
 /// The system rings, so it is for everyone or for no one.
 const RINGING: Feature = Feature::new("door:Ringing", "Ring the bell when someone comes in.")
@@ -83,13 +84,27 @@ async fn come_in(State(bell): State<Arc<Bell>>) -> ApiResult<StatusCode> {
 
 #[async_trait]
 impl JobHandler for Bell {
-    async fn handle(&self, _: &Job) -> Result<(), AppError> {
-        if !self.features.still_on(&Actor::system(), RINGING).await? {
+    async fn handle(&self, job: &Job) -> Result<(), AppError> {
+        let system = Actor::system();
+        if !self.features.still_on(&system, RINGING, job).await? {
             return Ok(());
         }
         self.rung.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+}
+
+async fn someone_comes_in(app: &Running) {
+    let answer = app.send(Method::POST, "/api/v1/door", None, None).await;
+    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.body);
+}
+
+/// Turns the bell on or off.
+async fn turn(app: &Running, admin: &User, on: bool) {
+    let feature = "/api/v1/features/door:Ringing";
+    let everyone = Some(json!({ "everyone": on }));
+    let set = app.send(Method::PUT, feature, Some(admin), everyone).await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.body);
 }
 
 /// The lines that this thread logs.
@@ -115,27 +130,17 @@ async fn work_behind_a_feature_is_queued_while_it_is_on_and_dropped_once_it_is_o
     let rung = || rung.load(Ordering::SeqCst);
     let app = start(&a_program().module(door).build()).await;
     let admin = app.admin().await;
-    let someone_comes_in = async || {
-        let answer = app.send(Method::POST, "/api/v1/door", None, None).await;
-        assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.body);
-    };
-    let turn = async |on: bool| {
-        let feature = "/api/v1/features/door:Ringing";
-        let everyone = Some(json!({ "everyone": on }));
-        let set = app.send(Method::PUT, feature, Some(&admin), everyone).await;
-        assert_eq!(set.status, StatusCode::OK, "{}", set.body);
-    };
 
-    someone_comes_in().await;
-    turn(true).await;
+    someone_comes_in(&app).await;
+    turn(&app, &admin, true).await;
     app.run_jobs().await;
     assert_eq!(rung(), 0, "nothing was queued while it was off");
-    someone_comes_in().await;
+    someone_comes_in(&app).await;
     app.run_jobs().await;
     assert_eq!(rung(), 1);
 
-    someone_comes_in().await;
-    turn(false).await;
+    someone_comes_in(&app).await;
+    turn(&app, &admin, false).await;
     // The test binary's own subscriber first, as in `framework`'s `logged`.
     drop(TracedErrors::start());
     let log = Log::default();
@@ -153,10 +158,35 @@ async fn work_behind_a_feature_is_queued_while_it_is_on_and_dropped_once_it_is_o
     assert_eq!(dead["items"], json!([]));
 
     // Turned on again, the feature does not bring it back.
-    turn(true).await;
+    turn(&app, &admin, true).await;
     for _ in 0..RING.max_attempts() {
         app.run_jobs().await;
         app.advance(TimeDelta::hours(3));
     }
     assert_eq!(rung(), 1);
+}
+
+/// As while servers restart one after another, to turn the module on again.
+#[tokio::test]
+async fn a_worker_that_has_the_module_off_leaves_its_work_to_one_that_has_it_on() {
+    let door = Door::default();
+    let rung = door.rung.clone();
+    let program = a_program().module(door).build();
+    let restarted = start(&program).await;
+    let not_yet = start_without(&program, "door", Off::RanBefore).await;
+    let admin = restarted.admin().await;
+    turn(&restarted, &admin, true).await;
+    restarted.run_jobs().await;
+    someone_comes_in(&restarted).await;
+
+    // Both take jobs from one queue, and the wrong one is first.
+    let handlers = not_yet.modules.job_handlers.clone();
+    let first = Worker::new(&restarted.modules.jobs, handlers, NonZeroU32::MIN);
+    restarted.modules.queue.settled().await;
+    assert_eq!(first.run_due().await, [RING]);
+    assert_eq!(rung.load(Ordering::SeqCst), 0);
+    restarted.advance(TimeDelta::seconds(15));
+    restarted.run_jobs().await;
+
+    assert_eq!(rung.load(Ordering::SeqCst), 1);
 }
