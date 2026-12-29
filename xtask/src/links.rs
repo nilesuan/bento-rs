@@ -24,6 +24,10 @@
 //! `https://…`, `//…` or `mailto:…`; and an anchor on a file that is not
 //! Markdown, such as a line's, `#L10`.
 //!
+//! It leaves the links of the files that `cargo bento new` writes into a new
+//! project, in `cargo-bento/template/`: they start at that project's root,
+//! and its own checks check them there.
+//!
 //! Where git cannot list the files, as in a copy of the tree without its
 //! `.git`, the check reads every file of the working tree but what git and
 //! the build write, what people upload, and other checkouts.
@@ -37,7 +41,10 @@ use std::{
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
-use crate::{affected::one_line, agents::skipped};
+use crate::{
+    affected::one_line,
+    agents::{NEW_PROJECT, skipped},
+};
 
 /// What GitHub adds to CommonMark that changes which links and headings a
 /// file has. Not its formulas, `$…$`: a link in one is checked.
@@ -161,11 +168,11 @@ fn problems(
         pages: HashMap::new(),
         unreadable: Vec::new(),
     };
+    let new_project = format!("{folder}{NEW_PROJECT}/");
     let mut found = Vec::new();
-    for file in files
-        .iter()
-        .filter(|file| file.starts_with(folder) && is_markdown(file))
-    {
+    for file in files.iter().filter(|file| {
+        file.starts_with(folder) && !file.starts_with(&new_project) && is_markdown(file)
+    }) {
         let links = match repository.page(file) {
             Some(page) => mem::take(&mut page.links),
             None => continue,
@@ -1241,6 +1248,38 @@ See <a href=b.md>B</a> and `<a href=\"in-code.md\">`.
             found[1].starts_with("Could not read ") && found[1].contains("latin-1.md: "),
             "{found:#?}"
         );
+    }
+
+    /// Its files may link to those that the project alone has.
+    #[test]
+    fn a_new_projects_files_are_checked_in_the_project() {
+        let guide = "[The API](../server/README.md)\n";
+        let files = [
+            ("cargo-bento/template/docs/guide.md", guide),
+            ("cargo-bento/template.md", guide),
+            (
+                "README.md",
+                "[A new project's](cargo-bento/template/docs/guide.md#none)\n",
+            ),
+        ];
+        let found = checked(&files, &[]);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(
+            found[0].starts_with("README.md:1: `cargo-bento/template/docs/guide.md#none` names"),
+            "a link to one is checked: {found:#?}"
+        );
+        assert!(
+            found[1].starts_with("cargo-bento/template.md:1: `../server/README.md` names"),
+            "{found:#?}"
+        );
+
+        // From the repository's root, which holds the workspace in a folder.
+        let fixture = crate::Fixture::new();
+        fixture.write("api/cargo-bento/template/README.md", "[Gone](gone.md)\n");
+        fixture.write("api/README.md", "[Gone](gone.md)\n");
+        crate::affected::git(&fixture.0, &["init", "-q"]).expect("git runs");
+        let found = one(check(&fixture.0.join("api")));
+        assert!(found.starts_with("api/README.md:1: "), "{found}");
     }
 
     #[test]

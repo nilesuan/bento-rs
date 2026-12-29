@@ -1,15 +1,26 @@
-//! Repository automation, run as `cargo xtask <command>` (see `main.rs`).
+//! What `cargo xtask <command>` runs: the checks of a workspace's
+//! architecture, migrations and proofs, and the commands that write a module,
+//! a use case or a migration.
+//!
+//! The workspace is Bento's own repository, or that of a project built on
+//! Bento, which takes these checks as a package, as it takes the framework
+//! ([ADR 0200](../../docs/adr/0200-give-a-project-the-checks-as-a-package.md)).
+//! Its `xtask` is a package of two files: a program whose `main` calls
+//! [`main()`], and a test that calls [`architecture::check`] with
+//! [`workspace_root`], so that `cargo test` runs the checks too.
 
-// xtask reads only the repository's own files, on a developer's machine
-// or in CI, and serves no request: a panic here fails the check that
-// ran it, and nothing else (ADR 0063).
+// The checks read only the repository's own files, on a developer's machine
+// or in CI, and serve no request: a panic here fails the check that ran it,
+// and nothing else (ADR 0063).
 #![allow(clippy::indexing_slicing, clippy::string_slice)]
 
 pub mod affected;
 pub mod agents;
 pub mod architecture;
 pub mod authorization;
+mod commands;
 pub mod dependencies;
+mod documents;
 pub mod fuzzing;
 pub mod generate;
 pub mod integrations;
@@ -21,24 +32,36 @@ pub mod new_module;
 pub mod new_use_case;
 pub mod prove;
 pub mod rename;
+mod templates;
 pub mod tools;
 pub mod workflows;
+
+pub use commands::main;
 
 use std::{
     path::{Path, PathBuf},
     process::Command,
 };
 
-/// The workspace root: the parent of this crate's directory.
+/// The workspace root: the parent of `xtask/`, the folder of the package
+/// that runs these checks.
 ///
-/// Cargo names that directory to what `cargo run` and `cargo test` start.
-/// The one that xtask was compiled in may be another checkout's: where
-/// several share a build folder, Cargo runs the xtask that one of them built
-/// for them all. So it only serves an xtask that Cargo did not start.
+/// Cargo names that folder to what `cargo run` and `cargo test` start. The
+/// one that the checks were compiled in is no answer. It may be another
+/// checkout's: where several share a build folder, Cargo runs the xtask that
+/// one of them built for them all. And to a project that takes the checks as
+/// a package, it is where Cargo keeps them. So an xtask that Cargo did not
+/// start works on the workspace that it is run in.
 pub fn workspace_root() -> PathBuf {
-    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
-    manifest_dir.parent().unwrap_or(&manifest_dir).to_path_buf()
+    if let Some(package) = std::env::var_os("CARGO_MANIFEST_DIR") {
+        let package = PathBuf::from(package);
+        return package.parent().unwrap_or(&package).to_path_buf();
+    }
+    let here = std::env::current_dir().unwrap_or_default();
+    here.ancestors()
+        .find(|folder| folder.join("xtask/Cargo.toml").is_file())
+        .unwrap_or(&here)
+        .to_path_buf()
 }
 
 /// Cargo, to run in `root`, without what it says of xtask's own package to

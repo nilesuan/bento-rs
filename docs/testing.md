@@ -22,6 +22,7 @@
 | Architecture | `xtask/tests/architecture.rs` | the dependency rule, the migration layout, the AGENTS.md files, and that each job's and step's `uses:` names its action, reusable workflow or `docker://` image by commit or digest, or a path in the repository, but not the images that `container:`, `services:` or a script start, nor what a step's local action runs ([ADR 0075](adr/0075-check-that-workflows-pin-what-they-run.md), [ADR 0081](adr/0081-pass-a-local-step-action-until-the-repository-has-one.md)), and that each step that runs ClusterFuzzLite's images gets no token where it may fuzz a pull request's code ([ADR 0141](adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md)), and ends its listing of the repository's artifacts at the last page ([ADR 0095](adr/0095-end-clusterfuzzlites-listing-of-artifacts-at-the-last-page.md)), and that each step that runs `taiki-e/install-action` sets `fallback: none`, so that it installs only a release whose hash the action's manifest holds ([ADR 0156](adr/0156-let-install-action-fall-back-to-nothing.md)) | nothing |
 | Migrations | `xtask/tests/migrations.rs`, and `cargo xtask migrations` for a branch | each migration follows the [rules](guides/change-the-database-schema.md#the-check); a branch changes no merged migration, and deletes one only with its whole module. A rules check, not a proof: it accepts any `-- safe:` reason as written, so review still decides whether the running release keeps working | nothing |
 | Generated code | `xtask/src/generate.rs`, `xtask/src/new_module.rs`, `xtask/src/new_use_case.rs` | what `cargo xtask new-module` and `new-use-case` write, on a copy of this workspace, has a place in each file that it changes, and breaks no rule. Only CI's [last step](#what-ci-runs) of Tests without services compiles it, and runs its tests | nothing |
+| The checks in a project | `xtask/tests/project.rs` | the checks and the generators, in a project laid out from this repository's files that takes Bento's packages from outside its workspace, with the example module and without: it passes, a crate that names a package that it may not is refused, and so is a use case that asks nobody, and what the generators write passes too. It compiles nothing ([ADR 0200](adr/0200-give-a-project-the-checks-as-a-package.md)) | nothing |
 
 Test each behaviour at the lowest level that can show it. A validation rule, or what a policy allows, is a domain test. "A caller who may not read an order gets its 404" is a use-case test, with actors built by hand (`Actor::user(id)`) and a fake authorizer. "Sign-up with a taken email is a 409 with code `users.email_taken`" is an API test.
 
@@ -154,23 +155,23 @@ A pull request into another branch, such as one stacked on another pull request,
 | A change to | Each push checks | A pull request adds the integration tests of | Image and minimum Rust version, on a pull request |
 | --- | --- | --- | --- |
 | What xtask is built from: `xtask/`, the root `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`, `.gitattributes` or a committed `target/` ([ADR 0141](adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md)) | Everything | Every integration | Checked |
-| A module's domain, such as `modules/users/domain/src/` | That crate, the crates built from it, `framework` if it wires the module, `server` and `xtask` | The integrations whose tests are built from it: the users module's Postgres tests | Skipped |
+| A module's domain, such as `modules/users/domain/src/` | That crate, the crates built from it, `framework` if it wires the module, `server` and `checks` | The integrations whose tests are built from it: the users module's Postgres tests | Skipped |
 | A use case, such as `modules/users/application/src/` | The same | None: no test that needs a service is built from it | Skipped |
 | An adapter named after its integration, such as `modules/jobs/infrastructure/src/rabbitmq.rs`, or a module's migrations | The same | That integration alone, in the crates the change reaches: RabbitMQ's tests in `jobs-infrastructure` | Skipped |
-| A crate's tests, such as `modules/users/infrastructure/tests/` | That crate and `xtask` | The integrations whose ignore reasons those files hold. A file that holds none, such as a helper, calls for its crate's, and for those of each test binary that declares it: the binary's, for a helper of its tests | Skipped |
-| A crate's fuzz targets, such as `modules/users/domain/fuzz/` | That crate and `xtask` | As for its tests | Skipped |
+| A crate's tests, such as `modules/users/infrastructure/tests/` | That crate and `checks` | The integrations whose ignore reasons those files hold. A file that holds none, such as a helper, calls for its crate's, and for those of each test binary that declares it: the binary's, for a helper of its tests | Skipped |
+| A crate's fuzz targets, such as `modules/users/domain/fuzz/` | That crate and `checks` | As for its tests | Skipped |
 | ClusterFuzzLite's settings, `.clusterfuzzlite/` | Nothing | None | Skipped |
 | A crate's `Cargo.toml` | As for its code | As for its code | Checked |
-| A shared crate, such as `shared/kernel/` | Every crate built from it, `framework`, `server` and `xtask` | The integrations whose tests are built from it, which for `kernel` is every adapter's. A file that an integration lists calls for it, and, in its crate, for each integration whose tests it holds, but for no other: `shared/platform/src/cache.rs` for Redis's, and `shared/platform/src/resources.rs` for the binary's, and for Postgres's and Redis's in `platform` | Skipped |
-| `framework`'s code, but its bridges, or `server`'s | `framework` if it is its own, `server` and `xtask` | The binary | Skipped |
+| A shared crate, such as `shared/kernel/` | Every crate built from it, `framework`, `server` and `checks` | The integrations whose tests are built from it, which for `kernel` is every adapter's. A file that an integration lists calls for it, and, in its crate, for each integration whose tests it holds, but for no other: `shared/platform/src/cache.rs` for Redis's, and `shared/platform/src/resources.rs` for the binary's, and for Postgres's and Redis's in `platform` | Skipped |
+| `framework`'s code, but its bridges, or `server`'s | `framework` if it is its own, `server` and `checks` | The binary | Skipped |
 | `docker-compose.yml`, or a file of `docker/` that no integration lists | Nothing | Every integration, in every crate | Skipped |
 | `clippy.toml`, `rustfmt.toml`, `deny.toml` or a workflow | Everything | Every integration | Checked |
 | The `Dockerfile`, `.dockerignore`, or the scan's settings, `.github/grype.yaml` | Nothing | None | The image alone |
-| An `AGENTS.md` or `CLAUDE.md`, in any folder | `xtask`, whose architecture test checks them | None | Skipped |
-| Another Markdown file outside every crate, such as the docs | `xtask`, whose architecture test checks its links | None | Skipped |
+| An `AGENTS.md` or `CLAUDE.md`, in any folder | `checks`, whose architecture test checks them | None | Skipped |
+| Another Markdown file outside every crate, such as the docs | `checks`, whose architecture test checks its links | None | Skipped |
 | Any other file outside every crate, such as `.env.example` | Nothing | None | Skipped |
 
-`server` links every module, those of Bento's through `framework`, so it is checked whenever any module changes, and so is `xtask`, whose architecture test reads every crate's manifest. The Migrations job checks every migration of the branch against where it left the default branch, whenever a package is affected ([guide](guides/change-the-database-schema.md#the-check)).
+`server` links every module, those of Bento's through `framework`, so it is checked whenever any module changes, and so is `checks`, the crate in `xtask/`, whose architecture test reads every crate's manifest. The Migrations job checks every migration of the branch against where it left the default branch, whenever a package is affected ([guide](guides/change-the-database-schema.md#the-check)).
 
 **Integrations.** An integration is a service that tests need. There are six: `postgres`, `s3`, `sqs`, `rabbitmq`, `redis`, and `binary`, the binary's own tests, which start `bento` against Postgres. [`xtask/src/integrations.rs`](../xtask/src/integrations.rs) lists, for each, its services in `docker-compose.yml`, how the `#[ignore]` reason of each of its tests starts, and the files that hold its code alone, such as its adapters and its migrations; `cargo xtask integrations` prints them. A change to one of those files calls for that integration's tests, and, in the file's crate, for those of each integration whose tests the file holds, but for no other's ([ADR 0160](adr/0160-run-the-tests-that-a-listed-file-holds.md)): `platform`'s resources, which the binary lists, hold Postgres's and Redis's. A change to other code calls for every integration whose tests are built from it, except the binary's, which run for their own files alone: `framework`'s code, but its bridges, `server`'s, and `platform`'s configuration, resources and telemetry.
 
@@ -185,7 +186,7 @@ To run them as a pull request does:
     cargo test -p bento-jobs-infrastructure -- --ignored rabbitmq::
 ```
 
-As a pull request does, they stop if a service does not start, make every run when there are several, and fail if any run fails. For a change to xtask's own code it names xtask alone, where CI checks everything.
+As a pull request does, they stop if a service does not start, make every run when there are several, and fail if any run fails. For a change to `xtask/` it names `bento-checks` alone, where CI checks everything.
 
 Each package runs the tests of the integrations that the change calls for there. When a change calls for RabbitMQ's tests in `jobs-infrastructure` and Postgres's in `users-infrastructure`, a run with both filters would also run the Postgres tests of `jobs-infrastructure`, which the change does not call for, so each package gets a run of its own.
 
@@ -231,7 +232,7 @@ rustup component add llvm-tools                         # once
 cargo install cargo-llvm-cov --version 0.9.4 --locked   # once
 docker compose up -d
 DATABASE_URL=postgres://bento:bento@localhost:5432/bento \
-  cargo llvm-cov --workspace --exclude xtask --locked --summary-only -- --include-ignored
+  cargo llvm-cov --workspace --exclude bento-checks --locked --summary-only -- --include-ignored
 ```
 
 Its own total is 96%, because it also counts the lines of the tests that are beside the code. The 93% leaves out what `#[cfg(test)]` or the `testing` feature compiles: a script that is not in the repository counted it, from the report that `--lcov` writes.
