@@ -76,6 +76,17 @@ impl FilesUseCases {
         }
     }
 
+    /// The same, for a module that is off, of which only the jobs, the eraser
+    /// and the records of changes are used: the job that removes a content
+    /// fails while it [finds none](DeleteContent::while_off).
+    #[must_use]
+    pub fn while_off(self) -> Self {
+        Self {
+            delete_content: self.delete_content.while_off(),
+            ..self
+        }
+    }
+
     /// The records of the files that someone deleted from another user:
     /// `framework` gives them to the audit module, for admins' one list of
     /// changes (ADR 0047). The module has no list of its own.

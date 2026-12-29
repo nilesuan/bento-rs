@@ -9,6 +9,7 @@
 - Amended by [0103](0103-send-email-through-jobs.md): a handler may put its job off until a time it names, with no try counted, and the notifications module sends its email through jobs
 - Amended by [0112](0112-measure-the-backlogs-of-jobs-and-of-email.md): the queue says how many jobs are due, and the store of dead jobs how many it keeps, for gauges that every process exports
 - Amended by [0124](0124-keep-a-jobs-trace-without-its-callers-baggage.md): a job keeps the `traceparent` and `tracestate` of the request that queued it, whatever `OTEL_PROPAGATORS` says, and never its `baggage`
+- Amended by [0170](0170-turn-apis-and-modules-on-with-switches.md): while the files module is off, `files:DeleteContent` fails where it finds no content, rather than take it for removed
 
 ## Context
 

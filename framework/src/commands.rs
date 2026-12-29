@@ -543,7 +543,7 @@ async fn modules(
     }
     let left = match &configured.files {
         Some(_) => None,
-        None => files_left(program, &off, command)?,
+        None => files_left(&off)?,
     };
     for module in off.that(Off::RanBefore) {
         tracing::info!(
@@ -603,30 +603,23 @@ fn asked_of<'a>(program: &Program, config: &'a Config, module: &str) -> Option<&
 }
 
 /// The settings of the files module where it is off and ran before: it still
-/// erases the files of a user who is deleted, wherever it kept them, which
-/// `serve` and `work` have to be told. They are read only now that its
-/// database has said that it ran, since one that never did needs none.
-fn files_left(
-    program: &Program,
-    off: &OffModules,
-    command: &Command,
-) -> anyhow::Result<Option<FilesConfig>> {
+/// erases the files of a user who is deleted, wherever it kept them. They are
+/// read only now that its database has said that it ran, since one that never
+/// did needs none.
+///
+/// They may no longer say where the files are, and nothing here can tell: a
+/// job that finds no content there
+/// [fails](files_application::DeleteContent::while_off), and waits for an
+/// admin. Nor does `serve` stop where their directory cannot be written: it
+/// may never have held a file, and nobody uploads one.
+fn files_left(off: &OffModules) -> anyhow::Result<Option<FilesConfig>> {
     if !off.that(Off::RanBefore).any(|module| module == FILES) {
         return Ok(None);
     }
-    let needs = "the files module is off, but it ran before, and still erases the files of a \
-                 user who is deleted, so it needs its settings, with no default for where it \
-                 kept them";
-    let deletes = command.stores_files() && program.hooks.blob_store.is_none();
-    let files = if deletes {
-        FilesConfig::left_from_env()
-    } else {
-        FilesConfig::from_env()
-    };
-    let files = files.context(needs)?;
-    if command.stores_files() {
-        check_file_storage(program, &files).context(needs)?;
-    }
+    let files = FilesConfig::from_env().context(
+        "the files module is off, but it ran before, and still erases the files of a user who \
+         is deleted, so it needs its settings",
+    )?;
     Ok(Some(files))
 }
 
@@ -637,7 +630,8 @@ fn storage(program: &Program, files: Option<&FilesConfig>) -> String {
     }
     match files.map(|files| &files.storage) {
         Some(FileStorage::Local { dir }) => format!("the directory {}", dir.display()),
-        Some(FileStorage::S3(s3)) => format!("the S3 bucket {}", s3.bucket),
+        Some(FileStorage::S3(s3)) if s3.prefix.is_empty() => format!("the S3 bucket {}", s3.bucket),
+        Some(FileStorage::S3(s3)) => format!("the S3 bucket {}, under {}", s3.bucket, s3.prefix),
         None => "none".to_owned(),
     }
 }
@@ -1491,6 +1485,27 @@ mod tests {
         assert!(while_on.to_string().contains("FILES_STORAGE"), "{while_on}");
         assert!(while_off.files.is_none());
         assert!(works.starts_with("connecting to the databases"), "{works}");
+    }
+
+    /// Whoever reads it can tell that a setting was lost.
+    #[test]
+    fn a_start_says_where_it_looks_for_the_files_of_deleted_users() {
+        let said = |program: &Program, variables: &[(&str, &str)]| {
+            let variables = [&[("FILES_ENABLED", "true")], variables].concat();
+            storage(program, configured(program, &variables).files.as_ref())
+        };
+        let bento = program().build();
+        let s3 = [("FILES_STORAGE", "s3"), ("FILES_S3_BUCKET", "uploads")];
+        let prefix = ("FILES_S3_PREFIX", "shop/");
+
+        assert_eq!(said(&bento, &[]), "the directory data/files");
+        assert_eq!(said(&bento, &s3), "the S3 bucket uploads");
+        assert_eq!(
+            said(&bento, &[s3[0], s3[1], prefix]),
+            "the S3 bucket uploads, under shop/"
+        );
+        let own = program().blob_store(|_| async { bail!("not asked for") });
+        assert_eq!(said(&own.build(), &s3), "the project's own");
     }
 
     /// The module's own, for as long as it is named.

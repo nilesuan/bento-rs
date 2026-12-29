@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-29
+- Amends [0019](0019-background-jobs.md): while the files module is off, a content that is already gone no longer counts as removed
 - Amends [0134](0134-plug-modules-in-through-one-trait.md): a project that stores no files leaves the files module off, where it had to take it out of `framework`; and a module's `Manifest` says when the module runs
 - Amends [0076](0076-leave-graphiql-and-introspection-off-unless-set-and-pin-graphiqls-scripts.md): `/graphql` is there only once GraphQL is turned on, and `serve` refuses GraphiQL and introspection without it
 - Amends [0078](0078-describe-the-rest-api-with-a-generated-openapi-document.md): `GET /api/openapi.json` describes what is on, where `server/openapi.json` describes every module
@@ -55,7 +56,7 @@ Behind that, it depends on whether the module ever ran on its database, which it
 | | It never ran there | It ran there before |
 | --- | --- | --- |
 | Its tables | Not made | Kept, and still migrated, so that it can be turned on again |
-| Its settings, such as `FILES_LOCAL_DIR` | Not read | Still needed. Where it kept files has no default any more |
+| Its settings, such as `FILES_LOCAL_DIR` | Not read | Still read, since what follows goes by them |
 | Its built-in policies | Not installed | Still installed. Nothing asks for what they allow |
 | Its background jobs | None | Still run, or they would die after a day ([ADR 0040](0040-leave-a-newer-releases-jobs-and-built-ins.md)) |
 | What it deletes after a while | None | Still deleted |
@@ -82,7 +83,7 @@ Behind that, it depends on whether the module ever ran on its database, which it
 
 - **Breaking for every deployment that uses GraphQL or uploads**: both answer 404 after the upgrade. Set `APP_GRAPHQL=true` and `FILES_ENABLED=true` before it, which the release before ignores, or turn them on in `app.toml`. Breaking changes are allowed before 1.0.0.
 - **Turning a module on for the first time is like deploying a release that adds it**: `migrate` runs first, with the same switches. Every process of a deployment needs the same ones. A worker without a module passes over its jobs, as over those of a newer release.
-- **The settings of a module that is off have to stay until its data is gone.** Whoever turns `files` off may well drop them. By the defaults, a server would then look for a deleted user's files in a directory rather than in their bucket, find nothing there to delete, count that as done, and leave them. So once `files` ran and is off, `serve` and `work` do not start without `FILES_STORAGE`, nor without `FILES_LOCAL_DIR` where that says `local`. That asks one variable more of a deployment that kept its files where the default says.
+- **The settings of a module that is off should stay until its data is gone, but a server that has lost those of `files` forgets no file.** Whoever turns the module off may well drop its settings too. The server then looks for a deleted user's files where the defaults say, or its image, such as in an empty directory rather than in their bucket. Nothing can tell as it starts: an empty directory, or a bucket without its prefix, looks like one that never held a file. So while the module is off, `files:DeleteContent` fails where it finds no content under its key, which counts as removed while the module is on. It is tried again, and then waits among the dead jobs, with the key, for an admin to set what was lost and retry it, for as long as those are kept (`JOBS_DEAD_RETENTION_DAYS`). The cost: a job that runs again after it removed its content, as when its worker stopped just then, ends as a dead job too, for an admin to delete. Nor do `serve` and `work` check, while the module is off, that they can write in the directory: a deployment that never took an upload has nothing to set.
 - **Nothing can tell that a module's own database is no longer named.** A server that has lost `FILES_DATABASE_URL` asks the central database, and takes the module for one that never ran. So each start logs the variable of the database that it asked.
 - **To be rid of a module's data for good**, a project follows the steps of [removing a module](../guides/change-the-database-schema.md#common-changes), which drop its schema.
 - Each command that connects asks the database of each module that is off whether it ran there: one query for each.

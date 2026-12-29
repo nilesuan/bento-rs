@@ -856,14 +856,19 @@ impl Program {
             let blobs = adapters
                 .blobs
                 .context("the files module runs, and was given no store for its contents")?;
-            Some(FilesUseCases::new(
+            let files = FilesUseCases::new(
                 authorizer.clone(),
                 adapters.files,
                 adapters.file_changes,
                 blobs,
                 queue.clone(),
                 clock.clone(),
-            ))
+            );
+            Some(if off.is_on(FILES) {
+                files
+            } else {
+                files.while_off()
+            })
         } else {
             None
         };

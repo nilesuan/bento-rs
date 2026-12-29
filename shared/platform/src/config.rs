@@ -950,27 +950,6 @@ impl FilesConfig {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
 
-    /// Reads them from the process environment for a module that is off and
-    /// ran before, which still deletes files. Where it keeps them has no
-    /// default then: `FILES_STORAGE`, and `FILES_LOCAL_DIR` for a directory.
-    /// Whoever turned the module off may have dropped its settings too, and a
-    /// server that took the default for a bucket would find nothing there to
-    /// delete, count that as done, and leave a deleted user's files.
-    pub fn left_from_env() -> Result<Self, ConfigError> {
-        Self::left_from_lookup(|name| std::env::var(name).ok())
-    }
-
-    /// [`Self::left_from_env`], through `lookup`.
-    pub fn left_from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let env = Env(&lookup);
-        env.non_blank("FILES_STORAGE")?;
-        let files = Self::from_lookup(&lookup)?;
-        if let FileStorage::Local { .. } = files.storage {
-            env.non_blank("FILES_LOCAL_DIR")?;
-        }
-        Ok(files)
-    }
-
     /// Reads them through `lookup`, as [`Config::from_lookup`] does.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let env = Env(lookup);
@@ -2296,16 +2275,11 @@ mod tests {
         })
     }
 
-    /// Finds what `vars` set.
-    fn lookup(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        |name| {
+    fn files(vars: &[(&str, &str)]) -> Result<FilesConfig, ConfigError> {
+        FilesConfig::from_lookup(|name| {
             let set = vars.iter().find(|(variable, _)| *variable == name);
             set.map(|(_, value)| (*value).to_owned())
-        }
-    }
-
-    fn files(vars: &[(&str, &str)]) -> Result<FilesConfig, ConfigError> {
-        FilesConfig::from_lookup(lookup(vars))
+        })
     }
 
     const SECRET: (&str, &str) = ("AUTH_JWT_SECRET", "a-secret-of-at-least-thirty-two-bytes");
@@ -4497,31 +4471,6 @@ mod tests {
     }
 
     /// A process that does not run the files module asks for none of them.
-    /// Its default may be the wrong place, with nothing there to delete.
-    #[test]
-    fn where_a_module_that_is_off_kept_its_files_has_no_default() {
-        let left = |vars: &[(&str, &str)]| FilesConfig::left_from_lookup(lookup(vars));
-        let local = [
-            ("FILES_STORAGE", "local"),
-            ("FILES_LOCAL_DIR", "data/files"),
-        ];
-
-        for (vars, missing) in [
-            (&[][..], "FILES_STORAGE"),
-            (&[("FILES_STORAGE", " ")], "FILES_STORAGE"),
-            (&local[1..], "FILES_STORAGE"),
-            (&local[..1], "FILES_LOCAL_DIR"),
-            (&[("FILES_STORAGE", "s3")], "FILES_S3_BUCKET"),
-        ] {
-            let refused = left(vars).unwrap_err();
-            assert!(
-                matches!(refused, ConfigError::Missing(name) if name == missing),
-                "{vars:?}: {refused}"
-            );
-        }
-        assert_eq!(left(&local).unwrap(), files(&[]).unwrap());
-    }
-
     #[test]
     fn the_configuration_does_not_read_the_files_settings() {
         for wrong in [

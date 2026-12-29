@@ -420,15 +420,8 @@ mod binary {
         assert!(output.status.success(), "{stderr}");
     }
 
-    /// Where `serve` keeps files if nothing says so. Once the module is off,
-    /// something has to.
-    const KEPT_IN: [(&str, &str); 2] = [
-        ("FILES_STORAGE", "local"),
-        ("FILES_LOCAL_DIR", "data/files"),
-    ];
-
     /// How many files' contents `dir` holds, where `serve` ran with no
-    /// setting for them, or with [`KEPT_IN`].
+    /// setting for them.
     fn contents(dir: &Path) -> usize {
         match fs::read_dir(dir.join("data/files")) {
             Ok(files) => files.count(),
@@ -495,8 +488,7 @@ mod binary {
             "{said}"
         );
 
-        let [storage, kept_in] = KEPT_IN;
-        let graphql = [("APP_GRAPHQL", "true"), storage, kept_in];
+        let graphql = [("APP_GRAPHQL", "true")];
         let serving = Serving::start(&database, dir.path(), &graphql);
         let [bob, admin] = [&bob, &admin].map(|user| serving.sign_in(user));
         serving.assert_unknown(&format!("GET {kept}"), Some(&bob));
@@ -568,10 +560,10 @@ mod binary {
     }
 
     /// It still deletes the files of a user who is deleted, wherever they
-    /// are.
+    /// are, but takes no upload.
     #[test]
     #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
-    fn a_module_that_is_off_and_ran_before_still_needs_its_settings() {
+    fn a_module_that_is_off_and_ran_before_still_reads_its_settings() {
         let database = new_database("settings_left");
         let dir = tempfile::tempdir().expect("a new directory");
         let url = ("DATABASE_URL", database.url.as_str());
@@ -580,38 +572,54 @@ mod binary {
         // No directory `data/files` can be made.
         fs::write(dir.path().join("data"), "").expect("the file is written");
 
-        let s3 = [("FILES_STORAGE", "s3")];
-        for (command, env, says) in [
-            // The files may be in a bucket, whose settings are gone.
-            (
-                &["serve"][..],
-                &[][..],
-                "environment variable FILES_STORAGE",
-            ),
-            (&["work"], &[], "environment variable FILES_STORAGE"),
-            (
-                &["serve"],
-                &[KEPT_IN[0]],
-                "environment variable FILES_LOCAL_DIR",
-            ),
-            (&["serve"], &KEPT_IN, "FILES_LOCAL_DIR data/files cannot be"),
-            (&["work"], &KEPT_IN, "FILES_LOCAL_DIR data/files cannot be"),
-            (&["serve"], &s3, "FILES_S3_BUCKET"),
-            // It deletes no file, so it need not know where they are.
-            (&["grant-role", NOBODY, "admin"], &[], "no user has the id"),
-            (&["grant-role", NOBODY, "admin"], &s3, "FILES_S3_BUCKET"),
-        ] {
-            let env = [&[url], env].concat();
-            let (output, stderr) = run(command, dir.path(), &env);
+        // As where a project that never took an upload leaves them off.
+        Serving::start(&database, dir.path(), &[]).stop();
+        let s3 = [url, ("FILES_STORAGE", "s3")];
+        for command in [&["serve"][..], &["work"], &["grant-role", NOBODY, "admin"]] {
+            let (output, stderr) = run(command, dir.path(), &s3);
             assert_eq!(output.status.code(), Some(1), "{command:?}: {stderr}");
-            assert!(stderr.contains(says), "{command:?}: {stderr}");
-            let why = stderr.contains("the files module is off, but it ran before");
-            assert_eq!(why, says.contains("FILES_"), "{command:?}: {stderr}");
+            for says in [
+                "the files module is off, but it ran before",
+                "FILES_S3_BUCKET",
+            ] {
+                assert!(stderr.contains(says), "{command:?}: {stderr}");
+            }
         }
         // Nothing but a build of the modules needs them.
-        let env = [url, ("FILES_STORAGE", "s3")];
-        let (migrated, stderr) = run(&["migrate"], dir.path(), &env);
+        let (migrated, stderr) = run(&["migrate"], dir.path(), &s3);
         assert!(migrated.status.success(), "{stderr}");
+    }
+
+    /// Whoever turned the module off may have dropped its settings too.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn a_deleted_users_file_is_not_forgotten_where_nothing_says_any_more_where_it_is() {
+        let database = new_database("settings_lost");
+        let dir = tempfile::tempdir().expect("a new directory");
+        let serving = Serving::start(&database, dir.path(), &[("FILES_ENABLED", "true")]);
+        let [ada, admin] = ["ada", "admin"].map(|name| serving.sign_up(name));
+        make_admin(&database, dir.path(), &admin);
+        serving.upload(&ada, r#""of ada's""#);
+        serving.stop();
+
+        let elsewhere = [("FILES_LOCAL_DIR", "elsewhere")];
+        let serving = Serving::start(&database, dir.path(), &elsewhere);
+        let delete = format!("DELETE /api/v1/users/{}", ada.id);
+        let (status, body) = serving.json(&delete, Some(&serving.sign_in(&admin)), &Value::Null);
+        assert_eq!(status, 204, "{body}");
+        let failed = "SELECT kind FROM jobs.jobs WHERE last_error LIKE '%nothing is stored under%'";
+        wait_until("the removal fails", || first(&database, failed).is_some());
+        assert_eq!(contents(dir.path()), 1);
+        serving.stop();
+
+        // Told again, it finds the file. The job is due later.
+        let again = Serving::start(&database, dir.path(), &[]);
+        first(
+            &database,
+            "UPDATE jobs.jobs SET run_at = now() RETURNING kind",
+        );
+        wait_until("her content is deleted", || contents(dir.path()) == 0);
+        again.stop();
     }
 
     /// As where a worker lacks the switch that the server has.
@@ -646,7 +654,7 @@ mod binary {
         assert!(error.contains(says), "{error}");
 
         // Started again, it finds the module's tables. The job is due later.
-        let again = Serving::start(&database, dir.path(), &KEPT_IN);
+        let again = Serving::start(&database, dir.path(), &[]);
         first(
             &database,
             "UPDATE jobs.jobs SET run_at = now() RETURNING kind",

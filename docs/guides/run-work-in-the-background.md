@@ -46,6 +46,7 @@ impl JobHandler for DeleteContent {
         let key = BlobKey::parse(&content.key).ok_or_else(|| {
             AppError::validation("job.invalid_payload", format!("{:?} is not the key of a file's content", content.key))
         })?;
+        // While the module is off, it first checks that the content is there.
         self.blobs.delete(&key).await
     }
 }
@@ -53,7 +54,7 @@ impl JobHandler for DeleteContent {
 
 Three rules:
 
-- **Be idempotent.** A job runs at least once, and sometimes twice: a worker can stop after the work and before it records that the work was done. Running a job twice must leave things as running it once would. Deleting content that is gone already succeeds, so this handler is. Where that cannot be, say what a second run does, and see that it does no harm: `identity:SendPasswordReset`, which queues its email in another module, sends a second one, with a link of its own ([ADR 0146](../adr/0146-do-the-same-for-every-address-that-asks-for-a-password-reset.md#consequences)). When a job calls a service that takes an idempotency key, pass `job.id()`: it is the same on every try.
+- **Be idempotent.** A job runs at least once, and sometimes twice: a worker can stop after the work and before it records that the work was done. Running a job twice must leave things as running it once would. Deleting content that is gone already succeeds, so this handler is. Where that cannot be, say what a second run does, and see that it does no harm: `identity:SendPasswordReset`, which queues its email in another module, sends a second one, with a link of its own ([ADR 0146](../adr/0146-do-the-same-for-every-address-that-asks-for-a-password-reset.md#consequences)). While the files module is off, this handler fails where the content is gone, since the server may be looking in the wrong place, and an admin deletes the job ([ADR 0170](../adr/0170-turn-apis-and-modules-on-with-switches.md)). When a job calls a service that takes an idempotency key, pass `job.id()`: it is the same on every try.
 - **Let the error say whether to try again.** An `Internal` error, such as a store that does not answer, is tried again later. Any other kind, such as `NotFound` or `Validation`, means the job can never succeed: it dies at once, and an admin sees why. `job.payload()` fails with `job.invalid_payload`, a validation error. One kind of error does neither: it [puts the job off](#put-a-job-off).
 - **Act as the system.** A handler that calls a use case passes `Actor::system()`, which every policy allows. The use case that queued the job asked whether its caller may do it, so the handler does that, and no more.
 

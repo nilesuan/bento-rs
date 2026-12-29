@@ -72,7 +72,7 @@ Keep 0.3.0, and any release before it, behind a proxy that takes each request's 
 
 On a network that you trust with the password and the data, and on no other, end the URL with `?sslmode=require` where the server has TLS but no such certificate, or with `?sslmode=disable` where it has no TLS, as a Postgres container has none by default. Neither proves who the server is.
 
-Without a volume, `/data/files` is part of the read-only root, so `serve` and `work` stop when they start, where the files module is on, or was: each writes a file there first, and names `FILES_LOCAL_DIR` when it cannot ([KI-21](../product/known-issues.md)).
+Without a volume, `/data/files` is part of the read-only root, so `serve` and `work` stop when they start, where the files module is on: each writes a file there first, and names `FILES_LOCAL_DIR` when it cannot ([KI-21](../product/known-issues.md)).
 
 One-off commands run with the same settings, and need no volume but the file of Postgres's certificates, where a database URL names one: `docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --env-file prod.env "$IMAGE@sha256:<digest>" migrate`. Where `migrate` connects as a role of its own ([two database roles](../product/build-and-deployment.md#two-database-roles)), give it, and `migrations`, which reads what it wrote, an env file of its own instead, with that role's database URLs, which are all the two need; the other one-off commands keep the instances' settings, `DATABASE_RUN_MIGRATIONS=false` among them.
 
