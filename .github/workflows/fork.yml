@@ -1,0 +1,98 @@
+name: Fork
+
+# The checks of a push, for a pull request from a fork. Such a pull request
+# pushes no branch here, so it starts neither commit.yml nor secrets.yml, and
+# main requires their twelve checks. This workflow calls both, on what the
+# pull request would make of main, as pull-request.yml checks it, and then
+# reports how each of their jobs ended, under the job's own name, which is
+# the one that main requires. Its token can only read, and GitHub gives a
+# fork's pull request no secret (ADR 0210).
+#
+# The pushes of a branch of this repository run both already. So for its
+# pull request, all three jobs below are skipped, and none may then have the
+# name of a check that main requires: GitHub counts a skipped job as passed,
+# and it could stand in for one that failed. A skipped call reports under its
+# own name, and a skipped matrix under `${{ matrix.check }}`, as it is
+# written. xtask/tests/forks.rs holds this file to that.
+#
+# It starts on no pull request but one into main, as pull-request.yml does,
+# and for the same reason (ADR 0141).
+on:
+  pull_request:
+    branches: [main]
+
+# Every job reads the code and nothing more.
+permissions:
+  contents: read
+
+jobs:
+  # `./`, not `$/`, as in ci.yml (ADR 0059).
+  commit:
+    name: Commit checks
+    # A fork is told by its name. `head.repo.fork` would also be true of a
+    # branch of this repository, where that is a fork itself. A fork that is
+    # deleted has no name, and that is not this repository's either.
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    # A push to the pull request stops these checks of the one before it, but
+    # never its scan for secrets (ADR 0061).
+    concurrency:
+      group: fork-${{ github.ref }}
+      cancel-in-progress: true
+    uses: ./.github/workflows/commit.yml # zizmor: ignore[self-repository] the reason is above
+
+  secrets:
+    name: Secret checks
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    uses: ./.github/workflows/secrets.yml # zizmor: ignore[self-repository] the reason is above `commit`
+
+  # One for each job of the two workflows, by its id, under its name. It
+  # passes where that job passed, or was skipped with nothing to check, as
+  # the ruleset takes a push's, and fails for any other end, and for none.
+  #
+  # It runs however the two calls ended, so that what went wrong shows under
+  # the name that main waits for. It has no Harden-Runner: it runs nothing
+  # but the script below, and what it says decides whether a pull request may
+  # merge (ADR 0068).
+  reports:
+    name: ${{ matrix.check }}
+    needs: [commit, secrets]
+    if: ${{ !cancelled() && needs.commit.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { check: What changed, call: commit, job: changes }
+          - { check: Format and lint, call: commit, job: lint }
+          - { check: Tests without services, call: commit, job: test }
+          - { check: Proofs, call: commit, job: proofs }
+          - { check: Migrations, call: commit, job: migrations }
+          - { check: Unused dependencies, call: commit, job: unused-dependencies }
+          - { check: Dependencies, call: commit, job: dependencies }
+          - { check: Workflow lint, call: commit, job: workflow-lint }
+          - { check: Workflow security, call: commit, job: workflow-security }
+          - { check: Code patterns, call: commit, job: code-patterns }
+          - { check: Doc warnings, call: commit, job: docs }
+          - { check: Secrets, call: secrets, job: secrets }
+    steps:
+      - name: Report how the job ended
+        env:
+          CHECK: ${{ matrix.check }}
+          RESULT: ${{ fromJSON(needs[matrix.call].outputs.jobs || '{}')[matrix.job].result }}
+        run: |
+          case "$RESULT" in
+            success)
+              echo "$CHECK passed."
+              ;;
+            skipped)
+              echo "$CHECK was skipped: the log of What changed says what is checked."
+              ;;
+            cancelled)
+              echo "::error::$CHECK was stopped: by its time limit, or by a newer push, whose own run checks that one. Its log is in this run, in the job whose name ends in \"/ $CHECK\"."
+              exit 1
+              ;;
+            *)
+              echo "::error::$CHECK did not pass (${RESULT:-no result}). Its log, which says why, is in this run, in the job whose name ends in \"/ $CHECK\"."
+              exit 1
+              ;;
+          esac
