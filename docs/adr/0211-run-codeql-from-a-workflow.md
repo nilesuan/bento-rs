@@ -24,21 +24,29 @@ The alternatives were:
 
 **[`codeql.yml`](../../.github/workflows/codeql.yml) runs CodeQL** on each push to `main` and on each pull request into it, from a fork or not. It scans what default setup scanned, the Rust code and the workflows, without a build and with the extended query suite. The ruleset stays as it is, since it knows CodeQL by its name, whichever of the two runs it. Default setup is off, and stays off.
 
-**One job scans, and another uploads.** To read Rust code, CodeQL [runs the build scripts](https://docs.github.com/en/code-security/reference/code-scanning/codeql/build-options-for-compiled-languages) of every crate and compiles their macros. Default setup did so beside a token that can change any alert, and so dismiss one that holds a merge. Now the scan's token can only read the code. The job that may write to code scanning runs GitHub's own actions alone, as [ADR 0060](0060-score-the-supply-chain-with-openssf-scorecard.md) has it for Scorecard, and refuses results that name another tool, or a category of their own. It leaves Harden-Runner out, the fifteenth job that does ([ADR 0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md)), and the scan starts with it.
+**The scan of the Rust code does not upload its results.** To read Rust code, CodeQL [runs the build scripts](https://docs.github.com/en/code-security/reference/code-scanning/codeql/build-options-for-compiled-languages) of every crate and compiles their macros. Default setup did so beside a token that can change any alert, and so dismiss one that holds a merge. Now that scan's token can only read the code. Another job uploads what it found, and refuses results that name another tool, or a category of their own. The scan of the workflows runs nothing of the repository's, so it uploads its own, and nothing that a crate runs can take their place. The two jobs that upload run GitHub's own actions alone, as [ADR 0060](0060-score-the-supply-chain-with-openssf-scorecard.md) has it for Scorecard. They leave Harden-Runner out, the fifteenth and sixteenth jobs that do ([ADR 0068](0068-record-what-each-ci-job-connects-to-with-harden-runner.md)), and the scan of the Rust code starts with it.
 
 **The version of CodeQL is the one that the action's commit names** (`tools: linked`). Default setup took each new one as GitHub brought it out. Now a new one comes with Dependabot's pull request, whose merge scans `main` with its queries, so no scan runs on a schedule.
 
-**The categories are the workflow's own**, `codeql/actions` and `codeql/rust`. GitHub deletes the analyses of a category from the newest back. Under default setup's, `/language:actions` and `/language:rust`, the workflow's would have had to go before those that default setup left.
+**The categories are the workflow's own**, `codeql/actions` and `codeql/rust`. GitHub deletes the analyses of a category from the newest back. Under default setup's, `/language:actions` and `/language:rust`, the workflow's would have had to go before those that default setup left. GitHub knows a scan by the workflow's file, the job that uploads it and its category, so whoever renames one of them goes through the last two steps below again.
 
-**It runs in a public repository alone.** A private one has code scanning only with GitHub Code Security. One that has it takes the condition out, and gives both jobs `actions: read`.
+**It runs in a public repository alone.** A private one has code scanning only with GitHub Code Security. One that has it takes the condition out, and gives each job `actions: read`.
 
 ## Moving from default setup
 
 A repository that default setup has scanned, as this one, takes an admin and these steps, in this order:
 
-1. Merge the workflow while default setup is still on, whose results its pull request merges on. The workflow's own are refused until the next step: there, `Upload CodeQL's results` fails, and CodeQL's check says "Error when processing the SARIF file". Neither holds the pull request.
-2. Turn default setup off at once: `gh api -X PATCH "repos/$GH_REPO/code-scanning/default-setup" -f state=not-configured`. The first scan of `main` uploads its results minutes later.
-3. When they are in, delete the analyses of `main` that default setup left, from the newest back:
+1. In its checkout, name it for the commands below, the last of which cannot be undone, and check that this prints its name, and not another repository's:
+
+   ```sh
+   export GH_REPO=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+   echo "$GH_REPO"
+   ```
+
+2. See what default setup scans: `gh api "repos/$GH_REPO/code-scanning/default-setup" --jq '.languages, .query_suite'`. The workflow scans `actions` and `rust`, with the suite `extended`. Give it a job for each other language, such as one for a web app in TypeScript, or nothing scans that code any more.
+3. Merge the workflow while default setup is still on, whose results its pull request merges on. The workflow's own are refused until the next step: there, both of its uploads fail, and CodeQL's check says "Error when processing the SARIF file". Neither holds the pull request.
+4. Turn default setup off at once: `gh api -X PATCH "repos/$GH_REPO/code-scanning/default-setup" -f state=not-configured`. An upload of `main`'s first scan that came before this has failed, so run that job again.
+5. When the results of each of the workflow's scans of `main` are in, delete the analyses that default setup left of it, from the newest back:
 
    ```sh
    analyses="repos/$GH_REPO/code-scanning/analyses"
@@ -48,7 +56,7 @@ A repository that default setup has scanned, as this one, takes an admin and the
    done
    ```
 
-4. Push to each open pull request once more. Until then, it lacks the workflow's results.
+6. Push to each open pull request once more. Until then, it lacks the workflow's results. Then run `unset GH_REPO`.
 
 ## Consequences
 
@@ -56,8 +64,8 @@ A repository that default setup has scanned, as this one, takes an admin and the
 - **A pull request brings its own scan.** GitHub runs the pull request's copy of `codeql.yml`, so one that changes it can leave a query out, or report what it likes, as [ADR 0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md#consequences) says of the other workflows. Default setup was out of its reach. A reviewer reads what a pull request changes under `.github/` first.
 - **A pull request is scanned as its merge into `main`**, where default setup scanned its last commit as it was.
 - **The rule of the ruleset holds Dependabot's pull requests too.** [Its exception](https://docs.github.com/en/code-security/concepts/code-scanning/merge-protection#exceptions-and-limitations) is for those that default setup scans.
-- **A scan that failed can be run again**, and so can its upload alone, for a day. GitHub refused to run default setup's again, so only another push brought a new one.
-- **The results are an artifact of the run for a day**, which anyone who is signed in to GitHub can download. Those of `main` hold what code scanning shows only to whoever may write. Whoever has the code, which is public, can scan it for the same.
-- **Each scan warns** that its token may not ask GitHub for features to try, and that it takes the version that the action names. Both are meant.
-- **A project made from Bento has CodeQL from its first push**, with nothing to set, unless its organization turns default setup on for new repositories.
-- **It has not run on a real pull request from a fork**, which takes another account. On this decision's own ([#499](https://github.com/nilesuan/bento-rs/pull/499)), [its scan](https://github.com/nilesuan/bento-rs/actions/runs/52513959191) ran the same 24 queries over the workflows, and 40 over the 506 Rust files, as [default setup's](https://github.com/nilesuan/bento-rs/actions/runs/52513954274). GitHub refused its results for one reason: default setup was on. What is left to see on a real one is that GitHub takes them from a token that can only read.
+- **A scan that failed can be run again**, and so can the upload of the Rust code's alone, for a day. GitHub refused to run default setup's again, so only another push brought a new one.
+- **What CodeQL found in the Rust code is an artifact of the run for a day**, which anyone who is signed in to GitHub can download. That of `main` holds what code scanning shows only to whoever may write. Whoever has the code, which is public, can scan it for the same.
+- **A scan whose token can only read warns** that it may not ask GitHub for features to try, and that it takes the version that the action names. Both are meant.
+- **A project made from Bento has CodeQL from its first push**, with nothing to set, unless its organization turns default setup on for new repositories. But default setup [takes up a language](https://docs.github.com/en/code-security/concepts/code-scanning/setup-types) once a repository has code in it, and the workflow does not: whoever adds one adds a job for it.
+- **It has not run on a real pull request from a fork**, which takes another account. On this decision's own ([#499](https://github.com/nilesuan/bento-rs/pull/499)), [its first scan](https://github.com/nilesuan/bento-rs/actions/runs/52513959191) ran the same 24 queries over the workflows, and 40 over the 506 Rust files, as [default setup's](https://github.com/nilesuan/bento-rs/actions/runs/52513954274). GitHub refused its results for one reason: default setup was on. What is left to see on a real one is that GitHub takes them from a token that can only read.

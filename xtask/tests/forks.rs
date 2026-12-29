@@ -307,6 +307,37 @@ fn codeql_scans_each_pull_request_into_main_whoever_opened_it() {
     }
 }
 
+/// A scan of less, or with fewer queries, finds less, and nothing says so.
+#[test]
+fn codeql_scans_the_workflows_and_the_rust_code_with_its_extended_queries() {
+    let Some(text) = workflows().remove(CODEQL) else {
+        return;
+    };
+    let all = |wanted: &str| -> Vec<&str> {
+        let entries = text.lines().filter_map(entry);
+        let wanted = entries.filter(|(_, key, _)| *key == wanted);
+        wanted.map(|(_, _, value)| value).collect()
+    };
+    let languages = all("languages");
+    assert!(
+        ["actions", "rust"].iter().all(|it| languages.contains(it)),
+        "{CODEQL} must scan the workflows and the Rust code (ADR 0211), not {languages:?} alone."
+    );
+    assert_eq!(
+        all("queries"),
+        vec!["security-extended"; languages.len()],
+        "{CODEQL}: each scan runs the extended query suite (ADR 0064)."
+    );
+    let categories: Vec<String> = languages.iter().map(|it| format!("codeql/{it}")).collect();
+    assert_eq!(
+        all("category"),
+        categories,
+        "{CODEQL}: each scan has a category of its own. GitHub looks for each that `main` had on \
+         every pull request, so a new name holds them all until an admin has deleted the old \
+         one's analyses (ADR 0211)."
+    );
+}
+
 /// What it says decides whether a pull request may merge.
 #[test]
 fn the_job_that_reports_runs_nothing_but_its_script() {

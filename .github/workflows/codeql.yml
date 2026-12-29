@@ -10,19 +10,24 @@ name: CodeQL
 # It is a workflow, and not code scanning's default setup, which scans no pull
 # request from a fork, so that none could merge (ADR 0211). GitHub takes
 # CodeQL's results from one of the two, so default setup stays off: while it
-# is on, the upload below fails. What is scanned, and with which queries, is
+# is on, the uploads below fail. What is scanned, and with which queries, is
 # as it was there (ADR 0064).
 #
 # A pull request is scanned as its merge into main, on each push to it. One
 # from a fork has a token that can only read, and GitHub takes a pull
 # request's results all the same.
+#
+# GitHub looks on each pull request for every scan that main had, by this
+# file's name, the job that uploaded it and its category. Rename one of them,
+# and no pull request can merge until an admin has deleted main's analyses
+# under the old name, as ADR 0211 does with default setup's.
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
 
-# Every job reads the code. The one that uploads asks for more.
+# Every job reads the code. The two that upload ask for more.
 permissions:
   contents: read
 
@@ -33,24 +38,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # CodeQL runs the build scripts of every crate, and compiles their macros,
-  # to read the Rust code. So this job's token can only read, and the next
-  # one uploads what it found.
-  analyze:
-    name: Analyze (${{ matrix.language }})
+  # CodeQL only reads the workflows, and runs nothing of the repository's. So
+  # this job uploads what it found. Its token can change any alert, such as
+  # dismiss one that holds a merge, so it runs GitHub's own actions alone, and
+  # has no Harden-Runner (ADR 0068).
+  actions:
+    name: Analyze (actions)
     # A private repository has code scanning only with GitHub Code Security.
-    # One that has it takes this line out.
+    # One that has it takes this line out, here and below.
     if: ${{ github.event.repository.visibility == 'public' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [actions, rust]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # To upload the results to code scanning.
+      security-events: write
     steps:
-      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
-        with:
-          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -60,7 +63,32 @@ jobs:
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           tools: linked
-          languages: ${{ matrix.language }}
+          languages: actions
+          build-mode: none
+          queries: security-extended
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: codeql/actions
+
+  # To read the Rust code, CodeQL runs the build scripts of every crate, and
+  # compiles their macros. So this job's token can only read, and the next one
+  # uploads what it found.
+  rust:
+    name: Analyze (rust)
+    if: ${{ github.event.repository.visibility == 'public' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          tools: linked
+          languages: rust
           build-mode: none
           queries: security-extended
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
@@ -71,17 +99,18 @@ jobs:
       # has.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: codeql-${{ matrix.language }}
-          path: ${{ runner.temp }}/results/${{ matrix.language }}.sarif
+          name: codeql-rust
+          path: ${{ runner.temp }}/results/rust.sarif
           if-no-files-found: error
           retention-days: 1
 
-  # Its token can change any alert, such as dismiss one that holds a merge.
-  # So it runs nothing but GitHub's own actions and the check below, and has
-  # no Harden-Runner (ADR 0068).
+  # Its token can do what the first job's can, so it runs nothing else either
+  # but the check of what it uploads, which comes from a job that it does not
+  # trust: under another tool's name, or the other scan's category, that could
+  # stand in for what the other one found.
   upload:
-    name: Upload CodeQL's results
-    needs: analyze
+    name: Upload (rust)
+    needs: rust
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -94,18 +123,10 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: codeql-*
-          merge-multiple: true
+          name: codeql-rust
           path: results
-      # They come from a job that this one does not trust. Under another
-      # tool's name, or another scan's category, they could stand in for what
-      # that one found.
-      - name: Check that the results are CodeQL's alone
-        run: jq -e -s '[.[].runs[] | [.tool.driver.name, .automationDetails]] | length == 2 and all(. == ["CodeQL", null])' results/actions.sarif results/rust.sarif
-      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        with:
-          sarif_file: results/actions.sarif
-          category: codeql/actions
+      - name: Check that the results are of one scan by CodeQL
+        run: jq -e -s '[.[].runs[] | [.tool.driver.name, has("automationDetails")]] == [["CodeQL", false]]' results/rust.sarif
       - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: results/rust.sarif
