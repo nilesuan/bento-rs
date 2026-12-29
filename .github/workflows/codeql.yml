@@ -8,10 +8,10 @@ name: CodeQL
 # severity.
 #
 # It is a workflow, and not code scanning's default setup, which scans no pull
-# request from a fork, so that none could merge (ADR 0211). GitHub takes the
-# results of one of the two, so default setup stays off: while it is on, the
-# upload below fails. The languages, the build mode and the queries are those
-# that default setup had (ADR 0064).
+# request from a fork, so that none could merge (ADR 0211). GitHub takes
+# CodeQL's results from one of the two, so default setup stays off: while it
+# is on, the upload below fails. What is scanned, and with which queries, is
+# as it was there (ADR 0064).
 #
 # A pull request is scanned as its merge into main, on each push to it. One
 # from a fork has a token that can only read, and GitHub takes a pull
@@ -21,9 +21,6 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  # With the queries that came since main's last push.
-  schedule:
-    - cron: "41 5 * * 1"
 
 # Every job reads the code. The one that uploads asks for more.
 permissions:
@@ -57,8 +54,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # CodeQL itself is the version that the action's commit names, so that a
+      # new one, with its queries, comes with Dependabot's pull request. The
+      # step warns that its token may not ask GitHub for another.
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
+          tools: linked
           languages: ${{ matrix.language }}
           build-mode: none
           queries: security-extended
@@ -97,9 +98,10 @@ jobs:
           merge-multiple: true
           path: results
       # They come from a job that this one does not trust. Under another
-      # tool's name, they could stand in for its alerts.
+      # tool's name, or another scan's category, they could stand in for what
+      # that one found.
       - name: Check that the results are CodeQL's alone
-        run: jq -e -s '[.[].runs[].tool.driver.name] | length == 2 and all(. == "CodeQL")' results/actions.sarif results/rust.sarif
+        run: jq -e -s '[.[].runs[] | [.tool.driver.name, .automationDetails]] | length == 2 and all(. == ["CodeQL", null])' results/actions.sarif results/rust.sarif
       - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: results/actions.sarif

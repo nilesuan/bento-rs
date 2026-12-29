@@ -7,6 +7,9 @@
 //! that reports as GitHub does, and see that nothing that is skipped, as all of
 //! it is for a branch of this repository, has the name of a check that `main`
 //! requires: a skipped check counts as passed.
+//!
+//! `main` requires CodeQL's results too, which `codeql.yml` gives
+//! ([ADR 0211](../../docs/adr/0211-run-codeql-from-a-workflow.md)).
 #![cfg(unix)]
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -27,6 +30,12 @@ const FORK: &str = "fork.yml";
 /// The workflow that checks each push to `main`. It calls each one whose jobs
 /// `main` requires as checks.
 const MAIN: &str = "ci.yml";
+
+/// The workflow that runs CodeQL.
+const CODEQL: &str = "codeql.yml";
+
+/// The one condition in it: a private repository may have no code scanning.
+const IN_A_PUBLIC_REPOSITORY: &str = "${{ github.event.repository.visibility == 'public' }}";
 
 /// Whether the pull request is a fork's, for the jobs that call the others.
 const FROM_A_FORK: &str = "github.event.pull_request.head.repo.full_name != github.repository";
@@ -270,6 +279,30 @@ fn each_required_check_has_the_name_of_one_job() {
             "{jobs:?} all have the name `{name}`. `main` requires that check by its name alone, \
              so one of them could stand in for another that failed: give each a name of its own \
              (ADR 0045)."
+        );
+    }
+}
+
+/// Nobody here sees that a fork's is left out: its CodeQL check never comes.
+#[test]
+fn codeql_scans_each_pull_request_into_main_whoever_opened_it() {
+    let Some(text) = workflows().remove(CODEQL) else {
+        return;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let on = lines.iter().position(|line| *line == "on:");
+    assert_eq!(
+        block(&lines, on.expect("`on:`")).trim_end(),
+        "push:\n  branches: [main]\npull_request:\n  branches: [main]",
+        "{CODEQL} must scan every pull request into `main`, and `main` itself, with which GitHub \
+         compares it (ADR 0211)."
+    );
+    let conditions = lines.iter().filter_map(|line| entry(line));
+    for (_, _, condition) in conditions.filter(|(_, key, _)| *key == "if") {
+        assert_eq!(
+            condition, IN_A_PUBLIC_REPOSITORY,
+            "{CODEQL}: see that this leaves out no pull request, a fork's least of all, then add \
+             it here (ADR 0211)."
         );
     }
 }
