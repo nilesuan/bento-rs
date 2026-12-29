@@ -95,7 +95,8 @@ pub trait BlobStore: Send + Sync {
     /// content was removed as it was read. Names in the store that are not
     /// keys, such as the temporary files of a write to a directory, are left
     /// out. A content that is stored or removed while the pages are read may
-    /// be in them or not.
+    /// be in them or not. A name that the store cannot read at all may fail
+    /// the listing.
     async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<StoredBlob>, AppError>;
 }
 

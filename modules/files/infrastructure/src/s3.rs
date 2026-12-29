@@ -1,4 +1,6 @@
-use std::{borrow::Cow, error::Error, iter, mem, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow, collections::BinaryHeap, error::Error, iter, mem, sync::Arc, time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -70,6 +72,10 @@ pub struct S3BlobStore {
     /// The same bucket, for reads.
     reads: AmazonS3,
     prefix: Path,
+    /// Whether the bucket lists its objects in the order of their names, as
+    /// a general purpose bucket does, and a directory bucket of S3 Express
+    /// One Zone does not.
+    lists_in_order: bool,
 }
 
 impl S3BlobStore {
@@ -91,6 +97,9 @@ impl S3BlobStore {
                 .with_allow_http(endpoint.starts_with("http://"));
         }
         let store = builder.clone().build().map_err(AppError::internal)?;
+        // As object_store tells a directory bucket.
+        let express = builder.get_config_value(&AmazonS3ConfigKey::S3Express);
+        let lists_in_order = express.is_none_or(|express| express != "true");
         let silence = AmazonS3ConfigKey::Client(ClientConfigKey::ReadTimeout);
         let reads = builder
             .with_credentials(Arc::clone(store.credentials()))
@@ -103,6 +112,7 @@ impl S3BlobStore {
             store,
             reads: reads.build().map_err(AppError::internal)?,
             prefix: Path::parse(&settings.prefix).map_err(AppError::internal)?,
+            lists_in_order,
         })
     }
 
@@ -180,13 +190,18 @@ impl BlobStore for S3BlobStore {
         }
     }
 
-    /// S3 lists a bucket's objects in the order of their names, 1,000 to a
-    /// request, from after the one it is given, and object_store asks for the
-    /// next 1,000 only as they are read. Its directory buckets, of S3 Express
-    /// One Zone, keep no order and take no name to start after: object_store
-    /// then reads the prefix from its start for each page, which keeps the
-    /// first keys after `after` that come, so a pass over them may miss some
-    /// (ADR 0164).
+    /// S3 lists a general purpose bucket's objects in the order of their
+    /// names, 1,000 to a request, from after the one it is given, and
+    /// object_store asks for the next 1,000 only as they are read: a page
+    /// reads as far as its last key. A directory bucket of S3 Express One
+    /// Zone keeps no order and takes no name to start after, so object_store
+    /// filters the prefix from its start. There, and wherever keys come out
+    /// of order, a page reads the prefix to its end, to keep the first keys
+    /// after `after` (ADR 0164).
+    ///
+    /// object_store fails a listing that meets an object whose name it cannot
+    /// read, such as one with an empty segment or a control character, which
+    /// no key has: the error names it.
     async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<StoredBlob>, AppError> {
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut objects = match after {
@@ -195,8 +210,12 @@ impl BlobStore for S3BlobStore {
                 .list_with_offset(Some(&self.prefix), &self.path(after)),
             None => self.store.list(Some(&self.prefix)),
         };
-        let mut page = Vec::new();
-        while page.len() < limit {
+        // The first keys so far, the last of them on top. Once the page is
+        // full of keys that came in order, none that comes later is among
+        // the first.
+        let mut first = BinaryHeap::new();
+        let (mut in_order, mut previous) = (self.lists_in_order, None);
+        while !(in_order && first.len() == limit) {
             let Some(object) = objects.try_next().await.map_err(AppError::internal)? else {
                 break;
             };
@@ -206,16 +225,48 @@ impl BlobStore for S3BlobStore {
             if after.is_some_and(|after| key <= *after) {
                 continue;
             }
+            in_order &= previous.as_ref().is_none_or(|previous| key > *previous);
+            previous = Some(key.clone());
             let modified = object.last_modified;
             let stored_at =
                 Timestamp::from_timestamp(modified.timestamp(), modified.timestamp_subsec_nanos())
                     .ok_or_else(|| {
                         AppError::internal(format!("S3 says {key} was stored at {modified}"))
                     })?;
-            page.push(StoredBlob { key, stored_at });
+            first.push(Listed(StoredBlob { key, stored_at }));
+            if first.len() > limit {
+                first.pop();
+            }
         }
-        page.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        Ok(page)
+        Ok(first
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Listed(stored)| stored)
+            .collect())
+    }
+}
+
+/// A listed content, in the order of its key, which no other content of a
+/// listing has.
+struct Listed(StoredBlob);
+
+impl PartialEq for Listed {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.key == other.0.key
+    }
+}
+
+impl Eq for Listed {}
+
+impl Ord for Listed {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.key.cmp(&other.0.key)
+    }
+}
+
+impl PartialOrd for Listed {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -1118,6 +1169,48 @@ mod tests {
         assert_eq!(keys, ["a", "b"]);
         let more = timeout(Duration::from_millis(300), s3.accept()).await;
         assert!(more.is_err(), "S3 was asked for the next page");
+    }
+
+    #[tokio::test]
+    async fn a_listing_out_of_order_still_gives_the_first_keys_after_its_cursor() {
+        let (s3, store, _) = s3_by_hand().await;
+        let list = tokio::spawn(async move { store.list(None, 2).await });
+
+        let (_, mut connection) = request_to(&s3).await;
+        let at = "2026-12-29T10:00:00.000Z";
+        let objects = [
+            ("uploads/c", at),
+            ("uploads/a", at),
+            ("uploads/d", at),
+            ("uploads/b", at),
+        ];
+        let answer = listing(&objects, None);
+        connection.write_all(answer.as_bytes()).await.unwrap();
+        let page = timeout(Duration::from_secs(10), list).await;
+
+        let page = page.expect("S3 answered").unwrap().unwrap();
+        let keys: Vec<_> = page.iter().map(|stored| stored.key.as_str()).collect();
+        assert_eq!(keys, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_directory_bucket_is_known_to_list_out_of_order() {
+        for (express, in_order) in [(false, true), (true, false)] {
+            let store = S3BlobStore::with_builder(
+                AmazonS3Builder::new()
+                    .with_region("us-west-2")
+                    .with_skip_signature(true)
+                    .with_s3_express(express),
+                &S3Settings {
+                    bucket: "bento--usw2-az1--x-s3".to_owned(),
+                    prefix: "uploads".to_owned(),
+                    endpoint: None,
+                },
+            )
+            .unwrap();
+
+            assert_eq!(store.lists_in_order, in_order, "express: {express}");
+        }
     }
 
     #[test]
