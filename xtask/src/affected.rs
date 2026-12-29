@@ -256,8 +256,8 @@ pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
     let instructions = path
         .file_name()
         .is_some_and(|name| AGENT_FILES.iter().any(|agent| name == *agent));
-    // Those of a new project are among the files that `cargo bento new`
-    // writes, which are built into it.
+    // Those of a new project are for its agents, and here files as any other
+    // that `cargo bento new` writes.
     if instructions && !path.starts_with(agents::NEW_PROJECT) {
         return match tooling(packages) {
             Some(tooling) => Owner::Instructions(&tooling.name),
@@ -278,6 +278,10 @@ pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
         .filter(|package| path.starts_with(&package.dir))
         .max_by_key(|package| package.dir.components().count());
     let Some(package) = deepest else {
+        // A test of the checks lays a project out from its files.
+        if path.starts_with(agents::NEW_PROJECT) {
+            return tooling(packages).map_or(Owner::Nothing, |tooling| Owner::Tests(&tooling.name));
+        }
         // The architecture test checks a Markdown file's links.
         let markdown = path
             .extension()
@@ -820,17 +824,26 @@ mod tests {
         }
     }
 
-    /// The program that writes them into a new project is built with them.
+    /// The checks' tests lay a project out from them, and the command that
+    /// writes them into one has their folder in its own, once it is here.
     #[test]
-    fn the_instructions_of_a_new_project_belong_to_what_writes_them() {
+    fn the_files_of_a_new_project_are_tested_whoever_holds_them() {
         let mut packages = workspace();
-        packages.push(package("writer", "cargo-bento", &[], &[]));
-        let changing = |path: &str| affected(&packages, &[PathBuf::from(path)]);
-        for path in [
+        let files = [
             "cargo-bento/template/AGENTS.md",
             "cargo-bento/template/server/CLAUDE.md",
             "cargo-bento/template/README.md",
-        ] {
+            "cargo-bento/template/xtask/Cargo.toml",
+            "cargo-bento/template/xtask/src/main.rs",
+        ];
+        for path in files {
+            let affected = affected(&packages, &[PathBuf::from(path)]);
+            assert_eq!(names(&affected), ["xtask"], "{path}");
+        }
+
+        packages.push(package("writer", "cargo-bento", &[], &[]));
+        let changing = |path: &str| affected(&packages, &[PathBuf::from(path)]);
+        for path in files {
             assert_eq!(names(&changing(path)), ["writer", "xtask"], "{path}");
         }
         let its_own = changing("cargo-bento/AGENTS.md");
