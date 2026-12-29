@@ -18,7 +18,9 @@ use std::{
 
 use anyhow::bail;
 use async_trait::async_trait;
-use jobs_application::{Claim, ClaimJobs, EnqueueJob, FinishJob, JobsUseCases, Outcome};
+use jobs_application::{
+    Claim, ClaimJobs, EnqueueJob, FinishJob, JobsUseCases, NO_TURN_WHILE_OFF, Outcome,
+};
 use jobs_domain::{JobCatalog, QUEUING_HOLD};
 use kernel::{AppError, Job, JobHandler, JobKind, Jobs, NewJob};
 use opentelemetry::{
@@ -220,12 +222,34 @@ impl Handlers {
         at_once: NonZeroU32,
         handlers: impl IntoIterator<Item = (JobKind, Arc<dyn JobHandler>)>,
     ) -> anyhow::Result<()> {
+        self.add_in_turns(at_once, "job.no_turn", handlers)
+    }
+
+    /// As [`add_at_most`](Self::add_at_most), for the handlers of a module
+    /// that is off in this process, and may be on in another.
+    pub(crate) fn add_at_most_while_off(
+        &mut self,
+        at_once: NonZeroU32,
+        handlers: impl IntoIterator<Item = (JobKind, Arc<dyn JobHandler>)>,
+    ) -> anyhow::Result<()> {
+        self.add_in_turns(at_once, NO_TURN_WHILE_OFF, handlers)
+    }
+
+    /// Adds `handlers`, of whose jobs `at_once` run at a time. One that finds
+    /// no turn free is put off with an error of the code `no_turn`.
+    fn add_in_turns(
+        &mut self,
+        at_once: NonZeroU32,
+        no_turn: &'static str,
+        handlers: impl IntoIterator<Item = (JobKind, Arc<dyn JobHandler>)>,
+    ) -> anyhow::Result<()> {
         let turns = Arc::new(Semaphore::new(usize::try_from(at_once.get())?));
         let line = Arc::new(Line::new(at_once));
         self.add(handlers.into_iter().map(|(kind, handler)| {
             let handler = TakesTurns {
                 turns: turns.clone(),
                 line: line.clone(),
+                no_turn,
                 handler,
             };
             (kind, Arc::new(handler) as Arc<dyn JobHandler>)
@@ -257,6 +281,8 @@ struct TakesTurns {
     turns: Arc<Semaphore>,
     /// Where one that finds no turn free waits, in the queue.
     line: Arc<Line>,
+    /// The code of its error.
+    no_turn: &'static str,
     handler: Arc<dyn JobHandler>,
 }
 
@@ -265,7 +291,7 @@ impl JobHandler for TakesTurns {
     async fn handle(&self, job: &Job) -> Result<(), AppError> {
         let Ok(_turn) = self.turns.try_acquire() else {
             return Err(AppError::too_many_requests(
-                "job.no_turn",
+                self.no_turn,
                 "as many of these jobs as may run at once are running",
                 self.line.join(),
             ));

@@ -11,6 +11,13 @@ use crate::{
     enqueue_job::{refresh, release},
 };
 
+/// The code of the error that puts a job off for want of a turn, where the
+/// job's module is off in this process. The queue then goes on knowing since
+/// when workers have left the job for another process
+/// ([`FinishJob::leave`]), which a job put off otherwise forgets: else one
+/// that finds no turn now and then would be left for ever.
+pub const NO_TURN_WHILE_OFF: &str = "job.no_turn_while_off";
+
 /// Ends a try with what its handler returned.
 #[derive(Clone)]
 pub struct FinishJob {
@@ -96,7 +103,10 @@ impl FinishJob {
         let error = describe(&err);
         if let Some(wait) = err.retry_after() {
             let at = now + put_off_delay(wait);
-            self.queue.pass_over(&claim.job, at, None).await?;
+            let since = job
+                .passed_over_at()
+                .filter(|_| err.code() == NO_TURN_WHILE_OFF);
+            self.queue.pass_over(&claim.job, at, since).await?;
             refresh(&*self.keys, [job], at).await;
             tracing::debug!(
                 reason = %error,
@@ -538,6 +548,38 @@ mod tests {
             .await
             .unwrap();
         assert!(later.is_empty() && jobs.dead_jobs().await.is_empty());
+    }
+
+    /// Puts the one job that is due after `seconds` off for a second, with an
+    /// error of `code`.
+    async fn put_off(jobs: &Jobs, seconds: i64, code: &'static str) {
+        let jobs = jobs.at(at(seconds));
+        let claims = jobs.claim_jobs.execute(10).await.unwrap();
+        assert_eq!(claims.len(), 1);
+        let later = AppError::too_many_requests(code, "not yet", Duration::from_secs(1));
+        let ended = jobs.finish_job.execute(&claims[0], Err(later)).await;
+        let at = at(seconds + 1);
+        assert_eq!(ended.unwrap(), Outcome::PutOff { at });
+    }
+
+    /// Only a worker that can run the job, and puts it off, starts the day
+    /// again: one that had no turn for it, with its module off, does not.
+    #[tokio::test]
+    async fn a_job_that_found_no_turn_while_its_module_is_off_goes_after_the_same_day() {
+        const DAY: i64 = 24 * 60 * 60;
+        for (code, after_the_day) in [
+            (NO_TURN_WHILE_OFF, Outcome::Done),
+            ("job.no_turn", Outcome::PutOff { at: at(DAY + 15) }),
+            ("mail.busy", Outcome::PutOff { at: at(DAY + 15) }),
+        ] {
+            let jobs = Jobs::new();
+            enqueue(&jobs, at(0)).await;
+            leave(&jobs, 0).await;
+
+            put_off(&jobs, 15, code).await;
+
+            assert_eq!(leave(&jobs, DAY).await, after_the_day, "{code}");
+        }
     }
 
     #[tokio::test]

@@ -58,7 +58,9 @@ impl Module for Door {
             .routes(routes!(come_in))
             .with_state(bell.clone());
         let parts = Parts::new(routes, NoFields(), NoFields());
-        Ok(parts.job_handlers([(RING, bell as Arc<dyn JobHandler>)]))
+        // One ring at a time.
+        let handlers = [(RING, bell as Arc<dyn JobHandler>)];
+        Ok(parts.job_handlers_at_most(NonZeroU32::MIN, handlers))
     }
 }
 
@@ -85,6 +87,8 @@ async fn come_in(State(bell): State<Arc<Bell>>) -> ApiResult<StatusCode> {
 #[async_trait]
 impl JobHandler for Bell {
     async fn handle(&self, _: &Job) -> Result<(), AppError> {
+        // As one waits that reads the rollout in Postgres.
+        tokio::task::yield_now().await;
         if !self.features.still_on(&Actor::system(), RINGING).await? {
             return Ok(());
         }
@@ -191,8 +195,40 @@ async fn a_worker_that_has_the_module_off_leaves_its_work_to_one_that_has_it_on(
     restarted.modules.queue.settled().await;
     assert_eq!(first.run_due().await, [RING, RING]);
     assert_eq!(rung(), 0);
-    restarted.advance(TimeDelta::seconds(15));
-    restarted.run_jobs().await;
+    for rings in [1, 2] {
+        restarted.advance(TimeDelta::seconds(15));
+        restarted.run_jobs().await;
+        assert_eq!(rung(), rings);
+    }
+}
 
-    assert_eq!(rung(), 2);
+/// Its jobs take turns, and of those that come up together one alone finds
+/// one: the others wait no longer than their day for that. Any that was still
+/// there would ring the bell once the module is on again.
+#[tokio::test]
+async fn work_that_waits_for_a_module_that_stays_off_is_dropped_after_a_day() {
+    let door = Door::default();
+    let rung = door.rung.clone();
+    let program = a_program().module(door).build();
+    let off = start_without(&program, "door", Off::RanBefore).await;
+    for _ in 0..3 {
+        off.enqueue(NewJob::new(RING, &()).unwrap()).await;
+    }
+
+    for _ in 0..25 * 12 {
+        off.run_jobs().await;
+        off.advance(TimeDelta::minutes(5));
+    }
+
+    let on = start(&program).await;
+    let admin = on.admin().await;
+    turn(&on, &admin, true).await;
+    let handlers = on.modules.job_handlers.clone();
+    let worker = Worker::new(&off.modules.jobs, handlers, NonZeroU32::new(16).unwrap());
+    off.advance(TimeDelta::days(1));
+    assert!(worker.run_due().await.is_empty());
+    assert_eq!(rung.load(Ordering::SeqCst), 0);
+    let admin = off.admin().await;
+    let dead = off.get("/api/v1/jobs/dead", Some(&admin)).await.body;
+    assert_eq!(dead["items"], json!([]));
 }
