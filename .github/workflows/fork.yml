@@ -12,8 +12,9 @@ name: Fork
 # pull request, all three jobs below are skipped, and none may then have the
 # name of a check that main requires: GitHub counts a skipped job as passed,
 # and it could stand in for one that failed. A skipped call reports under its
-# own name, and a skipped matrix under `${{ matrix.check }}`, as it is
-# written. xtask/tests/forks.rs holds this file to that.
+# own name, and a skipped matrix once, as `matrix.check`, since GitHub reads
+# the matrix only when the job runs. xtask/tests/forks.rs holds this file to
+# that.
 #
 # It starts on no pull request but one into main, as pull-request.yml does,
 # and for the same reason (ADR 0141).
@@ -78,6 +79,7 @@ jobs:
       - name: Report how the job ended
         env:
           CHECK: ${{ matrix.check }}
+          JOB: ${{ matrix.call == 'commit' && 'Commit checks' || 'Secret checks' }} / ${{ matrix.check }}
           RESULT: ${{ fromJSON(needs[matrix.call].outputs.jobs || '{}')[matrix.job].result }}
         run: |
           case "$RESULT" in
@@ -88,11 +90,11 @@ jobs:
               echo "$CHECK was skipped: the log of What changed says what is checked."
               ;;
             cancelled)
-              echo "::error::$CHECK was stopped: by its time limit, or by a newer push, whose own run checks that one. Its log is in this run, in the job whose name ends in \"/ $CHECK\"."
+              echo "::error::$CHECK was stopped, by its time limit, or by a newer push, which has a run of its own. Its log is that of \"$JOB\", in this run."
               exit 1
               ;;
             *)
-              echo "::error::$CHECK did not pass (${RESULT:-no result}). Its log, which says why, is in this run, in the job whose name ends in \"/ $CHECK\"."
+              echo "::error::$CHECK did not pass (${RESULT:-no result}). The log of \"$JOB\", in this run, says why."
               exit 1
               ;;
           esac

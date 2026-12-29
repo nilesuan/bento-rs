@@ -231,10 +231,12 @@ fn a_branch_of_this_repository_gets_no_second_check() {
     for (id, call) in &calls {
         assert_eq!(call.keys["if"], FROM_A_FORK, "{id}");
     }
+    let names: Vec<&str> = calls.values().map(Job::name).collect();
+    assert_eq!(names, ["Commit checks", "Secret checks"]);
     assert_eq!(reports.keys["if"], REPORTS);
     let needs = calls.keys().map(String::as_str).collect::<Vec<_>>();
     assert_eq!(reports.keys["needs"], format!("[{}]", needs.join(", ")));
-    // As it is written, which is the name that it has while it is skipped.
+    // While it is skipped, GitHub shows the expression itself: `matrix.check`.
     assert_eq!(reports.name(), "${{ matrix.check }}");
 }
 
@@ -288,14 +290,18 @@ fn the_job_that_reports_runs_nothing_but_its_script() {
 
 /// Runs the script of the job that reports, for a job that ended as `result`.
 fn report(reports: &Job, result: &str) -> Output {
+    // The names of the two calls, below which their jobs show.
+    const CALLS: &str = "${{ matrix.call == 'commit' && 'Commit checks' || 'Secret checks' }}";
     let env: BTreeMap<String, String> = reports
         .below("env:")
         .lines()
         .filter_map(entry)
         .map(|(_, name, value)| (name.to_owned(), value.to_owned()))
         .collect();
+    let job = format!("{CALLS} / ${{{{ matrix.check }}}}");
     let expected = [
         ("CHECK", "${{ matrix.check }}"),
+        ("JOB", job.as_str()),
         (
             "RESULT",
             "${{ fromJSON(needs[matrix.call].outputs.jobs || '{}')[matrix.job].result }}",
@@ -310,6 +316,7 @@ fn report(reports: &Job, result: &str) -> Output {
     Command::new("bash")
         .args(["-e", "-c", &reports.below("run: |")])
         .env("CHECK", "Format and lint")
+        .env("JOB", "Commit checks / Format and lint")
         .env("RESULT", result)
         .output()
         .expect("bash runs")
@@ -337,7 +344,7 @@ fn a_job_that_ended_otherwise_is_reported_as_failed() {
         let says = String::from_utf8_lossy(&output.stdout);
         assert!(says.starts_with("::error::"), "{result}: {says}");
         assert!(
-            says.contains("\"/ Format and lint\""),
+            says.contains("\"Commit checks / Format and lint\""),
             "{result}: it must say where the log is: {says}"
         );
         assert_eq!(says.contains("was stopped"), result == "cancelled");

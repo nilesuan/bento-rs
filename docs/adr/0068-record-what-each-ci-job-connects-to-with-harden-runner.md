@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-13
 - Amended by [0070](0070-leave-harden-runner-out-of-the-jobs-that-can-ask-for-an-oidc-token.md): Scorecard's job leaves Harden-Runner out too, as does every job that can ask for an OIDC token
+- Amended by [0210](0210-report-the-checks-of-a-push-on-a-forks-pull-request.md): so do the jobs of `fork.yml` that report how another job ended, under the name of a required check
 
 ## Context
 
