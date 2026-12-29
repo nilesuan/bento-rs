@@ -2,22 +2,31 @@
 //! what encrypts and opens a row's values with them.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
-    sync::{Arc, PoisonError, RwLock},
+    sync::{Arc, OnceLock, PoisonError, RwLock},
     time::Duration,
 };
 
-use kernel::AppError;
-use sqlx::{PgConnection, Postgres, QueryBuilder};
+use kernel::{AppError, Author, Change, Clock, SystemClock};
+use opentelemetry::{
+    KeyValue, global,
+    metrics::{Counter, Meter},
+};
+use sqlx::{PgConnection, Postgres, QueryBuilder, Transaction, migrate::Migrator};
 use tokio::{sync::Mutex, time::Instant};
 use uuid::Uuid;
 
 use super::{
-    EncryptedColumn, Encryption, Unopened, Why,
+    EncryptedColumn, Encryption, Protected, SignedTable, Unopened, Why,
     cipher::{DataKey, DataSecret, Place, Standing},
+    renew::Tending,
 };
-use crate::{config::EncryptionMode, database::Database};
+use crate::{
+    config::EncryptionMode,
+    database::{Database, record_change_in},
+};
 
 /// How long an instance goes by the versions that it has read. So it writes
 /// with a new version, and counts out a retired one, within this time.
@@ -27,6 +36,12 @@ const RECENT: Duration = Duration::from_secs(60);
 /// database is away. No version is retired sooner than an hour after the
 /// last row used it, so nothing is encrypted with a retired one.
 const USABLE: Duration = Duration::from_secs(10 * 60);
+
+/// How long a [`Sealer`] encrypts and signs after the versions that it goes
+/// by were read. A task that kept one for longer, or that was held up, would
+/// go on with a version that may be retired by the time its rows are saved,
+/// and they would not count.
+const SEALS_FOR: Duration = Duration::from_secs(30 * 60);
 
 /// Begins a read of the versions. Postgres ends it by itself once it has
 /// waited 2 seconds, as for a lock: whoever waits for it can mostly go on
@@ -42,26 +57,42 @@ const BEGIN_READ: &str = "BEGIN READ ONLY; \
 /// waiting behind it.
 const READ_WITHIN: Duration = Duration::from_millis(7_500);
 
+/// The rows that no version encrypted or signed.
+pub(super) const NONE: &str = "(key_version IS NULL OR key_version <= 0)";
+
+/// Begins a transaction that makes a version of a key, or changes one.
+/// Postgres ends it by itself once it has waited 5 seconds, as for a lock.
+pub(super) const BEGIN_CHANGE: &str = "BEGIN; \
+     SET LOCAL statement_timeout = '5s'; \
+     SET LOCAL idle_in_transaction_session_timeout = '5s'";
+
 /// The key of one module, which encrypts the values of the columns on the
-/// module's list, and opens them.
+/// module's list, and opens them, and signs the rows of the tables on its
+/// other list, and checks them.
 ///
 /// It has numbered versions, each a row of the module's table `data_keys`,
-/// locked with the root key. The newest encrypts, and each row says which
-/// one encrypted it, so that an old and a new version work side by side.
+/// locked with the root key. The newest encrypts and signs, and each row says
+/// which one did, so that an old and a new version work side by side.
 ///
 /// Cloning is cheap: clones share the versions that they have read.
 #[derive(Clone)]
-pub struct ModuleKeys(Arc<Inner>);
+pub struct ModuleKeys(pub(super) Arc<Inner>);
 
-struct Inner {
-    module: &'static str,
-    database: Database,
-    columns: &'static [EncryptedColumn],
-    encryption: Encryption,
+pub(super) struct Inner {
+    pub(super) module: &'static str,
+    pub(super) database: Database,
+    pub(super) protected: Protected,
+    pub(super) encryption: Encryption,
+    /// The module's migrations, as this program has them.
+    migrations: OnceLock<&'static Migrator>,
+    /// Counts what does not count.
+    refused: Counter<u64>,
     at_hand: RwLock<Arc<Versions>>,
     /// Held while a task reads the versions through the pool, so that one
     /// does it for all. Holds how the last read failed, and when.
     reading: Mutex<Option<(Instant, KeysError)>>,
+    /// What the worker that goes over the rows remembers of its last time.
+    pub(super) tending: Mutex<Tending>,
 }
 
 /// Shows no key.
@@ -75,13 +106,13 @@ impl fmt::Debug for ModuleKeys {
 }
 
 /// The versions of a module's key, as `data_keys` held them.
-struct Versions {
+pub(super) struct Versions {
     /// When the read began.
     read_at: Instant,
-    found: BTreeMap<i32, Version>,
+    pub(super) found: BTreeMap<i32, Version>,
 }
 
-enum Version {
+pub(super) enum Version {
     Open(Standing, Arc<DataKey>),
     /// No root key in the settings opens it.
     Locked {
@@ -93,7 +124,7 @@ enum Version {
 
 impl Versions {
     /// The newest that still counts: the one to encrypt with.
-    fn newest(&self) -> Option<(i32, &Arc<DataKey>)> {
+    pub(super) fn newest(&self) -> Option<(i32, &Arc<DataKey>)> {
         self.found
             .iter()
             .rev()
@@ -101,6 +132,13 @@ impl Versions {
                 Version::Open(Standing::Live, key) => Some((*number, key)),
                 _ => None,
             })
+    }
+
+    /// The number of the version to make next. `None` after the last that a
+    /// column holds.
+    fn next_number(&self) -> Option<i32> {
+        let last = self.found.keys().next_back();
+        last.map_or(Some(1), |last| last.checked_add(1))
     }
 }
 
@@ -112,6 +150,12 @@ pub enum KeysError {
          its values: apply the migrations first, with the `migrate` command"
     )]
     NoTable { module: &'static str },
+    #[error(
+        "the {module} module has no table {module}.changes, which holds a record of each new \
+         version of its key: apply the migrations first, with the `migrate` command. If none \
+         makes that table, docs/guides/encrypt-sensitive-data.md has the one to add"
+    )]
+    NoChanges { module: &'static str },
     #[error(
         "APP_ENCRYPTION_KEY is not the key that locked version {version} of the {module} \
          module's key, nor is any of APP_ENCRYPTION_PREVIOUS_KEYS. Set the one that this \
@@ -126,15 +170,38 @@ pub enum KeysError {
     NoRootKey { module: &'static str, version: i32 },
     #[error(
         "{column} has values that are not encrypted, which do not count while APP_ENCRYPTION is \
-         on. If an earlier release or another APP_ENCRYPTION wrote them, set it to `both` until \
-         none is left: it encrypts what is written, and still reads the others. If neither did, \
-         something else put them into the database, and `both` would count them: look at them \
-         first"
+         on. If an earlier release or another APP_ENCRYPTION wrote them, set it to `both`: it \
+         encrypts what is written, and still reads the others. Then encrypt what is there, with \
+         `keys rotate --all`, and set it back: docs/guides/encrypt-sensitive-data.md has the \
+         steps. If neither did, something else put them into the database, and `both` would \
+         count them: look at them first"
     )]
     ReadableValues { column: EncryptedColumn },
     #[error(
-        "{table} has rows that were encrypted with a key which {module}.data_keys does not hold. \
-         Restore that table, from the same backup as the rows"
+        "{table} has rows that are not signed, which do not count while APP_ENCRYPTION is on. If \
+         an earlier release or another APP_ENCRYPTION wrote them, set it to `both`: it signs \
+         what is written, and still counts the others. Then look at who is an admin, sign what \
+         is there, with `keys rotate --all`, and set it back: \
+         docs/guides/encrypt-sensitive-data.md has the steps. If neither did, something else put \
+         them into the database, and `both` would count them: look at them first"
+    )]
+    UnsignedRows { table: &'static str },
+    #[error(
+        "{list} has something for who has no row in {table}, which would sign it, so it does not \
+         count while APP_ENCRYPTION is on. If an earlier release or another APP_ENCRYPTION wrote \
+         it, set it to `both`: that signs what is written, and still counts the rest. Then look \
+         at who is an admin, sign what is there, with `keys rotate --all`, and set it back: \
+         docs/guides/encrypt-sensitive-data.md has the steps. If neither did, something else put \
+         it into the database, or deleted the row, and `both` would count what is there: look at \
+         it first"
+    )]
+    UnsignedList {
+        list: &'static str,
+        table: &'static str,
+    },
+    #[error(
+        "{table} has rows that were encrypted or signed with a key which {module}.data_keys does \
+         not hold. Restore that table, from the same backup as the rows"
     )]
     LostKey {
         module: &'static str,
@@ -145,11 +212,69 @@ pub enum KeysError {
          nothing can be encrypted until it is restored"
     )]
     NoVersion { module: &'static str },
+    #[error(
+        "{module}.data_keys holds version {} of the {module} module's key, and there is none \
+         after it. Bento counts them from 1, so somebody else put a version there that is far \
+         above the others: find it with `keys list`, and delete its row",
+        i32::MAX
+    )]
+    LastVersion { module: &'static str },
+    #[error(
+        "a newer release has changed the tables of the {module} module: \
+         {module}._sqlx_migrations holds a migration that this build of the program does not \
+         have. It may encrypt or sign what this one knows nothing of, and would leave behind. \
+         Change the key with that release, once every process runs it"
+    )]
+    NewerTables { module: &'static str },
+    #[error(
+        "this database login may not read {module}._sqlx_migrations, which says whether a newer \
+         release has changed the module's tables, and with it what its key encrypts and signs. \
+         Have the role that runs the migrations grant it: GRANT SELECT ON \
+         {module}._sqlx_migrations TO <this login>"
+    )]
+    HistoryRefused { module: &'static str },
     #[error("{column} is not on the list of columns that the {module} module encrypts")]
     NotListed {
         module: &'static str,
         column: EncryptedColumn,
     },
+    #[error("{table} is not on the list of tables that the {module} module signs")]
+    TableNotListed {
+        module: &'static str,
+        table: &'static str,
+    },
+    #[error("the signature of a row of {table} covers no {column}, which the code gives for one")]
+    NotSigned {
+        table: &'static str,
+        column: &'static str,
+    },
+    #[error("the signature of a row of {table} covers {column}, which the code does not give")]
+    NotGiven {
+        table: &'static str,
+        column: &'static str,
+    },
+    #[error(
+        "a query for rows of {table} selects {column}, which their signature does not cover, so \
+         that somebody else may have written it. Leave it out, or put it on the list of the \
+         table's columns, or, where nobody gains anything from changing it, name it in \
+         OfSignedTable::UNSIGNED"
+    )]
+    NotCovered { table: &'static str, column: String },
+    #[error(
+        "a query for rows of {table} selects two columns called {column}: only one of them would \
+         be checked"
+    )]
+    SelectedTwice { table: &'static str, column: String },
+    #[error(
+        "a row of {table} is to be locked or signed outside a transaction, where its lock would \
+         end at once, and its signature not be saved together with what it covers"
+    )]
+    NoTransaction { table: &'static str },
+    #[error(
+        "not every signature of a row of {table} was saved: write a new row before its \
+         signature, and give each row once"
+    )]
+    NotSaved { table: &'static str },
     #[error("{column} takes the place of a readable column: write both, with `seal_in_place`")]
     InPlace { column: EncryptedColumn },
     #[error("{column} takes no other column's place: write it with `seal`")]
@@ -159,6 +284,12 @@ pub enum KeysError {
         column: EncryptedColumn,
         tie: &'static str,
     },
+    #[error(
+        "the {module} module's key was taken more than {SEALS_FOR:?} ago, and may have been \
+         replaced since: ask for it with `to_write` right before the transaction that writes the \
+         rows"
+    )]
+    OldSealer { module: &'static str },
     #[error("the {module} module's keys could not be read or saved")]
     Database {
         module: &'static str,
@@ -177,75 +308,194 @@ impl From<KeysError> for AppError {
     }
 }
 
+/// Counts the rows and the values that were read and do not count, whatever
+/// they were put there by.
+fn refused(meter: &Meter) -> Counter<u64> {
+    meter
+        .u64_counter("crypto.refused")
+        .with_unit("{item}")
+        .with_description(
+            "Rows and encrypted values that were read from the database and did not count, since \
+             nothing shows that Bento wrote them, by table and reason: readable, unsigned, \
+             missing_row, changed, retired_key, locked_key or unknown_key.",
+        )
+        .build()
+}
+
 impl ModuleKeys {
-    /// The key of `module`, which encrypts `columns`, in `database`, the
-    /// module's own. Makes its first version if it has none, and fails where
-    /// going on would lose something: without the root key that locked a
-    /// version in use, or while there are rows that would not count.
+    /// The key of `module`, which encrypts and signs what is on the lists of
+    /// `protected`, in `database`, the module's own. Makes its first version
+    /// if it has none, and fails where going on would lose something: without
+    /// the root key that locked a version in use, or while there are rows
+    /// that would not count.
     ///
     /// Instances that start at the same moment end up with the same key: the
     /// first to save it wins, and the others read it.
     pub async fn start(
         module: &'static str,
         database: Database,
-        columns: &'static [EncryptedColumn],
+        protected: impl Into<Protected>,
         encryption: &Encryption,
     ) -> Result<Self, KeysError> {
-        let keys = Self::unread(module, database, columns, encryption);
-        let mut versions = keys.read_since(Instant::now(), None).await?;
-        keys.check(&versions)?;
-        if keys.lost(&versions).await?.is_some() {
-            // Another instance may have made a version since, and written a
-            // row with it.
-            versions = keys.read_since(Instant::now(), None).await?;
-            keys.check(&versions)?;
-            if let Some(table) = keys.lost(&versions).await? {
-                return Err(KeysError::LostKey { module, table });
-            }
-        }
+        let keys = Self::unread(module, database, protected, encryption);
+        let mut versions = keys.read_whole().await?;
+        // Now, and not when the first new version is made, which may be a
+        // year from now.
+        keys.check_changes().await?;
         if encryption.mode() == EncryptionMode::On {
             keys.check_readable_values().await?;
+            keys.check_unsigned_rows().await?;
+            keys.check_lists_without_a_row().await?;
         }
         if versions.newest().is_none() && encryption.mode() != EncryptionMode::Off {
-            let next = versions.found.keys().next_back().map_or(1, |last| last + 1);
-            keys.make(next).await?;
+            keys.make(keys.next_number(&versions)?).await?;
             versions = keys.read_since(Instant::now(), None).await?;
             // Another instance may have made it, under another root key.
-            keys.check(&versions)?;
+            keys.check(&versions).await?;
         }
         Ok(keys)
     }
 
-    /// As [`start`](Self::start), before it has asked the database.
-    pub(crate) fn unread(
+    /// The versions that `data_keys` holds now, if each one in use opens, and
+    /// every row's is among them. Fails otherwise: with the wrong root key,
+    /// or without some of the versions, a new one would only hide the loss.
+    pub(super) async fn read_whole(&self) -> Result<Arc<Versions>, KeysError> {
+        let mut versions = self.read_since(Instant::now(), None).await?;
+        self.check(&versions).await?;
+        if self.lost(&versions).await?.is_some() {
+            // Another instance may have made a version since, and written a
+            // row with it.
+            versions = self.read_since(Instant::now(), None).await?;
+            self.check(&versions).await?;
+            if let Some(table) = self.lost(&versions).await? {
+                let module = self.0.module;
+                return Err(KeysError::LostKey { module, table });
+            }
+        }
+        Ok(versions)
+    }
+
+    /// As [`start`](Self::start), before it has asked the database: for an
+    /// operator, who has to see what is there where a start would not go on.
+    pub fn unread(
         module: &'static str,
         database: Database,
-        columns: &'static [EncryptedColumn],
+        protected: impl Into<Protected>,
         encryption: &Encryption,
     ) -> Self {
         Self(Arc::new(Inner {
             module,
             database,
-            columns,
+            protected: protected.into(),
             encryption: encryption.clone(),
+            migrations: OnceLock::new(),
+            refused: refused(&global::meter(env!("CARGO_PKG_NAME"))),
             at_hand: RwLock::new(Arc::new(Versions {
                 read_at: Instant::now(),
                 found: BTreeMap::new(),
             })),
             reading: Mutex::new(None),
+            tending: Mutex::new(Tending::default()),
         }))
     }
 
+    /// The same key, which is changed, and whose rows are written anew, only
+    /// while the module's database holds no migration that `migrations`
+    /// lacks, by its history, `<module>._sqlx_migrations`.
+    ///
+    /// Otherwise a newer release has run there, and may encrypt or sign more
+    /// than the lists that this program has. A row has one version for all
+    /// that is encrypted in it: written anew here, a value that this program
+    /// knows nothing of would be left to a version that its row no longer
+    /// names, and be lost.
+    #[must_use]
+    pub fn with_migrations(self, migrations: &'static Migrator) -> Self {
+        // Given twice, the first counts: both are the program's own.
+        self.0.migrations.get_or_init(|| migrations);
+        self
+    }
+
+    /// The number of the version to make after `versions`.
+    pub(super) fn next_number(&self, versions: &Versions) -> Result<i32, KeysError> {
+        let module = self.0.module;
+        versions
+            .next_number()
+            .ok_or(KeysError::LastVersion { module })
+    }
+
+    /// The module whose key it is.
+    pub fn module(&self) -> &'static str {
+        self.0.module
+    }
+
+    /// Whether it encrypts and signs: `APP_ENCRYPTION`.
+    pub fn mode(&self) -> EncryptionMode {
+        self.0.encryption.mode()
+    }
+
     /// Whether every version in use opens.
-    fn check(&self, versions: &Versions) -> Result<(), KeysError> {
-        let locked = versions.found.iter().find_map(|(version, found)| {
-            matches!(found, Version::Locked { retired: false }).then_some(*version)
-        });
-        locked.map_or(Ok(()), |version| Err(self.locked(version)))
+    async fn check(&self, versions: &Versions) -> Result<(), KeysError> {
+        for (version, found) in &versions.found {
+            if !matches!(found, Version::Locked { retired: false }) {
+                continue;
+            }
+            // While nothing is encrypted, one that no value needs is no loss:
+            // so the root key can go once the values are readable.
+            if self.mode() != EncryptionMode::Off || self.is_on_a_row(*version).await? {
+                return Err(self.locked(*version));
+            }
+        }
+        Ok(())
+    }
+
+    /// The tables with rows that count for less without the version that they
+    /// name. While `APP_ENCRYPTION` is `off`, a signed row counts as it is.
+    fn tables_that_need_it(&self) -> BTreeSet<&'static str> {
+        let Protected { encrypted, .. } = self.0.protected;
+        match self.mode() {
+            EncryptionMode::Off => Protected::from(encrypted).tables(),
+            EncryptionMode::On | EncryptionMode::Both => self.0.protected.tables(),
+        }
+    }
+
+    /// Whether a row needs this version.
+    async fn is_on_a_row(&self, version: i32) -> Result<bool, KeysError> {
+        for table in self.tables_that_need_it() {
+            if self.finds(table, "key_version = $1", &[version]).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Looks for the module's table of changes, which holds the record of
+    /// each version that is made.
+    pub(super) async fn check_changes(&self) -> Result<(), KeysError> {
+        let module = self.0.module;
+        let is_there: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(self.changes())
+            .fetch_one(self.0.database.writer())
+            .await
+            .map_err(|error| self.failed(error))?;
+        if is_there {
+            Ok(())
+        } else {
+            Err(KeysError::NoChanges { module })
+        }
+    }
+
+    /// The module's table of changes.
+    pub(super) fn changes(&self) -> String {
+        format!("{}.changes", self.0.module)
+    }
+
+    /// The action that a new version of the key is recorded as.
+    pub(super) fn make_key(&self) -> String {
+        format!("{}:MakeKey", self.0.module)
     }
 
     /// Why this version, which `data_keys` holds, does not open.
-    fn locked(&self, version: i32) -> KeysError {
+    pub(super) fn locked(&self, version: i32) -> KeysError {
         let module = self.0.module;
         match self.0.encryption.root {
             Some(_) => KeysError::WrongRootKey { module, version },
@@ -280,20 +530,54 @@ impl ModuleKeys {
     /// release that knew of no other. An index finds them, so this takes no
     /// longer in a large table.
     async fn check_readable_values(&self) -> Result<(), KeysError> {
-        for column in self.0.columns {
+        for column in self.0.protected.encrypted {
             let EncryptedColumn { table, name, .. } = column;
             let condition = match column.replaces {
-                Some(readable) => format!(
-                    "{readable} <> '' \
-                     AND ({name} IS NULL OR key_version IS NULL OR key_version = 0)"
-                ),
-                None => format!("key_version = 0 AND {name} IS NOT NULL"),
+                Some(readable) => format!("{readable} <> '' AND ({name} IS NULL OR {NONE})"),
+                None => format!("key_version <= 0 AND {name} IS NOT NULL"),
             };
             if self.finds(table, &condition, &[]).await? {
                 return Err(KeysError::ReadableValues { column: *column });
             }
         }
         Ok(())
+    }
+
+    /// Looks for rows that are not signed, which do not count while
+    /// `APP_ENCRYPTION` is `on`: those of a release that knew of no
+    /// signature, or that were written while it was `off`. It takes no longer
+    /// in a large table either.
+    async fn check_unsigned_rows(&self) -> Result<(), KeysError> {
+        for table in self.0.protected.signed {
+            if self.finds(table.name, NONE, &[]).await? {
+                return Err(KeysError::UnsignedRows { table: table.name });
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks for something on a list whose owner has no row to sign it, where
+    /// the rows of a table hold their lists alone, and `keys rotate` makes
+    /// those that are missing. While `APP_ENCRYPTION` is `on`, that does not
+    /// count, and a query for the row finds nothing that would say so.
+    ///
+    /// It reads such a list once: a million rows take a third of a second.
+    async fn check_lists_without_a_row(&self) -> Result<(), KeysError> {
+        for table in self.0.protected.signed {
+            for list in table.lists_alone() {
+                let from = format!("{} AS list", list.table);
+                if self.finds(&from, &list.has_no_owner(table), &[]).await? {
+                    let (list, table) = (list.table, table.name);
+                    return Err(KeysError::UnsignedList { list, table });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `table` is on the module's list.
+    pub(super) fn lists(&self, table: &SignedTable) -> Result<(), KeysError> {
+        self.0.protected.signs(self.0.module, table)
     }
 
     /// A table with rows that need a version which is not in `versions`: its
@@ -308,8 +592,7 @@ impl ModuleKeys {
             }
             after = *version;
         }
-        let tables: BTreeSet<_> = self.0.columns.iter().map(|column| column.table).collect();
-        for table in tables {
+        for table in self.tables_that_need_it() {
             let mut lost = self.finds(table, "key_version > $1", &[after]).await?;
             for (low, high) in &gaps {
                 let between = "key_version > $1 AND key_version < $2";
@@ -322,13 +605,24 @@ impl ModuleKeys {
         Ok(None)
     }
 
-    /// Makes a version with this number, unless there is one.
-    async fn make(&self, version: i32) -> Result<(), KeysError> {
+    /// Makes a version with this number, unless there is one, and records it
+    /// in the module's table of changes. Returns whether it did.
+    pub(super) async fn make(&self, version: i32) -> Result<bool, KeysError> {
         let module = self.0.module;
         let Some(root) = &self.0.encryption.root else {
             return Err(KeysError::NoRootKey { module, version });
         };
         let locked = root.lock(module, version, Standing::Live, &DataSecret::random());
+        let change = Change {
+            id: Uuid::now_v7(),
+            at: SystemClock.now(),
+            by: Author::System,
+            action: self.make_key(),
+            resource: kernel::urn(module, "key", version),
+            related: None,
+            principal: None,
+        };
+        let mut tx = self.begin(BEGIN_CHANGE).await?;
         // ast-grep-ignore: no-formatted-sql (`module` is a name from code)
         let mut insert = QueryBuilder::<Postgres>::new(format!(
             "INSERT INTO {module}.data_keys (id, version, locked_key, created_at) \
@@ -340,38 +634,70 @@ impl ModuleKeys {
             .bind(Uuid::now_v7())
             .bind(version)
             .bind(locked)
-            .execute(self.0.database.writer())
+            .execute(&mut *tx)
             .await
             .map_err(|error| self.failed(error))?;
-        if made.rows_affected() == 1 {
-            tracing::info!(module, version, "made a new version of the module's key");
+        if made.rows_affected() == 0 {
+            return Ok(false);
         }
-        Ok(())
+        record_change_in(&mut tx, &self.changes(), &change)
+            .await
+            .map_err(|error| self.failed(error))?;
+        tx.commit().await.map_err(|error| self.failed(error))?;
+        change.trace();
+        tracing::info!(module, version, "made a new version of the module's key");
+        Ok(true)
+    }
+
+    /// Begins a transaction on the writer, with the limits that `begin` sets.
+    pub(super) async fn begin(
+        &self,
+        begin: &'static str,
+    ) -> Result<Transaction<'static, Postgres>, KeysError> {
+        let writer = self.0.database.writer();
+        writer
+            .begin_with(begin)
+            .await
+            .map_err(|error| self.failed(error))
     }
 
     /// What encrypts the values of a row that is about to be written. Ask
     /// for it before the transaction that writes the row begins: it may take
-    /// a connection of its own from the pool.
+    /// a connection of its own from the pool. Ask again for each transaction:
+    /// it stops working after half an hour, since the key may have been
+    /// changed by then.
     pub async fn to_write(&self) -> Result<Sealer, AppError> {
-        let key = if self.0.encryption.mode() == EncryptionMode::Off {
-            None
-        } else {
-            let versions = self.recent(None).await?;
-            let (version, key) = versions.newest().ok_or(KeysError::NoVersion {
-                module: self.0.module,
-            })?;
-            Some((version, Arc::clone(key)))
+        let versions = match self.mode() {
+            EncryptionMode::Off => self.at_hand(),
+            EncryptionMode::On | EncryptionMode::Both => self.recent(None).await?,
+        };
+        Ok(self.sealer(&versions)?)
+    }
+
+    /// What encrypts and signs with the newest of `versions`; or, while
+    /// `APP_ENCRYPTION` is `off`, with none.
+    fn sealer(&self, versions: &Versions) -> Result<Sealer, KeysError> {
+        let module = self.0.module;
+        let key = match self.mode() {
+            EncryptionMode::Off => None,
+            EncryptionMode::On | EncryptionMode::Both => {
+                let newest = versions.newest().ok_or(KeysError::NoVersion { module });
+                let (version, key) = newest?;
+                Some((version, Arc::clone(key)))
+            }
         };
         Ok(Sealer {
             keys: self.clone(),
             key,
+            read_at: versions.read_at,
         })
     }
 
     /// What opens the values of rows that were read, whose `key_version` is
     /// one of `versions`. While only encrypted values count, it fails when
     /// the settings lack the root key that one of them is locked with, which
-    /// says nothing of the values.
+    /// says nothing of the values. Not for one that is called retired: what
+    /// it encrypted or signed does not count, with that root key or without.
     pub async fn to_read(
         &self,
         versions: impl IntoIterator<Item: Into<Option<i32>>>,
@@ -393,39 +719,73 @@ impl ModuleKeys {
     async fn opener(
         &self,
         versions: impl IntoIterator<Item: Into<Option<i32>>>,
-        mut on: Option<&mut PgConnection>,
+        on: Option<&mut PgConnection>,
     ) -> Result<Opener, AppError> {
-        // Without a version, or with 0, a row's values are not encrypted.
-        let needed: BTreeSet<i32> = versions
-            .into_iter()
-            .filter_map(Into::into)
-            .filter(|version| *version > 0)
-            .collect();
-        let mut at_hand = self.at_hand();
-        if !needed.is_empty() {
-            at_hand = self.recent(on.as_deref_mut()).await?;
-            // Another instance has just made it, or somebody made it up.
-            if needed
-                .iter()
-                .any(|version| !at_hand.found.contains_key(version))
-            {
-                at_hand = self.read_since(Instant::now(), on).await?;
-            }
-            // Then the value may well be right, and an instance with the
-            // right settings opens it. In the other modes, the row may hold
-            // the value readable too, which needs no key.
-            if self.0.encryption.mode() == EncryptionMode::On {
-                for version in needed {
-                    if let Some(Version::Locked { .. }) = at_hand.found.get(&version) {
-                        return Err(self.locked(version).into());
-                    }
+        let needed = needed(versions);
+        let versions = self.with(&needed, on).await?;
+        // Then the value may well be right, and an instance with the right
+        // settings opens it. In the other modes, the row counts without a
+        // signature, and may hold the value readable too, which needs no key.
+        if self.0.encryption.mode() == EncryptionMode::On {
+            for version in needed {
+                let found = versions.found.get(&version);
+                if matches!(found, Some(Version::Locked { retired: false })) {
+                    return Err(self.locked(version).into());
                 }
             }
         }
         Ok(Opener {
+            module: self.0.module,
+            protected: self.0.protected,
             mode: self.0.encryption.mode(),
-            versions: at_hand,
+            versions,
+            refused: Some(self.0.refused.clone()),
         })
+    }
+
+    /// As [`to_read_on`](Self::to_read_on), for who goes over the rows: a
+    /// value whose version no root key opens does not count, as if there were
+    /// none, and stops nobody. What does not count is not counted either: the
+    /// same row would be, time and again.
+    ///
+    /// With it comes what writes the same rows anew: with the newest version
+    /// of those that it knows, theirs among them. So it takes no row back
+    /// from one that another command has made meanwhile.
+    pub(super) async fn to_renew_on(
+        &self,
+        conn: &mut PgConnection,
+        versions: impl IntoIterator<Item: Into<Option<i32>>>,
+    ) -> Result<(Opener, Sealer), KeysError> {
+        let versions = self.with(&needed(versions), Some(conn)).await?;
+        let sealer = self.sealer(&versions)?;
+        let opener = Opener {
+            module: self.0.module,
+            protected: self.0.protected,
+            mode: self.mode(),
+            versions,
+            refused: None,
+        };
+        Ok((opener, sealer))
+    }
+
+    /// The versions at hand, read again if one of `needed` is not among them.
+    async fn with(
+        &self,
+        needed: &BTreeSet<i32>,
+        mut on: Option<&mut PgConnection>,
+    ) -> Result<Arc<Versions>, KeysError> {
+        if needed.is_empty() {
+            return Ok(self.at_hand());
+        }
+        let at_hand = self.recent(on.as_deref_mut()).await?;
+        // Another instance has just made it, or somebody made it up.
+        if needed
+            .iter()
+            .any(|version| !at_hand.found.contains_key(version))
+        {
+            return self.read_since(Instant::now(), on).await;
+        }
+        Ok(at_hand)
     }
 
     fn at_hand(&self) -> Arc<Versions> {
@@ -439,7 +799,10 @@ impl ModuleKeys {
 
     /// The versions as they were at most a minute ago; or, when they cannot
     /// be read, at most ten.
-    async fn recent(&self, on: Option<&mut PgConnection>) -> Result<Arc<Versions>, KeysError> {
+    pub(super) async fn recent(
+        &self,
+        on: Option<&mut PgConnection>,
+    ) -> Result<Arc<Versions>, KeysError> {
         let at_hand = self.at_hand();
         let age = at_hand.read_at.elapsed();
         if age < RECENT {
@@ -467,7 +830,7 @@ impl ModuleKeys {
 
     /// The versions, by a read that began after `moment`: another task's,
     /// if one has made it meanwhile.
-    async fn read_since(
+    pub(super) async fn read_since(
         &self,
         moment: Instant,
         on: Option<&mut PgConnection>,
@@ -512,11 +875,7 @@ impl ModuleKeys {
     }
 
     async fn read_through_the_pool(&self) -> Result<Versions, KeysError> {
-        let writer = self.0.database.writer();
-        let mut tx = writer
-            .begin_with(BEGIN_READ)
-            .await
-            .map_err(|error| self.failed(error))?;
+        let mut tx = self.begin(BEGIN_READ).await?;
         let read = self.read(&mut tx).await?;
         tx.commit().await.map_err(|error| self.failed(error))?;
         Ok(read)
@@ -550,9 +909,38 @@ impl ModuleKeys {
         Ok(Versions { read_at, found })
     }
 
-    fn failed(&self, source: sqlx::Error) -> KeysError {
+    /// Goes on only while the module's tables are as this program knows them,
+    /// where it was told which migrations it has
+    /// ([`with_migrations`](Self::with_migrations)).
+    ///
+    /// For what writes rows anew, in the transaction that holds the lock of
+    /// each: a migration that adds a column to their table waits for it, and
+    /// so does whoever writes to them, so that what this finds holds until
+    /// the transaction ends.
+    pub(super) async fn check_history(&self, conn: &mut PgConnection) -> Result<(), KeysError> {
         let module = self.0.module;
-        let code = source.as_database_error().and_then(|error| error.code());
+        let Some(migrations) = self.0.migrations.get() else {
+            return Ok(());
+        };
+        let known: Vec<i64> = migrations.iter().map(|known| known.version).collect();
+        // ast-grep-ignore: no-formatted-sql (`module` is a name from code)
+        let mut newer = QueryBuilder::<Postgres>::new(format!(
+            "SELECT EXISTS (SELECT 1 FROM {module}._sqlx_migrations WHERE version <> ALL($1))"
+        ));
+        let newer = newer.build_query_scalar().bind(known).fetch_one(conn).await;
+        match newer {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(KeysError::NewerTables { module }),
+            Err(error) if code_of(&error).as_deref() == Some("42501") => {
+                Err(KeysError::HistoryRefused { module })
+            }
+            Err(error) => Err(self.failed(error)),
+        }
+    }
+
+    pub(super) fn failed(&self, source: sqlx::Error) -> KeysError {
+        let module = self.0.module;
+        let code = code_of(&source);
         // undefined_table, or invalid_schema_name.
         if matches!(code.as_deref(), Some("42P01" | "3F000")) {
             KeysError::NoTable { module }
@@ -561,6 +949,21 @@ impl ModuleKeys {
             KeysError::Database { module, source }
         }
     }
+}
+
+/// Postgres's code for `error`, if it comes from there.
+pub(super) fn code_of(error: &sqlx::Error) -> Option<Cow<'_, str>> {
+    error.as_database_error().and_then(|error| error.code())
+}
+
+/// The versions of the module's key that rows need. Without one, or with 0,
+/// a row's values are not encrypted.
+fn needed(versions: impl IntoIterator<Item: Into<Option<i32>>>) -> BTreeSet<i32> {
+    versions
+        .into_iter()
+        .filter_map(Into::into)
+        .filter(|version| *version > 0)
+        .collect()
 }
 
 /// An error and what caused it, on one line.
@@ -599,16 +1002,34 @@ fn place(column: &EncryptedColumn, row: Uuid, ties: &[Tie<'_>]) -> Result<Place,
     Ok(Place::new(&parts))
 }
 
-/// Encrypts the values of the rows that are about to be written, with the
-/// newest version of the module's key.
+/// Encrypts the values of the rows that are about to be written, and signs
+/// the rows, with the newest version of the module's key.
 #[derive(Clone)]
 pub struct Sealer {
-    keys: ModuleKeys,
+    pub(super) keys: ModuleKeys,
     /// `None` while `APP_ENCRYPTION` is `off`.
-    key: Option<(i32, Arc<DataKey>)>,
+    pub(super) key: Option<(i32, Arc<DataKey>)>,
+    /// When the read of the versions began that `key` is the newest of.
+    pub(super) read_at: Instant,
 }
 
 impl Sealer {
+    /// The version and its key, unless it may have been replaced and retired
+    /// by the time that the rows are saved.
+    pub(super) fn key(&self) -> Result<Option<&(i32, Arc<DataKey>)>, KeysError> {
+        if self.key.is_some() && self.read_at.elapsed() > SEALS_FOR {
+            let module = self.keys.0.module;
+            return Err(KeysError::OldSealer { module });
+        }
+        Ok(self.key.as_ref())
+    }
+
+    /// What a row's `key_version` takes: 0 says that nothing in it is
+    /// encrypted or signed.
+    pub(super) fn version(&self) -> i32 {
+        self.key.as_ref().map_or(0, |(version, _)| *version)
+    }
+
     /// For the values of the row with this id.
     pub fn row(&self, id: Uuid) -> RowSealer<'_> {
         RowSealer {
@@ -636,6 +1057,9 @@ pub struct InPlace<'v> {
     pub readable: &'v str,
     /// The value encrypted. `None` while `APP_ENCRYPTION` is `off`.
     pub sealed: Option<Vec<u8>>,
+    /// What the column holds that says which of the two do
+    /// ([`EncryptedColumn::marked`]), where there is one.
+    pub mark: Option<&'static str>,
 }
 
 /// Shows no value.
@@ -655,7 +1079,7 @@ impl<'s> RowSealer<'s> {
     /// What the row's `key_version` takes: 0 says that its values are
     /// readable.
     pub fn version(&self) -> i32 {
-        self.sealer.key.as_ref().map_or(0, |(version, _)| *version)
+        self.sealer.version()
     }
 
     /// What `column` takes for `value`: the value encrypted, or, while
@@ -679,11 +1103,16 @@ impl<'s> RowSealer<'s> {
             return Err(KeysError::NotInPlace { column: *column }.into());
         }
         let sealed = self.encrypt(column, value.as_bytes())?;
-        let readable = match self.sealer.keys.0.encryption.mode() {
+        let mode = self.sealer.keys.0.encryption.mode();
+        let readable = match mode {
             EncryptionMode::On => "",
             EncryptionMode::Both | EncryptionMode::Off => value,
         };
-        Ok(InPlace { readable, sealed })
+        Ok(InPlace {
+            readable,
+            sealed,
+            mark: column.mark.map(|mark| mark.of(mode)),
+        })
     }
 
     /// `value` encrypted. `None` while `APP_ENCRYPTION` is `off`.
@@ -693,28 +1122,49 @@ impl<'s> RowSealer<'s> {
         value: &[u8],
     ) -> Result<Option<Vec<u8>>, KeysError> {
         let Inner {
-            module, columns, ..
+            module, protected, ..
         } = &*self.sealer.keys.0;
         let column = *column;
-        if !columns.contains(&column) {
+        if !protected.encrypted.contains(&column) {
             // What changes the key goes over the list, and would miss it.
             return Err(KeysError::NotListed { module, column });
         }
         let place =
             place(&column, self.id, self.ties).map_err(|tie| KeysError::NotTied { column, tie })?;
-        let key = self.sealer.key.as_ref();
+        let key = self.sealer.key()?;
         Ok(key.map(|(_, key)| key.values.seal(&place, value)))
     }
 }
 
-/// Opens the values of rows that were read.
+/// Opens the values of rows that were read, and checks the signatures of
+/// others.
 #[derive(Clone)]
 pub struct Opener {
-    mode: EncryptionMode,
-    versions: Arc<Versions>,
+    module: &'static str,
+    protected: Protected,
+    pub(super) mode: EncryptionMode,
+    pub(super) versions: Arc<Versions>,
+    /// `None` for who goes over the rows again and again.
+    refused: Option<Counter<u64>>,
 }
 
 impl Opener {
+    /// Whether `table` is on the module's list.
+    pub(super) fn lists(&self, table: &SignedTable) -> Result<(), KeysError> {
+        self.protected.signs(self.module, table)
+    }
+
+    /// Counts something from `table` that does not count.
+    pub(super) fn refused(&self, table: &'static str, reason: &'static str) {
+        let counted = [
+            KeyValue::new("db.collection.name", table),
+            KeyValue::new("reason", reason),
+        ];
+        if let Some(refused) = &self.refused {
+            refused.add(1, &counted);
+        }
+    }
+
     /// For the values of the row with this id, whose `key_version` is
     /// `version`.
     pub fn row(&self, id: Uuid, version: impl Into<Option<i32>>) -> RowOpener<'_> {
@@ -806,9 +1256,13 @@ impl<'o> RowOpener<'o> {
         self.opener.mode == EncryptionMode::On
     }
 
-    fn unopened(&self, column: &EncryptedColumn, why: Why) -> Unopened {
+    pub(super) fn unopened(&self, column: &EncryptedColumn, why: Why) -> Unopened {
+        if let Some(reason) = why.name() {
+            self.opener.refused(column.table, reason);
+        }
         Unopened {
-            column: *column,
+            table: column.table,
+            column: column.name,
             row: self.id,
             why,
         }
@@ -816,7 +1270,7 @@ impl<'o> RowOpener<'o> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{crypto::cipher::RootKeys, testing::unread_module_keys};
 
@@ -833,18 +1287,41 @@ mod tests {
         EncryptionMode::Off,
     ];
 
-    fn opener(mode: EncryptionMode, found: impl IntoIterator<Item = (i32, Version)>) -> Opener {
+    /// The table of a module's keys, as its migrations make it.
+    pub const DATA_KEYS: &str = "CREATE TABLE things.data_keys (id UUID PRIMARY KEY, \
+             version INTEGER NOT NULL UNIQUE CHECK (version > 0), \
+             locked_key BYTEA NOT NULL, created_at TIMESTAMPTZ NOT NULL, \
+             unused_since TIMESTAMPTZ, retired_at TIMESTAMPTZ)";
+
+    /// And that of its changes.
+    pub const CHANGES: &str = "CREATE TABLE things.changes (id UUID PRIMARY KEY, \
+             changed_at TIMESTAMPTZ NOT NULL, actor_kind TEXT NOT NULL, actor_id UUID, \
+             action TEXT NOT NULL, resource TEXT NOT NULL, related TEXT, principal_id UUID)";
+
+    pub fn opener(mode: EncryptionMode, found: impl IntoIterator<Item = (i32, Version)>) -> Opener {
+        counted_opener(mode, found, &global::meter("test"))
+    }
+
+    /// As [`opener`], which counts with `meter` what it refuses.
+    pub fn counted_opener(
+        mode: EncryptionMode,
+        found: impl IntoIterator<Item = (i32, Version)>,
+        meter: &Meter,
+    ) -> Opener {
         Opener {
+            module: "things",
+            protected: Protected::default(),
             mode,
             versions: Arc::new(Versions {
                 read_at: Instant::now(),
                 found: found.into_iter().collect(),
             }),
+            refused: Some(refused(meter)),
         }
     }
 
     /// A version that `root` locked and opened again.
-    fn version(root: &RootKeys, number: i32, standing: Standing) -> Version {
+    pub fn version(root: &RootKeys, number: i32, standing: Standing) -> Version {
         let locked = root.lock("things", number, standing, &DataSecret::random());
         let (found, key) = root.unlock("things", number, &locked).expect("it opens");
         Version::Open(found, key)
@@ -1013,7 +1490,8 @@ mod tests {
     #[test]
     fn a_value_that_may_count_again_is_not_gone_for_good() {
         let unopened = |why| Unopened {
-            column: NOTE,
+            table: NOTE.table,
+            column: NOTE.name,
             row: Uuid::now_v7(),
             why,
         };
@@ -1083,10 +1561,8 @@ mod tests {
         async fn migrate(pool: &PgPool) {
             for statement in [
                 "CREATE SCHEMA things",
-                "CREATE TABLE things.data_keys (id UUID PRIMARY KEY, \
-                     version INTEGER NOT NULL UNIQUE CHECK (version > 0), \
-                     locked_key BYTEA NOT NULL, created_at TIMESTAMPTZ NOT NULL, \
-                     unused_since TIMESTAMPTZ, retired_at TIMESTAMPTZ)",
+                DATA_KEYS,
+                CHANGES,
                 "CREATE TABLE things.things (id UUID PRIMARY KEY, name BYTEA, \
                      note TEXT NOT NULL DEFAULT '', encrypted_note BYTEA, link BYTEA, \
                      address TEXT, owner_id UUID, key_version INTEGER)",
@@ -1201,7 +1677,8 @@ mod tests {
             migrate(&pool).await;
             let (first, second) = (a_root_key(), a_root_key());
             let on = |key, previous| encryption(EncryptionMode::On, Some(key), previous);
-            start(&pool, &on(&first, &[])).await.expect("a first start");
+            let keys = start(&pool, &on(&first, &[])).await.expect("a first start");
+            save(&pool, &keys, "encrypted").await;
 
             for mode in MODES {
                 let other = encryption(mode, Some(&second), &[]);
@@ -1218,6 +1695,61 @@ mod tests {
                 .await
                 .expect("the one before still opens what it locked");
             assert_eq!(versions(&pool).await, [1]);
+
+            // Once no row needs it, a root key that is gone is missed only by
+            // who would encrypt.
+            run(&pool, "DELETE FROM things.things").await;
+            start(&pool, &none).await.expect("nothing is encrypted");
+            for mode in [EncryptionMode::On, EncryptionMode::Both] {
+                let other = encryption(mode, Some(&second), &[]);
+                let error = start(&pool, &other).await.expect_err("another root key");
+                assert!(matches!(error, KeysError::WrongRootKey { version: 1, .. }));
+            }
+        }
+
+        /// Not a year later, when somebody changes the key.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn does_not_start_without_a_table_for_the_record_of_a_new_key(pool: PgPool) {
+            migrate(&pool).await;
+            run(&pool, "DROP TABLE things.changes").await;
+
+            for mode in MODES {
+                let encryption = Encryption::for_tests().with_mode(mode);
+                let error = start(&pool, &encryption).await.expect_err("no table");
+                assert!(matches!(error, KeysError::NoChanges { module: "things" }));
+                assert!(error.to_string().contains("no table things.changes"));
+            }
+            assert!(versions(&pool).await.is_empty());
+        }
+
+        /// A task that kept what it writes with for too long, or that was
+        /// held up, would write with a version that is retired by then.
+        #[sqlx::test]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        async fn what_encrypts_a_row_stops_after_half_an_hour(pool: PgPool) {
+            migrate(&pool).await;
+            let on = Encryption::for_tests();
+            let keys = start(&pool, &on).await.expect("it starts");
+            let off = start(&pool, &on.with_mode(EncryptionMode::Off)).await;
+            let off = off.expect("it starts");
+            let (sealer, readable) = (keys.to_write().await, off.to_write().await);
+            let (sealer, readable) = (sealer.expect("a key"), readable.expect("none"));
+            let seal = |sealer: &Sealer| {
+                let sealed = sealer.row(Uuid::now_v7()).seal(&NAME, b"a value");
+                sealed.map_err(|error| format!("{error:?}"))
+            };
+            seal(&sealer).expect("right away");
+
+            pass(SEALS_FOR - Duration::from_secs(60)).await;
+            seal(&sealer).expect("a while later");
+            pass(Duration::from_secs(61)).await;
+
+            let error = seal(&sealer).expect_err("too late");
+            assert!(error.contains("taken more than"), "{error}");
+            seal(&readable).expect("no key, and none to replace");
+            let sealer = keys.to_write().await.expect("a key");
+            seal(&sealer).expect("one that was asked for again");
         }
 
         #[sqlx::test]
@@ -1326,8 +1858,10 @@ mod tests {
             refused().await;
             for change in [
                 "UPDATE things.things SET key_version = 0 WHERE key_version IS NULL",
+                // No version that Bento ever names.
+                "UPDATE things.things SET key_version = -1 WHERE key_version = 0",
                 // Another column of the row was encrypted, and not this one.
-                "UPDATE things.things SET key_version = 1 WHERE key_version = 0",
+                "UPDATE things.things SET key_version = 1 WHERE key_version = -1",
             ] {
                 run(&pool, change).await;
                 refused().await;
@@ -1356,15 +1890,20 @@ mod tests {
             .await;
             let on = Encryption::for_tests();
             let start =
-                async || ModuleKeys::start("things", pool.clone().into(), &[NAME], &on).await;
+                async || ModuleKeys::start("things", pool.clone().into(), &[NAME][..], &on).await;
 
             start().await.expect("it starts");
             run(&pool, "UPDATE things.things SET key_version = 0").await;
             start().await.expect("the row has no name");
             run(&pool, "UPDATE things.things SET name = 'readable'").await;
 
-            let error = start().await.expect_err("a name written while it was off");
-            assert!(matches!(error, KeysError::ReadableValues { column } if column == NAME));
+            let refused = async || {
+                let error = start().await.expect_err("a name written while it was off");
+                assert!(matches!(error, KeysError::ReadableValues { column } if column == NAME));
+            };
+            refused().await;
+            run(&pool, "UPDATE things.things SET key_version = -1").await;
+            refused().await;
         }
 
         #[sqlx::test]

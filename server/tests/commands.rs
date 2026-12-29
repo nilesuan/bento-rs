@@ -60,15 +60,17 @@
 //! runs while both are down, prints the rollout that it set, gives up once a
 //! request would while another session keeps the rollout locked, and refuses
 //! a rollout that is not one, with its usage, before it reaches anything.
-//! `seed` fills a new database once, even where a replica has yet to hear of
-//! it, prints the addresses that it made, and nowhere the password, and ends
-//! once each of its emails has a job; without `SEED_PASSWORD` it stops before
-//! it reaches anything. It fills one too while RabbitMQ is down, when its
-//! emails wait, and where the identity module's cache server refuses what
-//! reads the list; behind an identity provider, down or not, it makes no user.
-//! Where the database, or the role in it, runs transactions at another
-//! isolation level than `read committed`, every command that connects to it
-//! stops, and says so.
+//! `keys` never migrates either, and runs while both are down; a call that is
+//! not whole gets its usage before it reaches anything. `seed` fills a new
+//! database once, even where a replica has yet to hear of it, prints the
+//! addresses that it made, and nowhere the password, and ends once each of its
+//! emails has a job; without `SEED_PASSWORD` it stops before it reaches
+//! anything. It fills one too while RabbitMQ is down, when its emails wait,
+//! and where the identity module's cache server refuses what reads the list;
+//! behind an identity provider, down or not, it makes no user. Where the
+//! database, or the role in it, runs transactions at another isolation level
+//! than `read committed`, every command that connects to it stops, and says
+//! so.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -452,6 +454,7 @@ mod binary {
             &["detach-policy", "member", "OrdersSelfService"],
             &["dead-jobs", "list"],
             &["set-rollout", "orders:Reorder", "{}"],
+            &["keys", "list"],
             &["seed"],
             &["serve"],
             &["work"],
@@ -1012,6 +1015,85 @@ mod binary {
                 "{call}: {stderr}"
             );
         }
+    }
+
+    #[test]
+    fn keys_prints_its_usage_for_a_call_that_is_not_whole() {
+        let dir = tempfile::tempdir().expect("a new directory");
+        // Nothing answers there: arguments are read before anything connects.
+        let nowhere = "postgres://nobody@127.0.0.1:1/none";
+
+        for args in [
+            &["keys"][..],
+            &["keys", "rotate"],
+            &["keys", "rotate", "notifications", "--all"],
+            &["keys", "relock", "notifications"],
+        ] {
+            let output = run_binary(args, nowhere, dir.path(), dir.path());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("usage: bento keys list, or bento keys rotate <module>"),
+                "{args:?}: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn keys_never_migrates_and_runs_while_the_provider_and_rabbitmq_are_down() {
+        let database = Database::create(
+            "keys",
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL is set"),
+        );
+        let dir = tempfile::tempdir().expect("a directory");
+        let files = dir.path().join("files");
+        let down = Down::new();
+        let outage: Vec<_> = down
+            .provider()
+            .into_iter()
+            .chain(down.broker())
+            .chain([("DATABASE_RUN_MIGRATIONS", "true")])
+            .collect();
+        let run = |args: &[&str]| run_binary_with(args, &database.url, dir.path(), &files, &outage);
+
+        // On a new database it has nothing to read, and makes nothing.
+        for args in [
+            &["keys", "list"][..],
+            &["keys", "rotate", "--all"],
+            &["keys", "relock"],
+        ] {
+            let new = run(args);
+            let stderr = String::from_utf8_lossy(&new.stderr);
+            assert_eq!(new.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(stderr.contains("module has no table"), "{args:?}: {stderr}");
+        }
+        assert_eq!(count(&database, SCHEMAS), 0, "it migrated");
+
+        let migrate = run(&["migrate"]);
+        let stderr = String::from_utf8_lossy(&migrate.stderr);
+        assert!(migrate.status.success(), "{stderr}");
+        // No instance has made a key yet.
+        let rotated = run(&["keys", "rotate", "notifications"]);
+        let stderr = String::from_utf8_lossy(&rotated.stderr);
+        assert!(rotated.status.success(), "{stderr}");
+        assert!(!stderr.contains("migrations applied"), "{stderr}");
+        // A script reads the answer alone, and the log is beside it.
+        assert!(stderr.contains("starting"), "{stderr}");
+        assert_eq!(
+            stdout_lines(&rotated),
+            [
+                "notifications: version 1 of its key is in use",
+                "notifications: rows encrypted or signed anew: 0",
+            ]
+        );
+        let unknown = run(&["keys", "rotate", "orders"]);
+        let stderr = String::from_utf8_lossy(&unknown.stderr);
+        assert_eq!(unknown.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains("Error: keys.no_such_module: no module of that name"),
+            "{stderr}"
+        );
     }
 
     #[test]
@@ -2445,10 +2527,11 @@ mod binary {
         assert!(stderr.contains(NO_USER), "{stderr}");
         let mut logs = vec![stderr_lines(&migrate), stderr_lines(&grant)];
         for args in [
-            ["detach-policy", "admin", "AdministratorAccess"],
-            ["attach-policy", "admin", "AdministratorAccess"],
+            &["detach-policy", "admin", "AdministratorAccess"][..],
+            &["attach-policy", "admin", "AdministratorAccess"],
+            &["keys", "rotate", "--all"],
         ] {
-            let output = run(&args);
+            let output = run(args);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(output.status.success(), "{args:?}: {stderr}");
             logs.push(stderr_lines(&output));

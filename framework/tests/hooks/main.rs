@@ -29,7 +29,7 @@ use framework::{
     notifications::{EmailMessage, Notifier},
 };
 use kernel::{Actor, AppError, ModuleAccess, NewJob, TimeDelta};
-use platform::crypto::EncryptedColumn;
+use platform::crypto::{EncryptedColumn, SignedList, SignedTable};
 use serde_json::json;
 use utoipa_axum::router::OpenApiRouter;
 
@@ -376,16 +376,28 @@ impl Module for Named {
     }
 }
 
-/// A module that would encrypt a column of another schema's.
-struct Encrypting;
+/// A module that would protect what is in a schema of another's.
+struct Protecting(fn(Manifest) -> Manifest);
 
-impl Module for Encrypting {
+const BOOK: EncryptedColumn = EncryptedColumn::new("loans_archive.loans", "book");
+const TITLE: EncryptedColumn = EncryptedColumn::new("loans.loans", "title");
+const ARCHIVED: SignedTable = SignedTable::new("loans_archive.loans", &["book_id"]);
+const LOANS: SignedTable = SignedTable::new("loans.loans", &["book_id"])
+    .with_lists(&[SignedList::new("users.users", "loan_id", "id")]);
+const BOOKS: SignedTable = SignedTable::new("loans.books", &["title"]);
+const READERS_OF_BOOKS: SignedTable = SignedTable::new("loans.books", &["reader_id"]);
+/// Which books a book goes on from, and which go on from it.
+const SERIES: SignedTable = SignedTable::new("loans.books", &["title"]).with_lists(&[
+    SignedList::new("loans.sequels", "book_id", "sequel_id"),
+    SignedList::new("loans.sequels", "sequel_id", "book_id"),
+]);
+
+impl Module for Protecting {
     type Query = NoFields;
     type Mutation = NoFields;
 
     fn manifest(&self) -> Manifest {
-        const BOOK: EncryptedColumn = EncryptedColumn::new("loans_archive.loans", "book");
-        Manifest::new("loans").encrypted(&[BOOK])
+        self.0(Manifest::new("loans"))
     }
 
     async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
@@ -453,7 +465,12 @@ async fn a_name_that_cannot_be_used_stops_the_start() {
         .module(Named("loans", "loans"))
         .module(Named("loans", "loans"));
     let of_another = a_program().module(Named("loans", "lending"));
-    let anothers_table = a_program().module(Encrypting);
+    let protecting = |lists, thing| {
+        (
+            a_program().module(Protecting(lists)).build(),
+            format!("the loans module {thing}, which is not in its own schema: "),
+        )
+    };
 
     for (program, reason) in [
         called(""),
@@ -469,10 +486,33 @@ async fn a_name_that_cannot_be_used_stops_the_start() {
             of_another.build(),
             "the loans module declares the actions of lending: ".to_owned(),
         ),
+        protecting(
+            |loans| loans.encrypted(&[BOOK]),
+            "encrypts loans_archive.loans.book",
+        ),
+        protecting(
+            |loans| loans.signed(&[ARCHIVED]),
+            "signs loans_archive.loans",
+        ),
+        protecting(|loans| loans.signed(&[LOANS]), "signs users.users"),
         (
-            anothers_table.build(),
-            "the loans module encrypts loans_archive.loans.book, which is not in its own schema: "
+            a_program()
+                .module(Protecting(|loans| loans.signed(&[BOOKS, READERS_OF_BOOKS])))
+                .build(),
+            "the loans module signs loans.books twice: ".to_owned(),
+        ),
+        (
+            a_program()
+                .module(Protecting(|loans| loans.signed(&[SERIES])))
+                .build(),
+            "the loans module signs two lists of loans.sequels for a row of loans.books: "
                 .to_owned(),
+        ),
+        (
+            a_program()
+                .module(Protecting(|loans| loans.encrypted(&[TITLE])))
+                .build(),
+            "the loans module encrypts or signs something, and has no migrations: ".to_owned(),
         ),
     ] {
         let err = try_start(&program, &[]).await.err();

@@ -18,7 +18,7 @@ use notifications_domain::{
 use notifications_infrastructure::{ENCRYPTED, PgNotificationRepository};
 use platform::{
     config::EncryptionMode,
-    crypto::{Encryption, ModuleKeys},
+    crypto::{Encryption, ModuleKeys, Renewed},
     database::{Database, PgTimestamp},
     testing::{encrypted_columns_are_there, is_readable_in, module_keys, unread_module_keys},
 };
@@ -375,6 +375,12 @@ mod postgres {
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn the_migrations_make_what_encrypted_columns_need(pool: PgPool) {
         encrypted_columns_are_there(&pool, "notifications", ENCRYPTED).await;
+    }
+
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn records_of_changes_are_never_edited_or_removed(pool: PgPool) {
+        platform::testing::changes_refuse_edits(&pool, "notifications.changes").await;
     }
 
     /// Whoever gets hold of the database, or of a backup, finds no link that
@@ -753,6 +759,35 @@ mod postgres {
             assert_eq!(taken.contains(&queued.id()), takes, "{mode:?}");
             let (readable, _) = stored(&pool, &queued).await;
             assert_eq!(readable == "Hi Ada", takes, "{mode:?}");
+        }
+    }
+
+    /// Whoever changes the key, or the setting, while emails wait.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_email_that_is_encrypted_anew_is_on_the_channel_of_its_form(pool: PgPool) {
+        let queued = email("ada@example.com", "Hi Ada");
+        let on = outbox(&pool, EncryptionMode::On).await;
+        on.insert(&queued).await.expect("insert");
+
+        for (mode, channel, readable) in [
+            (EncryptionMode::Both, "email", "Hi Ada"),
+            (EncryptionMode::On, "encrypted_email", ""),
+            (EncryptionMode::Both, "email", "Hi Ada"),
+            (EncryptionMode::Off, "email", "Hi Ada"),
+        ] {
+            let keys = module_keys(&pool, "notifications", ENCRYPTED, mode).await;
+            keys.new_version().await.expect("a new version");
+            let mut renewed = Renewed::default();
+            keys.renew(&mut renewed).await.expect("every row");
+            assert_eq!((renewed.rows, renewed.left_out()), (1, 0), "{mode:?}");
+
+            let found: (String, String) =
+                sqlx::query_as("SELECT channel, body FROM notifications.notifications")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("the email");
+            assert_eq!(found, (channel.to_owned(), readable.to_owned()), "{mode:?}");
         }
     }
 

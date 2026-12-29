@@ -1,19 +1,27 @@
-//! Encrypts what must not be readable in a module's database (ADR 0180).
+//! Encrypts what must not be readable in a module's database (ADR 0180), and
+//! signs what nobody else may write there (ADR 0182).
 //!
 //! - **Which values**: a module's Postgres code lists its encrypted columns
-//!   ([`EncryptedColumn`]), and reads and writes them through the module's
-//!   keys. Nothing else sees that they are encrypted.
+//!   ([`EncryptedColumn`]) and its signed tables ([`SignedTable`]), and reads
+//!   and writes them through the module's keys. Nothing else sees that they
+//!   are encrypted or signed.
 //! - **With which key**: each module has one of its own ([`ModuleKeys`]), in
 //!   numbered versions, which it makes by itself and keeps, locked, in its
 //!   table `data_keys`. Each row says which version encrypted it.
 //! - **What locks those**: the root key, `APP_ENCRYPTION_KEY`, which is
 //!   never in the database.
 //! - **Whether to**: `APP_ENCRYPTION` ([`EncryptionMode`]), on by default.
+//! - **When a key changes** (ADR 0181): `keys rotate` makes a new version, and
+//!   the command and the workers write anew what an older one encrypted or
+//!   signed ([`ModuleKeys::renew`], [`ModuleKeys::tend`]).
 
 mod cipher;
 mod keys;
+mod renew;
+mod signed;
 
 use std::{
+    collections::BTreeSet,
     fmt,
     sync::{Arc, LazyLock},
 };
@@ -25,6 +33,8 @@ use crate::config::{EncryptionConfig, EncryptionMode};
 use cipher::RootKeys;
 
 pub use keys::{InPlace, KeysError, ModuleKeys, Opener, RowOpener, RowSealer, Sealer, Tie};
+pub use renew::{KeyStatus, LeftOut, Relocked, Renewed, RootKey, VersionStanding, VersionStatus};
+pub use signed::{OfSignedTable, Signature, Signed, SignedList, SignedRow, SignedTable, Unsigned};
 
 /// A column whose values are encrypted, which a module's Postgres code
 /// names in its list:
@@ -43,9 +53,33 @@ pub use keys::{InPlace, KeysError, ModuleKeys, Opener, RowOpener, RowSealer, Sea
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncryptedColumn {
     pub(crate) table: &'static str,
+    /// The table's primary key, a UUID.
+    pub(crate) id: &'static str,
     pub(crate) name: &'static str,
     pub(crate) replaces: Option<&'static str>,
+    pub(crate) mark: Option<&'static Mark>,
     pub(crate) ties: &'static [&'static str],
+}
+
+/// Another column of a row, which says how the row holds a value that has a
+/// readable column too ([`EncryptedColumn::marked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    /// Its name.
+    pub column: &'static str,
+    /// What it holds while the value is readable, encrypted too or not.
+    pub readable: &'static str,
+    /// What it holds while the value is encrypted alone.
+    pub encrypted: &'static str,
+}
+
+impl Mark {
+    pub(crate) fn of(&self, mode: EncryptionMode) -> &'static str {
+        match mode {
+            EncryptionMode::On => self.encrypted,
+            EncryptionMode::Both | EncryptionMode::Off => self.readable,
+        }
+    }
 }
 
 impl EncryptedColumn {
@@ -54,10 +88,19 @@ impl EncryptedColumn {
     pub const fn new(table: &'static str, name: &'static str) -> Self {
         Self {
             table,
+            id: "id",
             name,
             replaces: None,
+            mark: None,
             ties: &[],
         }
+    }
+
+    /// The table's primary key is `id`, such as the `user_id` of a table that
+    /// holds one row for each user. Every column of a table names the same.
+    pub const fn with_id(mut self, id: &'static str) -> Self {
+        self.id = id;
+        self
     }
 
     /// The column takes the place of `readable`, a `TEXT NOT NULL` that held
@@ -65,11 +108,20 @@ impl EncryptedColumn {
     /// `APP_ENCRYPTION` is `on`, and does not count. While it is `both` or
     /// `off`, it is filled as before, and what it holds counts.
     ///
-    /// Nothing goes over the rows yet that a table has when this is set. So
-    /// it is for a value that goes by itself, as an email's body does once
-    /// the email is sent. A start with `on` waits until those rows hold none.
+    /// The rows that a table has when this is set are encrypted by
+    /// `keys rotate --all`, while `APP_ENCRYPTION` is `both` (ADR 0181). A
+    /// start with `on` stops until they are.
     pub const fn in_place_of(mut self, readable: &'static str) -> Self {
         self.replaces = Some(readable);
+        self
+    }
+
+    /// With a column that says whether the readable one holds the value too.
+    /// So an earlier release, which would take the empty one for the value,
+    /// can leave the row to one that knows better: as with an email on a
+    /// channel that it does not know.
+    pub const fn marked(mut self, mark: &'static Mark) -> Self {
+        self.mark = Some(mark);
         self
     }
 
@@ -91,6 +143,58 @@ impl EncryptedColumn {
 impl fmt::Display for EncryptedColumn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.table, self.name)
+    }
+}
+
+/// What a module's key protects: the lists of its Postgres code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Protected {
+    /// The columns that it encrypts.
+    pub encrypted: &'static [EncryptedColumn],
+    /// The tables whose rows it signs.
+    pub signed: &'static [SignedTable],
+}
+
+impl Protected {
+    /// Whether there is nothing on either list, and no key to have.
+    pub fn is_empty(&self) -> bool {
+        self.encrypted.is_empty() && self.signed.is_empty()
+    }
+
+    /// Whether `module` signs `table`: what changes its key goes over that
+    /// list, and would miss it otherwise.
+    fn signs(&self, module: &'static str, table: &SignedTable) -> Result<(), KeysError> {
+        if self.signed.contains(table) {
+            return Ok(());
+        }
+        let table = table.name();
+        Err(KeysError::TableNotListed { module, table })
+    }
+
+    /// The tables whose rows have a `key_version`.
+    pub(crate) fn tables(&self) -> BTreeSet<&'static str> {
+        let encrypted = self.encrypted.iter().map(|column| column.table);
+        encrypted
+            .chain(self.signed.iter().map(|table| table.name))
+            .collect()
+    }
+}
+
+impl From<&'static [EncryptedColumn]> for Protected {
+    fn from(encrypted: &'static [EncryptedColumn]) -> Self {
+        Self {
+            encrypted,
+            ..Self::default()
+        }
+    }
+}
+
+impl From<&'static [SignedTable]> for Protected {
+    fn from(signed: &'static [SignedTable]) -> Self {
+        Self {
+            signed,
+            ..Self::default()
+        }
     }
 }
 
@@ -163,6 +267,11 @@ impl Encryption {
     pub fn mode(&self) -> EncryptionMode {
         self.mode
     }
+
+    /// How many root keys `APP_ENCRYPTION_PREVIOUS_KEYS` lists.
+    pub fn previous_keys(&self) -> usize {
+        self.root.as_ref().map_or(0, |root| root.previous())
+    }
 }
 
 /// Why the settings give no root key to lock the modules' keys with. It
@@ -201,9 +310,10 @@ pub enum RootKeyError {
 /// A value that does not count, since nothing shows that this module wrote
 /// it there. It says where the value is, and holds nothing of it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{column} of the row {row} {why}")]
+#[error("{table}.{column} of the row {row} {why}")]
 pub struct Unopened {
-    column: EncryptedColumn,
+    table: &'static str,
+    column: &'static str,
     row: Uuid,
     why: Why,
 }
@@ -215,9 +325,11 @@ impl Unopened {
     /// root key in the settings: keep it.
     pub fn is_for_good(&self) -> bool {
         match self.why {
-            Why::Readable | Why::NoSuchVersion(_) | Why::LockedVersion(_) | Why::NotTied(_) => {
-                false
-            }
+            Why::Readable
+            | Why::NoSuchVersion(_)
+            | Why::LockedVersion(_)
+            | Why::NotTied(_)
+            | Why::Differs => false,
             Why::RetiredVersion(_) | Why::Changed(_) | Why::NoText => true,
         }
     }
@@ -249,4 +361,24 @@ enum Why {
     NotTied(&'static str),
     #[error("is no text")]
     NoText,
+    #[error(
+        "is not the text that the readable column holds whose place it takes: an instance that \
+         knows of no encryption may have changed that one"
+    )]
+    Differs,
+}
+
+impl Why {
+    /// For the metric. `None` where the code that reads the value is wrong,
+    /// and not the row.
+    fn name(&self) -> Option<&'static str> {
+        match self {
+            Self::Readable => Some("readable"),
+            Self::NoSuchVersion(_) => Some("unknown_key"),
+            Self::LockedVersion(_) => Some("locked_key"),
+            Self::RetiredVersion(_) => Some("retired_key"),
+            Self::Changed(_) => Some("changed"),
+            Self::NotTied(_) | Self::NoText | Self::Differs => None,
+        }
+    }
 }

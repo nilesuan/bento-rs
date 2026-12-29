@@ -40,9 +40,12 @@ use opentelemetry_sdk::{
 };
 use platform::{
     config::Config,
+    crypto::EncryptedColumn,
     resources::{Opening, Resources},
+    testing::unread_module_keys,
 };
 use serde_json::json;
+use sqlx::PgPool;
 use tracing_subscriber::{EnvFilter, Layer as _, filter::LevelFilter, fmt, layer::SubscriberExt};
 use users_domain::{
     authorization::{ALL_USERS, LIST_USERS},
@@ -59,6 +62,10 @@ use support::{
     APP, APP_CHALLENGE, APP_RESOURCE, APP_RETURN, APP_VERIFIER, CLIENT_IP_HEADER, PASSWORD,
     TestApp, TestResponse, TestUser,
 };
+
+/// A column that a module of the test's encrypts.
+const NOTE: EncryptedColumn =
+    EncryptedColumn::new("tests.things", "encrypted_note").in_place_of("note");
 
 #[tokio::test]
 async fn the_server_exports_the_names_that_are_promised_and_no_other() {
@@ -246,6 +253,13 @@ async fn do_what_is_recorded() {
     let at_once = NonZeroU32::new(100).expect("a number of jobs");
     let worker = Worker::new(&app.modules().jobs, handlers, at_once);
     worker.run_due().await;
+    // A value that does not count, since somebody put it there readable. It
+    // takes no key to see that, so no database is asked for one.
+    let pool = PgPool::connect_lazy("postgres://localhost/app").expect("a pool");
+    let keys = unread_module_keys(&pool, "tests", &[NOTE] as &'static [_]);
+    let opener = keys.to_read([None::<i32>]).await.expect("no key");
+    let row = opener.row(Uuid::now_v7(), None);
+    assert!(row.open_in_place(&NOTE, None, "typed in").is_err());
     // How many jobs and emails wait, and how many jobs are dead.
     report_backlogs(app.modules());
     // How full the pool of a database is, to which nothing connects.

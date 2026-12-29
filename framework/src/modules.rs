@@ -78,6 +78,7 @@ use crate::{
     graphql,
     invoked_as::invoked_as,
     jobs::{Handlers, TracedJobs},
+    keys::{self, report_previous_root_keys},
     module::{Host, Manifest, Plugged},
     program::Outermost,
     switches::{FeaturesOff, Off, OffModules, not_built},
@@ -150,6 +151,10 @@ pub struct Modules {
     pub queue: TracedJobs,
     /// The users module's contract, for the `grant-role` command.
     pub user_directory: Arc<dyn UserDirectory>,
+    /// The key of each module that encrypts or signs something, for the
+    /// worker that goes over their rows. None where the modules are in
+    /// memory.
+    pub(crate) keys: Vec<ModuleKeys>,
     /// What the project's modules gave.
     pub(crate) plugged: Plugged,
     /// What the project calls its program.
@@ -621,17 +626,18 @@ impl Program {
         self.check()?;
         let mut keys = BTreeMap::new();
         for manifest in self.manifests() {
-            let (module, columns) = (manifest.name, manifest.encrypted);
+            let (module, protected) = (manifest.name, manifest.protected);
             // One that is off and never ran has no table to keep a key in.
-            if !columns.is_empty() && settings.off.is_built(module) {
+            if !protected.is_empty() && settings.off.is_built(module) {
                 let started =
-                    ModuleKeys::start(module, database(module)?, columns, &settings.encryption);
-                keys.insert(module, started.await?);
+                    ModuleKeys::start(module, database(module)?, protected, &settings.encryption);
+                keys.insert(module, manifest.told_of_migrations(started.await?));
             }
         }
+        report_previous_root_keys(&settings.encryption, keys.values()).await?;
         let own_keys = |module: &str| {
             let listed = keys.get(module).cloned();
-            listed.with_context(|| format!("the {module} module lists no encrypted column"))
+            listed.with_context(|| format!("the {module} module encrypts and signs nothing"))
         };
         let access = PgAccessStore::new(database("access")?);
         let features = PgFeatureStore::new(database("features")?);
@@ -1142,6 +1148,24 @@ impl Program {
                 .map(|records| ("identity", records)),
         );
         changes.extend(project.changes);
+        // Each new version of a module's key is in the module's table of
+        // changes. One that offers its records lists it with them. Of any
+        // other, such as identity behind a provider, the list shows this
+        // alone: what else is in that table, its module keeps to itself.
+        let mut keys = Vec::new();
+        for manifest in self.manifests() {
+            let module = manifest.name;
+            if manifest.protected.is_empty() {
+                continue;
+            }
+            let Some(own) = stores(module)?.keys else {
+                continue;
+            };
+            if !changes.iter().any(|(listed, _)| *listed == module) {
+                changes.push((module, keys::records(&own)));
+            }
+            keys.push(own);
+        }
         let audit = AuditUseCases::new(authorizer.clone(), changes);
 
         // Last, once nothing above can stop the start any more: the release
@@ -1160,6 +1184,7 @@ impl Program {
             job_handlers,
             queue: traced_jobs,
             user_directory,
+            keys,
             plugged,
             service: self.service(),
             outermost: self.hooks.router.clone(),

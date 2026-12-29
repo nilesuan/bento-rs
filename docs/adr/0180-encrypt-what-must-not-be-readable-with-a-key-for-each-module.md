@@ -3,6 +3,8 @@
 - Status: accepted
 - Date: 2026-12-29
 - Amends [0010](0010-notifications-module.md): the outbox keeps an email's body encrypted until it is sent or given up on
+- Amended by [0181](0181-change-the-keys-while-the-server-runs.md): a command and the workers go over the rows that a table has, so a key can be changed, and a column that holds readable values can be encrypted
+- Amended by [0182](0182-count-only-the-rows-that-bento-signed-where-they-give-access.md): a module's key also signs the rows that say who someone is or what they may do
 
 ## Context
 

@@ -26,6 +26,10 @@
 //!   one ([`DeadJobs`]). It never migrates.
 //! - `set-rollout <feature> '<rollout>'` sets who a feature is on for
 //!   ([`SetRollout`]). It never migrates either.
+//! - `keys` lists the versions of the modules' keys, makes a new one and
+//!   writes the rows anew with it, or locks them all with another root key
+//!   ([`Keys`]). It never migrates, and wires no module: it runs where one
+//!   would not start.
 //! - `seed` fills an empty development database with an admin, some
 //!   customers and what the project's modules add ([`seed()`]).
 //!   `SEED_PASSWORD` is the password of each account.
@@ -41,6 +45,7 @@ use std::{
     error::Error as _,
     fmt::{self, Display},
     future::pending,
+    io::{self, Write as _},
     net::SocketAddr,
     sync::Arc,
 };
@@ -77,7 +82,7 @@ use tokio::{net::TcpListener, runtime::Runtime, sync::watch, task::JoinHandle};
 use uuid::Uuid;
 
 use crate::{
-    App, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, InMemory, Modules, Off,
+    App, ClientIp, ConnectionLimits, DeadJobs, Health, Heartbeat, InMemory, Keys, Modules, Off,
     OffModules, Program, RequestCounters, RequestLimits, SetRollout, Settings, Sweeper, Worker,
     check_attempt_script, check_eviction_policy, check_request_script, check_revocation_reads,
     check_revocation_script, invoked_as::invoked_as, modules::FILES, report_backlogs, report_pools,
@@ -95,6 +100,7 @@ enum Command {
     DetachPolicy { role: String, policy: String },
     DeadJobs(DeadJobs),
     SetRollout(SetRollout),
+    Keys(Keys),
     Seed,
 }
 
@@ -110,21 +116,21 @@ impl Command {
 
     /// Whether it applies the pending migrations as it starts: `migrate`,
     /// and, while `DATABASE_RUN_MIGRATIONS` is true, the others, but for
-    /// `migrations`, which only reads, and `dead-jobs` and `set-rollout`,
-    /// which a script may run while a deployment migrates. Those two need
-    /// the tables of the modules' keys all the same: until `migrate` has
-    /// made them, the release before runs them.
+    /// `migrations`, which only reads, and `dead-jobs`, `set-rollout` and
+    /// `keys`, which a script may run while a deployment migrates. Those
+    /// need the tables of the modules' keys all the same: until `migrate`
+    /// has made them, the release before runs them.
     fn migrates(&self, config: &Config) -> bool {
         match self {
             Self::Migrate => true,
-            Self::Migrations | Self::DeadJobs(_) | Self::SetRollout(_) => false,
+            Self::Migrations | Self::DeadJobs(_) | Self::SetRollout(_) | Self::Keys(_) => false,
             _ => config.database.run_migrations,
         }
     }
 
-    /// Whether it wires the modules, whose keys the root key locks: all but
+    /// Whether it uses the modules' keys, which the root key locks: all but
     /// those that only migrate or list.
-    fn wires_modules(&self) -> bool {
+    fn uses_module_keys(&self) -> bool {
         !matches!(self, Self::Migrate | Self::Migrations | Self::Routes)
     }
 
@@ -229,6 +235,9 @@ impl Command {
                 DeadJobs::from_args(args).with_context(|| DeadJobs::usage(&program))?,
             ),
             Some("set-rollout") => Self::SetRollout(SetRollout::from_args(&program, args)?),
+            Some("keys") => {
+                Self::Keys(Keys::from_args(args).with_context(|| Keys::usage(&program))?)
+            }
             Some("seed") => match args.next() {
                 None => Self::Seed,
                 Some(_) => bail!(
@@ -240,7 +249,8 @@ impl Command {
                 "unknown command {other:?}; expected `serve` (default), `work`, `migrate`, \
                  `migrations`, `routes`, `grant-role <user-id> <role>`, \
                  `attach-policy <role> <policy>`, `detach-policy <role> <policy>`, \
-                 `dead-jobs list|show|retry|delete`, `set-rollout <feature> <rollout>` or `seed`"
+                 `dead-jobs list|show|retry|delete`, `set-rollout <feature> <rollout>`, \
+                 `keys list|rotate|relock` or `seed`"
             ),
         })
     }
@@ -390,7 +400,7 @@ async fn run_with(
     }
     // Before it migrates too: a release that then does not start would leave
     // its tables to the one that serves. The modules read the settings again.
-    if command.wires_modules() {
+    if command.uses_module_keys() {
         Encryption::new(&config.encryption)?;
     }
     let migrates = command.migrates(config);
@@ -507,6 +517,18 @@ async fn run_with(
             print!("{}", answer.map_err(Failure)?);
             Ok(())
         }
+        Command::Keys(call) => {
+            let encryption = Encryption::new(&config.encryption)?;
+            let keys = program.unread_keys(&off, &resources, &encryption)?;
+            let limit = config.http.request_timeout;
+            // Whoever reads it may stop, as `head` does: `println` would then
+            // stop the change of the keys half way.
+            let mut say = |line| {
+                let _ = writeln!(io::stdout(), "{line}");
+            };
+            let done = call.run(&keys, limit, &mut say).await;
+            Ok(done.map_err(Failure)?)
+        }
         Command::Seed => {
             let modules = modules(program, configured, off, &resources, &command).await?;
             let seeded = seed(&modules, seed_password(config)?).await;
@@ -559,7 +581,8 @@ async fn modules(
         EncryptionMode::On => {}
         EncryptionMode::Both => tracing::warn!(
             "APP_ENCRYPTION is `both`: sensitive values are stored encrypted, and readable as \
-             well, for the time of a change. Take the setting away once every instance has it"
+             well, and a row counts whatever its signature says, for the time of a change. Once \
+             every instance has it, run `keys rotate --all`, then take the setting away"
         ),
         EncryptionMode::Off => tracing::warn!(
             "APP_ENCRYPTION is `off`: sensitive values, such as the links in emails that wait \

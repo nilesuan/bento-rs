@@ -7,7 +7,7 @@ use notifications_domain::{
     NotificationId, NotificationRepository, NotificationStatus, Subject,
 };
 use platform::{
-    crypto::{EncryptedColumn, ModuleKeys, Opener, Tie, Unopened},
+    crypto::{EncryptedColumn, Mark, ModuleKeys, Opener, Tie, Unopened},
     database::{Database, PgTimestamp},
 };
 use sqlx::{Postgres, postgres::PgArguments, query::Query};
@@ -19,6 +19,11 @@ use uuid::Uuid;
 /// so that nobody puts another text over it.
 const BODY: EncryptedColumn = EncryptedColumn::new("notifications.notifications", "encrypted_body")
     .in_place_of("body")
+    .marked(&Mark {
+        column: "channel",
+        readable: EMAIL,
+        encrypted: ENCRYPTED_EMAIL,
+    })
     .tied_to(&["recipient", "subject"]);
 
 /// What [`BODY`] is tied to, as the row holds it.
@@ -241,18 +246,13 @@ impl NotificationRepository for PgNotificationRepository {
         let key = self.keys.to_write().await?;
         let row = key.row(notification.id().as_uuid()).tied_to(&ties);
         let body = row.seal_in_place(&BODY, email.body())?;
-        let channel = if body.readable == email.body() {
-            EMAIL
-        } else {
-            ENCRYPTED_EMAIL
-        };
         sqlx::query(concat!(
             "INSERT INTO notifications.notifications (",
             columns!(),
             ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"
         ))
         .bind(notification.id().as_uuid())
-        .bind(channel)
+        .bind(body.mark)
         .bind(email.to().as_str())
         .bind(email.subject().as_str())
         .bind(body.readable)

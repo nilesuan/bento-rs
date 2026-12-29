@@ -1,9 +1,9 @@
 //! What the server does on a timer, beside the job worker: deleting what
 //! the modules keep past its retention period (ADR 0039), queuing a job
-//! for each email that no job has sent (ADR 0103), and queuing each day's
-//! sweep of the contents that no file record names (ADR 0164). Each module
-//! does so with its own rows, through a use case only the system runs; the
-//! sweeper runs them.
+//! for each email that no job has sent (ADR 0103), queuing each day's sweep
+//! of the contents that no file record names (ADR 0164), and writing rows
+//! anew after a change of a module's key (ADR 0181). Each module does so with
+//! its own rows; the sweeper runs them.
 
 use std::{collections::BTreeMap, error::Error as _, sync::Arc, time::Duration};
 
@@ -12,7 +12,7 @@ use identity_application::{DeleteExpiredTokens, DeletedTokens};
 use jobs_application::DeleteOldDeadJobs;
 use kernel::{AppError, Sweep, SweptBatch};
 use notifications_application::{DeleteOldNotifications, RequeueOverdueEmails};
-use platform::telemetry;
+use platform::{crypto::ModuleKeys, telemetry};
 use tokio::{
     sync::watch,
     time::{Interval, MissedTickBehavior},
@@ -35,6 +35,10 @@ const PROJECT_BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often each instance looks for emails that no job has sent, the first
 /// time as it starts.
 pub const REQUEUE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// How often each instance looks for rows that an older version of a module's
+/// key encrypted or signed, the first time as it starts.
+pub const KEYS_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long the search for those emails may go without going round before
 /// it counts as stuck. It goes round at each batch: one waits for the
@@ -83,7 +87,8 @@ impl Swept {
 /// email that is overdue: see [`RequeueOverdueEmails`]. And with each sweep,
 /// it has the next day's sweep of the contents that no file record names
 /// queued, which the first instance to ask queues: see
-/// [`SweepUnusedContent`].
+/// [`SweepUnusedContent`]. And every [`KEYS_INTERVAL`], it goes on with a
+/// change of a module's key: see [`ModuleKeys::tend`].
 #[derive(Clone)]
 pub struct Sweeper {
     /// `None` when an identity provider keeps the accounts.
@@ -95,6 +100,7 @@ pub struct Sweeper {
     /// `None` while the files module is off: nobody could stop it.
     unused_contents: Option<SweepUnusedContent>,
     overdue_emails: RequeueOverdueEmails,
+    keys: Vec<ModuleKeys>,
     /// Of the search for overdue emails.
     heartbeat: Heartbeat,
 }
@@ -112,6 +118,7 @@ impl Sweeper {
                 .as_ref()
                 .map(|files| files.sweep_unused_content.clone()),
             overdue_emails: modules.notifications.requeue_overdue.clone(),
+            keys: modules.keys.clone(),
             heartbeat: Heartbeat::new("the search for overdue emails", REQUEUE_STALL),
         }
     }
@@ -123,12 +130,14 @@ impl Sweeper {
         self.heartbeat.clone()
     }
 
-    /// Sweeps every [`SWEEP_INTERVAL`], and looks for overdue emails every
-    /// [`REQUEUE_INTERVAL`], until `shutdown` turns true. It then stops once
+    /// Sweeps every [`SWEEP_INTERVAL`], looks for overdue emails every
+    /// [`REQUEUE_INTERVAL`], and tends to the modules' keys every
+    /// [`KEYS_INTERVAL`], until `shutdown` turns true. It then stops once
     /// the batch it is deleting has gone, or, if it is a project's, has had
     /// its minute, and the job it is queuing is in the queue, or has taken
-    /// [`ENQUEUE_TIMEOUT`] without getting there. The two run side by side,
-    /// so that a long sweep holds up no email.
+    /// [`ENQUEUE_TIMEOUT`] without getting there, and the rows it is writing
+    /// anew are saved. The three run side by side, so that a long sweep
+    /// holds up no email.
     ///
     /// [`ENQUEUE_TIMEOUT`]: crate::jobs::ENQUEUE_TIMEOUT
     pub async fn run(self, shutdown: watch::Receiver<bool>) {
@@ -145,7 +154,13 @@ impl Sweeper {
                 self.requeue_emails(&shutdown).await;
             }
         };
-        tokio::join!(sweeps, requeues);
+        let keys = async {
+            let mut timer = Timer::every(KEYS_INTERVAL, &shutdown);
+            while timer.tick().await {
+                self.tend_keys(&shutdown).await;
+            }
+        };
+        tokio::join!(sweeps, requeues, keys);
         tracing::info!("retention sweeper stopped");
     }
 
@@ -183,6 +198,23 @@ impl Sweeper {
             );
         }
         queued
+    }
+
+    /// Goes over the rows of each module that an older version of its key
+    /// encrypted or signed, and retires the versions that none needs any
+    /// more, until `shutdown` is true. A module that fails is logged, and
+    /// holds up no other: the next time tries again.
+    pub async fn tend_keys(&self, shutdown: &watch::Receiver<bool>) {
+        for keys in &self.keys {
+            if let Err(err) = keys.tend(&|| *shutdown.borrow()).await {
+                tracing::error!(
+                    module = keys.module(),
+                    error = err.source().unwrap_or(&err),
+                    details = ?err,
+                    "going over the rows after a change of the module's key failed"
+                );
+            }
+        }
     }
 
     /// Deletes a batch at a time from each module, until none has a full
@@ -1027,6 +1059,7 @@ mod tests {
                 Arc::new(FakeJobs::new()),
                 clock,
             ),
+            keys: Vec::new(),
             heartbeat: Heartbeat::new("the search for overdue emails", REQUEUE_STALL),
         }
     }
