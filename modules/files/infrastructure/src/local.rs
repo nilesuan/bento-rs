@@ -1,13 +1,15 @@
 use std::{
+    collections::BinaryHeap,
     fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use files_domain::{BlobKey, BlobStore, Content, Pieces};
-use kernel::AppError;
+use files_domain::{BlobKey, BlobStore, Content, Pieces, StoredBlob};
+use kernel::{AppError, Timestamp};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
@@ -94,6 +96,72 @@ impl BlobStore for LocalBlobStore {
             _ => Ok(()),
         }
     }
+
+    /// Reads the whole directory for each page, since it keeps no order,
+    /// and keeps the first keys alone: fine for the stores of one machine,
+    /// which a directory is for.
+    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<StoredBlob>, AppError> {
+        let (dir, after) = (self.dir.clone(), after.cloned());
+        blocking(move || list_dir(&dir, after.as_ref(), limit)).await
+    }
+}
+
+/// The first `limit` files of `dir` whose names are keys after `after`, with
+/// when each was last written, which is when it was stored: a write renames
+/// its file into place once it has written it all. A directory that is not
+/// there holds none.
+fn list_dir(dir: &Path, after: Option<&BlobKey>, limit: u32) -> io::Result<Vec<StoredBlob>> {
+    let entries = match std::fs::read_dir(dir) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    // The first keys so far, the last of them on top: memory for a page,
+    // however many files the directory holds.
+    let mut first = BinaryHeap::new();
+    for entry in entries {
+        let entry = entry?;
+        // Not a temporary file, whose name starts with `.`, nor anything
+        // that is not a file.
+        let Some(key) = entry.file_name().to_str().and_then(BlobKey::parse) else {
+            continue;
+        };
+        if after.is_some_and(|after| key <= *after)
+            || (first.len() == limit && first.peek().is_none_or(|last| key >= *last))
+            || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        first.push(key);
+        if first.len() > limit {
+            first.pop();
+        }
+    }
+    let mut page = Vec::with_capacity(first.len());
+    for key in first.into_sorted_vec() {
+        // One removed since the directory was read is left out.
+        let written = match std::fs::metadata(dir.join(key.as_str())) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            metadata => metadata?.modified()?,
+        };
+        page.push(StoredBlob {
+            key,
+            stored_at: timestamp(written),
+        });
+    }
+    Ok(page)
+}
+
+/// `time` as a [`Timestamp`]. One before 1970, which no file of the store's
+/// can have been written at, reads as 1970.
+fn timestamp(time: SystemTime) -> Timestamp {
+    time.duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| {
+            let seconds = i64::try_from(since.as_secs()).ok()?;
+            Timestamp::from_timestamp(seconds, since.subsec_nanos())
+        })
+        .unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
 /// Does `work`, which waits for the disk, where that holds up nothing else.
@@ -239,6 +307,34 @@ mod tests {
 
     /// Longer than what a test waits for takes.
     const LONG: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn a_list_leaves_out_temporary_files_and_what_is_not_a_key() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let store = LocalBlobStore::new(dir.path());
+        let key = BlobKey::parse("b").expect("a valid key");
+        store
+            .put(&key, Bytes::from_static(b"b").into())
+            .await
+            .expect("put");
+        for name in [".a.0190.tmp", "A", "a b"] {
+            std::fs::write(dir.path().join(name), b"not a key").expect("written");
+        }
+        std::fs::create_dir(dir.path().join("a")).expect("a directory");
+
+        let listed = store.list(None, 10).await.expect("list");
+
+        let keys: Vec<_> = listed.iter().map(|stored| stored.key.as_str()).collect();
+        assert_eq!(keys, ["b"]);
+    }
+
+    #[tokio::test]
+    async fn a_store_whose_directory_is_not_there_lists_nothing() {
+        let parent = tempfile::tempdir().expect("a temporary directory");
+        let store = LocalBlobStore::new(parent.path().join("files"));
+
+        assert_eq!(store.list(None, 10).await.expect("list"), []);
+    }
 
     #[test]
     fn a_new_store_touches_nothing_and_the_check_creates_its_directory() {

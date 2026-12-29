@@ -9,6 +9,7 @@
 - Amended by [0134](0134-plug-modules-in-through-one-trait.md): a project's modules, orders among them, erase after those that come with Bento
 - Amended by [0144](0144-refuse-every-token-of-a-deleted-user-or-service-account.md): each pass ends the user's sessions before it deletes the account, as the request does, so that no token of theirs works once the account has gone, even where a worker takes the job before the request has ended them
 - Amended by [0146](0146-do-the-same-for-every-address-that-asks-for-a-password-reset.md): one of Bento's own jobs, `identity:SendPasswordReset`, writes for a user, a link and an email, once each try has found their account
+- Amended by [0164](0164-sweep-the-contents-that-no-file-record-names.md): a dead `files:DeleteContent` job no longer leaves its content for good: the daily sweep of the contents that no record names removes it, once an admin turns it on
 
 ## Context
 

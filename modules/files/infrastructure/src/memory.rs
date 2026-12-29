@@ -1,5 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
+    fmt,
+    ops::Bound,
     sync::{Arc, PoisonError, RwLock},
 };
 
@@ -7,8 +9,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use files_domain::{
     BlobKey, BlobStore, ChangeLog, Content, File, FileError, FileId, FileRepository, OwnerId,
+    StoredBlob,
 };
-use kernel::{AppError, Change, ChangeFilter, Page, PageRequest, Timestamp};
+use kernel::{AppError, Change, ChangeFilter, Clock, Page, PageRequest, SystemClock, Timestamp};
 
 /// [`FileRepository`] and [`ChangeLog`] kept in memory, for tests and for
 /// running the server without a database. Behaves like
@@ -98,6 +101,15 @@ impl FileRepository for InMemoryFileRepository {
             .cloned()
             .collect())
     }
+
+    async fn existing_keys(&self, keys: &[BlobKey]) -> Result<Vec<BlobKey>, AppError> {
+        let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(keys
+            .iter()
+            .filter(|key| state.files.iter().any(|file| file.blob_key() == *key))
+            .cloned()
+            .collect())
+    }
 }
 
 #[async_trait]
@@ -119,12 +131,29 @@ impl ChangeLog for InMemoryFileRepository {
 
 /// [`BlobStore`] kept in memory, for tests and for running the server
 /// without storage. Contents are lost when the process exits.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone)]
 pub struct InMemoryBlobStore {
-    blobs: Arc<RwLock<HashMap<BlobKey, Bytes>>>,
+    blobs: Arc<RwLock<BTreeMap<BlobKey, Stored>>>,
+    /// When each content is stored.
+    clock: Arc<dyn Clock>,
+}
+
+#[derive(Debug)]
+struct Stored {
+    content: Bytes,
+    at: Timestamp,
 }
 
 impl InMemoryBlobStore {
+    /// A store whose [`list`](BlobStore::list) says that each content was
+    /// stored at `clock`'s time, where by default it says the system's.
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            blobs: Arc::default(),
+            clock,
+        }
+    }
+
     /// How many contents it holds.
     pub fn len(&self) -> usize {
         self.blobs
@@ -139,23 +168,56 @@ impl InMemoryBlobStore {
     }
 }
 
+impl Default for InMemoryBlobStore {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(SystemClock))
+    }
+}
+
+impl fmt::Debug for InMemoryBlobStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryBlobStore")
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
 #[async_trait]
 impl BlobStore for InMemoryBlobStore {
     async fn put(&self, key: &BlobKey, content: Content) -> Result<(), AppError> {
         let content = content.collect().await?.into();
+        let stored = Stored {
+            content,
+            at: self.clock.now(),
+        };
         let mut blobs = self.blobs.write().unwrap_or_else(PoisonError::into_inner);
-        blobs.insert(key.clone(), content);
+        blobs.insert(key.clone(), stored);
         Ok(())
     }
 
     async fn get(&self, key: &BlobKey) -> Result<Option<Content>, AppError> {
         let blobs = self.blobs.read().unwrap_or_else(PoisonError::into_inner);
-        Ok(blobs.get(key).cloned().map(Content::from))
+        Ok(blobs
+            .get(key)
+            .map(|stored| Content::from(stored.content.clone())))
     }
 
     async fn delete(&self, key: &BlobKey) -> Result<(), AppError> {
         let mut blobs = self.blobs.write().unwrap_or_else(PoisonError::into_inner);
         blobs.remove(key);
         Ok(())
+    }
+
+    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<StoredBlob>, AppError> {
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let blobs = self.blobs.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(blobs
+            .range::<BlobKey, _>((from, Bound::Unbounded))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .map(|(key, stored)| StoredBlob {
+                key: key.clone(),
+                stored_at: stored.at,
+            })
+            .collect())
     }
 }

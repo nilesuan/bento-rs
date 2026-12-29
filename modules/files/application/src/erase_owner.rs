@@ -141,7 +141,7 @@ impl EraseOwnerFiles {
 
 #[cfg(test)]
 mod tests {
-    use files_domain::{BlobStore, ChangeLog, File, FileId, jobs::DELETE_CONTENT};
+    use files_domain::{BlobKey, BlobStore, ChangeLog, File, FileId, jobs::DELETE_CONTENT};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use kernel::{Change, ChangeFilter, Page, PageRequest, Timestamp, testing::FakeJobs};
     use uuid::Uuid;
@@ -298,6 +298,10 @@ mod tests {
             limit: u32,
         ) -> Result<Vec<File>, AppError> {
             self.inner.some_of_owner(owner_id, until, limit).await
+        }
+
+        async fn existing_keys(&self, keys: &[BlobKey]) -> Result<Vec<BlobKey>, AppError> {
+            self.inner.existing_keys(keys).await
         }
     }
 
