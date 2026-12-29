@@ -2,7 +2,7 @@
 
 Bento is a framework that your modules plug into. `cargo bento new` makes a project that takes it as a dependency: what you keep, read and review is your own modules, the program that plugs them in, and little else. Bento's own code stays in its repository, and a later release brings its fixes, with [`cargo bento update`](#take-a-newer-release).
 
-You can [change a part of that code](#change-what-bento-does) in your project. To own all of it, [copy the whole repository](#or-copy-the-whole-repository) instead.
+You can [change a part of that code](#change-what-the-framework-does) in your project. To own all of it, [copy the whole repository](#or-copy-the-whole-repository) instead.
 
 ## What you need
 
@@ -60,7 +60,7 @@ Its `README.md` goes on from there: an admin and a few users to sign in as, Grap
 
 That is 77 files, or 36 without the example. Accounts, access, feature flags, email, files, jobs and the audit log are Bento's, and so are these documents: what a file of the project says of them links to GitHub, to the release that it is on.
 
-So **a module of Bento's, `users` included, is not yours to edit**, unless you [take it over](#change-what-bento-does). Keep what else you know about a person in a module of your own, by the user's id.
+So **a module of Bento's, `users` included, is not yours to edit**, unless you [take it over](#change-what-the-framework-does). Keep what else you know about a person in a module of your own, by the user's id.
 
 The project is in a git repository of its own, with nothing committed yet, unless you made it inside one, which then holds it. Commit it, and make your repository, here with the GitHub CLI. Without the example, run `cargo test --workspace` before that: it writes the three files that describe the API, and your CI fails while one is missing.
 
@@ -124,7 +124,7 @@ Then it prints what the [upgrade guide](../../framework/UPGRADE.md) says of each
 - **Merged, and deployed nowhere**: revert its commit, all of it. Your CI refuses that, since it takes what is merged for deployed, and a database that the newer release has migrated stops a server on the older one. Only you know that nothing ran it. Run `cargo xtask migrations --base <commit>`, with the last commit that you deployed. If that passes, merge in spite of the check.
 - **Deployed**: keep it, and go on to a release that fixes what is wrong with it. Until then, run the image from before it, [with `DATABASE_RUN_MIGRATIONS=false`](change-the-database-schema.md#releasing).
 
-## Change what Bento does
+## Change what the framework does
 
 Look first for what goes on working with each release: a [setting](../architecture.md#configuration), a [policy](change-the-default-policies.md), or what `framework::Bento` takes in `server/src/lib.rs`, such as [the words of its emails](send-email.md#send-an-email-of-your-own) or a file store of your own. If none of these does it, [ask for one that would](https://github.com/nilesuan/bento-rs/issues).
 

@@ -8,7 +8,7 @@ What you can run from the root of the repository. The server's commands read the
 | --- | --- |
 | `cargo bento new <name>` | Make a project that takes Bento as a dependency, in a new folder of that name, once [the command is installed](guides/new-project.md#make-the-project). `cargo bento --help` lists its options |
 | `cargo bento update` | Take the project that you are in to the newest release of Bento that one deploy can safely reach: its packages, and what changed in the files that it started with, merged into yours. It prints what each release on the way asks of you ([guide](guides/new-project.md#take-a-newer-release)). It commits nothing, and exits 1 while something is left, such as a conflict |
-| `cargo bento take <package>` | Copy a package of Bento's, such as `bento-notifications-domain`, into the project, to change it there ([guide](guides/new-project.md#change-what-bento-does)) |
+| `cargo bento take <package>` | Copy a package of Bento's, such as `bento-notifications-domain`, into the project, to change it there ([guide](guides/new-project.md#change-what-the-framework-does)) |
 
 The commands below are there in such a project too, for its own code.
 
