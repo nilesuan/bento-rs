@@ -1656,4 +1656,6 @@ impl EncryptedTable {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    mod postgres;
+}

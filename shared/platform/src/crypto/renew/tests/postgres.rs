@@ -12,7 +12,7 @@ use sqlx::{
     postgres::PgPoolOptions,
 };
 
-use super::*;
+use super::super::*;
 use crate::{
     config::EncryptionConfig,
     crypto::{
