@@ -22,7 +22,14 @@ pub(crate) fn check(path: &Path, current: &str, out_of_date: &str) {
         updates: is_set("UPDATE_SNAPSHOTS"),
         in_ci: is_set("CI"),
     };
-    assert!(holds(path, current, run), "{out_of_date}");
+    let holds = holds(path, current, run);
+    assert!(
+        path.exists(),
+        "{} is missing, and CI writes none: run the tests on your machine, and commit what they \
+         write",
+        path.display()
+    );
+    assert!(holds, "{out_of_date}");
 }
 
 /// Whether the snapshot at `path` holds `current`, once `run` has written
