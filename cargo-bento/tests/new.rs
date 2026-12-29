@@ -235,6 +235,9 @@ fn the_projects_name_is_in_place_of_the_frameworks() {
         files.remove("Cargo.lock");
         let mut found = 0;
         for (path, text) in &files {
+            // The checkout may be in a folder that has the framework's name,
+            // as it is on GitHub.
+            let text = text.replace(checkout().to_str().expect("a path in UTF-8"), "<path>");
             found += text.matches(NAME).count();
             for (at, _) in text.match_indices("bento") {
                 let (before, name) = text.split_at(at);
