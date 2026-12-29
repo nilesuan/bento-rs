@@ -170,6 +170,28 @@ impl FileRepository for PgFileRepository {
         .map(FileRow::into_file)
         .collect()
     }
+
+    async fn existing_keys(&self, keys: &[BlobKey]) -> Result<Vec<BlobKey>, AppError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys: Vec<&str> = keys.iter().map(BlobKey::as_str).collect();
+        // The unique index of `blob_key` finds each.
+        let named: Vec<String> =
+            sqlx::query_scalar("SELECT blob_key FROM files.files WHERE blob_key = ANY($1)")
+                .bind(&keys)
+                .fetch_all(self.db.writer())
+                .await
+                .map_err(AppError::internal)?;
+        named
+            .iter()
+            .map(|key| {
+                BlobKey::parse(key).ok_or_else(|| {
+                    AppError::internal(format!("files.files has an invalid blob_key {key:?}"))
+                })
+            })
+            .collect()
+    }
 }
 
 #[async_trait]

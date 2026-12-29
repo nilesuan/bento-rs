@@ -2,9 +2,9 @@ use std::{borrow::Cow, error::Error, iter, mem, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use files_domain::{BlobKey, BlobStore, Content, FileError, Pieces, buffer};
-use futures_util::future::try_join;
-use kernel::AppError;
+use files_domain::{BlobKey, BlobStore, Content, FileError, Pieces, StoredBlob, buffer};
+use futures_util::{TryStreamExt as _, future::try_join};
+use kernel::{AppError, Timestamp};
 use object_store::{
     Attribute, Attributes, ClientConfigKey, GetOptions, GetRange, ObjectMeta, ObjectStore as _,
     ObjectStoreExt as _, PutPayload, RetryConfig, RetryError,
@@ -110,6 +110,17 @@ impl S3BlobStore {
         self.prefix.clone().join(key.as_str())
     }
 
+    /// The key that the object at `location` is kept under, if it is right
+    /// under the prefix and its name is a key.
+    fn key_of(&self, location: &Path) -> Option<BlobKey> {
+        let mut parts = location.prefix_match(&self.prefix)?;
+        let name = parts.next()?;
+        match parts.next() {
+            None => BlobKey::parse(name.as_ref()),
+            Some(_) => None,
+        }
+    }
+
     /// Sends each part while the next one fills.
     async fn put_in_parts(&self, path: Path, content: Content) -> Result<(), AppError> {
         let mut parts = Parts {
@@ -167,6 +178,44 @@ impl BlobStore for S3BlobStore {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(err) => Err(AppError::internal(err)),
         }
+    }
+
+    /// S3 lists a bucket's objects in the order of their names, 1,000 to a
+    /// request, from after the one it is given, and object_store asks for the
+    /// next 1,000 only as they are read. Its directory buckets, of S3 Express
+    /// One Zone, keep no order and take no name to start after: object_store
+    /// then reads the prefix from its start for each page, which keeps the
+    /// first keys after `after` that come, so a pass over them may miss some
+    /// (ADR 0164).
+    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<StoredBlob>, AppError> {
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let mut objects = match after {
+            Some(after) => self
+                .store
+                .list_with_offset(Some(&self.prefix), &self.path(after)),
+            None => self.store.list(Some(&self.prefix)),
+        };
+        let mut page = Vec::new();
+        while page.len() < limit {
+            let Some(object) = objects.try_next().await.map_err(AppError::internal)? else {
+                break;
+            };
+            let Some(key) = self.key_of(&object.location) else {
+                continue;
+            };
+            if after.is_some_and(|after| key <= *after) {
+                continue;
+            }
+            let modified = object.last_modified;
+            let stored_at =
+                Timestamp::from_timestamp(modified.timestamp(), modified.timestamp_subsec_nanos())
+                    .ok_or_else(|| {
+                        AppError::internal(format!("S3 says {key} was stored at {modified}"))
+                    })?;
+            page.push(StoredBlob { key, stored_at });
+        }
+        page.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        Ok(page)
     }
 }
 
@@ -980,6 +1029,95 @@ mod tests {
         put.abort();
 
         assert_eq!(given.load(SeqCst), 10 * MIB, "two parts");
+    }
+
+    /// What S3 answers to a listing of `objects`, each with its time, and
+    /// the token of the next page, if there is one.
+    fn listing(objects: &[(&str, &str)], next: Option<&str>) -> String {
+        let contents: String = objects
+            .iter()
+            .map(|(name, at)| {
+                format!(
+                    "<Contents><Key>{name}</Key><LastModified>{at}</LastModified>\
+                     <ETag>&quot;1&quot;</ETag><Size>1</Size>\
+                     <StorageClass>STANDARD</StorageClass></Contents>"
+                )
+            })
+            .collect();
+        let more = next.map_or_else(String::new, |token| {
+            format!("<NextContinuationToken>{token}</NextContinuationToken>")
+        });
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Name>test-bucket</Name><Prefix>uploads/</Prefix><KeyCount>{}</KeyCount>\
+             <MaxKeys>1000</MaxKeys><IsTruncated>{}</IsTruncated>{more}{contents}\
+             </ListBucketResult>",
+            objects.len(),
+            next.is_some(),
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn a_listing_keeps_the_keys_right_under_the_prefix_from_after_its_cursor() {
+        let (s3, store, _) = s3_by_hand().await;
+        let after = BlobKey::parse("a").unwrap();
+        let list = tokio::spawn(async move { store.list(Some(&after), 10).await });
+
+        let (request, mut connection) = request_to(&s3).await;
+        let objects = [
+            ("uploads/b", "2026-12-29T10:00:00.000Z"),
+            // Deeper under the prefix, and with a capital: not keys.
+            ("uploads/b/c", "2026-12-29T10:00:00.000Z"),
+            ("uploads/c", "2026-12-29T10:00:01.500Z"),
+            ("uploads/cD", "2026-12-29T10:00:00.000Z"),
+        ];
+        let answer = listing(&objects, None);
+        connection.write_all(answer.as_bytes()).await.unwrap();
+        let page = timeout(Duration::from_secs(10), list).await;
+
+        let asked = request.lines().next().unwrap();
+        let from = "?list-type=2&prefix=uploads%2f&start-after=uploads%2fa ";
+        assert!(asked.contains(from), "{asked}");
+        let page = page.expect("S3 answered").unwrap().unwrap();
+        let at = |seconds, nanos| Timestamp::from_timestamp(seconds, nanos).unwrap();
+        let expected = [
+            StoredBlob {
+                key: BlobKey::parse("b").unwrap(),
+                stored_at: at(1_798_538_400, 0),
+            },
+            StoredBlob {
+                key: BlobKey::parse("c").unwrap(),
+                stored_at: at(1_798_538_401, 500_000_000),
+            },
+        ];
+        assert_eq!(page, expected);
+    }
+
+    #[tokio::test]
+    async fn a_page_asks_s3_for_no_more_than_it_gives() {
+        let (s3, store, _) = s3_by_hand().await;
+        let list = tokio::spawn(async move { store.list(None, 2).await });
+
+        let (request, mut connection) = request_to(&s3).await;
+        let objects = [
+            ("uploads/a", "2026-12-29T10:00:00.000Z"),
+            ("uploads/b", "2026-12-29T10:00:00.000Z"),
+        ];
+        let answer = listing(&objects, Some("more"));
+        connection.write_all(answer.as_bytes()).await.unwrap();
+        let page = timeout(Duration::from_secs(10), list).await;
+
+        assert!(!request.contains("start-after"), "{request}");
+        let page = page.expect("S3 answered").unwrap().unwrap();
+        let keys: Vec<_> = page.iter().map(|stored| stored.key.as_str()).collect();
+        assert_eq!(keys, ["a", "b"]);
+        let more = timeout(Duration::from_millis(300), s3.accept()).await;
+        assert!(more.is_err(), "S3 was asked for the next page");
     }
 
     #[test]
