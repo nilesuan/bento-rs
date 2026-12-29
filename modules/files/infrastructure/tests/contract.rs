@@ -42,6 +42,8 @@ mod records {
             finds_only_the_owners_files_created_until_a_time,
             records_who_deleted_each_file,
             a_duplicate_record_leaves_the_file_as_it_was,
+            tells_which_keys_a_record_names,
+            the_key_of_a_deleted_file_is_named_no_more,
         ];
 
         #[tokio::test]
@@ -434,6 +436,41 @@ mod records {
         );
         assert_eq!(recorded(files, &ChangeFilter::default()).await, [first]);
     }
+
+    async fn tells_which_keys_a_record_names(files: &dyn FileRepository) {
+        let ada = owner();
+        let (a, b) = (
+            file_at(ada, "a.txt", SystemClock.now()),
+            file_at(ada, "b.txt", SystemClock.now()),
+        );
+        files.insert(&a).await.expect("insert");
+        files.insert(&b).await.expect("insert");
+        let none = BlobKey::for_file(FileId::generate());
+
+        let mut named = files
+            .existing_keys(&[a.blob_key().clone(), none, b.blob_key().clone()])
+            .await
+            .expect("existing_keys");
+        named.sort();
+
+        let mut expected = vec![a.blob_key().clone(), b.blob_key().clone()];
+        expected.sort();
+        assert_eq!(named, expected);
+        assert_eq!(files.existing_keys(&[]).await.expect("existing_keys"), []);
+    }
+
+    async fn the_key_of_a_deleted_file_is_named_no_more(files: &dyn Store) {
+        let file = file_at(owner(), "a.txt", SystemClock.now());
+        files.insert(&file).await.expect("insert");
+
+        files.delete(file.id(), None).await.expect("delete");
+
+        let key = file.blob_key().clone();
+        assert_eq!(
+            files.existing_keys(&[key]).await.expect("existing_keys"),
+            []
+        );
+    }
 }
 
 /// Where file contents are kept.
@@ -461,6 +498,11 @@ mod contents {
             a_small_put_that_fails_leaves_what_was_there,
             a_content_that_is_being_read_is_never_mixed_with_the_next,
             keys_are_kept_apart,
+            lists_its_keys_in_order_a_page_at_a_time,
+            lists_keys_in_the_order_of_their_bytes,
+            lists_each_key_once_however_many_pages_it_takes,
+            lists_when_each_content_was_stored,
+            a_removed_content_is_not_listed,
         ];
 
         #[tokio::test]
@@ -792,6 +834,115 @@ mod contents {
                 assert_eq!(read, MANY * PIECE);
             }
         }
+    }
+
+    fn keys(names: &[&str]) -> Vec<BlobKey> {
+        names
+            .iter()
+            .map(|name| BlobKey::parse(name).expect("a valid key"))
+            .collect()
+    }
+
+    /// The keys of a page of `blobs`.
+    async fn listed(blobs: &dyn BlobStore, after: Option<&str>, limit: u32) -> Vec<String> {
+        let after = after.map(|after| BlobKey::parse(after).expect("a valid key"));
+        let page = blobs.list(after.as_ref(), limit).await.expect("list");
+        page.into_iter()
+            .map(|stored| stored.key.as_str().to_owned())
+            .collect()
+    }
+
+    async fn lists_its_keys_in_order_a_page_at_a_time(blobs: &dyn BlobStore) {
+        assert_eq!(listed(blobs, None, 2).await, Vec::<String>::new());
+        for key in keys(&["c", "a", "b"]) {
+            put(blobs, &key, key.as_str().as_bytes()).await;
+        }
+
+        assert_eq!(listed(blobs, None, 2).await, ["a", "b"]);
+        assert_eq!(listed(blobs, Some("b"), 2).await, ["c"]);
+        assert_eq!(listed(blobs, Some("c"), 2).await, Vec::<String>::new());
+        // A key that holds nothing starts a page too.
+        assert_eq!(listed(blobs, Some("a0"), 2).await, ["b", "c"]);
+        assert_eq!(listed(blobs, None, 3).await, ["a", "b", "c"]);
+    }
+
+    /// As S3 lists them, byte by byte: `-` comes before `.`, digits before
+    /// `_`, and `_` before letters.
+    async fn lists_keys_in_the_order_of_their_bytes(blobs: &dyn BlobStore) {
+        let names = ["ab", "a_b", "a0", "a.b", "a-b", "a"];
+        for key in keys(&names) {
+            put(blobs, &key, b"x").await;
+        }
+
+        assert_eq!(
+            listed(blobs, None, 10).await,
+            ["a", "a-b", "a.b", "a0", "a_b", "ab"]
+        );
+        assert_eq!(listed(blobs, Some("a.b"), 10).await, ["a0", "a_b", "ab"]);
+    }
+
+    async fn lists_each_key_once_however_many_pages_it_takes(blobs: &dyn BlobStore) {
+        let mut stored: Vec<_> = (0..25).map(|_| key()).collect();
+        for key in &stored {
+            put(blobs, key, b"x").await;
+        }
+        stored.sort();
+
+        let mut listed = Vec::new();
+        let mut after: Option<BlobKey> = None;
+        // A page that went back, or held none of the keys after its cursor,
+        // would go round for good.
+        for _ in 0..=stored.len() {
+            let page = blobs.list(after.as_ref(), 4).await.expect("list");
+            assert!(
+                page.len() <= 4,
+                "a page of {} where 4 were asked for",
+                page.len()
+            );
+            let Some(last) = page.last() else {
+                assert_eq!(listed, stored);
+                return;
+            };
+            assert!(
+                after.is_none_or(|after| page[0].key > after),
+                "a page that starts at or before its cursor"
+            );
+            after = Some(last.key.clone());
+            listed.extend(page.into_iter().map(|stored| stored.key));
+        }
+        panic!("25 keys took more than 25 pages: {listed:?}");
+    }
+
+    async fn lists_when_each_content_was_stored(blobs: &dyn BlobStore) {
+        // S3 says it to the millisecond, or to the second: a second either
+        // way, and as much again for its clock.
+        let before = SystemClock.now() - TimeDelta::seconds(2);
+        let key = key();
+        put(blobs, &key, b"a").await;
+        let after = SystemClock.now() + TimeDelta::seconds(2);
+
+        let page = blobs.list(None, 10).await.expect("list");
+
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].key, key);
+        let stored_at = page[0].stored_at;
+        assert!(
+            before <= stored_at && stored_at <= after,
+            "stored at {stored_at}, between {before} and {after}"
+        );
+    }
+
+    async fn a_removed_content_is_not_listed(blobs: &dyn BlobStore) {
+        for key in keys(&["a", "b", "c"]) {
+            put(blobs, &key, b"x").await;
+        }
+
+        blobs
+            .delete(&BlobKey::parse("b").expect("a valid key"))
+            .await
+            .expect("delete");
+
+        assert_eq!(listed(blobs, None, 10).await, ["a", "c"]);
     }
 
     async fn keys_are_kept_apart(blobs: &dyn BlobStore) {

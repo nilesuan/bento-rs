@@ -102,7 +102,7 @@ impl DeleteFile {
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
-    use files_domain::{BlobStore, ChangeLog, OwnerId, jobs::DELETE_CONTENT};
+    use files_domain::{BlobKey, BlobStore, ChangeLog, OwnerId, jobs::DELETE_CONTENT};
     use files_infrastructure::{InMemoryBlobStore, InMemoryFileRepository};
     use kernel::{
         Author, ChangeFilter, FixedClock, Page, PageRequest, Timestamp,
@@ -202,6 +202,10 @@ mod tests {
             limit: u32,
         ) -> Result<Vec<File>, AppError> {
             self.0.some_of_owner(owner_id, until, limit).await
+        }
+
+        async fn existing_keys(&self, keys: &[BlobKey]) -> Result<Vec<BlobKey>, AppError> {
+            self.0.existing_keys(keys).await
         }
     }
 

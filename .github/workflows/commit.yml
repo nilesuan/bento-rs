@@ -7,9 +7,9 @@ name: Commit
 # need a service (pull-request.yml), and a push to main runs both, on
 # everything (ci.yml). ADR 0045.
 #
-# A pull request from a fork pushes no branch here, so these checks do not
-# run for it, and branch protection waits for them. Push its commits to a
-# branch of this repository to run them on the same commits.
+# A pull request from a fork pushes no branch here, so fork.yml calls this
+# workflow for it, and reports how each job ended under the job's name,
+# which main requires. A new job goes in its list too (ADR 0210).
 on:
   push:
     branches-ignore: [main]
@@ -19,9 +19,14 @@ on:
         description: Check every package, whatever changed.
         type: boolean
         default: false
+    outputs:
+      jobs:
+        description: How each job ended, by its id, for fork.yml to report.
+        value: ${{ toJSON(jobs) }}
 
 # A push to a branch stops the checks of the one before it. Called from
-# ci.yml, a run is a group of its own, and finishes.
+# ci.yml, a run is a group of its own, and finishes; so is one called from
+# fork.yml, which stops it itself.
 concurrency:
   group: commit-${{ github.workflow == 'Commit' && github.ref || github.run_id }}
   cancel-in-progress: true

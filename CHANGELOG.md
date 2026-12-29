@@ -6,6 +6,16 @@ Bento is not on crates.io yet, so a project holds a copy of it, and receives no 
 
 ## [Unreleased]
 
+### Added
+
+- **A pull request from a fork gets the checks of a push** (#408, [ADR 0210](docs/adr/0210-report-the-checks-of-a-push-on-a-forks-pull-request.md)): `main` requires twelve checks that start on a push, and a push to a fork starts nothing here. So such a pull request waited until the maintainer had pushed its commits to a branch of this repository, where its own workflows run with this repository's secrets. Now `fork.yml` runs the twelve on the pull request itself, with a token that can only read and no secret, and reports each under the name that the ruleset requires. It still cannot merge, since the ruleset also requires CodeQL's result, which code scanning's default setup does not give for a fork ([KI-85](docs/product/known-issues.md#known-issues)).
+
+  A project made from an earlier commit copies `.github/workflows/fork.yml`, the output `jobs` under `workflow_call:` in `commit.yml` and `secrets.yml`, and `forks.rs`, `selector.rs` and `workflows/mod.rs` from `xtask/tests/`. It lists each job that it has added to `commit.yml` in `fork.yml` too, and its ruleset stays as it is.
+
+- **The blob store lists what it holds, and the file records say which keys they name** (#58, [ADR 0164](docs/adr/0164-sweep-the-contents-that-no-file-record-names.md)), for a daily sweep of the contents that no record names, which comes next, behind a feature that is off until an admin turns it on. `BlobStore::list(after, limit)` gives a page of the keys after `after`, in the order of their bytes, as S3 lists them, each with when the store took it (`StoredBlob`), and leaves out what is not a key, such as a directory's temporary files. `FileRepository::existing_keys(keys)` says which of up to 1,000 keys a record names, read from the writer. Nothing calls either yet.
+
+  **Breaking** for a project with a `BlobStore` or `FileRepository` of its own, a test double included: it implements the new method, and an adapter passes the contract's new checks (rule 12). A project made from an earlier commit takes `StoredBlob` and the two methods from `modules/files/domain/src/ports.rs`, with its export in `lib.rs`, and `Ord` on `BlobKey`; each adapter's implementation, in `memory.rs` (whose store now has a clock), `local.rs`, `s3.rs` and `postgres.rs`; and the checks in `modules/files/infrastructure/tests/contract.rs`.
+
 ### Changed
 
 - **GraphQL and uploads are off until a project turns them on** (#439, [ADR 0170](docs/adr/0170-turn-apis-and-modules-on-with-switches.md), which amends ADRs 0076, 0078 and 0134): every program served both, whether its project used them or not, and leaving uploads out took edits to seven files of `framework`. Now each has a switch, in `app.toml`, a new file at the root of the repository, which the image carries:

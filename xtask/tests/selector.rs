@@ -12,6 +12,8 @@
 // test, as it should (ADR 0063).
 #![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
 
+mod workflows;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -20,6 +22,7 @@ use std::{
 };
 
 use tempfile::TempDir;
+use workflows::{block, entry, indentation, workflows};
 use xtask::{
     affected::{Affected, load},
     integrations::Selection,
@@ -76,9 +79,10 @@ type Outputs = BTreeMap<String, String>;
 
 /// A step that asks `cargo xtask affected`, with what its job and its
 /// workflow say around it.
+#[derive(Clone)]
 struct Asking {
     workflow: String,
-    /// Whether a pull request starts the workflow, on its merge.
+    /// Whether it runs on the merge of a pull request, or on a branch.
     merges: bool,
     /// The keys of its job, and its own.
     keys: [BTreeSet<String>; 2],
@@ -93,29 +97,17 @@ struct Asking {
     read: BTreeSet<String>,
 }
 
-/// The name and the text of each workflow. A project that is checked elsewhere
-/// has none.
-fn workflows() -> BTreeMap<String, String> {
-    let Ok(files) = fs::read_dir(workspace_root().join(".github/workflows")) else {
-        return BTreeMap::new();
-    };
-    files
-        .map(|file| file.expect("a file").path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|kind| kind == "yml" || kind == "yaml")
-        })
-        .map(|path| {
-            let name = path.file_name().expect("a name").to_string_lossy();
-            let text = fs::read_to_string(&path).expect("a workflow");
-            (name.into_owned(), text)
-        })
-        .collect()
-}
-
-/// Each step that asks, in every workflow whose jobs hold a check.
+/// Each step that asks, in every workflow whose jobs hold a check: once for
+/// each way that it runs, since `fork.yml` calls `commit.yml` for the pull
+/// request of a fork, on its merge (ADR 0210).
 fn asking() -> Vec<Asking> {
     let workflows = workflows();
+    let calls_for_a_pull_request = |name: &str| {
+        let call = format!("uses: ./.github/workflows/{name} ");
+        workflows
+            .values()
+            .any(|text| starts_on_a_pull_request(text) && text.contains(&call))
+    };
     let mut found = Vec::new();
     for (name, text) in workflows.iter().filter(|(name, _)| *name != REPORTS) {
         let lines: Vec<&str> = text.lines().collect();
@@ -127,7 +119,13 @@ fn asking() -> Vec<Asking> {
             let script = block(&lines, at);
             if asks(&script) > 0 {
                 asked += asks(&script);
-                found.push(read(name, text, &lines, at, script));
+                let step = read(name, text, &lines, at, script);
+                if !step.merges && calls_for_a_pull_request(name) {
+                    let mut called = step.clone();
+                    called.merges = true;
+                    found.push(called);
+                }
+                found.push(step);
             }
         }
         assert_eq!(
@@ -144,6 +142,11 @@ fn asking() -> Vec<Asking> {
         );
     }
     found
+}
+
+/// Whether a pull request starts the workflow `text`.
+fn starts_on_a_pull_request(text: &str) -> bool {
+    text.lines().any(|line| line.trim() == "pull_request:")
 }
 
 /// How often `text` runs `cargo xtask affected`, on one line or over more: by
@@ -208,7 +211,7 @@ fn read(workflow: &str, text: &str, lines: &[&str], run: usize, script: String) 
         .take_while(|(column, ..)| *column > indentation(lines[run]));
     Asking {
         workflow: workflow.to_owned(),
-        merges: lines.iter().any(|line| line.trim() == "pull_request:"),
+        merges: starts_on_a_pull_request(text),
         keys: [keys(&job, steps), keys(&step, run)],
         actions: job
             .iter()
@@ -232,36 +235,6 @@ fn read(workflow: &str, text: &str, lines: &[&str], run: usize, script: String) 
             })
             .collect(),
     }
-}
-
-/// The column, the key and the value of `line`, if it holds a key: past the
-/// `- ` of a step, and without quotes.
-fn entry(line: &str) -> Option<(usize, &str, &str)> {
-    let text = line.trim_start();
-    let (dash, text) = text.strip_prefix("- ").map_or((0, text), |text| (2, text));
-    let (key, value) = text.split_once(':').filter(|_| !text.starts_with('#'))?;
-    let quotes = ['"', '\'', ' '];
-    Some((
-        indentation(line) + dash,
-        key.trim_matches(quotes),
-        value.trim_matches(quotes),
-    ))
-}
-
-/// The lines below line `at` that are indented further, without the
-/// indentation of the first.
-fn block(lines: &[&str], at: usize) -> String {
-    let indented = lines.get(at + 1).map_or(0, |line| indentation(line));
-    lines[at + 1..]
-        .iter()
-        .take_while(|line| line.trim().is_empty() || indentation(line) > indentation(lines[at]))
-        .map(|line| line.get(indented..).unwrap_or_default().to_owned() + "\n")
-        .collect()
-}
-
-/// How many blanks `line` starts with.
-fn indentation(line: &str) -> usize {
-    line.len() - line.trim_start().len()
 }
 
 /// The values that `text`, in the format of `$GITHUB_OUTPUT`, gives.
@@ -567,11 +540,18 @@ fn a_branch_that_may_have_chosen_its_checks_is_refused() {
 /// that the ruleset requires.
 #[test]
 fn only_a_pull_request_into_main_gets_the_checks_that_are_required() {
-    if let Some(text) = workflows().get("pull-request.yml") {
-        assert!(
-            text.contains("\non:\n  pull_request:\n    branches: [main]\n  workflow_call:\n"),
-            "pull-request.yml must start on no pull request but one into main (ADR 0141)."
-        );
+    let workflows = workflows();
+    for (name, next) in [
+        ("fork.yml", "\n"),
+        ("pull-request.yml", "  workflow_call:\n"),
+    ] {
+        if let Some(text) = workflows.get(name) {
+            let starts = format!("\non:\n  pull_request:\n    branches: [main]\n{next}");
+            assert!(
+                text.contains(&starts),
+                "{name} must start on no pull request but one into main (ADR 0141)."
+            );
+        }
     }
 }
 
