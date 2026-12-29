@@ -44,7 +44,8 @@
 //!
 //! What `cargo xtask new-module` and `new-use-case` write is tried again
 //! when the commands or their templates change, and when what a new module
-//! is built from or wired into does: `shared/`, `framework/` and `server/`
+//! is built from, wired into or tested with does: `shared/`, `framework/`,
+//! `server/` and `testing/`
 //! ([ADR 0106](../../docs/adr/0106-generate-modules-and-use-cases-from-templates.md)).
 
 use std::{
@@ -96,6 +97,7 @@ const GENERATORS: &[&str] = &[
     "shared/",
     "framework/",
     "server/",
+    "testing/",
     "xtask/src/generate.rs",
     "xtask/src/new_module.rs",
     "xtask/src/new_use_case.rs",
@@ -767,6 +769,14 @@ mod tests {
         ] {
             assert!(!changing(&[path]).generators, "{path}");
         }
+
+        let mut packages = workspace();
+        packages.push(package("testing", "testing", &["framework"], &[]));
+        let table = PathBuf::from("testing/src/refusals.rs");
+        assert!(
+            affected(&packages, &[table]).generators,
+            "what its tests call"
+        );
     }
 
     #[test]

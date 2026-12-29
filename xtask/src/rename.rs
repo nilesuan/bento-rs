@@ -765,6 +765,7 @@ mod tests {
             "server",
             "framework",
             "checks",
+            "testing",
         ] {
             assert!(check_name(bad).is_err(), "{bad}");
         }

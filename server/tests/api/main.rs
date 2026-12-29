@@ -22,6 +22,7 @@ mod http;
 mod identity;
 mod jobs;
 mod openapi;
+mod orders;
 mod pages;
 mod provider;
 mod rate_limits;

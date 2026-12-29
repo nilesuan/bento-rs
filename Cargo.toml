@@ -6,6 +6,7 @@ resolver = "3"
 members = [
     "server",
     "framework",
+    "testing",
     "shared/kernel",
     "shared/platform",
     "shared/web",
@@ -63,6 +64,7 @@ publish = false
 [workspace.dependencies]
 # Internal crates.
 framework = { package = "bento-framework", path = "framework" }
+testing = { package = "bento-testing", path = "testing" }
 kernel = { package = "bento-kernel", path = "shared/kernel" }
 platform = { package = "bento-platform", path = "shared/platform" }
 web = { package = "bento-web", path = "shared/web" }

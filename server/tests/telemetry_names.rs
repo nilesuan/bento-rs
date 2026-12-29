@@ -50,8 +50,9 @@ use users_domain::{
 };
 use uuid::Uuid;
 
-// The end-to-end tests' app: this uses a part of its helpers.
-#[allow(dead_code)]
+// The end-to-end tests' app: this uses a part of its helpers, and of what it
+// takes from `testing`.
+#[allow(dead_code, unused_imports)]
 #[path = "api/support.rs"]
 mod support;
 

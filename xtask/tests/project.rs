@@ -21,11 +21,12 @@ use time::UtcDateTime;
 
 /// What a project calls each of the packages that its crates name, the
 /// package, and its folder in this repository.
-const NAMED: [(&str, &str, &str); 5] = [
+const NAMED: [(&str, &str, &str); 6] = [
     ("framework", "bento-framework", "framework"),
     ("kernel", "bento-kernel", "shared/kernel"),
     ("platform", "bento-platform", "shared/platform"),
     ("web", "bento-web", "shared/web"),
+    ("testing", "bento-testing", "testing"),
     ("checks", "bento-checks", "xtask"),
 ];
 
