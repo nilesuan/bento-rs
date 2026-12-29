@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-13
+- Amended by [0210](0210-report-the-checks-of-a-push-on-a-forks-pull-request.md): a pull request from a fork gets the scan too, from `fork.yml`, on each of its pushes for which GitHub starts a run
 
 ## Context
 
