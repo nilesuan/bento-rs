@@ -1,6 +1,8 @@
 //! The requests that tests send to a [`TestApp`], over REST and GraphQL, and
 //! its answers.
 
+use std::fmt;
+
 use axum::{
     body::Body,
     http::{HeaderMap, HeaderName, Method, Request, StatusCode, header},
@@ -12,8 +14,8 @@ use tower::ServiceExt;
 
 use crate::{CLIENT_IP_HEADER, TestApp, TestUser};
 
-/// A response with its body parsed as JSON (`Value::Null` when empty).
-#[derive(Debug)]
+/// A response with its body parsed as JSON (`Value::Null` when empty). Its
+/// `Debug` output, which a failing test prints, holds no secret.
 pub struct TestResponse {
     pub status: StatusCode,
     pub content_type: Option<String>,
@@ -21,12 +23,73 @@ pub struct TestResponse {
     pub body: Value,
 }
 
-/// A response whose body is not JSON, such as a download.
-#[derive(Debug)]
+/// A response whose body is not JSON, such as a download. Its `Debug` output
+/// has the body only where it is JSON after all, and no secret of it.
 pub struct RawResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for TestResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestResponse")
+            .field("status", &self.status)
+            .field("headers", &shown_headers(&self.headers))
+            .field("body", &shown(&self.body))
+            .finish()
+    }
+}
+
+impl fmt::Debug for RawResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown_response = f.debug_struct("RawResponse");
+        shown_response
+            .field("status", &self.status)
+            .field("headers", &shown_headers(&self.headers));
+        match serde_json::from_slice(&self.body) {
+            Ok(body) => shown_response.field("body", &shown(&body)),
+            Err(_) => shown_response.field("body", &format!("{} bytes", self.body.len())),
+        };
+        shown_response.finish()
+    }
+}
+
+/// `headers`, but for the values that may hold a secret: a cookie's, and the
+/// address that an app's sign-in goes back to, with its code.
+fn shown_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut shown = headers.clone();
+    for name in [header::SET_COOKIE, header::LOCATION] {
+        if let header::Entry::Occupied(mut values) = shown.entry(name) {
+            for value in values.iter_mut() {
+                value.set_sensitive(true);
+            }
+        }
+    }
+    shown
+}
+
+/// `body`, with what its names say is a secret left out.
+fn shown(body: &Value) -> Value {
+    match body {
+        Value::Object(fields) => {
+            let fields = fields.iter().map(|(name, value)| {
+                let lower = name.to_lowercase();
+                let is_secret = ["token", "secret", "password"]
+                    .iter()
+                    .any(|word| lower.contains(word));
+                let value = if is_secret {
+                    json!("<redacted>")
+                } else {
+                    shown(value)
+                };
+                (name.clone(), value)
+            });
+            Value::Object(fields.collect())
+        }
+        Value::Array(items) => items.iter().map(shown).collect(),
+        other => other.clone(),
+    }
 }
 
 impl RawResponse {
@@ -295,4 +358,47 @@ pub fn names(list: &Value) -> Vec<&str> {
         .iter()
         .filter_map(|item| item["name"].as_str())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    /// A failing test prints the whole response, into a log that others read.
+    #[test]
+    fn a_response_prints_what_a_failure_needs_and_no_secret() {
+        let headers = HeaderMap::from_iter(
+            [
+                (header::LOCATION, "https://app.example.com/?code=hidden-1"),
+                (header::SET_COOKIE, "session=hidden-2"),
+                (header::RETRY_AFTER, "30"),
+            ]
+            .map(|(name, value)| (name, HeaderValue::from_static(value))),
+        );
+        let body = json!({
+            "code": "order.not_found",
+            "data": { "signIn": [{ "userId": "ada", "accessToken": "hidden-3" }] },
+            "clientSecret": { "value": "hidden-4" },
+            "newPassword": "hidden-5",
+        });
+        let raw = |body: Vec<u8>| RawResponse {
+            status: StatusCode::NOT_FOUND,
+            headers: headers.clone(),
+            body,
+        };
+
+        let printed = format!("{:?}", raw(body.to_string().into_bytes()));
+        let parsed = format!("{:?}", raw(body.to_string().into_bytes()).json());
+
+        for printed in [printed, parsed] {
+            for shown in ["404", "\"30\"", "order.not_found", "ada", "accessToken"] {
+                assert!(printed.contains(shown), "{shown}: {printed}");
+            }
+            assert!(!printed.contains("hidden"), "{printed}");
+        }
+        let file = format!("{:?}", raw(b"hidden".to_vec()));
+        assert!(file.contains("6 bytes"), "{file}");
+    }
 }

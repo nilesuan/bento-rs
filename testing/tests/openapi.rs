@@ -1,11 +1,14 @@
 //! What the checks of a program's REST API send, and what they find, shown
 //! on the routes of a library, which take and answer more than Bento's own:
-//! a number in a path, parameters that a list requires, and a body that is
-//! not JSON.
+//! a number in a path, parameters that a list requires, in its query and its
+//! headers, and a body that is not JSON.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use axum::{http::header, response::IntoResponse};
+use axum::{
+    http::{HeaderMap, HeaderValue, header},
+    response::IntoResponse,
+};
 use framework::{Bento, Host, Manifest, Module, NoFields, Parts, Program, Service};
 use kernel::{AppError, PageRequest};
 use serde::{Deserialize, Serialize};
@@ -95,14 +98,25 @@ impl ListLoansParams {
     get,
     path = "/api/v1/years/{year}/loans",
     tag = "loans",
-    params(("year" = u16, Path), ListLoansParams),
+    params(
+        ("year" = u16, Path),
+        ListLoansParams,
+        ("X-Library" = u16, Header, description = "Which library lent them."),
+        ("desk" = String, Cookie, example = "front"),
+    ),
     responses((status = OK, description = "A page of loans.", body = PageDto<Loan>))
 )]
 async fn list_loans(
     Path(_year): Path<u16>,
     Query(params): Query<ListLoansParams>,
+    headers: HeaderMap,
 ) -> ApiResult<Json<PageDto<Loan>>> {
     params.check()?;
+    if headers.get("x-library") != Some(&HeaderValue::from_static("0"))
+        || headers.get(header::COOKIE) != Some(&HeaderValue::from_static("desk=front"))
+    {
+        return Err(AppError::validation("loans.invalid", "headers").into());
+    }
     PageRequest::new(params.limit.as_deref(), None, None)?;
     Ok(Json(no_loans()))
 }
