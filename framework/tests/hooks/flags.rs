@@ -226,3 +226,38 @@ async fn work_that_waits_for_a_module_that_stays_off_dies_after_a_day() {
     assert_eq!(dead_after(2).await, 3);
     assert_eq!(rung.load(Ordering::SeqCst), 0);
 }
+
+/// As where a server has the module on and a worker has it off, for longer
+/// than a day.
+#[tokio::test]
+async fn a_worker_that_has_the_module_on_but_no_turn_for_a_job_starts_its_day_again() {
+    let door = Door::default();
+    let rung = door.rung.clone();
+    let rung = || rung.load(Ordering::SeqCst);
+    let program = a_program().module(door).build();
+    let server = start(&program).await;
+    let without = start_without(&program, "door", Off::RanBefore).await;
+    let admin = server.admin().await;
+    turn(&server, &admin, true).await;
+    for _ in 0..2 {
+        server.enqueue(NewJob::new(RING, &()).unwrap()).await;
+    }
+    // It takes the server's jobs, one after the other.
+    let handlers = without.modules.job_handlers.clone();
+    let worker = Worker::new(&server.modules.jobs, handlers, NonZeroU32::MIN);
+    for _ in 0..2 {
+        assert_eq!(worker.run_due().await, [RING]);
+    }
+
+    server.advance(TimeDelta::days(1));
+    server.run_jobs().await;
+    assert_eq!(rung(), 1, "the other has no turn");
+    server.advance(TimeDelta::seconds(15));
+    assert_eq!(worker.run_due().await, [RING]);
+
+    let dead = server.modules.jobs.count_dead_jobs.execute().await;
+    assert_eq!(dead.expect("they are in memory"), 0);
+    server.advance(TimeDelta::seconds(15));
+    server.run_jobs().await;
+    assert_eq!(rung(), 2);
+}
