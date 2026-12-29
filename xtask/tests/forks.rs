@@ -34,6 +34,10 @@ const MAIN: &str = "ci.yml";
 /// The workflow that runs CodeQL.
 const CODEQL: &str = "codeql.yml";
 
+/// The inputs of CodeQL's actions there. Others, such as `config` and
+/// `skip-queries`, can leave files or queries out of a scan.
+const CODEQL_INPUTS: &str = "tools languages build-mode queries output upload category sarif_file";
+
 /// The one condition in it: a private repository may have no code scanning.
 const IN_A_PUBLIC_REPOSITORY: &str = "${{ github.event.repository.visibility == 'public' }}";
 
@@ -338,10 +342,8 @@ fn codeql_scans_the_workflows_and_the_rust_code_with_its_extended_queries() {
     );
 }
 
-/// An input such as `config` or `skip-queries` can leave files or queries out.
 #[test]
 fn codeql_leaves_nothing_out_of_its_scans() {
-    const INPUTS: &str = "tools languages build-mode queries output upload category sarif_file";
     let Some(text) = workflows().remove(CODEQL) else {
         return;
     };
@@ -351,7 +353,7 @@ fn codeql_leaves_nothing_out_of_its_scans() {
         let mut inputs = inputs.lines().filter_map(entry).map(|(_, key, _)| key);
         assert_eq!(lines[with].trim(), "with:", "{CODEQL}: {}", lines[with - 1]);
         assert_eq!(
-            inputs.find(|input| !INPUTS.split(' ').any(|known| known == *input)),
+            inputs.find(|input| !CODEQL_INPUTS.split(' ').any(|known| known == *input)),
             None,
             "{CODEQL}: see that this input leaves nothing out, then add it here (ADR 0211)."
         );
@@ -359,18 +361,27 @@ fn codeql_leaves_nothing_out_of_its_scans() {
 }
 
 /// To read the Rust code, CodeQL runs what each crate brings. That gets no
-/// token that can change an alert, and what it leaves is checked.
+/// token that can change an alert, and what it leaves is checked. A job that
+/// has the token says nothing but what is listed here, so that whoever adds to
+/// it, such as a `container`, sees this first.
 #[test]
 fn the_token_that_uploads_for_codeql_is_beside_no_crates_code() {
     // CodeQL only reads the files of these. To read another language, it may
     // run what the code brings, such as a crate's build script.
     const ONLY_READ: [&str; 4] = ["actions", "javascript-typescript", "python", "ruby"];
-    // Of the script that checks the results.
-    const ONE_SCAN: &str = r#"has("automationDetails")]] == [["CodeQL", false]]"#;
+    const CHECK: &str = r#"jq -e -s '[.[].runs[] | [.tool.driver.name, has("automationDetails")]] == [["CodeQL", false]]'"#;
+    const KEYS: &str = "name if needs runs-on timeout-minutes permissions contents actions \
+                        security-events steps with persist-credentials path";
     let Some(text) = workflows().remove(CODEQL) else {
         return;
     };
-    let writes = |text: &str| text.contains(": write");
+    let entries = |text: &str| -> Vec<(String, String)> {
+        let found = text.lines().filter_map(|it| entry(it.split(" #").next()?));
+        found
+            .map(|(_, key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    };
+    let writes = |text: &str| entries(text).iter().any(|it| it.1.contains("write"));
     let (top, _) = text.split_once("\njobs:\n").expect("`jobs:`");
     assert!(
         top.contains("\npermissions:\n") && !writes(top),
@@ -379,10 +390,11 @@ fn the_token_that_uploads_for_codeql_is_beside_no_crates_code() {
     let mut uploads = 0;
     for job in jobs(&text) {
         let (name, steps) = (job.name(), &job.text);
-        let mut languages = steps.lines().filter_map(entry);
-        if languages.any(|(_, key, value)| key == "languages" && !ONLY_READ.contains(&value)) {
+        let value = |key: &str| entries(steps).into_iter().find(|it| it.0 == key);
+        let only_reads = value("languages").is_some_and(|it| ONLY_READ.contains(&it.1.as_str()));
+        if steps.contains("github/codeql-action/init@") && !only_reads {
             assert!(
-                !writes(steps) && steps.contains("upload: never"),
+                !writes(steps) && value("upload").is_some_and(|it| it.1 == "never"),
                 "{CODEQL}: `{name}` runs what the code brings, such as each crate's build script, \
                  so its token only reads, and another job uploads (ADR 0211)."
             );
@@ -390,21 +402,33 @@ fn the_token_that_uploads_for_codeql_is_beside_no_crates_code() {
         if !writes(steps) {
             continue;
         }
-        let mut runs = steps.lines().filter_map(entry);
-        assert!(
-            runs.all(|(_, key, value)| match key {
-                "uses" => value.starts_with("actions/") || value.starts_with("github/"),
-                "run" => value.contains(ONE_SCAN),
-                _ => (key, value) != ("upload", "never"),
-            }),
-            "{CODEQL}: `{name}` has a token that can change any alert, so it runs GitHub's own \
-             actions and the check of the results alone, and uploads (ADR 0211)."
-        );
-        if let Some((before, _)) = steps.split_once("/upload-sarif@") {
-            uploads += 1;
+        let results = value("sarif_file").map(|it| format!("{CHECK} {}", it.1));
+        let mut checked = false;
+        for line in steps.lines().map(str::trim) {
+            let known = match entry(line.split(" #").next().unwrap_or(line)) {
+                _ if line.is_empty() || line.starts_with('#') => true,
+                Some((_, "run", script)) => {
+                    checked = results.as_deref() == Some(script);
+                    checked
+                }
+                Some((_, "sarif_file", _)) => {
+                    uploads += 1;
+                    checked
+                }
+                Some((_, "uses", it)) => it.starts_with("actions/") || it.starts_with("github/"),
+                Some((_, key, value)) if value == "never" || value.contains("write") => {
+                    (key, value) == ("security-events", "write")
+                }
+                Some((_, key, _)) => format!("{KEYS} {CODEQL_INPUTS}")
+                    .split(' ')
+                    .any(|known| known == key),
+                None => false,
+            };
             assert!(
-                before.contains(ONE_SCAN),
-                "{CODEQL}: `{name}` first checks what another job left (ADR 0211)."
+                known,
+                "{CODEQL}: `{name}` has a token that can change any alert. So it runs GitHub's own \
+                 actions alone, and checks what another job left before it uploads that (ADR \
+                 0211): `{line}`"
             );
         }
     }
