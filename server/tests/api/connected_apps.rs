@@ -177,7 +177,7 @@ async fn a_person_lets_an_app_in_and_its_calls_run_as_them() {
     let code = back
         .strip_prefix("https://claude.ai/callback?code=")
         .and_then(|rest| rest.strip_suffix("&state=a%20state&iss=https%3A%2F%2Fapi.example.com"))
-        .unwrap_or_else(|| panic!("{back}"));
+        .expect("the app's address, with a code, then what it sent and who answers");
 
     let answer = exchange(&app, code).await;
     assert_eq!(answer.headers[header::CACHE_CONTROL], "no-store");

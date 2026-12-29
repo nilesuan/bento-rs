@@ -69,13 +69,14 @@ fn shown_headers(headers: &HeaderMap) -> HeaderMap {
     shown
 }
 
-/// `body`, with what its names say is a secret left out.
+/// `body`, with what its names say is a secret left out. An app's sign-in
+/// goes back to `returnUrl`, with its code.
 fn shown(body: &Value) -> Value {
     match body {
         Value::Object(fields) => {
             let fields = fields.iter().map(|(name, value)| {
                 let lower = name.to_lowercase();
-                let is_secret = ["token", "secret", "password"]
+                let is_secret = ["token", "secret", "password", "returnurl"]
                     .iter()
                     .any(|word| lower.contains(word));
                 let value = if is_secret {
@@ -383,6 +384,7 @@ mod tests {
             "data": { "signIn": [{ "userId": "ada", "accessToken": "hidden-3" }] },
             "clientSecret": { "value": "hidden-4" },
             "newPassword": PASSWORD,
+            "returnUrl": "https://app.example.com/?code=hidden-5",
         });
         let raw = |body: Vec<u8>| RawResponse {
             status: StatusCode::NOT_FOUND,

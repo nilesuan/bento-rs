@@ -343,10 +343,9 @@ pub async fn check_limits(app: &TestApp, document: &Value) -> Vec<String> {
             assert!(
                 response.status == StatusCode::UNPROCESSABLE_ENTITY
                     && response.body["code"] == "page.invalid_limit",
-                "{method} {uri} was answered {} {}, not 422 page.invalid_limit. If it refused \
-                 another parameter, give that one an `example` that it takes.",
+                "{method} {uri} was answered {}, not 422 page.invalid_limit. If it refused \
+                 another parameter, give that one an `example` that it takes. {response:?}",
                 response.status.as_u16(),
-                response.body,
             );
         }
     }
