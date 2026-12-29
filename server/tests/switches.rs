@@ -420,8 +420,15 @@ mod binary {
         assert!(output.status.success(), "{stderr}");
     }
 
+    /// Where `serve` keeps files if nothing says so. Once the module is off,
+    /// something has to.
+    const KEPT_IN: [(&str, &str); 2] = [
+        ("FILES_STORAGE", "local"),
+        ("FILES_LOCAL_DIR", "data/files"),
+    ];
+
     /// How many files' contents `dir` holds, where `serve` ran with no
-    /// setting for them.
+    /// setting for them, or with [`KEPT_IN`].
     fn contents(dir: &Path) -> usize {
         match fs::read_dir(dir.join("data/files")) {
             Ok(files) => files.count(),
@@ -488,7 +495,8 @@ mod binary {
             "{said}"
         );
 
-        let graphql = [("APP_GRAPHQL", "true")];
+        let [storage, kept_in] = KEPT_IN;
+        let graphql = [("APP_GRAPHQL", "true"), storage, kept_in];
         let serving = Serving::start(&database, dir.path(), &graphql);
         let [bob, admin] = [&bob, &admin].map(|user| serving.sign_in(user));
         serving.assert_unknown(&format!("GET {kept}"), Some(&bob));
@@ -572,25 +580,33 @@ mod binary {
         // No directory `data/files` can be made.
         fs::write(dir.path().join("data"), "").expect("the file is written");
 
+        let s3 = [("FILES_STORAGE", "s3")];
         for (command, env, says) in [
-            (&["serve"][..], None, "FILES_LOCAL_DIR data/files cannot be"),
-            (&["work"], None, "FILES_LOCAL_DIR data/files cannot be"),
-            (&["serve"], Some("s3"), "FILES_S3_BUCKET"),
-            // It stores no file, and runs without a directory.
-            (&["grant-role", NOBODY, "admin"], None, "no user has the id"),
+            // The files may be in a bucket, whose settings are gone.
             (
-                &["grant-role", NOBODY, "admin"],
-                Some("s3"),
-                "FILES_S3_BUCKET",
+                &["serve"][..],
+                &[][..],
+                "environment variable FILES_STORAGE",
             ),
+            (&["work"], &[], "environment variable FILES_STORAGE"),
+            (
+                &["serve"],
+                &[KEPT_IN[0]],
+                "environment variable FILES_LOCAL_DIR",
+            ),
+            (&["serve"], &KEPT_IN, "FILES_LOCAL_DIR data/files cannot be"),
+            (&["work"], &KEPT_IN, "FILES_LOCAL_DIR data/files cannot be"),
+            (&["serve"], &s3, "FILES_S3_BUCKET"),
+            // It deletes no file, so it need not know where they are.
+            (&["grant-role", NOBODY, "admin"], &[], "no user has the id"),
+            (&["grant-role", NOBODY, "admin"], &s3, "FILES_S3_BUCKET"),
         ] {
-            let storage = env.map(|storage| ("FILES_STORAGE", storage));
-            let env: Vec<_> = [url].into_iter().chain(storage).collect();
+            let env = [&[url], env].concat();
             let (output, stderr) = run(command, dir.path(), &env);
             assert_eq!(output.status.code(), Some(1), "{command:?}: {stderr}");
             assert!(stderr.contains(says), "{command:?}: {stderr}");
             let why = stderr.contains("the files module is off, but it ran before");
-            assert_eq!(why, says.starts_with("FILES_"), "{command:?}: {stderr}");
+            assert_eq!(why, says.contains("FILES_"), "{command:?}: {stderr}");
         }
         // Nothing but a build of the modules needs them.
         let env = [url, ("FILES_STORAGE", "s3")];
@@ -630,7 +646,7 @@ mod binary {
         assert!(error.contains(says), "{error}");
 
         // Started again, it finds the module's tables. The job is due later.
-        let again = Serving::start(&database, dir.path(), &[]);
+        let again = Serving::start(&database, dir.path(), &KEPT_IN);
         first(
             &database,
             "UPDATE jobs.jobs SET run_at = now() RETURNING kind",

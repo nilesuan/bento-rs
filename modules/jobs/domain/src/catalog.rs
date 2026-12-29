@@ -56,7 +56,7 @@ impl JobCatalog {
     /// The same catalog, for a process that runs without the modules of
     /// `kinds`: another process may run them, so what this one does to
     /// everyone's dead jobs still goes by them
-    /// ([`never_swept`](Self::never_swept)).
+    /// ([`declares`](Self::declares), [`never_swept`](Self::never_swept)).
     pub fn without(mut self, kinds: impl IntoIterator<Item = JobKind>) -> Self {
         let elsewhere: Vec<JobKind> = kinds.into_iter().collect();
         self.kinds.retain(|kind| !elsewhere.contains(kind));
@@ -64,13 +64,22 @@ impl JobCatalog {
         self
     }
 
+    /// Whether a module declares the kind named exactly `name`, whether or
+    /// not this process runs it.
+    pub fn declares(&self, name: &str) -> bool {
+        self.every_kind().any(|kind| kind.name() == name)
+    }
+
     /// The names of the kinds whose dead jobs wait for an admin however long
     /// that takes, whether or not this process runs them.
     pub fn never_swept(&self) -> impl Iterator<Item = &'static str> {
-        let every_kind = self.kinds.iter().chain(&self.elsewhere);
-        every_kind
+        self.every_kind()
             .filter(|kind| kind.is_never_swept())
             .map(|kind| kind.name())
+    }
+
+    fn every_kind(&self) -> impl Iterator<Item = &JobKind> {
+        self.kinds.iter().chain(&self.elsewhere)
     }
 
     /// Every kind that this process runs, by name.

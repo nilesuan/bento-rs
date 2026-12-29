@@ -603,9 +603,9 @@ fn asked_of<'a>(program: &Program, config: &'a Config, module: &str) -> Option<&
 }
 
 /// The settings of the files module where it is off and ran before: it still
-/// erases the files of a user who is deleted, wherever it kept them. They are
-/// read only now that its database has said that it ran, since one that never
-/// did needs none.
+/// erases the files of a user who is deleted, wherever it kept them, which
+/// `serve` and `work` have to be told. They are read only now that its
+/// database has said that it ran, since one that never did needs none.
 fn files_left(
     program: &Program,
     off: &OffModules,
@@ -615,8 +615,15 @@ fn files_left(
         return Ok(None);
     }
     let needs = "the files module is off, but it ran before, and still erases the files of a \
-                 user who is deleted, so it needs its settings";
-    let files = FilesConfig::from_env().context(needs)?;
+                 user who is deleted, so it needs its settings, with no default for where it \
+                 kept them";
+    let deletes = command.stores_files() && program.hooks.blob_store.is_none();
+    let files = if deletes {
+        FilesConfig::left_from_env()
+    } else {
+        FilesConfig::from_env()
+    };
+    let files = files.context(needs)?;
     if command.stores_files() {
         check_file_storage(program, &files).context(needs)?;
     }
