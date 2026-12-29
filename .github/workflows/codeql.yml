@@ -112,7 +112,8 @@ jobs:
   # Its token can do what the first job's can, so it runs nothing else either
   # but the check of what it uploads, which comes from a job that it does not
   # trust: under another tool's name, or the other scan's category, that could
-  # stand in for what the other one found.
+  # stand in for what the other one found. This holds for main. For a pull
+  # request, GitHub takes results from any token of its run, the scan's too.
   upload:
     name: Upload (rust)
     needs: rust

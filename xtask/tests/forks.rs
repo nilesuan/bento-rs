@@ -328,6 +328,20 @@ fn codeql_scans_the_workflows_and_the_rust_code_with_its_extended_queries() {
         vec!["security-extended"; languages.len()],
         "{CODEQL}: each scan runs the extended query suite (ADR 0064)."
     );
+    // `config`, for one, can leave out files and queries.
+    const INPUTS: [&str; 4] = ["tools", "languages", "build-mode", "queries"];
+    let lines: Vec<&str> = text.lines().collect();
+    let scans = (1..lines.len()).filter(|&at| lines[at - 1].contains("/codeql-action/init@"));
+    for with in scans {
+        assert_eq!(lines[with].trim(), "with:", "{CODEQL}: below `init`");
+        let inputs = block(&lines, with);
+        let others: Vec<_> = inputs.lines().filter_map(entry).collect();
+        assert!(
+            others.iter().all(|(_, key, _)| INPUTS.contains(key)),
+            "{CODEQL}: see that this leaves nothing out of the scan, then add it here (ADR 0211): \
+             {others:?}"
+        );
+    }
     let categories: Vec<String> = languages.iter().map(|it| format!("codeql/{it}")).collect();
     assert_eq!(
         all("category"),
@@ -335,6 +349,54 @@ fn codeql_scans_the_workflows_and_the_rust_code_with_its_extended_queries() {
         "{CODEQL}: each scan has a category of its own. GitHub looks for each that `main` had on \
          every pull request, so a new name holds them all until an admin has deleted the old \
          one's analyses (ADR 0211)."
+    );
+}
+
+/// To read the Rust code, CodeQL runs what each crate brings. That gets no
+/// token that can change an alert, and what it leaves is checked.
+#[test]
+fn the_token_that_uploads_for_codeql_is_beside_no_crates_code() {
+    // Of the script that checks the results.
+    const ONE_SCAN: &str = r#"has("automationDetails")]] == [["CodeQL", false]]"#;
+    let Some(text) = workflows().remove(CODEQL) else {
+        return;
+    };
+    let writes = |text: &str| text.contains(": write");
+    let (top, _) = text.split_once("\njobs:\n").expect("`jobs:`");
+    assert!(
+        top.contains("\npermissions:\n") && !writes(top),
+        "{CODEQL}: a job that writes asks for it itself."
+    );
+    let mut uploads = 0;
+    for job in jobs(&text) {
+        let (name, steps) = (job.name(), &job.text);
+        if steps.contains("languages: rust") {
+            assert!(
+                !writes(steps) && steps.contains("upload: never"),
+                "{CODEQL}: `{name}` runs each crate's build script, so its token only reads, and \
+                 another job uploads (ADR 0211)."
+            );
+        }
+        if !writes(steps) {
+            continue;
+        }
+        let mut actions = steps.lines().filter_map(entry).filter(|it| it.1 == "uses");
+        assert!(
+            actions.all(|it| it.2.starts_with("actions/") || it.2.starts_with("github/")),
+            "{CODEQL}: `{name}` has a token that can change any alert, so it runs GitHub's own \
+             actions alone (ADR 0211)."
+        );
+        if let Some((before, _)) = steps.split_once("/upload-sarif@") {
+            uploads += 1;
+            assert!(
+                before.contains(ONE_SCAN),
+                "{CODEQL}: `{name}` first checks what another job left (ADR 0211)."
+            );
+        }
+    }
+    assert!(
+        uploads > 0,
+        "{CODEQL}: no job uploads the Rust scan's results."
     );
 }
 

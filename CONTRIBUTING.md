@@ -57,6 +57,7 @@ CI already checks formatting, lints, tests, proofs, the dependency rule, the Gra
 - Do the tests show the behaviour, or do they just execute the code?
 - Does each new or changed contract in a `verus!` block promise all that the function should do, and no less than before? A proof shows only that the code keeps its contract ([ADR 0091](docs/adr/0091-prove-what-tests-cannot-cover-with-verus.md)).
 - Is every new dependency needed, and is it in the right layer?
+- Does it change `.github/`? Read that first: GitHub runs a pull request's own workflows, so one of them could leave out a check, or a part of CodeQL's scan ([ADR 0141](docs/adr/0141-let-no-pull-request-choose-its-checks-or-get-a-token.md#consequences)).
 - Do new error codes follow `<module>.<snake_case>`, with no shipped code changed?
 - Are the `server/schema.graphql` and `server/openapi.json` diffs intended, and backward compatible ([ADR 0037](docs/adr/0037-what-the-api-promises-its-clients.md))? A REST change shows in `server/openapi.json`. The REST compatibility job does not catch every break, such as a deprecated route removed too soon ([ADR 0090](docs/adr/0090-fail-a-change-that-breaks-a-rest-client-unless-it-says-so.md)); and is each line a change adds to `server/openapi-breaking.md` a break ADR 0037 allows, with its replacement, and in the changelog?
 - Are migrations only added, never edited, and deleted only with their whole module?

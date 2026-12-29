@@ -32,6 +32,8 @@ The alternatives were:
 
 **It runs in a public repository alone.** A private one has code scanning only with GitHub Code Security. One that has it takes the condition out, and gives each job `actions: read`.
 
+**[`xtask/tests/forks.rs`](../../xtask/tests/forks.rs) holds the workflow to this**, in `cargo test`: which pushes and pull requests it scans, the languages, the queries and the categories, what each token may do beside which code, and that no job restores a cache.
+
 ## Moving from default setup
 
 A repository that default setup has scanned, as this one, takes an admin and these steps, in this order:
@@ -45,7 +47,7 @@ A repository that default setup has scanned, as this one, takes an admin and the
 
 2. See what default setup scans: `gh api "repos/$GH_REPO/code-scanning/default-setup" --jq '.languages, .query_suite'`. The workflow scans `actions` and `rust`, with the suite `extended`. Give it a job for each other language, such as one for a web app in TypeScript, or nothing scans that code any more.
 3. Merge the workflow while default setup is still on, whose results its pull request merges on. The workflow's own are refused until the next step: there, both of its uploads fail, and CodeQL's check says "Error when processing the SARIF file". Neither holds the pull request.
-4. Turn default setup off at once: `gh api -X PATCH "repos/$GH_REPO/code-scanning/default-setup" -f state=not-configured`. An upload of `main`'s first scan that came before this has failed, so run that job again.
+4. Turn default setup off at once: `gh api -X PATCH "repos/$GH_REPO/code-scanning/default-setup" -f state=not-configured`. An upload of `main`'s first scan that came before this has failed, so run that job again. The workflow is on if `gh api "repos/$GH_REPO/actions/workflows/codeql.yml" --jq .state` prints `active`. Where default setup had disabled it, `gh workflow enable codeql.yml` turns it on: GitHub does not.
 5. When the results of each of the workflow's scans of `main` are in, delete the analyses that default setup left of it, from the newest back:
 
    ```sh
@@ -61,7 +63,7 @@ A repository that default setup has scanned, as this one, takes an admin and the
 ## Consequences
 
 - **A pull request from a fork can merge once its checks have passed**, as one from a branch here can.
-- **A pull request brings its own scan.** GitHub runs the pull request's copy of `codeql.yml`, so one that changes it can leave a query out, or report what it likes, as [ADR 0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md#consequences) says of the other workflows. Default setup was out of its reach. A reviewer reads what a pull request changes under `.github/` first.
+- **A pull request brings its own scan.** GitHub runs the pull request's copy of `codeql.yml`, so one that changes it can leave a query out, or report what it likes, as [ADR 0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md#consequences) says of the other workflows. Default setup was out of its reach. So could a crate that it brings, since GitHub takes a pull request's results from the token beside its build script too. `main` is scanned again after the merge, and there GitHub takes results only from a token that may write them. A [reviewer](../../CONTRIBUTING.md#reviewing-a-pull-request) reads what a pull request changes under `.github/` first.
 - **A pull request is scanned as its merge into `main`**, where default setup scanned its last commit as it was.
 - **The rule of the ruleset holds Dependabot's pull requests too.** [Its exception](https://docs.github.com/en/code-security/concepts/code-scanning/merge-protection#exceptions-and-limitations) is for those that default setup scans.
 - **A scan that failed can be run again**, and so can the upload of the Rust code's alone, for a day. GitHub refused to run default setup's again, so only another push brought a new one.
