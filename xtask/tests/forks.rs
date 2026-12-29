@@ -336,9 +336,9 @@ fn codeql_scans_the_workflows_and_the_rust_code_with_its_extended_queries() {
     assert_eq!(
         all("category"),
         categories,
-        "{CODEQL}: each scan has a category of its own. GitHub looks for each that `main` had on \
-         every pull request, so a new name holds them all until an admin has deleted the old \
-         one's analyses (ADR 0211)."
+        "{CODEQL}: each scan has a category of its own, and keeps it. GitHub looks for each that \
+         `main` had on every pull request, so a new name would hold them all until an admin had \
+         deleted the old one's analyses, and every dismissed alert with them (ADR 0212)."
     );
 }
 
