@@ -382,6 +382,17 @@ impl Program {
                     access.module
                 );
             }
+            for column in manifest.encrypted {
+                // Its key is made for the module, and is in its database.
+                ensure!(
+                    column
+                        .table()
+                        .strip_prefix(name)
+                        .is_some_and(|table| table.starts_with('.')),
+                    "the {name} module encrypts {column}, which is not in its own schema: write \
+                     the table as `{name}.<table>`"
+                );
+            }
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 # Send email through a provider
 
-The notifications module puts every email in an outbox ([ADR 0010](../adr/0010-notifications-module.md)), and a [background job](run-work-in-the-background.md) sends it ([ADR 0103](../adr/0103-send-email-through-jobs.md)). One setting, `MAIL_TRANSPORT`, decides how emails leave the server:
+The notifications module puts every email in an outbox ([ADR 0010](../adr/0010-notifications-module.md)), its text [encrypted](encrypt-sensitive-data.md), and a [background job](run-work-in-the-background.md) sends it ([ADR 0103](../adr/0103-send-email-through-jobs.md)). One setting, `MAIL_TRANSPORT`, decides how emails leave the server:
 - through any SMTP server, which every provider runs;
 - or through the HTTP API of Mailgun, Mailchimp Transactional, SendGrid, Postmark, Resend or Amazon SES.
 

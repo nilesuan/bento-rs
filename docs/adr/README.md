@@ -30,7 +30,7 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0007](0007-ai-first-repository.md) | An AI-first repository | accepted; amended by 0031 |
 | [0008](0008-identity-module.md) | Authenticate with passwords and rotating sessions in an identity module | accepted; amended by 0026, 0038, 0039, 0085 and 0146 |
 | [0009](0009-access-module.md) | Authorize in use cases, with IAM-style policies | accepted; widened by 0024 and 0025, amended by 0029, 0032, 0033, 0100, 0129 and 0140 |
-| [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039, 0102 and 0103 |
+| [0010](0010-notifications-module.md) | Send notifications through an outbox, delivered by a worker | accepted; amended by 0039, 0102, 0103 and 0180 |
 | [0011](0011-file-storage.md) | Keep file contents behind a port, in a directory or S3 | accepted; amended by 0097, 0148, 0150, 0151 and 0162 |
 | [0012](0012-module-resources.md) | Connect every module to the central database and cache, unless it has its own | accepted; amended by 0042, 0084, 0096, 0104, 0113, 0132 and 0135 |
 | [0013](0013-feature-flags.md) | Release features behind flags that are off until an admin turns them on | accepted; amended by 0128 and 0165 |
@@ -180,3 +180,4 @@ Dates are in UTC, as everywhere ([AGENTS.md](../../AGENTS.md#definition-of-done)
 | [0162](0162-refuse-an-upload-that-does-not-begin-as-files-of-its-type-do.md) | Refuse an upload that does not begin as files of its type do, for the types whose files begin in a way of their own, such as PNG images and PDFs (amends 0011 and 0150) | accepted |
 | [0163](0163-let-a-burst-of-connections-wait-to-be-accepted.md) | Let as many connections wait to be accepted as are served at once, 128 at least and 512 at most, so that a burst of them waits for the server and not a second (amends 0153) | accepted |
 | [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md) | Let people connect apps to their account on a page of this server, as sessions that open one part of the API (amends 0013, 0025, 0026, 0033, 0038, 0039, 0041, 0074, 0093, 0133 and 0137) | accepted |
+| [0180](0180-encrypt-what-must-not-be-readable-with-a-key-for-each-module.md) | Encrypt what must not be readable, with a key for each module, which a root key in the settings opens (amends 0010) | accepted |

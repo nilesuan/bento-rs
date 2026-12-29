@@ -59,7 +59,10 @@ use notifications_infrastructure::{
     SesEmailSender, SesSettings, SmtpEmailSender,
 };
 use platform::{
-    config::{AuthConfig, Config, FileStorage, JobQueueConfig, MailProvider, MailTransport},
+    config::{
+        AuthConfig, Config, EncryptionMode, FileStorage, JobQueueConfig, MailProvider,
+        MailTransport,
+    },
     database,
     environment::Environment,
     resources::{Opening, Resources},
@@ -462,6 +465,17 @@ async fn modules(
     // value, which may hold a password.
     for setting in config.sent_in_clear() {
         tracing::warn!(variable = %setting.variable, "{setting}");
+    }
+    match config.encryption.mode {
+        EncryptionMode::On => {}
+        EncryptionMode::Both => tracing::warn!(
+            "APP_ENCRYPTION is `both`: sensitive values are stored encrypted, and readable as \
+             well, for the time of a change. Take the setting away once every instance has it"
+        ),
+        EncryptionMode::Off => tracing::warn!(
+            "APP_ENCRYPTION is `off`: sensitive values, such as the links in emails that wait \
+             to be sent, are stored readable"
+        ),
     }
     let mut settings = Settings::from_config(config)?;
     if !command.checks_tokens() {

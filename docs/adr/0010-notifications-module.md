@@ -7,6 +7,7 @@
 - Amended by [0039](0039-delete-rows-past-their-retention-period.md): sent and failed notifications are deleted once their retention period has passed (`MAIL_RETENTION_DAYS`)
 - Amended by [0102](0102-keep-emails-while-the-provider-refuses-the-sender.md): while the provider refuses the sender, as with a revoked key, emails wait for up to a day, and no try counts
 - Amended by [0103](0103-send-email-through-jobs.md): a job of the jobs module sends each email, in up to 8 tries, in place of the outbox's own worker
+- Amended by [0180](0180-encrypt-what-must-not-be-readable-with-a-key-for-each-module.md): an email's body is encrypted while it waits, with the module's own key
 
 ## Context
 

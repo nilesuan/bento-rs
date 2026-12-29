@@ -158,6 +158,7 @@ mod binary {
                     ("APP_HOST", "127.0.0.1"),
                     ("APP_PORT", &port.to_string()),
                     ("AUTH_JWT_SECRET", "telemetry-test-only-0123456789abcdef"),
+                    ("APP_ENCRYPTION_KEY", "telemetry-root-key-0123456789abcdef"),
                     ("MAIL_TRANSPORT", "log"),
                     ("FILES_LOCAL_DIR", files.to_str().expect("a path in UTF-8")),
                     ("RUST_LOG", "info"),

@@ -51,6 +51,7 @@ mod binary {
                         ("DATABASE_URL", database),
                         ("APP_HOST", "127.0.0.1"),
                         ("AUTH_JWT_SECRET", "probes-test-only-0123456789abcdef"),
+                        ("APP_ENCRYPTION_KEY", "probes-root-key-0123456789abcdef"),
                         ("MAIL_TRANSPORT", "log"),
                         ("FILES_STORAGE", "local"),
                         ("FILES_LOCAL_DIR", files.to_str().expect("a UTF-8 path")),

@@ -9,8 +9,13 @@ pub mod pooler;
 
 use kernel::{Action, Actor, Change, ChangeFilter, Clock, PageRequest, SystemClock};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, postgres::PgPoolOptions};
+use uuid::Uuid;
 
-use crate::database::{Database, list_changes, record_change};
+use crate::{
+    config::EncryptionMode,
+    crypto::{EncryptedColumn, Encryption, ModuleKeys},
+    database::{Database, list_changes, record_change},
+};
 
 /// `pool`'s database, with a reader that may not write: its sessions are
 /// read-only. A contract test that builds its Postgres adapter with it
@@ -24,6 +29,149 @@ pub fn with_read_only_reader(pool: PgPool) -> Database {
         .max_connections(2)
         .connect_lazy_with(options);
     Database::new(pool, reader)
+}
+
+/// The key of `module` in `pool`'s database, made if it has none, as an
+/// instance whose `APP_ENCRYPTION` is `mode` uses it: for the tests of an
+/// adapter that encrypts `columns`. Every key of one test process has the
+/// same root key.
+pub async fn module_keys(
+    pool: &PgPool,
+    module: &'static str,
+    columns: &'static [EncryptedColumn],
+    mode: EncryptionMode,
+) -> ModuleKeys {
+    let encryption = Encryption::for_tests().with_mode(mode);
+    ModuleKeys::start(module, pool.clone().into(), columns, &encryption)
+        .await
+        .expect("the module's key")
+}
+
+/// As [`module_keys`], for a test whose database does not answer: they have
+/// read nothing.
+pub fn unread_module_keys(
+    pool: &PgPool,
+    module: &'static str,
+    columns: &'static [EncryptedColumn],
+) -> ModuleKeys {
+    ModuleKeys::unread(
+        module,
+        pool.clone().into(),
+        columns,
+        &Encryption::for_tests(),
+    )
+}
+
+/// Checks that `module`'s migrations made what its list of encrypted
+/// columns needs (ADR 0180): the table of its keys, `<module>.data_keys`,
+/// and in each table on the list an `id`, a `key_version` with an index, and
+/// the columns themselves. Each module that encrypts a column runs it in its
+/// Postgres tests.
+pub async fn encrypted_columns_are_there(
+    pool: &PgPool,
+    module: &'static str,
+    columns: &'static [EncryptedColumn],
+) {
+    for EncryptedColumn {
+        table,
+        name,
+        replaces,
+    } in columns
+    {
+        assert_type(pool, table, "id", &["uuid not null"]).await;
+        assert_type(pool, table, "key_version", &["integer", "integer not null"]).await;
+        assert_index(pool, table, "key_version").await;
+        assert_type(pool, table, name, &["bytea", "bytea not null"]).await;
+        if let Some(readable) = replaces {
+            assert_type(pool, table, readable, &["text not null"]).await;
+        }
+    }
+
+    // One instance makes the key, and another reads it.
+    let keys = module_keys(pool, module, columns, EncryptionMode::On).await;
+    module_keys(pool, module, columns, EncryptionMode::On).await;
+    let column = columns.first().expect("a list of columns");
+    let id = Uuid::now_v7();
+    let key = keys.to_write().await.expect("the key");
+    let sealed = key.row(id).seal(column, b"a value").expect("sealed");
+    let opener = keys.to_read([1]).await.expect("version 1");
+    let opened = opener.row(id, 1).open(column, &sealed);
+    assert_eq!(opened, Ok(b"a value".to_vec()));
+
+    for (refused, why) in [
+        ("version = 0", "a version is above 0"),
+        ("locked_key = NULL", "a version has a key"),
+        ("created_at = NULL", "a version says when it was made"),
+    ] {
+        let edit = format!("UPDATE {module}.data_keys SET {refused}");
+        let edited = sqlx::query(AssertSqlSafe(edit)).execute(pool).await;
+        assert!(edited.is_err(), "{why}");
+    }
+    let twice = format!(
+        "INSERT INTO {module}.data_keys (id, version, locked_key, created_at) \
+         SELECT gen_random_uuid(), version, locked_key, created_at FROM {module}.data_keys"
+    );
+    let twice = sqlx::query(AssertSqlSafe(twice)).execute(pool).await;
+    assert!(twice.is_err(), "each version is there once");
+    let noted = format!("UPDATE {module}.data_keys SET unused_since = now(), retired_at = now()");
+    sqlx::query(AssertSqlSafe(noted))
+        .execute(pool)
+        .await
+        .expect("a version says when it was retired");
+}
+
+/// Whether some row of `table` holds `text` in one of its columns, as text or
+/// as bytes, for whoever gets hold of the table: the test of an adapter that
+/// encrypts it says no.
+pub async fn is_readable_in(pool: &PgPool, table: &'static str, text: &str) -> bool {
+    let query = AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM {table} AS stored, \
+                               jsonb_each_text(to_jsonb(stored)) AS field (name, value) \
+                        WHERE position($1 IN value) > 0 \
+                           OR position(encode(convert_to($1, 'UTF8'), 'hex') IN value) > 0)"
+    ));
+    sqlx::query_scalar(query)
+        .bind(text)
+        .fetch_one(pool)
+        .await
+        .expect("the table's rows")
+}
+
+/// Checks that `column` in `table` has one of the types `expected`, as
+/// `integer not null`.
+async fn assert_type(pool: &PgPool, table: &str, column: &str, expected: &[&str]) {
+    let found: Option<String> = sqlx::query_scalar(
+        "SELECT format_type(atttypid, atttypmod) \
+                || CASE WHEN attnotnull THEN ' not null' ELSE '' END \
+         FROM pg_attribute WHERE attrelid = $1::regclass AND attname = $2",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_optional(pool)
+    .await
+    .expect("the table's columns");
+    let found = found.unwrap_or_else(|| panic!("{table} has no column {column}"));
+    assert!(
+        expected.contains(&found.as_str()),
+        "{table}.{column} is {found}, not {}",
+        expected.join(" or ")
+    );
+}
+
+/// Checks that an index over every row of `table` begins with `column`.
+async fn assert_index(pool: &PgPool, table: &str, column: &str) {
+    let found: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_index \
+                        JOIN pg_attribute ON attrelid = indrelid AND attnum = indkey[0] \
+                        WHERE indrelid = $1::regclass AND attname = $2 \
+                          AND indisvalid AND indpred IS NULL)",
+    )
+    .bind(table)
+    .bind(column)
+    .fetch_one(pool)
+    .await
+    .expect("the table's indexes");
+    assert!(found, "{table} has an index on {column}");
 }
 
 /// Checks that `table`, a module's table of changes such as

@@ -110,6 +110,7 @@ mod binary {
     use super::*;
 
     const JWT_SECRET: (&str, &str) = ("AUTH_JWT_SECRET", "commands-test-only-0123456789abcdef");
+    const ROOT_KEY: (&str, &str) = ("APP_ENCRYPTION_KEY", "commands-root-key-0123456789abcdef");
 
     /// A user id that nobody has, and what `grant-role` says of it.
     const NOBODY: &str = "01a23e7c-fcbf-77c7-b536-cd57d9f17e3f";
@@ -150,6 +151,7 @@ mod binary {
             .current_dir(dir)
             .envs([
                 ("DATABASE_URL", database),
+                ROOT_KEY,
                 ("MAIL_TRANSPORT", "log"),
                 ("FILES_STORAGE", "local"),
                 ("FILES_LOCAL_DIR", files.to_str().expect("a UTF-8 path")),

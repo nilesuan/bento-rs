@@ -14,8 +14,13 @@ use notifications_domain::{
     Backlog, Claim, DeliveryError, Email, EmailAddress, Message, Notification, NotificationId,
     NotificationRepository, NotificationStatus, Subject,
 };
-use notifications_infrastructure::{InMemoryNotificationRepository, PgNotificationRepository};
-use platform::testing::with_read_only_reader;
+use notifications_infrastructure::{
+    ENCRYPTED, InMemoryNotificationRepository, PgNotificationRepository,
+};
+use platform::{
+    config::EncryptionMode,
+    testing::{module_keys, with_read_only_reader},
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -44,7 +49,48 @@ kernel::contract_tests! {
 
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-    postgres(pool: PgPool) => PgNotificationRepository::new(with_read_only_reader(pool));
+    postgres(pool: PgPool) => postgres_outbox(pool, EncryptionMode::On).await;
+}
+
+/// The outbox in `pool`'s database, with `APP_ENCRYPTION` set to `mode`.
+async fn postgres_outbox(pool: PgPool, mode: EncryptionMode) -> PgNotificationRepository {
+    let keys = module_keys(&pool, "notifications", ENCRYPTED, mode).await;
+    PgNotificationRepository::new(with_read_only_reader(pool), keys)
+}
+
+/// What becomes of an email's body, with `APP_ENCRYPTION` set to `both`: it
+/// is stored encrypted and readable.
+mod both {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            claims_a_due_notification_once_and_saves_its_outcome,
+            a_failed_try_leaves_the_notification_due_after_a_wait_with_its_count,
+            a_try_counted_with_no_outcome_is_claimed_again_with_its_count,
+        ];
+
+        #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => postgres_outbox(pool, EncryptionMode::Both).await;
+    }
+}
+
+/// As [`both`], with `APP_ENCRYPTION` set to `off`: it is stored readable.
+mod off {
+    use super::*;
+
+    kernel::contract_tests! {
+        checks: [
+            claims_a_due_notification_once_and_saves_its_outcome,
+            a_failed_try_leaves_the_notification_due_after_a_wait_with_its_count,
+            a_try_counted_with_no_outcome_is_claimed_again_with_its_count,
+        ];
+
+        #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+        #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+        postgres(pool: PgPool) => postgres_outbox(pool, EncryptionMode::Off).await;
+    }
 }
 
 /// What a send takes, where that is not what a check is about.
@@ -808,7 +854,7 @@ mod patience {
 
         #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
         #[ignore = "needs DATABASE_URL; run with --include-ignored"]
-        postgres(pool: PgPool) => PgNotificationRepository::new(with_read_only_reader(pool));
+        postgres(pool: PgPool) => postgres_outbox(pool, EncryptionMode::On).await;
     }
 
     /// Else a try would wait until its job's timeout ends it, and count.

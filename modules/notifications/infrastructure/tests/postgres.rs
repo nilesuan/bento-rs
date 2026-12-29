@@ -1,7 +1,8 @@
-//! What only the Postgres outbox can show: the columns it stores, rows that
-//! it did not write itself, what becomes of a try when the database does not
-//! answer, and that a count stays quick (ADR 0112). Ignored by default, like
-//! the contract's Postgres run, but for what needs no database.
+//! What only the Postgres outbox can show: the columns it stores, that no
+//! email's text is readable in them (ADR 0180), rows that it did not write
+//! itself, what becomes of a try when the database does not answer, and that
+//! a count stays quick (ADR 0112). Ignored by default, like the contract's
+//! Postgres run, but for what needs no database.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -14,8 +15,13 @@ use notifications_domain::{
     Claim, DeliveryError, Email, EmailAddress, Message, Notification, NotificationId,
     NotificationRepository, Subject,
 };
-use notifications_infrastructure::PgNotificationRepository;
-use platform::database::{Database, PgTimestamp};
+use notifications_infrastructure::{ENCRYPTED, PgNotificationRepository};
+use platform::{
+    config::EncryptionMode,
+    crypto::{Encryption, ModuleKeys},
+    database::{Database, PgTimestamp},
+    testing::{encrypted_columns_are_there, is_readable_in, module_keys, unread_module_keys},
+};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -60,13 +66,11 @@ async fn a_try_gives_up_on_a_database_that_says_nothing() {
         .acquire_timeout(Duration::from_secs(600))
         .connect_lazy(&format!("postgres://bento@127.0.0.1:{port}/bento"))
         .expect("a pool");
+    let keys = unread_module_keys(&pool, "notifications", ENCRYPTED);
+    let outbox = PgNotificationRepository::new(pool, keys);
     let started = tokio::time::Instant::now();
 
-    no_try_gets_an_answer(
-        &PgNotificationRepository::new(pool),
-        &email("ada@example.com", "Hi"),
-    )
-    .await;
+    no_try_gets_an_answer(&outbox, &email("ada@example.com", "Hi")).await;
 
     let waited = started.elapsed();
     assert!(waited < Duration::from_secs(10), "{waited:?}");
@@ -77,6 +81,12 @@ async fn a_try_gives_up_on_a_database_that_says_nothing() {
 mod postgres {
     use super::*;
 
+    /// The outbox in `pool`'s database, with `APP_ENCRYPTION` set to `mode`.
+    async fn outbox(pool: &PgPool, mode: EncryptionMode) -> PgNotificationRepository {
+        let keys = module_keys(pool, "notifications", ENCRYPTED, mode).await;
+        PgNotificationRepository::new(pool.clone(), keys)
+    }
+
     /// Else it would hold its connection for as long as the lock lasts, as
     /// would each later try, until the pool had none left for any module.
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
@@ -86,7 +96,7 @@ mod postgres {
             .max_connections(3)
             .acquire_timeout(Duration::from_secs(5))
             .connect_lazy_with((*pool.connect_options()).clone());
-        let outbox = PgNotificationRepository::new(three.clone());
+        let outbox = outbox(&three, EncryptionMode::On).await;
         let email = email("ada@example.com", "Hi");
         outbox.insert(&email).await.expect("insert");
         let mut locking = pool.begin().await.expect("begin");
@@ -110,7 +120,7 @@ mod postgres {
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn what_became_of_a_send_is_saved_though_a_migration_waits_for_its_lock(pool: PgPool) {
-        let outbox = PgNotificationRepository::new(pool.clone());
+        let outbox = outbox(&pool, EncryptionMode::On).await;
         let now = SystemClock.now();
         let lease = now + TimeDelta::minutes(5);
         let mut claimed = Vec::new();
@@ -173,7 +183,7 @@ mod postgres {
                 .await
                 .expect(statement);
         }
-        let outbox = PgNotificationRepository::new(pool.clone());
+        let outbox = outbox(&pool, EncryptionMode::On).await;
         let queued = email("ada@example.com", "Hi");
         outbox.insert(&queued).await.expect("insert");
         let now = SystemClock.now();
@@ -197,6 +207,7 @@ mod postgres {
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_count_stops_at_a_hundred_thousand_emails_and_reads_those_due_first(pool: PgPool) {
+        let outbox = outbox(&pool, EncryptionMode::On).await;
         let now = SystemClock.now();
         // The one due the longest is the last to be stored.
         let stored = sqlx::query(
@@ -215,7 +226,7 @@ mod postgres {
         let analyzed = sqlx::query("ANALYZE notifications.notifications").execute(&pool);
         analyzed.await.expect("analyze");
 
-        let backlog = PgNotificationRepository::new(pool).backlog(now).await;
+        let backlog = outbox.backlog(now).await;
 
         let backlog = backlog.expect("backlog");
         assert_eq!(backlog.pending, 100_000);
@@ -228,12 +239,12 @@ mod postgres {
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_count_gives_up_on_a_locked_table(pool: PgPool) {
+        let outbox = outbox(&pool, EncryptionMode::On).await;
         let mut locking = pool.begin().await.expect("begin");
         sqlx::query("LOCK TABLE notifications.notifications")
             .execute(&mut *locking)
             .await
             .expect("lock");
-        let outbox = PgNotificationRepository::new(pool);
 
         let backlog = outbox.backlog(SystemClock.now());
         let backlog = tokio::time::timeout(Duration::from_secs(5), backlog).await;
@@ -251,7 +262,8 @@ mod postgres {
     async fn a_count_does_not_read_a_replica(pool: PgPool) {
         let replica = PgPoolOptions::new().connect_lazy_with((*pool.connect_options()).clone());
         replica.close().await;
-        let outbox = PgNotificationRepository::new(Database::new(pool, replica));
+        let keys = module_keys(&pool, "notifications", ENCRYPTED, EncryptionMode::On).await;
+        let outbox = PgNotificationRepository::new(Database::new(pool, replica), keys);
 
         let backlog = outbox.backlog(SystemClock.now()).await;
 
@@ -271,78 +283,265 @@ mod postgres {
         }
     }
 
-    async fn stored_body(pool: &PgPool, notification: &Notification) -> String {
-        sqlx::query_scalar("SELECT body FROM notifications.notifications WHERE id = $1")
+    /// What the row of `notification` holds of its text: readable, and in
+    /// the encrypted column.
+    async fn stored(pool: &PgPool, notification: &Notification) -> (String, Option<Vec<u8>>) {
+        sqlx::query_as("SELECT body, encrypted_body FROM notifications.notifications WHERE id = $1")
             .bind(notification.id().as_uuid())
             .fetch_one(pool)
             .await
             .expect("read the body")
     }
 
+    fn text(notification: &Notification) -> &str {
+        let Message::Email(email) = notification.message();
+        email.body()
+    }
+
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_body_is_kept_only_until_the_email_is_sent_or_given_up(pool: PgPool) {
-        let outbox = PgNotificationRepository::new(pool.clone());
-        let sent = email(
-            "ada@example.com",
-            "https://example.com/reset#token=secret-1",
-        );
-        let refused = email(
-            "bob@example.com",
-            "https://example.com/reset#token=secret-2",
-        );
-        let retried = email("cy@example.com", "https://example.com/reset#token=secret-3");
-        let out_of_tries = email("dee@example.com", "https://example.com/reset#token=secret");
-        for notification in [&sent, &refused, &retried, &out_of_tries] {
-            outbox.insert(notification).await.expect("insert");
+        for mode in [
+            EncryptionMode::On,
+            EncryptionMode::Both,
+            EncryptionMode::Off,
+        ] {
+            let outbox = outbox(&pool, mode).await;
+            let sent = email(
+                "ada@example.com",
+                "https://example.com/reset#token=secret-1",
+            );
+            let refused = email(
+                "bob@example.com",
+                "https://example.com/reset#token=secret-2",
+            );
+            let retried = email("cy@example.com", "https://example.com/reset#token=secret-3");
+            let out_of_tries = email("dee@example.com", "https://example.com/reset#token=secret");
+            for notification in [&sent, &refused, &retried, &out_of_tries] {
+                outbox.insert(notification).await.expect("insert");
+            }
+            let now = SystemClock.now();
+            let lease = now + TimeDelta::minutes(5);
+            let mut due_again = now;
+
+            for queued in [&sent, &refused, &retried, &out_of_tries] {
+                let mut claimed = claim(&outbox, queued.id(), now, lease).await;
+                if claimed.id() == sent.id() {
+                    claimed.record_delivery(now);
+                } else if claimed.id() == refused.id() {
+                    claimed.record_failure(&DeliveryError::permanent("no such mailbox"), now);
+                } else if claimed.id() == out_of_tries.id() {
+                    // Claimed again after its last try, which never ended.
+                    for _ in 0..Notification::MAX_ATTEMPTS {
+                        assert!(claimed.start_try());
+                    }
+                    assert!(!claimed.start_try());
+                } else {
+                    claimed.record_failure(&DeliveryError::temporary("busy"), now);
+                    due_again = claimed.next_attempt_at();
+                }
+                assert!(outbox.update(&claimed, lease, now).await.expect("update"));
+            }
+
+            for (settled, why) in [
+                (&sent, "a sent email's link is gone"),
+                (&refused, "so is one given up on"),
+                (&out_of_tries, "and one out of tries"),
+            ] {
+                let nothing = (String::new(), None);
+                assert_eq!(stored(&pool, settled).await, nothing, "{why}, {mode:?}");
+            }
+            let again = claim(
+                &outbox,
+                retried.id(),
+                due_again,
+                due_again + TimeDelta::minutes(5),
+            );
+            assert_eq!(
+                text(&again.await),
+                "https://example.com/reset#token=secret-3",
+                "an email still to be retried keeps its body"
+            );
         }
+    }
+
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn the_migrations_make_what_encrypted_columns_need(pool: PgPool) {
+        encrypted_columns_are_there(&pool, "notifications", ENCRYPTED).await;
+    }
+
+    /// Whoever gets hold of the database, or of a backup, finds no link that
+    /// signs somebody in.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_waiting_emails_text_is_readable_nowhere_in_its_row(pool: PgPool) {
+        let outbox = outbox(&pool, EncryptionMode::On).await;
+        let link = "https://example.com/reset#token=secret";
+        let queued = email("ada@example.com", link);
+        outbox.insert(&queued).await.expect("insert");
+
+        let table = "notifications.notifications";
+        assert!(is_readable_in(&pool, table, "ada@example.com").await);
+        assert!(!is_readable_in(&pool, table, link).await);
+        let (readable, sealed) = stored(&pool, &queued).await;
+        assert_eq!(readable, "");
+        assert_eq!(sealed.expect("encrypted").len(), 24 + link.len() + 16);
+
+        let now = SystemClock.now();
+        let claimed = claim(&outbox, queued.id(), now, now + TimeDelta::minutes(5)).await;
+        assert_eq!(text(&claimed), link, "and is sent as it was written");
+    }
+
+    /// Else whoever can change the database could have Bento send people a
+    /// text of their own, from its own address.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn a_text_that_was_put_into_the_database_is_not_sent(pool: PgPool) {
+        let outbox = outbox(&pool, EncryptionMode::On).await;
+        let another = email("bob@example.com", "Hi Bob");
+        outbox.insert(&another).await.expect("insert");
+
+        for (edit, why) in [
+            (
+                "UPDATE notifications.notifications \
+                 SET key_version = NULL, encrypted_body = NULL, body = 'click here' WHERE id = $1",
+                "is stored readable",
+            ),
+            (
+                "UPDATE notifications.notifications \
+                 SET key_version = 0, encrypted_body = 'click here' WHERE id = $1",
+                "is stored readable",
+            ),
+            (
+                "UPDATE notifications.notifications \
+                 SET encrypted_body = 'click here' WHERE id = $1",
+                "does not open with version 1",
+            ),
+            (
+                "UPDATE notifications.notifications SET encrypted_body = \
+                     (SELECT encrypted_body FROM notifications.notifications \
+                      WHERE recipient = 'bob@example.com') \
+                 WHERE id = $1",
+                "does not open with version 1",
+            ),
+            (
+                "UPDATE notifications.notifications SET key_version = 7 WHERE id = $1",
+                "needs version 7",
+            ),
+        ] {
+            let queued = email("ada@example.com", "Hi Ada");
+            outbox.insert(&queued).await.expect("insert");
+            sqlx::query(edit)
+                .bind(queued.id().as_uuid())
+                .execute(&pool)
+                .await
+                .expect(edit);
+
+            let now = SystemClock.now();
+            let refused = outbox.claim(queued.id(), now, now + TimeDelta::minutes(5));
+
+            let refused = refused.await.expect_err("it does not count");
+            assert_eq!(refused.code(), "notifications.given_up", "{edit}");
+            let (status, last_error): (String, String) = sqlx::query_as(
+                "SELECT status, last_error FROM notifications.notifications WHERE id = $1",
+            )
+            .bind(queued.id().as_uuid())
+            .fetch_one(&pool)
+            .await
+            .expect("the row");
+            assert_eq!(status, "failed");
+            let place = format!(
+                "unreadable: notifications.notifications.encrypted_body of the row {} {why}",
+                queued.id()
+            );
+            assert!(last_error.starts_with(&place), "{last_error}");
+            assert!(!last_error.contains("click here"), "{last_error}");
+            assert_eq!(stored(&pool, &queued).await, (String::new(), None));
+        }
+
+        // Beside the one that Bento wrote, it changes nothing.
+        sqlx::query("UPDATE notifications.notifications SET body = 'click here'")
+            .execute(&pool)
+            .await
+            .expect("edit");
+        let now = SystemClock.now();
+        let claimed = claim(&outbox, another.id(), now, now + TimeDelta::minutes(5)).await;
+        assert_eq!(text(&claimed), "Hi Bob");
+    }
+
+    /// The way from 0.4.0 and back: with `both`, each release sends what the
+    /// other wrote.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn emails_of_a_release_without_encryption_are_sent_and_it_sends_ours(pool: PgPool) {
+        let now = SystemClock.now();
+        let lease = now + TimeDelta::minutes(5);
+        for mode in [EncryptionMode::Off, EncryptionMode::Both] {
+            let theirs = email("ada@example.com", "Hi Ada");
+            sqlx::query(
+                "INSERT INTO notifications.notifications \
+                     (id, channel, recipient, subject, body, status, attempts, created_at, \
+                      next_attempt_at) \
+                 VALUES ($1, 'email', 'ada@example.com', 'Hello', 'Hi Ada', 'pending', 0, $2, $2)",
+            )
+            .bind(theirs.id().as_uuid())
+            .bind(PgTimestamp::from(now))
+            .execute(&pool)
+            .await
+            .expect("insert as 0.4.0 does");
+            let on = Encryption::for_tests();
+            let started = ModuleKeys::start("notifications", pool.clone().into(), ENCRYPTED, &on);
+            let refused = started.await.expect_err("their emails would not count");
+            assert!(refused.to_string().contains("APP_ENCRYPTION=both"));
+
+            let outbox = outbox(&pool, mode).await;
+            let claimed = claim(&outbox, theirs.id(), now, lease).await;
+            assert_eq!(text(&claimed), "Hi Ada", "{mode:?}");
+            let ours = email("bob@example.com", "Hi Bob");
+            outbox.insert(&ours).await.expect("insert");
+            let (readable, _) = stored(&pool, &ours).await;
+            assert_eq!(readable, "Hi Bob", "where 0.4.0 looks for it, {mode:?}");
+        }
+    }
+
+    /// As when somebody changed the root key before every instance had the
+    /// new one: another instance can still send the email.
+    #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
+    #[ignore = "needs DATABASE_URL; run with --include-ignored"]
+    async fn an_instance_without_the_root_key_leaves_the_email(pool: PgPool) {
+        let outbox = outbox(&pool, EncryptionMode::On).await;
+        let queued = email("ada@example.com", "Hi Ada");
+        outbox.insert(&queued).await.expect("insert");
+        // It cannot tell a version that is locked with another root key.
+        sqlx::query(
+            "INSERT INTO notifications.data_keys (id, version, locked_key, created_at) \
+             VALUES (gen_random_uuid(), 2, 'locked with another', now())",
+        )
+        .execute(&pool)
+        .await
+        .expect("a version");
+        let set_version = |version: i32| {
+            sqlx::query("UPDATE notifications.notifications SET key_version = $1")
+                .bind(version)
+                .execute(&pool)
+        };
+        set_version(2).await.expect("set");
         let now = SystemClock.now();
         let lease = now + TimeDelta::minutes(5);
 
-        for queued in [&sent, &refused, &retried, &out_of_tries] {
-            let mut claimed = claim(&outbox, queued.id(), now, lease).await;
-            if claimed.id() == sent.id() {
-                claimed.record_delivery(now);
-            } else if claimed.id() == refused.id() {
-                claimed.record_failure(&DeliveryError::permanent("no such mailbox"), now);
-            } else if claimed.id() == out_of_tries.id() {
-                // Claimed again after its last try, which never ended.
-                for _ in 0..Notification::MAX_ATTEMPTS {
-                    assert!(claimed.start_try());
-                }
-                assert!(!claimed.start_try());
-            } else {
-                claimed.record_failure(&DeliveryError::temporary("busy"), now);
-            }
-            assert!(outbox.update(&claimed, lease, now).await.expect("update"));
-        }
+        let failed = outbox.claim(queued.id(), now, lease).await;
 
-        assert_eq!(
-            stored_body(&pool, &sent).await,
-            "",
-            "a sent email's link is gone"
-        );
-        assert_eq!(
-            stored_body(&pool, &refused).await,
-            "",
-            "so is one given up on"
-        );
-        assert_eq!(
-            stored_body(&pool, &out_of_tries).await,
-            "",
-            "and one out of tries"
-        );
-        assert_eq!(
-            stored_body(&pool, &retried).await,
-            "https://example.com/reset#token=secret-3",
-            "an email still to be retried keeps its body"
-        );
+        assert_eq!(failed.expect_err("no key").kind(), ErrorKind::Internal);
+        set_version(1).await.expect("set");
+        let claimed = claim(&outbox, queued.id(), now, lease).await;
+        assert_eq!(text(&claimed), "Hi Ada", "it was not even claimed");
     }
 
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn an_unreadable_row_is_given_up_on_and_its_job_dies(pool: PgPool) {
-        let outbox = PgNotificationRepository::new(pool.clone());
+        let outbox = outbox(&pool, EncryptionMode::On).await;
         // Due by the test's clock, which the claim uses. The database's own
         // clock may run ahead of it, as Docker Desktop's can by milliseconds:
         // a row due at its now() would not be due yet.
@@ -386,7 +585,7 @@ mod postgres {
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_subject_that_an_earlier_release_stored_is_still_sent(pool: PgPool) {
-        let outbox = PgNotificationRepository::new(pool.clone());
+        let outbox = outbox(&pool, EncryptionMode::Both).await;
         let now = SystemClock.now();
         // Earlier releases accepted U+2028 and U+2029 inside a subject.
         let queued = NotificationId::generate();
@@ -442,7 +641,7 @@ mod postgres {
     #[sqlx::test(migrator = "notifications_infrastructure::MIGRATOR")]
     #[ignore = "needs DATABASE_URL; run with --include-ignored"]
     async fn a_job_and_the_worker_of_0_2_0_never_hold_one_email_at_once(pool: PgPool) {
-        let outbox = PgNotificationRepository::new(pool.clone());
+        let outbox = outbox(&pool, EncryptionMode::Both).await;
         let (a_jobs, theirs) = (
             email("ada@example.com", "Hi"),
             email("bob@example.com", "Hi"),

@@ -1,9 +1,10 @@
 //! Runtime plumbing shared by the binary and the infrastructure crates:
-//! configuration, the settings of a project's own, telemetry, and each
-//! module's database and cache.
+//! configuration, the settings of a project's own, telemetry, each module's
+//! database and cache, and the keys that encrypt what a module keeps there.
 
 pub mod cache;
 pub mod config;
+pub mod crypto;
 pub mod database;
 pub mod environment;
 pub mod resources;

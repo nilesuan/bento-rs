@@ -4010,6 +4010,7 @@ name = "platform"
 version = "0.4.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "kernel",
  "opentelemetry",
  "opentelemetry-appender-tracing",

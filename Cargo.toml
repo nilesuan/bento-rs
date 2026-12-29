@@ -116,6 +116,9 @@ async-graphql = { version = "7.2.1", default-features = false, features = ["uuid
 # does not export this type. Keep its version with async-graphql's.
 async-graphql-value = "7.2.1"
 async-trait = "0.1.92"
+# Encrypts what must not be readable in the database (ADR 0180): the library
+# that TLS uses already.
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 # SQS, for the job queue, and SES's API v2, for email. The AWS SDK reads
 # credentials and the region as every AWS SDK does: environment variables,
 # a profile, or the instance, task or pod role. `default-https-client` is
