@@ -92,9 +92,9 @@ Add it to `[workspace.dependencies]` in the root `Cargo.toml` with a full versio
 - `cargo fmt --all`, clippy with `-D warnings` and `cargo test --workspace` pass. If you touched SQL, the Postgres tests pass too, and so does `cargo xtask migrations`; if a crate with contracts, `cargo xtask prove`.
 - New behaviour has tests at the lowest level that can show it ([docs/testing.md](docs/testing.md)).
 - `server/schema.graphql` and `server/openapi.json` are regenerated, never edited by hand, and committed if the API changed.
-- Docs are updated when commands, rules, layout or behaviour change, including this file and the AGENTS.md of the folder you changed.
+- Docs are updated when commands, rules, layout or behaviour change, this file and the changed folder's AGENTS.md included.
 - Architectural decisions are recorded in [docs/adr/](docs/adr/).
-- A notable change has an entry in the Unreleased section of [CHANGELOG.md](CHANGELOG.md). A fix says what a project built on Bento must change to get it.
+- A notable change has an entry under Unreleased in [CHANGELOG.md](CHANGELOG.md); a fix says what a project must change to get it. What a change asks of projects goes in `framework/UPGRADE.md`.
 - A change to the release's scope, risks, known issues or evidence updates its document in [docs/product/](docs/product/register.md).
 - Commits follow Conventional Commits: `feat(orders): …`, `fix(users): …`.
 - Every date and time is in UTC: `date -u +%F`, 07:16Z.

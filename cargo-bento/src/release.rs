@@ -13,11 +13,15 @@ use std::{
     process::Stdio,
 };
 
+use checks::upgrade::{self, GUIDE, Guide, Version};
 use serde_json::Value;
 
 use crate::{
+    addresses::Addresses,
     manifest::Manifest,
+    package::LICENCE,
     recipe::{FORMAT, Recipe, Unusable, holds},
+    record::FRAMEWORK,
     source::{REPOSITORY, Source},
 };
 
@@ -50,6 +54,8 @@ const FIRST: &str = "v0.5.0";
 pub struct Release {
     root: PathBuf,
     pub source: Source,
+    /// Which commit it is, where Cargo has it from git.
+    commit: Option<String>,
     /// Bento's version there.
     pub version: String,
     /// Every file of the repository, by its path from the root.
@@ -65,11 +71,14 @@ impl Release {
     /// this machine. Cargo runs in `near`, and so with the settings that it
     /// has there, such as a mirror of crates.io.
     pub fn find(source: Source, near: &Path) -> Result<Self, String> {
-        let (root, source) = match source {
-            Source::Path(root) => (root.clone(), Source::Path(root)),
+        let (root, source, commit) = match source {
+            Source::Path(root) => (root.clone(), Source::Path(root), None),
             source => fetch(source, near)?,
         };
-        Self::at(root, source)
+        Ok(Self {
+            commit,
+            ..Self::at(root, source)?
+        })
     }
 
     /// The release that `source` names, whose files are in `root`.
@@ -117,6 +126,7 @@ impl Release {
         Ok(Self {
             root,
             source,
+            commit: None,
             version,
             files,
             manifest,
@@ -138,9 +148,86 @@ impl Release {
             .iter()
             .chain(read)
             .cloned()
-            .chain([format!("{COMMAND}/template")])
+            .chain(["template", "codemods"].map(|folder| format!("{COMMAND}/{folder}")))
+            .chain(self.guides_path())
+            .chain([LICENCE.to_owned()])
             .collect();
         self.files.iter().filter(move |path| holds(&listed, path))
+    }
+
+    /// Its version, as a release has one.
+    pub fn number(&self) -> Result<Version, String> {
+        Version::parse(&self.version).ok_or_else(|| {
+            format!(
+                "{} is of version {}, which is no release's, such as 0.5.0",
+                self.source.describe(),
+                self.version
+            )
+        })
+    }
+
+    /// Whether it was made after `commit`, from it. `None` where git cannot
+    /// tell.
+    pub fn has(&self, commit: &str) -> Option<bool> {
+        upgrade::has(&self.root, self.commit.as_deref()?, commit)
+    }
+
+    /// The guide that says what each release up to this one asks of a
+    /// project.
+    pub fn guide(&self) -> Result<Guide, String> {
+        let path = self.guides_path()?;
+        let from = self.source.describe();
+        if !self.files.contains(&path) {
+            return Err(format!(
+                "{from} has no {path}, which says what a release asks of a project: it is from \
+                 before `cargo bento update`"
+            ));
+        }
+        Guide::parse(&self.read(&path)?).map_err(|why| {
+            format!(
+                "this command, {}, cannot read {path} of {from}: {why}. The command of that \
+                 release may, so install that one, then try again:\n  {}",
+                env!("CARGO_PKG_VERSION"),
+                self.source.install(&self.version)
+            )
+        })
+    }
+
+    /// Where the guide is: the package `framework` holds it.
+    fn guides_path(&self) -> Result<String, String> {
+        let packages = self.manifest.packages();
+        let folder = packages
+            .get(FRAMEWORK)
+            .ok_or_else(|| format!("{} has no package {FRAMEWORK}", self.source.describe()))?;
+        Ok(format!("{}/{GUIDE}", folder.display()))
+    }
+
+    /// `text`, a part of the guide, whose links lead to GitHub, for a reader
+    /// who has only the text.
+    pub fn for_a_terminal(&self, text: &str) -> String {
+        let addresses = Addresses {
+            project: &BTreeSet::new(),
+            repository: &self.files,
+            url: REPOSITORY,
+            reference: &self.source.reference(&self.version),
+        };
+        // A link that leads nowhere is no reason to keep the text from them.
+        self.guides_path()
+            .and_then(|path| addresses.in_links(&path, text))
+            .unwrap_or_else(|_| text.to_owned())
+    }
+
+    /// The rules that make edits which `section` of the guide asks for, such
+    /// as `0.6.0`: files that the program `ast-grep` reads, in the order of
+    /// their names.
+    pub fn codemods(&self, section: &str) -> Vec<PathBuf> {
+        let folder = format!("{COMMAND}/codemods/{section}/");
+        self.files
+            .range(folder.clone()..)
+            .take_while(|path| path.starts_with(&folder))
+            .filter(|path| path.ends_with(".yml"))
+            .map(|path| self.root.join(path))
+            .collect()
     }
 }
 
@@ -161,15 +248,45 @@ fn files(root: &Path, packed: bool) -> Result<BTreeSet<String>, String> {
     }
 }
 
-/// Has Cargo fetch the repository that `source` names, and says where it is.
-/// A commit gets its one name that lasts, the whole of its hash, whatever it
-/// was asked for by.
+/// Has Cargo fetch the repository that `source` names, and says where it is,
+/// and at which commit, where it is from git. A commit gets its one name that
+/// lasts, the whole of its hash, whatever it was asked for by.
+fn fetch(source: Source, near: &Path) -> Result<(PathBuf, Source, Option<String>), String> {
+    let package = if source.packed() { COMMAND } else { SMALLEST };
+    let (folder, commit) = fetched(package, &source, near)?;
+    let root = if source.packed() {
+        folder.join(PACKED)
+    } else {
+        folder
+            .ancestors()
+            .find(|folder| folder.join("Cargo.lock").is_file())
+            .map(Path::to_path_buf)
+            .ok_or_else(|| format!("found no Cargo.lock in or above {}", folder.display()))?
+    };
+    let source = match (source, &commit) {
+        (Source::Rev(_), Some(commit)) => Source::Rev(commit.clone()),
+        (source, _) => source,
+    };
+    Ok((root, source, commit))
+}
+
+/// Has Cargo, run in `near`, fetch `package`, one of Bento's, from `source`,
+/// and says in which folder it keeps it.
+pub fn folder_of(package: &str, source: &Source, near: &Path) -> Result<PathBuf, String> {
+    fetched(package, source, near).map(|(folder, _)| folder)
+}
+
+/// Has Cargo, run in `near`, fetch `package` from `source`, and says in which
+/// folder it keeps it, and of which commit it is, where it is from git.
 ///
 /// Cargo fetches what a package depends on, so one is made for that, and then
 /// asked for where the dependency is.
-fn fetch(source: Source, near: &Path) -> Result<(PathBuf, Source), String> {
+fn fetched(
+    package: &str,
+    source: &Source,
+    near: &Path,
+) -> Result<(PathBuf, Option<String>), String> {
     let failed = |err: std::io::Error| format!("could not make a temporary folder: {err}");
-    let package = if source.packed() { COMMAND } else { SMALLEST };
 
     let scratch = tempfile::tempdir().map_err(failed)?;
     let manifest = scratch.path().join("Cargo.toml");
@@ -197,7 +314,7 @@ fn fetch(source: Source, near: &Path) -> Result<(PathBuf, Source), String> {
     }
     let metadata: Value = serde_json::from_slice(&output.stdout)
         .map_err(|err| format!("could not read what cargo says of {what}: {err}"))?;
-    let (folder, commit) = metadata["packages"]
+    metadata["packages"]
         .as_array()
         .into_iter()
         .flatten()
@@ -206,24 +323,10 @@ fn fetch(source: Source, near: &Path) -> Result<(PathBuf, Source), String> {
             let folder = Path::new(found["manifest_path"].as_str()?).parent()?;
             // `git+https://…?rev=main#<commit>`, where it is from git.
             let commit = found["source"].as_str().and_then(|it| it.split_once('#'));
-            Some((folder, commit.map(|(_, commit)| commit.to_owned())))
+            let commit = commit.map(|(_, commit)| commit.to_owned());
+            Some((folder.to_path_buf(), commit))
         })
-        .ok_or_else(|| format!("cargo does not say where it keeps {what}"))?;
-
-    let root = if source.packed() {
-        folder.join(PACKED)
-    } else {
-        folder
-            .ancestors()
-            .find(|folder| folder.join("Cargo.lock").is_file())
-            .map(Path::to_path_buf)
-            .ok_or_else(|| format!("found no Cargo.lock in or above {}", folder.display()))?
-    };
-    let source = match (source, commit) {
-        (Source::Rev(_), Some(commit)) => Source::Rev(commit),
-        (source, _) => source,
-    };
-    Ok((root, source))
+        .ok_or_else(|| format!("cargo does not say where it keeps {what}"))
 }
 
 /// What to ask for, in place of what holds nothing for a project.
@@ -332,6 +435,70 @@ mod tests {
         ] {
             assert_eq!(sample.release().map(|_| ()), Err(why.to_owned()));
         }
+    }
+
+    /// The sample, with the package that has the guide.
+    fn with_a_guide(text: &str) -> Sample {
+        Sample::new()
+            .with(
+                "Cargo.toml",
+                "[workspace.package]\nversion = \"1.2.3\"\n\n[workspace.dependencies]\n\
+                 framework = { package = \"bento-framework\", path = \"framework\" }\n",
+            )
+            .with("framework/UPGRADE.md", text)
+    }
+
+    #[test]
+    fn the_guide_is_in_the_package_that_holds_the_others() {
+        let guide = "# Upgrade\n\n## 1.2.3\n\nOne deploy takes a project here from 1.1.0 or \
+                     later.\n\nNothing to do, as [the reasons](../docs/why.md#a) say of `docs`.\n\n\
+                     Nothing to do.\n";
+        let sample = with_a_guide(guide);
+        let release = sample.release().expect("a release");
+        let read = release.guide().expect("a guide");
+        let versions: Vec<_> = read.releases().map(|(version, _)| version).collect();
+        assert_eq!(versions, [release.number().expect("a version")]);
+        assert!(
+            release
+                .for_a_terminal(&read.sections[0].text)
+                .contains(&format!(
+                    "({REPOSITORY}/blob/v1.2.3/docs/why.md#a) say of `docs`"
+                ))
+        );
+        let astray = "[a](gone.md)";
+        assert_eq!(release.for_a_terminal(astray), astray);
+
+        for (sample, why) in [
+            (Sample::new(), "has no package bento-framework"),
+            (
+                with_a_guide(guide).without("framework/UPGRADE.md"),
+                "it is from before `cargo bento update`",
+            ),
+            (
+                with_a_guide("## 1.2.3\n\nIn another form.\n"),
+                "The command of that release may, so install that one",
+            ),
+        ] {
+            let refused = sample.release().expect("a release").guide();
+            let refused = refused.map(|_| ()).expect_err(why);
+            assert!(refused.contains(why), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_release_holds_the_rules_that_edit_a_project() {
+        let sample = Sample::new()
+            .with("cargo-bento/codemods/1.2.0/b.yml", "")
+            .with("cargo-bento/codemods/1.2.0/a.yml", "")
+            .with("cargo-bento/codemods/1.2.0/README.md", "")
+            .with("cargo-bento/codemods/1.2.3/c.yml", "");
+        let release = sample.release().expect("a release");
+        let folder = sample.root().join("cargo-bento/codemods/1.2.0");
+        assert_eq!(
+            release.codemods("1.2.0"),
+            [folder.join("a.yml"), folder.join("b.yml")]
+        );
+        assert!(release.codemods("1.2").is_empty());
     }
 
     /// A package of crates.io has no git to ask, and may leave files out.

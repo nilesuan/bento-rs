@@ -194,7 +194,13 @@ cargo xtask new-module billing --entity invoice    # a module, from its table to
 cargo xtask new-use-case billing GetInvoice        # and one more thing that it can do
 ```
 
-What these write compiles, passes its tests and follows the rules, for you to make yours. [Start a new project](docs/guides/new-project.md) has the rest: what to settle first, how to take `orders` out, and how to copy this whole repository instead, if you want to own Bento's code and change it.
+What these write compiles, passes its tests and follows the rules, for you to make yours. And when a newer Bento is out:
+
+```sh
+cargo bento update    # its packages, and what changed in the files that your project started with, merged into yours
+```
+
+It stops where one deploy safely can, and shows what each release on the way asks of you. [Start a new project](docs/guides/new-project.md) has the rest: what to settle first, how to take `orders` out, and how to copy this whole repository instead, if you want to own Bento's code and change it.
 
 ## How it fits together
 
@@ -222,6 +228,7 @@ To see it in code, follow an order: [the rule](modules/orders/domain/src/order.r
 | Command | What it does |
 | --- | --- |
 | `cargo bento new <name>` | Starts [a project of your own](#start-a-new-project) |
+| `cargo bento update` | Takes it to a newer release of Bento |
 | `cargo run -p server` | Runs the API and its background workers |
 | `cargo test --workspace` | Runs every test that needs no service |
 | `cargo test -p 'orders-*'` | Tests one module |
@@ -257,6 +264,7 @@ Come and cook with us, whether you write the code yourself or with an agent. Ben
 | [Security assurance case](docs/product/assurance-case.md) | see what is promised about security, and why each promise should hold |
 | [Status, plans and risks](docs/product/status.md) | see where the release stands and what comes next |
 | [Changelog](CHANGELOG.md) | see what changed, and what to do about it in your project |
+| [Upgrade guide](framework/UPGRADE.md) | take a newer release of Bento's packages into your project |
 
 Until 1.0.0, a release may change what your modules are built on. The changelog marks each breaking change, and says what to do about it.
 

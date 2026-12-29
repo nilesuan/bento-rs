@@ -69,7 +69,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | `modules/<m>/api` | Transport adapters: REST routes and GraphQL resolvers. |
 | `testing` | What the end-to-end tests of every program share: the program in memory, its users and requests, and the checks that its whole API follows the rules, such as that each route refuses a caller whom no policy allows it ([ADR 0201](adr/0201-share-the-tests-helpers-as-a-package.md)). |
 | `xtask` | Repository tooling: the checks, `rename`, and the commands that write a module, a use case or a migration. It is a package, `bento-checks`, that a project's own `xtask` calls ([ADR 0200](adr/0200-give-a-project-the-checks-as-a-package.md)). |
-| `cargo-bento` | The command that starts a project built on Bento: `cargo bento new` writes it, as the recipe of the release that it takes says ([ADR 0202](adr/0202-start-a-project-from-a-recipe-that-each-release-holds.md)). |
+| `cargo-bento` | The command that starts a project built on Bento, and takes it to a newer release: `cargo bento new` writes it, as the recipe of the release that it takes says ([ADR 0202](adr/0202-start-a-project-from-a-recipe-that-each-release-holds.md)), and `cargo bento update` merges what a newer one would write ([ADR 0204](adr/0204-update-a-project-by-a-three-way-merge.md)). |
 
 ## The dependency rule
 

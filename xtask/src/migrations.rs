@@ -56,9 +56,9 @@ pub struct Changes {
     /// migration that only another pull request adds can still change (ADR
     /// 0027).
     pub edited: Vec<PathBuf>,
-    /// Modules that the change removes whole, with the migrations that the
-    /// base had of them (ADR 0126).
-    pub removed: BTreeSet<String>,
+    /// Modules that the change removes whole, each with the migrations that
+    /// the base had of it (ADR 0126).
+    pub removed: BTreeMap<String, Vec<PathBuf>>,
 }
 
 /// The modules: the directories under `modules/`, of which there is none in
@@ -141,7 +141,7 @@ pub fn changes(root: &Path, base: &str) -> Result<Changes, String> {
         let at = |commit: &str| format!("{commit}:{prefix}{}", path.display());
         if git(root, &["cat-file", "-e", &at(fork)]).is_ok() {
             if is_gone(root, &module) {
-                changes.removed.insert(module);
+                changes.removed.entry(module).or_default().push(path);
             } else {
                 changes.edited.push(path);
             }
@@ -207,7 +207,8 @@ pub const EXCEPTIONS: &[Exception] = &[Exception {
 }];
 
 /// What [`lint`] finds in a migration that may be merged already, without
-/// its [`EXCEPTIONS`].
+/// its [`EXCEPTIONS`]. In a project, a new one may be too: a package that it
+/// takes over from Bento brings its own.
 pub fn lint_merged(migration: &Migration, modules: &[String], sql: &str) -> Vec<Finding> {
     let findings = lint(&migration.module, modules, sql);
     without(EXCEPTIONS, &migration.path, findings)

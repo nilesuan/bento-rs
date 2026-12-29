@@ -176,6 +176,12 @@ fn role_outside(name: &str) -> Option<Role> {
     }
 }
 
+/// Whether `name` is that of a package of Bento's that a project may be built
+/// from, whichever of the two its workspace is.
+pub(crate) fn is_ours(name: &str) -> bool {
+    role_outside(name).is_some()
+}
+
 /// Bento's own modules, which `framework` wires into every program, so that
 /// a project has no other module of these names. A project that takes
 /// `framework` as a package has no manifest of its to read them from.
@@ -543,6 +549,13 @@ const KEPT_THERE: [(&str, bool); 4] = [
     ("answers", true),
 ];
 
+/// What the root manifest says in [`SETTINGS`], from `metadata`, all of its
+/// `[workspace.metadata]`.
+pub(crate) fn settings(metadata: &Value) -> &Value {
+    let name = SETTINGS.rsplit('.').next().unwrap_or(SETTINGS);
+    &metadata[name]
+}
+
 /// The crates that the inner layers of the project's own modules may use
 /// besides those on [`INNER_CRATES`], each with what they use it for: the
 /// project lists them in its root manifest, so that it need not change this
@@ -550,8 +563,7 @@ const KEPT_THERE: [(&str, bool); 4] = [
 /// `violations`, and out of the list, and so does what is wrong with the
 /// other settings beside it.
 fn listed_here<'a>(metadata: &'a Value, violations: &mut Vec<String>) -> HashSet<&'a str> {
-    let settings = SETTINGS.rsplit('.').next().map(|name| &metadata[name]);
-    let settings = settings.unwrap_or(&Value::Null);
+    let settings = settings(metadata);
     for (key, value) in settings.as_object().into_iter().flatten() {
         if key == "inner-crates" {
             continue;
@@ -771,6 +783,7 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
     }
 
     violations.extend(check_migrations(root)?);
+    violations.extend(crate::upgrade::check(root, &metadata)?);
     violations.extend(crate::authorization::check_with(root, &|package| {
         metadata.folder_of(package)
     })?);

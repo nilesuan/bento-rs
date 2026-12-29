@@ -25,6 +25,7 @@ pub mod fuzzing;
 pub mod generate;
 pub mod integrations;
 pub mod links;
+mod lockfile;
 mod metadata;
 pub mod migrations;
 pub mod new_migration;
@@ -34,6 +35,7 @@ pub mod prove;
 pub mod rename;
 mod templates;
 pub mod tools;
+pub mod upgrade;
 pub mod workflows;
 
 pub use commands::main;

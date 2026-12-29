@@ -33,6 +33,16 @@ impl Addresses<'_> {
     /// of each file that a link names and the project lacks. A path that
     /// stands as code, `like/this.rs`, becomes a link.
     pub fn in_markdown(&self, path: &str, text: &str) -> Result<String, String> {
+        self.edited(path, text, true)
+    }
+
+    /// The same for the links alone: what stands as code stays, since it
+    /// names a file that its reader has.
+    pub fn in_links(&self, path: &str, text: &str) -> Result<String, String> {
+        self.edited(path, text, false)
+    }
+
+    fn edited(&self, path: &str, text: &str, code: bool) -> Result<String, String> {
         let mut edits: Vec<(Range<usize>, String)> = Vec::new();
         let mut links = 0;
         let mut block = false;
@@ -50,13 +60,13 @@ impl Addresses<'_> {
                     }
                 }
                 Event::End(TagEnd::Link) => links -= 1,
-                Event::Code(code) if links == 0 => {
-                    if let Some(address) = self.path_in(path, &code) {
+                Event::Code(path_like) if code && links == 0 => {
+                    if let Some(address) = self.path_in(path, &path_like) {
                         let code = &text[range.clone()];
                         edits.push((range, format!("[{code}]({address})")));
                     }
                 }
-                Event::Start(Tag::CodeBlock(_)) => block = true,
+                Event::Start(Tag::CodeBlock(_)) => block = code,
                 Event::End(TagEnd::CodeBlock) => block = false,
                 Event::Text(_) if block => {
                     let words = self.in_words(&text[range.clone()]);
@@ -290,6 +300,18 @@ mod tests {
                 "{refused:?}"
             );
         }
+    }
+
+    #[test]
+    fn links_alone_may_become_addresses() {
+        let text = "See [it](../docs/architecture.md#rules), in `docs/architecture.md`.\n\n\
+                    ```sh\ncat docs/architecture.md\n```\n";
+        let read = with(|addresses| addresses.in_links("modules/AGENTS.md", text));
+        let address = "https://git.example/it/blob/v1.2.3/docs/architecture.md#rules";
+        assert_eq!(
+            read,
+            Ok(text.replace("../docs/architecture.md#rules", address))
+        );
     }
 
     #[test]

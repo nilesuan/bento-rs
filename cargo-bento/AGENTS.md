@@ -1,6 +1,6 @@
 # cargo-bento
 
-These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules apply here too. This is the command `cargo bento`, whose `new` starts a project that takes Bento as packages ([ADR 0202](../docs/adr/0202-start-a-project-from-a-recipe-that-each-release-holds.md)). The [guide](../docs/guides/new-project.md) says how to use it.
+These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules apply here too. This is the command `cargo bento`, for a project that takes Bento as packages. `new` starts one ([ADR 0202](../docs/adr/0202-start-a-project-from-a-recipe-that-each-release-holds.md)), `update` takes it to a newer release, and `take` copies a package into it ([ADR 0204](../docs/adr/0204-update-a-project-by-a-three-way-merge.md)). The [guide](../docs/guides/new-project.md) says how to use them.
 
 | File | What it holds |
 | --- | --- |
@@ -9,13 +9,23 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 | `src/release.rs`, `src/source.rs` | The release that a project takes: has Cargo fetch it, by tag, commit, path or version, and reads it where Cargo keeps it |
 | `src/recipe.rs`, `src/template.rs`, `src/project.rs` | The recipe; blocks and placeholders; and what they make of a project's answers |
 | `src/addresses.rs` | Turns the path of a file that a project lacks into its address on GitHub |
-| `src/lock.rs` | The project's lockfile, which starts as Bento's |
-| `src/new.rs` | The command itself |
+| `src/lock.rs` | The project's lockfile, which starts as Bento's, and follows it at each update |
+| `src/new.rs` | `cargo bento new` |
+| `codemods/<release>/` | The rules of a release that asks for an edit which a program can make |
+| `src/update.rs` | `cargo bento update`, step by step |
+| `src/record.rs`, `src/target.rs` | What the project says of itself, and the release to go to |
+| `src/raise.rs`, `src/codemods.rs`, `src/merge.rs` | What changes the project's files, in this order: the release that they name, the rules, and the merge |
+| `src/edit.rs` | Changes what a table of a manifest says, and nothing else of its text |
+| `src/report.rs` | What the person reads at the end |
+| `src/take.rs`, `src/package.rs`, `src/standalone.rs` | `cargo bento take`; a package's files; and its manifest, with what it took from the workspace written out |
 | `src/pack.rs`, `examples/pack.rs` | Packs every package as crates.io would have it, into a folder that stands in for it: how CI tries what a release would publish |
 | `tests/new.rs`, `tests/files.txt` | Projects made from this checkout, and the list of their files |
+| `tests/update.rs`, `tests/take.rs` | Projects on a small repository that stands in for this one, with a tag for each release |
 
 - **Nothing that a project gets is compiled into the command.** It reads all of it from the release that the project takes, which may be older or newer than itself. A text for projects goes in `template/`, never in the code.
-- **The same release and answers make the same files**, byte for byte, but for `Cargo.lock`, which Cargo writes. Nothing in them may come from the clock, the machine or the network: `cargo bento update` is to make a project again, and to take what differs for what a release changed.
+- **The same release and answers make the same files**, byte for byte, but for `Cargo.lock`, which Cargo writes. Nothing in them may come from the clock, the machine or the network: `cargo bento update` makes a project again, and takes what differs for what a release changed. So does a copy that `take` made.
+- **A command of one release meets the files of another.** Whoever updates may have an older command than the release that they go to, or a newer one than the release that they are on. So what `update` knows of a release, it reads there: its recipe, its guide and its rules.
+- **`update` has all it needs of both releases before it changes a file of the project's**, and commits nothing. What fails after that is told at the end, with the command that does it again. `take` undoes what it did instead.
 
 ## The recipe
 
@@ -37,6 +47,14 @@ These instructions add to [the root's AGENTS.md](../AGENTS.md), whose rules appl
 - **What this repository says already is a placeholder**, never written again: a version, a pin, the lints. Dependabot raises it here, and a project gets what its release was tested with.
 - **`.tmpl` ends the name of a file** that a tool here would take for this repository's own, such as an `AGENTS.md`, or could not read for its placeholders, such as a `Cargo.toml`. The command takes it off.
 - **Name a file of Bento's by its path from the root**, in a link or a comment. Where the project lacks the file, the path becomes its address on GitHub.
+
+## A rule for an edit
+
+Where a change here asks for an edit in projects that a program can make, such as another name for a method, add a rule of [ast-grep](https://ast-grep.github.io)'s with a `fix`, in the pull request that changes it: `codemods/unreleased/<what-it-does>.yml`, one rule to a file. The release renames the folder to its number, with the guide's `## Unreleased`. Say under the guide's heading what the edit is all the same, for whoever makes it by hand.
+
+- `update` runs the rules of each release that it passes, the oldest release first and by name within one, before it merges. It runs them on the project and on the files that the older release made of it, so that an edit which both sides make is no conflict.
+- Match the smallest thing that changes, such as a method's name in a call and not the whole call: a rule must leave alone what it does not know, and it may run again on what it has changed.
+- Nothing here checks a rule yet: try it on a project first, as below. The first one brings that test with it.
 
 ## When a file changes
 
@@ -69,3 +87,5 @@ cargo run --manifest-path <checkout>/Cargo.toml -p cargo-bento -- new shop --tag
 ```
 
 Each `cargo` of the project needs those variables too. The `CARGO_HOME` of its own keeps the tag that you made up out of yours.
+
+To try an update, commit the change to Bento and `git push /tmp/mirror.git HEAD:refs/heads/try`. Commit the project on its `main`, make a branch, and run the command there with `-- update --rev <the change's commit>`, which passes the guide's `## Unreleased`.

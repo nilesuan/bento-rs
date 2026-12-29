@@ -42,10 +42,10 @@
 //! them to the run on `main`, which checks everything
 //! ([ADR 0045](../../docs/adr/0045-test-in-tiers.md)).
 //!
-//! The fuzz targets are built and run whenever a package is affected, by
-//! more than agents' instructions or a Markdown file outside every package,
-//! and when ClusterFuzzLite's settings, `.clusterfuzzlite/`, change
-//! ([ADR 0062](../../docs/adr/0062-fuzz-the-parsers-of-untrusted-text.md)).
+//! The fuzz targets are built and run whenever a package is affected, by more
+//! than agents' instructions, the upgrade guide or a Markdown file outside
+//! every package, and when ClusterFuzzLite's settings, `.clusterfuzzlite/`,
+//! change ([ADR 0062](../../docs/adr/0062-fuzz-the-parsers-of-untrusted-text.md)).
 //!
 //! What `cargo xtask new-module` and `new-use-case` write is tried again
 //! when the commands or their templates change, and when what a new module
@@ -66,6 +66,7 @@ use std::{
 use crate::{
     agents,
     metadata::{Metadata, cargo_metadata},
+    upgrade,
 };
 
 /// Files that every build reads; `deny.toml`, which the Dependencies job
@@ -124,8 +125,8 @@ const GENERATORS: &[&str] = &[
 
 /// The files that a new project starts with: those that are written for one,
 /// and those that it takes from the repository, as
-/// `cargo-bento/template/recipe.toml` lists them. A test of `cargo-bento`
-/// compares the two. Those that every build reads are in [`EVERYTHING`].
+/// `cargo-bento/template/recipe.toml` lists them; and what else the command
+/// brings into one. A test of `cargo-bento` compares the two. Those that every build reads are in [`EVERYTHING`].
 const PROJECT_FILES: &[&str] = &[
     "cargo-bento/template/",
     "modules/AGENTS.md",
@@ -137,6 +138,7 @@ const PROJECT_FILES: &[&str] = &[
     ".env.example",
     ".gitignore",
     "Dockerfile",
+    "LICENSE",
     "app.toml",
     "docker-compose.yml",
     "docker/",
@@ -154,9 +156,7 @@ const PROJECT_CODE: &[&str] = &[
 ];
 
 /// Instructions for coding agents, which any folder may hold
-/// ([ADR 0031](../../docs/adr/0031-instructions-per-folder.md)). No build
-/// reads them, even inside a package: only the architecture test of
-/// [`TOOLING`] does.
+/// ([ADR 0031](../../docs/adr/0031-instructions-per-folder.md)).
 const AGENT_FILES: &[&str] = &[agents::AGENTS, agents::CLAUDE];
 
 /// The folder of the package that is affected whenever any is: its
@@ -202,8 +202,9 @@ pub enum Owner<'a> {
     Switches(&'a str),
     /// A file that only the fuzz targets' build reads.
     Fuzzing,
-    /// Agents' instructions, or a Markdown file outside every package, which
-    /// no build reads, but the architecture test of the package named here.
+    /// Agents' instructions, the upgrade guide, or a Markdown file outside
+    /// every package, which only the tooling package's architecture test
+    /// reads.
     Instructions(&'a str),
     /// A package's code.
     Code(&'a str),
@@ -226,8 +227,9 @@ pub struct Affected {
     /// Whether the build on the minimum Rust version must be checked again.
     pub msrv: bool,
     /// Whether the fuzz targets must be built and run again: a package is
-    /// affected, by more than agents' instructions or a Markdown file
-    /// outside every package, or a file that only their build reads changed.
+    /// affected, by more than agents' instructions, the upgrade guide or a
+    /// Markdown file outside every package, or a file that only their build
+    /// reads changed.
     pub fuzz: bool,
     /// Whether what `cargo xtask new-module` and `new-use-case` write must
     /// be tried again.
@@ -326,11 +328,19 @@ fn instructs_agents(path: &Path) -> bool {
         .is_some_and(|name| AGENT_FILES.iter().any(|agent| name == *agent))
 }
 
-/// What `path`, relative to the workspace root, belongs to.
-pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
+/// Whether no build reads the file at `path`, even inside a package, but only
+/// the architecture test of [`TOOLING`]: agents' instructions, and the guide
+/// to an upgrade, which is in a package so that each project gets it.
+fn is_only_checked(path: &Path) -> bool {
     // Those of a new project are for its agents, and here files as any other
     // that `cargo bento new` writes.
-    if instructs_agents(path) && !path.starts_with(agents::NEW_PROJECT) {
+    instructs_agents(path) && !path.starts_with(agents::NEW_PROJECT)
+        || path == Path::new(upgrade::HERE)
+}
+
+/// What `path`, relative to the workspace root, belongs to.
+pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
+    if is_only_checked(path) {
         return match tooling(packages) {
             Some(tooling) => Owner::Instructions(&tooling.name),
             None => Owner::Nothing,
@@ -984,6 +994,7 @@ mod tests {
         ]);
         assert_eq!(names(&affected), ["xtask"]);
         assert!(!affected.image && !affected.msrv && !affected.fuzz);
+        assert!(!affected.generators);
 
         let code = changing(&["server/AGENTS.md", "server/src/AGENTS.rs"]);
         assert_eq!(names(&code), ["server", "xtask"], "only those two names");
@@ -991,6 +1002,20 @@ mod tests {
 
         for path in ["server/tests/api/users.rs", ".clusterfuzzlite/build.sh"] {
             assert!(changing(&["AGENTS.md", path]).fuzz, "{path}");
+        }
+    }
+
+    /// It is in the framework's package, and no program is built from it.
+    #[test]
+    fn the_upgrade_guide_affects_only_the_check_that_reads_it() {
+        let affected = changing(&["framework/UPGRADE.md"]);
+        assert_eq!(names(&affected), ["xtask"]);
+        assert!(!affected.image && !affected.msrv && !affected.fuzz);
+        assert!(!affected.generators);
+
+        // Only that one.
+        for path in ["framework/README.md", "framework/src/UPGRADE.md"] {
+            assert!(names(&changing(&[path])).contains(&"server"), "{path}");
         }
     }
 

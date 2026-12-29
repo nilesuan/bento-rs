@@ -3,7 +3,8 @@
 //! one that has no module of its own yet.
 //!
 //! The project is laid out from this repository's own files, and nothing of
-//! it is compiled, so that these tests stay fast.
+//! it is compiled, so that these tests stay fast. Where one is about another
+//! release of Bento, the project's `Cargo.lock` is written by hand.
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -29,6 +30,9 @@ const NAMED: [(&str, &str, &str); 6] = [
     ("testing", "bento-testing", "testing"),
     ("checks", "bento-checks", "xtask"),
 ];
+
+/// The release that the checks are of, and with them the rest of Bento.
+const RELEASE: &str = env!("CARGO_PKG_VERSION");
 
 /// The files that a new project has and this repository has not: its `xtask`,
 /// and its program's tests.
@@ -254,7 +258,8 @@ fn root_manifest() -> String {
         format!("{name} = {{ package = \"{package}\", path = {folder:?} }}")
     });
     format!(
-        "[workspace]\nresolver = \"3\"\nmembers = [\n    \"server\",\n    \"xtask\",\n]\n{}\n",
+        "[workspace]\nresolver = \"3\"\nmembers = [\n    \"server\",\n    \"xtask\",\n]\n{}\n\n\
+         [workspace.metadata.bento]\nrelease = \"{RELEASE}\"\npath = {here:?}\n",
         external.replacen(
             "\n[workspace.dependencies]\n",
             &format!("\n[workspace.dependencies]\n{}\n", packages.join("\n")),
@@ -457,6 +462,22 @@ fn a_package_that_a_project_takes_over_names_what_it_did() {
     );
     assert_eq!(project.violations(), [""; 0]);
 
+    // It has what the release in use has, whatever raised that.
+    let copy = [("bento-users-application", RELEASE)];
+    project.write("Cargo.lock", &lockfile(RELEASE, &copy));
+    assert_eq!(project.violations(), [""; 0]);
+    project.write("Cargo.lock", &lockfile(&next_patch(), &copy));
+    let found = project.violations();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let behind = format!(
+        "bento-users-application (modules/users/application), which the project took over, is of \
+         Bento {RELEASE}, and the project uses {}",
+        next_patch()
+    );
+    assert!(found[0].starts_with(&behind), "{found:#?}");
+    assert!(found[0].contains("Run `cargo bento update`"), "{found:#?}");
+    project.write("Cargo.lock", &lockfile(RELEASE, &copy));
+
     // It is held to the rules of its role, and the program does not wire it.
     project.name(krate, "dependencies", "bento-users-infrastructure");
     project.write(
@@ -645,4 +666,250 @@ fn a_change_to_a_project_affects_its_own_xtask() {
         ["orders-api", "server", "xtask"]
     );
     assert_eq!(affected("README.md"), ["xtask"]);
+}
+
+/// What the project's `Cargo.lock` says of the packages of Bento's that it
+/// takes from outside, of `version`, and of the copies that it has of others.
+fn lockfile(version: &str, copies: &[(&str, &str)]) -> String {
+    let source = format!(
+        "git+{}?tag=v{version}#0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+        env!("CARGO_PKG_REPOSITORY")
+    );
+    let outside = NAMED.map(|(_, package, _)| {
+        format!(
+            "[[package]]\nname = \"{package}\"\nversion = \"{version}\"\n\
+             source = \"{source}\"\n"
+        )
+    });
+    let copies = copies.iter().map(|(package, version)| {
+        format!("[[package]]\nname = \"{package}\"\nversion = \"{version}\"\n")
+    });
+    let packages: Vec<String> = outside.into_iter().chain(copies).collect();
+    format!("version = 4\n\n{}", packages.join("\n"))
+}
+
+/// The section of a release that asks for `asks`, or for nothing.
+fn section(release: &str, from: &str, asks: Option<&str>) -> String {
+    let asks = asks.map_or("Nothing to do.\n".to_owned(), |asks| {
+        format!("### {asks}\n\n- **Likely to matter:** a\n- **Search for:** b\n- **Do:** c\n")
+    });
+    format!("## {release}\n\nOne deploy takes a project here from {from} or later.\n\n{asks}\n")
+}
+
+impl Project {
+    /// Has the project take the framework of another release: a package that
+    /// holds the guide of that one alone, since nothing here reads more of it.
+    /// It goes when what this returns does.
+    fn takes_a_framework_with(&self, guide: &str) -> TempDir {
+        let outside = tempfile::tempdir().expect("a folder");
+        for (file, text) in [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"bento-framework\"\n\n[lib]\npath = \"lib.rs\"\n",
+            ),
+            ("lib.rs", ""),
+            ("UPGRADE.md", guide),
+        ] {
+            fs::write(outside.path().join(file), text).expect("the file");
+        }
+        let ours = workspace_root().join("framework");
+        let manifest = self.read("Cargo.toml");
+        let named = |folder: &Path| format!("package = \"bento-framework\", path = {folder:?} }}");
+        assert!(manifest.contains(&named(&ours)), "{manifest}");
+        let manifest = manifest.replace(&named(&ours), &named(outside.path()));
+        self.write("Cargo.toml", &manifest);
+        outside
+    }
+
+    /// Commits all that the project has, on `main`.
+    fn commit(&self) {
+        let steps: [&[&str]; 4] = [
+            &["init", "--quiet", "--initial-branch=main"],
+            &["add", "--all"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--quiet", "--message", "As it is"],
+        ];
+        for step in steps {
+            let done = checks::git_command(self.path())
+                .args(["-c", "user.name=A", "-c", "user.email=a@example.com"])
+                .args(step)
+                .output()
+                .expect("git runs");
+            assert!(done.status.success(), "{step:?}: {done:#?}");
+        }
+    }
+}
+
+/// The patch after this release, `RELEASE`, which these checks fit too.
+fn next_patch() -> String {
+    let (line, patch) = RELEASE.rsplit_once('.').expect("three numbers");
+    format!("{line}.{}", patch.parse::<u64>().expect("a number") + 1)
+}
+
+#[test]
+fn a_patch_fails_the_checks_only_if_it_asks_for_something_that_nobody_was_shown() {
+    let Some(project) = Project::without_the_example() else {
+        return;
+    };
+    project.write("Cargo.lock", &lockfile(RELEASE, &[]));
+    assert_eq!(project.violations(), [""; 0], "the release that it records");
+
+    // `cargo update` raises what `Cargo.lock` has, and nothing else.
+    let patch = next_patch();
+    project.write("Cargo.lock", &lockfile(&patch, &[]));
+    let nothing = project.takes_a_framework_with(&section(&patch, RELEASE, None));
+    assert_eq!(project.violations(), [""; 0]);
+
+    let asks = section(&patch, RELEASE, Some("Close the hole"));
+    fs::write(nothing.path().join("UPGRADE.md"), asks).expect("the guide");
+    let found = project.violations();
+    assert_eq!(found.len(), 1, "{found:#?}");
+    for said in [
+        format!("last updated to Bento {RELEASE}, and it uses {patch}"),
+        format!("ask for: {patch} (Close the hole)."),
+        "Run `cargo bento update`".to_owned(),
+    ] {
+        assert!(found[0].contains(&said), "{said}\n\n{found:#?}");
+    }
+
+    // The command records what it showed.
+    let manifest = project.read("Cargo.toml");
+    let shown = manifest.replace(
+        &format!("\nrelease = \"{RELEASE}\"\n"),
+        &format!("\nrelease = \"{patch}\"\n"),
+    );
+    project.write("Cargo.toml", &shown);
+    assert_eq!(project.violations(), [""; 0]);
+}
+
+/// A project that is on packages, and records nothing, cannot be told either.
+#[test]
+fn a_project_that_records_no_release_is_told_what_to_write() {
+    let Some(project) = Project::without_the_example() else {
+        return;
+    };
+    let manifest = project.read("Cargo.toml");
+    let without = manifest.replace(&format!("\nrelease = \"{RELEASE}\"\n"), "\n");
+    assert_ne!(manifest, without);
+    project.write("Cargo.toml", &without);
+
+    let found = project.violations();
+
+    assert_eq!(found.len(), 1, "{found:#?}");
+    for said in [
+        "[workspace.metadata.bento] in the root Cargo.toml has no `release`",
+        &format!("`release = \"{RELEASE}\"`"),
+    ] {
+        assert!(found[0].contains(said), "{said}\n\n{found:#?}");
+    }
+}
+
+/// Its framework is Bento's own no more, but the rest of Bento is.
+#[test]
+fn a_project_with_a_copy_of_the_framework_is_still_one() {
+    let Some(project) = Project::without_the_example() else {
+        return;
+    };
+    let manifest = project.read("Cargo.toml");
+    let manifest = manifest.replace(&format!("\nrelease = \"{RELEASE}\"\n"), "\n");
+    project.write("Cargo.toml", &manifest);
+    project.add("Cargo.toml", "members = [", "    \"framework\",");
+    let kernel = workspace_root().join("shared/kernel");
+    project.write(
+        "framework/Cargo.toml",
+        &format!(
+            "[package]\nname = \"bento-framework\"\n\n\
+             [dependencies]\nbento-kernel = {{ path = {kernel:?} }}\n"
+        ),
+    );
+    project.write("framework/src/lib.rs", "");
+
+    let found = project.violations();
+
+    let asked = "[workspace.metadata.bento] in the root Cargo.toml has no `release`";
+    assert!(found.iter().any(|it| it.contains(asked)), "{found:#?}");
+}
+
+/// What Bento has judged of one of them, the project need not judge again.
+#[test]
+fn a_package_that_a_project_takes_over_brings_its_migrations() {
+    let access = "modules/access/infrastructure";
+    let theirs = workspace_root().join(access);
+    let Some(project) = Project::without_the_example() else {
+        return;
+    };
+    project.commit();
+    copy(
+        &theirs.join("migrations"),
+        &project.path().join(access).join("migrations"),
+        &|_, text| Some(text),
+    );
+    let manifest = "[package]\nname = \"bento-access-infrastructure\"\n";
+    project.write(&format!("{access}/Cargo.toml"), manifest);
+    project.write(&format!("{access}/src/lib.rs"), "");
+    project.add("Cargo.toml", "members = [", &format!("    \"{access}\","));
+
+    let output = project.xtask(&["migrations", "--base", "main"]);
+
+    assert!(output.status.success(), "{output:#?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let several = fs::read_dir(theirs.join("migrations")).expect("its migrations");
+    let several = several.count();
+    assert!(several > 1);
+    assert!(
+        stdout.contains(&format!("migrations: ok ({several} checked)")),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn one_deploy_takes_a_project_no_further_than_its_migrations_check_lets_it() {
+    let Some(project) = Project::without_the_example() else {
+        return;
+    };
+    let refused = |said: &[&str]| {
+        let output = project.xtask(&["migrations", "--base", "main"]);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.success(), said.is_empty(), "{output:#?}");
+        for said in said {
+            assert!(stderr.contains(said), "{said}\n\n{stderr}");
+        }
+    };
+    let guide = [
+        section("0.7.0", "0.6.0", None),
+        section("0.6.0", "0.5.0", None),
+        section("0.5.0", "0.4.0", None),
+    ];
+    let _framework = project.takes_a_framework_with(&guide.concat());
+
+    // A project that has no lockfile on `main` yet, and then one that was a
+    // copy of Bento's repository there, with a version of its own.
+    project.commit();
+    project.write("Cargo.lock", &lockfile("0.7.0", &[]));
+    refused(&[]);
+    let copy = lockfile("9.0.0", &[]).replace("\nsource = ", "\nformerly = ");
+    project.write("Cargo.lock", &copy);
+    project.commit();
+    project.write("Cargo.lock", &lockfile("0.7.0", &[]));
+    refused(&[]);
+
+    for release in ["0.4.0", "0.5.0"] {
+        project.write("Cargo.lock", &lockfile(release, &[]));
+        project.commit();
+    }
+    refused(&[]);
+    project.write("Cargo.lock", &lockfile("0.6.0", &[]));
+    refused(&[]);
+    project.write("Cargo.lock", &lockfile("0.7.0", &[]));
+    refused(&[
+        "from Bento 0.5.0, on main, to Bento 0.7.0, which one deploy cannot",
+        "Go to 0.6.0 first, which is where `cargo bento update` stops",
+        "1 migration problem(s)",
+    ]);
+    project.write("Cargo.lock", &lockfile("0.4.0", &[]));
+    refused(&["takes the project back to Bento 0.4.0, from Bento 0.5.0 on main"]);
+
+    // Who knows that nothing ran 0.5.0 compares with what is deployed.
+    let output = project.xtask(&["migrations", "--base", "main~1"]);
+    assert!(output.status.success(), "{output:#?}");
 }

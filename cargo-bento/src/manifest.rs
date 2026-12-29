@@ -4,7 +4,13 @@
 
 use std::{collections::BTreeMap, ops::Range, path::PathBuf};
 
-use toml_edit::{Document, Item, Table};
+use toml_edit::{Document, Item, Table, TableLike};
+
+/// The table at `path` below `table`, however it is written.
+pub fn at<'a>(table: &'a dyn TableLike, path: &[&str]) -> Option<&'a dyn TableLike> {
+    path.iter()
+        .try_fold(table, |table, key| table.get(key)?.as_table_like())
+}
 
 /// A `Cargo.toml`, read.
 #[derive(Debug)]
@@ -23,7 +29,7 @@ impl Manifest {
     }
 
     /// The table at `path`, such as `workspace.package`.
-    fn table(&self, path: &str) -> Option<&Table> {
+    pub fn table(&self, path: &str) -> Option<&Table> {
         path.split('.')
             .try_fold(self.document.as_table(), |table, key| {
                 table.get(key)?.as_table()
