@@ -1493,14 +1493,14 @@ mod tests {
             let variables = [&[("FILES_ENABLED", "true")], variables].concat();
             storage(program, configured(program, &variables).files.as_ref())
         };
-        let bento = program().build();
+        let plain = program().build();
         let s3 = [("FILES_STORAGE", "s3"), ("FILES_S3_BUCKET", "uploads")];
         let prefix = ("FILES_S3_PREFIX", "shop/");
 
-        assert_eq!(said(&bento, &[]), "the directory data/files");
-        assert_eq!(said(&bento, &s3), "the S3 bucket uploads");
+        assert_eq!(said(&plain, &[]), "the directory data/files");
+        assert_eq!(said(&plain, &s3), "the S3 bucket uploads");
         assert_eq!(
-            said(&bento, &[s3[0], s3[1], prefix]),
+            said(&plain, &[s3[0], s3[1], prefix]),
             "the S3 bucket uploads, under shop/"
         );
         let own = program().blob_store(|_| async { bail!("not asked for") });
