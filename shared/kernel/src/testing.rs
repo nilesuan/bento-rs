@@ -79,7 +79,8 @@ impl Authorizer for FakeAuthorizer {
 
 /// [`FeatureFlags`] for use-case tests: every feature is off, as it is until
 /// someone turns it on, except those given to [`FakeFeatures::on`], which
-/// are on for everyone, or to [`FakeFeatures::on_for`], for one user.
+/// are on for everyone, or to [`FakeFeatures::on_for`], for one user. With
+/// [`FakeFeatures::unreadable`], nobody can tell.
 ///
 /// Test a use case behind a feature both ways: what callers get while it is
 /// off, and what it does when it is on. Who a rollout includes is tested in
@@ -89,6 +90,7 @@ pub struct FakeFeatures {
     on: Vec<Feature>,
     /// The only user whom they are on for, if they are not for everyone.
     user: Option<Uuid>,
+    unreadable: bool,
 }
 
 impl FakeFeatures {
@@ -101,7 +103,7 @@ impl FakeFeatures {
     pub fn on(features: &[Feature]) -> Self {
         Self {
             on: features.to_vec(),
-            user: None,
+            ..Self::default()
         }
     }
 
@@ -110,6 +112,17 @@ impl FakeFeatures {
         Self {
             on: features.to_vec(),
             user: Some(user),
+            ..Self::default()
+        }
+    }
+
+    /// Whether a feature is on cannot be read, as when the database does not
+    /// answer: a request takes each for off, and [`FeatureFlags::check`]
+    /// fails.
+    pub fn unreadable() -> Self {
+        Self {
+            unreadable: true,
+            ..Self::default()
         }
     }
 }
@@ -122,6 +135,13 @@ impl FeatureFlags for FakeFeatures {
 
     async fn is_on_for_anyone(&self, feature: Feature) -> bool {
         self.on.contains(&feature)
+    }
+
+    async fn check(&self, actor: &Actor, feature: Feature) -> Result<bool, AppError> {
+        if self.unreadable {
+            return Err(AppError::internal("whether it is on cannot be read"));
+        }
+        Ok(self.is_on(actor, feature).await)
     }
 }
 

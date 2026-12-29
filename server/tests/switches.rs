@@ -9,6 +9,9 @@
 //! is on without tables stops `serve` and `work` where they do not migrate. A
 //! server that was started before another turned a module on does not say that
 //! it erased a user's data there, until it is started again.
+//!
+//! A feature needs no start: a change of its rollout, on any server, applies
+//! on each from the next request and the next job (ADR 0171).
 
 // These are tests: a panic in one, or in a helper of one, fails that
 // test, as it should (ADR 0063).
@@ -24,7 +27,7 @@ use std::{
     fs,
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{Ipv4Addr, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{Arc, Mutex, PoisonError},
     thread::{self, JoinHandle},
@@ -437,6 +440,38 @@ mod binary {
         on.expect("what is on").to_owned()
     }
 
+    /// Sets `feature`'s rollout on `serving`, as `admin`.
+    fn set_rollout(serving: &Serving, admin: &User, feature: &str, rollout: &Value) {
+        let put = format!("PUT /api/v1/features/{feature}");
+        let (status, body) = serving.json(&put, Some(admin), rollout);
+        assert_eq!(status, 200, "{body}");
+    }
+
+    /// Stores a content that no file record names in `dir`, where `serve` ran
+    /// with no setting for them, as if three days ago.
+    fn unused_content(dir: &Path) -> PathBuf {
+        let unused = dir.join("data/files").join(NOBODY);
+        let file = fs::File::create(&unused).expect("the file is made");
+        let long_ago = SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60);
+        file.set_modified(long_ago).expect("its time is set");
+        unused
+    }
+
+    /// The feature by which the daily sweep removes such contents.
+    const SWEEP: &str = "files:SweepUnusedContent";
+
+    /// Finds a page of that sweep, while one is queued.
+    const SWEEPING: &str = "SELECT kind FROM jobs.jobs WHERE kind = 'files:SweepUnusedContent'";
+
+    /// Has the jobs that wait for their time run at once, as the sweep's pass,
+    /// which waits for midnight, or one that failed.
+    fn run_what_waits(database: &Database) {
+        first(
+            database,
+            "UPDATE jobs.jobs SET run_at = now() RETURNING kind",
+        );
+    }
+
     /// Finds the schema of the files module, once it is there.
     const SCHEMA: &str = "SELECT nspname::text FROM pg_namespace WHERE nspname = 'files'";
 
@@ -601,26 +636,15 @@ mod binary {
         let [ada, admin] = ["ada", "admin"].map(|name| serving.sign_up(name));
         make_admin(&database, dir.path(), &admin);
         serving.upload(&ada, r#""of ada's""#);
-        let turn_on = "PUT /api/v1/features/files:SweepUnusedContent";
-        let (status, body) = serving.json(turn_on, Some(&admin), &json!({ "everyone": true }));
-        assert_eq!(status, 200, "{body}");
-        let queued = "SELECT kind FROM jobs.jobs WHERE kind = 'files:SweepUnusedContent'";
-        wait_until("a pass is queued", || first(&database, queued).is_some());
+        set_rollout(&serving, &admin, SWEEP, &json!({ "everyone": true }));
+        wait_until("a pass is queued", || first(&database, SWEEPING).is_some());
         serving.stop();
-        // A content that no record names, stored before the last two days.
-        let unused = dir.path().join("data/files").join(NOBODY);
-        let file = fs::File::create(&unused).expect("the file is made");
-        let long_ago = SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60);
-        file.set_modified(long_ago).expect("its time is set");
+        let unused = unused_content(dir.path());
 
-        // The pass is due at the next midnight.
-        first(
-            &database,
-            "UPDATE jobs.jobs SET run_at = now() RETURNING kind",
-        );
+        run_what_waits(&database);
         let serving = Serving::start(&database, dir.path(), &[]);
         wait_until("the pass ends, and no other is queued", || {
-            first(&database, queued).is_none()
+            first(&database, SWEEPING).is_none()
         });
         let lines = serving.stop();
         let counted = logged(
@@ -638,6 +662,68 @@ mod binary {
                 .iter()
                 .all(|line| line["fields"]["message"] != undeclared)
         );
+    }
+
+    /// No server keeps what it read of a rollout.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn a_feature_changes_on_every_server_from_the_next_request_and_the_next_job() {
+        let database = new_database("flags_shared");
+        let dir = tempfile::tempdir().expect("a new directory");
+        let files = [("FILES_ENABLED", "true")];
+        let [one, other] = [(); 2].map(|()| Serving::start(&database, dir.path(), &files));
+        let admin = one.sign_up("admin");
+        make_admin(&database, dir.path(), &admin);
+        let enabled_on = |serving: &Serving| {
+            let enabled = "GET /api/v1/features/enabled";
+            let (status, body) = serving.json(enabled, None, &Value::Null);
+            assert_eq!(status, 200, "{body}");
+            body
+        };
+        let apps = "identity:ConnectedApps";
+
+        set_rollout(&one, &admin, apps, &json!({ "everyone": true }));
+        assert_eq!(enabled_on(&other), json!([apps]));
+        set_rollout(&other, &admin, apps, &json!({}));
+        assert_eq!(enabled_on(&one), json!([]));
+
+        one.upload(&admin, r#""in use""#);
+        let unused = unused_content(dir.path());
+        wait_until("a pass is queued", || first(&database, SWEEPING).is_some());
+        set_rollout(&one, &admin, SWEEP, &json!({ "everyone": true }));
+        // So that the other runs the jobs.
+        one.stop();
+        run_what_waits(&database);
+        wait_until("it is removed", || !unused.exists());
+        assert_eq!(contents(dir.path()), 1, "the file's stays");
+    }
+
+    /// Nothing can tell whether the feature is on: the job neither goes on,
+    /// nor takes it for off.
+    #[test]
+    #[ignore = "starts the binary, which needs DATABASE_URL; run with --include-ignored"]
+    fn a_job_whose_feature_cannot_be_read_is_tried_again_and_done_once_it_can() {
+        let database = new_database("flag_unreadable");
+        let dir = tempfile::tempdir().expect("a new directory");
+        let serving = Serving::start(&database, dir.path(), &[("FILES_ENABLED", "true")]);
+        let admin = serving.sign_up("admin");
+        make_admin(&database, dir.path(), &admin);
+        serving.upload(&admin, r#""in use""#);
+        let unused = unused_content(dir.path());
+        set_rollout(&serving, &admin, SWEEP, &json!({ "everyone": true }));
+        wait_until("a pass is queued", || first(&database, SWEEPING).is_some());
+
+        first(&database, "ALTER TABLE features.rollouts RENAME TO away");
+        run_what_waits(&database);
+        let failed = "SELECT kind FROM jobs.jobs WHERE last_error IS NOT NULL AND lease IS NULL";
+        wait_until("a page fails", || first(&database, failed).is_some());
+        assert!(unused.exists());
+        first(&database, "ALTER TABLE features.away RENAME TO rollouts");
+        run_what_waits(&database);
+        wait_until("it is removed", || !unused.exists());
+        assert_eq!(contents(dir.path()), 1, "the file's stays");
+        let dead = "SELECT kind FROM jobs.dead_jobs";
+        assert_eq!(first(&database, dead), None);
     }
 
     /// Whoever turned the module off may have dropped its settings too.

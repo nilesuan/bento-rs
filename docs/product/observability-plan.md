@@ -22,7 +22,7 @@ This plan lists what Bento's code records, where it can send it, and what it lea
 4. **Do background jobs finish?** The `job <kind>` span, `jobs.try.duration` and the job events. When too few workers run, or none, `jobs.due.count` and `jobs.due.longest_wait`; and for the jobs that an admin has yet to deal with, `jobs.dead.count`.
 5. **Do uploads and downloads work?** The request signals for the files routes.
 6. **Do the dependencies answer?** Only indirectly: readiness, cache, flag and broker warnings, slow SQL. How full each database pool is: `db.client.connection.count`, against `db.client.connection.limit`.
-7. **How often is a feature asked for, and on, before its flag goes?** `features.checks`, by feature and answer, also of a caller who is then refused. Whether it is on for everyone, its rollout says (`GET /api/v1/features`).
+7. **How often is a feature asked for, and on, before its flag goes?** `features.checks`, by feature and answer, also of a caller who is then refused, and by the jobs that ask. Whether it is on for everyone, its rollout says (`GET /api/v1/features`).
 8. **Is telemetry arriving?** Nothing in Bento checks.
 9. **Does someone try what they may not?** `access.denials`, by action and kind of caller; `identity.attempts.refused`, by flow; and the events `a refresh token was used twice, …`, `an app's code was used twice, …`, `a sign-in was refused; …` and `a password change was refused; …`, each with its reason. None says who: the time, or the `request_id`, finds the request in the proxy's logs.
 
@@ -64,7 +64,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | `jobs.dead.count` | gauge, `{job}` | | how many dead jobs are kept, by each process, as `jobs.due.count`, and up to 100,000 | None | [backlogs.rs] |
 | `notifications.pending.count` | gauge, `{email}` | | how many emails in the outbox are neither sent nor given up on, whatever each waits for, by each process, as `jobs.due.count`, and up to 100,000 | None | [backlogs.rs] |
 | `notifications.pending.longest_wait` | gauge, `s` | | for how long the one of them that was queued first has waited, by each process; 0 when none waits. With more than 100,000, among those due the longest | None | [backlogs.rs] |
-| `features.checks` | counter, `{check}` | `feature_flag.key`, `feature_flag.result.variant` | each time a use case asks whether a feature is on, for its caller or, before anyone has signed in, for anyone at all, and gets an answer; not a check cut short, by its request's or its job's timeout or by a caller that leaves, nor a client that lists what is on for it | None | [features.rs] |
+| `features.checks` | counter, `{check}` | `feature_flag.key`, `feature_flag.result.variant` | each time a use case or a job asks whether a feature is on, for its caller or, before anyone has signed in, for anyone at all, and gets an answer; not one of work that waits in a queue while the rollout cannot be read, which has none; nor a check cut short, by its request's or its job's timeout or by a caller that leaves, nor a client that lists what is on for it | None | [features.rs] |
 | `identity.attempts.refused` | counter, `{attempt}` | `flow` | each attempt refused past a limit; not one that failed because the counts could not be had, which is a 500 | None | [attempts.rs] |
 | `access.denials` | counter, `{denial}` | `access.action`, `access.caller` | each time a use case asks for an action that no policy allows, or that one denies, once, whatever the caller is told: a 401, a 403, or the 404 of what someone else owns, or of what does not exist, about which it asks the same. Not while the policies cannot be read, which is a 500, nor what is refused without asking them, such as to a service account or an anonymous caller where a person is needed | None | [authorizer.rs] |
 
@@ -81,7 +81,7 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | `graphql.operation.type` | the operation's type; left out where the span is a `GraphQL Operation` | `query`, `mutation`, `subscription` | [GraphQL attributes]: Development |
 | `graphql.operation.name` | the name that the client gave the operation, if any | | [GraphQL attributes]: Development |
 | `feature_flag.key` | the feature, such as `orders:Reorder` | | [feature flag attributes]: Release Candidate |
-| `feature_flag.result.variant` | whether the feature was on for the caller: `off` too for a feature that no module declares, or whose rollout cannot be read, each of which a `WARN` says | `on`, `off` | [feature flag attributes]: Release Candidate |
+| `feature_flag.result.variant` | whether the feature was on for the caller: `off` too for a feature that no module declares, or, in a request, whose rollout cannot be read, each of which a `WARN` says | `on`, `off` | [feature flag attributes]: Release Candidate |
 | `db.client.connection.pool.name` | the pool, by the variable that names its URL, such as `DATABASE_URL`: the central one where several do, or else the first of them by the alphabet. Never anything of the URL | | [database attributes]: Development |
 | `db.client.connection.state` | whether something holds the connection, such as a transaction: `used`, too, for one that is being opened, which Postgres may not have taken yet, or closed | `used`, `idle` | [database attributes]: Development |
 | `db.system.name` | the kind of database that the pool connects to | `postgresql` | [database attributes]: Stable |
@@ -218,7 +218,9 @@ On stdout the spans are `request`, `operation` and `job`; `trace_id` is set only
 | WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that counts attempts was not checked: …`, once as `serve` and `work` start, where this server keeps the accounts and a limit on attempts is on | `cache` (its variable), `error` | [attempts.rs] |
 | WARN | `the identity module's cache server did not answer as this process started, so whether it runs the script that counts requests was not checked: …`, once as `serve` starts, once a limit on requests is on, unless an identity provider keeps the accounts | `cache` (its variable), `error` | [rate_limits.rs] |
 | WARN | `the feature's rollout cannot be read, …` | `feature`, `error` | [flags.rs] |
-| WARN | `a feature that no module declares is off; …`, each time a use case asks for it | `feature` | [flags.rs] |
+| WARN | `nothing can tell whether the feature is on, so work for it is queued, …`, as a use case queues work for a feature whose rollout cannot be read | `feature`, `error` | [kernel's features.rs] |
+| INFO | `the feature is off by the turn of this work, which is dropped`, as a job finds that the feature it was queued for is off | `feature` | [kernel's features.rs] |
+| WARN | `a feature that no module declares is off; …`, each time a use case or a job asks for it | `feature` | [flags.rs] |
 | INFO | `feature rollout set` | `feature`, `everyone`, `percent`, `users` (a count), `by` | [update_feature.rs] |
 | WARN | `slow statement: …` (sqlx, 1 second or more) | `summary`, `db.statement`, `elapsed_secs`, `slow_threshold` and others | sqlx defaults |
 | INFO | `idle connections of the pool gave no answer within 5 seconds, …`, from `serve`, at a pass, every 5 s, of those that it asks while nobody uses the pool, or takes while it opens others, as after Postgres restarts or fails over, or while the network to it carries nothing: within 10 s of it. They are closed, and the same pass opens others in their place, or logs that it cannot: the `WARN` below, or a line at `DEBUG` where the last `WARN` of that shortfall is less than a minute old ([ADR 0136](../adr/0136-keep-each-pools-connections-open.md)). sqlx logs nothing of them | `pool` (its variable), `closed` | [resources.rs] |
@@ -426,6 +428,7 @@ None is met: the gaps above remain, retention, volume and cost are Unknown, and 
 [sweep_unused_content.rs]: ../../modules/files/application/src/sweep_unused_content.rs
 [features.rs]: ../../framework/src/features.rs
 [flags.rs]: ../../modules/features/application/src/flags.rs
+[kernel's features.rs]: ../../shared/kernel/src/features.rs
 [update_feature.rs]: ../../modules/features/application/src/update_feature.rs
 [audit.rs]: ../../shared/kernel/src/audit.rs
 [authorization.rs]: ../../shared/kernel/src/authorization.rs

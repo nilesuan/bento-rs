@@ -8,6 +8,11 @@ use uuid::Uuid;
 pub struct FeatureView {
     pub name: String,
     pub description: String,
+    /// Its flag stays, where that of any other goes once it is on for
+    /// everyone.
+    pub lasting: bool,
+    /// It is on for everyone or for no one.
+    pub all_or_nothing: bool,
     pub rollout: RolloutView,
     /// When its rollout was last set. `None` if it never was: it is off.
     pub updated_at: Option<Timestamp>,
@@ -25,14 +30,18 @@ pub struct RolloutView {
 }
 
 impl FeatureView {
-    /// `feature` with its stored state; off if it has none.
+    /// `feature` with its stored state; off if it has none, or one that
+    /// counts for no one.
     pub(crate) fn new(feature: Feature, state: Option<&FeatureState>) -> Self {
+        let rollout = state
+            .map(|state| &state.rollout)
+            .filter(|rollout| rollout.includes_anyone(feature));
         Self {
             name: feature.name().to_owned(),
             description: feature.description().to_owned(),
-            rollout: state.map_or_else(RolloutView::default, |state| {
-                RolloutView::from(&state.rollout)
-            }),
+            lasting: feature.is_lasting(),
+            all_or_nothing: feature.is_all_or_nothing(),
+            rollout: rollout.map_or_else(RolloutView::default, RolloutView::from),
             updated_at: state.map(|state| state.updated_at),
             updated_by: state.and_then(|state| state.updated_by),
         }

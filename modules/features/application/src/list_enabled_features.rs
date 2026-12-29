@@ -44,7 +44,7 @@ impl ListEnabledFeatures {
             .iter()
             .filter(|feature| {
                 states.iter().any(|state| {
-                    state.name == feature.name() && state.rollout.includes(feature.name(), actor)
+                    state.name == feature.name() && state.rollout.includes(**feature, actor)
                 })
             })
             .map(|feature| feature.name().to_owned())
@@ -60,7 +60,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::testing::{REORDER, THUMBNAILS, catalog, set};
+    use crate::testing::{REORDER, SLACK, THUMBNAILS, catalog, set};
 
     fn list(authorizer: &Arc<FakeAuthorizer>, store: &InMemoryFeatureStore) -> ListEnabledFeatures {
         ListEnabledFeatures::new(authorizer.clone(), Arc::new(store.clone()), catalog())
@@ -83,6 +83,8 @@ mod tests {
         )
         .await;
         set(&store, "orders:Retired", Rollout::new(true, 0, []).unwrap()).await;
+        // On for everyone or for no one, whatever was set before it said so.
+        set(&store, SLACK.name(), Rollout::new(false, 0, [ada]).unwrap()).await;
         let authorizer = Arc::new(FakeAuthorizer::allow_all());
         let list = list(&authorizer, &store);
 

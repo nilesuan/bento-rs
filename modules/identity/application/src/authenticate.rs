@@ -369,6 +369,10 @@ mod tests {
         async fn is_on_for_anyone(&self, feature: Feature) -> bool {
             unreachable!("{feature} was asked for")
         }
+
+        async fn check(&self, _: &Actor, feature: Feature) -> Result<bool, AppError> {
+            unreachable!("{feature} was asked for")
+        }
     }
 
     #[tokio::test]

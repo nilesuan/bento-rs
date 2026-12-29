@@ -409,14 +409,16 @@ What not every project uses is off until someone turns it on, at one of two leve
 
 ## Feature flags
 
-A feature is behaviour that is merged but released only to the callers an admin chooses. Every feature is off until an admin turns it on ([ADR 0013](adr/0013-feature-flags.md)).
+A feature is behaviour that an admin turns on while the server runs: a new one, released to the callers that they choose, or an optional part of a module, which not every project wants. Every feature is off until an admin turns it on ([ADR 0013](adr/0013-feature-flags.md), [ADR 0171](adr/0171-keep-the-flag-of-an-optional-part.md)).
 
+- **An optional part of a module gets one**: the module works without it, and it sends something to another service, opens another way in, or is new. **A basic gets none**: what the module cannot do without, or what keeps accounts and data safe, such as signing in, resetting a password, roles or erasing a user. A flag that cannot be read counts as off, and that must lock nobody out and leave nobody less safe. To keep a basic from some people, take away the policy that allows it ([guide](guides/change-the-default-policies.md)).
 - **Modules declare their features** in `domain/src/features.rs`. A `kernel::Feature` has a name, `<module>:<PascalCase>` like `orders:Reorder`, and a description of what turning it on changes. `Program::feature_catalog()` collects the `FEATURES` that each module's `Manifest` gives, and the server does not start if two share a name or one is malformed.
 - **Use cases ask** `kernel::FeatureFlags`, which `framework` gives to every module (`host.features`): `features.require(actor, REORDER)` first, or `features.is_on(actor, REORDER)` to change only part of what a use case does. A step that comes before its caller has signed in, such as the page where they do, asks `features.require_for_anyone(…)`, which succeeds while the feature is on for anyone at all; the step that then learns who they are asks for them. Modules depend on the kernel's port, never on the features module.
 - **A feature that is off does not exist** for that caller. A use case behind it answers `feature.unavailable` (404) before it authorizes, so the caller learns nothing about the use case or about the data it would touch.
-- **Off is the answer whenever there is doubt.** A feature is off when its rollout was never set, when no module declares it, and when its rollout cannot be read; that error is logged, and the request goes on without the feature. Nothing in code turns a feature on.
+- **Off is the answer whenever there is doubt.** A feature is off when its rollout was never set, when no module declares it, and when its rollout cannot be read; that error is logged, and the request goes on without the feature. Only [work that waits in a queue](#work-that-waits-in-a-queue) can wait for the answer too. Nothing in code turns a feature on.
 - **Flags are not permissions.** A policy says who may do something; a feature says whether it is released. A use case behind a feature still authorizes.
-- **Features are temporary**, but for one that is there to stop a part of the server while it runs. `identity:ConnectedApps` is, and says so where it is declared ([ADR 0165](adr/0165-let-people-connect-apps-on-a-page-of-this-server.md)), and so is `files:SweepUnusedContent` ([ADR 0190](adr/0190-count-the-whole-store-before-the-sweep-removes-anything.md)). Once any other is on for everyone and has proved itself, delete it and its checks. The metric `features.checks` says how often each is asked for, and how often it is on ([Telemetry](#telemetry)). Never declare its name again: its stored rollout would come back with it.
+- **Most features are temporary.** Once one is on for everyone and has proved itself, delete it and its checks. The metric `features.checks` says how often each is asked for, and how often it is on ([Telemetry](#telemetry)). Never declare its name again: its stored rollout would come back with it.
+- **One that is declared `.lasting()` stays**, for as long as its part does, since some projects never want that part, or since an admin must be able to stop it at once. Two do: `identity:ConnectedApps` ([ADR 0165](adr/0165-let-people-connect-apps-on-a-page-of-this-server.md)) and `files:SweepUnusedContent` ([ADR 0190](adr/0190-count-the-whole-store-before-the-sweep-removes-anything.md)). The list of features says so, as `lasting`.
 
 ### Rollouts
 
@@ -429,12 +431,25 @@ A rollout says who a feature is on for: any caller that one of its parts include
 | `users` | these signed-in users, at most 1000 |
 
 - **A user's place in the percentage is fixed:** the first 8 bytes of the SHA-256 of `<feature>/<user id>`, as a number, modulo 100. Raising the share only adds users, and each feature picks its own share of them. Callers who are not signed in, service accounts and the system are in only through `everyone`.
-- **Admins set rollouts at run time**, with `PUT /api/v1/features/{name}` or the `updateFeature` mutation (`features:UpdateFeature`). A rollout replaces the one before, and `{}` turns the feature off. Checks read `features.rollouts` from the writer, so a change applies from the next request. Each rollout records when it was set and by whom, and each change is logged.
+- **A feature that is declared `.all_or_nothing()` takes only `everyone`**, since the server itself does the work, as the sweep of files does: at 100 percent it would look on, and do nothing. `percent` and `users` are refused for it with `features.all_or_nothing` (422), and nothing changes. A rollout to some users from before the module said so counts as off, and shows as off. The list says which features these are, as `allOrNothing`.
+- **Admins set rollouts at run time**, with `PUT /api/v1/features/{name}` or the `updateFeature` mutation (`features:UpdateFeature`). A rollout replaces the one before, and `{}` turns the feature off. Checks read `features.rollouts` from the writer, so a change applies from the next request, and the next job, on every instance. Each rollout records when it was set and by whom, and each change is logged.
 - **An operator or a script sets one from a shell**, with no token, and with no instance that serves: `bento set-rollout orders:Reorder '{"percent": 10}'` takes the same JSON, calls the same use case as the system, and prints the feature as the API answers it ([ADR 0128](adr/0128-set-a-rollout-from-the-command-line-never-from-configuration.md)). No setting turns a feature on or off.
 - **A change can be refused once the rollout it was decided on has changed** ([ADR 0083](adr/0083-refuse-a-rollout-change-made-from-a-stale-read.md)). Each answer about a feature gives its rollout's `version`, the time it was set, to the microsecond, as opaque text. A change that sends it back as `expectedVersion` is saved only while the rollout is still at that version: once another admin, or the erasure of a deleted user, has set it since, it answers 409 `features.changed_concurrently` and changes nothing, so that it undoes neither. The client reads the feature again and decides again. A change without `expectedVersion` replaces whatever is set.
 - **Clients ask what is on for them**, with `GET /api/v1/features/enabled` or `enabledFeatures`, to show or hide what the server would refuse anyway. Every caller may ask (`FeaturesSelfService`, attached to `authenticated`, `service` and `anonymous`). When the rollouts cannot be read, this answers an error rather than an empty list, so that a client can keep what it had.
 
 The port follows the model of [OpenFeature](https://openfeature.dev), the open standard for feature flags: a flag is evaluated for a caller, and any failure gives the default, which here is always off. A provider such as LaunchDarkly, Unleash or flagd can implement `kernel::FeatureFlags` in place of the features module, with no change to the use cases.
+
+### Work that waits in a queue
+
+A [job](#background-jobs) may run long after the request that queued it, and an admin may turn its feature off meanwhile. So the work asks twice, for the same caller: the system, for a feature that is all or nothing, or else the person whom the work is for.
+
+| The feature | As the work is queued: `may_be_on` | At its turn: `still_on` |
+| --- | --- | --- |
+| Is on | It is queued | It is done |
+| Is off | It is not, and the rest of the request goes on | It is dropped: the job ends well, and the log says so. Turning the feature on again does not bring it back |
+| Cannot be read | It is queued, and the log warns | The job fails, and is tried again as after any other fault. After its last try it is a dead job, for an admin |
+
+Both are built on `check`, which answers as `is_on` does, but fails when it cannot tell. The [guide](guides/run-work-in-the-background.md#work-behind-a-feature) has the code.
 
 ## Notifications
 

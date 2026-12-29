@@ -105,7 +105,7 @@ The command added billing to each of these too. Add a module that you write by h
 These are for you to add, in `server/src/billing.rs`, if billing needs them:
 
 - **Another module**: implement billing's port in a bridge, with that module's contract, as `UsersCustomerDirectory` does for orders with `host.users`, and give it to `BillingUseCases::new`. `host.notifier` queues an email in the same way ([guide](send-email.md)), and `host.contract::<dyn …>()?` is what another module of the project's offers (step 8).
-- **Features**: `.features(billing_domain::features::FEATURES)` in the manifest, and `host.features` for `BillingUseCases::new`, as orders gets it.
+- **Features**: `.features(billing_domain::features::FEATURES)` in the manifest, and `host.features` for `BillingUseCases::new`, as orders gets it. An optional part gets one, a basic does not ([which is which](../architecture.md#feature-flags)).
 - **Background jobs**: `.jobs(billing_domain::jobs::JOBS)` in the manifest, `host.jobs` for `BillingUseCases::new`, and `.job_handlers(use_cases.job_handlers())` on the parts ([guide](run-work-in-the-background.md)).
 - **Records of changes** (step 7): its `ChangeLog`, from the same adapter as the repository, as in orders' file, for `BillingUseCases::new`, and `.change_records(use_cases.change_records())` on the parts.
 - **Deleting rows that pile up** with use and stop being needed: `.sweep("invoice drafts", use_cases.sweep_drafts())` on the parts, whose use case implements `kernel::Sweep` ([retention](../conventions.md#retention)).

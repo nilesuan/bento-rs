@@ -4,6 +4,7 @@
 - Date: 2026-12-29
 - Amends [0011](0011-file-storage.md), [0039](0039-delete-rows-past-their-retention-period.md) and [0042](0042-erase-a-user-in-every-module.md): the blob store lists what it holds, and a daily sweep removes, once an admin turns it on, the contents that no file record names, a day after they were stored
 - Amended by [0170](0170-turn-apis-and-modules-on-with-switches.md): while the files module is off, no pass is queued, and one that was queued before only counts
+- Amended by [0171](0171-keep-the-flag-of-an-optional-part.md): the feature `files:SweepUnusedContent` takes no rollout but to everyone, and a page that cannot tell whether it is on is tried again, where it went on and removed nothing
 - Amended by [0190](0190-count-the-whole-store-before-the-sweep-removes-anything.md): a pass counts the whole store first, and a second pass removes, no more than the count found, only where the files database names at least as many of the store's contents as it does not, where this record removed as it went once a pass had found a record, and stopped at 1,000 unused contents with no record. The feature stays once it is on for everyone
 
 ## Context

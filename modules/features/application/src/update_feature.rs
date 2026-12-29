@@ -26,10 +26,11 @@ pub struct UpdateFeatureInput {
 }
 
 /// Sets who a feature is on for, replacing what it was: an empty input
-/// turns it off for everyone. Needs `features:UpdateFeature` on
-/// `urn:bento::features:feature/<name>`. It applies from the next request.
-/// A record of who set it, and when, is saved with it (ADR 0049), and
-/// logged.
+/// turns it off for everyone. One that is on for everyone or for no one
+/// takes nothing in between (`Feature::all_or_nothing`). Needs
+/// `features:UpdateFeature` on `urn:bento::features:feature/<name>`. It
+/// applies from the next request. A record of who set it, and when, is saved
+/// with it (ADR 0049), and logged.
 ///
 /// Given `expected_updated_at`, when the rollout that the caller read was
 /// set, it fails with `features.changed_concurrently` (409), and changes
@@ -74,10 +75,12 @@ impl UpdateFeature {
             .catalog
             .find(name)
             .ok_or(FeatureError::UnknownFeature)?;
+        let rollout = Rollout::new(input.everyone, input.percent, input.users)?;
+        rollout.check_for(feature)?;
         let now = self.clock.now();
         let state = FeatureState {
             name: feature.name().to_owned(),
-            rollout: Rollout::new(input.everyone, input.percent, input.users)?,
+            rollout,
             updated_at: now,
             updated_by: actor.principal_id(),
         };
@@ -110,7 +113,7 @@ mod tests {
     use super::*;
     use crate::{
         RemoveFromRollouts, RolloutView,
-        testing::{REORDER, catalog, clock, set},
+        testing::{REORDER, SLACK, catalog, clock, set},
     };
 
     /// The records of changes in `store`, the newest first.
@@ -231,7 +234,7 @@ mod tests {
         assert_eq!(view.rollout, RolloutView::default());
         assert_eq!(view.updated_by, None, "the system has no id");
         let stored = store.find(REORDER.name()).await.unwrap().unwrap();
-        assert!(stored.rollout.is_off());
+        assert_eq!(stored.rollout, Rollout::off());
         let by: Vec<Author> = records(&store)
             .await
             .into_iter()
@@ -270,6 +273,38 @@ mod tests {
         assert_eq!(percent.code(), "features.invalid_percent");
         assert!(FeatureStore::list(&store).await.unwrap().is_empty());
         assert!(records(&store).await.is_empty(), "nothing was set");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_rollout_to_some_users_for_a_feature_that_is_all_or_nothing() {
+        let store = InMemoryFeatureStore::default();
+        let update = update(&Arc::new(FakeAuthorizer::allow_all()), &store);
+        let everyone = UpdateFeatureInput {
+            everyone: true,
+            ..UpdateFeatureInput::default()
+        };
+        update
+            .execute(&Actor::system(), SLACK.name(), everyone.clone())
+            .await
+            .unwrap();
+        let set = store.find(SLACK.name()).await.unwrap();
+
+        for some in [
+            UpdateFeatureInput {
+                percent: 100,
+                ..UpdateFeatureInput::default()
+            },
+            UpdateFeatureInput {
+                users: vec![Uuid::now_v7()],
+                ..everyone
+            },
+        ] {
+            let refused = update.execute(&Actor::system(), SLACK.name(), some).await;
+            assert_eq!(refused.unwrap_err().code(), "features.all_or_nothing");
+        }
+
+        assert_eq!(store.find(SLACK.name()).await.unwrap(), set);
+        assert_eq!(records(&store).await.len(), 1, "of turning it on");
     }
 
     #[tokio::test]

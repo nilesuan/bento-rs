@@ -176,6 +176,10 @@ impl FeatureFlags for FeaturesOff {
     async fn is_on_for_anyone(&self, _: Feature) -> bool {
         false
     }
+
+    async fn check(&self, _: &Actor, _: Feature) -> Result<bool, AppError> {
+        Ok(false)
+    }
 }
 
 /// Stands in for what would erase a deleted user's data in a module that is
@@ -241,6 +245,17 @@ mod tests {
         async fn build(&self, _: Host) -> anyhow::Result<Parts<NoFields, NoFields>> {
             Ok(Parts::new(OpenApiRouter::new(), NoFields(), NoFields()))
         }
+    }
+
+    /// The jobs that it left still run, and ask for them.
+    #[tokio::test]
+    async fn the_features_of_a_module_that_is_off_are_off() {
+        let sweep = files_domain::features::SWEEP_UNUSED_CONTENT;
+        let system = Actor::system();
+
+        assert!(!FeaturesOff.is_on(&system, sweep).await);
+        assert!(!FeaturesOff.is_on_for_anyone(sweep).await);
+        assert!(!FeaturesOff.check(&system, sweep).await.unwrap());
     }
 
     /// Nothing answers at the database, so none of them asks it.
