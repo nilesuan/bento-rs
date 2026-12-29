@@ -14,7 +14,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
     response::Response,
 };
-use files_domain::{BlobKey, BlobStore, Content, Pieces};
+use files_domain::{BlobKey, BlobStore, Content, Pieces, StoredBlob};
 use files_infrastructure::InMemoryBlobStore;
 use framework::{
     App, Authentication, ClientIp, Health, InMemory, Modules, RequestCounters, RequestLimits,
@@ -195,6 +195,10 @@ impl BlobStore for CountedBlobs {
 
     async fn delete(&self, key: &BlobKey) -> Result<(), AppError> {
         self.memory.delete(key).await
+    }
+
+    async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<StoredBlob>, AppError> {
+        self.memory.list(after, limit).await
     }
 }
 

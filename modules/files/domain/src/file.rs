@@ -163,8 +163,9 @@ fn is_token(value: &str) -> bool {
 /// 1 to 200 characters out of `a-z`, `0-9`, `.`, `_` and `-`, starting with
 /// a letter or a digit. Every store can keep such a key as it is: as a file
 /// name on any filesystem, including those that ignore case, and as an S3
-/// key. Two different keys never name the same content.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// key. Two different keys never name the same content. Keys sort by their
+/// bytes, as S3 lists them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlobKey(String);
 
 impl BlobKey {

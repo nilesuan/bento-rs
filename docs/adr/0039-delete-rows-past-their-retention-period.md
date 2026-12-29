@@ -6,6 +6,7 @@
 - Amended by [0042](0042-erase-a-user-in-every-module.md): the sweep passes over a dead `users:EraseUserData` or `files:EraseOwnerFiles` job, which is all that is left to finish an erasure: it waits for an admin however long that takes
 - Amended by [0094](0094-let-only-the-latest-last-pass-erase-and-make-no-account-under-an-id-being-erased.md): the sweep deletes the users module's records of erasures that ended long enough ago that their ids are no longer refused, and passes over a dead `files:EraseOwnerFilesUntil` job too
 - Amended by [0103](0103-send-email-through-jobs.md): beside its hourly sweep, the sweeper has a job queued, every minute, for each email that is overdue
+- Amended by [0164](0164-sweep-the-contents-that-no-file-record-names.md): the content that a dead `files:DeleteContent` job leaves in the store no longer stays for good once its job is deleted: the daily sweep of the contents that no record names removes it, once an admin turns it on. The sweeper also queues that sweep's daily pass
 - Amended by [0165](0165-let-people-connect-apps-on-a-page-of-this-server.md): what is known of a connected app is deleted once the last of its tokens expired `AUTH_TOKEN_RETENTION_DAYS` ago
 
 ## Context

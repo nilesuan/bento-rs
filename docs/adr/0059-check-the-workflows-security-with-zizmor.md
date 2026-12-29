@@ -5,6 +5,7 @@
 - Amended by [0073](0073-pin-dtolnay-rust-toolchain-by-commit-in-every-job.md): `.github/zizmor.yml` holds every action to a full commit, `dtolnay/rust-toolchain` included
 - Amended by [0075](0075-check-that-workflows-pin-what-they-run.md): `cargo test` refuses a `docker://` image named by a version tag without its digest, which this job passes, so that no longer rests on review
 - Amended by [0141](0141-let-no-pull-request-choose-its-checks-or-get-a-token.md): the checkout of `claude.yml` keeps no token on disk either
+- Amended by [0210](0210-report-the-checks-of-a-push-on-a-forks-pull-request.md): the two calls of `fork.yml` ignore `self-repository` too, for the reason that those of `ci.yml` do
 
 ## Context
 

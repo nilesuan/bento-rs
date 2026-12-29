@@ -1,0 +1,353 @@
+//! What a pull request from a fork gets. No push starts `commit.yml` and
+//! `secrets.yml` for it, and `main` requires their checks. So `fork.yml` calls
+//! both, and reports how each of their jobs ended under the job's own name
+//! ([ADR 0210](../../docs/adr/0210-report-the-checks-of-a-push-on-a-forks-pull-request.md)).
+//!
+//! These tests hold its list to the jobs of the two workflows, run the script
+//! that reports as GitHub does, and see that nothing that is skipped, as all of
+//! it is for a branch of this repository, has the name of a check that `main`
+//! requires: a skipped check counts as passed.
+#![cfg(unix)]
+// These are tests: a panic in one, or in a helper of one, fails that
+// test, as it should (ADR 0063).
+#![allow(clippy::indexing_slicing, clippy::panic, clippy::string_slice)]
+
+mod workflows;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    process::{Command, Output},
+};
+
+use workflows::{block, entry, indentation, workflows};
+
+/// The workflow for a fork's pull request.
+const FORK: &str = "fork.yml";
+
+/// The workflow that checks each push to `main`. It calls each one whose jobs
+/// `main` requires as checks.
+const MAIN: &str = "ci.yml";
+
+/// Whether the pull request is a fork's, for the jobs that call the others.
+const FROM_A_FORK: &str = "github.event.pull_request.head.repo.full_name != github.repository";
+
+/// When the job that reports runs: however the two calls ended, but for a
+/// branch of this repository, where they are skipped, and not once someone has
+/// stopped the run.
+const REPORTS: &str = "${{ !cancelled() && needs.commit.result != 'skipped' }}";
+
+/// The only `if:` of a job that `fork.yml` reports. Skipped, the job counts as
+/// passed, so it is skipped for this reason alone: there is nothing to check.
+const SOMETHING_TO_CHECK: &str = "needs.changes.outputs.packages != ''";
+
+/// A job of a workflow, as it is written.
+struct Job {
+    id: String,
+    /// Its own keys, with what stands beside each.
+    keys: BTreeMap<String, String>,
+    text: String,
+}
+
+impl Job {
+    /// Its name, as written, which is also that of its check: its id without
+    /// one.
+    fn name(&self) -> &str {
+        self.keys.get("name").unwrap_or(&self.id)
+    }
+
+    /// What it calls, if it calls a workflow of this repository.
+    fn calls(&self) -> Option<&str> {
+        let path = self.keys.get("uses")?.split(" #").next()?;
+        path.strip_prefix("./.github/workflows/")
+    }
+
+    /// The lines below its line that starts with `key`.
+    fn below(&self, key: &str) -> String {
+        let lines: Vec<&str> = self.text.lines().collect();
+        let mut starts = (0..lines.len()).filter(|&at| lines[at].trim() == key);
+        let at = starts.next().unwrap_or_else(|| panic!("no `{key}`"));
+        assert_eq!(starts.next(), None, "a second `{key}`");
+        block(&lines, at)
+    }
+}
+
+/// The jobs of the workflow `text`.
+fn jobs(text: &str) -> Vec<Job> {
+    let mut found: Vec<Job> = Vec::new();
+    for line in text.lines().skip_while(|line| *line != "jobs:").skip(1) {
+        let key = entry(line);
+        if let Some((2, id, _)) = key {
+            found.push(Job {
+                id: id.to_owned(),
+                keys: BTreeMap::new(),
+                text: String::new(),
+            });
+        } else if let Some(job) = found.last_mut() {
+            if let Some((4, key, _)) = key {
+                // As it is written, quotes and all.
+                let value = line.split_once(':').map_or("", |(_, value)| value.trim());
+                job.keys.insert(key.to_owned(), value.to_owned());
+            }
+            job.text.push_str(line);
+            job.text.push('\n');
+        }
+    }
+    found
+}
+
+/// The jobs of `fork.yml`: the calls, by their ids, and the one that reports.
+/// A project that takes no pull request from a fork may do without it.
+fn fork() -> Option<(BTreeMap<String, Job>, Job)> {
+    let text = workflows().remove(FORK)?;
+    let (mut calls, mut others) = (BTreeMap::new(), Vec::new());
+    for job in jobs(&text) {
+        if job.calls().is_some() {
+            calls.insert(job.id.clone(), job);
+        } else {
+            others.push(job);
+        }
+    }
+    let reports = others.pop().expect("the job that reports");
+    assert!(others.is_empty(), "{FORK}: a second job with steps");
+    Some((calls, reports))
+}
+
+/// The jobs of the workflow that `call` calls.
+fn called(call: &Job) -> Vec<Job> {
+    let name = call.calls().expect("a call");
+    let text = workflows().remove(name).unwrap_or_else(|| panic!("{name}"));
+    jobs(&text)
+}
+
+/// Each check that `main` requires has the name of a job of a workflow that
+/// `ci.yml` calls: the workflow of each such name. A job of `ci.yml`'s own, as
+/// a project may add, runs on no pull request, so `main` can't require it.
+fn required() -> BTreeMap<String, String> {
+    let workflows = workflows();
+    let main = workflows.get(MAIN).map(|text| jobs(text));
+    main.unwrap_or_default()
+        .iter()
+        .filter_map(Job::calls)
+        .flat_map(|name| {
+            jobs(&workflows[name])
+                .into_iter()
+                .map(|job| (job.name().to_owned(), name.to_owned()))
+        })
+        .collect()
+}
+
+#[test]
+fn each_check_of_a_push_is_reported_for_a_fork() {
+    let Some((calls, reports)) = fork() else {
+        return;
+    };
+    let listed = reports.below("include:");
+    let listed: BTreeSet<[String; 3]> = listed
+        .lines()
+        .map(|line| {
+            line.strip_prefix("- { check: ")
+                .and_then(|line| line.strip_suffix(" }"))
+                .and_then(|line| {
+                    let (check, line) = line.split_once(", call: ")?;
+                    let (call, job) = line.split_once(", job: ")?;
+                    Some([check, call, job].map(ToOwned::to_owned))
+                })
+                .unwrap_or_else(|| panic!("{FORK}: this test does not read `{line}`"))
+        })
+        .collect();
+    let expected: BTreeSet<[String; 3]> = calls
+        .iter()
+        .flat_map(|(call, workflow)| {
+            called(workflow)
+                .into_iter()
+                .map(|job| [job.name().to_owned(), call.clone(), job.id])
+        })
+        .collect();
+    assert_eq!(
+        listed, expected,
+        "{FORK} must list each job of the workflows that it calls, with its name, which `main` \
+         requires (ADR 0210)."
+    );
+}
+
+/// The workflows that a push starts are those that `fork.yml` has to call.
+#[test]
+fn each_workflow_of_a_push_is_called_for_a_fork() {
+    let Some((calls, _)) = fork() else { return };
+    let called: BTreeSet<&str> = calls.values().filter_map(Job::calls).collect();
+    let workflows = workflows();
+    let required = required();
+    let pushed: BTreeSet<&str> = required
+        .values()
+        .map(String::as_str)
+        .filter(|name| workflows[*name].contains("\n  push:\n    branches-ignore: [main]\n"))
+        .collect();
+    assert_eq!(called, pushed);
+}
+
+/// What `fork.yml` reads of a job is its result. It is `success` where the job
+/// may fail, `continue-on-error`, and one for all the checks of a matrix. A job
+/// that is skipped for any other reason than having nothing to check would
+/// pass here. And one that asks for more than the workflow's token would stop
+/// the whole run, since a fork's can only read.
+#[test]
+fn the_result_of_each_job_says_what_its_check_says() {
+    let Some((calls, _)) = fork() else { return };
+    for call in calls.values() {
+        let workflow = call.calls().expect("a call");
+        let text = &workflows()[workflow];
+        assert!(
+            text.contains("\n    outputs:\n      jobs:\n")
+                && text.contains("\n        value: ${{ toJSON(jobs) }}\n"),
+            "{workflow} must give {FORK} its jobs' results, as the output `jobs` (ADR 0210)."
+        );
+        for job in called(call) {
+            for (key, value) in &job.keys {
+                let known = match key.as_str() {
+                    "env" | "name" | "needs" | "outputs" | "runs-on" | "steps"
+                    | "timeout-minutes" => true,
+                    "if" => value == SOMETHING_TO_CHECK,
+                    _ => false,
+                };
+                assert!(
+                    known,
+                    "{workflow}: {}: `{key}: {value}`: {FORK} reports the job's result. See that \
+                     it still says what the job's own check says, then add it here (ADR 0210).",
+                    job.id
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_branch_of_this_repository_gets_no_second_check() {
+    let Some((calls, reports)) = fork() else {
+        return;
+    };
+    for (id, call) in &calls {
+        assert_eq!(call.keys["if"], FROM_A_FORK, "{id}");
+    }
+    let names: Vec<&str> = calls.values().map(Job::name).collect();
+    assert_eq!(names, ["Commit checks", "Secret checks"]);
+    assert_eq!(reports.keys["if"], REPORTS);
+    let needs = calls.keys().map(String::as_str).collect::<Vec<_>>();
+    assert_eq!(reports.keys["needs"], format!("[{}]", needs.join(", ")));
+    // While it is skipped, GitHub shows the expression itself: `matrix.check`.
+    assert_eq!(reports.name(), "${{ matrix.check }}");
+}
+
+/// A push that replaces the commits of a pull request leaves them public, so
+/// each push's scan for secrets reads its commits to the end (ADR 0061).
+#[test]
+fn no_push_stops_a_scan_for_secrets() {
+    let Some((calls, _)) = fork() else { return };
+    let stopped = calls
+        .iter()
+        .filter(|(_, call)| call.keys.contains_key("concurrency"))
+        .map(|(id, _)| id.as_str());
+    assert!(stopped.eq(["commit"]), "only the commit checks may be");
+    let text = &workflows()[FORK];
+    assert!(!text.contains("\nconcurrency:"), "{FORK} stops as a whole");
+}
+
+/// The ruleset of `main` knows a check by its name alone, and takes a skipped
+/// one for one that passed.
+#[test]
+fn each_required_check_has_the_name_of_one_job() {
+    let mut named: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (workflow, text) in workflows() {
+        for job in jobs(&text) {
+            let jobs = named.entry(job.name().to_owned()).or_default();
+            jobs.push(format!("{} of {workflow}", job.id));
+        }
+    }
+    for name in required().keys() {
+        let jobs = &named[name];
+        assert_eq!(
+            jobs.len(),
+            1,
+            "{jobs:?} all have the name `{name}`. `main` requires that check by its name alone, \
+             so one of them could stand in for another that failed: give each a name of its own \
+             (ADR 0045)."
+        );
+    }
+}
+
+/// What it says decides whether a pull request may merge.
+#[test]
+fn the_job_that_reports_runs_nothing_but_its_script() {
+    let Some((_, reports)) = fork() else { return };
+    let keys: Vec<&str> = reports.keys.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        ["if", "name", "needs", "runs-on", "steps", "strategy"]
+    );
+    let steps = reports.below("steps:");
+    let started = steps.lines().filter(|line| indentation(line) == 0);
+    assert_eq!(started.count(), 1, "one step");
+    assert!(!steps.contains("uses:"), "{steps}");
+}
+
+/// Runs the script of the job that reports, for a job that ended as `result`.
+fn report(reports: &Job, result: &str) -> Output {
+    // The names of the two calls, below which their jobs show.
+    const CALLS: &str = "${{ matrix.call == 'commit' && 'Commit checks' || 'Secret checks' }}";
+    let env: BTreeMap<String, String> = reports
+        .below("env:")
+        .lines()
+        .filter_map(entry)
+        .map(|(_, name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    let job = format!("{CALLS} / ${{{{ matrix.check }}}}");
+    let expected = [
+        ("CHECK", "${{ matrix.check }}"),
+        ("JOB", job.as_str()),
+        (
+            "RESULT",
+            "${{ fromJSON(needs[matrix.call].outputs.jobs || '{}')[matrix.job].result }}",
+        ),
+    ];
+    assert!(
+        env.iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .eq(expected),
+        "{env:?}"
+    );
+    Command::new("bash")
+        .args(["-e", "-c", &reports.below("run: |")])
+        .env("CHECK", "Format and lint")
+        .env("JOB", "Commit checks / Format and lint")
+        .env("RESULT", result)
+        .output()
+        .expect("bash runs")
+}
+
+#[test]
+fn a_job_that_passed_or_had_nothing_to_check_is_reported_as_passed() {
+    let Some((_, reports)) = fork() else { return };
+    for result in ["success", "skipped"] {
+        let output = report(&reports, result);
+        assert!(output.status.success(), "{result}: {output:?}");
+        let says = String::from_utf8_lossy(&output.stdout);
+        assert!(says.contains("Format and lint"), "{result}: {says}");
+        assert!(!says.contains("::error::"), "{result}: {says}");
+    }
+}
+
+/// One that gave no result never ran, or `fork.yml` knows it by another id.
+#[test]
+fn a_job_that_ended_otherwise_is_reported_as_failed() {
+    let Some((_, reports)) = fork() else { return };
+    for result in ["failure", "cancelled", "", "neutral"] {
+        let output = report(&reports, result);
+        assert!(!output.status.success(), "{result}: {output:?}");
+        let says = String::from_utf8_lossy(&output.stdout);
+        assert!(says.starts_with("::error::"), "{result}: {says}");
+        assert!(
+            says.contains("\"Commit checks / Format and lint\""),
+            "{result}: it must say where the log is: {says}"
+        );
+        assert_eq!(says.contains("was stopped"), result == "cancelled");
+    }
+}
