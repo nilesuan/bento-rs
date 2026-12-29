@@ -671,10 +671,13 @@ fn a_change_to_a_project_affects_its_own_xtask() {
 /// What the project's `Cargo.lock` says of the packages of Bento's that it
 /// takes from outside, of `version`, and of the copies that it has of others.
 fn lockfile(version: &str, copies: &[(&str, &str)]) -> String {
-    let source = format!(
-        "git+{}?tag=v{version}#0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
-        env!("CARGO_PKG_REPOSITORY")
-    );
+    let release = format!("?tag=v{version}#0a1b2c3d4e5f60718293a4b5c6d7e8f901234567");
+    lockfile_at(&release, version, copies)
+}
+
+/// The same, where the packages are those `at` a commit of the repository.
+fn lockfile_at(at: &str, version: &str, copies: &[(&str, &str)]) -> String {
+    let source = format!("git+{}{at}", env!("CARGO_PKG_REPOSITORY"));
     let outside = NAMED.map(|(_, package, _)| {
         format!(
             "[[package]]\nname = \"{package}\"\nversion = \"{version}\"\n\
@@ -721,23 +724,34 @@ impl Project {
         outside
     }
 
-    /// Commits all that the project has, on `main`.
     fn commit(&self) {
-        let steps: [&[&str]; 4] = [
-            &["init", "--quiet", "--initial-branch=main"],
-            &["add", "--all"],
-            &["config", "commit.gpgsign", "false"],
-            &["commit", "--quiet", "--message", "As it is"],
-        ];
-        for step in steps {
-            let done = checks::git_command(self.path())
-                .args(["-c", "user.name=A", "-c", "user.email=a@example.com"])
-                .args(step)
-                .output()
-                .expect("git runs");
-            assert!(done.status.success(), "{step:?}: {done:#?}");
-        }
+        commit(self.path());
     }
+}
+
+/// What git says to `words` in `folder`.
+fn git(folder: &Path, words: &[&str]) -> String {
+    let said = checks::git_command(folder)
+        .args(["-c", "user.name=A", "-c", "user.email=a@example.com"])
+        .args(words)
+        .output()
+        .expect("git runs");
+    assert!(said.status.success(), "{words:?}: {said:#?}");
+    String::from_utf8_lossy(&said.stdout).trim().to_owned()
+}
+
+/// Commits all that `folder` has, on `main`, and returns the commit.
+fn commit(folder: &Path) -> String {
+    let steps: [&[&str]; 4] = [
+        &["init", "--quiet", "--initial-branch=main"],
+        &["add", "--all"],
+        &["config", "commit.gpgsign", "false"],
+        &["commit", "--quiet", "--message", "As it is"],
+    ];
+    for step in steps {
+        git(folder, step);
+    }
+    git(folder, &["rev-parse", "HEAD"])
 }
 
 /// The patch after this release, `RELEASE`, which these checks fit too.
@@ -780,6 +794,48 @@ fn a_patch_fails_the_checks_only_if_it_asks_for_something_that_nobody_was_shown(
     );
     project.write("Cargo.toml", &shown);
     assert_eq!(project.violations(), [""; 0]);
+}
+
+/// The versions of two commits are the same. Which of them is older, only the
+/// history says that Cargo keeps with the framework.
+#[test]
+fn a_project_does_not_go_back_to_an_older_commit() {
+    let Some(project) = Project::without_the_example() else {
+        return;
+    };
+    let framework = project.takes_a_framework_with(&section("Unreleased", "0.4.0", None));
+    let older = commit(framework.path());
+    fs::write(framework.path().join("lib.rs"), "//! Newer.\n").expect("the file");
+    let newer = commit(framework.path());
+    let manifest = project.read("Cargo.toml");
+    let record = format!("\nrelease = \"{RELEASE}\"\n");
+    assert!(manifest.contains(&record), "{manifest}");
+    let found = |recorded: &str, used: &str| {
+        let recorded = manifest.replace(&record, &format!("{record}rev = \"{recorded}\"\n"));
+        project.write("Cargo.toml", &recorded);
+        let at = format!("?rev={used}#{used}");
+        project.write("Cargo.lock", &lockfile_at(&at, RELEASE, &[]));
+        git(framework.path(), &["switch", "--quiet", "--detach", used]);
+        project.violations()
+    };
+
+    assert_eq!(found(&newer, &newer), [""; 0]);
+    for (recorded, used, said) in [
+        (
+            &newer,
+            &older,
+            format!("it uses Bento at commit {older}, which was made without that"),
+        ),
+        (
+            &older,
+            &newer,
+            format!("Run `cargo bento update --rev {newer}`"),
+        ),
+    ] {
+        let found = found(recorded, used);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].contains(&said), "{said}\n\n{found:#?}");
+    }
 }
 
 /// A project that is on packages, and records nothing, cannot be told either.
@@ -904,7 +960,7 @@ fn one_deploy_takes_a_project_no_further_than_its_migrations_check_lets_it() {
     refused(&[
         "from Bento 0.5.0, on main, to Bento 0.7.0, which one deploy cannot",
         "Go to 0.6.0 first, which is where `cargo bento update` stops",
-        "1 migration problem(s)",
+        "\n1 migration problem(s).",
     ]);
     project.write("Cargo.lock", &lockfile("0.4.0", &[]));
     refused(&["takes the project back to Bento 0.4.0, from Bento 0.5.0 on main"]);

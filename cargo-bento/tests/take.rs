@@ -56,7 +56,7 @@ version = "9.8.7"
     ("docs/why.md", "# Why\n"),
     (
         "framework/UPGRADE.md",
-        "# Upgrade\n\n## 9.8.7\n\nOne deploy takes a project here from 9.8.7 or later.\n\n\
+        "# Upgrade\n\n## 9.8.7\n\nOne deploy takes a project here from 9.8.0 or later.\n\n\
          Nothing to do.\n",
     ),
     (

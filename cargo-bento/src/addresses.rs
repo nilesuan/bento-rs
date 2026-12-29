@@ -319,10 +319,11 @@ mod tests {
         assert_eq!(
             markdown(
                 "server/AGENTS.md",
-                "In `tests/api/refusals.rs` and `docs/architecture.md`, not `src/lib.rs`, \
-                 `server`, `modules/orders/api` or `CHANGELOG.md`'s.\n"
+                "As [the rules](../AGENTS.md) say, in `tests/api/refusals.rs` and \
+                 `docs/architecture.md`, not `src/lib.rs`, `server`, `modules/orders/api` or \
+                 `CHANGELOG.md`'s.\n"
             ),
-            "In [`tests/api/refusals.rs`]\
+            "As [the rules](../AGENTS.md) say, in [`tests/api/refusals.rs`]\
              (https://git.example/it/blob/v1.2.3/server/tests/api/refusals.rs) and \
              [`docs/architecture.md`](https://git.example/it/blob/v1.2.3/docs/architecture.md), \
              not `src/lib.rs`, `server`, `modules/orders/api` or \

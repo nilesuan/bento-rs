@@ -131,5 +131,13 @@ mod tests {
         assert!(ran.waiting[0].0.contains("ast-grep failed"), "{ran:?}");
         let ran = run_with("true", here.path(), &rules);
         assert_eq!((&ran.applied[..], ran.waiting.len()), (&rules[..], 0));
+        // One that is there, and that this may not run, needs no installing.
+        let folder = here.path().display().to_string();
+        let ran = run_with(&folder, here.path(), &rules);
+        assert!(ran.applied.is_empty());
+        assert!(
+            ran.waiting[0].0.starts_with("could not run ast-grep: "),
+            "{ran:?}"
+        );
     }
 }

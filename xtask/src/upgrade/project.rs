@@ -940,6 +940,24 @@ Nothing to do.
             ],
         );
 
+        // Also one in a folder that is outside the workspace.
+        let outside = |copy: &str| {
+            let held = Held {
+                record: &record("0.5.1"),
+                members: Vec::new(),
+                lockfile: Lockfile {
+                    packages: git("0.5.1", copy),
+                    unused: Vec::new(),
+                },
+            };
+            held.findings(version("0.5.1"), &TOLD)
+        };
+        assert_eq!(outside("0.5.1"), [""; 0]);
+        one(
+            &outside("0.5.0"),
+            &["bento-users-application, which the project took over, is of Bento 0.5.0"],
+        );
+
         // From crates.io, it takes its own back, and so the lockfile has both.
         let mut both = taking("0.5.1", Some(CRATES_IO));
         both.push(locked(COPY.0, "0.5.0", None));
@@ -978,6 +996,53 @@ Nothing to do.
             &["is of Bento 0.5.0", "Bento's own package in its place"],
         );
         one(&found("0.5.1"), &["is not what the program is built from"]);
+    }
+
+    /// One that is as it should be hides none that is not.
+    #[test]
+    fn each_package_taken_over_is_looked_at_for_itself() {
+        let record = json!({ "release": "0.5.1" });
+        let names = ["bento-kernel", COPY.0];
+        let found = |source: Option<&str>, copies: [&str; 2], unused: Vec<Locked>| {
+            let mut packages = taking("0.5.1", source);
+            packages.retain(|it| !names.contains(&it.name.as_str()));
+            let copies = [0, 1].map(|at| locked(names[at], copies[at], None));
+            packages.extend(copies.clone());
+            let held = Held {
+                record: &record,
+                members: copies
+                    .map(|copy| Member {
+                        folder: Path::new("modules").join(&copy.name),
+                        name: copy.name,
+                        version: copy.version,
+                    })
+                    .into(),
+                lockfile: Lockfile { packages, unused },
+            };
+            held.findings(version("0.5.1"), &TOLD)
+        };
+        for source in [Some(&*tag("0.5.1")), None] {
+            assert_eq!(found(source, ["0.5.1", "0.5.1"], Vec::new()), [""; 0]);
+            for (copies, name) in [
+                (["0.5.0", "0.5.1"], names[0]),
+                (["0.5.1", "0.5.0"], names[1]),
+            ] {
+                let behind = found(source, copies, Vec::new());
+                let said = format!(
+                    "{name} (modules/{name}), which the project took over, is of Bento 0.5.0"
+                );
+                one(&behind, &[&said]);
+            }
+            let both = found(source, ["0.5.0", "0.5.0"], Vec::new());
+            assert_eq!(both.len(), 2, "{both:#?}");
+        }
+
+        let unused = vec![locked("bento-web", "0.5.1", None)];
+        let left_out = found(Some(&tag("0.5.1")), ["0.5.1", "0.5.1"], unused);
+        one(
+            &left_out,
+            &["bento-web, which the project took over, is not what the program is built from"],
+        );
     }
 
     #[test]
@@ -1119,9 +1184,42 @@ Nothing to do.
         );
     }
 
+    /// With no packages, nothing would be compared, and the check would pass.
+    #[test]
+    fn a_lockfile_that_cannot_be_read_is_not_taken_for_none() {
+        let project = Fixture::new();
+        let read = || lockfile(&project.0).map(|it| it.packages.len());
+        assert_eq!(read(), Ok(0));
+        project.write(&format!("{LOCKFILE}/a-folder"), "");
+        let refused = read().expect_err("a folder is no lockfile");
+        assert!(refused.starts_with("Cargo.lock: "), "{refused}");
+    }
+
     #[test]
     fn these_checks_are_of_a_release() {
         assert!(Version::parse(OWN).is_some(), "{OWN}");
+    }
+
+    /// What migrates its database, and so not the checks, nor what the project
+    /// took over, whose version says nothing of the rest.
+    #[test]
+    fn a_workspace_is_on_the_newest_bento_that_it_takes_from_outside() {
+        let on = |packages: Vec<Locked>| {
+            let unused = Vec::new();
+            let lockfile = Lockfile { packages, unused };
+            newest(&lockfile).map(|it| (it.version.to_string(), it.package.name.clone()))
+        };
+        let theirs = Some(CRATES_IO);
+        let half_upgraded = vec![
+            locked("serde", "9.0.0", theirs),
+            locked(COPY.0, "0.9.0", None),
+            locked(CHECKS, "0.8.0", theirs),
+            locked("bento-kernel", "0.7.0", theirs),
+            locked(FRAMEWORK, "0.6.0", theirs),
+        ];
+        let kernel = ("0.7.0".to_owned(), "bento-kernel".to_owned());
+        assert_eq!(on(half_upgraded), Some(kernel));
+        assert_eq!(on(taking("0.6.0", None)), None, "a checkout");
     }
 
     #[test]

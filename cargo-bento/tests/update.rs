@@ -93,7 +93,7 @@ impl World {
         ] {
             this.write(&this.origin(), path, text);
         }
-        this.release("1.0.0", "1.0.0", NOTHING, &hello("1.0.0"));
+        this.release("1.0.0", "0.9.0", NOTHING, &hello("1.0.0"));
 
         let made = this.run(this.folder.path(), &["new", "shop", "--tag", "v1.0.0"]);
         said(&made);

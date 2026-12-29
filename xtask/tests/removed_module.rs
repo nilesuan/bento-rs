@@ -1,5 +1,6 @@
 //! What `cargo xtask migrations` says of a change that removes a module, or
-//! that touches a merged migration of one that stays (ADR 0126).
+//! that touches a merged migration of one that stays (ADR 0126), and of one
+//! that gives back a package of Bento's (ADR 0204).
 
 use std::{
     fs,
@@ -32,13 +33,22 @@ impl Project {
             &["init", "--quiet", "--initial-branch", "main"][..],
             &["config", "user.name", "test"],
             &["config", "user.email", "test@example.com"],
-            &["add", "--all"],
-            &["commit", "--quiet", "--message", "start"],
         ] {
-            let git = project.run("git", args);
-            assert!(git.status.success(), "git {args:?}: {git:?}");
+            project.git(args);
         }
+        project.commit();
         project
+    }
+
+    fn git(&self, args: &[&str]) {
+        let git = self.run("git", args);
+        assert!(git.status.success(), "git {args:?}: {git:?}");
+    }
+
+    /// Commits all that the project has, on `main`.
+    fn commit(&self) {
+        self.git(&["add", "--all"]);
+        self.git(&["commit", "--quiet", "--message", "As it is"]);
     }
 
     fn write(&self, path: &str, text: &str) {
@@ -211,4 +221,68 @@ fn the_repository_that_a_git_hook_is_for_is_not_read_in_place_of_the_projects() 
         assert!(checked.status.success(), "{name}: {checked:?}");
         assert_eq!(String::from_utf8_lossy(&checked.stdout), said, "{name}");
     }
+}
+
+/// Bento's own package runs in its place then, on databases that the copy has
+/// migrated.
+#[test]
+fn a_copy_goes_only_where_bentos_own_package_has_its_migrations() {
+    let project = Project::new("a-copy-goes");
+    let (folder, name) = (
+        "modules/access/infrastructure",
+        "bento-access-infrastructure",
+    );
+    let bento = tempfile::tempdir().expect("a folder");
+    let theirs = |file: &str, text: &str| {
+        let path = bento.path().join(file);
+        fs::create_dir_all(path.parent().expect("a folder")).expect("the folder");
+        fs::write(path, text).expect("the file");
+    };
+    let package = |name: &str| format!("[package]\nname = \"{name}\"\n");
+    theirs("Cargo.toml", &package(name));
+    theirs("src/lib.rs", "");
+    theirs("migrations/20270101000000_first.sql", "SELECT 1;\n");
+
+    let workspace = |members: &str| {
+        let release = env!("CARGO_PKG_VERSION");
+        format!(
+            "[workspace]\nresolver = \"3\"\nmembers = [{members}]\n\n\
+             [workspace.metadata.bento]\nrelease = \"{release}\"\n"
+        )
+    };
+    let uses = format!(
+        "\n[dependencies]\n{name} = {{ path = {:?} }}\n",
+        bento.path()
+    );
+    project.write("server/Cargo.toml", &(package("server") + &uses));
+    project.write("server/src/lib.rs", "");
+    project.write(
+        "Cargo.toml",
+        &workspace(&format!("\"server\", \"{folder}\"")),
+    );
+    project.write(&format!("{folder}/Cargo.toml"), &package(name));
+    project.write(&format!("{folder}/src/lib.rs"), "");
+    let own = format!("{folder}/migrations/20270102000000_ours.sql");
+    let first = format!("{folder}/migrations/20270101000000_first.sql");
+    for migration in [&first, &own] {
+        project.write(migration, "SELECT 1;\n");
+    }
+    project.commit();
+
+    fs::remove_dir_all(project.0.join(folder)).expect("the copy goes");
+    project.write("Cargo.toml", &workspace("\"server\""));
+
+    let said = project.refuses();
+
+    for part in [
+        &format!("- {own}: this migration is merged already, on main, and {name}, which takes"),
+        "\n1 migration problem(s).",
+    ] {
+        assert!(said.contains(part), "{part}\nin: {said}");
+    }
+    assert!(!said.contains(&first), "{said}");
+
+    theirs("migrations/20270102000000_ours.sql", "SELECT 1;\n");
+    let said = project.passes();
+    assert!(said.contains("migrations: ok (0 checked)"), "{said}");
 }
