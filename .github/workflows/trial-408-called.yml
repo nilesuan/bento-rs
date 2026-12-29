@@ -1,0 +1,69 @@
+name: Trial, called
+
+# A trial for #408, which goes before the pull request merges: what a
+# workflow that calls this one learns of how each of these jobs ended.
+on:
+  workflow_call:
+    outputs:
+      jobs:
+        description: How each job ended.
+        value: ${{ toJSON(jobs) }}
+
+permissions: {}
+
+jobs:
+  changes:
+    name: Trial changes
+    runs-on: ubuntu-latest
+    outputs:
+      packages: ${{ steps.answer.outputs.packages }}
+    steps:
+      - id: answer
+        run: echo "packages=-p kernel" >> "$GITHUB_OUTPUT"
+
+  passes:
+    name: Trial passes
+    needs: changes
+    if: needs.changes.outputs.packages != ''
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo passed
+
+  # Nothing that it checks is affected.
+  skipped:
+    name: Trial skipped
+    needs: changes
+    if: needs.changes.outputs.packages == ''
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1
+
+  # Fails once, and passes when it is run again.
+  fails-once:
+    name: Trial fails once
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "attempt $GITHUB_RUN_ATTEMPT"
+          [ "$GITHUB_RUN_ATTEMPT" != 1 ]
+
+  after-the-failure:
+    name: Trial after the failure
+    needs: fails-once
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo passed
+
+  # It may fail, and the run passes all the same.
+  may-fail:
+    name: Trial may fail
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - run: exit 1
+
+  slow:
+    name: Trial slow
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 60

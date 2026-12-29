@@ -1,8 +1,8 @@
-name: Trial of skipped names
+name: Trial of reports
 
-# A trial for #408, which goes before the pull request merges: under which
-# name does GitHub report a job that it skips, when the job's name is an
-# expression? No name here is one that the main ruleset requires.
+# A trial for #408, which goes before the pull request merges: a job for each
+# name, which says how the job of that name ended in a workflow that this one
+# calls. No name here is one that the main ruleset requires.
 on:
   push:
     branches: [claude/project-thread-ge5hmp]
@@ -12,97 +12,54 @@ on:
 permissions: {}
 
 jobs:
-  first:
-    name: Trial first, on ${{ github.event_name == 'pull_request' && 'a pull request' || 'a push' }}
-    runs-on: ubuntu-latest
-    outputs:
-      packages: ${{ steps.answer.outputs.packages }}
-    steps:
-      - id: answer
-        run: echo "packages=" >> "$GITHUB_OUTPUT"
-
-  # Skipped by its own condition, which reads the event alone.
-  own-condition:
-    name: Trial own condition, on ${{ github.event_name == 'pull_request' && 'a pull request' || 'a push' }}
-    if: github.event_name == 'none'
-    runs-on: ubuntu-latest
-    steps:
-      - run: exit 1
-
-  # The whole name is the expression.
-  whole-name:
-    name: ${{ github.event_name == 'pull_request' && 'Trial whole name on a pull request' || 'Trial whole name on a push' }}
-    if: github.event_name == 'none'
-    runs-on: ubuntu-latest
-    steps:
-      - run: exit 1
-
-  # One side of the expression is empty.
-  suffix:
-    name: Trial suffix${{ github.event_name == 'pull_request' && ' (on its push)' || '' }}
-    if: github.event_name == 'none'
-    runs-on: ubuntu-latest
-    steps:
-      - run: exit 1
-
-  # Skipped by its condition on an output of a job that ran.
-  output-condition:
-    name: Trial output condition, on ${{ github.event_name == 'pull_request' && 'a pull request' || 'a push' }}
-    needs: first
-    if: needs.first.outputs.packages != ''
-    runs-on: ubuntu-latest
-    steps:
-      - run: exit 1
-
-  # Skipped since the job that it needs was.
-  by-dependency:
-    name: Trial by dependency, on ${{ github.event_name == 'pull_request' && 'a pull request' || 'a push' }}
-    needs: own-condition
-    runs-on: ubuntu-latest
-    steps:
-      - run: exit 1
-
-  # The same, with a condition of its own.
-  by-dependency-and-condition:
-    name: Trial by dependency and condition, on ${{ github.event_name == 'pull_request' && 'a pull request' || 'a push' }}
-    needs: own-condition
-    if: needs.own-condition.outputs.packages != ''
-    runs-on: ubuntu-latest
-    steps:
-      - run: exit 1
-
-  # A name that reads another job's output.
-  needs-name:
-    name: Trial needs name, ${{ needs.first.outputs.packages == '' && 'nothing' || 'something' }}
-    needs: first
-    if: needs.first.outputs.packages != ''
-    runs-on: ubuntu-latest
-    steps:
-      - run: exit 1
-
-  # A matrix that is never expanded.
-  matrix:
-    name: Trial matrix ${{ matrix.check }}
-    if: github.event_name == 'none'
-    strategy:
-      matrix:
-        check: [one, two]
-    runs-on: ubuntu-latest
-    steps:
-      - run: exit 1
-
-  # A call of a workflow that is skipped.
   called:
-    name: Trial called, on ${{ github.event_name == 'pull_request' && 'a pull request' || 'a push' }}
-    if: github.event_name == 'none'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/secrets.yml
+    name: Trial of ${{ github.event_name == 'pull_request' && 'a pull request' || 'a push' }}
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    uses: ./.github/workflows/trial-408-called.yml
 
-  # One that runs, for what its name is before it starts and while it runs.
-  runs:
-    name: Trial runs, on ${{ github.event_name == 'pull_request' && 'a pull request' || 'a push' }}
-    needs: first
+  reports:
+    name: ${{ matrix.check }}
+    needs: called
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { check: Report of changes, job: changes }
+          - { check: Report of passes, job: passes }
+          - { check: Report of skipped, job: skipped }
+          - { check: Report of fails once, job: fails-once }
+          - { check: Report of after the failure, job: after-the-failure }
+          - { check: Report of may fail, job: may-fail }
+          - { check: Report of slow, job: slow }
+          - { check: Report of a job that is not there, job: none }
     runs-on: ubuntu-latest
     steps:
-      - run: sleep 45
+      - env:
+          JOBS: ${{ needs.called.outputs.jobs }}
+          RESULT: ${{ fromJSON(needs.called.outputs.jobs || '{}')[matrix.job].result }}
+          CALL: ${{ needs.called.result }}
+        run: |
+          echo "attempt $GITHUB_RUN_ATTEMPT, the call: $CALL, the job: '$RESULT'"
+          echo "$JOBS"
+          case "$RESULT" in
+            success | skipped) ;;
+            *) echo "::error::it ended with '$RESULT'"; exit 1 ;;
+          esac
+
+  # What the event says of where the commits come from.
+  event:
+    name: Trial of the event on ${{ github.event_name == 'pull_request' && 'a pull request' || 'a push' }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          HEAD: ${{ github.event.pull_request.head.repo.full_name }}
+          FORK: ${{ github.event.pull_request.head.repo.fork }}
+          THIS: ${{ github.repository }}
+          NOTHING_IS_ANOTHER: ${{ github.event.none.full_name != github.repository }}
+          NOTHING_IS_FORK: ${{ github.event.none.fork }}
+        run: |
+          echo "head: '$HEAD', fork: '$FORK', this: '$THIS'"
+          echo "no repository at all is another one: $NOTHING_IS_ANOTHER, is a fork: '$NOTHING_IS_FORK'"
