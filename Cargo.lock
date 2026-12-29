@@ -1016,6 +1016,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bento-checks"
+version = "0.4.0"
+dependencies = [
+ "proc-macro2",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "syn 2.0.119",
+ "tempfile",
+ "time",
+ "unicode-properties",
+]
+
+[[package]]
 name = "bento-features-api"
 version = "0.4.0"
 dependencies = [
@@ -6690,21 +6705,6 @@ name = "xmlparser"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
-
-[[package]]
-name = "xtask"
-version = "0.4.0"
-dependencies = [
- "proc-macro2",
- "pulldown-cmark",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "syn 2.0.119",
- "tempfile",
- "time",
- "unicode-properties",
-]
 
 [[package]]
 name = "xxhash-rust"

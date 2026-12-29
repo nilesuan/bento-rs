@@ -15,14 +15,14 @@
 //! affect every package, and so does `deny.toml`, which the Dependencies job
 //! checks every package's dependencies against. Files outside every package
 //! affect none, but a Markdown file, such as a doc, whose links the
-//! architecture test of `xtask` checks: it affects that test alone
+//! architecture test in `xtask/` checks: it affects that test alone
 //! ([ADR 0089](../../docs/adr/0089-check-that-markdown-links-resolve.md)),
 //! and `app.toml`, the project's switches, which affects `server`'s tests,
 //! since they check it, and the image, which carries it
 //! ([ADR 0170](../../docs/adr/0170-turn-apis-and-modules-on-with-switches.md)).
 //! Whenever a package is affected, so is
-//! `xtask`, whose architecture test reads every package's manifest and
-//! migrations, and the code of each module's application crate.
+//! the package in `xtask/`, whose architecture test reads every package's
+//! manifest and migrations, and the code of each module's application crate.
 //!
 //! [`rename`](crate::rename) affects every package too: it writes the
 //! renamed copy of each that Format and lint compiles.
@@ -109,6 +109,7 @@ const GENERATORS: &[&str] = &[
     "xtask/src/generate.rs",
     "xtask/src/new_module.rs",
     "xtask/src/new_use_case.rs",
+    "xtask/src/templates.rs",
     "xtask/templates/",
 ];
 
@@ -118,9 +119,11 @@ const GENERATORS: &[&str] = &[
 /// [`TOOLING`] does.
 const AGENT_FILES: &[&str] = &[agents::AGENTS, agents::CLAUDE];
 
-/// Affected whenever any package is: its architecture test reads every
-/// package's manifest and migrations, and the code of each module's
-/// application crate.
+/// The folder of the package that is affected whenever any is: its
+/// architecture test reads every package's manifest and migrations, and the
+/// code of each module's application crate. In Bento's repository that is
+/// the package of the checks, in a project one that calls them, so it is
+/// known by its folder and not its name.
 const TOOLING: &str = "xtask";
 
 /// A package's directories that only its own tests, benchmarks, examples
@@ -253,13 +256,23 @@ pub fn one_line(text: &str) -> String {
         .collect()
 }
 
+/// The package of `packages` whose architecture test runs the checks, if the
+/// workspace has one.
+fn tooling(packages: &[Package]) -> Option<&Package> {
+    packages
+        .iter()
+        .find(|package| package.dir == Path::new(TOOLING))
+}
+
 /// What `path`, relative to the workspace root, belongs to.
 pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
-    if path
+    let instructions = path
         .file_name()
-        .is_some_and(|name| AGENT_FILES.iter().any(|agent| name == *agent))
-    {
-        return match packages.iter().find(|package| package.name == TOOLING) {
+        .is_some_and(|name| AGENT_FILES.iter().any(|agent| name == *agent));
+    // Those of a new project are for its agents, and here files as any other
+    // that `cargo bento new` writes.
+    if instructions && !path.starts_with(agents::NEW_PROJECT) {
+        return match tooling(packages) {
             Some(tooling) => Owner::Instructions(&tooling.name),
             None => Owner::Nothing,
         };
@@ -284,11 +297,15 @@ pub fn owner<'a>(packages: &'a [Package], path: &Path) -> Owner<'a> {
         .filter(|package| path.starts_with(&package.dir))
         .max_by_key(|package| package.dir.components().count());
     let Some(package) = deepest else {
+        // A test of the checks lays a project out from its files.
+        if path.starts_with(agents::NEW_PROJECT) {
+            return tooling(packages).map_or(Owner::Nothing, |tooling| Owner::Tests(&tooling.name));
+        }
         // The architecture test checks a Markdown file's links.
         let markdown = path
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("md"));
-        return match packages.iter().find(|package| package.name == TOOLING) {
+        return match tooling(packages) {
             Some(tooling) if markdown => Owner::Instructions(&tooling.name),
             _ => Owner::Nothing,
         };
@@ -347,8 +364,10 @@ pub fn affected(packages: &[Package], changed: &[PathBuf]) -> Affected {
 
     let mut names = reached_from(packages, code);
     names.extend(tests);
-    if !names.is_empty() && packages.iter().any(|package| package.name == TOOLING) {
-        names.insert(TOOLING);
+    if !names.is_empty()
+        && let Some(tooling) = tooling(packages)
+    {
+        names.insert(&tooling.name);
     }
 
     Affected {
@@ -597,6 +616,22 @@ mod tests {
         assert!(!affected.msrv);
     }
 
+    /// A project has a package of its own there; Bento's repository has the
+    /// checks themselves.
+    #[test]
+    fn the_package_that_runs_the_checks_is_known_by_its_folder() {
+        let mut packages = workspace();
+        packages.last_mut().expect("a package").name = "bento-checks".to_owned();
+        for (path, reached) in [
+            ("server/src/lib.rs", &["bento-checks", "server"][..]),
+            ("server/AGENTS.md", &["bento-checks"]),
+            ("docs/testing.md", &["bento-checks"]),
+        ] {
+            let affected = affected(&packages, &[PathBuf::from(path)]);
+            assert_eq!(names(&affected), reached, "{path}");
+        }
+    }
+
     #[test]
     fn a_change_to_a_shared_crate_affects_every_module_that_uses_it() {
         let affected = changing(&["shared/platform/src/config.rs"]);
@@ -741,6 +776,7 @@ mod tests {
             "server/src/lib.rs",
             "server/tests/api/refusals.rs",
             "xtask/src/new_module.rs",
+            "xtask/src/templates.rs",
             "xtask/templates/use-case/get/rest.rs.tmpl",
             "Cargo.toml",
         ] {
@@ -809,6 +845,32 @@ mod tests {
         for path in ["server/tests/api/users.rs", ".clusterfuzzlite/build.sh"] {
             assert!(changing(&["AGENTS.md", path]).fuzz, "{path}");
         }
+    }
+
+    /// The checks' tests lay a project out from them, and the command that
+    /// writes them into one has their folder in its own, once it is here.
+    #[test]
+    fn the_files_of_a_new_project_are_tested_whoever_holds_them() {
+        let mut packages = workspace();
+        let files = [
+            "cargo-bento/template/AGENTS.md",
+            "cargo-bento/template/server/CLAUDE.md",
+            "cargo-bento/template/README.md",
+            "cargo-bento/template/xtask/Cargo.toml",
+            "cargo-bento/template/xtask/src/main.rs",
+        ];
+        for path in files {
+            let affected = affected(&packages, &[PathBuf::from(path)]);
+            assert_eq!(names(&affected), ["xtask"], "{path}");
+        }
+
+        packages.push(package("writer", "cargo-bento", &[], &[]));
+        let changing = |path: &str| affected(&packages, &[PathBuf::from(path)]);
+        for path in files {
+            assert_eq!(names(&changing(path)), ["writer", "xtask"], "{path}");
+        }
+        let its_own = changing("cargo-bento/AGENTS.md");
+        assert_eq!(names(&its_own), ["xtask"]);
     }
 
     #[test]

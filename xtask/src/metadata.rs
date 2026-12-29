@@ -52,12 +52,54 @@ pub(crate) struct Dependency {
     pub name: String,
     /// `None` for normal dependencies, `"dev"` or `"build"` otherwise.
     pub kind: Option<String>,
+    /// Its folder, where the manifest names it by one.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
 }
 
+impl Metadata {
+    /// The folder of the package `name`, in the workspace or outside it, or
+    /// `None` where no package of the workspace depends on one of that name.
+    ///
+    /// Only for a package that comes from elsewhere, as Bento's do to a
+    /// project by `git`, does it ask Cargo where it keeps every package,
+    /// which fetches those that are not there yet.
+    pub(crate) fn folder_of(&self, name: &str) -> Result<Option<PathBuf>, String> {
+        let folder = |packages: &[Package]| {
+            let package = packages.iter().find(|package| package.name == name)?;
+            package.manifest_path.parent().map(Path::to_path_buf)
+        };
+        if let Some(member) = folder(&self.packages) {
+            return Ok(Some(member));
+        }
+        let mut named = self
+            .packages
+            .iter()
+            .flat_map(|package| &package.dependencies)
+            .filter(|dependency| dependency.name == name)
+            .peekable();
+        if named.peek().is_none() {
+            return Ok(None);
+        }
+        if let Some(path) = named.find_map(|dependency| dependency.path.clone()) {
+            return Ok(Some(path));
+        }
+        // Without those of other platforms, which a build here never needs.
+        let every = metadata(&self.workspace_root, &["--filter-platform", "host-tuple"])?;
+        Ok(folder(&every.packages))
+    }
+}
+
+/// What Cargo says of the workspace at `root`, and of its own packages alone.
 pub(crate) fn cargo_metadata(root: &Path) -> Result<Metadata, String> {
+    metadata(root, &["--no-deps"])
+}
+
+fn metadata(root: &Path, options: &[&str]) -> Result<Metadata, String> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
     let output = Command::new(&cargo)
-        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .args(["metadata", "--format-version", "1"])
+        .args(options)
         .current_dir(root)
         .output()
         .map_err(|err| {

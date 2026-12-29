@@ -9,19 +9,25 @@
 //! | `shared/web`                   | transport helpers         |
 //! | `modules/<module>/<layer>`     | one layer of a module     |
 //! | `framework`                    | what every program shares |
+//! | `testing`                      | what programs' tests use  |
 //! | `server`                       | the program (binary)      |
 //! | `xtask`                        | repository tooling        |
 //!
-//! The role decides which workspace crates it may depend on
+//! A project may take Bento's crates as packages from outside its workspace.
+//! The name of such a package gives its role ([`role_outside`]), and the
+//! project's own crates name few of them ([`not_for_projects`], ADR 0200).
+//!
+//! The role decides which of these crates it may depend on
 //! ([`may_depend_on`]) and, for an inner layer, which other crates it may
 //! use: only those on [`INNER_CRATES`], which do no I/O and bring no
 //! framework ([`refusal`], ADR 0082), and those that the project lists
 //! beside them ([`listed_here`]). A module is wired in one place, by
 //! `framework` or by the program, never by both ([`wired_twice`], ADR 0134).
 //!
-//! Dev-dependencies are held to two rules only: a module never depends on
-//! another module, nor `framework` on the program or on a module of its, not
-//! even in tests. Within its own module, a test may use any adapter.
+//! Dev-dependencies are held to four rules only: a module never depends on
+//! another module, nor `framework` or `testing` on the program or on a module
+//! of its, and only the program's tests use `testing`, and only `xtask` the
+//! checks. Within its own module, a test may use any adapter.
 //! docs/architecture.md explains the reasons.
 
 use std::{
@@ -32,7 +38,10 @@ use std::{
 
 use serde_json::Value;
 
-use crate::metadata::{Dependency, Metadata, cargo_metadata};
+use crate::{
+    documents::linked,
+    metadata::{Dependency, Metadata, cargo_metadata},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
@@ -41,6 +50,8 @@ pub enum Role {
     Web,
     /// What a program is made of but its own modules.
     Framework,
+    /// What the tests of a program are made with.
+    Testing,
     /// The program: its name, its modules and how each is wired.
     Server,
     Tooling,
@@ -89,6 +100,7 @@ impl fmt::Display for Role {
             Self::Platform => f.write_str("shared/platform"),
             Self::Web => f.write_str("shared/web"),
             Self::Framework => f.write_str("framework"),
+            Self::Testing => f.write_str("testing"),
             Self::Server => f.write_str("server"),
             Self::Tooling => f.write_str("xtask"),
             Self::Module { module, layer } => write!(f, "modules/{module}/{}", layer.dir()),
@@ -123,6 +135,7 @@ pub fn role_of(dir: &Path) -> Option<Role> {
         ["shared", "platform"] => Some(Role::Platform),
         ["shared", "web"] => Some(Role::Web),
         ["framework"] => Some(Role::Framework),
+        ["testing"] => Some(Role::Testing),
         ["server"] => Some(Role::Server),
         ["xtask"] => Some(Role::Tooling),
         ["modules", module, layer] => Layer::from_dir(layer).map(|layer| Role::Module {
@@ -133,6 +146,45 @@ pub fn role_of(dir: &Path) -> Option<Role> {
     }
 }
 
+/// How the name of each of Bento's packages starts, and the name of no crate
+/// of a project's own.
+const BENTOS: &str = "bento-";
+
+/// The role of the package `name`, one of Bento's from outside the workspace,
+/// or `None` if it is none that has a role. Its folder says nothing: it is
+/// where Cargo keeps the package.
+fn role_outside(name: &str) -> Option<Role> {
+    match name.strip_prefix(BENTOS)? {
+        "kernel" => Some(Role::Kernel),
+        "platform" => Some(Role::Platform),
+        "web" => Some(Role::Web),
+        "framework" => Some(Role::Framework),
+        "testing" => Some(Role::Testing),
+        "checks" => Some(Role::Tooling),
+        crate_of_a_module => {
+            let (module, layer) = crate_of_a_module.rsplit_once('-')?;
+            Layer::from_dir(layer).map(|layer| Role::Module {
+                module: module.to_owned(),
+                layer,
+            })
+        }
+    }
+}
+
+/// Bento's own modules, which `framework` wires into every program, so that
+/// a project has no other module of these names. A project that takes
+/// `framework` as a package has no manifest of its to read them from.
+pub(crate) const MODULES: &[&str] = &[
+    "access",
+    "audit",
+    "features",
+    "files",
+    "identity",
+    "jobs",
+    "notifications",
+    "users",
+];
+
 /// Whether a crate with role `from` may (normally) depend on a crate with
 /// role `to`. This function is the dependency rule. Inside a module,
 /// dependencies point inward; a module never depends on another module;
@@ -140,8 +192,12 @@ pub fn role_of(dir: &Path) -> Option<Role> {
 /// those that it wires ([`wired_twice`]).
 pub fn may_depend_on(from: &Role, to: &Role) -> bool {
     match from {
+        // The program's tests alone use it, which is no normal dependency.
+        _ if *to == Role::Testing => false,
+        // A project's `xtask` calls the checks, a package of the same role.
+        _ if *to == Role::Tooling => *from == Role::Tooling,
         Role::Server => true,
-        Role::Framework => *to != Role::Server,
+        Role::Framework | Role::Testing => *to != Role::Server,
         Role::Platform | Role::Web => *to == Role::Kernel,
         Role::Kernel | Role::Tooling => false,
         Role::Module { module, layer } => {
@@ -168,109 +224,179 @@ fn other_module(from: &Role, to: &Role) -> bool {
     )
 }
 
-/// What is wrong with the crate `from_name` depending on `to_name`, if
-/// anything. `dev` is a dev-dependency, which is only held to the rules that
-/// modules never depend on each other, nor `framework` on the program.
-fn violation(from_name: &str, from: &Role, to_name: &str, to: &Role, dev: bool) -> Option<String> {
-    if dev {
-        let rule = if other_module(from, to) {
-            "a module never depends on another module"
-        } else if (from, to) == (&Role::Framework, &Role::Server) {
-            "framework never depends on the program that is made with it"
-        } else {
-            return None;
-        };
-        return Some(format!(
-            "{from_name} ({from}) depends on {to_name} ({to}) in its tests, but {rule}, not even \
-             in tests.{hint}",
-            hint = hint(from, to),
-        ));
-    }
-    (!may_depend_on(from, to)).then(|| {
-        format!(
-            "{from_name} ({from}) depends on {to_name} ({to}), but {rule}.{hint}",
-            rule = rule(from),
-            hint = hint(from, to),
-        )
-    })
+/// A crate that another depends on, where it has a role: one of the
+/// workspace, or one of Bento's from outside it.
+struct Target<'a> {
+    name: &'a str,
+    role: Role,
+    outside: bool,
 }
 
-/// The modules that `framework` wires: those that its code depends on a
-/// crate of. Every program has them.
-fn framework_modules<'a>(
-    metadata: &'a Metadata,
-    roles: &'a HashMap<&str, Role>,
-) -> HashSet<&'a str> {
-    let role = |name: &str| roles.get(name);
-    metadata
+impl fmt::Display for Target<'_> {
+    /// Its name, and where it is, if that is in the workspace.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.outside {
+            f.write_str(self.name)
+        } else {
+            write!(f, "{} ({})", self.name, self.role)
+        }
+    }
+}
+
+/// What is wrong with the crate `from_name` depending on `to`, if anything.
+/// `dev` is a dev-dependency, which is only held to the rules that modules
+/// never depend on each other, nor `framework` or `testing` on the program,
+/// and that nobody else uses what is made for the program's tests, or the
+/// checks.
+fn violation(from_name: &str, from: &Role, to: &Target<'_>, dev: bool) -> Option<String> {
+    let (tests, rule) = if !dev {
+        if may_depend_on(from, &to.role) {
+            return None;
+        }
+        ("", rule(from, &to.role))
+    } else if other_module(from, &to.role) {
+        (
+            " in its tests",
+            "a module never depends on another module, not even in tests",
+        )
+    } else {
+        let rule = match (from, &to.role) {
+            (Role::Framework, Role::Server) => {
+                "framework never depends on the program that is made with it, not even in tests"
+            }
+            (Role::Testing, Role::Server) => {
+                "testing never depends on a program whose tests use it, not even in its own tests"
+            }
+            (Role::Server, Role::Testing) | (Role::Tooling, Role::Tooling) => return None,
+            (_, Role::Testing | Role::Tooling) => rule(from, &to.role),
+            _ => return None,
+        };
+        (" in its tests", rule)
+    };
+    Some(format!(
+        "{from_name} ({from}) depends on {to}{tests}, but {rule}.{hint}",
+        hint = hint(from, &to.role),
+    ))
+}
+
+/// What is wrong with `from_name`, a crate of the project's own, depending on
+/// `to_name`, a package of Bento's from outside the workspace, if anything
+/// (ADR 0200). A project names the few that Bento keeps for it; the others
+/// are how those few are made, which any release may change.
+fn not_for_projects(from_name: &str, from: &Role, to_name: &str, dev: bool) -> Option<String> {
+    let kept = !matches!(role_outside(to_name), None | Some(Role::Module { .. }));
+    if kept || !to_name.starts_with(BENTOS) {
+        return None;
+    }
+    let instead = match from {
+        Role::Module { module, .. } => format!(
+            "Declare the port that {module} needs in its own domain, in its own words, and \
+             implement it in server/src/{module}.rs with what `framework` passes on, as \
+             `framework::users` is of Bento's users module. In tests, use a fake of the port."
+        ),
+        Role::Server if dev => "The program's tests use what bento-testing gives them.".to_owned(),
+        Role::Tooling => "All that xtask needs is in bento-checks.".to_owned(),
+        _ => "Use what `framework` passes on of it, as `framework::users` is of Bento's users \
+              module."
+            .to_owned(),
+    };
+    Some(format!(
+        "{from_name} ({from}) depends on {to_name}, which is none of Bento's packages that a \
+         project names. Those are bento-kernel, bento-platform, bento-web and bento-framework, in \
+         the tests of server bento-testing, and in xtask bento-checks: the others are how Bento \
+         is made, and any release may change them (ADR 0200). {instead} If what you need is not \
+         there, ask for it at {issues}.",
+        issues = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues"),
+    ))
+}
+
+/// The modules that `framework` wires, which every program has: those that
+/// its code depends on a crate of. Where the workspace has no `framework`,
+/// but takes it as a package, they are [`MODULES`].
+fn framework_modules(metadata: &Metadata, roles: &HashMap<&str, Role>) -> HashSet<String> {
+    let role = |name: &str| roles.get(name).cloned().or_else(|| role_outside(name));
+    let mut frameworks = metadata
         .packages
         .iter()
-        .filter(|package| role(&package.name) == Some(&Role::Framework))
+        .filter(|package| roles.get(package.name.as_str()) == Some(&Role::Framework))
+        .peekable();
+    if frameworks.peek().is_none() {
+        return MODULES.iter().map(|module| (*module).to_owned()).collect();
+    }
+    frameworks
         .flat_map(|package| &package.dependencies)
         .filter(|dependency| kind_of(dependency) != DependencyKind::Dev)
         .filter_map(|dependency| match role(&dependency.name)? {
-            Role::Module { module, .. } => Some(module.as_str()),
+            Role::Module { module, .. } => Some(module),
             _ => None,
         })
         .collect()
 }
 
-/// What is wrong with `framework`, or the program, depending on `to_name`, a
-/// crate of a module, where the other wires the module, if anything (ADR
-/// 0134). `of_framework` holds the modules that `framework` wires.
+/// What is wrong with `framework`, `testing` or the program depending on
+/// `to`, a crate of a module, where the program or `framework` wires the
+/// module, if anything (ADR 0134). `of_framework` holds the modules that
+/// `framework` wires.
 fn wired_twice(
     from_name: &str,
     from: &Role,
-    to_name: &str,
-    to: &Role,
+    to: &Target<'_>,
     dev: bool,
-    of_framework: &HashSet<&str>,
+    of_framework: &HashSet<String>,
 ) -> Option<String> {
-    let Role::Module { module, .. } = to else {
+    let Role::Module { module, .. } = &to.role else {
         return None;
     };
-    let frameworks = of_framework.contains(module.as_str());
+    let frameworks = of_framework.contains(module);
     match from {
         // Its tests call the whole program, so they may use every module's.
         Role::Server if frameworks && !dev => Some(format!(
-            "{from_name} ({from}) depends on {to_name} ({to}), but framework depends on {module} \
-             too, and a module is wired in one place (ADR 0134). If every program has {module}, \
-             that is framework/src/modules.rs, and the program uses what framework passes on of \
-             it, as `framework::users` does of users: add there what is missing. If it is a \
-             module of this program, that is a file of server/src, as orders.rs is for orders, \
-             and framework does not know it. The program's tests may use any crate, in \
+            "{from_name} ({from}) depends on {to}, but framework depends on {module} too, and a \
+             module is wired in one place (ADR 0134). If every program has {module}, that is \
+             framework/src/modules.rs, and the program uses what framework passes on of it, as \
+             `framework::users` does of users: add there what is missing. If it is a module of \
+             this program, that is a file of server/src, as orders.rs is for orders, and \
+             framework does not know it. The program's tests may use any crate, in \
              [dev-dependencies]."
         )),
-        // What it depends on in its code, it wires.
-        Role::Framework if !frameworks => Some(format!(
-            "{from_name} ({from}) depends on {to_name} ({to}) in its tests, but {module} is a \
-             module of the program's, which another program has not (ADR 0134). Test with a \
-             module that the tests make, as framework/tests/hooks/library.rs does."
+        // What `framework` depends on in its code, it wires.
+        Role::Framework | Role::Testing if !frameworks => Some(format!(
+            "{from_name} ({from}) depends on {to}{tests}, but {module} is a module of the \
+             program's, which another program has not (ADR 0134). Test with a module that the \
+             tests make, as framework/tests/hooks/library.rs does.",
+            tests = if dev { " in its tests" } else { "" },
         )),
         _ => None,
     }
 }
 
-/// What a role may depend on, for error messages.
-fn rule(role: &Role) -> &'static str {
-    match role {
-        Role::Server => "server may depend on anything",
-        Role::Framework => "framework may depend on anything but the program that is made with it",
-        Role::Platform | Role::Web => "shared crates may only depend on shared/kernel",
-        Role::Kernel => "shared/kernel must not depend on other workspace crates",
-        Role::Tooling => "xtask must not depend on workspace crates",
-        Role::Module { layer, .. } => match layer {
-            Layer::Contracts => "contracts may only depend on shared/kernel",
-            Layer::Domain => "domain may only depend on shared/kernel",
+/// Why `from` may not depend on `to`, for error messages: what it may depend
+/// on, or who may depend on that.
+fn rule(from: &Role, to: &Role) -> &'static str {
+    match (from, to) {
+        (_, Role::Testing) => {
+            "testing is for the tests of the program alone, in the [dev-dependencies] of server"
+        }
+        (_, Role::Tooling) => "only xtask uses the checks",
+        (Role::Server, _) => "server may depend on anything else",
+        (Role::Framework, _) => {
+            "framework may depend on anything but the program that is made with it"
+        }
+        (Role::Testing, _) => "testing may depend on anything but a program whose tests use it",
+        (Role::Platform, _) => "platform may only depend on kernel",
+        (Role::Web, _) => "web may only depend on kernel",
+        (Role::Kernel, _) => "kernel must not depend on another of these crates",
+        (Role::Tooling, _) => "xtask must not depend on another of these crates than the checks",
+        (Role::Module { layer, .. }, _) => match layer {
+            Layer::Contracts => "contracts may only depend on kernel",
+            Layer::Domain => "domain may only depend on kernel",
             Layer::Application => {
-                "application may only depend on shared/kernel and its own module's domain and contracts"
+                "application may only depend on kernel and its own module's domain and contracts"
             }
             Layer::Infrastructure => {
-                "infrastructure may only depend on shared/kernel, shared/platform and its own module's domain"
+                "infrastructure may only depend on kernel, platform and its own module's domain"
             }
-            Layer::Api => {
-                "api may only depend on shared/kernel, shared/web and its own module's application"
-            }
+            Layer::Api => "api may only depend on kernel, web and its own module's application",
         },
     }
 }
@@ -391,22 +517,54 @@ pub const FRAMEWORK_CRATES: &[&str] = &[
     "utoipa-axum",
 ];
 
-/// The table of the root manifest that [`listed_here`] reads.
+/// The table of the root manifest that is Bento's, whatever the project is
+/// called: `cargo xtask rename` leaves its name.
+const SETTINGS: &str = "workspace.metadata.bento";
+
+/// The table in it that [`listed_here`] reads.
 const LISTED_HERE: &str = "[workspace.metadata.bento.inner-crates]";
+
+/// What `cargo bento` keeps in `[workspace.metadata.bento]` of a project, for
+/// the next time that it runs there: where the project's Bento comes from, a
+/// text, and what its maker answered, a table (ADR 0200).
+const KEPT_THERE: [(&str, bool); 4] = [
+    ("release", false),
+    ("rev", false),
+    ("path", false),
+    ("answers", true),
+];
 
 /// The crates that the inner layers of the project's own modules may use
 /// besides those on [`INNER_CRATES`], each with what they use it for: the
 /// project lists them in its root manifest, so that it need not change this
 /// file, which is Bento's (ADR 0134). What the list gets wrong goes in
-/// `violations`, and out of the list.
+/// `violations`, and out of the list, and so does what is wrong with the
+/// other settings beside it.
 fn listed_here<'a>(metadata: &'a Value, violations: &mut Vec<String>) -> HashSet<&'a str> {
-    let settings = &metadata["bento"];
-    let unknown = settings.as_object().into_iter().flat_map(|it| it.keys());
-    for key in unknown.filter(|key| *key != "inner-crates") {
-        violations.push(format!(
-            "[workspace.metadata.bento] in the root Cargo.toml has `{key}`, which nothing reads. \
-             What the checks read there is `inner-crates`."
-        ));
+    let settings = SETTINGS.rsplit('.').next().map(|name| &metadata[name]);
+    let settings = settings.unwrap_or(&Value::Null);
+    for (key, value) in settings.as_object().into_iter().flatten() {
+        if key == "inner-crates" {
+            continue;
+        }
+        match KEPT_THERE.iter().find(|(kept, _)| kept == key) {
+            Some((_, false)) if value.is_string() => {}
+            Some((_, true)) if value.is_object() => {}
+            Some((_, table)) => violations.push(format!(
+                "`{key}` of [workspace.metadata.bento] in the root Cargo.toml is no {kind}, and \
+                 `cargo bento`, which writes it, reads one there. Write it as it was, from git.",
+                kind = if *table { "table" } else { "text" },
+            )),
+            None => violations.push(format!(
+                "[workspace.metadata.bento] in the root Cargo.toml has `{key}`, which nothing \
+                 reads. What the checks read there is `inner-crates`, and `cargo bento` keeps \
+                 {kept} there.",
+                kept = KEPT_THERE
+                    .map(|(kept, _)| format!("`{kept}`"))
+                    .join(", ")
+                    .replace(", `answers`", " and `answers`"),
+            )),
+        }
     }
     let listed = &settings["inner-crates"];
     if !listed.is_null() && !listed.is_object() {
@@ -518,8 +676,9 @@ fn external_violation(
     })
 }
 
-/// Checks the workspace at `root`. Returns one message per broken rule; each
-/// says what is wrong and how to fix it.
+/// Checks the workspace at `root`, Bento's own or that of a project built on
+/// it. Returns one message per broken rule; each says what is wrong and how
+/// to fix it.
 pub fn check(root: &Path) -> Result<Vec<String>, String> {
     let metadata = cargo_metadata(root)?;
     let mut violations = Vec::new();
@@ -533,13 +692,20 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
                 roles.insert(package.name.as_str(), role);
             }
             None => violations.push(format!(
-                "{name} lives in {dir}, where no crate is expected. Crates live in server/, \
-                 framework/, xtask/, shared/<kernel|platform|web>/ or modules/<module>/<layer>/ \
-                 with layer one of contracts, domain, application, infrastructure, api. Move it, \
-                 or, if this is a new kind of crate, add it to xtask/src/architecture.rs and \
-                 docs/architecture.md with an ADR.",
+                "{name} lives in {dir}, where no crate is expected. Crates live in server/, xtask/ \
+                 or modules/<module>/<layer>/, with layer one of contracts, domain, application, \
+                 infrastructure, api, and Bento's own also in framework/, testing/ or \
+                 shared/<kernel|platform|web>/. Move it{or_add_it}.",
                 name = package.name,
                 dir = relative.display(),
+                // A project takes the checks, and their kinds of crates, as
+                // they are.
+                or_add_it = if root.join("xtask/src/architecture.rs").is_file() {
+                    ", or, if this is a new kind of crate, add it to xtask/src/architecture.rs \
+                     and docs/architecture.md with an ADR"
+                } else {
+                    ""
+                },
             )),
         }
     }
@@ -555,37 +721,61 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
         let Some(role) = roles.get(package.name.as_str()) else {
             continue;
         };
+        // One of Bento's own, in its repository or taken over by a project,
+        // depends on what it is made of, wherever that comes from.
+        let projects = !package.name.starts_with(BENTOS);
         for dependency in &package.dependencies {
             let kind = kind_of(dependency);
             let dev = kind == DependencyKind::Dev;
             let (from, to) = (&package.name, &dependency.name);
-            match roles.get(to.as_str()) {
-                Some(target) => violations.extend(
-                    violation(from, role, to, target, dev)
-                        .or_else(|| wired_twice(from, role, to, target, dev, &of_framework)),
-                ),
+            let member = members.contains(to.as_str());
+            if projects
+                && !member
+                && let Some(refused) = not_for_projects(from, role, to, dev)
+            {
+                violations.push(refused);
+                continue;
+            }
+            let target = match roles.get(to.as_str()) {
                 // A crate of the workspace where none is expected, which
                 // is reported above with where it goes.
-                None if members.contains(to.as_str()) => {}
+                None if member => continue,
+                None => role_outside(to),
+                known => known.cloned(),
+            };
+            match target {
+                Some(target) => {
+                    let to = Target {
+                        name: to,
+                        role: target,
+                        outside: !member,
+                    };
+                    violations.extend(
+                        violation(from, role, &to, dev)
+                            .or_else(|| wired_twice(from, role, &to, dev, &of_framework)),
+                    );
+                }
                 None if listed_here.contains(to.as_str()) => {}
-                None => violations.extend(external_violation(
-                    &package.name,
-                    role,
-                    &dependency.name,
-                    kind,
-                )),
+                None => violations.extend(external_violation(from, role, to, kind)),
             }
         }
     }
 
     violations.extend(check_migrations(root)?);
-    violations.extend(crate::authorization::check(root)?);
+    violations.extend(crate::authorization::check_with(root, &|package| {
+        metadata.folder_of(package)
+    })?);
     violations.extend(crate::agents::check(root));
-    violations.extend(crate::links::check(root));
     violations.extend(crate::workflows::check(root));
     violations.extend(crate::fuzzing::check(root));
     violations.extend(crate::tools::check(root));
     violations.extend(crate::prove::check(&metadata)?);
+    let mut violations: Vec<String> = violations
+        .iter()
+        .map(|violation| linked(root, violation))
+        .collect();
+    // Which files are missing is what these say.
+    violations.extend(crate::links::check(root));
     Ok(violations)
 }
 
@@ -600,7 +790,7 @@ fn hint(from: &Role, to: &Role) -> &'static str {
              example. Those of framework's own modules are in framework/src/bridges/. In tests, \
              use a fake of your own port."
         }
-        (Role::Framework, Role::Server) => {
+        (Role::Framework | Role::Testing, Role::Server) => {
             " Test with a program that the tests make, as framework/tests/hooks/app.rs does."
         }
         (
@@ -625,7 +815,7 @@ fn hint(from: &Role, to: &Role) -> &'static str {
 /// changes ([ADR 0055](../../docs/adr/0055-a-build-script-watches-the-migrations.md)).
 fn check_migrations(root: &Path) -> Result<Vec<String>, String> {
     let mut violations = Vec::new();
-    for module_dir in entries(&root.join("modules"))? {
+    for module_dir in modules_in(root)? {
         if !module_dir.is_dir() {
             continue;
         }
@@ -667,7 +857,7 @@ fn check_migrations(root: &Path) -> Result<Vec<String>, String> {
                  crate compiles, and Cargo compiles it again for a new migration, or for a change \
                  to sqlx.toml alone, only when its build script names them. Without those lines, \
                  an incremental build can leave a new migration out of the binary and the tests, \
-                 without a word. Copy modules/users/infrastructure/build.rs there."
+                 without a word. Write there:\n\n{BUILD_SCRIPT}"
             ));
         }
     }
@@ -678,6 +868,14 @@ fn check_migrations(root: &Path) -> Result<Vec<String>, String> {
 /// `cargo:`) that starts each of Cargo's instructions, so that Cargo compiles
 /// the crate again when a migration is added or `sqlx.toml` changes.
 const RERUNS: [&str; 2] = ["rerun-if-changed=migrations", "rerun-if-changed=sqlx.toml"];
+
+/// The build script of a module that has migrations and needs nothing else
+/// built.
+const BUILD_SCRIPT: &str = "    \
+    fn main() {
+        println!(\"cargo::rerun-if-changed=migrations\");
+        println!(\"cargo::rerun-if-changed=sqlx.toml\");
+    }";
 
 /// Whether a build script prints both of [`RERUNS`], each written out whole
 /// in a string that `println!` prints. The script is read as Rust's tokens,
@@ -794,6 +992,17 @@ fn has_own_migration_history(config: &str, module: &str) -> bool {
     compact.contains(&table) && creates_schema
 }
 
+/// The folders of the modules under `root`, and what else `modules/` holds,
+/// sorted: none where there is no such folder, as in a project that has no
+/// module of its own yet.
+pub(crate) fn modules_in(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let folder = root.join("modules");
+    match fs::symlink_metadata(&folder) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        _ => entries(&folder),
+    }
+}
+
 /// The entries of `dir`, sorted.
 pub(crate) fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut paths = fs::read_dir(dir)
@@ -827,6 +1036,7 @@ mod tests {
     fn roles_come_from_directories() {
         assert_eq!(role_of(Path::new("shared/kernel")), Some(Role::Kernel));
         assert_eq!(role_of(Path::new("framework")), Some(Role::Framework));
+        assert_eq!(role_of(Path::new("testing")), Some(Role::Testing));
         assert_eq!(role_of(Path::new("server")), Some(Role::Server));
         assert_eq!(
             role_of(Path::new("modules/users/domain")),
@@ -884,6 +1094,15 @@ mod tests {
         }
     }
 
+    /// `name`, a crate of the workspace.
+    fn member(name: &str, role: Role) -> Target<'_> {
+        Target {
+            name,
+            role,
+            outside: false,
+        }
+    }
+
     #[test]
     fn not_even_in_tests() {
         use Layer::*;
@@ -892,15 +1111,13 @@ mod tests {
         let other = violation(
             "orders-infrastructure",
             &orders,
-            "users-contracts",
-            &module("users", Contracts),
+            &member("users-contracts", module("users", Contracts)),
             true,
         );
         let own = violation(
             "orders-application",
             &module("orders", Application),
-            "orders-infrastructure",
-            &orders,
+            &member("orders-infrastructure", orders),
             true,
         );
 
@@ -909,9 +1126,139 @@ mod tests {
         assert!(other.contains("server/src/orders.rs"), "{other}");
         assert_eq!(own, None, "a test may use any adapter of its own module");
 
-        let program = violation("framework", &Role::Framework, "server", &Role::Server, true);
-        let program = program.expect("a test of framework's that uses the program is refused");
-        assert!(program.contains("not even in tests"), "{program}");
+        for (name, from) in [("framework", Role::Framework), ("testing", Role::Testing)] {
+            let program = violation(name, &from, &member("server", Role::Server), true);
+            let program = program.expect("a test of its that uses the program is refused");
+            assert!(program.contains("not even in"), "{program}");
+        }
+    }
+
+    /// What helps to test a program is in no program, and in no module's
+    /// tests, which test the module alone.
+    #[test]
+    fn only_the_programs_tests_use_testing() {
+        let others = [
+            Role::Kernel,
+            Role::Platform,
+            Role::Web,
+            Role::Framework,
+            Role::Tooling,
+            module("orders", Layer::Infrastructure),
+        ];
+        let uses = |from: &Role, dev: bool| {
+            violation(
+                "a-crate",
+                from,
+                &member("bento-testing", Role::Testing),
+                dev,
+            )
+        };
+
+        assert_eq!(uses(&Role::Server, true), None);
+        let refused = uses(&Role::Server, false).expect("the program ships none of it");
+        assert_eq!(
+            refused,
+            "a-crate (server) depends on bento-testing (testing), but testing is for the tests of \
+             the program alone, in the [dev-dependencies] of server."
+        );
+        for from in &others {
+            for dev in [false, true] {
+                assert!(uses(from, dev).is_some(), "{from}, in its tests: {dev}");
+            }
+        }
+
+        // It is made of what a program is, but of no program's own.
+        for to in others {
+            let allowed = to != Role::Tooling;
+            assert_eq!(may_depend_on(&Role::Testing, &to), allowed, "{to}");
+        }
+        assert!(!may_depend_on(&Role::Testing, &Role::Server));
+    }
+
+    /// `xtask` is the checks in Bento's repository, and calls them in a
+    /// project.
+    #[test]
+    fn only_xtask_uses_the_checks() {
+        let checks = Target {
+            name: "bento-checks",
+            role: Role::Tooling,
+            outside: true,
+        };
+        for dev in [false, true] {
+            assert_eq!(violation("xtask", &Role::Tooling, &checks, dev), None);
+            for from in [Role::Server, Role::Framework, module("orders", Layer::Api)] {
+                let refused = violation("a-crate", &from, &checks, dev).expect("refused");
+                assert!(
+                    refused.contains("depends on bento-checks")
+                        && refused.ends_with("but only xtask uses the checks."),
+                    "{refused}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_package_from_outside_has_the_role_that_its_name_says() {
+        for (name, role) in [
+            ("kernel", Role::Kernel),
+            ("platform", Role::Platform),
+            ("web", Role::Web),
+            ("framework", Role::Framework),
+            ("testing", Role::Testing),
+            ("checks", Role::Tooling),
+            ("users-contracts", module("users", Layer::Contracts)),
+            ("access-api", module("access", Layer::Api)),
+        ] {
+            assert_eq!(role_outside(name), None, "a project's own {name}");
+            let name = format!("{BENTOS}{name}");
+            assert_eq!(role_outside(&name), Some(role), "{name}");
+        }
+        for name in ["users", "users-helpers", ""] {
+            let name = format!("{BENTOS}{name}");
+            assert_eq!(role_outside(&name), None, "{name}");
+        }
+    }
+
+    /// Each crate of Bento's in this workspace has the role in a project that
+    /// it has here.
+    #[test]
+    fn a_packages_name_and_its_folder_say_the_same() {
+        let metadata = cargo_metadata(&crate::workspace_root()).expect("the workspace");
+        let mut seen = 0;
+        for package in &metadata.packages {
+            if !package.name.starts_with(BENTOS) {
+                continue;
+            }
+            let dir = package.manifest_path.parent().expect("a folder");
+            let dir = dir.strip_prefix(&metadata.workspace_root).expect("in it");
+            assert_eq!(
+                role_outside(&package.name),
+                role_of(dir),
+                "{}",
+                dir.display()
+            );
+            seen += 1;
+        }
+        assert!(seen > 20, "found {seen} of Bento's packages");
+    }
+
+    /// A project reads them from here, since it has no manifest of
+    /// `framework`'s.
+    #[test]
+    fn the_modules_of_every_program_are_those_that_framework_wires() {
+        let metadata = cargo_metadata(&crate::workspace_root()).expect("the workspace");
+        let framework = metadata
+            .packages
+            .iter()
+            .find(|package| package.name == "bento-framework")
+            .expect("its framework");
+        let roles = HashMap::from([(framework.name.as_str(), Role::Framework)]);
+        let mut wired: Vec<String> = framework_modules(&metadata, &roles).into_iter().collect();
+        wired.sort();
+        assert_eq!(
+            wired, MODULES,
+            "MODULES, in xtask/src/architecture.rs, holds each module that framework depends on"
+        );
     }
 
     #[test]
@@ -1057,6 +1404,21 @@ mod tests {
         }
     }
 
+    /// A project that has yet to write its first module, or that keeps none
+    /// of the examples.
+    #[test]
+    fn a_project_may_have_no_module() {
+        let fixture = crate::Fixture::new();
+        assert_eq!(check_migrations(&fixture.0), Ok(Vec::new()));
+        assert_eq!(crate::authorization::check(&fixture.0), Ok(Vec::new()));
+        assert_eq!(crate::migrations::modules(&fixture.0), Ok(Vec::new()));
+        assert_eq!(crate::migrations::all(&fixture.0), Ok(Vec::new()));
+
+        // Another thing in its place is no such project.
+        fixture.write("modules", "");
+        assert!(check_migrations(&fixture.0).is_err());
+    }
+
     #[test]
     fn a_module_with_migrations_has_a_build_script_that_watches_them() {
         let fixture = crate::Fixture::new();
@@ -1079,9 +1441,11 @@ mod tests {
                 "modules/billing/infrastructure/build.rs must print \
                  `cargo::rerun-if-changed=migrations` and `cargo::rerun-if-changed=sqlx.toml`."
             ) && missing.contains("an incremental build can leave a new migration out")
-                && missing.ends_with("Copy modules/users/infrastructure/build.rs there."),
+                && missing.contains("Write there:"),
             "{missing}"
         );
+        let shown = missing.split("Write there:").last().expect("a script");
+        assert!(reruns_on_migration_changes(shown), "{shown}");
 
         for script in [
             r#"fn main() { println!("cargo::rerun-if-changed=migrations"); }"#,
@@ -1116,11 +1480,12 @@ mod tests {
     }
 
     /// The roles that may use any crate.
-    fn outer_roles() -> [Role; 7] {
+    fn outer_roles() -> [Role; 8] {
         [
             Role::Platform,
             Role::Web,
             Role::Framework,
+            Role::Testing,
             Role::Server,
             Role::Tooling,
             module("users", Layer::Infrastructure),
@@ -1529,6 +1894,37 @@ mod tests {
             let found = uses("smallvec")(&root);
             assert_eq!(found.len(), 2, "the list, and the crate: {found:#?}");
             assert!(found[0].contains(said), "{found:#?}");
+        }
+    }
+
+    /// `cargo bento` keeps where a project's Bento comes from beside the
+    /// list, and the check of the list refuses any other setting there.
+    #[test]
+    fn what_the_root_manifest_keeps_for_the_next_update_is_known() {
+        let check = |root: &str| check_of(root, &[("modules/billing/domain", "")]);
+        let table = "[workspace.metadata.bento]\n";
+        let kept = format!(
+            "{table}release = \"0.5.0\"\nrev = \"0123abc\"\npath = \"../bento-rs\"\n\n\
+             [workspace.metadata.bento.answers]\nexample = true\n"
+        );
+        assert_eq!(check(&kept), [""; 0]);
+
+        for (setting, said) in [
+            ("release = 5", "`release` of [workspace.metadata.bento]"),
+            (
+                "rev = true",
+                "is no text, and `cargo bento`, which writes it",
+            ),
+            ("answers = \"yes\"", "is no table, and `cargo bento`"),
+            ("answer = \"yes\"", "has `answer`, which nothing reads"),
+            (
+                "answer = \"yes\"",
+                "`cargo bento` keeps `release`, `rev`, `path` and `answers` there",
+            ),
+        ] {
+            let found = check(&format!("{table}{setting}\n"));
+            assert_eq!(found.len(), 1, "{setting}: {found:#?}");
+            assert!(found[0].contains(said), "{said}\n{found:#?}");
         }
     }
 

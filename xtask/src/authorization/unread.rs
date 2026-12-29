@@ -16,7 +16,10 @@ use super::{
     names::{self, Names},
     receiver, statement_attributes,
 };
-use crate::integrations::{self, Build, name_of};
+use crate::{
+    architecture::file_name,
+    integrations::{self, Build, name_of},
+};
 
 /// The macros of std that write no function, by their names: one that fails
 /// the build that compiles it, one that declares statics, and those of a
@@ -328,20 +331,50 @@ fn of_a_trait(definition: &syn::ItemTrait) -> impl Iterator<Item = OfATrait> {
     })
 }
 
-/// The syntax of each file of the crates of the workspace that the
-/// application crate of the module at `module`, relative to `root`, may use
-/// (AGENTS.md rule 1) beside the kernel: its own `domain` and `contracts`.
-pub(super) fn beside(root: &Path, module: &Path) -> Vec<syn::File> {
-    ["domain", "contracts"]
-        .iter()
-        .flat_map(|layer| sources(root, &module.join(layer)))
-        .collect()
+/// Says where the package of this name is, when it is outside the workspace
+/// and a crate of the workspace depends on it.
+type Outside<'a> = &'a dyn Fn(&str) -> Result<Option<PathBuf>, String>;
+
+/// The syntax of each file of the crates that the application crate of the
+/// module at `module`, relative to `root`, may use (AGENTS.md rule 1) beside
+/// the kernel: its own `domain` and `contracts`.
+pub(super) fn beside(
+    root: &Path,
+    module: &Path,
+    outside: Outside<'_>,
+) -> Result<Vec<syn::File>, String> {
+    let name = file_name(module);
+    let mut files = Vec::new();
+    for layer in ["domain", "contracts"] {
+        let package = format!("bento-{name}-{layer}");
+        files.extend(wherever(root, &module.join(layer), &package, outside)?);
+    }
+    Ok(files)
 }
 
 /// The syntax of each file of the kernel, which every crate of a module may
 /// use.
-pub(super) fn kernel(root: &Path) -> Vec<syn::File> {
-    sources(root, Path::new("shared/kernel"))
+pub(super) fn kernel(root: &Path, outside: Outside<'_>) -> Result<Vec<syn::File>, String> {
+    wherever(root, Path::new("shared/kernel"), "bento-kernel", outside)
+}
+
+/// The syntax of each file of a crate: of the one in the folder `krate`,
+/// relative to `root`, or, where the workspace has none there, of Bento's
+/// `package`.
+fn wherever(
+    root: &Path,
+    krate: &Path,
+    package: &str,
+    outside: Outside<'_>,
+) -> Result<Vec<syn::File>, String> {
+    if root.join(krate).join("Cargo.toml").is_file() {
+        return Ok(sources(root, krate));
+    }
+    Ok(match outside(package)? {
+        Some(folder) => sources(&folder, Path::new("")),
+        // A test's workspace, of files alone, or one that uses no such crate.
+        None => sources(root, krate),
+    })
 }
 
 /// The syntax of each file of the crate in the folder `krate`, relative to

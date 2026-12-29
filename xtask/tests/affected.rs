@@ -1,11 +1,11 @@
 //! What CI would check for a change to each crate of this workspace: a
 //! change to a module checks that module, what wires it, down to `server`,
-//! and `xtask`, never another module, and leaves the image to the run on
+//! and the checks, never another module, and leaves the image to the run on
 //! `main`.
 
 use std::path::{Component, Path, PathBuf};
 
-use xtask::affected::{affected, load};
+use checks::affected::{affected, load};
 
 /// The module a package belongs to: `users` for `modules/users/domain`.
 fn module(dir: &Path) -> Option<&str> {
@@ -20,7 +20,7 @@ fn module(dir: &Path) -> Option<&str> {
 
 #[test]
 fn a_change_to_a_module_checks_no_other_module() {
-    let packages = load(&xtask::workspace_root()).expect("could not inspect the workspace");
+    let packages = load(&checks::workspace_root()).expect("could not inspect the workspace");
     let modules: Vec<_> = packages
         .iter()
         .filter_map(|package| Some((package, module(&package.dir)?)))
@@ -46,7 +46,7 @@ fn a_change_to_a_module_checks_no_other_module() {
                 );
             }
         }
-        for expected in [package.name.as_str(), "server", "xtask"] {
+        for expected in [package.name.as_str(), "server", "bento-checks"] {
             assert!(
                 selection.packages.contains(expected),
                 "a change to {} would not check {expected}",
@@ -64,7 +64,7 @@ fn a_change_to_a_module_checks_no_other_module() {
 
 #[test]
 fn a_change_to_the_docs_checks_their_links_alone() {
-    let packages = load(&xtask::workspace_root()).expect("could not inspect the workspace");
+    let packages = load(&checks::workspace_root()).expect("could not inspect the workspace");
     let selection = affected(
         &packages,
         &[
@@ -74,8 +74,8 @@ fn a_change_to_the_docs_checks_their_links_alone() {
     );
     assert_eq!(
         selection.packages.iter().collect::<Vec<_>>(),
-        ["xtask"],
-        "only xtask's architecture test reads them"
+        ["bento-checks"],
+        "only its architecture test reads them"
     );
     assert!(!selection.image && !selection.msrv && !selection.fuzz);
 }
