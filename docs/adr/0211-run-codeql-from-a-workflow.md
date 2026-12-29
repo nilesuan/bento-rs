@@ -36,7 +36,7 @@ The alternatives were:
 
 ## Moving from default setup
 
-A repository that default setup has scanned, as this one, takes an admin and these steps, in this order:
+A repository that default setup has scanned, as this one, takes an admin and these steps, in this order. A new project whose organization turned default setup on has the workflow already, and starts at the fourth:
 
 1. In its checkout, name it for the commands below, the last of which cannot be undone, and check that this prints its name, and not another repository's:
 
@@ -47,7 +47,7 @@ A repository that default setup has scanned, as this one, takes an admin and the
 
 2. See what default setup scans: `gh api "repos/$GH_REPO/code-scanning/default-setup" --jq '.languages, .query_suite'`. The workflow scans `actions` and `rust`, with the suite `extended`. Give it a job for each other language, such as one for a web app in TypeScript, or nothing scans that code any more.
 3. Merge the workflow while default setup is still on, whose results its pull request merges on. The workflow's own are refused until the next step: there, both of its uploads fail, and CodeQL's check says "Error when processing the SARIF file". Neither holds the pull request.
-4. Turn default setup off at once: `gh api -X PATCH "repos/$GH_REPO/code-scanning/default-setup" -f state=not-configured`. An upload of `main`'s first scan that came before this has failed, so run that job again. The workflow is on if `gh api "repos/$GH_REPO/actions/workflows/codeql.yml" --jq .state` prints `active`. Where default setup had disabled it, `gh workflow enable codeql.yml` turns it on: GitHub does not.
+4. Turn default setup off at once: `gh api -X PATCH "repos/$GH_REPO/code-scanning/default-setup" -f state=not-configured`. An upload of `main`'s first scan that came before this has failed, so run that job again. The workflow is on if `gh api "repos/$GH_REPO/actions/workflows/codeql.yml" --jq .state` prints `active`. Where default setup had disabled it, `gh workflow enable codeql.yml` turns it on, since GitHub does not, and its first scan of `main` comes with the next push.
 5. When the results of each of the workflow's scans of `main` are in, delete the analyses that default setup left of it, from the newest back:
 
    ```sh

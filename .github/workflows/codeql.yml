@@ -62,9 +62,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # CodeQL itself is the version that the action's commit names, so that a
-      # new one, with its queries, comes with Dependabot's pull request. The
-      # step warns that its token may not ask GitHub for another.
+      # CodeQL itself is the version that the action's commit names, here and
+      # below, so that a new one, with its queries, comes with Dependabot's
+      # pull request. With a token that can only read, the step warns that it
+      # may not ask GitHub for another.
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           tools: linked
@@ -83,6 +84,8 @@ jobs:
     if: ${{ github.event.repository.visibility == 'public' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
     steps:
       - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:

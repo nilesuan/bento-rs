@@ -328,20 +328,6 @@ fn codeql_scans_the_workflows_and_the_rust_code_with_its_extended_queries() {
         vec!["security-extended"; languages.len()],
         "{CODEQL}: each scan runs the extended query suite (ADR 0064)."
     );
-    // `config`, for one, can leave out files and queries.
-    const INPUTS: [&str; 4] = ["tools", "languages", "build-mode", "queries"];
-    let lines: Vec<&str> = text.lines().collect();
-    let scans = (1..lines.len()).filter(|&at| lines[at - 1].contains("/codeql-action/init@"));
-    for with in scans {
-        assert_eq!(lines[with].trim(), "with:", "{CODEQL}: below `init`");
-        let inputs = block(&lines, with);
-        let others: Vec<_> = inputs.lines().filter_map(entry).collect();
-        assert!(
-            others.iter().all(|(_, key, _)| INPUTS.contains(key)),
-            "{CODEQL}: see that this leaves nothing out of the scan, then add it here (ADR 0211): \
-             {others:?}"
-        );
-    }
     let categories: Vec<String> = languages.iter().map(|it| format!("codeql/{it}")).collect();
     assert_eq!(
         all("category"),
@@ -350,6 +336,26 @@ fn codeql_scans_the_workflows_and_the_rust_code_with_its_extended_queries() {
          every pull request, so a new name holds them all until an admin has deleted the old \
          one's analyses (ADR 0211)."
     );
+}
+
+/// An input such as `config` or `skip-queries` can leave files or queries out.
+#[test]
+fn codeql_leaves_nothing_out_of_its_scans() {
+    const INPUTS: &str = "tools languages build-mode queries output upload category sarif_file";
+    let Some(text) = workflows().remove(CODEQL) else {
+        return;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    for with in (1..lines.len()).filter(|&at| lines[at - 1].contains("/codeql-action/")) {
+        let inputs = block(&lines, with);
+        let mut inputs = inputs.lines().filter_map(entry).map(|(_, key, _)| key);
+        assert_eq!(lines[with].trim(), "with:", "{CODEQL}: {}", lines[with - 1]);
+        assert_eq!(
+            inputs.find(|input| !INPUTS.split(' ').any(|known| known == *input)),
+            None,
+            "{CODEQL}: see that this input leaves nothing out, then add it here (ADR 0211)."
+        );
+    }
 }
 
 /// To read the Rust code, CodeQL runs what each crate brings. That gets no
@@ -380,11 +386,15 @@ fn the_token_that_uploads_for_codeql_is_beside_no_crates_code() {
         if !writes(steps) {
             continue;
         }
-        let mut actions = steps.lines().filter_map(entry).filter(|it| it.1 == "uses");
+        let mut runs = steps.lines().filter_map(entry);
         assert!(
-            actions.all(|it| it.2.starts_with("actions/") || it.2.starts_with("github/")),
+            runs.all(|(_, key, value)| match key {
+                "uses" => value.starts_with("actions/") || value.starts_with("github/"),
+                "run" => value.contains(ONE_SCAN),
+                _ => (key, value) != ("upload", "never"),
+            }),
             "{CODEQL}: `{name}` has a token that can change any alert, so it runs GitHub's own \
-             actions alone (ADR 0211)."
+             actions and the check of the results alone, and uploads (ADR 0211)."
         );
         if let Some((before, _)) = steps.split_once("/upload-sarif@") {
             uploads += 1;
