@@ -58,7 +58,7 @@ The frequencies below are proposals. The maintainer has not agreed to them yet.
   2. record it in the [known issues](known-issues.md), and in the changelog, with what each project must change;
   3. release it. The answers behind the OpenSSF Best Practices badge promise that a vulnerability of medium severity or more is not public for over 60 days without a release that fixes it ([schedule](#maintenance-schedule));
   4. publish the advisory, with the affected releases, the one that fixes it, what each project must change, and who found it, unless they would rather not be named. Add it to the [register](#vulnerability-and-security-operations-loop).
-- **Projects are not updated by a release.** Each holds a copy of Bento, until Bento ships as packages ([ADR 0117](../adr/0117-ship-bento-as-packages.md)), so every fix's changelog entry says what a project must port: the files and the change ([ASM-08](assumptions.md)).
+- **Projects are not updated by a release.** One that holds a copy of Bento has to port each fix, so every fix's changelog entry says what to port: the files and the change ([ASM-08](assumptions.md)). One that takes Bento as packages gets a fix once someone names the release that has it, since no tag moves by itself, and no advisory names a package that is not on crates.io ([ADR 0202](../adr/0202-start-a-project-from-a-recipe-that-each-release-holds.md)).
 - **Rollback:** revert the commit. A release is a tag, so a bad release is followed by a fixed one rather than deleted.
 
 ## Supportability and end of life

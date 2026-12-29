@@ -12,6 +12,8 @@ The [decision records](adr/) explain why each of these choices was made.
 
 ## Modules
 
+What to keep is a choice for a project that is a [copy of this repository](guides/new-project.md#or-copy-the-whole-repository). One that takes Bento as packages has every module but `orders` for as long as it is on Bento, and keeps what else it knows about a user in a module of its own.
+
 | Module | Purpose | Keep it? |
 | --- | --- | --- |
 | `identity` | **Authentication**: sign-up, sign-in, sessions (access and refresh tokens), email verification, changing and resetting a password; service accounts, which programs sign in as, with a client secret; and the apps that people let into their accounts, on a page of its own. Or an identity provider keeps the accounts (Firebase, Auth0, Cognito, Entra ID, Okta, Keycloak), and identity checks its tokens. Passwords, tokens, service accounts and links to providers live here; users live in `users`. | Yes: it is the authentication most APIs need. |
@@ -67,6 +69,7 @@ The first three are named after what they manage, not after the verbs "authentic
 | `modules/<m>/api` | Transport adapters: REST routes and GraphQL resolvers. |
 | `testing` | What the end-to-end tests of every program share: the program in memory, its users and requests, and the checks that its whole API follows the rules, such as that each route refuses a caller whom no policy allows it ([ADR 0201](adr/0201-share-the-tests-helpers-as-a-package.md)). |
 | `xtask` | Repository tooling: the checks, `rename`, and the commands that write a module, a use case or a migration. It is a package, `bento-checks`, that a project's own `xtask` calls ([ADR 0200](adr/0200-give-a-project-the-checks-as-a-package.md)). |
+| `cargo-bento` | The command that starts a project built on Bento: `cargo bento new` writes it, as the recipe of the release that it takes says ([ADR 0202](adr/0202-start-a-project-from-a-recipe-that-each-release-holds.md)). |
 
 ## The dependency rule
 
@@ -97,10 +100,11 @@ What each crate may depend on (normal dependencies; a test may use any crate of 
 | `<m>/application` | `kernel`, its own `domain` and `contracts` |
 | `<m>/infrastructure` | `kernel`, `platform`, its own `domain` |
 | `<m>/api` | `kernel`, `web`, its own `application` |
-| `framework` | anything but `server`, `testing` and `xtask` |
-| `server` | anything, but `testing`, `xtask` and a crate of a module that `framework` wires |
-| `testing` | anything but `server` and `xtask` |
+| `framework` | anything but `server`, `testing`, `xtask` and `cargo-bento` |
+| `server` | anything, but `testing`, `xtask`, `cargo-bento` and a crate of a module that `framework` wires |
+| `testing` | anything but `server`, `xtask` and `cargo-bento` |
 | `xtask` | none |
+| `cargo-bento` | `xtask`, whose code gives a project its name. Nothing depends on it |
 
 No crate of a module depends on a crate of another module, not even as a dev-dependency: a module builds and tests on its own. Only `framework` and `server` connect them ([Talking to another module](#talking-to-another-module)). `testing` sees more than one too, and only `server`'s tests may use it.
 

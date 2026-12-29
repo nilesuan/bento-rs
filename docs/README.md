@@ -17,7 +17,7 @@
 | [guides/run-work-in-the-background.md](guides/run-work-in-the-background.md) | queue work as a job: retries, dead jobs, the worker |
 | [guides/cache-what-a-module-reads.md](guides/cache-what-a-module-reads.md) | cache what a module reads: which caching strategies fit, what never goes in a cache, for how long |
 | [guides/change-the-database-schema.md](guides/change-the-database-schema.md) | change tables without breaking or blocking the running release, and release the change |
-| [guides/new-project.md](guides/new-project.md) | start a new project, built on Bento |
+| [guides/new-project.md](guides/new-project.md) | start a new project on Bento with `cargo bento new`, settle what it needs first, and take the example out; or copy this whole repository |
 | [guides/change-the-default-policies.md](guides/change-the-default-policies.md) | see what users may do by default, and change it, for everyone, for a group or for one user |
 | [guides/use-an-identity-provider.md](guides/use-an-identity-provider.md) | let Firebase, Auth0, Cognito, Entra ID, Okta or Keycloak keep the accounts, and get single sign-on (SSO) with it |
 | [guides/call-the-api-from-another-service.md](guides/call-the-api-from-another-service.md) | let a program call the API as a service account, and rotate its secrets |

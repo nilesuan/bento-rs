@@ -28,13 +28,13 @@ Every new Rust API needs the same foundations, and building them each time is sl
 
 | Role | What they do | Critical path |
 |---|---|---|
-| Developer starting a project | Starts a repository as a copy of Bento, and renames it | [New project](../guides/new-project.md): `cargo xtask rename <name>`, `docker compose up -d`, `cargo run -p server` |
+| Developer starting a project | Starts one that takes Bento as packages | [New project](../guides/new-project.md): `cargo bento new <name>`, `docker compose up -d`, `cargo run -p server` |
 | Developer or agent adding a feature | Adds a use case, a module, an adapter or a job | [Add a use case](../guides/add-a-use-case.md): `cargo xtask new-use-case <module> <UseCase>`; [add a module](../guides/add-a-module.md): `cargo xtask new-module <module>`; [run work in the background](../guides/run-work-in-the-background.md) |
 | API client and its end user | Signs up or signs in, then calls REST or GraphQL | Sign up, verify the email address, sign in, call an endpoint with the access token, refresh it |
 | Admin | Manages roles, policies, feature rollouts and dead jobs | Grant the first admin with `bento grant-role`, then use the admin endpoints |
 | Operator | Configures, deploys and watches the service | [Build and deployment](build-and-deployment.md), [runbook](runbook.md), [observability](../guides/observability.md) |
 
-The smallest useful end-to-end experience: a renamed project that serves sign-up, sign-in and one example module over REST and GraphQL, with its tests passing.
+The smallest useful end-to-end experience: a new project that serves sign-up, sign-in and one example module over REST and GraphQL, with its tests passing.
 
 ## Scope and non-goals
 

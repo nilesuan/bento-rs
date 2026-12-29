@@ -6,9 +6,14 @@ name: Pull request
 # changes a manifest, the lockfile or the toolchain; the Docker image, for
 # those, for the Dockerfile or .dockerignore, and for the scan's settings,
 # grype.yaml; five minutes of fuzzing, when it changes a package or
-# .clusterfuzzlite/, and not only agents' instructions; and whether it
-# breaks a REST client, always. A push to main runs all of them, on
-# everything (ci.yml). ADRs 0045, 0062 and 0090.
+# .clusterfuzzlite/, and not only agents' instructions; the projects that
+# `cargo bento new` makes, when it changes what one starts with or is built
+# with; and whether it breaks a REST client, always. A push to main runs all
+# of them, on everything (ci.yml). ADRs 0045, 0062, 0090 and 0202.
+#
+# The main ruleset requires each of these checks but New project, which it
+# does not name yet: until it does, a pull request can merge while that one
+# fails.
 #
 # None of it runs on a pull request into another branch, which would be
 # checked as merged into that one: when it is pointed at main later, GitHub
@@ -43,8 +48,9 @@ env:
 jobs:
   # What the change calls for (ADRs 0022 and 0045): the integration tests
   # of the integrations whose code or tests it changes, or whose tests are
-  # built from code it changes, and whether the image and the minimum Rust
-  # version must be checked again. Called from ci.yml, everything.
+  # built from code it changes, and whether the image, the minimum Rust
+  # version and a new project must be checked again. Called from ci.yml,
+  # everything.
   #
   # As in commit.yml, xtask is asked only while the change leaves all that
   # it is built from as main has it, and everything is checked otherwise;
@@ -62,9 +68,11 @@ jobs:
       image: ${{ steps.affected.outputs.image }}
       msrv: ${{ steps.affected.outputs.msrv }}
       fuzz: ${{ steps.affected.outputs.fuzz }}
+      project: ${{ steps.affected.outputs.project }}
       integrations: ${{ steps.affected.outputs.integrations }}
       services: ${{ steps.affected.outputs.services }}
       runs: ${{ steps.affected.outputs.runs }}
+      own: ${{ steps.repository.outputs.own }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,7 +82,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      # Prints `packages`, `all`, `image`, `msrv` and `fuzz`, and
+      # Prints `packages`, `all`, `image`, `msrv`, `fuzz` and `project`, and
       # `integrations`, `services` and `runs`, which select the integration
       # tests, and explains them in the log. `xtask` lists all that xtask is
       # built from, as in commit.yml. A test holds this script to its word,
@@ -105,12 +113,23 @@ jobs:
           image=true
           msrv=true
           fuzz=true
+          project=true
           integrations=binary postgres rabbitmq redis s3 sqs
           services=elasticmq postgres rabbitmq s3mock valkey
           runs<<END_OF_RUNS
           --workspace|
           END_OF_RUNS
           END_OF_EVERYTHING
+          fi
+      # As in commit.yml: a project that was made from a copy of this
+      # repository starts no others, and has its own name here.
+      - name: Tell Bento's repository from a project's
+        id: repository
+        run: |
+          if grep --quiet '^name = "b[e]nto"$' server/Cargo.toml; then
+            echo "own=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "own=false" >> "$GITHUB_OUTPUT"
           fi
 
   # The second layer of the pyramid: the tests that need a service, which
@@ -347,6 +366,135 @@ jobs:
           name: crashes
           path: store/crashes
           if-no-files-found: ignore
+
+  # The projects that `cargo bento new` makes of this change, tried as the
+  # people who start one would (ADR 0202): what the project's own CI runs,
+  # but its image, then a module of its own, and the server, as the
+  # project's README runs it.
+  #
+  # - `demo` takes Bento from crates.io, which a folder stands in for: it
+  #   holds the packages that a release would publish
+  #   (cargo-bento/src/pack.rs). Each is built there from its own files
+  #   alone, so one that needs any other of this repository fails (ADR 0117).
+  # - `bare` starts without the example, and takes Bento by git, from this
+  #   very commit, as every project does until Bento is on crates.io.
+  #
+  # A pull request runs it when it changes what a project starts with or is
+  # built with; the run on main, for every change. It is no required check
+  # yet: the main ruleset does not name it.
+  project:
+    name: New project
+    needs: changes
+    if: needs.changes.outputs.own == 'true' && needs.changes.outputs.project == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # One folder for both, so that the second starts with the crates that
+      # the first compiled. It is this checkout's own, which the cache keeps
+      # without Bento's packages: Cargo takes one of crates.io for the same as
+      # long as its version is.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      WHERE: >-
+        A new project fails here. A file of the project that the log above
+        names is made of the one at the same path in cargo-bento/template/,
+        or, if none is there, of this repository's own, which
+        cargo-bento/template/recipe.toml takes. One in packed/crates/ is of a
+        package of Bento's, which has its own files alone.
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ needs.changes.outputs.all == 'true' }}
+      # The release's binary, as in commit.yml.
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          tool: cargo-deny@0.22.3
+          fallback: none
+      # The command comes from its own package too. `cargo install` reads no
+      # settings of the folder that it runs in, unless they are named.
+      - name: Start a project from the packages that a release would publish
+        run: |
+          trap 'echo "::error::$WHERE"' ERR
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          cargo run --locked -p cargo-bento --example pack -- "$RUNNER_TEMP/packed"
+          cd "$RUNNER_TEMP/packed"
+          cargo install cargo-bento --version "=$version" --debug --root . --config .cargo/config.toml
+          bin/cargo-bento bento new demo --crates-io "$version"
+          git -C demo add --all
+          git -C demo -c user.name=demo -c user.email=demo@example.com commit --quiet --message "Start the project"
+      # The advisories, and which crates come in two versions, are left to
+      # Dependencies: the lockfile started as this repository's.
+      - name: Check it as its own CI does
+        working-directory: ${{ runner.temp }}/packed/demo
+        run: |
+          trap 'echo "::error::$WHERE"' ERR
+          export "$(grep '^DATABASE_URL=' .env.example)"
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          docker compose up --detach --wait postgres
+          cargo test --workspace --locked -- --include-ignored
+          cargo --locked xtask prove
+          cargo --locked xtask migrations --all
+          cargo deny --locked check --allow duplicate bans licenses sources
+      - name: Write a module in it
+        working-directory: ${{ runner.temp }}/packed/demo
+        run: |
+          trap 'echo "::error::$WHERE The module is written from xtask/templates/."' ERR
+          export "$(grep '^DATABASE_URL=' .env.example)"
+          cargo --locked xtask new-module billing --entity invoice
+          cargo test -p 'billing-*' -p server --locked -- --include-ignored
+      # On the same Postgres, where each test had a database of its own.
+      - name: Run it as its README does, and ask it a few things
+        working-directory: ${{ runner.temp }}/packed/demo
+        run: |
+          trap 'echo "::error::$WHERE The server said, at the end:"; tail -n 40 "$RUNNER_TEMP/demo.log"' ERR
+          cp .env.example .env
+          echo "AUTH_JWT_SECRET=$(openssl rand -base64 48)" >> .env
+          echo "APP_ENCRYPTION_KEY=$(openssl rand -base64 48)" >> .env
+          password=$(openssl rand -base64 24)
+          cargo run --locked -p server -- migrate
+          SEED_PASSWORD=$password cargo run --locked -p server -- seed
+          cargo run --locked -p server > "$RUNNER_TEMP/demo.log" 2>&1 &
+          server=$!
+          curl --fail --silent --show-error --retry 60 --retry-delay 1 --retry-connrefused http://localhost:8080/health/ready
+          # The server refuses a token of the second that it started in (ADR
+          # 0026).
+          sleep 2
+          token=
+          # ask <path> [<JSON to send>]
+          ask() {
+            curl --fail-with-body --silent --show-error ${token:+--header "Authorization: Bearer $token"} \
+              ${2:+--json "$2"} "http://localhost:8080$1"
+          }
+          token=$(ask /api/v1/auth/sign-in "{\"email\": \"alice@example.com\", \"password\": \"$password\"}" | jq --raw-output --exit-status .accessToken)
+          ask /api/v1/orders '{"totalCents": 4200}' | jq --exit-status '.totalCents == 4200'
+          ask /api/v1/invoices '{"name": "The first"}' | jq --exit-status '.name == "The first"'
+          ask /graphql '{"query": "{ me { email } invoices { nodes { name } } }"}' \
+            | jq --exit-status '.data.me.email == "alice@example.com" and .data.invoices.nodes[0].name == "The first"'
+          kill "$server"
+          wait "$server"
+      # GitHub gives the merge of a pull request by its hash, as it does any
+      # commit. The crates of others come from the same folder as demo's.
+      - name: Start one without the example, from this commit
+        working-directory: ${{ runner.temp }}/packed
+        run: |
+          trap 'echo "::error::$WHERE"' ERR
+          bin/cargo-bento bento new bare --no-example --rev "$GITHUB_SHA"
+          cd bare
+          # As the command says to, before the first commit: these write what
+          # describes the API, which no test does where `CI` is set.
+          env --unset=CI cargo test --workspace --locked
+          cargo test --workspace --locked
+          cargo deny --locked check --allow duplicate bans licenses sources
 
   # Whether the change breaks a REST client (ADR 0037): oasdiff compares the
   # base's server/openapi.json with the change's, and fails on a breaking

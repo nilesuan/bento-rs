@@ -1,8 +1,8 @@
-# What `cargo deny --locked check` checks, in the Dependencies job of
-# .github/workflows/commit.yml (ADR 0056): every crate that cargo resolves
-# for the workspace, for every platform, with every feature and the
-# dev-dependencies. Never pass --exclude-unpublished: every workspace crate
-# is `publish = false`, so it would leave nothing to check.
+# What `cargo deny --locked check` checks, in CI's Dependencies job (ADR
+# 0056): every crate that cargo resolves for the workspace, for every
+# platform, with every feature and the dev-dependencies. Never pass
+# --exclude-unpublished: every workspace crate is `publish = false`, so it
+# would leave nothing to check.
 
 [graph]
 # The `testing` features too, which the tests build.
@@ -19,8 +19,7 @@ unmaintained = "workspace"
 unsound = "all"
 yanked = "deny"
 # An ignore needs the maintainer's agreement, its reason, and the date it
-# ends, as an ignore of the image scan does (.github/AGENTS.md). Once that
-# date passes, the advisory fails the check again.
+# ends. Once that date passes, the advisory fails the check again.
 ignore = []
 
 [licenses]
@@ -46,7 +45,8 @@ allow = [
 multiple-versions = "warn"
 
 [sources]
-# Only crates.io: a crate from another registry, or from a git repository,
-# fails.
+# Only crates.io, and the git repositories named here: a crate from another
+# registry or repository fails.
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = []

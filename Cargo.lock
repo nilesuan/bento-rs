@@ -1684,6 +1684,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cargo-bento"
+version = "0.4.0"
+dependencies = [
+ "bento-checks",
+ "pulldown-cmark",
+ "serde_json",
+ "tempfile",
+ "toml_edit 0.25.21+spec-1.1.0",
+]
+
+[[package]]
 name = "cbc"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

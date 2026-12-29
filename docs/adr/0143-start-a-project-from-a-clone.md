@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-26
 - Amends [0106](0106-generate-modules-and-use-cases-from-templates.md): CI's step runs where the program has Bento's name, and no longer where GitHub marks the repository as a template
+- Amended by [0202](0202-start-a-project-from-a-recipe-that-each-release-holds.md): a project starts with `cargo bento new`, and with a clone only where it is to own Bento's code and change it
 
 ## Context
 

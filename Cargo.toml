@@ -48,6 +48,7 @@ members = [
     "modules/audit/domain",
     "modules/audit/application",
     "modules/audit/api",
+    "cargo-bento",
     "xtask",
 ]
 
@@ -106,8 +107,10 @@ jobs-api = { package = "bento-jobs-api", path = "modules/jobs/api" }
 audit-domain = { package = "bento-audit-domain", path = "modules/audit/domain" }
 audit-application = { package = "bento-audit-application", path = "modules/audit/application" }
 audit-api = { package = "bento-audit-api", path = "modules/audit/api" }
+checks = { package = "bento-checks", path = "xtask" }
 
 # External crates. Add new ones here and use `{ workspace = true }` in members.
+
 anyhow = "1.0.105"
 argon2 = "0.6.0"
 # No `graphiql`: its page loads scripts by version ranges, with no
@@ -283,6 +286,10 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 # The file of switches, `app.toml` (ADR 0170). The release that sqlx reads
 # `sqlx.toml` with, so that a program holds one: move it with sqlx.
 toml = { version = "0.8.23", default-features = false, features = ["parse"] }
+# Reads the manifests and the recipe that `cargo bento new` makes a project
+# from, and where in the text each entry is, so that one is copied with its
+# comments. Without `display`, which writes them.
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse"] }
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "request-id", "trace"] }
 tracing = "0.1.44"
@@ -342,8 +349,7 @@ panic = "warn"
 string_slice = "warn"
 
 # The docs are for those who work on the code, and hold private items too
-# (`cargo doc --document-private-items`, as CI builds them): a link to one
-# leads somewhere.
+# (`cargo doc --document-private-items`): a link to one leads somewhere.
 [workspace.lints.rustdoc]
 private_intra_doc_links = "allow"
 

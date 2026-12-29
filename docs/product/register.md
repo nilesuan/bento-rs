@@ -22,7 +22,7 @@
   - Requirements are FR-nn and NFR-nn, assumptions ASM-nn, risks RISK-nn, dependencies DEP-nn, known issues KI-nn and debt DEBT-nn.
 - **Access policy for sensitive documents:** none of these documents is sensitive, since the repository is public. Vulnerability reports stay in GitHub's private advisories ([SECURITY.md](../../SECURITY.md)).
 
-The documents describe Bento itself. A project built on Bento starts with a copy of them; [new project](../guides/new-project.md) says to take them over or delete them.
+The documents describe Bento itself. A project that is a copy of this repository starts with a copy of them, which the [guide](../guides/new-project.md#5-make-it-yours) says to take over or delete. One that `cargo bento new` makes has none of them.
 
 ## Register
 

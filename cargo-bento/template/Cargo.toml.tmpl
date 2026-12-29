@@ -1,0 +1,74 @@
+[workspace]
+resolver = "3"
+# Every crate is listed. Which crate may depend on which is decided by its
+# folder, and checked by `cargo xtask architecture`.
+members = [
+    "server",
+    # example:start
+    "modules/orders/domain",
+    "modules/orders/application",
+    "modules/orders/infrastructure",
+    "modules/orders/api",
+    # example:end
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = {{workspace edition}}
+# Bento's own, whose packages need it.
+rust-version = {{workspace rust-version}}
+publish = false
+
+# Each crate takes what it uses from here, with `<name>.workspace = true`.
+[workspace.dependencies]
+# example:start
+orders-domain = { path = "modules/orders/domain" }
+orders-application = { path = "modules/orders/application" }
+orders-infrastructure = { path = "modules/orders/infrastructure" }
+orders-api = { path = "modules/orders/api" }
+# example:end
+
+# Bento. Its packages are released together: give them all one release.
+framework = {{package bento-framework}}
+kernel = {{package bento-kernel}}
+platform = {{package bento-platform}}
+web = {{package bento-web}}
+checks = {{package bento-checks}}
+testing = {{package bento-testing}}
+
+# Crates that Bento uses too, as it asks for them. While both ask for
+# compatible versions, Cargo gives them the same one, and only then is a type
+# of a crate's, such as axum's `Router`, one type for both. So move one to an
+# incompatible version, such as axum 0.9, with a release of Bento that does.
+{{crate anyhow}}
+{{crate async-graphql}}
+{{crate async-trait}}
+{{crate axum}}
+{{crate serde}}
+{{crate serde_json}}
+{{crate sqlx}}
+{{crate thiserror}}
+{{crate tokio}}
+{{crate tracing}}
+{{crate utoipa}}
+{{crate utoipa-axum}}
+{{crate uuid}}
+{{crate vstd}}
+
+# How this project was made: the release that its files are from, and the
+# answers that `cargo bento new` was given.
+[workspace.metadata.bento]
+release = "{{version}}"
+{{note}}
+answers = { name = "{{name}}", example = {{example}} }
+
+{{tables workspace.metadata.prove}}
+
+# What a module may need is listed above before one takes it.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
+{{tables workspace.lints}}
+
+{{tables profile}}

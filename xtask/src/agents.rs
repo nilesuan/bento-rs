@@ -21,6 +21,8 @@ use std::{
     path::{Component, Path},
 };
 
+use crate::links::is_elsewhere;
+
 /// The instructions that every agent reads.
 pub const AGENTS: &str = "AGENTS.md";
 
@@ -219,7 +221,8 @@ pub fn problems(files: &[File]) -> Vec<String> {
 }
 
 /// That the root's file links to every other `AGENTS.md`, and only to
-/// those that exist, and that each of them links back to it.
+/// those that exist, or to another repository's by its address, and that
+/// each of them links back to it.
 fn links(root: &File, agents: &[&File]) -> Vec<String> {
     let mut problems = Vec::new();
     let targets = link_targets(&root.text);
@@ -241,7 +244,7 @@ fn links(root: &File, agents: &[&File]) -> Vec<String> {
             ));
         }
     }
-    for target in targets {
+    for target in targets.into_iter().filter(|it| !is_elsewhere(it)) {
         let missing = !agents.iter().any(|file| file.path == target);
         if file_name(target) == AGENTS && target != AGENTS && missing {
             problems.push(format!(
@@ -499,6 +502,13 @@ mod tests {
             ),
             "{gone}"
         );
+
+        let address = "See [another's](https://example.com/AGENTS.md#rules).\n";
+        let mut elsewhere = sound();
+        for file in elsewhere.iter_mut().filter(|file| file.path == AGENTS) {
+            file.text.push_str(address);
+        }
+        assert_eq!(problems(&elsewhere), Vec::<String>::new());
     }
 
     #[test]

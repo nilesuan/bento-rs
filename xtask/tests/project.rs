@@ -358,13 +358,13 @@ fn a_projects_crates_name_few_of_the_packages_and_each_in_its_place() {
             "modules/orders/api",
             normal,
             "bento-checks",
-            "but only xtask uses the checks.",
+            "but only xtask and cargo-bento use the checks.",
         ),
         (
             "server",
             tests,
             "bento-checks",
-            "in its tests, but only xtask uses the checks.",
+            "in its tests, but only xtask and cargo-bento use the checks.",
         ),
         // The crates of Bento's modules, in tests too, and what is none of
         // its packages.
