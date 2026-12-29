@@ -33,7 +33,7 @@ jobs:
     # A fork is told by its name. `head.repo.fork` would also be true of a
     # branch of this repository, where that is a fork itself. A fork that is
     # deleted has no name, and that is not this repository's either.
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.head.repo.full_name != github.repository
     # A push to the pull request stops these checks of the one before it, but
     # never its scan for secrets (ADR 0061).
     concurrency:
@@ -43,7 +43,7 @@ jobs:
 
   secrets:
     name: Secret checks
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request.head.repo.full_name != github.repository
     uses: ./.github/workflows/secrets.yml # zizmor: ignore[self-repository] the reason is above `commit`
 
   # One for each job of the two workflows, by its id, under its name. It
