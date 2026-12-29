@@ -30,7 +30,7 @@ pub use count_dead_jobs::CountDeadJobs;
 pub use delete_dead_job::DeleteDeadJob;
 pub use delete_old_dead_jobs::DeleteOldDeadJobs;
 pub use enqueue_job::EnqueueJob;
-pub use finish_job::{FinishJob, Outcome};
+pub use finish_job::{FinishJob, NO_TURN_WHILE_OFF, Outcome};
 pub use get_dead_job::GetDeadJob;
 pub use list_dead_jobs::ListDeadJobs;
 pub use measure_backlog::MeasureBacklog;

@@ -1117,7 +1117,10 @@ impl Program {
         job_handlers.add_at_most(settings.emails_at_once, notifications.job_handlers())?;
         for (module, given) in project.job_handlers {
             match given.at_once {
-                Some(at_once) => job_handlers.add_at_most(at_once, given.handlers),
+                Some(at_once) if off.is_on(module) => {
+                    job_handlers.add_at_most(at_once, given.handlers)
+                }
+                Some(at_once) => job_handlers.add_at_most_while_off(at_once, given.handlers),
                 None => job_handlers.add(given.handlers),
             }
             .with_context(|| format!("adding the {module} module's job handlers"))?;

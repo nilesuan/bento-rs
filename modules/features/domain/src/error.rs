@@ -14,6 +14,10 @@ pub enum FeatureError {
         Rollout::MAX_USERS
     )]
     TooManyUsers,
+    /// It would look on, and be off for the system, which does what it is
+    /// for (ADR 0171).
+    #[error("this feature is on for everyone or for no one: leave out percent and users")]
+    AllOrNothing,
     /// The rollout was set again after the change's client read it, by an
     /// admin or by erasing a deleted user: saving the change would undo
     /// that (ADR 0083).
@@ -36,6 +40,7 @@ impl From<FeatureError> for AppError {
                 AppError::validation("features.invalid_percent", message)
             }
             FeatureError::TooManyUsers => AppError::validation("features.too_many_users", message),
+            FeatureError::AllOrNothing => AppError::validation("features.all_or_nothing", message),
             FeatureError::ChangedConcurrently => {
                 AppError::conflict("features.changed_concurrently", message)
             }
@@ -72,6 +77,12 @@ mod tests {
                 ErrorKind::Validation,
                 "features.too_many_users",
                 "a rollout can name at most 1000 users; for more, use a percentage",
+            ),
+            (
+                FeatureError::AllOrNothing,
+                ErrorKind::Validation,
+                "features.all_or_nothing",
+                "this feature is on for everyone or for no one: leave out percent and users",
             ),
             (
                 FeatureError::ChangedConcurrently,

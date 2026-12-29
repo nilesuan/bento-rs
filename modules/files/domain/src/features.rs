@@ -10,16 +10,18 @@ use kernel::Feature;
 /// day after the store took them (ADR 0164). While it is off, the sweep
 /// only counts them.
 ///
-/// This flag stays once the feature is on for everyone (ADR 0190). It is
-/// how whoever runs the server stops the removals at once, as before a
-/// database is restored from a backup, and lets them go on, without a
-/// restart.
+/// This flag stays (ADR 0171). It is how whoever runs the server stops the
+/// removals at once, as before a database is restored from a backup, and
+/// lets them go on, without a restart. It is on for everyone or for no one,
+/// since only the system asks for it.
 pub const SWEEP_UNUSED_CONTENT: Feature = Feature::new(
     "files:SweepUnusedContent",
     "The daily sweep removes the contents in the store that no file record \
      names, a day after they were stored. While it is off, the sweep only \
      counts them, in its log line.",
-);
+)
+.lasting()
+.all_or_nothing();
 
 /// Every files feature, for the features module's catalog.
 pub const FEATURES: &[Feature] = &[SWEEP_UNUSED_CONTENT];
